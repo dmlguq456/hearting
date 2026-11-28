@@ -71,6 +71,7 @@ class NarrowFixture(ScopedCollectionFixture):
         self.work_b.mkdir(parents=True)
         if not self.b_in_same_repo:
             (self.work_b / ".git").mkdir()
+            (self.work_b / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         other = _route_record(root, self.work_b, [{"id": "other", "depends_on": []}], "att-other")
         self.route_id = staged["route_id"]
         self.inline_route_id, self.done_route_id = inline["route_id"], done["route_id"]

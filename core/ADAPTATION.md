@@ -11,7 +11,7 @@ Every file in this repo must fall into one category.
 | Category | Meaning | Examples | Runtime projection rule |
 |---|---|---|---|
 | Portable source | Runtime-neutral semantics. Describes what must happen, not how a vendor runtime invokes it. | `core/`, portable parts of `tools/`, portable guard algorithms | May be symlinked into adapters if the runtime can read plain files |
-| Adapter source | Runtime-specific representation of portable semantics. | `adapters/claude/CLAUDE.md`, `adapters/claude/settings.json`, `adapters/claude/commands/` | Projected into that runtime home |
+| Adapter source | Runtime-specific representation of portable semantics. | `adapters/claude/CLAUDE.md`, `adapters/claude/settings.json` | Projected into that runtime home |
 | Adapter projection | Versioned mirror that exposes adapter source under runtime-expected names. | `claude_setting/`, `codex_setting/`, `opencode_setting/` | Symlink or generated output only; no independent semantics |
 | Compatibility reference | Historical source kept for parity/drift checks after an adapter-owned realization exists. | `skills/` generated from `capabilities/` and byte-equivalent to `adapters/claude/skills/` | Not projected as portable source; guarded against drift |
 | Compatibility passthrough | Legacy file still consumed directly by a runtime before a true portable/adapted split exists. | Mixed shared hooks or utilities not yet split into invariant + adapter wrapper | Allowed only with an explicit debt note in the adapter |

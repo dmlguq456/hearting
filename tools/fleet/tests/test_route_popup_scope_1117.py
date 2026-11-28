@@ -62,6 +62,7 @@ class ScopedCollectionFixture(unittest.TestCase):
         # Each folder is its own repository root, so the project test does not
         # depend on whether some parent of the temp dir (e.g. /tmp) is a repository.
         (self.work / ".git").mkdir()
+        (self.work / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         self.jobs = root / "jobs.log"
         self.index = root / "resource-index.json"
         self.config = root / "claude"
@@ -119,6 +120,7 @@ class ScopedCollectionFixture(unittest.TestCase):
         other = self.root / "other-project"
         other.mkdir()
         (other / ".git").mkdir()
+        (other / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         registry = self.root / "resource-runs.json"
         registry.write_text(json.dumps({"schema_version": 1, "runs": {
             "by-attempt": {**base, "parent_attempt_id": "att-popup"},

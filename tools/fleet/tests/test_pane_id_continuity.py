@@ -29,7 +29,9 @@ class PaneContinuityTest(unittest.TestCase):
         self.repo = self.root / "repo"
         self.foreign = self.root / "foreign"
         (self.repo / ".git").mkdir(parents=True)
+        (self.repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         (self.foreign / ".git").mkdir(parents=True)
+        (self.foreign / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})
         env.start()
         self.addCleanup(env.stop)
@@ -435,6 +437,7 @@ class EndpointDiscoveryTest(unittest.TestCase):
             "herdr-endpoint", "socket", self.socket), "w18:p7")
         self.repo = self.root / "repo"
         (self.repo / ".git").mkdir(parents=True)
+        (self.repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         self.status_file = self.root / "status.json"
         self.agents_file = self.root / "agents.json"
         self.calls_file = self.root / "herdr-calls.txt"

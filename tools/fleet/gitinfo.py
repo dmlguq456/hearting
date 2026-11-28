@@ -46,8 +46,12 @@ def _resolve_gitdir(cwd):
     for _ in range(30):
         pointer = os.path.join(directory, ".git")
         if os.path.isdir(pointer):
-            real = os.path.realpath(pointer)
-            return real, real
+            # An empty .git folder is not a repository. Git itself keeps walking
+            # up from one (the 10-27 /tmp/.git is this shape), so the display
+            # name must not stop there either.
+            if os.path.isfile(os.path.join(pointer, "HEAD")):
+                real = os.path.realpath(pointer)
+                return real, real
         if os.path.isfile(pointer):
             try:
                 with open(pointer, encoding="utf-8") as fh:
@@ -397,8 +401,11 @@ def _observe_display_git(cwd, fd):
         while True:
             try:
                 os.stat(directory)
-                os.lstat(os.path.join(directory, ".git"))
-                return fields
+                pointer = os.path.join(directory, ".git")
+                info = os.lstat(pointer)
+                if not (stat.S_ISDIR(info.st_mode)
+                        and not os.path.isfile(os.path.join(pointer, "HEAD"))):
+                    return fields
             except FileNotFoundError:
                 # A missing cwd itself is inaccessible, not an empty directory.
                 try:

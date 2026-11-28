@@ -427,12 +427,13 @@ Codex must not consume these Claude-native files as native configuration:
 | Claude-native surface | Codex status |
 |---|---|
 | `adapters/claude/settings.json` | Not consumable; Codex needs wrapper/preflight equivalents |
-| `adapters/claude/commands/` | Not consumable; command-like harness entries use Codex-native Skills |
 | `skills/*/SKILL.md` | Compatibility reference only; Codex should start from `capabilities/README.md` |
 | `adapters/claude/statusline.sh` | Not consumable; input schema is Claude statusline JSON |
 | `adapters/claude/CLAUDE.md` | Reference only; not bootstrap |
 | `adapters/claude/agents/*.md` | Reference only; Codex custom agents are generated from `roles/README.md` |
 | `roles/units/*/*` | Portable source fragments; Codex consumes generated `adapters/codex/modes/*/*.md` guides plus `mode-info` metadata |
+
+Claude command files are not consumable; command-like harness entries use Codex-native Skills.
 
 ## Status Surface Boundary
 

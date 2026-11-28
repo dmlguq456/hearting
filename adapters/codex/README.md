@@ -506,7 +506,6 @@ Claude Code-specific files remain valid as implementation references, not as Cod
 
 - `CLAUDE.md` contains Claude Code routing and response rules.
 - `adapters/claude/settings.json` registers Claude Code hooks and permissions.
-- `adapters/claude/commands/` defines Claude Code slash commands.
 - `skills/*/SKILL.md` is still Claude Skill format; start from `capabilities/README.md` for portable meaning.
 - `adapters/claude/statusline.sh` targets Claude Code's statusline contract.
 

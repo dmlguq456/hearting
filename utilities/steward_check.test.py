@@ -1002,6 +1002,7 @@ class StewardCheckOwnTargetsTest(CheckBase):
         self.steward = steward
         repo = self.tmp / "repo"
         (repo / ".git").mkdir(parents=True)
+        (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         self.cwd = str(repo)
 
     def marker(self, sid, targets):
@@ -1548,6 +1549,7 @@ class _NativeStewardWorld(CheckBase):
         root = self.tmp / name
         repo = root / "repo"
         (repo / ".git").mkdir(parents=True)
+        (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         ledger, claude, bindir = root / "ledger", root / "claude", root / "bin"
         bindir.mkdir()
         (root / "jobs.log").write_text("")
@@ -1992,6 +1994,7 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         store, repo = self.tmp / "mem", self.tmp / project
         store.mkdir()
         (repo / ".git").mkdir(parents=True)
+        (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         con = sqlite3.connect(store / "memory.db")
         con.execute("CREATE TABLE records(id TEXT, canonical_id TEXT, scope TEXT, cwd_origin TEXT,"
                     " type TEXT, tags TEXT, links TEXT, artifact_refs TEXT, headline TEXT,"

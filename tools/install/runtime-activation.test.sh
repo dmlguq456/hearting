@@ -58,7 +58,7 @@ make_fixture() {
     "$root/adapters/codex/plugins/hearting-codex/.codex-plugin" \
     "$root/adapters/codex/plugins/hearting-codex/skills/demo" \
     "$root/adapters/claude/agent-modes/dev" "$root/adapters/claude/skills/demo" \
-    "$root/adapters/claude/agents" "$root/adapters/claude/commands" \
+    "$root/adapters/claude/agents" \
     "$root/adapters/claude/hooks" "$root/adapters/claude/bin" \
     "$root/adapters/claude/config" \
     "$root/adapters/claude/tools/memory" "$root/adapters/claude/utilities" \
@@ -97,7 +97,6 @@ make_fixture() {
   printf '%s\n' '---' 'name: demo' 'description: demo' '---' '# demo claude' \
     > "$root/adapters/claude/skills/demo/SKILL.md"
   printf '%s\n' '# demo agent' > "$root/adapters/claude/agents/memory-scout.md"
-  printf '%s\n' '# demo command' > "$root/adapters/claude/commands/demo.md"
   printf '%s\n' '#!/bin/sh' 'exit 0' > "$root/adapters/claude/hooks/demo.sh"
   chmod +x "$root/adapters/claude/hooks/demo.sh"
   printf '%s\n' '#!/bin/sh' 'exit 0' > "$root/adapters/claude/bin/preflight.sh"
