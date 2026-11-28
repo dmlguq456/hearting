@@ -1010,9 +1010,6 @@ def _linked_entries(
         )
         entries.extend(_native_agent_entries(runtime, source_root, home)[0])
         entries.extend(
-            _children(source_root / "adapters/claude/commands", home / "commands", "skill", "*.md")
-        )
-        entries.extend(
             _children(source_root / "adapters/claude/hooks", home / "hooks", "hook_config",
                       exclude={"herdr-agent-state.sh"})
         )
