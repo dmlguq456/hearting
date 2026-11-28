@@ -728,6 +728,34 @@ class DropOptionalCellTests(unittest.TestCase):
             self.assertEqual(self.cli("validate", path).stderr, f"dispatch-defaults: invalid config {path}: "
                              "allocation.owner_order requires schema_version 3 or 4\n")
 
+    def test_a_deeply_nested_wrong_cell_is_dropped_without_copying_it(self):
+        # 2026-11-29 review: `deepcopy` of the whole file recursed into the very branch to drop.
+        def nested(indent, depth):
+            lines = [f"{' ' * (indent + 2 * i)}k:" for i in range(depth)]
+            return "\n".join(lines + [f"{' ' * (indent + 2 * depth)}k: 0"]) + "\n"
+        owner = "  usage_headroom_exponent: 2\n  owner_order:\n" + nested(4, 499)
+        config, ignored, _ = self.load(owner)
+        self.assertNotIn("owner_order", config["allocation"])
+        self.assertEqual(config["allocation"]["usage_headroom_exponent"], 2)
+        self.assertEqual(ignored, ["allocation.owner_order ignored: "
+                                   "allocation.owner_order must be a list of distinct known harnesses"])
+        # A deep value under one field-row cell goes alone; its sibling cell and rows stay.
+        row = ("  harness_weights:\n    codex: 0.5\n    design:\n      claude:\n" + nested(8, 499)
+               + "      codex: 0.4\n")
+        config, ignored, _ = self.load(row)
+        self.assertEqual(config["allocation"]["harness_weights"], {"codex": 0.5, "design": {"codex": 0.4}})
+        self.assertEqual(len(ignored), 1)
+        with tempfile.TemporaryDirectory() as td:
+            path = self.write_policy(td, owner)
+            result = self.cli("validate", path)
+            self.assertEqual(result.returncode, 0, result.stderr[-300:])
+            self.assertIn("warning=allocation.owner_order ignored: ", result.stdout)
+            # A structural error with the same depth still fails the file, as before.
+            path = self.write_policy(td, "  mystery:\n" + nested(4, 499))
+            result = self.cli("validate", path)
+            self.assertEqual(result.returncode, 65, result.stderr[-300:])
+            self.assertIn("unknown allocation key: 'mystery'", result.stderr)
+
     def test_each_dropped_cell_reads_as_its_default_and_the_allocation_runs(self):
         wrong = {
             "usage_gate_used_percent": ("true", "an integer from 0 to 100"),   # a boolean is not an integer

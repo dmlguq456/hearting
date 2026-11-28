@@ -407,16 +407,14 @@ def _caller_harness(env):
         raise OwnerError(exc.reason) from exc
 
 
-def _load_defaults(ignored=None):
-    """The live policy; `ignored` (a list) receives the dropped optional cells' warnings."""
+def _load_defaults():
+    """The live policy and the dropped optional cells' warnings: `(config, ignored)`."""
     config_path = _defaults.default_config_path()
     try:
-        config, cells, _warnings = _defaults.load_with_ignored(config_path, _defaults.default_topology_path())
+        config, ignored, _warnings = _defaults.load_with_ignored(config_path, _defaults.default_topology_path())
     except (OSError, ValueError, _defaults.DefaultsConfigError) as exc:
         raise OwnerError(f"defaults-invalid:{exc}") from exc
-    if ignored is not None:
-        ignored.extend(cells)
-    return config
+    return config, ignored
 
 
 def _parse(argv):
@@ -911,8 +909,7 @@ def main(argv):
                                   route_node=values.get("--route-node"))
             if route_evidence else None
         )
-        defaults_ignored = []
-        config = _load_defaults(defaults_ignored)
+        config, defaults_ignored = _load_defaults()
         enabled = _defaults.current_enabled_harnesses(config)
         config_version = config.get("schema_version")
         if sealed_context and isinstance(sealed_context.get("policy"), dict):

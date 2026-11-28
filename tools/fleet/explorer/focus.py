@@ -1145,11 +1145,12 @@ def _field_view(module, policy, profile_map=None, model_config=None):
 
 
 def _field_overrides(policy):
-    """Field names the user's ``allocation.harness_weights`` overrides (blocks or one number)."""
+    """Field names the user's ``allocation.harness_weights`` overrides (a number or a block with
+    a cell left): a row whose cells were all dropped, or an empty mapping, applies nothing."""
     weights = (policy.get("allocation") or {}).get("harness_weights")
     if not isinstance(weights, dict):
         return []
-    return [name for name in weights if name not in ("claude", "codex", "opencode")]
+    return [name for name, value in weights.items() if value and name not in ("claude", "codex", "opencode")]
 
 
 _ALLOCATION_OPTIONAL = ("usage_gate_used_percent", "depth_affinity", "depth_affinity_weight",

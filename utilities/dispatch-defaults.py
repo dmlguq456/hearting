@@ -855,6 +855,10 @@ def normalize_policy(config):
 def _drop_optional_cells(config, capmap, topology_path):
     """Return `(config, ignored)` for a parsed file, or raise `DefaultsConfigError`.
 
+    `config` is the caller's just-parsed, unshared object: cells are removed from
+    it in place, so no nested value is copied (a deep wrong cell must not fail
+    the read). A caller that reuses the original must pass its own copy.
+
     When every error names optional allocation cells (`_validate`'s `cells`),
     exactly those cells are removed: each reads as its default and a sibling
     entry of the same mapping stays. `ignored` has one `<cell> ignored: <error>`
@@ -867,7 +871,6 @@ def _drop_optional_cells(config, capmap, topology_path):
     while errors:
         if any(not cells.get(index) for index in range(len(errors))):
             raise DefaultsConfigError("; ".join(errors))
-        config = copy.deepcopy(config)
         removed = False
         for index, message in enumerate(errors):
             for path in cells[index]:

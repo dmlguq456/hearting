@@ -291,6 +291,25 @@ class FieldRows(_Isolated):
         self.assertIn("your rows: design, docs · read only, edit the file to change",
                       next(row for row in rows if "read only" in row))
 
+    def test_a_row_with_no_applied_cell_is_not_listed_as_yours(self):
+        shipped = self.original
+
+        def read_only_line(rows):
+            self.original = shipped                    # `policy` rewrites its own base each call
+            self.policy(rows)
+            return next(row.strip() for row in self.screen(opened=True)[1] if "read only" in row), \
+                focus.read_model_config()["allocation"]["field_overrides"]
+        # Both cells wrong (`design: {}` once dropped): the table shows the registry row, not yours.
+        line, overrides = read_only_line("    design:\n      opencdoe: 0.7\n      codex: 1.2\n    docs: 0.5\n")
+        self.assertEqual((overrides, line.startswith("your rows: docs · ")), (["docs"], True), line)
+        # One wrong cell beside a valid one: the row stays yours, with the valid cell applied.
+        line, overrides = read_only_line("    design:\n      opencdoe: 0.7\n      claude: 0.7\n")
+        self.assertEqual((overrides, line.startswith("your rows: design · ")), (["design"], True), line)
+        # An empty mapping written in the file applies nothing either (it was listed before).
+        for empty in ("    design: {}\n", "    design:\n"):
+            line, overrides = read_only_line(empty)
+            self.assertEqual((overrides, line), ([], "read only, edit the file to change"))
+
     def test_saving_another_value_keeps_the_field_blocks_comments_and_order(self):
         self.policy(USER_ROWS)
         runtime = ExplorerRuntime()

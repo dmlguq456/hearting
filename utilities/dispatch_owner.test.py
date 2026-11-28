@@ -361,7 +361,7 @@ class FrameAlternativeSelectionTest(unittest.TestCase):
                      mock.patch.object(OWNER, "_sealed_owner_context", return_value={
                          "harnesses": {"claude", "codex"}, "policy": None,
                          "allocation": allocation}), \
-                     mock.patch.object(OWNER, "_load_defaults", return_value={"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}), \
+                     mock.patch.object(OWNER, "_load_defaults", return_value=({"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}, [])), \
                      mock.patch.object(OWNER._defaults, "query_profile_policy", return_value=policy), \
                      mock.patch.object(OWNER, "_usage", return_value={
                          "claude": "ok", "codex": "ok", "opencode": "ok"}), \
@@ -417,7 +417,7 @@ class FrameAlternativeSelectionTest(unittest.TestCase):
                  mock.patch.object(OWNER, "_authoritative_jobs", return_value=str(jobs)), \
                  mock.patch.object(OWNER, "_sealed_owner_context", return_value={
                      "harnesses": {"claude"}, "policy": None, "allocation": allocation}), \
-                 mock.patch.object(OWNER, "_load_defaults", return_value={"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}), \
+                 mock.patch.object(OWNER, "_load_defaults", return_value=({"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}, [])), \
                  mock.patch.object(OWNER._defaults, "query_profile_policy", return_value=policy), \
                  mock.patch.object(OWNER, "_usage", return_value={"claude": "ok"}), \
                  mock.patch.object(OWNER._allocation, "attempt_counts", return_value={"claude": 0}), \
@@ -475,7 +475,7 @@ class FrameAlternativeSelectionTest(unittest.TestCase):
                      mock.patch.object(OWNER, "_authoritative_jobs", return_value=str(jobs)), \
                      mock.patch.object(OWNER, "_sealed_owner_context", return_value={
                          "harnesses": {"claude", "codex"}, "policy": None, "allocation": allocation}), \
-                     mock.patch.object(OWNER, "_load_defaults", return_value={"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}), \
+                     mock.patch.object(OWNER, "_load_defaults", return_value=({"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}, [])), \
                      mock.patch.object(OWNER._defaults, "query_profile_policy", return_value=policy), \
                      mock.patch.object(OWNER, "_usage", return_value={
                          "claude": "limited(usage-gate)", "codex": "ok", "opencode": "ok"}), \
@@ -555,7 +555,7 @@ class FrameTopDeclarationTest(unittest.TestCase):
                  mock.patch.object(OWNER, "_authoritative_jobs", return_value=str(jobs)), \
                  mock.patch.object(OWNER, "_sealed_owner_context", return_value={
                      "harnesses": set(self.HARNESSES), "policy": None, "allocation": allocation}), \
-                 mock.patch.object(OWNER, "_load_defaults", return_value={"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}), \
+                 mock.patch.object(OWNER, "_load_defaults", return_value=({"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}, [])), \
                  mock.patch.object(OWNER._defaults, "query_profile_policy", return_value=policy), \
                  mock.patch.object(OWNER, "_usage", return_value={h: "ok" for h in self.HARNESSES}), \
                  mock.patch.object(OWNER._allocation, "attempt_counts", return_value={h: 0 for h in self.HARNESSES}), \
@@ -2129,8 +2129,8 @@ class FrameModelRoleHandoffTest(unittest.TestCase):
                                           route_node="unit", registry_digest="sha256:test",
                                           write_scope=str(Path(path).parent), completion_gate="test")
                 harnesses = ("claude", "codex", "opencode")
-                with mock.patch.object(OWNER, "_load_defaults", return_value={
-                         "schema_version": 3, "harnesses": {"enabled": list(harnesses)}}), \
+                with mock.patch.object(OWNER, "_load_defaults", return_value=({
+                         "schema_version": 3, "harnesses": {"enabled": list(harnesses)}}, [])), \
                      mock.patch.object(OWNER._defaults, "query_profile_policy", return_value={
                          "primary": list(harnesses), "relief": [], "last_resort": [], "promote_relief_below": 0}), \
                      mock.patch.object(OWNER, "_usage", return_value={h: "ok" for h in harnesses}), \
@@ -2976,8 +2976,8 @@ class FrameAssignmentIncidentTest(unittest.TestCase):
         scores = scores or {h: 80.0 for h in self.HARNESSES}
         states = states or {h: "ok" for h in self.HARNESSES}
         out = io.StringIO()
-        with mock.patch.object(OWNER, "_load_defaults", return_value={
-                 "schema_version": 3, "harnesses": {"enabled": list(self.HARNESSES)}}), \
+        with mock.patch.object(OWNER, "_load_defaults", return_value=({
+                 "schema_version": 3, "harnesses": {"enabled": list(self.HARNESSES)}}, [])), \
              mock.patch.object(OWNER, "_usage", return_value=states), \
              mock.patch.object(OWNER._allocation, "attempt_counts", return_value={h: 0 for h in self.HARNESSES}), \
              mock.patch.object(OWNER._capacity, "capacity_report", return_value={
