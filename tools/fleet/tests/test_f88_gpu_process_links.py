@@ -360,6 +360,7 @@ class GpuProcessAndResourceRenderTest(unittest.TestCase):
             pane = "w1:pFixture"
             repository = Path(tmp) / "project"
             (repository / ".git").mkdir(parents=True)
+            (repository / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
             seat = session_tidy._pane_seat_of(pane)
             for harness in ("claude", "codex", "opencode"):
                 with self.subTest(harness=harness):

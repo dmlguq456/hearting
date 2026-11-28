@@ -312,8 +312,7 @@ They are covered by `python3 tools/generate.py --check`.
 
 Expose them to OpenCode by symlinking each generated `*.md` file into
 `$HOME/.config/opencode/command/` or a project `.opencode/command/` directory,
-using `opencode_setting/opencode-commands` as the projection source. Do not
-expose `adapters/claude/commands/` as OpenCode-native commands.
+using `opencode_setting/opencode-commands` as the projection source.
 
 ## Native Guard Plugin Projection
 
@@ -434,7 +433,6 @@ OpenCode bootstrap files:
 
 - `CLAUDE.md` contains Claude Code routing and response rules.
 - `adapters/claude/settings.json` registers Claude Code hooks and permissions.
-- `adapters/claude/commands/` defines Claude Code slash commands.
 - `skills/*/SKILL.md` is still Claude Skill format; start from
   `capabilities/README.md` for portable meaning. OpenCode auto-loads
   `~/.claude/skills/` as a compat convenience, but the adapter must not depend
