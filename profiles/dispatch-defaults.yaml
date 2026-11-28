@@ -19,8 +19,8 @@
 #       relief: [<lower-band relief candidates>]
 #       last_resort: [<last-resort candidates>]
 #       promote_relief_below: <0..100 headroom percent>
-#   allocation:
-#     strategy: balanced
+#   allocation:                        # a wrong optional key (all but strategy/window)
+#     strategy: balanced               # is ignored with a warning and reads as its default
 #     window: 30                       # last exact registered attempts
 #     usage_gate_used_percent: 85
 #     depth_affinity:                  # block mapping; `depth_affinity: {}` clears it

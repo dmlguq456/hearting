@@ -133,6 +133,38 @@ class AllocationEditor(_Isolated):
         self.assertEqual(self.path.read_bytes(), self.original)
 
 
+class DroppedCell(_Isolated):
+    """A wrong optional cell reads as its default; MODELS names it where the section's note sits."""
+
+    def test_the_dropped_cell_is_named_in_red_above_the_note_and_its_siblings_stay(self):
+        text = self.original.decode()
+        text = text.replace("  depth_affinity_weight: 0.85\n", "  depth_affinity_weight: 1.2\n", 1)
+        text = text.replace("  harness_weights:\n", "  harness_weights:\n    design:\n      claude: 0.7\n"
+                            "      opencdoe: 0.9\n", 1)
+        self.assertNotEqual(text, self.original.decode())
+        self.path.write_text(text)
+        allocation = focus.read_model_config()["allocation"]
+        self.assertEqual(allocation["ignored"], [
+            "allocation.depth_affinity_weight ignored: allocation.depth_affinity_weight must be a number from 0.0 to 1.0",
+            "allocation.harness_weights.design.opencdoe ignored: "
+            "allocation.harness_weights.design names an unknown harness: 'opencdoe'"])
+        self.assertEqual(allocation["values"]["depth_affinity_weight"], 0.5)
+        self.assertEqual(allocation["values"]["depth_affinity"], {"owner": "claude", "worker": "codex"})
+        self.assertIn("design", allocation["field_overrides"])
+        values = load_fixture(FIXTURES / "view_model.json").to_mapping()
+        values["models"] = dict(values["models"], allocation=allocation)
+        frame = draw(ExplorerViewModel.from_mapping(values), NavState(view="MODELS", title="MODELS"), 200, 90, beat=1)
+        rows = frame.text_rows()
+        y, x = next((index, row.find("allocation.depth_affinity_weight ignored"))
+                    for index, row in enumerate(rows) if "allocation.depth_affinity_weight ignored" in row)
+        self.assertEqual(frame.cells[y][x][1], "g_blocked")
+        self.assertIn("allocation.harness_weights.design.opencdoe ignored", rows[y + 1])
+        self.assertIn("new dispatch decisions only", rows[y + 2])
+        # A valid file draws no such line.
+        self.path.write_bytes(self.original)
+        self.assertNotIn("ignored", focus.read_model_config()["allocation"])
+
+
 USER_ROWS = """    claude: 0.5
     # kept comment
     design:

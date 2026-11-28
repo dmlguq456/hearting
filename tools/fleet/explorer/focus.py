@@ -1284,7 +1284,8 @@ def read_model_config(refresh=True):
         spec = importlib.util.spec_from_file_location("fleet_dispatch_defaults", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        policy, _warnings = module.load_validated(module.default_config_path(), module.default_topology_path())
+        policy, ignored, _warnings = module.load_with_ignored(module.default_config_path(),
+                                                             module.default_topology_path())
         for profile, bands in (policy.get("profiles") or {}).items():
             note = ""
             if bands.get("relief"):
@@ -1299,6 +1300,8 @@ def read_model_config(refresh=True):
             field_view = None          # an unreadable field table leaves only its own line out
         allocation = {"fields": _allocation_fields(policy, field_view),
                       "note": "new dispatch decisions only · running and sealed routes keep their choice"}
+        if ignored:                    # a wrong optional cell reads as its default: say which one
+            allocation["ignored"] = list(ignored)
         if field_view:
             allocation["field_view"] = field_view
         allocation["field_overrides"] = _field_overrides(policy)

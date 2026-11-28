@@ -986,6 +986,33 @@ class DispatchOwnerTests(unittest.TestCase):
         self.assertIn("adapter=opencode", result.stdout)
         self.assertIn("quality_band=last_resort", result.stdout)
 
+    def test_a_dropped_allocation_cell_reads_as_its_default_and_the_receipt_names_it(self):
+        # PR #1937 review R5: an unsealed owner read `[codxe, claude]` as no
+        # preference with no warning. The cell alone is dropped (a healthy
+        # sibling still steers the choice) and the receipt says which one.
+        path = self.balanced_quality_config()
+        text = path.read_text(encoding="utf-8")
+        gate = "  usage_gate_used_percent: 90\n"
+
+        def run(extra):
+            path.write_text(text.replace(gate, gate + extra), encoding="utf-8")
+            result = self.run_owner(config=path, model_profile="deep")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = result.stdout.splitlines()
+            adapter = next(line.split("=", 1)[1] for line in lines if line.startswith("adapter="))
+            return adapter, [line for line in lines if line.startswith("warning=")], lines
+
+        self.assertEqual(run("  owner_order: [codex, claude]\n")[:2], ("codex", []))
+        adapter, warnings, _lines = run("  owner_order: [codxe, claude]\n")
+        self.assertEqual(adapter, "claude")
+        self.assertEqual(warnings, ["warning=dispatch-defaults:allocation.owner_order ignored: "
+                                    "allocation.owner_order must be a list of distinct known harnesses"])
+        adapter, warnings, lines = run("  owner_order: [codex, claude]\n  depth_affinity_weight: 1.2\n")
+        self.assertEqual(adapter, "codex")
+        self.assertIn("depth_affinity_weight=0.5", lines)
+        self.assertEqual(warnings, ["warning=dispatch-defaults:allocation.depth_affinity_weight ignored: "
+                                    "allocation.depth_affinity_weight must be a number from 0.0 to 1.0"])
+
     def test_explicit_target_still_beats_the_usage_gate(self):
         result = self.run_owner(
             "claude", ("--adapter", "codex"),
@@ -2620,6 +2647,26 @@ class RouteOwnerPinTest(unittest.TestCase):
         path.write_text(json.dumps(doc))
         got = self._launch(path, None, scores=scores)
         self.assertEqual((got.rc, got.wrapper), (0, "codex"), got.out)
+
+    def test_a_sealed_allocation_still_wins_over_a_live_file_with_a_dropped_cell(self):
+        # The live file's wrong `owner_order` is dropped on read (it used to stop
+        # the owner with `defaults-invalid`); the route's sealed order still decides.
+        scores = {"claude": 80, "opencode": 80, "codex": 90}
+        path = self._route(sealed=("claude", "codex", "opencode"))
+        doc = json.loads(path.read_text())
+        doc["dispatch_allocation"]["owner_order"] = ["claude", "opencode", "codex"]
+        doc["owner_harness_policy"].update(primary=["claude", "opencode", "codex"], relief=[])
+        path.write_text(json.dumps(doc))
+        live = path.parent / "dispatch-defaults.yaml"
+        live.write_text((ROOT / "profiles" / "dispatch-defaults.yaml").read_text(encoding="utf-8").replace(
+            "\n  window: 30\n", "\n  window: 30\n  owner_order: [codxe, claude]\n", 1), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"DISPATCH_DEFAULTS_CONFIG": str(live)}):
+            got = self._launch(path, None, scores=scores)
+        self.assertEqual((got.rc, got.wrapper), (0, "claude"), got.out)
+        lines = got.out.splitlines()
+        self.assertIn("owner_order=claude,opencode,codex", lines)
+        self.assertIn("warning=dispatch-defaults:allocation.owner_order ignored: "
+                      "allocation.owner_order must be a list of distinct known harnesses", lines)
 
     def test_owner_pin_beats_an_explicit_adapter_and_records_it(self):
         # claude's headroom is 3 here: an automatic choice would have been codex

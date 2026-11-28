@@ -119,6 +119,7 @@ class DispatchDefaultsV3Tests(unittest.TestCase):
             ("harness_weights", "opencode: 0.3", "block mapping"),
             ("depth_affinity_weight", True, "depth_affinity_weight"),
             ("usage_headroom_exponent", True, "usage_headroom_exponent"),
+            ("usage_gate_used_percent", True, "usage_gate_used_percent"),
         ]
         for key, value, fragment in cases:
             config = self.config(); config["harnesses"]["enabled"] = ["claude", "codex"]
@@ -167,7 +168,8 @@ class DispatchDefaultsV3Tests(unittest.TestCase):
     def test_an_empty_mapping_in_a_scalar_cell_is_named_not_a_traceback(self):
         # `{}` reads as a mapping; a scalar or required cell holding one must
         # fail with the cell's existing error (exit 65), like the string "{}"
-        # did before, not with a TypeError from a set lookup.
+        # did before, not with a TypeError from a set lookup. (An optional
+        # allocation cell holding one is dropped instead: DropOptionalCellTests.)
         cases = [
             (lambda text: text.replace("schema_version: 3\n", "schema_version: {}\n"),
              "schema_version must be an integer, got {}"),
@@ -175,8 +177,6 @@ class DispatchDefaultsV3Tests(unittest.TestCase):
              "allocation.strategy must be one of"),
             (lambda text: text.replace("capabilities:\n", "capabilities:\n  autopilot-code:\n    frame: {}\n"),
              "invalid affinity value for autopilot-code.frame: {}"),
-            (lambda text: text.replace("  window: 30\n", "  window: 30\n  depth_affinity:\n    owner: {}\n"),
-             "allocation.depth_affinity values must name known harnesses"),
         ]
         capmap = D.load_topology_capabilities(D.default_topology_path())
         with tempfile.TemporaryDirectory() as td:
@@ -229,20 +229,6 @@ class DispatchDefaultsV3Tests(unittest.TestCase):
             result = self.validate_cli(path)
             self.assertEqual(result.returncode, 65, result.stdout + result.stderr)
             self.assertIn("is indented under an empty `{}` mapping", result.stderr)
-
-    def test_a_wrong_optional_allocation_key_still_fails_the_whole_file(self):
-        # The `{}` read changes nothing else: a wrong optional allocation value
-        # still fails the file and names every error, as on main.
-        with tempfile.TemporaryDirectory() as td:
-            path = self.write_policy(
-                td, "  depth_affinity_weight: 1.2\n  depth_affinity:\n    owner: claude\n    worker: gemini\n")
-            with self.assertRaises(D.DefaultsConfigError) as caught:
-                D.load_validated(str(path), D.default_topology_path())
-            self.assertIn("allocation.depth_affinity values must name known harnesses", str(caught.exception))
-            self.assertIn("allocation.depth_affinity_weight must be a number from 0.0 to 1.0", str(caught.exception))
-            result = self.validate_cli(path)
-            self.assertEqual(result.returncode, 65, result.stdout + result.stderr)
-            self.assertNotIn("ignored", result.stdout + result.stderr)
 
     def test_a_harness_left_out_of_a_profile_is_normal_not_a_finding(self):
         # "This profile does not use that harness" (for example OpenCode absent
@@ -612,8 +598,13 @@ class DispatchDefaultsV3Tests(unittest.TestCase):
                            "    painting: 0.5\ncapabilities:\n", encoding="utf-8")
             loaded, _warnings = D.load_validated(str(cfg), str(path))
             self.assertEqual(loaded["allocation"]["harness_weights"], {"painting": 0.5})
-            with self.assertRaises(D.DefaultsConfigError):
-                D.load_validated(str(cfg), D.default_topology_path())
+            # Under a registry without that field the entry is a wrong optional
+            # cell: the strict check names it and a read drops that entry alone.
+            self.assertTrue(any("unknown harness or field" in e for e in D.validate(config, capmap)))
+            loaded, warnings = D.load_validated(str(cfg), D.default_topology_path())
+            self.assertNotIn("harness_weights", loaded["allocation"])
+            self.assertEqual(warnings[0], "allocation.harness_weights.painting ignored: "
+                                          "allocation.harness_weights names an unknown harness or field: 'painting'")
 
     def test_only_the_balanced_strategy_reads_a_field_row(self):
         for strategy in ("capacity-aware", "least-recent-attempts"):
@@ -652,6 +643,115 @@ class DispatchDefaultsV3Tests(unittest.TestCase):
         by_profile = {name: D.query_profile_policy(config, name) for name in ("deep", "balanced-deep", "light")}
         self.assertEqual(QP.quality_peer_families(by_profile), frozenset({"claude"}))
         self.assertIsNone(QP.quality_peer_families(None))
+
+
+class DropOptionalCellTests(unittest.TestCase):
+    """A wrong optional allocation cell is dropped alone on read; anything else fails the file.
+
+    PR #1937's review (R3-R5): dropping by comparing error strings removed
+    healthy sibling entries, turned a schema mismatch into `ignored`, and the
+    owner and Fleet lost the warning. The validator now names each cell."""
+
+    write_policy = DispatchDefaultsV3Tests.write_policy
+    TABLE = json.loads(Path(D.default_topology_path()).read_text(encoding="utf-8"))["field_harness_weights"]
+
+    def load(self, allocation_lines):
+        with tempfile.TemporaryDirectory() as td:
+            return D.load_with_ignored(str(self.write_policy(td, allocation_lines)), D.default_topology_path())
+
+    @staticmethod
+    def cli(op, path):
+        return subprocess.run([sys.executable, str(MODULE), op, "--config", str(path)],
+                              text=True, capture_output=True)
+
+    def test_the_same_error_twice_drops_each_named_entry_and_keeps_its_sibling(self):
+        keys = "allocation.depth_affinity keys must be a subset of owner and worker"
+        config, ignored, _ = self.load("  depth_affinity:\n    owner: claude\n    owne: codex\n    workre: opencode\n")
+        self.assertEqual(config["allocation"]["depth_affinity"], {"owner": "claude"})
+        self.assertEqual(ignored, [f"allocation.depth_affinity.owne ignored: {keys}",
+                                   f"allocation.depth_affinity.workre ignored: {keys}"])
+        # A wrong value behind a wrong key is reached once the key is gone.
+        config, ignored, _ = self.load("  depth_affinity:\n    owner: claude\n    worker: unknown\n    workre: opencode\n")
+        self.assertEqual(config["allocation"]["depth_affinity"], {"owner": "claude"})
+        self.assertEqual(ignored, [f"allocation.depth_affinity.workre ignored: {keys}",
+                                   "allocation.depth_affinity.worker ignored: "
+                                   "allocation.depth_affinity values must name known harnesses"])
+
+    def test_two_different_errors_drop_their_own_cells_and_nothing_else(self):
+        config, ignored, warnings = self.load(
+            "  depth_affinity_weight: 1.2\n  usage_headroom_exponent: 2\n"
+            "  harness_weights:\n    codex: 0.5\n    codxe: 0.4\n")
+        allocation = D.query_allocation(config)
+        self.assertEqual(allocation["depth_affinity_weight"], 0.5)        # the dropped cell's default
+        self.assertEqual(allocation["usage_headroom_exponent"], 2)        # a healthy sibling key
+        self.assertEqual(allocation["harness_weights"], {"codex": 0.5})   # a healthy sibling entry
+        self.assertEqual(ignored, [
+            "allocation.depth_affinity_weight ignored: allocation.depth_affinity_weight must be a number from 0.0 to 1.0",
+            "allocation.harness_weights.codxe ignored: allocation.harness_weights names an unknown harness or field: 'codxe'",
+        ])
+        self.assertFalse(any("ignored:" in warning for warning in warnings))
+
+    def test_a_typo_inside_a_field_row_keeps_the_row_and_its_other_cells(self):
+        config, ignored, _ = self.load(
+            "  depth_affinity:\n    owner: claude\n"
+            "  harness_weights:\n    design:\n      claude: 0.1\n      opencdoe: 0.7\n")
+        self.assertEqual(config["allocation"]["harness_weights"], {"design": {"claude": 0.1}})
+        self.assertEqual(config["allocation"]["depth_affinity"], {"owner": "claude"})
+        row, overridden = D.field_weight_row(config, "design", self.TABLE)
+        self.assertEqual((row["claude"], overridden), (0.1, ("claude",)))
+        self.assertEqual(ignored, ["allocation.harness_weights.design.opencdoe ignored: "
+                                   "allocation.harness_weights.design names an unknown harness: 'opencdoe'"])
+
+    def test_a_schema_mismatch_a_required_key_and_other_cells_still_fail_the_file(self):
+        capmap = D.load_topology_capabilities(D.default_topology_path())
+        v2 = ("schema_version: 2\ndepth1_owner: [claude, codex]\nopencode:\n  relief_only: false\n"
+              "allocation:\n  strategy: least-recent-attempts\n  window: 30\n  owner_order: [codex]\ncapabilities:\n")
+        with tempfile.TemporaryDirectory() as td:
+            valid = self.write_policy(td, "  depth_affinity_weight: 1.2\n").read_text(encoding="utf-8")
+            cases = [
+                v2,                                                       # a schema mismatch alone
+                v2.replace("[codex]", "[codxe]"),                         # ... beside a droppable error
+                valid.replace("  window: 30\n", "  window: 2\n"),        # a required key beside one
+                valid.replace("  window: 30\n", "  window: 30\n  mystery: 1\n"),  # a cell outside the six
+            ]
+            path = Path(td) / "policy.yaml"
+            for text in cases:
+                path.write_text(text, encoding="utf-8")
+                errors = D.validate(D.parse_yaml_subset(text), capmap)
+                with self.assertRaises(D.DefaultsConfigError) as caught:
+                    D.load_validated(str(path), D.default_topology_path())
+                self.assertEqual(str(caught.exception), "; ".join(errors))
+                result = self.cli("validate", path)
+                self.assertEqual(result.returncode, 65, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, f"dispatch-defaults: invalid config {path}: {'; '.join(errors)}\n")
+            path.write_text(v2, encoding="utf-8")
+            self.assertEqual(self.cli("validate", path).stderr, f"dispatch-defaults: invalid config {path}: "
+                             "allocation.owner_order requires schema_version 3 or 4\n")
+
+    def test_each_dropped_cell_reads_as_its_default_and_the_allocation_runs(self):
+        wrong = {
+            "usage_gate_used_percent": ("true", "an integer from 0 to 100"),   # a boolean is not an integer
+            "depth_affinity": ("codex", "keys must be a subset"),
+            "depth_affinity_weight": ("{}", "a number from 0.0 to 1.0"),
+            "usage_headroom_exponent": ("0", "an integer from 1 to 4"),
+            "harness_weights": ("opencode: 0.3", "a block mapping"),
+            "owner_order": ("123", "a list of distinct known harnesses"),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            expected = self.cli("allocation", self.write_policy(td, ""))
+            self.assertEqual((expected.returncode, expected.stderr), (0, ""))
+            for key, (value, fragment) in wrong.items():
+                with self.subTest(key=key):
+                    path = self.write_policy(td, f"  {key}: {value}\n")
+                    # The settings editor reads a file before validating it.
+                    self.assertNotIn("owner_order", D.query_allocation(D.parse_yaml_subset(path.read_text())))
+                    result = self.cli("allocation", path)
+                    self.assertEqual((result.returncode, result.stdout), (0, expected.stdout))
+                    self.assertRegex(result.stderr, rf"^dispatch-defaults: warning=allocation\.{key} ignored: ")
+                    validate = self.cli("validate", path)
+                    self.assertEqual(validate.returncode, 0, validate.stderr)
+                    self.assertTrue(any(line.startswith(f"warning=allocation.{key} ignored: ") and fragment in line
+                                        for line in validate.stdout.splitlines()), validate.stdout)
 
 
 class DispatchDefaultsV4Tests(unittest.TestCase):

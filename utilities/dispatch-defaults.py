@@ -343,9 +343,21 @@ def validate(config, capmap, topology_path=None):
     """Return a list of error strings; empty list means valid.
 
     `topology_path` is the registry the field names come from (default: the installed one)."""
-    errors = []
+    return _validate(config, capmap, topology_path)[0]
+
+
+def _validate(config, capmap, topology_path=None):
+    """`(errors, cells)`: `validate`'s error strings, and for each error index
+    that is about optional allocation cells, the paths (key tuples) of exactly
+    those cells. An error with no entry in `cells` names no droppable cell."""
+    errors, cells = [], {}
+
+    def optional(message, *paths):
+        cells[len(errors)] = paths
+        errors.append(message)
+
     if not isinstance(config, dict):
-        return ["config root must be a mapping"]
+        return ["config root must be a mapping"], cells
 
     unknown_top = sorted(set(config) - TOP_LEVEL_KEYS - {USER_RULES_DOTTED})
     for key in unknown_top:
@@ -487,52 +499,70 @@ def validate(config, capmap, topology_path=None):
             window = allocation.get("window")
             if not isinstance(window, int) or not 3 <= window <= 300:
                 errors.append("allocation.window must be an integer from 3 to 300")
+            # The six optional cells below each name the exact cell they reject
+            # (`optional`), so a reader can drop that cell alone (`_drop_optional_cells`).
             gate = allocation.get("usage_gate_used_percent", DEFAULT_USAGE_GATE_USED_PERCENT)
-            if not isinstance(gate, int) or not 0 <= gate <= 100:
-                errors.append("allocation.usage_gate_used_percent must be an integer from 0 to 100")
+            if isinstance(gate, bool) or not isinstance(gate, int) or not 0 <= gate <= 100:
+                optional("allocation.usage_gate_used_percent must be an integer from 0 to 100",
+                         ("allocation", "usage_gate_used_percent"))
             depth_affinity = allocation.get("depth_affinity", {})
-            if not isinstance(depth_affinity, dict) or not set(depth_affinity) <= {"owner", "worker"}:
-                errors.append("allocation.depth_affinity keys must be a subset of owner and worker")
+            if not isinstance(depth_affinity, dict):
+                optional("allocation.depth_affinity keys must be a subset of owner and worker",
+                         ("allocation", "depth_affinity"))
+            elif not set(depth_affinity) <= {"owner", "worker"}:
+                optional("allocation.depth_affinity keys must be a subset of owner and worker",
+                         *[("allocation", "depth_affinity", key) for key in depth_affinity
+                           if key not in {"owner", "worker"}])
             elif any(not _one_of(value, DISPATCHABLE_HARNESSES) for value in depth_affinity.values()):
-                errors.append("allocation.depth_affinity values must name known harnesses")
+                optional("allocation.depth_affinity values must name known harnesses",
+                         *[("allocation", "depth_affinity", key) for key, value in depth_affinity.items()
+                           if not _one_of(value, DISPATCHABLE_HARNESSES)])
             if "owner_order" in allocation and not valid_owner_order(allocation["owner_order"]):
-                errors.append("allocation.owner_order must be a list of distinct known harnesses")
+                optional("allocation.owner_order must be a list of distinct known harnesses",
+                         ("allocation", "owner_order"))
             if version == 2 and "owner_order" in allocation:
                 errors.append("allocation.owner_order requires schema_version 3 or 4")
             weight = allocation.get("depth_affinity_weight", 0.5)
             if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not 0.0 <= weight <= 1.0:
-                errors.append("allocation.depth_affinity_weight must be a number from 0.0 to 1.0")
+                optional("allocation.depth_affinity_weight must be a number from 0.0 to 1.0",
+                         ("allocation", "depth_affinity_weight"))
             exponent = allocation.get("usage_headroom_exponent", 1)
             if isinstance(exponent, bool) or not isinstance(exponent, int) or not 1 <= exponent <= 4:
-                errors.append("allocation.usage_headroom_exponent must be an integer from 1 to 4")
+                optional("allocation.usage_headroom_exponent must be an integer from 1 to 4",
+                         ("allocation", "usage_headroom_exponent"))
             if "harness_weights" in allocation:
                 weights = allocation["harness_weights"]
                 if not isinstance(weights, dict):
-                    errors.append(
+                    optional(
                         "allocation.harness_weights must be a block mapping of harness -> weight "
-                        "(inline {a: 1} mappings are not supported by this parser)"
+                        "(inline {a: 1} mappings are not supported by this parser)",
+                        ("allocation", "harness_weights"),
                     )
                 else:
                     fields = field_vocabulary(topology_path)
                     for name, value in weights.items():
+                        path = ("allocation", "harness_weights", name)
                         if name in fields:
                             # A field name overrides that field's row of the registry's
                             # default table: a number sets all three cells, a block sets cells.
                             where = f"allocation.harness_weights.{name}"
-                            cells = value if isinstance(value, dict) else {None: value}
-                            for cell, cell_value in cells.items():
+                            row = value if isinstance(value, dict) else {None: value}
+                            for cell, cell_value in row.items():
                                 if cell is not None and cell not in DISPATCHABLE_HARNESSES:
-                                    errors.append(f"{where} names an unknown harness: {cell!r}")
+                                    optional(f"{where} names an unknown harness: {cell!r}", (*path, cell))
                                 elif not _valid_weight(cell_value):
-                                    errors.append(
+                                    optional(
                                         f"{where if cell is None else where + '.' + cell} "
-                                        "must be a number above 0 and at most 1"
+                                        "must be a number above 0 and at most 1",
+                                        path if cell is None else (*path, cell),
                                     )
                         elif name not in DISPATCHABLE_HARNESSES:
-                            errors.append(f"allocation.harness_weights names an unknown harness or field: {name!r}")
+                            optional(f"allocation.harness_weights names an unknown harness or field: {name!r}",
+                                     path)
                         elif not _valid_weight(value):
-                            errors.append(
-                                f"allocation.harness_weights.{name} must be a number above 0 and at most 1"
+                            optional(
+                                f"allocation.harness_weights.{name} must be a number above 0 and at most 1",
+                                path,
                             )
     elif allocation is not None:
         errors.append("allocation requires schema_version 2, 3, or 4")
@@ -638,7 +668,7 @@ def validate(config, capmap, topology_path=None):
                         f"invalid affinity value for {cap_name}.{stage_name}: {value!r} "
                         f"(allowed: {sorted(AFFINITY_VALUES)}; model/effort values are never allowed here)"
                     )
-    return errors
+    return errors, cells
 
 
 def _enabled_harnesses(config):
@@ -822,19 +852,48 @@ def normalize_policy(config):
     return result
 
 
-def load_validated(config_path, topology_path):
-    """Load, validate structure, normalize, and return `(config, warnings)`.
+def _drop_optional_cells(config, capmap, topology_path):
+    """Return `(config, ignored)` for a parsed file, or raise `DefaultsConfigError`.
 
-    Structural errors raise `DefaultsConfigError`; recommendation findings come
-    back as warning strings and the returned config is already normalized.
-    """
+    When every error names optional allocation cells (`_validate`'s `cells`),
+    exactly those cells are removed: each reads as its default and a sibling
+    entry of the same mapping stays. `ignored` has one `<cell> ignored: <error>`
+    line per removed cell. Any other error (schema version, a required key, any
+    other cell) fails the file with every error found, as before. Removing a
+    cell can uncover an error the first pass did not reach (a `depth_affinity`
+    value behind a wrong key), so the check repeats until nothing is left."""
+    ignored = []
+    errors, cells = _validate(config, capmap, topology_path)
+    while errors:
+        if any(not cells.get(index) for index in range(len(errors))):
+            raise DefaultsConfigError("; ".join(errors))
+        config = copy.deepcopy(config)
+        removed = False
+        for index, message in enumerate(errors):
+            for path in cells[index]:
+                parent = config
+                for key in path[:-1]:
+                    parent = parent[key]
+                if parent.pop(path[-1], _ABSENT) is not _ABSENT:
+                    removed = True
+                    ignored.append(f"{'.'.join(path)} ignored: {message}")
+        if not removed:
+            raise DefaultsConfigError("; ".join(errors))
+        errors, cells = _validate(config, capmap, topology_path)
+    return config, ignored
+
+
+def load_with_ignored(config_path, topology_path):
+    """`load_validated` with the dropped optional cells apart: `(config, ignored, warnings)`.
+
+    For readers that show `ignored` where they already show this file's state
+    (the owner receipt, Fleet MODELS, the `allocation` query) without adding
+    every recommendation finding there."""
     with open(config_path, encoding="utf-8") as f:
         text = f.read()
     config = parse_yaml_subset(text)
     capmap = load_topology_capabilities(topology_path)
-    errors = validate(config, capmap, topology_path)
-    if errors:
-        raise DefaultsConfigError("; ".join(errors))
+    config, ignored = _drop_optional_cells(config, capmap, topology_path)
     warnings = policy_warnings(config)
     config = normalize_policy(config)
     # Merging before validation would turn a valid user file into a loud
@@ -843,14 +902,26 @@ def load_validated(config_path, topology_path):
     # shipped file merging into itself would be a no-op anyway, but the path
     # comparison also avoids a redundant re-parse.
     if os.path.realpath(config_path) == os.path.realpath(SHIPPED_CONFIG_PATH):
-        return config, warnings
+        return config, ignored, warnings
     try:
         baseline = shipped_capability_baseline()
     except (DefaultsConfigError, OSError, json.JSONDecodeError) as exc:
         raise DefaultsConfigError(
             f"corrupt shipped dispatch-defaults baseline: {exc}"
         ) from exc
-    return merge_capability_baseline(config, capmap, baseline=baseline), warnings
+    return merge_capability_baseline(config, capmap, baseline=baseline), ignored, warnings
+
+
+def load_validated(config_path, topology_path):
+    """Load, validate structure, normalize, and return `(config, warnings)`.
+
+    Structural errors raise `DefaultsConfigError` naming every error; a wrong
+    optional allocation cell alone is dropped instead and named first among the
+    warnings (`_drop_optional_cells`). Recommendation findings come back as
+    warning strings too, and the returned config is already normalized.
+    """
+    config, ignored, warnings = load_with_ignored(config_path, topology_path)
+    return config, ignored + warnings
 
 
 def load_and_validate(config_path, topology_path):
@@ -1033,7 +1104,9 @@ def query_allocation(config):
         flat = flat_harness_weights(allocation.get("harness_weights"))
         if flat:
             result["harness_weights"] = flat
-        if "owner_order" in allocation:
+        # Checked here too: the settings editor reads the previous values of a
+        # file that has not been validated (`owner_order: 123` was a TypeError).
+        if valid_owner_order(allocation.get("owner_order")):
             result["owner_order"] = list(allocation["owner_order"])
         return result
     result = {
@@ -1359,7 +1432,7 @@ def main(argv):
     topology_path = _arg(rest, "--topology", default_topology_path())
 
     try:
-        config, policy_findings = load_validated(config_path, topology_path)
+        config, ignored, policy_findings = load_with_ignored(config_path, topology_path)
     except (DefaultsConfigError, OSError, json.JSONDecodeError) as exc:
         print(f"dispatch-defaults: invalid config {config_path}: {exc}", file=sys.stderr)
         return 65
@@ -1369,7 +1442,7 @@ def main(argv):
         # Warnings never change the exit code: a valid file stays valid. They
         # exist because "valid" alone hid two weeks of a balanced-first decision
         # that never reached the user-owned file (2026-08-13 -> 2026-08-29).
-        for warning in [*policy_findings, *allocation_warnings(config, config_path)]:
+        for warning in [*ignored, *policy_findings, *allocation_warnings(config, config_path)]:
             print(f"warning={warning}")
         return 0
     if op == "affinity":
@@ -1394,6 +1467,9 @@ def main(argv):
         print(json.dumps(policy, sort_keys=True))
         return 0
     if op == "allocation":
+        # The shell selector reads these values; a dropped cell is named on its stderr.
+        for warning in ignored:
+            print(f"dispatch-defaults: warning={warning}", file=sys.stderr)
         allocation = query_allocation(config)
         print(f"strategy={allocation['strategy']}")
         print(f"window={allocation['window']}")

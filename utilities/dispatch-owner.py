@@ -407,12 +407,15 @@ def _caller_harness(env):
         raise OwnerError(exc.reason) from exc
 
 
-def _load_defaults():
+def _load_defaults(ignored=None):
+    """The live policy; `ignored` (a list) receives the dropped optional cells' warnings."""
     config_path = _defaults.default_config_path()
     try:
-        config = _defaults.load_and_validate(config_path, _defaults.default_topology_path())
+        config, cells, _warnings = _defaults.load_with_ignored(config_path, _defaults.default_topology_path())
     except (OSError, ValueError, _defaults.DefaultsConfigError) as exc:
         raise OwnerError(f"defaults-invalid:{exc}") from exc
+    if ignored is not None:
+        ignored.extend(cells)
     return config
 
 
@@ -758,13 +761,16 @@ def _audit(
     status, adapter, source, configured, explicit, states, *, allocation=None,
     counts=None, rejected=(), fallback=None, reason="none", capacity=None,
     quality_band=None, relief_promoted=False, capacity_sources=None, deviation_detail="",
-    capacity_freshness=None, top_excluded=(), field=None,
+    capacity_freshness=None, top_excluded=(), field=None, defaults_ignored=(),
 ):
     lines = [
         f"status={status}", f"adapter={adapter or '-'}", f"selection_source={source}",
         f"configured_candidates={','.join(configured)}",
         f"explicit_adapter={explicit or 'none'}",
     ]
+    # A dropped cell of the live file reads as its default here, so the
+    # decision names it in compose's `warning=dispatch-defaults:` form.
+    lines += [f"warning=dispatch-defaults:{warning}" for warning in defaults_ignored]
     for harness in sorted(states):
         lines.append(f"eligibility.{harness}={states[harness]}")
     if allocation:
@@ -905,7 +911,8 @@ def main(argv):
                                   route_node=values.get("--route-node"))
             if route_evidence else None
         )
-        config = _load_defaults()
+        defaults_ignored = []
+        config = _load_defaults(defaults_ignored)
         enabled = _defaults.current_enabled_harnesses(config)
         config_version = config.get("schema_version")
         if sealed_context and isinstance(sealed_context.get("policy"), dict):
@@ -1099,7 +1106,7 @@ def main(argv):
                 capacity=capacity, capacity_sources=capacity_sources,
                 capacity_freshness=capacity_freshness,
                 relief_promoted=relief_promoted, top_excluded=top_excluded,
-                field=(sealed_context or {}).get("field"),
+                field=(sealed_context or {}).get("field"), defaults_ignored=defaults_ignored,
             )))
             if refused_harness and not configured:
                 reason, detail = PROVIDER_REFUSAL_NO_ALTERNATIVE, SAME_PROVIDER_REFUSAL
@@ -1209,7 +1216,8 @@ def main(argv):
                                       capacity_freshness=capacity_freshness,
                                       quality_band=quality_band,
                                       relief_promoted=relief_promoted, top_excluded=top_excluded,
-                                      field=(sealed_context or {}).get("field"))))
+                                      field=(sealed_context or {}).get("field"),
+                                      defaults_ignored=defaults_ignored)))
             print("check=failed\nreason=wrapper-unavailable\nchild_spawned=0")
             return 65
         print("\n".join(_audit("eligible", selected, source, configured, requested, states,
@@ -1221,7 +1229,8 @@ def main(argv):
                                   capacity_freshness=capacity_freshness,
                                   quality_band=quality_band,
                                   relief_promoted=relief_promoted, top_excluded=top_excluded,
-                                  field=(sealed_context or {}).get("field"))), flush=True)
+                                  field=(sealed_context or {}).get("field"),
+                                  defaults_ignored=defaults_ignored)), flush=True)
         if pair_model_reason != "not-applicable":
             print(f"model_diversity_proposal={pair_model_reason}", flush=True)
             print(f"model_diversity_proposal_profile={pair_model_profile or values.get('--model-profile', '-')}", flush=True)

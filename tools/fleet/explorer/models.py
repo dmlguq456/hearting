@@ -1063,6 +1063,9 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
                               "branch_s" if fragment.isspace() else key)
         y += 1
     if allocation:
+        for warning in allocation.get("ignored") or ():
+            grid.put(x + 3, y, warning, "g_blocked", limit=right + 1)
+            y += 1
         grid.put(x + 3, y, allocation.get("note", "·"), "dim", limit=right + 1)
     steward = _dict(data.get("steward"))
     if isinstance(steward.get("values"), Mapping):
