@@ -720,18 +720,28 @@ class SessionShellSuccessionTest(unittest.TestCase):
         window = self.window()
         first = window.wait_binding(); self.settle(window)
         (window.root/'question').write_text('1')
-        window.until('Pending demo question', 60); window.pump(.5)
+        # (11-28: the panel's row is `◑ 답 대기 · <its first line>`, cut at the panel's width: its first words are looked for.)
+        window.until('Pending demo', 60); window.pump(.5)
         self.assertTrue(window.status().get('empty'))
         native = process_row(window.native_pid())
         window.point('rel-b')
         second = self.switched(window, first['host_pid'])
         self.assertNotEqual(second['host_pid'], first['host_pid'])
         self.assertEqual(second['native_pid'], first['native_pid'])
-        # The new host's own paint, not the old one's: the box is on the screen it restored.
-        window.pump(1.5)
-        lines = window.screen()['lines']
+        # The new host's own paint, not the old one's: the box is on the screen it restored. `switched` reads one live
+        # host, so every byte after `mark` is the new host's, whose first frame writes every row again; it draws the box
+        # from its next projection, which a loaded runner brought later than a fixed 1.5 s (CI 11-28, 8 of 76 runs: the
+        # new panel stood without the box). So: a frame of the new host has ended, and the screen shows the box.
+        mark = len(window.raw)
+        end = time.monotonic()+30
+        while True:
+            window.pump(.2)
+            lines = window.screen()['lines']
+            boxed = any('QUESTIONS' in row for row in lines) and any('Pending demo question' in row for row in lines)
+            if boxed and b'\x1b[?2026l' in window.raw[mark:] or time.monotonic() >= end:
+                break
         self.assertTrue(any('QUESTIONS' in row for row in lines), lines)
-        self.assertTrue(any('Pending demo question' in row for row in lines), lines)
+        self.assertTrue(any('Pending demo' in row for row in lines), lines)
         read_before = (window.root/'native-read').read_bytes()
         window.type(b'\x1d1\r')
         end = time.monotonic()+15
@@ -753,7 +763,7 @@ class SessionShellSuccessionTest(unittest.TestCase):
         window = self.window()
         first = window.wait_binding(); self.settle(window)
         (window.root/'question').write_text('1')
-        window.until('Pending demo question', 60); window.pump(.5)
+        window.until('Pending demo', 60); window.pump(.5)
         window.type(b'\x1d'); window.pump(.3)
         self.assertTrue(window.status()['focused'])
         window.point('rel-b'); window.pump(2.0)
