@@ -452,11 +452,11 @@ the packaging stage for the development job that follows:
 
 A route made from a
 proposal (`compose --route-plan <record>#<i>`, a command the runtime prints)
-has no frame nodes (its frame already ran), and a `solo` or `team` compose
-has none by default. A `--graph` that names `frame` seals them; a promotion
-signal that grows a `solo` route into a team (below) seals only the frame its
-kind declares (design does; research `market`, lab `eval` and ship `package`
-have none). A route sealed earlier keeps the nodes it was sealed with.
+has no frame nodes (its frame ran), and a `solo` or `team` compose has none
+by default. A `--graph` seals only the frame legs it names (one: `deep`; both:
+`top`); a promotion signal that grows a `solo` route into a team (below) seals
+the pair its kind declares (design does; research `market`, lab `eval` and
+ship `package` have none). A route sealed earlier keeps its nodes.
 
 A `framed` route runs two `top` legs by default; the simplified one-leg route runs at `deep`. A preset recipe's own frame pair is also `top`: the route seals each leg profile and a concrete model pin is preserved. `frame-alternative` prefers another harness only when one is ungated in the same quality band (`CONVENTIONS.md §1.1`). Shared verification may rotate only `frame-alternative` for the same-harness, same-model case described in `CONVENTIONS.md §1.1`, keeping its route-sealed profile. Without an eligible, usage-available alternative, the leg runs immediately at its sealed profile and records why. A frame-rule `top` that stops at a usage limit is still retried once at `deep` through the SD-157 replacement lineage, and that capacity lowering is recorded separately. The `[경로]` card of `framed` adds the compiler's two lines: "frame이 방향과 경로를 조립해 제안합니다" and the cost line, "비용: frame 한 갈래 · 방향 확인 질문 최대 1회" or, with both legs, "비용: 최상위 모델 두 갈래 · 방향 확인 질문 최대 1회".
 

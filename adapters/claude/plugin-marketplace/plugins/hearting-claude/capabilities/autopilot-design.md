@@ -31,7 +31,7 @@ before this cycle keeps its own generation's gate name, binding and node
 shape and is **never retro-fitted** — the entry fence in
 `utilities/dispatch_contract.py` reads only the route object it was handed.
 
-Depth-0 launches the frame pair (both legs `top`, a pin or explicit profile wins; a route composed from an approved proposal via `--route-plan`, or as a `solo`/`team` compose, has none by default), joins both direction briefs, and builds
+Depth-0 launches the sealed frame legs (two `top`, or one `deep` when a `--graph` names one; a pin or explicit profile wins; a `--route-plan` route has none, nor a `solo`/`team` compose by default), joins the direction briefs, and builds
 `designs/01_refs/frame-summary.json` (five fields — 방향/대안/위험/범위
 변경/비용, ≤1KB) plus the **frame interview**
 `designs/01_refs/frame/interview.json` (SD-129: a one-sentence

@@ -110,6 +110,9 @@ def read_outcome(record):
 
 # The record's word `staged` is the `team` form; a text a person reads says `team`, a code keeps the record's word.
 _SHAPE_WORD = {"staged": "team"}
+# The execution topologies a person reads as `team` (the owner and a worker for each stage): the one place that lists them;
+# `palette.route_form` reads the same set.
+TEAM_TOPOLOGIES = ("staged", "staged+resource", "transactional-owner", "map-reduce")
 
 
 def _shape_word(shape):
@@ -117,15 +120,11 @@ def _shape_word(shape):
 
 
 def _form_word(desc):
-    """The word a person reads for the route's form: the form it realized (its topology, sorted by Fleet's own `palette.route_form`),
-    not the recorded `selection.shape` -- `--shape solo --signal ...` can leave `solo` recorded over a team's nodes. The code keeps the record's word."""
+    """The word a person reads for the route's form: the form it realized (its topology), not the recorded `selection.shape`
+    -- `--shape solo --signal ...` can leave `solo` recorded over a team's nodes. The code keeps the record's word."""
     shape = desc.get("shape")
-    if shape in ("solo", "staged"):
-        tools_dir = str(Path(__file__).resolve().parents[1])
-        if tools_dir not in sys.path:
-            sys.path.insert(0, tools_dir)
-        from fleet import palette
-        shape = palette.route_form("", desc.get("topology")) or shape
+    if shape in ("solo", "staged") and desc.get("topology") in TEAM_TOPOLOGIES:
+        shape = "team"
     return _shape_word(shape)
 
 
