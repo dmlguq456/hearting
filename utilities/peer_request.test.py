@@ -615,7 +615,9 @@ class KindAndRetentionTest(Fixture):
             self.assertEqual(hook._kind_for_body(text, False), kind, text)
             self.assertEqual(pr.message_kind(text), (kind, read_only), text)
             item = carrier.peer_body_item(text)
-            self.assertEqual(item is None, read_only, text)
+            # Only a kind that asks for work owes the follow-through pass; an
+            # ordinary message (steer) is the turn's prompt itself.
+            self.assertEqual(item is None, read_only or kind == "steer", text)
         sealed = {"request": pr.request_seal("rq-aaaaaa", 1, "report")}
         self.assertEqual(pr.message_kind("plain words", sealed), ("report", True))
         sealed = {"request": pr.request_seal("rq-aaaaaa", 1, "request")}

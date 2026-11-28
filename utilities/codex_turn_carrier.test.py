@@ -146,11 +146,14 @@ class StopTest(CarrierCase):
 
     def test_verified_peer_report_prompt_is_owed(self):
         import session_tidy
-        prompt = "done\n(peer-from: codex [7b] worker; ref=msg-1)"
+        prompt = "[요청 rq-aaaaaa] check\n(peer-from: codex [7b] worker; ref=msg-1)"
         with mock.patch.object(session_tidy, "_current_request_origin",
                                return_value={"kind": "peer"}) as origin:
             self.assertIsNotNone(carrier.peer_report_item(prompt, "thread-1"))
-        origin.assert_called_once_with(prompt, "codex", "thread-1")
+            # An untagged ordinary message is the turn's prompt itself: no pass.
+            self.assertIsNone(carrier.peer_report_item(
+                "done\n(peer-from: codex [7b] worker; ref=msg-1)", "thread-1"))
+        origin.assert_any_call(prompt, "codex", "thread-1")
         self.assertIsNone(carrier.peer_report_item("ordinary user prompt", "thread-1"))
 
     def test_read_only_peer_report_owes_no_pass(self):
@@ -162,14 +165,22 @@ class StopTest(CarrierCase):
                          '<cross-session-message from="a">[report] done</cross-session-message>'):
                 prompt = body + "\n\n(peer-from: claude [7b] worker ; ref=" + "a" * 32 + ")"
                 self.assertIsNone(carrier.peer_report_item(prompt, "thread-1"), body)
-            # The same envelope without the prefix (and old messages) keep the pass.
-            self.assertIsNotNone(carrier.peer_report_item(
+            # The same envelope without a prefix is an ordinary message (steer): no pass.
+            self.assertIsNone(carrier.peer_report_item(
                 "Please run the check\n\n(peer-from: claude [7b] worker ; ref=" + "a" * 32 + ")",
                 "thread-1"))
-            self.assertIsNotNone(carrier.peer_report_item(
+            self.assertIsNone(carrier.peer_report_item(
                 "see [report] later\n(peer-from: claude [7b] x)", "thread-1"))
+            # A kind that asks for work keeps it.
+            for body in ("[요청 rq-aaaaaa] [a] → [b] check", "[handoff] card", "[gate] ask"):
+                self.assertIsNotNone(carrier.peer_report_item(
+                    body + "\n\n(peer-from: claude [7b] worker ; ref=" + "a" * 32 + ")",
+                    "thread-1"), body)
         self.assertIsNone(carrier.peer_body_item("[report] done"))
-        self.assertEqual(carrier.peer_body_item("run it")["kind"], "peer-report")
+        self.assertIsNone(carrier.peer_body_item("run it"))
+        self.assertIsNone(carrier.peer_body_item("[steer] run it"))
+        for body in ("[요청 rq-aaaaaa] x", "[handoff] card", "[gate] ask"):
+            self.assertEqual(carrier.peer_body_item(body)["kind"], "peer-report", body)
 
     def test_the_continuation_calls_a_sealed_request_a_request_and_names_show_and_report(self):
         text = carrier.nudge_text([{"kind": "peer-report", "required_action": "follow-through",
@@ -548,21 +559,140 @@ class EquivalentInputTest(CarrierCase):
             carrier.note_tool(sid, tid, self.root, command=carrier.tool_command(payload))
         return 1 if carrier.follow_through(sid, tid, self.root) else 0
 
+    # (first-line marker, owed passes): only a kind that asks for work is owed one; an
+    # untagged ordinary message (steer) is the turn's prompt itself.
+    MARKERS = (("[report]", 0), ("[notice]", 0), ("", 0),
+               ("[요청 rq-aaaaaa] [a] → [b]", 1), ("[handoff]", 1), ("[gate]", 1))
+
     def test_same_sealed_body_gets_the_same_judgment_in_every_representation(self):
         table, broken = [], []
         for harness in ("claude", "codex"):
-            for marker, expected in (("[report]", 0), ("[notice]", 0), ("", 1)):
+            for number, (marker, expected) in enumerate(self.MARKERS):
                 body = (marker + " Private result." if marker else "Please run the check.")
                 sid, rows = self.representations(harness, body)
                 for index, (label, where, text) in enumerate(rows):
                     item = (carrier.peer_report_item(text, sid, harness) if where == "prompt"
                             else carrier.peer_body_item(text))
-                    got = self.continuations(sid, f"{harness}-{marker}-{index}", [item])
+                    got = self.continuations(sid, f"{harness}-{number}-{index}", [item])
                     table.append((harness, label, marker or "none", got))
                     if got != expected:
                         broken.append((harness, label, marker or "none", got))
-        self.assertEqual(len(table), 24)
+        self.assertEqual(len(table), 48)
         self.assertEqual(broken, [], table)
+
+    # --- each harness's own prompt and Stop boundaries ---------------------
+
+    def claude_hook(self):
+        spec = importlib.util.spec_from_file_location("carrier_equivalent_hook",
+                                                      ROOT / "hooks" / "peer-message-record.py")
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        return hook
+
+    def codex_prompt_hook(self):
+        spec = importlib.util.spec_from_file_location("carrier_equivalent_upl",
+                                                      HOOKS / "userprompt-lifecycle.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["carrier_equivalent_upl"] = module
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.modules.pop("carrier_equivalent_upl", None)
+        return module
+
+    def receive(self, harness, sid, tid, prompt, records=()):
+        """What the harness's own prompt boundary records for this turn."""
+        if harness == "codex":
+            self.codex_prompt_hook().note_turn_received(sid, tid, list(records), prompt)
+            return
+        hook = self.claude_hook()
+        payload = {"session_id": sid, "prompt_id": tid}
+        peer = carrier.peer_report_item(prompt, sid, "claude")
+        hook.note_turn_received(payload, [(self.root, list(records))] if records else [], [peer])
+
+    def stop(self, harness, sid, tid):
+        """What the harness's own Stop prints when no record is still pending."""
+        out = io.StringIO()
+        if harness == "codex":
+            with mock.patch.object(carrier, "collect", return_value=("", [])):
+                carrier.stop({"session_id": sid, "turn_id": tid, "hook_event_name": "Stop"}, out)
+        else:
+            hook = self.claude_hook()
+            with mock.patch.object(hook, "settle_stop_records"), \
+                    mock.patch.object(hook, "tool_boundary_records", return_value=("", [])):
+                hook.handle_stop({"session_id": sid, "prompt_id": tid, "hook_event_name": "Stop"},
+                                 hook._FlushMark(out))
+        return [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+
+    def test_an_untagged_peer_prompt_lets_both_stops_end_the_turn(self):
+        for harness in ("claude", "codex"):
+            for number, (body, owed) in enumerate((("Installed; no answer needed.", False),
+                                                    ("[handoff] Take card T-1.", True))):
+                with self.subTest(harness=harness, body=body):
+                    sid, rows = self.representations(harness, body)
+                    self.receive(harness, sid, f"stop-{number}", rows[0][2])
+                    out = self.stop(harness, sid, f"stop-{number}")
+                    if owed:
+                        self.assertEqual([o["decision"] for o in out], ["block"])
+                        self.assertIn("another session's report arrived", out[0]["reason"])
+                    else:
+                        self.assertEqual(out, [])
+
+    def test_an_untagged_peer_body_shown_as_claude_hook_context_owes_nothing(self):
+        hook = self.claude_hook()
+        sid, rows = self.representations("claude", "Installed; no answer needed.")
+        shown = [{"peer": True, "text": text} for _label, where, text in rows if where == "context"]
+        self.assertEqual(len(shown), 2)
+        self.assertEqual([item for item in hook._peer_items(shown) if item], [])
+        hook.note_turn_received({"session_id": sid, "prompt_id": "ctx-1"}, [], hook._peer_items(shown))
+        self.assertEqual(carrier.read_state(sid, "ctx-1", self.root).get("owed") or [], [])
+        _sid, rows = self.representations("claude", "[gate] Answer the card.")
+        shown = [{"peer": True, "text": text} for _label, where, text in rows if where == "context"]
+        self.assertEqual(len([item for item in hook._peer_items(shown) if item]), 2)
+
+    def test_a_sealed_request_is_owed_whatever_its_line_and_names_show_and_report(self):
+        import peer_request
+        for harness in ("claude", "codex"):
+            sid = self.CLAUDE_SID if harness == "claude" else self.CODEX_SID
+            for number, (role, line, owed) in enumerate((
+                    ("request", "[요청 rq-abcdef] [a] → [b] check", True),
+                    ("followup", "plain words", True),
+                    ("report", "[handoff] looks like work", False),
+                    ("cancel", "[gate] looks like work", False))):
+                with self.subTest(harness=harness, role=role):
+                    text, _ref = self.peer.prepare_peer_message(
+                        "SEALED-BODY", self.SENDER, {"harness": harness, "session_id": sid},
+                        defer=True, request={"seal": peer_request.request_seal("rq-abcdef", 2, role),
+                                             "line": line})
+                    item = carrier.peer_report_item(text, sid, harness)
+                    if not owed:
+                        self.assertIsNone(item)
+                        continue
+                    self.assertEqual((item["request"], item["revision"]), ("rq-abcdef", 2))
+                    tid = f"sealed-{harness}-{number}"
+                    self.receive(harness, sid, tid, text)
+                    out = self.stop(harness, sid, tid)
+                    self.assertEqual(len(out), 1)
+                    self.assertIn('peer-steward.py" show rq-abcdef', out[0]["reason"])
+                    self.assertIn('peer-steward.py" report rq-abcdef --rev 2', out[0]["reason"])
+
+    def test_a_failed_completion_beside_an_untagged_peer_message_keeps_only_its_line(self):
+        failure = {"delivery_id": "d-fail", "receipt": {"children": [
+            {"attempt_id": "att-" + "c" * 32, "required_action": "inspect-done-failure"}]}}
+        for harness in ("claude", "codex"):
+            with self.subTest(harness=harness):
+                sid, rows = self.representations(harness, "Installed; no answer needed.")
+                self.receive(harness, sid, "mixed-1", rows[0][2], [failure])
+                out = self.stop(harness, sid, "mixed-1")
+                self.assertEqual(len(out), 1)
+                reason = out[0]["reason"]
+                self.assertIn("- completion attempt=att-" + "c" * 32
+                              + " required_action=inspect-done-failure", reason)
+                self.assertNotIn("another session's", reason)
+                self.assertEqual([line for line in reason.splitlines() if line.startswith("- ")],
+                                 ["- completion attempt=att-" + "c" * 32
+                                  + " required_action=inspect-done-failure"])
+                self.assertEqual(self.stop(harness, sid, "mixed-1"), [])
 
     def test_same_handle_reference_gets_the_same_judgment_in_every_tool_shape(self):
         exact, other = "att-eeeeeeeeeeeeeeee", "att-ffffffffffffffff"

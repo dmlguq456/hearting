@@ -28,9 +28,10 @@ UserPromptSubmit bridge already uses for queued receipts:
    running turn) is left unclaimed for the native queue and the next prompt
    exactly as before, and a notice beside it is still carried.
 2. **One follow-through pass.** When this turn received a Hearting record whose
-   required action is not plain reading (or a verified peer report addressed to
-   this thread, not a quoted trailer and not a ``[report]``/``[notice]`` that
-   only needs reading), and the model ended
+   required action is not plain reading (or a verified peer message addressed to
+   this thread whose kind asks for work — a request, ``[handoff]`` or ``[gate]``
+   in ``peer_request.message_kind``; not a quoted trailer, an ordinary untagged
+   message, or a ``[report]``/``[notice]`` that only needs reading), and the model ended
    the turn without running any tool after it, Stop continues the turn once with
    that required action. The model may still end with a one-line reason; there
    is no second pass, approval, or required input. Claude's Stop
@@ -322,16 +323,6 @@ def owed_items(records: list[dict]) -> list[dict]:
     return items
 
 
-# A peer body whose first line carries one of these asks only to be read and
-# reported, as a ``read-notice`` receipt does (PG-46). The same first-line
-# reading as the ledger's ``[steer]``/``[handoff]``/``[gate]`` kinds; a body
-# without one keeps the pass.
-try:  # the one message-kind table (also the ledger's and the Claude record hook's)
-    from peer_request import READ_ONLY_PEER_PREFIXES
-except ImportError:  # a partial tree without it keeps the two original prefixes
-    READ_ONLY_PEER_PREFIXES = ("[report]", "[notice]")
-
-
 def _peer_body(text: str) -> str:
     """The body text without transport wrapping: the runtime's whole-message paste
     envelope (the grammar ``session_tidy`` already reads) and a Claude native
@@ -372,9 +363,10 @@ def peer_report_item(prompt: str, sid: str = "", harness: str = "codex") -> dict
     exact thread counts. A quoted ``(peer-from: ...)`` in an ordinary prompt
     has no such envelope, and a runtime completion or human answer carries its
     own required action in the receipt the bridge already rendered, so neither
-    adds a pass here. A report that only needs reading (its first line starts
-    with ``[report]`` or ``[notice]``) adds none either. The kind is read
-    from the verified body after origin, never from a transport wrapper's line.
+    adds a pass here. Nor does a body whose kind asks for no work (an untagged
+    ordinary message, or a ``[report]``/``[notice]`` that only needs reading;
+    see ``peer_body_item``). The kind is read from the verified body after
+    origin, never from a transport wrapper's line.
     """
     if not prompt or not sid or not (_looks_like_peer_prompt(prompt) or "cross-session-message" in prompt):
         return None
@@ -390,12 +382,16 @@ def peer_report_item(prompt: str, sid: str = "", harness: str = "codex") -> dict
 
 def peer_body_item(text: str, origin: dict | None = None) -> dict | None:
     """The owed item for a verified peer body this turn was shown, or ``None``
-    when it only needs reading. Claude shows sealed peer bodies as hook context
+    when it asks for no work. Claude shows sealed peer bodies as hook context
     (``peer-message.emit_peer_context``) where Codex gets them as the prompt.
 
     A sealed request role (``peer_request``) decides first: a request is owed a
     follow-through, a report or cancel notice only needs reading. Otherwise the
-    first line decides, through the same table."""
+    first line decides, through the same table (``peer_request.message_kind``,
+    also the ledger's and the Claude record hook's): a request line, ``[handoff]``
+    or ``[gate]`` is owed one; a ``[report]``/``[notice]`` only needs reading
+    (PG-46), and an untagged ordinary message (``steer``) is the turn's prompt
+    itself, answered by the turn's own reply."""
     ref = (origin or {}).get("transfer_ref")
     transfer = _sealed_transfer(ref) if isinstance(ref, str) and ref else None
     if transfer is not None:
@@ -410,10 +406,11 @@ def peer_body_item(text: str, origin: dict | None = None) -> dict | None:
         except Exception:  # noqa: BLE001 - an unreadable seal falls back to the first line
             pass
     try:
-        line = _peer_body_first_line(text or "", origin)
-    except Exception:  # noqa: BLE001 - an unreadable body keeps the pass
-        line = ""
-    if line.startswith(READ_ONLY_PEER_PREFIXES):
+        import peer_request
+        kind, read_only = peer_request.message_kind(_peer_body_first_line(text or "", origin))
+    except Exception:  # noqa: BLE001 - an unreadable body reads as an ordinary message
+        return None
+    if read_only or kind == "steer":
         return None
     return {"kind": "peer-report", "required_action": "follow-through"}
 
