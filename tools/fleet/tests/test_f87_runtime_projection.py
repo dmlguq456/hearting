@@ -58,8 +58,7 @@ class RuntimeProjectionTest(unittest.TestCase):
         for name in ("HARNESS_STATE_ROOT", "AGENT_DISPATCH_JOBS",
                      "AGENT_PEER_LEDGER_ROOT"):
             env.pop(name, None)
-        env.update({"GIT_CEILING_DIRECTORIES": str(root),
-                    "AGENT_HOME": str(root / "agent"), "HOME": str(root / "home"),
+        env.update({"AGENT_HOME": str(root / "agent"), "HOME": str(root / "home"),
                     "CLAUDE_CONFIG_DIR": str(root / "home" / ".claude"),
                     "HARNESS_CAPACITY_REFRESH_DISABLE": "1",
                     "CODEX_HOME": str(root / "codex"), "FLEET_TITLE_STATE_DIR": str(root / "titles"),
