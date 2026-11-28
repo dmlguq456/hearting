@@ -565,7 +565,9 @@ class SameRepositoryRoleTest(unittest.TestCase):
         self.repo = root / "a" / "bundle"
         self.foreign = root / "b" / "bundle"  # Equal basenames are not equal repositories.
         (self.repo / ".git").mkdir(parents=True)
+        (self.repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         (self.foreign / ".git").mkdir(parents=True)
+        (self.foreign / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         self.worktree = root / "linked"
         self.worktree.mkdir()
         linked = self.repo / ".git" / "worktrees" / "linked"
