@@ -437,6 +437,119 @@ class RouteDemand(unittest.TestCase):
 
 
 
+class OneShotProfileContractGuards(unittest.TestCase):
+    """Edition-2 (shared one-shot) route checks that a forged or cut route must not slip past.
+
+    Each case re-seals the hash, so the hash check is never what refuses it; the profile
+    contract check itself must."""
+
+    args = F.TestRoute.args
+    registered_headless = F.TestRoute.registered_headless
+
+    def setUp(self):
+        F.TestRoute.setUp(self)
+        self.addCleanup(self._restore_agent_home)
+
+    _restore_agent_home = F.TestRoute._restore_agent_home
+
+    def quick(self, **kw):
+        return R.compile_route(**self.args(predicates=[], transport=None, inline_reason=None,
+            registered_headless_evidence=self.registered_headless(), **kw))
+
+    @staticmethod
+    def one_shot(route):
+        return next(n for n in route["nodes"] if n["id"] == "one-shot")
+
+    @staticmethod
+    def reseal(route):
+        route["route_hash"] = R.route_hash(route)
+        route["route_id"] = "rt-" + route["route_hash"].split(":", 1)[1][:16]
+        return route
+
+    def refused(self, route, mutate, code):
+        forged = copy.deepcopy(route)
+        mutate(forged)
+        self.reseal(forged)
+        with self.assertRaisesRegex(ValueError, "^" + code + "$"):
+            R.verify_route(forged, R.ROOT)
+
+    def test_edition_two_route_forgeries_are_refused_after_resealing(self):
+        default = self.quick()
+        explicit = self.quick(profile="deep")
+        for route in (default, explicit):
+            self.assertEqual(route["profile_selection_contract_version"], 2)
+            R.verify_route(route, R.ROOT)  # the control: the unforged route passes
+        self.assertIsNone(self.one_shot(default).get("profile_explicit"))
+        self.assertIs(self.one_shot(explicit).get("profile_explicit"), True)
+        unsupported = "profile-selection-version-unsupported"
+        conflict = "owner-node-profile-selection-conflict:one-shot"
+
+        def selection(key, value):
+            return lambda r: self.one_shot(r)["profile_selection"].update({key: value})
+
+        def drop_explicit(route):
+            self.one_shot(route).pop("profile_explicit")
+
+        cases = [
+            # (a) edition 2 only covers the quick solo code route: another capability or mode is refused
+            ("capability", default, lambda r: r.update(capability="autopilot-spec"), unsupported),
+            ("mode", default, lambda r: r.update(capability_mode="debug"), unsupported),
+            # (b) the shared node's selection must be the owner's
+            ("selection reason", default, selection("reason", "forged"), conflict),
+            ("selection source", default, selection("source", "explicit"), conflict),
+            ("selection source (explicit route)", explicit, selection("source", "product-default"), conflict),
+            # (c) profile_explicit added or removed
+            ("explicit added", default, lambda r: self.one_shot(r).update(profile_explicit=True), conflict),
+            ("explicit removed", explicit, drop_explicit, conflict),
+            # (d) a demand the owner never carried
+            ("demand added", default, lambda r: self.one_shot(r).update(profile_demand=demand()), conflict),
+        ]
+        for label, route, mutate, code in cases:
+            with self.subTest(forgery=label):
+                self.refused(route, mutate, code)
+
+    def test_edition_two_continuation_drops_cut_frame_keys_and_keeps_edition_grade_and_source(self):
+        fixture = F.TestContinuation()
+        fixture.setUp()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                gate = self.args()["tracked_gate_evidence"]
+                cwd = fixture._source_fixture()
+                for options, profile, source_kind in (({}, "balanced", "product-default"),
+                                                      ({"profile": "deep"}, "deep", "explicit")):
+                    with self.subTest(options=options):
+                        source = R.compile_route(
+                            "autopilot-code", "dev", "quick", cwd, root / "artifacts", predicates=[],
+                            transport=None, inline_reason=None, tracking="tracked", tracked_gate_evidence=gate,
+                            registered_headless_evidence=self.registered_headless(), **options)
+                        self.assertEqual([n["id"] for n in source["nodes"]],
+                                         ["frame", "frame-alternative", "one-shot"])
+                        self.assertEqual(source["profile_selection_contract_version"], 2)
+                        source["runtime_lineage"] = {"runtime": "codex", "thread_id": "thread-source",
+                            "node_turn_ids": {n["id"]: "turn-" + n["id"] for n in source["nodes"]}}
+                        self.reseal(source)
+                        if options:  # the frame legs are in the input maps, so cutting them must prune the keys
+                            self.assertEqual(set(source["explicit_profiles"]),
+                                             {"frame", "frame-alternative", "one-shot", "__owner__"})
+                        fixture._complete_prefix(source, "one-shot", root / "evidence" / source_kind)
+                        continuation = fixture._build(source, resume_from_node="one-shot",
+                            requested_boundary="one-shot", reason="fixture retry")
+                        self.assertEqual([n["id"] for n in continuation["nodes"]], ["one-shot"])
+                        R.verify_route(continuation, source["cwd"])
+                        self.assertEqual(continuation["profile_selection_contract_version"], 2)
+                        self.assertEqual(continuation["owner_model_profile"], profile)
+                        self.assertEqual(continuation["owner_profile_selection"]["source"], source_kind)
+                        self.assertEqual(self.one_shot(continuation)["profile_selection"],
+                                         source["owner_profile_selection"])
+                        for key in ("profile_demands", "explicit_profiles"):
+                            self.assertEqual(set(continuation[key]) - {"one-shot", "__owner__"}, set())
+                            self.assertEqual(continuation[key],
+                                {k: v for k, v in source[key].items() if k in ("one-shot", "__owner__")})
+        finally:
+            fixture.doCleanups()
+
+
 class FrameLegsTopByDefault(unittest.TestCase):
     """Both frame legs are `top` by default on every shape and owner profile; an explicit
     profile, a node-specific explicit profile and a pin still win; `direct` has no frame."""
