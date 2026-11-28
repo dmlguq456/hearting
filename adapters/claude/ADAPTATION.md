@@ -332,9 +332,7 @@ read, a lost write result cannot be read back, or some questions are open and an
 registered): the call is refused with that reason once; in the last case the line names the open
 ids and asks only the others again. A registered worker or
 native subagent runs the native question as before. A hook the harness times out or that dies
-lets the native question open (outside Hearting's control). The frame-answer
-`PostToolUse(AskUserQuestion)` bridge is retired: a registered frame question is answered on
-the question board. Codex has no
+lets the native question open (outside Hearting's control). A registered frame question is answered on the question board. Codex has no
 `PostToolUseFailure` event; its `PostToolUse` also runs after a Bash command that
 exits non-zero (https://learn.chatgpt.com/docs/hooks#posttooluse) and carries the
 same wait clear and index-lock hint there, so the adaptation boundary keeps the
