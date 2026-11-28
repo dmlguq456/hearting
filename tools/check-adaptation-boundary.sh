@@ -403,7 +403,6 @@ check_claude_projection_targets() {
   check_link_target claude_setting/core ../core
   check_link_target claude_setting/settings.json ../adapters/claude/settings.json
   check_link_target claude_setting/keybindings.json ../adapters/claude/keybindings.json
-  check_link_target claude_setting/commands ../adapters/claude/commands
   check_link_target claude_setting/skills ../adapters/claude/skills
   check_link_target claude_setting/agents ../adapters/claude/agents
   check_link_target claude_setting/hooks ../adapters/claude/hooks
@@ -3884,7 +3883,7 @@ check_fleet_depth2_liveness_regression() {
 check_projection_symlinks claude_setting
 check_projection_symlinks codex_setting
 check_projection_symlinks opencode_setting
-check_projection_entry_allowlist claude_setting CLAUDE.md README.md agent-modes agents bin commands core hooks keybindings.json loops manifest.json scaffolds settings.json skills statusline.sh tools utilities
+check_projection_entry_allowlist claude_setting CLAUDE.md README.md agent-modes agents bin core hooks keybindings.json loops manifest.json scaffolds settings.json skills statusline.sh tools utilities
 check_projection_entry_allowlist codex_setting AGENTS.md README.md core capabilities roles bin tools utilities scaffolds codex-skills codex-modes codex-plugin-marketplace codex-hooks codex-config codex-agents
 check_projection_entry_allowlist opencode_setting AGENTS.md README.md core capabilities roles bin tools utilities opencode-skills opencode-agents opencode-commands opencode-plugins
 check_codex_forbidden_entries

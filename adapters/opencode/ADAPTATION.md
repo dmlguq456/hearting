@@ -435,7 +435,6 @@ OpenCode must not consume these Claude-native files as native configuration:
 | Claude-native surface | OpenCode status |
 |---|---|
 | `adapters/claude/settings.json` | Not consumable; OpenCode uses `opencode.json` config + plugin hooks |
-| `adapters/claude/commands/` | Not consumable; OpenCode commands must be expressed as `.opencode/command/<name>.md` or `command:` config entries |
 | `skills/*/SKILL.md` | Compatibility reference only; OpenCode should start from `capabilities/README.md`. The `~/.claude/skills/` autoload path is a compat convenience, not an adapter projection. |
 | `adapters/claude/statusline.sh` | Not consumable; OpenCode has no user shell statusline surface |
 | `adapters/claude/CLAUDE.md` | Reference only; not bootstrap |
