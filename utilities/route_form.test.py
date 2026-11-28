@@ -238,6 +238,18 @@ class RealizedFormIsTheWordShownTest(FormFixtures):
         self.assertNotIn("단일", stages)   # not "one run": the stages are listed
         self.assertEqual((recorded, bounded), ("solo", "solo"))   # the record and `bounded()` keep the recorded value
 
+    def test_a_research_market_and_a_lab_eval_that_a_signal_grew_read_team_too(self):
+        # their topologies (`map-reduce`, `staged+resource`) are Fleet's `team` as well: the head, the split stages, the summary and the detail agree
+        for capability, mode in (("autopilot-research", "market"), ("autopilot-lab", "eval")):
+            with self.subTest(capability):
+                route = self.compose(capability=capability, capability_mode=mode, shape="solo",
+                                     signals=["independent-verifier"], slug=f"rf-grown-{mode}")
+                self.assertEqual((RF.route_form(route), route["selection"]["shape"]), ("staged", "solo"))
+                word, stages, summary, detail, recorded, bounded = self.words(route)
+                self.assertEqual((word, summary, detail), ("team", "team", "team"))
+                self.assertNotIn("단일", stages)
+                self.assertEqual((recorded, bounded), ("solo", "solo"))
+
     def test_a_code_solo_at_standard_and_a_plain_team_and_an_old_solo_team_record_read_what_they_are(self):
         solo = self.compose(shape="solo", intensity="standard", slug="rf-solo-standard")
         team = self.compose(shape="staged", slug="rf-plain-team")

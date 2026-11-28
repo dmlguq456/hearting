@@ -117,11 +117,15 @@ def _shape_word(shape):
 
 
 def _form_word(desc):
-    """The word a person reads for the route's form: the form it realized (its topology, as Fleet's panel reads it), not the
-    recorded `selection.shape` -- `--shape solo --signal ...` can leave `solo` recorded over a team's nodes. The code keeps the record's word."""
+    """The word a person reads for the route's form: the form it realized (its topology, sorted by Fleet's own `palette.route_form`),
+    not the recorded `selection.shape` -- `--shape solo --signal ...` can leave `solo` recorded over a team's nodes. The code keeps the record's word."""
     shape = desc.get("shape")
     if shape in ("solo", "staged"):
-        shape = _SHAPE_BY_TOPOLOGY.get(desc.get("topology")) or shape
+        tools_dir = str(Path(__file__).resolve().parents[1])
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from fleet import palette
+        shape = palette.route_form("", desc.get("topology")) or shape
     return _shape_word(shape)
 
 

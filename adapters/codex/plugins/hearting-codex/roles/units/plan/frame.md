@@ -122,7 +122,7 @@ created: {YYYY-MM-DD}
      further (`strong`+: more review legs and an independent test) and stays `solo` where its kind declares one. Where the kind declares no one-shot review, work
      that needs an independent review opens `team`; a promotion signal (for example
      `independent-verifier`) on `--shape solo` in such a kind grows into the
-     kind's team route, with its frame pair and stage nodes.
+     kind's team route, with the nodes the kind declares.
    - `multi-stage` → `team`: the work does not fit one session — separable
      durable stages, several modules or adapters, a migration, or a direction
      that can still bend. Choose it for the size of the work, never to obtain

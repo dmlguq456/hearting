@@ -34,7 +34,7 @@ Defaults:
 
 ## Default Stage Graph
 
-The table is the code preset, with its frame legs where the entry path chose frame (a `compose --shape team` or `--route-plan` route has none, and `--graph` keeps only the stages it names). Execute the compiled graph as selected; do not add omitted
+The table is the code preset, with the frame legs a route seals (`compose --shape team` has none by default, a `--route-plan` route none, its frame ran; `--graph` keeps the nodes it names). Execute the compiled graph as selected; do not add omitted
 plan, review, or implementation nodes or their artifacts. Profile defaults also
 yield to explicit choices (`compose --profile light` needs no demand JSON).
 
@@ -43,7 +43,7 @@ yield to explicit choices (`compose --profile light` needs no demand JSON).
 | `direct` | intake → produce → sanity/report | None | No independent QA |
 | `quick` (`solo`) | intake → orient-lite → micro-plan → plan-check-lite → produce → verify-lite → report | None by default | Inline check with 3-4 questions |
 | `standard`–`adversarial` on `solo` | The `quick` graph, then the kind's declared review (one node at `standard`, the declared group from `strong`) and, from `strong`, its test | None by default | The owner starts the declared nodes with the command its task gives and cannot close them itself (paragraph below); no conductor |
-| `team·standard` | frame (2 legs, depth-0-launched before this route starts, when the entry path chose frame) → code-plan → plan-check → code-execute → impl-review → code-test → code-report | Required | Two frame legs already ran and joined at depth-0 (`core/WORKFLOW.md` frame procedure); the owner only consumes the resulting `intent.md` |
+| `team·standard` | frame (2 legs, depth-0-launched before this route starts, when the route seals them) → code-plan → plan-check → code-execute → impl-review → code-test → code-report | Required | Any frame legs already ran and joined at depth-0 (`core/WORKFLOW.md` frame procedure); the owner only consumes the resulting `intent.md` |
 | `team·strong` | frame (2 legs, as above when chosen; not widened at strong+) → 2-way plan → plan-check arbitration → execute → 2-way implementation review → test → report | Required | Spend cheap asymmetric breadth early, then converge through the declared arbiters; every group remains cross-harness-first. `execute` carries the sealed subdivision permission; if the plan declares slices, use its printed slices command before an ordinary single-session start |
 | `team·thorough`/`team·adversarial` | strong graph + 3-way plan and 3-way implementation review + deeper rigor | Required | Use the registry-declared third implementation-risk/failure-mode legs; never invent or widen a group outside the sealed route |
 
