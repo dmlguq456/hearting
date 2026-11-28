@@ -282,7 +282,7 @@ gets every agent without its `model` line (one set of agent files serves every
 profile of the home; a provider given only by `-c` on the command line is not seen): the pinned
 models are account models that provider does not serve, and Codex refuses such a
 spawn as `agent type is currently not available`. The agent keeps its reasoning
-effort and sandbox and follows the session model (PG-52). Keep your own
+effort and sandbox and follows the session model. Keep your own
 agents under other names.
 
 A person's session's `spawn_agent` call becomes a `general/explore` unit route when that is certain
@@ -427,12 +427,13 @@ Codex must not consume these Claude-native files as native configuration:
 | Claude-native surface | Codex status |
 |---|---|
 | `adapters/claude/settings.json` | Not consumable; Codex needs wrapper/preflight equivalents |
-| `adapters/claude/commands/` | Not consumable; command-like harness entries use Codex-native Skills |
 | `skills/*/SKILL.md` | Compatibility reference only; Codex should start from `capabilities/README.md` |
 | `adapters/claude/statusline.sh` | Not consumable; input schema is Claude statusline JSON |
 | `adapters/claude/CLAUDE.md` | Reference only; not bootstrap |
 | `adapters/claude/agents/*.md` | Reference only; Codex custom agents are generated from `roles/README.md` |
 | `roles/units/*/*` | Portable source fragments; Codex consumes generated `adapters/codex/modes/*/*.md` guides plus `mode-info` metadata |
+
+Claude command files are not consumable; command-like harness entries use Codex-native Skills.
 
 ## Status Surface Boundary
 
@@ -500,7 +501,7 @@ fallback; the client owns question styling.
 | MCP mapping | Run `adapters/codex/bin/preflight.sh mcp --check` to inspect Codex's native MCP CLI/config surface; do not copy Claude `settings.json` MCP registrations or project `tools/design-mcp` wholesale |
 | dispatch-owner selection | An ordinary dispatch-depth-1 owner uses `dispatch-owner [--adapter <harness>] --dry-run|--register|--start`, a separate mapping row from `headless dispatch` below. It delegates to portable `utilities/dispatch-owner.py`, which prefers the user-local routing policy and runs explicit target → hard eligibility → sealed affinity → profile quality band → fresh headroom → recent-attempt tie-break. Capacity reorders peers or crosses a declared relief threshold but never silently makes OpenCode a deep quality peer. The selector execs only the chosen `adapters/<selected>/bin/dispatch-headless.py`, preserves actual caller runtime separately from selected owner adapter, and forbids completion-policy or unmanaged-poll flags |
 | headless dispatch | Run `preflight.sh headless --check <worktree>` before launch; it verifies native Skills, native Agents, and native Modes. Use `dispatch --dry-run|--register|--start` for registered work. Standard+ dispatch-depth-1 owners use `--completion-delivery auto`: a checked App Server probe selects an ephemeral same-thread supervisor, forced `supervised` fails before registration when unavailable, and explicit/unavailable fallback is reported as `poll-fallback`. A registered quick/solo dispatch-depth-1 owner uses the same App Server supervisor when the probe reports support; otherwise it keeps one-shot `codex exec` without refusal and without input state (`owner-input-unsupported`). Owner corrections are accepted from registration and steer the active turn; one sent after the owner ended BLOCKED continues the route through a replacement owner (shared `dispatch_replacement`); dispatch-depth-2 and non-owner workers stay one-shot `codex exec`. A direct registered dispatch-depth-1 start binds `parent_completion_delivery` to the actual parent runtime, not the child: native Codex → `codex-native-queue`, Claude → `claude-parent-runtime`; a gateway-free Codex parent is admitted with its calling CODEX_THREAD_ID. A low-level operator may explicitly authorize finite recovery with `--allow-unmanaged-parent-poll`, but `dispatch-owner` and model routes cannot select it. The path never creates new Stop state or requires hook trust. The wrapper validates the scalar `capability_mode`, optional non-owner `worker_mode`, behavioral `model_role`, and execution `model_profile` as separate axes; `_kernel/owner` rejects a worker mode. Profiles resolve through `config/models.conf`, caller model/reasoning replacement and substantive registered `mini` are denied, and rows expose resolved tier/granularity for Fleet. Registration materializes the portable kernel, one worker type, route metadata, and assigned Skill/unit. Registry serialization, approval, harvest, and cleanup contracts remain unchanged |
-| completion delivery | Native Codex queue delivery uses the caller CODEX_THREAD_ID (a `spawn_agent` thread's root thread, read from `thread_spawn_edges` in the Codex state DB, so a dispatch a sub-agent starts wakes the session that spawned it, PG-49), at-least-once submission and exact pending/history checks. The interactive launcher and gateway are retired. Registered headless owners keep their separate App Server supervisor. Native question timing is preserved; empty answers are not user decisions. |
+| completion delivery | Native Codex queue delivery uses the caller CODEX_THREAD_ID (a `spawn_agent` thread's root thread, read from `thread_spawn_edges` in the Codex state DB, so a dispatch a sub-agent starts wakes the session that spawned it), at-least-once submission and exact pending/history checks. The interactive launcher and gateway are retired. Registered headless owners keep their separate App Server supervisor. Native question timing is preserved; empty answers are not user decisions. |
 | role modes | Read `roles/MODES.md`, then run `adapters/codex/bin/preflight.sh mode-info <family/mode>`; read the reported `native_mode_path`, obey `fallback=reference-only` only for unsupported modes, and satisfy any named `tool_contract` / `tool_contract_check` before claiming tool-contract modes |
 | mode guides | Use `adapters/codex/modes/<family>/<mode>.md` as the Codex-native realization guide reported by `mode-info`; satisfy named tool contracts or report unavailable before claiming support |
 | design modes | Use `adapters/codex/modes/design/<mode>.md` as the Codex-native realization guide; satisfy `visual-harness` or report unavailable before claiming rendered visual verification |
@@ -736,7 +737,7 @@ intensity or entry scope, the posture a Claude or OpenCode owner process has; a
 depth-2 worker, a `read-only` sandbox and the mid-merge observation fence get no
 network, and nothing else widens it (`codex_owner_network_posture`); a `report` scope is kept by the
 owner instruction on all three, and a report or quick owner can read what it
-reviews (`gh pr view`) (PG-51). Their writable `CODEX_HOME` lives at
+reviews (`gh pr view`). Their writable `CODEX_HOME` lives at
 `homes/codex/<worktree-key>.<release-key>` beneath the canonical dispatch state root,
 outside the source worktree. These homes
 link existing auth/config without copying or mutating credentials and keep

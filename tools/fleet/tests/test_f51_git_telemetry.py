@@ -226,6 +226,17 @@ class F51GitTelemetryTest(unittest.TestCase):
             with mock.patch.object(gitinfo.subprocess, "run", side_effect=run_fail):
                 self.assertIsNone(self._ahead_behind_sync(root))
 
+    def test_an_empty_dot_git_folder_is_not_a_repository(self):
+        with tempfile.TemporaryDirectory() as root:
+            empty = os.path.join(root, "empty")
+            os.makedirs(os.path.join(empty, ".git"))
+            child = os.path.join(empty, "work")
+            os.makedirs(child)
+            self.assertEqual(gitinfo.resolve_gitdir(child), (None, None))
+            self._make_repo(root, ahead=0, behind=0, configure_upstream=False)
+            _linked, main = gitinfo.resolve_gitdir(child)
+            self.assertEqual(os.path.realpath(main), os.path.realpath(os.path.join(root, ".git")))
+
     def test_a19b_configured_parses_quoted_and_dot_sections_case_insensitively(self):
         """Regression: `_configured` reads the gitdir `config` file directly (no
         subprocess), accepting both `[branch "name"]` and `[branch.name]` section forms,

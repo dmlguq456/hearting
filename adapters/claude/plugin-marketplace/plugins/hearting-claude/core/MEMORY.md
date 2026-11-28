@@ -1,6 +1,6 @@
 # Memory — Unified Store (canonical)
 
-> Split from `CONVENTIONS.md` on 2026-06-23. Memory is an independent subsystem. Preserve the §7 numbering. This is the single source; the spec is `<artifact-root>/spec/prd.md` (artifact root: `CONVENTIONS.md §5.1`), and the implementation is `tools/memory/mem.py` plus the dependency-free `protocol_v2.py`, `sync_v2.py`, `git_exchange_v2.py`, and `migration_v2.py` modules.
+> Memory is an independent subsystem. Preserve the §7 numbering. This is the single source; the spec is `<artifact-root>/spec/prd.md` (artifact root: `CONVENTIONS.md §5.1`), and the implementation is `tools/memory/mem.py` plus the dependency-free `protocol_v2.py`, `sync_v2.py`, `git_exchange_v2.py`, and `migration_v2.py` modules.
 
 ## §7. Unified Memory System
 
@@ -166,7 +166,7 @@ Deterministic code may detect mechanical conditions and expose candidates around
 - `mem candidates` owns only tokenization, active/current-project-or-global scope fences, ranking, and output limits. At most three headline-and-ID candidates and 600 UTF-8 bytes are exposed; no hit is an adoption decision.
 - `mem bootstrap-context` owns only the same tokenization, scope fences, ranking, and output limits for a unit-declared topic (or exact `--topic` capsule labels, unit before field); it returns at most four bodies within 6,144 bytes, reads the database read-only, and decides no adoption.
 - `mem recall` and `tools/memory/recall.sh` remain explicit deeper retrieval tools. `mem recall-gate` is the recovery path when a prompt probe is unavailable and may record a contextual `recall` or `skip`; neither path classifies the prompt deterministically.
-- `mem recall --auto` remains retired. `hooks/mem-recall-inject.sh` is now the fail-open portable candidate bridge registered by each active runtime adapter.
+- `hooks/mem-recall-inject.sh` is the fail-open portable candidate bridge registered by each active runtime adapter.
 - `$XDG_STATE_HOME/agent-memory/recall-events.jsonl` remains bounded raw-prompt-free telemetry. `$XDG_STATE_HOME/agent-memory/recall-opportunities/` stores one atomic bounded receipt per hashed session. A search error creates no valid receipt; zero legitimate hits do.
 - Main-session material mutations require a current same-turn receipt or an explicit recall-gate recovery receipt. Registered route-bound workers are exempt and continue to skip main-session memory lifecycle. The runtime-side `bootstrap-context` lookup for a declared unit is outside that lifecycle: read-only, bounded, receipt-free.
 
@@ -180,7 +180,7 @@ Deterministic code may detect mechanical conditions and expose candidates around
 
 ### §7.6. User Profiles — Aspect-to-Consumer Matrix
 
-> Moved from `user_profile/README.md` on 2026-06-23 when the mapping document was removed. **Read profiles from the DB** through `mem profile <stem>` or `python3 <agent-home>/tools/memory/mem.py profile <stem>`. This matrix maps agents to aspects; the aspect body source of truth is the durable/global DB record with `type=profile`. This section is the single source for the matrix. `capabilities/analyze-user.md` and every adapter-native `analyze-user` projection must reference it; root `skills/analyze-user/SKILL.md` is only a compatibility reference.
+> **Read profiles from the DB** through `mem profile <stem>` or `python3 <agent-home>/tools/memory/mem.py profile <stem>`. This matrix maps agents to aspects; the aspect body source of truth is the durable/global DB record with `type=profile`. This section is the single source for the matrix. `capabilities/analyze-user.md` and every adapter-native `analyze-user` projection must reference it; root `skills/analyze-user/SKILL.md` is only a compatibility reference.
 
 | Stem | Domain | Consumers |
 |---|---|---|

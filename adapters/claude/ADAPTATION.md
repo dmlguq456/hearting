@@ -41,7 +41,6 @@ Official surfaces: [CLI flags](https://code.claude.com/docs/en/cli-reference),
 | Hook and permission config | `adapters/claude/settings.json` | `claude_setting/settings.json` |
 | Harness self-identity | `adapters/claude/settings.json` `env` (blank `AGENT_DISPATCH_CALLER_HARNESS` and other harnesses' session IDs, so inherited values are cleared and Claude's own session ID identifies it), installed through `CLAUDE_MANAGED_ENV_KEYS` | the same `settings.json` |
 | Keybindings | `adapters/claude/keybindings.json` | `claude_setting/keybindings.json` |
-| Slash commands | `adapters/claude/commands/` | `claude_setting/commands` |
 | Runtime worker wrappers | `adapters/claude/bin/` | `claude_setting/bin` |
 | Agents | `adapters/claude/agents/` | `claude_setting/agents` |
 | Skills | `adapters/claude/skills/` | `claude_setting/skills` |
@@ -332,9 +331,7 @@ read, a lost write result cannot be read back, or some questions are open and an
 registered): the call is refused with that reason once; in the last case the line names the open
 ids and asks only the others again. A registered worker or
 native subagent runs the native question as before. A hook the harness times out or that dies
-lets the native question open (outside Hearting's control). The frame-answer
-`PostToolUse(AskUserQuestion)` bridge is retired: a registered frame question is answered on
-the question board. Codex has no
+lets the native question open (outside Hearting's control). A registered frame question is answered on the question board. Codex has no
 `PostToolUseFailure` event; its `PostToolUse` also runs after a Bash command that
 exits non-zero (https://learn.chatgpt.com/docs/hooks#posttooluse) and carries the
 same wait clear and index-lock hint there, so the adaptation boundary keeps the
@@ -555,7 +552,6 @@ The following runtime paths must continue to work:
 ~/.claude/README.md
 ~/.claude/settings.json
 ~/.claude/keybindings.json
-~/.claude/commands/
 ~/.claude/statusline.sh
 ~/.claude/skills/
 ~/.claude/agents/
