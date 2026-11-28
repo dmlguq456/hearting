@@ -430,7 +430,8 @@ removed in the unit-catalog migration, and the hand-written `memory-scout` helpe
 retired on 2026-11-28: `adapters/claude/agents/` holds only the generated depth names
 (`light`, `balanced`, `deep`, `general-purpose`). A call naming `memory-scout` starts a
 light `general/explore` unit route only under the next section's conditions (a person's
-session, nothing defines that name, no other hook or rule decides the call); a definition
+session, nothing defines that name, no other hook or rule decides the call, a hook on every tool
+aside); a definition
 the user kept under that name, in any YAML form, runs natively. A spawn
 that names none of them resolves its model through the native-subagent default below.
 
@@ -446,7 +447,9 @@ the name is Hearting's shipped one apart from the rendered `model`/`effort`/prof
 project `.claude/agents/` file, found walking up from the working directory, wins over the user's,
 https://code.claude.com/docs/en/sub-agents#choose-the-subagent-scope; any other file whose frontmatter
 names it, in any YAML form, counts); no other `PreToolUse` hook matches `Agent`/`Task` in the user,
-project, local or managed settings or an installed plugin, because matching hooks run in parallel
+project, local or managed settings or an installed plugin (a group on every tool, with no matcher, an
+empty one or `*`, does not count unless a handler's own `if` names the tool or cannot be read as one tool
+name), because matching hooks run in parallel
 (https://code.claude.com/docs/en/hooks#hook-handler-fields), and Hearting's own command, compared exactly,
 is registered once; no deny/ask rule names `Agent`/`Task`, because those apply whatever a hook returns
 (https://code.claude.com/docs/en/permissions#precedence-among-rules-hooks-and-mods); and the `claude`
