@@ -29,8 +29,8 @@ UserPromptSubmit bridge already uses for queued receipts:
    exactly as before, and a notice beside it is still carried.
 2. **One follow-through pass.** When this turn received a Hearting record whose
    required action is not plain reading (or a verified peer message addressed to
-   this thread whose kind asks for work — a request, ``[handoff]`` or ``[gate]``
-   in ``peer_request.message_kind``; not a quoted trailer, an ordinary untagged
+   this thread whose kind asks for work — a request, a sealed handoff card,
+   ``[handoff]`` or ``[gate]`` in ``peer_request.message_kind``; not a quoted trailer, an ordinary untagged
    message, or a ``[report]``/``[notice]`` that only needs reading), and the model ended
    the turn without running any tool after it, Stop continues the turn once with
    that required action. The model may still end with a one-line reason; there
@@ -338,9 +338,20 @@ def _peer_body(text: str) -> str:
 def _peer_body_first_line(text: str, origin: dict | None = None) -> str:
     """The body's first line, read the way the receive record reads it
     (``session_tidy._received_prompt_line``: a verified large message's sealed
-    body, otherwise the unwrapped prompt)."""
+    body, otherwise the unwrapped prompt). When that original cannot be read
+    now, the verified envelope's preview line is its first line, for the kind
+    only: acting still reads the complete original."""
     import session_tidy
-    return session_tidy._received_prompt_line(_peer_body(text), origin or {})
+    body = _peer_body(text)
+    line = session_tidy._received_prompt_line(body, origin or {})
+    head = body.strip().splitlines()[:2]
+    if len(head) == 2 and _LONG_PEER_HEADER.fullmatch(line):
+        return head[1]
+    return line
+
+
+# ``peer-message._body_reference_envelope``'s first line (its reader matches the same).
+_LONG_PEER_HEADER = re.compile(r"Long peer message \(\d+ UTF-8 bytes\)\. Preview only; do not act on it:")
 
 
 _PEER_DISPLAY_TAIL = re.compile(
@@ -388,10 +399,10 @@ def peer_body_item(text: str, origin: dict | None = None) -> dict | None:
     A sealed request role (``peer_request``) decides first: a request is owed a
     follow-through, a report or cancel notice only needs reading. Otherwise the
     first line decides, through the same table (``peer_request.message_kind``,
-    also the ledger's and the Claude record hook's): a request line, ``[handoff]``
-    or ``[gate]`` is owed one; a ``[report]``/``[notice]`` only needs reading
-    (PG-46), and an untagged ordinary message (``steer``) is the turn's prompt
-    itself, answered by the turn's own reply."""
+    also the ledger's and the Claude record hook's): a sealed handoff card, a
+    request line, ``[handoff]`` or ``[gate]`` is owed one; a ``[report]``/
+    ``[notice]`` only needs reading (PG-46), and an untagged ordinary message
+    (``steer``) is the turn's prompt itself, answered by the turn's own reply."""
     ref = (origin or {}).get("transfer_ref")
     transfer = _sealed_transfer(ref) if isinstance(ref, str) and ref else None
     if transfer is not None:
@@ -407,7 +418,7 @@ def peer_body_item(text: str, origin: dict | None = None) -> dict | None:
             pass
     try:
         import peer_request
-        kind, read_only = peer_request.message_kind(_peer_body_first_line(text or "", origin))
+        kind, read_only = peer_request.message_kind(_peer_body_first_line(text or "", origin), transfer)
     except Exception:  # noqa: BLE001 - an unreadable body reads as an ordinary message
         return None
     if read_only or kind == "steer":

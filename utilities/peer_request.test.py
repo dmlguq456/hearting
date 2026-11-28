@@ -622,6 +622,9 @@ class KindAndRetentionTest(Fixture):
         self.assertEqual(pr.message_kind("plain words", sealed), ("report", True))
         sealed = {"request": pr.request_seal("rq-aaaaaa", 1, "request")}
         self.assertEqual(pr.message_kind("[report] looks like one", sealed), ("request", False))
+        # A sealed handoff transfer is a handoff whatever its card's first line says.
+        self.assertEqual(pr.message_kind("read this card", {"handoff": {"card_generation": 7}}),
+                         ("handoff", False))
 
     def test_l_retention_removes_only_closed_records_older_than_fourteen_days(self):
         old_open, _ = self.new_request(title="open")

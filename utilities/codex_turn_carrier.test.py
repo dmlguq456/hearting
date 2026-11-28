@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -539,10 +540,16 @@ class EquivalentInputTest(CarrierCase):
     def paste(text):
         return '<pasted_content id="p1">\n' + text + '\n</pasted_content id="p1">'
 
-    def representations(self, harness, body):
+    # The session-tidy handoff sender's card (``_handoff_send``): its body is the card as
+    # written, with no first-line marker; only the sealed transfer says it is a handoff.
+    CARD = "read this card"
+    HANDOFF = {"card_generation": 7, "target": "w1:p1",
+               "card_body_sha256": "0" * 64, "prompt_seq": 1}
+
+    def representations(self, harness, body, **sealed):
         sid = self.CLAUDE_SID if harness == "claude" else self.CODEX_SID
-        text, _ref = self.peer.prepare_peer_message(
-            body, self.SENDER, {"harness": harness, "session_id": sid}, defer=True)
+        text, ref = self.peer.prepare_peer_message(
+            body, self.SENDER, {"harness": harness, "session_id": sid}, defer=True, **sealed)
         rows = [("plain", "prompt", text), ("whole-paste", "prompt", self.paste(text))]
         if harness == "claude":
             native = ('<cross-session-message from="uds:/private/peer.sock" '
@@ -551,7 +558,7 @@ class EquivalentInputTest(CarrierCase):
                      ("cross-session+paste", "prompt", self.paste(native)),
                      ("hook-context", "context", text),
                      ("hook-context+paste", "context", self.paste(text))]
-        return sid, rows
+        return sid, rows, ref
 
     def continuations(self, sid, tid, items, payload=None):
         carrier.note_received(sid, tid, [item for item in items if item], root=self.root)
@@ -560,24 +567,32 @@ class EquivalentInputTest(CarrierCase):
         return 1 if carrier.follow_through(sid, tid, self.root) else 0
 
     # (first-line marker, owed passes): only a kind that asks for work is owed one; an
-    # untagged ordinary message (steer) is the turn's prompt itself.
+    # untagged ordinary message (steer) is the turn's prompt itself. ``None`` is the
+    # sealed handoff card, owed one by its transfer whatever its first line.
     MARKERS = (("[report]", 0), ("[notice]", 0), ("", 0),
-               ("[요청 rq-aaaaaa] [a] → [b]", 1), ("[handoff]", 1), ("[gate]", 1))
+               ("[요청 rq-aaaaaa] [a] → [b]", 1), ("[handoff]", 1), ("[gate]", 1), (None, 1))
 
     def test_same_sealed_body_gets_the_same_judgment_in_every_representation(self):
         table, broken = [], []
+        hook = self.claude_hook()
         for harness in ("claude", "codex"):
             for number, (marker, expected) in enumerate(self.MARKERS):
-                body = (marker + " Private result." if marker else "Please run the check.")
-                sid, rows = self.representations(harness, body)
+                body = (self.CARD if marker is None else marker + " Private result." if marker
+                        else "Please run the check.")
+                sealed = {"handoff": self.HANDOFF} if marker is None else {}
+                sid, rows, ref = self.representations(harness, body, **sealed)
                 for index, (label, where, text) in enumerate(rows):
+                    if sealed and label.startswith("cross-session"):
+                        continue  # Claude's own SendMessage envelope carries no Hearting transfer
+                    # Hook context: the rows Claude's flushed context showed (``emit_peer_context``).
                     item = (carrier.peer_report_item(text, sid, harness) if where == "prompt"
-                            else carrier.peer_body_item(text))
+                            else hook._peer_items([{"peer": True, "text": text, "ref": ref}])[0])
                     got = self.continuations(sid, f"{harness}-{number}-{index}", [item])
-                    table.append((harness, label, marker or "none", got))
+                    name = "handoff-card" if marker is None else marker or "none"
+                    table.append((harness, label, name, got))
                     if got != expected:
-                        broken.append((harness, label, marker or "none", got))
-        self.assertEqual(len(table), 48)
+                        broken.append((harness, label, name, got))
+        self.assertEqual(len(table), 54)
         self.assertEqual(broken, [], table)
 
     # --- each harness's own prompt and Stop boundaries ---------------------
@@ -629,7 +644,7 @@ class EquivalentInputTest(CarrierCase):
             for number, (body, owed) in enumerate((("Installed; no answer needed.", False),
                                                     ("[handoff] Take card T-1.", True))):
                 with self.subTest(harness=harness, body=body):
-                    sid, rows = self.representations(harness, body)
+                    sid, rows, _ref = self.representations(harness, body)
                     self.receive(harness, sid, f"stop-{number}", rows[0][2])
                     out = self.stop(harness, sid, f"stop-{number}")
                     if owed:
@@ -640,14 +655,14 @@ class EquivalentInputTest(CarrierCase):
 
     def test_an_untagged_peer_body_shown_as_claude_hook_context_owes_nothing(self):
         hook = self.claude_hook()
-        sid, rows = self.representations("claude", "Installed; no answer needed.")
-        shown = [{"peer": True, "text": text} for _label, where, text in rows if where == "context"]
+        sid, rows, ref = self.representations("claude", "Installed; no answer needed.")
+        shown = [{"peer": True, "text": text, "ref": ref} for _label, where, text in rows if where == "context"]
         self.assertEqual(len(shown), 2)
         self.assertEqual([item for item in hook._peer_items(shown) if item], [])
         hook.note_turn_received({"session_id": sid, "prompt_id": "ctx-1"}, [], hook._peer_items(shown))
         self.assertEqual(carrier.read_state(sid, "ctx-1", self.root).get("owed") or [], [])
-        _sid, rows = self.representations("claude", "[gate] Answer the card.")
-        shown = [{"peer": True, "text": text} for _label, where, text in rows if where == "context"]
+        _sid, rows, ref = self.representations("claude", "[gate] Answer the card.")
+        shown = [{"peer": True, "text": text, "ref": ref} for _label, where, text in rows if where == "context"]
         self.assertEqual(len([item for item in hook._peer_items(shown) if item]), 2)
 
     def test_a_sealed_request_is_owed_whatever_its_line_and_names_show_and_report(self):
@@ -676,12 +691,83 @@ class EquivalentInputTest(CarrierCase):
                     self.assertIn('peer-steward.py" show rq-abcdef', out[0]["reason"])
                     self.assertIn('peer-steward.py" report rq-abcdef --rev 2', out[0]["reason"])
 
+    def test_a_sealed_handoff_card_without_a_marker_is_owed_once_in_both_harnesses(self):
+        # The card arrives as written; its sealed transfer (``handoff``) says it is to be
+        # accepted, not only read. Claude's hook context first: the rows its real flush returns.
+        hook = self.claude_hook()
+        sid, _rows, ref = self.representations("claude", self.CARD, handoff=self.HANDOFF)
+        shown = self.peer.emit_peer_context({"harness": "claude", "session_id": sid},
+                                            "PostToolUse", stream=io.StringIO())
+        self.assertEqual([row.get("ref") for row in shown], [ref])
+        hook.note_turn_received({"session_id": sid, "prompt_id": "card-ctx"}, [], hook._peer_items(shown))
+        self.assertEqual([o["decision"] for o in self.stop("claude", sid, "card-ctx")], ["block"])
+        for harness in ("claude", "codex"):
+            with self.subTest(harness=harness):
+                sid, rows, ref = self.representations(harness, self.CARD, handoff=self.HANDOFF)
+                self.assertTrue(rows[0][2].startswith(self.CARD + "\n"))
+                self.assertIn("handoff accept " + ref, rows[0][2])
+                self.receive(harness, sid, "card-1", rows[0][2])
+                out = self.stop(harness, sid, "card-1")
+                self.assertEqual([o["decision"] for o in out], ["block"])
+                self.assertIn("another session's report arrived", out[0]["reason"])
+                self.assertEqual(self.stop(harness, sid, "card-1"), [])
+
+    def test_a_sealed_request_whose_seal_cannot_be_read_keeps_its_line(self):
+        # Seal lookup failure alone: the request's own line (``[요청 rq-…]``) still owes the pass.
+        import peer_request
+        for harness in ("claude", "codex"):
+            sid = self.CLAUDE_SID if harness == "claude" else self.CODEX_SID
+            with self.subTest(harness=harness):
+                text, _ref = self.peer.prepare_peer_message(
+                    "SEALED-BODY", self.SENDER, {"harness": harness, "session_id": sid}, defer=True,
+                    request={"seal": peer_request.request_seal("rq-abcdef", 2, "request"),
+                             "line": "[요청 rq-abcdef] [a] → [b] check"})
+                with mock.patch.object(carrier, "_sealed_transfer", return_value=None):
+                    self.assertEqual(carrier.peer_report_item(text, sid, harness),
+                                     {"kind": "peer-report", "required_action": "follow-through"})
+                    self.receive(harness, sid, "seal-gone", text)
+                out = self.stop(harness, sid, "seal-gone")
+                self.assertEqual([o["decision"] for o in out], ["block"])
+
+    def test_a_long_marked_message_keeps_its_kind_when_its_original_cannot_be_read(self):
+        # Original reading failure alone: a Codex file-reference message whose original is
+        # moved just after its origin was verified is classified from its sealed preview
+        # line; acting still reads the complete original. Untagged or read-only stays 0.
+        import session_tidy
+        verify, moved = session_tidy._current_request_origin, []
+
+        def verified_then_moved(prompt, harness, sid):
+            origin = verify(prompt, harness, sid)
+            path = Path(re.search(r"before acting: `([^`]+)`", prompt).group(1))
+            if path.exists():
+                moved.append((path, path.rename(path.with_name(path.name + ".away"))))
+            return origin
+        filler = "\n".join("constraint %03d: read through the final line" % n for n in range(80))
+        recipient = {"harness": "codex", "session_id": self.CODEX_SID}
+        with mock.patch.object(self.peer, "_reference_access_evidence_valid", return_value=True):
+            for number, (line, owed) in enumerate((
+                    ("[handoff] Take card T-2.", 1), ("[gate] Answer the card.", 1),
+                    ("[요청 rq-abcdef] [a] → [b] check", 1),
+                    ("Installed; no answer needed.", 0), ("[report] T-2 finished", 0))):
+                with self.subTest(line=line):
+                    text, _ref = self.peer.prepare_peer_message(
+                        line + "\n" + filler, self.SENDER, recipient, defer=True, reference_evidence={})
+                    self.assertTrue(text.startswith("Long peer message ("), text[:80])
+                    self.assertEqual(self.continuations(self.CODEX_SID, f"long-{number}", [
+                        carrier.peer_report_item(text, self.CODEX_SID)]), owed)
+                    with mock.patch.object(session_tidy, "_current_request_origin",
+                                           side_effect=verified_then_moved):
+                        self.receive("codex", self.CODEX_SID, f"gone-{number}", text)
+                    self.assertEqual(len(moved), number + 1)
+                    out = self.stop("codex", self.CODEX_SID, f"gone-{number}")
+                    self.assertEqual(len(out), owed)
+
     def test_a_failed_completion_beside_an_untagged_peer_message_keeps_only_its_line(self):
         failure = {"delivery_id": "d-fail", "receipt": {"children": [
             {"attempt_id": "att-" + "c" * 32, "required_action": "inspect-done-failure"}]}}
         for harness in ("claude", "codex"):
             with self.subTest(harness=harness):
-                sid, rows = self.representations(harness, "Installed; no answer needed.")
+                sid, rows, _ref = self.representations(harness, "Installed; no answer needed.")
                 self.receive(harness, sid, "mixed-1", rows[0][2], [failure])
                 out = self.stop(harness, sid, "mixed-1")
                 self.assertEqual(len(out), 1)
