@@ -987,28 +987,32 @@ class DispatchOwnerTests(unittest.TestCase):
         self.assertIn("quality_band=last_resort", result.stdout)
 
     def test_a_dropped_allocation_cell_reads_as_its_default_and_the_receipt_names_it(self):
-        # PR #1937 review R5: an unsealed owner read `[codxe, claude]` as no
-        # preference with no warning. The cell alone is dropped (a healthy
-        # sibling still steers the choice) and the receipt says which one.
-        path = self.balanced_quality_config()
-        text = path.read_text(encoding="utf-8")
-        gate = "  usage_gate_used_percent: 90\n"
+        # PR #1937 review R5: an unsealed owner read a mistyped `owner_order` as no
+        # preference with no warning. The cell alone is dropped (a healthy sibling
+        # still steers the choice) and the receipt says which one. Codex/OpenCode
+        # only, so the dry run needs no Claude CLI.
+        path = self.home / "dispatch-defaults-drop.yaml"
+        text = ("schema_version: 3\nharnesses:\n  enabled: [codex, opencode]\nprofiles:\n"
+                + "".join(f"  {name}:\n    primary: [codex, opencode]\n    relief: []\n    last_resort: []\n"
+                          "    promote_relief_below: 0\n" for name in ("deep", "balanced-deep", "light", "mini"))
+                + "allocation:\n  strategy: balanced\n  window: 30\n  usage_gate_used_percent: 90\n")
 
         def run(extra):
-            path.write_text(text.replace(gate, gate + extra), encoding="utf-8")
+            path.write_text(text + extra + "capabilities:\n", encoding="utf-8")
             result = self.run_owner(config=path, model_profile="deep")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             lines = result.stdout.splitlines()
             adapter = next(line.split("=", 1)[1] for line in lines if line.startswith("adapter="))
             return adapter, [line for line in lines if line.startswith("warning=")], lines
 
-        self.assertEqual(run("  owner_order: [codex, claude]\n")[:2], ("codex", []))
-        adapter, warnings, _lines = run("  owner_order: [codxe, claude]\n")
-        self.assertEqual(adapter, "claude")
+        self.assertEqual(run("")[:2], ("codex", []))
+        self.assertEqual(run("  owner_order: [opencode, codex]\n")[:2], ("opencode", []))
+        adapter, warnings, _lines = run("  owner_order: [opencdoe, codex]\n")
+        self.assertEqual(adapter, "codex")
         self.assertEqual(warnings, ["warning=dispatch-defaults:allocation.owner_order ignored: "
                                     "allocation.owner_order must be a list of distinct known harnesses"])
-        adapter, warnings, lines = run("  owner_order: [codex, claude]\n  depth_affinity_weight: 1.2\n")
-        self.assertEqual(adapter, "codex")
+        adapter, warnings, lines = run("  owner_order: [opencode, codex]\n  depth_affinity_weight: 1.2\n")
+        self.assertEqual(adapter, "opencode")
         self.assertIn("depth_affinity_weight=0.5", lines)
         self.assertEqual(warnings, ["warning=dispatch-defaults:allocation.depth_affinity_weight ignored: "
                                     "allocation.depth_affinity_weight must be a number from 0.0 to 1.0"])
