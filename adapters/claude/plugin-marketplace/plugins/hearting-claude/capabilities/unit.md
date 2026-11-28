@@ -19,7 +19,7 @@ The route has no intensity: one unit does one job and nothing checks it (its rec
 
 | Node | Kind | Runs as | Model |
 |---|---|---|---|
-| `unit` | map-worker, the named unit | a registered depth-1 attempt, launched by the depth-0 session (`launch_authority: depth-0`) | the grade a `team` route gives that unit: the strongest the shipped recipes declare for it, `light` for a unit no recipe runs (`staged_unit_profile`); `--profile` overrides it; `top` is not available |
+| `unit` | map-worker, the named unit | a registered depth-1 attempt, launched by the depth-0 session (`launch_authority: depth-0`) | `--profile` is read first and overrides it; `top` is not available. Otherwise `light`, unless `staged_unit_profile` finds a stronger one: the strongest grade the shipped recipes declare for that unit on a default stage node or one that lists it among its unit choices, or on an auxiliary-check leg named for it; a group's other legs (for example a failure-mode review) are not read, so `qa/code-review` alone is `light` |
 
 The node's unit, role and worker type are the unit head's. The recipe holds only the template (`capabilities/topologies.json`, recipe `unit`), so the expected node of a sealed route is read from the recipe and the head, not from a table of node ids.
 

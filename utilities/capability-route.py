@@ -1068,7 +1068,7 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
     field_source = "explicit" if field is not None else None
     if unit is not None:
         capability, capability_mode, shape, field, field_source = _compose_unit_arguments(
-            registry, unit, capability=capability, capability_mode=capability_mode, shape=shape,
+            registry, unit, capability=capability, capability_mode=capability_mode, shape=typed_shape,   # a refusal repeats the typed word
             intensity=intensity, field=field, graph=graph, route_plan=route_plan, signals=signals,
             execution_scope=execution_scope)
         capability_source = capability_source or "explicit"
@@ -1914,7 +1914,7 @@ def main():
     cp.add_argument("--profile", choices=sorted(PROFILE.PORTABLE_PROFILES),
                     help="explicit model budget for owner and model nodes; node-specific --explicit-profiles takes precedence; mini only with --shape direct (a registered owner or stage needs light or higher)")
     cp.add_argument("--shape",choices=COMPOSE_SHAPE_WORDS,metavar="{direct,solo,team}",default=None,help="direct (inline) | solo (one registered owner) | team (an owner and stage workers: the capability recipe, optionally narrowed by --graph; `staged` is the same form) | omit --shape and two top frame legs propose the route (explicit quick/direct may use one deep leg for unprotected work; --capability, --capability-mode, --graph and --profile are recorded as hints only); use --shape direct for inline work; --graph without --shape is a frame routing hint")
-    cp.add_argument("--graph",default=None,help="optional staged subgraph in your order (see `capability-route.py stages --capability <cap>` for valid ids); incompatible inherited parallel presets are omitted; optional :unit override, e.g. execute,test,report")
+    cp.add_argument("--graph",default=None,help="optional team subgraph in your order (see `capability-route.py stages --capability <cap>` for valid ids); incompatible inherited parallel presets are omitted; optional :unit override, e.g. execute,test,report")
     cp.add_argument("--execution-scope", choices=("complete", "report"), default=None,
                     help="optional scope already selected in the existing start confirmation; it is not approval evidence")
     cp.add_argument("--capability",default=None,help="the kind (preset recipe); a direct, solo or team shape names it, --field, or both; a hint only when --shape is omitted"); cp.add_argument("--capability-mode",default=None)
@@ -1930,7 +1930,7 @@ def main():
     cp.add_argument("--spec-read",default="auto",help="auto: refuse when a spec/prd.md exists unless you name it here")
     cp.add_argument("--drift-verdict",default=None); cp.add_argument("--tracking",choices=sorted(TRACKING),default=None)
     cp.add_argument("--artifact-guard",default=None)
-    cp.add_argument("--children",default=None,help="comma list of child harnesses to probe for staged/solo (default: every harness enabled in the dispatch-defaults policy, plus pinned ones)")
+    cp.add_argument("--children",default=None,help="comma list of child harnesses to probe for team/solo (default: every harness enabled in the dispatch-defaults policy, plus pinned ones)")
     cp.add_argument("--parent-harness",default=None,choices=("claude","codex","opencode"),help="default: actual parent runtime")
     cp.add_argument("--jobs",default=None,help="registry for the readiness probe (default AGENT_DISPATCH_JOBS or the stable state root)")
     cp.add_argument("--dispatch-evidence",help="checked evidence JSON (skips the live probe)")

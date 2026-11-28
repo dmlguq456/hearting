@@ -236,6 +236,20 @@ class UnitComposeTest(F.FramedBase):
         self.assertEqual(route["nodes"][0]["model_profile"], "deep")
         self.sealed(route)
 
+    def test_a_refusal_repeats_the_shape_word_that_was_typed_team_or_staged(self):
+        # `team` is the person's word for the recorded `staged`: the refusal names the one that was typed, with or without
+        # an intensity beside it (the shape is checked first).
+        for typed in ("team", "staged"):
+            for extra in ({}, {"intensity": "standard"}):
+                with self.subTest(typed=typed, extra=extra), self.assertRaises(ValueError) as refused:
+                    self.unit("qa/code-review", shape="staged", shape_word=typed, **extra)
+                self.assertEqual(str(refused.exception),
+                                 f"compose-unit-conflict:--shape {typed} (--unit is the kind unit: one leg of that unit)")
+        # the other typed intensity conflict keeps its text (`solo` agrees with the unit, the intensity does not)
+        with self.assertRaises(ValueError) as refused:
+            self.unit("qa/code-review", shape="solo", shape_word="solo", intensity="standard")
+        self.assertTrue(str(refused.exception).startswith("compose-unit-conflict:--intensity standard"))
+
     def test_the_refusal_of_an_intensity_says_a_unit_route_has_no_intensity(self):
         # 11-20: "unit에는 강도를 표시안하는게 맞겠네". An intensity other than the old `quick` is refused in a text that
         # tells where checking is opened; `quick` (an old command) is accepted and ignored; another flag's text says no `quick`.
@@ -392,6 +406,12 @@ class UnitCliTest(F.FramedBase):
                               (["--unit", "qa/nope", "--explain"], "capability-route: compose-unit-unknown:qa/nope"),
                               (["--unit", "qa/code-review", "--shape", "staged", "--explain"],
                                "capability-route: compose-unit-conflict:--shape staged"),
+                              (["--unit", "qa/code-review", "--shape", "team", "--explain"],
+                               "capability-route: compose-unit-conflict:--shape team"),
+                              (["--capability", "autopilot-code", "--shape", "team", "--intensity", "quick", "--explain"],
+                               "capability-route: compose-shape-intensity-mismatch:team (allowed:"),
+                              (["--capability", "autopilot-code", "--shape", "staged", "--intensity", "quick", "--explain"],
+                               "capability-route: compose-shape-intensity-mismatch:staged (allowed:"),
                               (["--unit", "qa/code-review", "--capability", "autopilot-code", "--explain"],
                                "capability-route: compose-unit-conflict:--capability autopilot-code")):
             with self.subTest(extra=extra):
