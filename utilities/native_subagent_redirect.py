@@ -7,7 +7,9 @@ that is not certain leaves the native call exactly as it was, with nothing print
 - The definition the harness picks for the name is Hearting's shipped one (apart from the lines activation
   renders for the user's models) or the harness's built-in, or a retired name (`memory-scout`) nothing defines,
   and the call carries nothing a brief cannot.
-- Nothing else decides the same call: no other hook or permission rule in a configuration the hook reads,
+- Nothing else decides the same call: no other hook or permission rule in a configuration the hook reads (a hook
+  group on every tool, with no matcher, an empty one or `*`, does not count unless a handler's own `if` names the
+  tool or cannot be read as one tool name),
   no layer added on the harness's command line, and Hearting's own hook registered exactly once.
 - The caller is a person's session or the one worker form below, and not a native subagent (unknown counts as
   not).
