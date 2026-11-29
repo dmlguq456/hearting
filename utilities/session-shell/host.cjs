@@ -759,8 +759,8 @@ function tableGuide(kind){
     :kind==='NOW'?label(table?.page?'popup_now_page':'popup_now',table?.page?'Enter back to the list':'↑↓ · Enter read that part')
     // 11-21: the status popup with a list screen names its keys; one without (a hand-written page, none) keeps the keys it had.
     // (the document read whole has the keys every popup has: its Esc goes back to the list, and Enter does too)
-    // 11-26: the backlog's board names its own keys too (`k/a/d` group, `t` state, `/` find, Home/End).
-    :kind==='BACKLOG'&&table?.board&&table.screen!=='full'?label('popup_backlog','↑↓ · Enter open · k/a/d group · t state · / find · Home/End')
+    // 11-26: the backlog's board names its own keys too (`k/a/d` group, `t` state, `/` find, Home/End); 11-29 adds `o` (topic).
+    :kind==='BACKLOG'&&table?.board&&table.screen!=='full'?label('popup_backlog','↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End')
     :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open'):'';
   const fold=label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel');
   return [own,label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',fold)].filter(Boolean);
@@ -1003,9 +1003,10 @@ function askTable(){
       // other answer (`askDoc`); for any other document the rows as they always came, with Fleet's lines after.
       t.title=typeof result.title==='string'?result.title:'';
       // 11-26: the backlog's answer is its board (one short row per item); the board's state is kept while the popup stands.
+      // (11-29: `newState(board)` opens a document with a topic on Topic; a board already open keeps the grouping the person chose.)
       const board=t.kind==='BACKLOG'?backlogBoard.fromAnswer(result):null;
       t.board=board;
-      if(board){t.boardState=t.boardState||backlogBoard.newState();backlogBoard.prepare(board,t.boardState,t);t.listing=boardEntries(t);}
+      if(board){t.boardState=t.boardState||backlogBoard.newState(board);backlogBoard.prepare(board,t.boardState,t);t.listing=boardEntries(t);}
       else t.listing=statusEntries(result);
       if(t.listing){
         t.rows=[];

@@ -125,6 +125,7 @@ dispatch depth, model role, tests, safety, or validation.
 - Memory: `core/MEMORY.md`
 - Capabilities, roles, modes: `capabilities/README.md`, `roles/README.md`, `roles/MODES.md`
 - Route health: `hearting run workflow-supervisor status --route <id> --json`
+- Put-off work, its topics and closing it (`backlog.md`): `core/ARTIFACT_META.md` `backlog.md`
 - Compute hosts: `compute-hosts`, `~/.config/hearting/compute-hosts.yaml`; receipts show GPU headroom
 - This runtime's commands and edge cases: the adapter `README.md` and `ADAPTATION.md`
 

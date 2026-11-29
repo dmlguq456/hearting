@@ -222,7 +222,7 @@ never orders a move or a delete.
 | `.git/`, `.agents/`, `.codex/`, `.probe-*/` | runtime residue that lives beside artifacts without being one | `C-LEG(runtime-residue)` |
 | `_scratch/` | the sole exact census exclusion | `C-SCR` |
 | `README.md`, `index.html`, `all-campaigns.md`, `all-campaigns.html`, `all-spec.md`, `all-spec.html`, `recent-route-reports.md`, `recent-route-reports.html` (files) | derived read entrance that Hearting rewrites (not canonical; not an admission, census or residue input; a same-named file without the generator's `<!-- hearting:artifact-entrance v1 -->` marker stays with its owner: the generator leaves it unchanged and in place) | `C-RT` |
-| `backlog.md` (file) | a root document that a person or a session writes (what was put off, `core/ARTIFACT_META.md` `backlog.md`); Hearting only reads it. Not canonical; not an admission, census or residue input, and not an entrance file (Hearting does not rewrite it) | `C-RT` |
+| `backlog.md`, `backlog-closed.md` (files) | root documents that a person or a session writes (what was put off, `core/ARTIFACT_META.md` `backlog.md`, and the record of the jobs that are done beside it, with the day and the evidence they closed); Hearting only reads them. Not canonical; not an admission, census or residue input, and not entrance files (Hearting does not rewrite them). The older `backlog-closed-*.md` files are read-only history and stay where they are | `C-RT` |
 
 The following paths are a sealed-evidence exception set. These exact prefixes
 (and their descendants) or exact files take precedence over their parent

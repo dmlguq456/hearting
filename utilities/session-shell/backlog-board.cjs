@@ -1,18 +1,21 @@
 'use strict';
-// The BACKLOG board (11-26, scheme A; the person: "A — FIX · TASK · NOTE에 상태(Discuss 등)와 영역을 더하고, 판은 영역별로 묶어 봄").
+// The BACKLOG board (11-26, scheme A; the person: "A — FIX · TASK · NOTE에 상태(Discuss 등)와 영역을 더하고, 판은 영역별로 묶어 봄";
+// 11-29: "백로그에 주제의 개념을 추가하자" — a topic is the result the person wants, a `###` heading in the document).
 //
 // The backend (`session_status.backlog_board`) sends the document's head and one short row per item, newest first (the latest date
-// first, the same date in the document's order, no date last): `[key, kind, date, area, state, title, campaign]`. This file makes the
+// first, the same date in the document's order, no date last): `[key, kind, date, area, state, title, campaign]`, and with a document
+// that has topics an eighth cell (the item's topic's index) plus `topics: [[name, campaign index], …]`. This file makes the
 // status list's entries (`status-list.cjs`, which lays them out and moves the choice) from those rows by the board's own state: what
-// they are grouped by (`k` kind, `a` area, `d` date), which state is shown (`t`: All, Discuss, Ready, Waiting, No state) and what is
-// being found (`/` a title, `Tab` first for an area's name). That state is the open popup's alone (`newState`, kept on the popup's table);
-// nothing is written, asked or started here, and nothing is read but the answer it is given.
+// they are grouped by (`k` kind, `a` area, `d` date, `o` topic; a document with a topic opens on Topic), which state is shown (`t`: All,
+// Discuss, Ready, Waiting, No state) and what is being found (`/` a title, `Tab` first for an area's name, again for a topic's). That
+// state is the open popup's alone (`newState`, kept on the popup's table); nothing is written, asked or started here, and nothing is
+// read but the answer it is given.
 //
 // The groups' open state is the status list's own (`fold`, a set of the open groups' ids); a view that filters or finds stands with every
 // group open (its heads are not pressed). Inside a group the items keep the answer's order, so the newest stand first.
 
-const AXIS_WORDS = { kind: 'Kind', area: 'Area', date: 'Date' };
-const AXIS_KEYS = { k: 'kind', a: 'area', d: 'date' };
+const AXIS_WORDS = { kind: 'Kind', area: 'Area', date: 'Date', topic: 'Topic' };
+const AXIS_KEYS = { k: 'kind', a: 'area', d: 'date', o: 'topic' };
 const KIND_ORDER = ['fix', 'task', 'tbd', 'note'];
 const KIND_WORDS = { fix: 'FIX', task: 'TASK', note: 'NOTE', tbd: 'TBD' };
 const KIND_STYLES = { fix: 'lvl_y', task: 'lvl_g', note: 'dim', tbd: 'dim' };
@@ -29,7 +32,9 @@ const defaultMeasure = text => [...String(text)].reduce((n, c) => n + (c.codePoi
 const fold = text => String(text).split(/\s+/).filter(Boolean).join(' ').toLowerCase();
 
 // The board from the backend's answer (`result.board`), or null where the answer has none. Every value is checked here: a row with no key is
-// left out, a kind that is none of the three is TBD, a date that is not `YYYY-MM-DD` is none, a state that is none of the three is none.
+// left out, a kind that is none of the three is TBD, a date that is not `YYYY-MM-DD` is none, a state that is none of the three is none, and a
+// topic index that is not one the answer's `topics` has is no topic (-1). A campaign a topic's index names is its name (` · <campaign>` joins a
+// topic whose name stands under two campaigns).
 function fromAnswer(result) {
   const b = result && result.board;
   if (!b || typeof b !== 'object' || !Array.isArray(b.items)) return null;
@@ -37,21 +42,36 @@ function fromAnswer(result) {
   const named = {};
   for (const [name, at] of Object.entries(b.styles && typeof b.styles === 'object' ? b.styles : {})) if (Number.isInteger(at) && styles[at]) named[name] = styles[at];
   const campaigns = Array.isArray(b.campaigns) ? b.campaigns.map(String) : [];
+  const topics = [];
+  if (Array.isArray(b.topics)) for (const t of b.topics) {
+    if (!Array.isArray(t) || typeof t[0] !== 'string') continue;
+    const campaign = Number.isInteger(t[1]) && campaigns[t[1]] !== undefined ? campaigns[t[1]] : '';
+    topics.push({ name: t[0], campaign, word: t[0] });
+  }
+  const seen = {};
+  for (const t of topics) seen[fold(t.name)] = (seen[fold(t.name)] || 0) + 1;
+  for (const t of topics) if (seen[fold(t.name)] > 1 && t.campaign) t.word = t.name + ' · ' + t.campaign;
   const items = [];
   for (const row of b.items) {
     if (!Array.isArray(row) || typeof row[0] !== 'string' || !row[0].startsWith('i:')) continue;
     const kind = ['fix', 'task', 'note'].includes(row[1]) ? row[1] : 'tbd';
+    const at = Number.isInteger(row[7]) && row[7] >= 0 && row[7] < topics.length ? row[7] : -1;
+    const topic = at >= 0 ? topics[at] : null;
     items.push({ key: row[0], kind, date: DAY.test(String(row[2] || '')) ? String(row[2]) : '', area: String(row[3] || '').trim(),
-      state: STATES[row[4]] ? row[4] : '', title: String(row[5] ?? ''), campaign: campaigns[row[6]] ?? '' });
+      state: STATES[row[4]] ? row[4] : '', title: String(row[5] ?? ''), campaign: campaigns[row[6]] ?? '',
+      topic: at, topicName: topic ? topic.name : '', topicWord: topic ? topic.word : 'No topic' });
   }
   const count = v => Number.isInteger(v) && v >= 0 ? v : 0, c = b.counts && typeof b.counts === 'object' ? b.counts : {};
-  return { title: String(b.title || ''), updated: String(b.updated || ''), old: b.old === true, cut: b.cut === true,
+  return { title: String(b.title || ''), updated: String(b.updated || ''), old: b.old === true, cut: b.cut === true, topics,
     total: Math.max(count(b.total), items.length), items, styles: named,
-    counts: Object.fromEntries(['fix', 'task', 'note', 'tbd', 'discuss', 'ready', 'waiting'].map(k => [k, count(c[k])])) };
+    counts: Object.fromEntries(['fix', 'task', 'note', 'tbd', 'discuss', 'ready', 'waiting', 'topics'].map(k => [k, count(c[k])])) };
 }
 
-// The board's state: grouped by kind, every state shown, nothing found, nothing being typed.
-function newState() { return { axis: 'kind', filter: '', find: null, typing: null, ready: false }; }
+// The board's state: grouped by topic where the document has one (11-29), else by kind; every state shown, nothing found, nothing being typed.
+function newState(board = null) {
+  const topics = board && board.counts ? board.counts.topics : 0;
+  return { axis: topics > 0 ? 'topic' : 'kind', filter: '', find: null, typing: null, ready: false };
+}
 const narrowed = bs => !!(bs.filter || (bs.find && bs.find.text));
 
 function visible(board, bs) {
@@ -59,15 +79,21 @@ function visible(board, bs) {
   if (bs.filter) rows = rows.filter(r => bs.filter === 'none' ? !r.state : r.state === bs.filter);
   if (bs.find && bs.find.text) {
     const q = fold(bs.find.text);
-    rows = rows.filter(r => fold(bs.find.field === 'area' ? r.area : r.title).includes(q));
+    rows = rows.filter(r => fold(bs.find.field === 'area' ? r.area : bs.find.field === 'topic' ? r.topicName : r.title).includes(q));
   }
   return rows;
 }
 
-// The groups of `rows` by `axis`: kinds in the order FIX, TASK, TBD, NOTE; areas by name, `No area` last; dates newest first, `No date` last.
+// The groups of `rows` by `axis`: kinds in the order FIX, TASK, TBD, NOTE; areas by name, `No area` last; dates newest first, `No date` last;
+// topics in the document's order (the answer's `topics`), `No topic` last.
 function groups(rows, axis) {
-  const by = new Map(), value = r => axis === 'kind' ? r.kind : axis === 'area' ? r.area : r.date;
+  const by = new Map(), value = r => axis === 'kind' ? r.kind : axis === 'area' ? r.area : axis === 'date' ? r.date : r.topic;
   for (const r of rows) { const v = value(r); if (!by.has(v)) by.set(v, []); by.get(v).push(r); }
+  if (axis === 'topic') {
+    const names = [...by.keys()].sort((x, y) => (x < 0) - (y < 0) || x - y);
+    return names.map(v => ({ id: v >= 0 ? 'topic:' + v : 'topic:-', word: v >= 0 ? by.get(v)[0].topicWord : 'No topic',
+      style: v >= 0 ? 'sect' : 'dim', items: by.get(v) }));
+  }
   let names = [...by.keys()];
   if (axis === 'kind') names = KIND_ORDER.filter(k => by.has(k));
   else if (axis === 'area') names.sort((x, y) => (x === '') - (y === '') || x.localeCompare(y, 'en', { sensitivity: 'base' }) || (x < y ? -1 : x > y ? 1 : 0));
@@ -137,14 +163,18 @@ function entries(board, bs, { width = 96, measure = defaultMeasure } = {}) {
   const c = board.counts, shown = visible(board, bs), narrow = narrowed(bs);
   if (board.title) out.push(E(one([S(board.title, 'sect')])));
   out.push(E(one([...(board.old ? [S('! ', 'lvl_y')] : []), S(board.updated, 'dim')])));
-  out.push(E(pieces(`${number(board.total)}${board.cut ? '+' : ''} total · FIX ${number(c.fix)} · TASK ${number(c.task)} · TBD ${number(c.tbd)} · NOTE ${number(c.note)}`, 'dim')));
+  // (11-29: a document with a topic says both numbers — `3 topics · 5 items` — the items being the `5 total` of an old one)
+  const counts = c.topics > 0
+    ? `${number(c.topics)} topics · ${number(board.total)}${board.cut ? '+' : ''} items · FIX ${number(c.fix)} · TASK ${number(c.task)} · TBD ${number(c.tbd)} · NOTE ${number(c.note)}`
+    : `${number(board.total)}${board.cut ? '+' : ''} total · FIX ${number(c.fix)} · TASK ${number(c.task)} · TBD ${number(c.tbd)} · NOTE ${number(c.note)}`;
+  out.push(E(pieces(counts, 'dim')));
   // (the read limits: the file is longer than is read, or the answer holds the newest of them only)
   if (board.cut) out.push(E(pieces(`read ${number(board.total)} · more in backlog.md (the file is longer than is read)`, 'dim')));
   if (board.items.length < board.total) out.push(E(pieces(`showing the newest ${number(board.items.length)} of ${number(board.total)} · ${number(board.total - board.items.length)} more in backlog.md`, 'dim')));
   const axis = Object.entries(AXIS_WORDS).map(([k, w]) => k === bs.axis ? '[' + w + ']' : w).join(' ');
   const bits = ['group ' + axis, 'showing ' + number(shown.length) + (shown.length !== board.items.length ? ' of ' + number(board.items.length) : ''), 'Discuss ' + number(c.discuss)];
   if (bs.filter) bits.push('state ' + FILTER_WORDS[bs.filter]);
-  if (bs.find && bs.find.text) bits.push('find ' + (bs.find.field === 'area' ? 'Area' : 'Title') + ' "' + bs.find.text + '"');
+  if (bs.find && bs.find.text) bits.push('find ' + (bs.find.field === 'area' ? 'Area' : bs.find.field === 'topic' ? 'Topic' : 'Title') + ' "' + bs.find.text + '"');
   out.push(E(pieces(bits.join(' · '), 'dim')));
   out.push(E([[]]));
   const cols = columns(board, inner, measure);
@@ -181,6 +211,8 @@ function ordered(board, bs) { return groups(visible(board, bs), bs.axis).flatMap
 // The first answer the open board has (and an answer read again): the board's first group opens, or, where the popup was opened standing on an
 // item (a press on one of the panel's rows), the group that item is in. An answer read again keeps the board's state as it is.
 function prepare(board, bs, t) {
+  // (11-29: a board opened on Topic whose new answer has no topic goes back to Kind — its topic groups are gone)
+  if (bs.axis === 'topic' && !(board.counts.topics > 0)) { bs.axis = 'kind'; bs.ready = false; t.fold = new Set(); t.items = new Set(); t.sel = ''; }
   if (bs.ready) return;
   bs.ready = true;
   const list = ordered(board, bs), at = list.find(e => e.r.key === t.sel) || list[0];
@@ -194,7 +226,7 @@ function selectFirst(board, bs, t) {
   t.reveal = true;
 }
 
-// `k`, `a`, `d`: the board grouped by kind, area or date (a new grouping opens its first group and stands on its first item).
+// `k`, `a`, `d`, `o`: the board grouped by kind, area, date or topic (a new grouping opens its first group and stands on its first item).
 function setAxis(board, bs, t, axis) {
   if (!AXIS_WORDS[axis] || bs.axis === axis) return false;
   bs.axis = axis;
@@ -220,14 +252,14 @@ function ends(board, bs, t, last) {
   t.sel = at.r.key; t.reveal = true;
   return true;
 }
-// `/`: a title is being found (`Tab` first: an area's name).
+// `/`: a title is being found (`Tab` first: an area's name; `Tab` again: a topic's).
 function startFind(bs) { bs.typing = { field: 'title', text: '', decoder: new TextDecoder('utf-8') }; return true; }
 function typing(bs) { return !!(bs && bs.typing); }
 // A key while finding: `tab`, `enter`, `escape`, `backspace`, or the bytes of what was typed (as the host reads them, one byte a character).
 function type(board, bs, t, key, bytes = '') {
   const f = bs.typing;
   if (!f) return false;
-  if (key === 'tab') f.field = f.field === 'title' ? 'area' : 'title';
+  if (key === 'tab') f.field = f.field === 'title' ? 'area' : f.field === 'area' ? 'topic' : 'title';
   else if (key === 'escape') bs.typing = null;
   else if (key === 'backspace') f.text = [...f.text].slice(0, -1).join('');
   else if (key === 'enter') {
@@ -250,11 +282,11 @@ function back(board, bs, t) {
   if (bs.filter) { bs.filter = ''; selectFirst(board, bs, t); return true; }
   return false;
 }
-// The row that stands above the keys while a title or an area is being found.
+// The row that stands above the keys while a title, an area or a topic is being found.
 function inputRow(board, bs, inner, measure = defaultMeasure) {
   if (!bs || !bs.typing) return null;
   const S = painter(board), f = bs.typing;
-  return cutParts([S('/ ', 'loc_repo'), S((f.field === 'title' ? 'Title' : 'Area') + ': ', 'dim'), S(f.text, 'loc_repo'), S('▏', 'loc_repo'),
+  return cutParts([S('/ ', 'loc_repo'), S((f.field === 'title' ? 'Title' : f.field === 'area' ? 'Area' : 'Topic') + ': ', 'dim'), S(f.text, 'loc_repo'), S('▏', 'loc_repo'),
     S('   Tab field · Enter find · Esc cancel', 'dim')], Math.max(1, inner), measure);
 }
 

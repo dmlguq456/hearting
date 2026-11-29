@@ -1741,7 +1741,7 @@ class BacklogTests(SectionFixture):
         marks = ("<h2>spec</h2>", "<h2>Campaigns</h2>", "<h2>Backlog</h2>", "<h2>Records</h2>")
         positions = [page.index(mark) for mark in marks]
         self.assertEqual(positions, sorted(positions))
-        self.assertIn("The session that postpones work writes one line each.", readme)
+        self.assertIn("A finished job moves to backlog-closed.md.", readme)
         self.assertIn("[Open backlog.md](<backlog.md>)\n   3 total · FIX ? · TASK ? · NOTE ? · TBD 3 · Discuss 0 · updated 2026-11-21 23:10", readme)
         self.assertIn('<a href="backlog.md">Open backlog.md</a> '
                       '<span class="meta">3 total · FIX ? · TASK ? · NOTE ? · TBD 3 · Discuss 0 · updated 2026-11-21 23:10</span>', page)
@@ -1908,7 +1908,7 @@ class BacklogTests(SectionFixture):
         number = targets.index("backlog.md") + 1
         self.assertEqual(targets[number:], ["recent-route-reports.md", "campaigns/INDEX.md"])
         out = self.reports()
-        self.assertIn("Backlog\n   Work handed off, and what you said then.", out)
+        self.assertIn("Backlog\n   Work handed off, and what you said then, under the result you want.", out)
         self.assertIn(f"{number}. Open backlog.md\n   backlog.md\n   3 total · FIX ? · TASK ? · NOTE ? · TBD 3 · Discuss 0 · updated 2026-11-21 23:10", out)
         self.assertEqual(self.open_line(number), str(self.root / "backlog.md"))
         self.assertEqual(self.open_line(number + 1), str(self.root / "recent-route-reports.html"))
@@ -1948,7 +1948,7 @@ class BacklogTests(SectionFixture):
         self.refresh()
         readme = self.entrance()
         self.assertIn("## 백로그", readme)
-        self.assertIn("맡긴 일과 그때 하신 말. 일을 미루는 세션이 한 줄씩 적습니다.", readme)
+        self.assertIn("맡긴 일과 그때 하신 말을 원하는 결과(주제) 아래에 적습니다.", readme)
         self.assertIn("[backlog.md 열기](<backlog.md>)\n   전체 3 · FIX ? · TASK ? · NOTE ? · TBD 3 · Discuss 0 · 갱신 2026-11-21 23:10", readme)
         self.assertIn("<h2>백로그</h2>", self.entrance("index.html"))
 
