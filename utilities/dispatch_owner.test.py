@@ -361,7 +361,7 @@ class FrameAlternativeSelectionTest(unittest.TestCase):
                      mock.patch.object(OWNER, "_sealed_owner_context", return_value={
                          "harnesses": {"claude", "codex"}, "policy": None,
                          "allocation": allocation}), \
-                     mock.patch.object(OWNER, "_load_defaults", return_value={"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}), \
+                     mock.patch.object(OWNER, "_load_defaults", return_value=({"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}, [])), \
                      mock.patch.object(OWNER._defaults, "query_profile_policy", return_value=policy), \
                      mock.patch.object(OWNER, "_usage", return_value={
                          "claude": "ok", "codex": "ok", "opencode": "ok"}), \
@@ -417,7 +417,7 @@ class FrameAlternativeSelectionTest(unittest.TestCase):
                  mock.patch.object(OWNER, "_authoritative_jobs", return_value=str(jobs)), \
                  mock.patch.object(OWNER, "_sealed_owner_context", return_value={
                      "harnesses": {"claude"}, "policy": None, "allocation": allocation}), \
-                 mock.patch.object(OWNER, "_load_defaults", return_value={"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}), \
+                 mock.patch.object(OWNER, "_load_defaults", return_value=({"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}, [])), \
                  mock.patch.object(OWNER._defaults, "query_profile_policy", return_value=policy), \
                  mock.patch.object(OWNER, "_usage", return_value={"claude": "ok"}), \
                  mock.patch.object(OWNER._allocation, "attempt_counts", return_value={"claude": 0}), \
@@ -475,7 +475,7 @@ class FrameAlternativeSelectionTest(unittest.TestCase):
                      mock.patch.object(OWNER, "_authoritative_jobs", return_value=str(jobs)), \
                      mock.patch.object(OWNER, "_sealed_owner_context", return_value={
                          "harnesses": {"claude", "codex"}, "policy": None, "allocation": allocation}), \
-                     mock.patch.object(OWNER, "_load_defaults", return_value={"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}), \
+                     mock.patch.object(OWNER, "_load_defaults", return_value=({"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}, [])), \
                      mock.patch.object(OWNER._defaults, "query_profile_policy", return_value=policy), \
                      mock.patch.object(OWNER, "_usage", return_value={
                          "claude": "limited(usage-gate)", "codex": "ok", "opencode": "ok"}), \
@@ -555,7 +555,7 @@ class FrameTopDeclarationTest(unittest.TestCase):
                  mock.patch.object(OWNER, "_authoritative_jobs", return_value=str(jobs)), \
                  mock.patch.object(OWNER, "_sealed_owner_context", return_value={
                      "harnesses": set(self.HARNESSES), "policy": None, "allocation": allocation}), \
-                 mock.patch.object(OWNER, "_load_defaults", return_value={"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}), \
+                 mock.patch.object(OWNER, "_load_defaults", return_value=({"schema_version": 3, "harnesses": {"enabled": ["claude", "codex", "opencode"]}}, [])), \
                  mock.patch.object(OWNER._defaults, "query_profile_policy", return_value=policy), \
                  mock.patch.object(OWNER, "_usage", return_value={h: "ok" for h in self.HARNESSES}), \
                  mock.patch.object(OWNER._allocation, "attempt_counts", return_value={h: 0 for h in self.HARNESSES}), \
@@ -985,6 +985,37 @@ class DispatchOwnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("adapter=opencode", result.stdout)
         self.assertIn("quality_band=last_resort", result.stdout)
+
+    def test_a_dropped_allocation_cell_reads_as_its_default_and_the_receipt_names_it(self):
+        # PR #1937 review R5: an unsealed owner read a mistyped `owner_order` as no
+        # preference with no warning. The cell alone is dropped (a healthy sibling
+        # still steers the choice) and the receipt says which one. Codex/OpenCode
+        # only, so the dry run needs no Claude CLI.
+        path = self.home / "dispatch-defaults-drop.yaml"
+        text = ("schema_version: 3\nharnesses:\n  enabled: [codex, opencode]\nprofiles:\n"
+                + "".join(f"  {name}:\n    primary: [codex, opencode]\n    relief: []\n    last_resort: []\n"
+                          "    promote_relief_below: 0\n" for name in ("deep", "balanced-deep", "light", "mini"))
+                + "allocation:\n  strategy: balanced\n  window: 30\n  usage_gate_used_percent: 90\n")
+
+        def run(extra):
+            path.write_text(text + extra + "capabilities:\n", encoding="utf-8")
+            result = self.run_owner(config=path, model_profile="deep")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = result.stdout.splitlines()
+            adapter = next(line.split("=", 1)[1] for line in lines if line.startswith("adapter="))
+            return adapter, [line for line in lines if line.startswith("warning=")], lines
+
+        self.assertEqual(run("")[:2], ("codex", []))
+        self.assertEqual(run("  owner_order: [opencode, codex]\n")[:2], ("opencode", []))
+        adapter, warnings, _lines = run("  owner_order: [opencdoe, codex]\n")
+        self.assertEqual(adapter, "codex")
+        self.assertEqual(warnings, ["warning=dispatch-defaults:allocation.owner_order ignored: "
+                                    "allocation.owner_order must be a list of distinct known harnesses"])
+        adapter, warnings, lines = run("  owner_order: [opencode, codex]\n  depth_affinity_weight: 1.2\n")
+        self.assertEqual(adapter, "opencode")
+        self.assertIn("depth_affinity_weight=0.5", lines)
+        self.assertEqual(warnings, ["warning=dispatch-defaults:allocation.depth_affinity_weight ignored: "
+                                    "allocation.depth_affinity_weight must be a number from 0.0 to 1.0"])
 
     def test_explicit_target_still_beats_the_usage_gate(self):
         result = self.run_owner(
@@ -2098,8 +2129,8 @@ class FrameModelRoleHandoffTest(unittest.TestCase):
                                           route_node="unit", registry_digest="sha256:test",
                                           write_scope=str(Path(path).parent), completion_gate="test")
                 harnesses = ("claude", "codex", "opencode")
-                with mock.patch.object(OWNER, "_load_defaults", return_value={
-                         "schema_version": 3, "harnesses": {"enabled": list(harnesses)}}), \
+                with mock.patch.object(OWNER, "_load_defaults", return_value=({
+                         "schema_version": 3, "harnesses": {"enabled": list(harnesses)}}, [])), \
                      mock.patch.object(OWNER._defaults, "query_profile_policy", return_value={
                          "primary": list(harnesses), "relief": [], "last_resort": [], "promote_relief_below": 0}), \
                      mock.patch.object(OWNER, "_usage", return_value={h: "ok" for h in harnesses}), \
@@ -2621,6 +2652,26 @@ class RouteOwnerPinTest(unittest.TestCase):
         got = self._launch(path, None, scores=scores)
         self.assertEqual((got.rc, got.wrapper), (0, "codex"), got.out)
 
+    def test_a_sealed_allocation_still_wins_over_a_live_file_with_a_dropped_cell(self):
+        # The live file's wrong `owner_order` is dropped on read (it used to stop
+        # the owner with `defaults-invalid`); the route's sealed order still decides.
+        scores = {"claude": 80, "opencode": 80, "codex": 90}
+        path = self._route(sealed=("claude", "codex", "opencode"))
+        doc = json.loads(path.read_text())
+        doc["dispatch_allocation"]["owner_order"] = ["claude", "opencode", "codex"]
+        doc["owner_harness_policy"].update(primary=["claude", "opencode", "codex"], relief=[])
+        path.write_text(json.dumps(doc))
+        live = path.parent / "dispatch-defaults.yaml"
+        live.write_text((ROOT / "profiles" / "dispatch-defaults.yaml").read_text(encoding="utf-8").replace(
+            "\n  window: 30\n", "\n  window: 30\n  owner_order: [codxe, claude]\n", 1), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"DISPATCH_DEFAULTS_CONFIG": str(live)}):
+            got = self._launch(path, None, scores=scores)
+        self.assertEqual((got.rc, got.wrapper), (0, "claude"), got.out)
+        lines = got.out.splitlines()
+        self.assertIn("owner_order=claude,opencode,codex", lines)
+        self.assertIn("warning=dispatch-defaults:allocation.owner_order ignored: "
+                      "allocation.owner_order must be a list of distinct known harnesses", lines)
+
     def test_owner_pin_beats_an_explicit_adapter_and_records_it(self):
         # claude's headroom is 3 here: an automatic choice would have been codex
         got = self._launch(self._route(pin="claude"), "codex")
@@ -2925,8 +2976,8 @@ class FrameAssignmentIncidentTest(unittest.TestCase):
         scores = scores or {h: 80.0 for h in self.HARNESSES}
         states = states or {h: "ok" for h in self.HARNESSES}
         out = io.StringIO()
-        with mock.patch.object(OWNER, "_load_defaults", return_value={
-                 "schema_version": 3, "harnesses": {"enabled": list(self.HARNESSES)}}), \
+        with mock.patch.object(OWNER, "_load_defaults", return_value=({
+                 "schema_version": 3, "harnesses": {"enabled": list(self.HARNESSES)}}, [])), \
              mock.patch.object(OWNER, "_usage", return_value=states), \
              mock.patch.object(OWNER._allocation, "attempt_counts", return_value={h: 0 for h in self.HARNESSES}), \
              mock.patch.object(OWNER._capacity, "capacity_report", return_value={

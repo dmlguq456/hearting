@@ -1010,9 +1010,6 @@ def _linked_entries(
         )
         entries.extend(_native_agent_entries(runtime, source_root, home)[0])
         entries.extend(
-            _children(source_root / "adapters/claude/commands", home / "commands", "skill", "*.md")
-        )
-        entries.extend(
             _children(source_root / "adapters/claude/hooks", home / "hooks", "hook_config",
                       exclude={"herdr-agent-state.sh"})
         )
@@ -2036,7 +2033,13 @@ def _merge_claude_settings(
     changed = herdr_integration.migrate_hook_data(
         data, "claude", register=has_claude_v11) or changed
     if changed:
-        _atomic_json(config, data)
+        # A merge that removes and re-adds the same managed hooks marks
+        # `changed` but serializes to the bytes already on disk. Do not rewrite
+        # an identical file: the user's settings keep their mtime and the
+        # install's change list stays honest.
+        candidate = json.dumps(data, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+        if candidate != original:
+            _atomic_json(config, data)
     context_previous = context_before if context_present else None
     report_lines = []
     if config_path is None:

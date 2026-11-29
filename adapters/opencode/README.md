@@ -213,7 +213,7 @@ runtime config is written.
 | capability mapping | `adapters/opencode/bin/preflight.sh capability-info <capability>` reports OpenCode's native Skill/command realization and instruction-only or tool-contract status; root Skill compatibility references are not projected and report `compat_reference=not-projected` |
 | model role mapping | `adapters/opencode/bin/preflight.sh role <portable-role>` resolves portable model roles through OpenCode adapter environment variables |
 | mode mapping | `adapters/opencode/bin/preflight.sh mode-info <family/mode>` reports whether a mode is portable, tool-contract, or unsupported for OpenCode; tool-contract and unsupported adapter-coupled modes include machine-readable `tool_contract`, optional `tool_contract_check`, `runtime_surface`, and `fallback` fields |
-| memory sync | None at `session.idle` (D-82; `preflight session-end` is removed). `mem.py` exchanges in the background after writes and stale reads; `session.compacted` empties the candidate display history. No automatic distiller (D-78) |
+| memory sync | None at `session.idle` (D-82). `mem.py` exchanges in the background after writes and stale reads; `session.compacted` empties the candidate display history. No automatic distiller (D-78) |
 | memory store | `tools/memory/{mem.py,protocol_v2.py,git_exchange_v2.py,sync_v2.py}` are runtime-neutral |
 | permission model | OpenCode native `permission` config (`allow`/`ask`/`deny` per tool, per-agent override); adapter documents recommended rules, not a harness guard replacement |
 | statusline | OpenCode 2 TUI footer is native; outside the session shell the official `prompt.footer.status` slot adds Hearting's answer wait (`◑답 대기 N`), open route and waiting session-tidy result from `utilities/human_wait_state.py --statusline` (the helper Claude's status line reads); under the shell the panel shows them and the slot draws nothing. No user shell statusline script |
@@ -309,8 +309,7 @@ They are covered by `python3 tools/generate.py --check`.
 
 Expose them to OpenCode by symlinking each generated `*.md` file into
 `$HOME/.config/opencode/command/` or a project `.opencode/command/` directory,
-using `opencode_setting/opencode-commands` as the projection source. Do not
-expose `adapters/claude/commands/` as OpenCode-native commands.
+using `opencode_setting/opencode-commands` as the projection source.
 
 ## Native Guard Plugin Projection
 
@@ -431,7 +430,6 @@ OpenCode bootstrap files:
 
 - `CLAUDE.md` contains Claude Code routing and response rules.
 - `adapters/claude/settings.json` registers Claude Code hooks and permissions.
-- `adapters/claude/commands/` defines Claude Code slash commands.
 - `skills/*/SKILL.md` is still Claude Skill format; start from
   `capabilities/README.md` for portable meaning. OpenCode auto-loads
   `~/.claude/skills/` as a compat convenience, but the adapter must not depend

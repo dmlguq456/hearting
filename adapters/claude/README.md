@@ -93,7 +93,6 @@ $HOME/.claude/agents         -> $HOME/hearting/claude_setting/agents
 $HOME/.claude/hooks          -> $HOME/hearting/claude_setting/hooks
 $HOME/.claude/utilities      -> $HOME/hearting/claude_setting/utilities
 $HOME/.claude/tools          -> $HOME/hearting/claude_setting/tools
-$HOME/.claude/commands       -> $HOME/hearting/claude_setting/commands
 $HOME/.claude/bin            -> $HOME/hearting/claude_setting/bin
 $HOME/.claude/statusline.sh  -> $HOME/hearting/claude_setting/statusline.sh
 ```

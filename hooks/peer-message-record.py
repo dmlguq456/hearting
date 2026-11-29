@@ -363,8 +363,8 @@ def _peer_items(shown):
     """Owed items for the sealed peer bodies a flushed context showed (fail-soft)."""
     try:
         carrier = _carrier()
-        return [carrier.peer_body_item(row["text"]) for row in shown or ()
-                if isinstance(row, dict) and row.get("peer")]
+        return [carrier.peer_body_item(row["text"], {"transfer_ref": row.get("ref")})
+                for row in shown or () if isinstance(row, dict) and row.get("peer")]
     except Exception:  # noqa: BLE001
         return []
 

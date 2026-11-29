@@ -615,11 +615,16 @@ class KindAndRetentionTest(Fixture):
             self.assertEqual(hook._kind_for_body(text, False), kind, text)
             self.assertEqual(pr.message_kind(text), (kind, read_only), text)
             item = carrier.peer_body_item(text)
-            self.assertEqual(item is None, read_only, text)
+            # Only a kind that asks for work owes the follow-through pass; an
+            # ordinary message (steer) is the turn's prompt itself.
+            self.assertEqual(item is None, read_only or kind == "steer", text)
         sealed = {"request": pr.request_seal("rq-aaaaaa", 1, "report")}
         self.assertEqual(pr.message_kind("plain words", sealed), ("report", True))
         sealed = {"request": pr.request_seal("rq-aaaaaa", 1, "request")}
         self.assertEqual(pr.message_kind("[report] looks like one", sealed), ("request", False))
+        # A sealed handoff transfer is a handoff whatever its card's first line says.
+        self.assertEqual(pr.message_kind("read this card", {"handoff": {"card_generation": 7}}),
+                         ("handoff", False))
 
     def test_l_retention_removes_only_closed_records_older_than_fourteen_days(self):
         old_open, _ = self.new_request(title="open")

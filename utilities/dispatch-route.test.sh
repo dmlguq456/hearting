@@ -188,6 +188,18 @@ out=$(route --capability autopilot-code --stage execute)
 assert "$out" 'allocation_rank=codex,opencode,claude'
 printf '%s\n' "$out" | grep -q 'opencode' || { echo "balanced fallback pool lost OpenCode" >&2; exit 1; }
 
+# ---- a wrong optional allocation cell is dropped alone and named on stderr ----
+: > "$jobs"
+expected=$(route --capability autopilot-code --stage execute 2>/dev/null)
+cfg_dropped="$tmp/dispatch-defaults-dropped.yaml"
+awk '{ print } /^  usage_gate_used_percent: 90$/ { print "  depth_affinity_weight: 1.2" }' "$cfg_balanced" > "$cfg_dropped"
+grep -q '^  depth_affinity_weight: 1.2$' "$cfg_dropped"
+err_file="$tmp/dropped.err"
+out=$(DISPATCH_DEFAULTS_CONFIG="$cfg_dropped" route --capability autopilot-code --stage execute 2>"$err_file")
+[ "$out" = "$expected" ] || { echo "a dropped cell changed the selector receipt" >&2; exit 1; }
+grep -qx 'dispatch-defaults: warning=allocation.depth_affinity_weight ignored: allocation.depth_affinity_weight must be a number from 0.0 to 1.0' "$err_file" \
+  || { echo "the selector lost the dropped cell's warning: $(cat "$err_file")" >&2; exit 1; }
+
 # ---- malformed config fails loud with useful stderr, for every class ----
 bad_model_like="$tmp/bad-model-like.yaml"
 cat > "$bad_model_like" <<'EOF'
@@ -240,7 +252,21 @@ opencode:
 capabilities:
 EOF
 
-for bad in "$bad_model_like" "$bad_unknown_capability" "$bad_unknown_stage" "$bad_owner_set" "$bad_relief_policy"; do
+# A schema mismatch is never dropped like a wrong optional cell.
+bad_v2_owner_order="$tmp/bad-v2-owner-order.yaml"
+cat > "$bad_v2_owner_order" <<'EOF'
+schema_version: 2
+depth1_owner: [claude, codex]
+opencode:
+  relief_only: false
+allocation:
+  strategy: least-recent-attempts
+  window: 30
+  owner_order: [codex]
+capabilities:
+EOF
+
+for bad in "$bad_model_like" "$bad_unknown_capability" "$bad_unknown_stage" "$bad_owner_set" "$bad_relief_policy" "$bad_v2_owner_order"; do
   err=$(DISPATCH_DEFAULTS_CONFIG="$bad" AGENT_HOME="$tmp" "$root/utilities/dispatch-route.sh" --jobs "$jobs" --stage plan 2>&1 1>/dev/null) && { echo "expected failure for $bad" >&2; exit 1; }
   status=$?
   [ "$status" -ne 0 ] || { echo "expected nonzero exit for $bad" >&2; exit 1; }

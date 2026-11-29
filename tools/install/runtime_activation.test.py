@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runtime_activation as activation  # noqa: E402
+import projector  # noqa: E402
 import installer  # noqa: E402
 import fixture_env  # noqa: E402
 import codex_hook_trust  # noqa: E402
@@ -3452,10 +3453,10 @@ class NativeAgentRenderTest(unittest.TestCase):
             cls._older_source = Path(temporary.name)
         return cls._older_source
 
-    def source_install(self, source):
-        """The v1 source installer from `source` (it records no activation); returns its agent/ links."""
+    def source_install(self, source, *, v2=False):
+        """The source installer from `source` (it records no activation); returns its agent/ links."""
         import drivers.opencode as source_installer
-        version = mock.patch.dict(os.environ, {"OPENCODE_RUNTIME_VERSION": "1.19.0"})  # its v1 guard file
+        version = mock.patch.dict(os.environ, {} if v2 else {"OPENCODE_RUNTIME_VERSION": "1.19.0"})  # v1 guard file
         version.start()
         self.addCleanup(version.stop)
         with mock.patch.dict(os.environ, {"AGENT_HOME": str(source)}):
@@ -3662,6 +3663,11 @@ class NativeAgentRenderTest(unittest.TestCase):
         self.assertEqual(check.returncode, 69, check.stdout)
         self.assertIn("reason=opencode-native-agents-missing", check.stdout)
         self.write_conf("opencode", {"CFG_MAIN_SESSION_ONLY_MODELS": " ".join(self.shipped_models("opencode"))})
+        check = self.opencode_preflight()
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
+    def test_a_v2_source_install_without_a_record_passes_the_guard_check(self):
+        self.source_install(REPO_ROOT, v2=True)
         check = self.opencode_preflight()
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
