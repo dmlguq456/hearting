@@ -158,6 +158,258 @@ class AdoptionTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
 
+    def _contend(self, *, observer_at=None, work=0.5, delay=0.0, late_row=None, until=600):
+        """A supervisor polls every second with the one-minute gate v4.78.2 has, from t=0, and reads
+        first; the real observer loop starts at `observer_at` (if any) and spends `delay` seconds on its
+        registry and process checks before each look and `work` seconds after it. Row 'a' is there from
+        t=0; with `late_row`, row 'b' of the same run and jobs shows its progress file then. Both run the
+        real `observe_run_if_due` on a virtual clock. Returns who looked at which row when ('full'
+        looks judge, 'claim' looks only mark the claim, cached answers are left out), and when each
+        row's metric files were read."""
+        import resource_progress as progress
+        import resource_metric_sources as sources
+        import resource_run_registry as registry_api
+        root = Path(tempfile.mkdtemp(dir=self.base))
+        for name in ('a', 'b'):
+            (root / name / 'logs').mkdir(parents=True)
+            (root / name / 'logs' / 'epochs.jsonl').write_text(json.dumps({'epoch': 1}) + '\n')
+        (root / 'artifact').mkdir()
+        registry = root / 'index.json'
+        row = {**registry_api.proc_identity(os.getpid()), 'run_id': 'lead-run', 'status': 'running',
+               'started_at': 0, 'jobs': str(root / 'jobs.json'), 'artifact_root': str(root / 'artifact')}
+        registry.write_text(json.dumps({'runs': {'lead-run': row}}))
+        reads, metric_reads, clock, caller = [], [], [0.0], ['supervisor']
+        next_tick = [0]
+        class Done(BaseException):
+            pass
+        observe, real_observe, read_sources = (registry_api.observe_run_if_due,
+                                               progress.observe_experiment, sources.read_sources)
+        def look(*a, **kw):
+            seen = real_observe(*a, **kw)
+            marked = json.loads(Path(seen['state_path']).read_text()).get('last_observer_poll_at')
+            if seen.get('metric_root') is not None or marked == clock[0]:
+                reads.append((caller[0], kw['row_key'], clock[0],
+                              'full' if seen.get('metric_root') is not None else 'claim'))
+            return seen
+        def counted(metric_root, *a, **kw):
+            metric_reads.append((Path(metric_root).name, clock[0]))
+            return read_sources(metric_root, *a, **kw)
+        def advance(to):  # the supervisor's one-second polls up to `to`
+            while next_tick[0] <= to:
+                if next_tick[0] > until:
+                    raise Done
+                clock[0], caller[0] = float(next_tick[0]), 'supervisor'
+                observe('lead-run', row, registry, now=clock[0])
+                next_tick[0] += 1
+            clock[0] = to
+        def observer_turn(*a, **kw):
+            advance(clock[0] + delay)
+            caller[0] = 'observer'
+            kw.pop('now', None)
+            view = observe(*a, now=clock[0], **kw)
+            advance(clock[0] + work)
+            return view
+        arm = lambda *_: {'directory': str(root / 'a'), 'arm': 'a', 'row_started_at': 0}
+        late = lambda *_: ([{'directory': str(root / 'b'), 'arm': 'b', 'row_started_at': late_row}]
+                           if late_row is not None and clock[0] >= late_row else [])
+        with mock.patch.object(progress, '_observation_state_path',
+                               side_effect=lambda _run, _registry, key, **_: root / f'state-{key}.json'), \
+             mock.patch.object(progress, 'collect', side_effect=arm), \
+             mock.patch.object(progress, 'remote_candidates', side_effect=late), \
+             mock.patch.object(progress, 'observe_experiment', side_effect=look), \
+             mock.patch.object(sources, 'read_sources', side_effect=counted):
+            try:
+                advance(observer_at if observer_at is not None else until + 1)
+            except Done:
+                return reads, metric_reads
+            with mock.patch.object(registry_api, 'observe_run_if_due', side_effect=observer_turn), \
+                 self.assertRaises(Done):
+                OBS.watch_resource(registry, 'lead-run', sleep=lambda seconds: advance(clock[0] + seconds))
+        return reads, metric_reads
+
+    def _assert_observer_leads(self, reads, metric_reads, *, by, rows=('a',)):
+        for key in rows:
+            mine = [(who, at, kind) for who, row_key, at, kind in reads if row_key == key]
+            first = next(at for who, at, _ in mine if who == 'observer')
+            self.assertLessEqual(first, by, key)
+            after = [entry for entry in mine if entry[1] >= first]
+            # From then on every look is the installed observer's: a claim about every 20 s ...
+            self.assertEqual({who for who, _, _ in after}, {'observer'}, key)
+            self.assertGreaterEqual(len(after), (600 - first) // 32, key)
+            # ... and a full look, with its metric read, once a minute as before.
+            full = [at for _, at, kind in after if kind == 'full']
+            files = [at for row_key, at in metric_reads if row_key == key and at >= first]
+            self.assertEqual(files, full, key)
+            self.assertTrue(all(60 <= b - a <= 60 + 32 for a, b in zip(full, full[1:])), (key, full))
+            self.assertGreaterEqual(len(full), (600 - first) // 92, key)
+
+    def test_the_installed_observer_takes_the_reads_within_one_lap_of_a_supervisor_that_read_first(self):
+        for observer_at in (20.5, 40.5):
+            for work in (0.5, 10):
+                with self.subTest(observer_at=observer_at, work=work):
+                    reads, metric_reads = self._contend(observer_at=observer_at, work=work)
+                    self._assert_observer_leads(reads, metric_reads, by=observer_at + 20)
+        # Without an observer, the supervisor still reads once a minute as before.
+        reads, metric_reads = self._contend()
+        self.assertEqual(reads, [('supervisor', 'a', float(at), 'full') for at in range(0, 601, 60)])
+        self.assertEqual(metric_reads, [('a', at) for _, _, at, _ in reads])
+
+    def test_the_observer_takes_every_row_of_a_run_on_its_first_lap(self):
+        # Row 'a' was read by the supervisor at t=0; row 'b' shows its progress file at t=49.
+        reads, metric_reads = self._contend(observer_at=49.5, work=0.5, late_row=49)
+        self._assert_observer_leads(reads, metric_reads, by=49.5 + 20.5, rows=('a', 'b'))
+        # The supervisor looked only before the observer started (each row once, as it appeared), so
+        # no older rule judges or notifies either row after that.
+        self.assertEqual([(key, at) for who, key, at, _ in reads if who == 'supervisor'], [('a', 0.0), ('b', 49.0)])
+
+    def test_the_observer_keeps_the_reads_when_it_is_slow_to_get_ready_after_waking(self):
+        reads, metric_reads = self._contend(observer_at=20.5, work=0.5, delay=10.5)
+        self._assert_observer_leads(reads, metric_reads, by=20.5 + 10.5)
+
+    def _watch_alone(self, run, *, world, until, interval=None, base=0.0):
+        """The real observer loop alone on a virtual clock from `base` (the run's own start), no work
+        time: `world(t)` sets the run's files before each look at `base + t`."""
+        import resource_run_registry as registry_api
+        root = Path(run['artifact_root']).parent
+        registry = root / 'index.json'
+        registry.write_text(json.dumps({'runs': {run['run_id']: run}}))
+        clock, views = [0.0], {}
+        class Done(BaseException):
+            pass
+        observe = registry_api.observe_run_if_due
+        def turn(*a, **kw):
+            if clock[0] > until:
+                raise Done
+            world(clock[0])
+            kw.pop('now', None)
+            views[clock[0]] = observe(*a, now=base + clock[0], **kw)
+            return views[clock[0]]
+        def sleep(seconds):
+            clock[0] += seconds
+        with mock.patch.object(registry_api, 'observe_run_if_due', side_effect=turn), \
+             mock.patch.object(OBS, 'OBSERVE_SECONDS', interval or OBS.OBSERVE_SECONDS), \
+             self.assertRaises(Done):
+            OBS.watch_resource(registry, run['run_id'], sleep=sleep)
+        return views
+
+    def _live_run(self, name, **extra):
+        """A live run row (this test process) and its start time, the clock's zero."""
+        import resource_run_registry as registry_api
+        root = Path(tempfile.mkdtemp(dir=self.base))
+        (root / 'artifact').mkdir()
+        (root / 'output').mkdir()
+        run = {**registry_api.proc_identity(os.getpid()), 'run_id': name, 'status': 'running',
+               'output_dir': str(root / 'output'), 'artifact_root': str(root / 'artifact'),
+               'jobs': str(root / 'jobs.json'), **extra}
+        return root, run, registry_api.normalize_run(name, run, root / 'index.json')['started_at']
+
+    def test_a_progress_read_only_from_the_output_folder_stays_on_every_observer_turn(self):
+        import resource_progress as progress
+        for interval in (60.0, 20.0):  # main's pace, then this release's observer
+            with self.subTest(interval=interval):
+                root, run, start = self._live_run('progress-run')
+                (root / 'output' / 'progress.json').write_text(json.dumps(
+                    {'reached_epoch': 2, 'total_epochs': 10, 'updated_at': start}))
+                shown, writes, write = [], [], progress.write_public_run_record
+                def counted(*a, **kw):
+                    writes.append(a)
+                    return write(*a, **kw)
+                def world(now):  # the record as the previous look left it; the first look knows no counter yet
+                    if now > 60:
+                        record = progress.read_public_run_record(run['artifact_root'], run['run_id'])
+                        shown.append((now, record['progress']['reached'], record['stagnation']['state']))
+                with mock.patch.object(progress, '_observation_state_path', return_value=root / 'state.json'), \
+                     mock.patch.object(progress, 'write_public_run_record', side_effect=counted):
+                    self._watch_alone(run, world=world, until=600, interval=interval, base=start)
+                self.assertEqual({(reached, state) for _, reached, state in shown}, {(2, 'observing')}, shown)
+                if interval == 60.0:
+                    main_writes = len(writes)
+                else:  # the 20 s claims write no public record
+                    self.assertEqual(len(writes), main_writes)
+
+    def test_a_rule_already_told_is_not_registered_again_under_twenty_second_looks(self):
+        import resource_progress as progress
+        import session_notice
+        root, run, start = self._live_run('rule-run', node='train', progress_file=None,
+                                   rules=[{'metric': 'loss', 'op': 'gt', 'threshold': 2}],
+                                   observation={'keys': {'valid': ['loss']}},
+                                   session={'harness': 'claude', 'id': 'owner'})
+        run['progress_file'] = str(root / 'progress.json')
+        (root / 'output' / 'logs').mkdir()
+        (root / 'output' / 'logs' / 'epochs.jsonl').write_text(json.dumps(
+            {'epoch': 1, 'split': 'valid', 'losses': {'loss': 3.0}}) + '\n')
+        rises = (60, 420, 480, 1021, 1061)
+        def world(now):
+            done = [at for at in rises if at <= now]
+            (root / 'progress.json').write_text(json.dumps(
+                {'schema_version': 1, 'run_id': 'rule-run', 'node': 'train', 'completed': len(done),
+                 'total': 70, 'unit': 'step', 'updated_at': start + (done[-1] if done else 0)}))
+        registered = {}
+        def notify(_harness, _session, **kw):
+            registered.setdefault(kw['key'], self.clock_now[0])
+            return {'state': 'acked'}  # every notice reaches the session and is acked
+        self.clock_now = [0.0]
+        def world_and_clock(now):
+            self.clock_now[0] = now
+            world(now)
+        with mock.patch.object(progress, '_observation_state_path', return_value=root / 'state.json'), \
+             mock.patch.object(session_notice, 'notify', side_effect=notify):
+            self._watch_alone(run, world=world_and_clock, until=1300, base=start)
+        told = sorted(set(registered.values()))
+        self.assertTrue(told and told[0] == 0.0, registered)  # the rule is told at the start
+        self.assertEqual([at for at in told if at > 480], [], registered)
+
+    def test_the_last_observer_registers_a_final_notice_whose_first_save_failed(self):
+        import errno
+        import resource_progress as progress
+        import resource_run_registry as registry_api
+        import route_authority
+        import session_notice
+        for first in ('eio', 'registered', 'acked'):
+            with self.subTest(first=first):
+                root = Path(tempfile.mkdtemp(dir=self.base))
+                (root / 'artifact').mkdir()
+                payload = subprocess.Popen(['sleep', '30'])
+                identity = None
+                while identity is None:  # once the payload is exec'd
+                    time.sleep(0.01)
+                    identity = registry_api.proc_identity(payload.pid)
+                payload.kill(); payload.wait()
+                row = {**identity, 'run_id': 'done-run', 'status': 'succeeded', 'exit_code': 0,
+                       'started_at': 0, 'ended_at': 0, 'sentinel': str(root / 'absent-sentinel'),
+                       'artifact_root': str(root / 'artifact'), 'jobs': str(root / 'jobs.json'),
+                       'session': {'harness': 'claude', 'id': 'owner'}}
+                registry = root / 'index.json'
+                registry.write_text(json.dumps({'runs': {'done-run': row}}))
+                clock, calls, saved = [0.0], [], {}
+                def notify(_harness, _session, **kw):
+                    calls.append((clock[0], kw['key']))
+                    if first == 'eio' and len(calls) == 1:
+                        raise OSError(errno.EIO, 'first pending_delivery.create')
+                    saved.setdefault(kw['key'], clock[0])  # an existing record is not made again
+                    return {'state': 'acked' if first == 'acked' else 'queued'}
+                observe = registry_api.observe_run_if_due
+                def observer_turn(*a, **kw):
+                    kw.pop('now', None)
+                    return observe(*a, now=clock[0], **kw)
+                with mock.patch.object(progress, '_observation_state_path', return_value=root / 'state.json'), \
+                     mock.patch.object(route_authority, 'resource_predecessor_finished', return_value=True), \
+                     mock.patch.object(session_notice, 'notify', side_effect=notify):
+                    observe('done-run', row, registry, now=0.0)  # the older supervisor's final look, then it ends
+                    clock[0] = 20.5
+                    with mock.patch.object(registry_api, 'observe_run_if_due', side_effect=observer_turn):
+                        self.assertEqual(OBS.watch_resource(registry, 'done-run',
+                            sleep=lambda _: self.fail('the last look ends the observer')), 0)
+                keys = {key for _, key in calls}
+                self.assertEqual(len(keys), 1, calls)
+                self.assertTrue(next(iter(keys)).startswith('experiment:done-run:final:'), keys)
+                if first == 'eio':  # the observer's last look registers the same notice
+                    self.assertEqual(saved, {next(iter(keys)): 20.5})
+                elif first == 'registered':  # offered again under its key; nothing new is saved
+                    self.assertEqual(saved, {next(iter(keys)): 0.0})
+                else:  # received: not offered again
+                    self.assertEqual([at for at, _ in calls], [0.0])
+
     def test_compute_adoption_does_not_inherit_installer_project_identity(self):
         import resource_progress as progress
         with tempfile.TemporaryDirectory() as directory:
