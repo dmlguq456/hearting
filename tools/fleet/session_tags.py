@@ -91,11 +91,9 @@ def _parked(sessions):
     """``{viewer key: held key}`` for every window Fleet's rows show merged into the session it holds.
 
     The pass's one decision, carried by the merged row (``collectors.merge_parked_viewers`` sets
-    ``_parked_viewer``). A split moves no number: the window and the held session keep their own
-    (an address is never copied to the session that holds it), and the merged row, the window's
-    pane header and the held session's alias show the window's number while the link holds. The
-    decision only names the session the window's pane header shows (``held_session``). A link the
-    merge refused (a second row, a row of another process start) is no decision here either."""
+    ``_parked_viewer``): while it holds, the window's old id is not an observation of a session,
+    and the held session continues its number. A link the merge refused (a second row, a row of
+    another process start) is no decision here either, so the window keeps its own number."""
     return {(sess.harness, viewer): (sess.harness, sess.session_id) for sess in sessions
             for viewer in (getattr(sess, "_parked_viewer", None),)
             if viewer and getattr(sess, "session_id", None) and sess.harness == "claude"}
@@ -116,6 +114,8 @@ def _inventory(sessions):
         if harness not in {"claude", "codex", "opencode"} or not isinstance(sid, str) or not sid:
             continue
         key = (harness, sid)
+        if key in viewers:
+            continue
         row = {"harness": harness, "session_id": sid,
                "started_at": _started(harness, sid, getattr(sess, "started_at", None)),
                "pid": getattr(sess, "pid", None), "proc_start": getattr(sess, "proc_start", None)}
@@ -144,21 +144,21 @@ def _inventory(sessions):
             if not isinstance(sid, str) or not sid:
                 continue
             key = (harness, sid)
-            row = live.setdefault(key, {"harness": harness, "session_id": sid,
-                                  "started_at": _started(harness, sid, session_registry._ms_to_sec(record.get("startedAt")))})
-            # Only a record that carries its start time confirms the row's process.
-            row.update(pid=pid, proc_start=start, proc_confirmed=record.get("procStart") is not None)
-            if harness == "claude":
-                if record.get("procStart") is not None:
-                    claude_processes.setdefault(key, set()).add((str(pid), str(start)))
-                if not row.get("tag"):
-                    row["tag"] = _claude_tag_candidate(sid)
+            if key not in viewers:
+                row = live.setdefault(key, {"harness": harness, "session_id": sid,
+                                      "started_at": _started(harness, sid, session_registry._ms_to_sec(record.get("startedAt")))})
+                # Only a record that carries its start time confirms the row's process.
+                row.update(pid=pid, proc_start=start, proc_confirmed=record.get("procStart") is not None)
+                if harness == "claude":
+                    if record.get("procStart") is not None:
+                        claude_processes.setdefault(key, set()).add((str(pid), str(start)))
+                    if not row.get("tag"):
+                        row["tag"] = _claude_tag_candidate(sid)
             # The session list shows this window as `<folder>-<xx>`: Claude names an interactive
             # process once, when it registers, and keeps that name across /clear, compaction and
             # an in-process resume. Only a record carrying this process's start time counts. A
-            # window sent to the background keeps naming its own session (a split moves no
-            # number), and only from the window process #1849 chose.
-            named = live.get(key)
+            # window sent to the background names the held session, from the window #1849 chose.
+            named = live.get(viewers.get(key, key))
             tag = derived_tag(record.get("name")) if record.get("nameSource") == "derived" else None
             if (harness == "claude" and named is not None and tag and record.get("kind") == "interactive"
                     and record.get("procStart") is not None
@@ -176,6 +176,12 @@ def _inventory(sessions):
         if not isinstance(identity, dict) or identity.get("kind") != "id":
             continue
         harness, sid = agent.get("agent"), identity.get("value")
+        if (harness, sid) in viewers:
+            # The window's pane shows the held session now: its number lives on that pane.
+            held = live.get(viewers[(harness, sid)])
+            if held is not None and agent.get("pane_id"):
+                held["pane_id"] = agent.get("pane_id")
+            continue
         if harness not in {"claude", "codex", "opencode"} or not isinstance(sid, str) or not sid:
             continue
         row = live.setdefault((harness, sid), {"harness": harness, "session_id": sid,
@@ -225,16 +231,14 @@ def assign(sessions):
             baseline = {}
         live, agents = _inventory(sessions)
         viewers = _parked(sessions)
-        unconfirmed = set()
+        carried = set()
         if viewers:
             with session_registry._STEADY_LOCK:
-                unconfirmed = {viewer for viewer in viewers if viewer[1] in session_registry._STEADY_UNCONFIRMED}
-        for viewer in unconfirmed:
-            # A window whose link was kept through a read that did not decide it is no observation
-            # this pass: its stored row stays exactly as it was.
-            live.pop(viewer, None)
-        return _assign(live, agents, baseline=baseline, viewers=viewers,
-                       carried={viewers[viewer] for viewer in unconfirmed})
+                carried = {held for (_, viewer), held in viewers.items()
+                           if viewer in session_registry._STEADY_UNCONFIRMED}
+        return _assign(live, agents, baseline=baseline,
+                       lineage={held: viewer for viewer, held in viewers.items()},
+                       viewers=viewers, carried=carried)
     except (OSError, ValueError, TypeError, ImportError):
         return []
 
@@ -496,7 +500,7 @@ def _assign(live, agents, *, observed_only=False, baseline=None, lineage=None, v
         for agent in agents or []:
             key = (agent.get("agent"), (agent.get("agent_session") or {}).get("value"))
             held = viewers.get(key)
-            if key in assigned or held in assigned:
+            if (held or key) in assigned:
                 returned.append(dict(agent, held_session=held[1]) if held else agent)
         return returned
     except (OSError, ValueError, TypeError, ImportError):

@@ -330,7 +330,7 @@ def refresh_observed_tag_metadata(agents) -> None:
         if len(peers) == 1 and _tag_metadata_identity(peers[0]) == observed:
             prepared = re.match(r"^\[([0-9a-f]{2})\]",
                                 metadata[metadata.index("--display-agent") + 1])
-            if prepared and prepared.group(1) == resolve_tag(harness, sid):
+            if prepared and prepared.group(1) == resolve_tag(harness, held or sid):
                 _send_projection(metadata, None)
                 _remember_header(observed, held, metadata)
 
@@ -359,8 +359,8 @@ def _tag_metadata_targets(agents):
 
     ``held`` is the session a window pane shows when its conversation was sent to the
     background: the pass's decision, carried by the pane as ``held_session``
-    (``session_tags.assign``), never judged again here. Such a pane keeps its own number while it
-    shows the held session, so its header is also refreshed when its title is not the one
+    (``session_tags.assign``), never judged again here. Such a pane keeps its number when the
+    held session continues it, so its header is also refreshed when its title is not the one
     the held session's header has now (same text: no write). A pane whose herdr record carries
     no title is judged by its number only, so an unknown title never repeats a write.
 
@@ -380,7 +380,7 @@ def _tag_metadata_targets(agents):
         pane, harness, sid = identity
         held = agent.get("held_session") if harness == "claude" else None
         held = held if isinstance(held, str) and held and held != sid else None
-        tag = resolve_tag(harness, sid)   # a window showing a held session keeps its own number
+        tag = resolve_tag(harness, held or sid)
         shown = re.match(r"^\[([0-9a-f]{2})\]", str(agent.get("display_agent") or ""))
         if not tag:
             continue
@@ -927,7 +927,7 @@ def _send_projection(command, observation):
 
 def _metadata_command(herdr, harness, session_id, pane, *, display_relations=False, held=None):
     """``held``: the session a viewer pane shows (its conversation sent to the background); the
-    header then shows that session's title with the window's own number and steward mark."""
+    header then names that session — its number and title — and keeps the window's steward mark."""
     shown_id = held or session_id
     title = session_title(harness, shown_id)
     label, custom_title = _formatter_overrides(harness, shown_id, title)
@@ -936,8 +936,7 @@ def _metadata_command(herdr, harness, session_id, pane, *, display_relations=Fal
         steward = (is_steward(harness, held, published_only=display_relations)
                    or is_steward(harness, session_id, published_only=display_relations))
     agent, shown_title = compose(harness, shown_id, title=custom_title or title, steward=steward,
-                                 label=label, display_relations=display_relations,
-                                 tag=resolve_tag(harness, session_id) if held and held != session_id else None)
+                                 label=label, display_relations=display_relations)
     try:
         utilities = str(Path(__file__).resolve().parents[2] / "utilities")
         if utilities not in sys.path:

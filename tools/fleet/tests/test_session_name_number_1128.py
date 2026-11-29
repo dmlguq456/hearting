@@ -274,19 +274,15 @@ class SessionNameNumber(unittest.TestCase):
         self.record("viewer", OLD, "proj-82", parkedJobId=JOB)
         rows = self.fleet_pass(self.row("viewer", OLD), self.row("held", NEW, kind="bg"))
         self.assertEqual([s.session_id for s in rows], [NEW])
-        self.assertSame("viewer", OLD)                     # the number stays on the window (11-29)
-        self.assertEqual([collectors.session_number(s) for s in rows], ["82"])
+        self.assertSame("viewer", NEW)
 
     def test_split_seen_first_still_shows_the_window_name_number(self):
         self.spawn("viewer", "--resume", OLD)
         self.spawn("held", "--session-id", NEW, "--fork-session", "--resume", "/h/.claude/projects/p/%s.jsonl" % OLD)
         self.record("held", NEW, kind="bg", jobId=JOB, startedAt=1_700_000_500_000)
         self.record("viewer", OLD, "proj-82", parkedJobId=JOB)
-        rows = self.fleet_pass(self.row("viewer", OLD), self.row("held", NEW, kind="bg"))
-        self.assertEqual([collectors.session_number(s) for s in rows], ["82"])
-        self.record("viewer", OLD, "proj-82")                # the link ends
         self.fleet_pass(self.row("viewer", OLD), self.row("held", NEW, kind="bg"))
-        self.assertSame("viewer", OLD)
+        self.assertSame("viewer", NEW)
 
     # --- what never moves --------------------------------------------------------------------
     def test_a_number_another_live_session_holds_is_never_taken(self):
@@ -474,9 +470,7 @@ class SessionNameNumber(unittest.TestCase):
                 self.spawn("other", "--resume", other_sid)
                 self.record("other", other_sid, "proj-91")
                 session_tags.assign(rows)
-                self.assertEqual(session_tags.assigned_tag("claude", OLD), "82")
-                self.assertEqual([collectors.session_number(s) for s in rows], ["82"])
-                self.assertNotEqual(session_tags.assigned_tag("claude", NEW), "82")
+                self.assertEqual(session_tags.assigned_tag("claude", NEW), "82")
 
     # --- a retired earlier session hands its seat over (review 5) --------------------------------
     def test_a_retired_earlier_session_hands_its_seat_to_the_next_report(self):

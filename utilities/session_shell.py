@@ -1325,7 +1325,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     received = display.get("received") or []
     peers = ["⇄ " + _plain(row.get("sender") or row.get("sender_harness") or "peer")
              + " · " + _plain(row.get("text"), 160) for row in received[-2:]]
-    tag = assigned_tag(harness, sid if parked else read_sid)   # the window's number, also while it shows a held session
+    tag = assigned_tag(harness, read_sid)
     tag = f"[{tag}]" if tag and not str(tag).startswith("[") else str(tag or "[?]")
     values, watched = _observe_session(observe, harness, read_sid, read_pid, read_start) if native_pid else ({}, [])
     if parked:
