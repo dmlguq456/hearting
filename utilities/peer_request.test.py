@@ -461,7 +461,9 @@ class HandoffAndAddressTest(Fixture):
         self.successors[A] = (C[1], C[0])
         self.report(B, request_id, result="done")
         row = peer_message._read_pending(pr.load(request_id)["reports"][0]["transfer_ref"])
-        self.assertEqual(row["to"]["session_id"], C[1])
+        # The answer keeps the request's written address and reaches the session holding it now.
+        self.assertEqual(row["to"]["session_id"], A[1])
+        self.assertEqual(peer_message.pending_delivery_recipient(row)["session_id"], C[1])
         self.assertEqual([r["id"] for r in pr.session_requests(*C)["out"]], [request_id])
 
     def test_g_an_unconfirmed_namesake_neither_inherits_nor_may_report(self):

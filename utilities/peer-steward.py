@@ -5491,9 +5491,11 @@ def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=Non
                 server=_HERDR_SESSION)["socket"])
     intent = {"ref": row.get("ref"), "body_digest": row.get("body_sha256"),
               "target": target, "from": sender,
-              # A row that went on to a background session still names the old id: the duty
-              # keeps the row's own target, and its receipt names who took it.
-              "to": row.get("to") if (binding or {}).get("parked_from") else recipient,
+              # A row that went on to a background session still names the old id, and a request
+              # keeps its written address (rule 1): the duty keeps the row's own target, and its
+              # receipt names who took it.
+              "to": (row.get("to") if (binding or {}).get("parked_from") or peer_message._request_row(row)
+                     else recipient),
               "refs": list(row.get("refs") or []),
               "delay_notice_for": delay_notice_for or ""}
     if row.get("producer_binding") is not None:
@@ -8474,7 +8476,13 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         return _prompt_sealed_unread(args, prepared[-1] if prepared else None,
                                      producer_binding, f"{harness}:{sid}", ref=ref)
     pinned = peer_message.pending_delivery_recipient(row)
-    if pinned is not None and not peer_message._same_transfer_session(pinned, recipient):
+    held_elsewhere = False
+    if (request is not None and pinned is not None and peer_message._request_row(row)
+            and peer_message._same_transfer_session(row.get("to"), recipient)):
+        # A request goes to whoever holds its address now; the carrier that holder's callback
+        # runs takes it there (rule 3). Accepted and sealed is "queued for its next turn".
+        held_elsewhere = not peer_message._same_transfer_session(pinned, recipient)
+    elif pinned is not None and not peer_message._same_transfer_session(pinned, recipient):
         # The same retained request may outlive its original name association. Keep
         # its exact recipient and controller; a current namesake is no send authority.
         if producer_binding is None:
@@ -8487,6 +8495,8 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             result = {"ok": True, "state": "received"}
         elif row.get("state") != "pending" or args.no_trailer:
             result = {"ok": False, "reason": "awaiting-native-receiver"}
+        elif held_elsewhere:
+            result = {"ok": False, "reason": "awaiting-native-callback"}
         elif binding is not None and _current_shell_binding(harness, sid)[0] != binding:
             result = {"ok": False, "reason": "target-process-changed"}
         elif harness == "codex":

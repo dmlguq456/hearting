@@ -215,22 +215,162 @@ def _identity(harness, sid, **extra):
     return {"harness": harness, "session_id": sid, **extra}
 
 
+# --- a written address and the session that answers for it now ---------------------------
+#
+# A request (and a message) keeps the address it was written to. Which session answers for that
+# address now follows from two facts Hearting already reads: the confirmed session-tidy lineage
+# (``dispatch_seat_handover.session_successor``; permanent) and a live background-split link
+# (``session_registry.parked_links``: both Claude facts agree; never stored). ``holder`` is the
+# one place that walks them and ``answered_by`` its reverse; a ``View`` reads each fact at most
+# once for the pass that made it (a list, a hook boundary, a panel draw, one delivery scan) and
+# nothing is kept between passes.
+_LINEAGE_SID = re.compile(r"[A-Za-z0-9._-]{1,160}\Z")
+
+
+def _bare(endpoint):
+    return {"harness": endpoint["harness"], "session_id": endpoint["session_id"]}
+
+
+def _vertex(endpoint):
+    return endpoint["harness"], endpoint["session_id"]
+
+
+class View:
+    """One pass's reading of the lineage and the split links (see the block above).
+
+    ``read_context`` is handed to the lineage reader as given (None reads it fresh)."""
+
+    def __init__(self, *, read_context=None, links=None):
+        self._context, self._links = read_context, links
+        self._compact, self._holders, self._before = None, {}, {}
+
+    def links(self):
+        if self._links is None:
+            try:
+                _tools_path()
+                from fleet import session_registry
+                self._links = session_registry.parked_links("claude")
+            except Exception:
+                self._links = {"successor": {}, "origin": {}}
+        return self._links
+
+    def link(self, sid):
+        """The live split that hands viewer ``sid``'s conversation to a background session."""
+        return (self.links().get("successor") or {}).get(sid.lower()) if isinstance(sid, str) else None
+
+    def origin(self, sid):
+        """The same split read from the background session ``sid`` that holds it."""
+        return (self.links().get("origin") or {}).get(sid.lower()) if isinstance(sid, str) else None
+
+    def successor(self, endpoint, read_context=None):
+        """The confirmed lineage end of ``endpoint``; an unconfirmed read keeps it."""
+        harness, sid = endpoint["harness"], endpoint["session_id"]
+        try:
+            import dispatch_seat_handover as handover
+            new_sid, new_harness = handover.session_successor(
+                sid, harness=harness, read_context=read_context or self._context)
+        except Exception:  # noqa: BLE001 - an unconfirmed observation never moves the address
+            return {"harness": harness, "session_id": sid}
+        if new_sid and new_harness in HARNESSES and _LINEAGE_SID.fullmatch(new_sid):
+            return {"harness": new_harness, "session_id": new_sid}
+        return {"harness": harness, "session_id": sid}
+
+    def predecessors(self, endpoint):
+        """Sessions whose confirmed lineage ends at ``endpoint`` (reverse edges, verified forward)."""
+        vertex = _vertex(endpoint)
+        if vertex not in self._before:
+            self._before[vertex] = self._read_predecessors(*vertex)
+        return list(self._before[vertex])
+
+    def _read_predecessors(self, harness, sid):
+        try:
+            import dispatch_seat_handover as handover
+            if self._compact is None:
+                from peer_read_context import PeerReadContext
+                # The runner-published compact rows stand in for unchanged ledgers; a
+                # missing or unusable file falls back to the full read.
+                self._compact = PeerReadContext(compact_lineage=True)
+            graph = handover.lineage_graph(read_context=self._compact)
+            reverse = {}
+            for edge_harness, origin, target in graph.edges:
+                if edge_harness == harness:
+                    reverse.setdefault(target, set()).add(origin)
+            found, pending, seen = [], list(reverse.get(sid, ())), {sid}
+            while pending:
+                origin = pending.pop()
+                if origin in seen or not _LINEAGE_SID.fullmatch(origin or ""):
+                    continue
+                seen.add(origin)
+                if self.successor({"harness": harness, "session_id": origin},
+                                  self._compact).get("session_id") == sid:
+                    found.append({"harness": harness, "session_id": origin})
+                pending.extend(reverse.get(origin, ()))
+            return found
+        except Exception:  # noqa: BLE001
+            return []
+
+
+def holder(addr, view, *, lineage=True, link=True):
+    """The session that answers now for the written address ``addr``: its lineage end, the
+    background session a live split hands that to, that one's lineage end, and so on until it
+    stops. ``lineage``/``link`` choose which of the two facts a caller follows (a plain message
+    and a number follow only the split until the second slice). Any doubt keeps ``addr``."""
+    start = _bare(addr)
+    key = (*_vertex(start), lineage, link)
+    if key not in view._holders:
+        current, seen = start, {_vertex(start)}
+        while True:
+            moved = view.successor(current) if lineage else current
+            found = view.link(moved["session_id"]) if link and moved["harness"] == "claude" else None
+            if found:
+                moved = {"harness": "claude", "session_id": found["session_id"]}
+            if _vertex(moved) == _vertex(current):
+                break
+            if _vertex(moved) in seen:
+                current = start  # a loop is doubt: the written address stays
+                break
+            seen.add(_vertex(moved))
+            current = moved
+        view._holders[key] = current
+    return dict(view._holders[key])
+
+
+def answered_by(me, view, *, lineage=True, link=True):
+    """The written addresses ``me`` answers for now (``holder``'s reverse): ``me`` first, then its
+    lineage predecessors and, following the split, the window viewer whose conversation it holds
+    and that viewer's predecessors — each verified forward (``holder`` of it is ``me``)."""
+    me = _bare(me)
+    found, pending, seen = [me], [me], {_vertex(me)}
+    while pending:
+        current = pending.pop()
+        candidates = view.predecessors(current) if lineage else []
+        origin = view.origin(current["session_id"]) if link and current["harness"] == "claude" else None
+        if origin:
+            candidates.append({"harness": "claude", "session_id": origin["viewer_sid"]})
+        for candidate in candidates:
+            if _vertex(candidate) in seen:
+                continue
+            seen.add(_vertex(candidate))
+            pending.append(candidate)
+            if _vertex(holder(candidate, view, lineage=lineage, link=link)) == _vertex(me):
+                found.append(candidate)
+    return found
+
+
 def _follow_parked(identity):
     """A number or a name that finds a window's viewer of a conversation sent to the background
-    reaches the background session that now holds it (``session_registry.parked_successor``:
-    both Claude facts agree, read live; any doubt keeps the exact session found).
+    reaches the background session that now holds it (``holder`` over the split alone; any
+    doubt keeps the exact session found).
 
     Only a number or a name follows: ``harness:session_id`` is exact and a window address
     names the window, so neither is moved here."""
     if not identity or identity.get("harness") != "claude":
         return identity
     try:
-        _tools_path()
-        from fleet import session_registry
-        found = session_registry.parked_successor("claude", identity.get("session_id"))
+        found = holder(identity, View(), lineage=False)
     except Exception:
         return identity
-    return _identity("claude", found["session_id"]) if found else identity
+    return _identity("claude", found["session_id"]) if _vertex(found) != _vertex(identity) else identity
 
 
 def _resolve_tag(tag):

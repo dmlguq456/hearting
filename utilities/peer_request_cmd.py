@@ -120,12 +120,25 @@ def _rows(steward, record):
     return rows
 
 
+def _receiver(row):
+    """The session a received row's exact receipt names (who actually took it), else None."""
+    proof = row.get("exact_receiver_receipt") if row and row.get("state") == "received" else None
+    taker = proof.get("effective_recipient") if isinstance(proof, dict) else None
+    return (taker.get("harness"), taker.get("session_id")) if isinstance(taker, dict) else None
+
+
 def _received_by(row, sessions):
-    """True when the revision's transfer row was received by one of ``sessions`` (exact receipt)."""
+    """True when the revision's transfer row was received at one of ``sessions`` (exact receipt):
+    written to one of them, or taken by one of them."""
     if not row or row.get("state") != "received":
         return False
     to = row.get("to") or {}
-    return (to.get("harness"), to.get("session_id")) in sessions
+    return (to.get("harness"), to.get("session_id")) in sessions or _receiver(row) in sessions
+
+
+def _written(endpoint):
+    """The address a request was written with: what its messages are sent to (never re-resolved)."""
+    return {"harness": endpoint["harness"], "session_id": endpoint["session_id"]}
 
 
 def _delivered_to(row, sessions):
@@ -341,7 +354,7 @@ def _revise(args, steward, me):
         record, reserved = pr.reserve_message(request_id, label=args.rev)
     except ValueError as exc:
         return _refuse(head, str(exc))
-    recipient = pr.current_recipient(record)
+    recipient = _written(record["recipient"])
     role, number, label = reserved["role"], reserved["revision"], reserved.get("label", "")
     new_revision = reserved["what"] == "revision"
     seal = pr.request_seal(request_id, number, role)
@@ -390,7 +403,7 @@ def _cancel(args, steward, me):
     if not _handed_over(steward, record):
         print("%s state=cancelled notice=not-needed" % head)
         return 0
-    recipient = pr.current_recipient(record)
+    recipient = _written(record["recipient"])
     revision = record["revisions"][-1]["n"] if record["revisions"] else 1
     body = "요청 %s 취소: %s" % (request_id, reason or record.get("title", ""))
     line = pr.render_line(record, "cancel")
@@ -425,13 +438,20 @@ def report(args, steward):
         return _refuse("report=-", "sender-unknown")
     if args.partial and args.reject is not None:
         return _refuse("report=-", "partial-and-reject")
+    rows = None
     if args.rq:
         record = pr.load_settled(args.rq)
         if record is None:
             return _refuse("report=%s" % args.rq, "request-unknown")
         if record["state"] == "preparing":
             return _refuse("report=%s" % args.rq, "request-incomplete")
-        if not pr._same(pr.current_recipient(record), me):
+        # Who may answer: the session that holds the request's address now, or the one that
+        # took a revision of it in (its exact receipt), also after the address moved on.
+        rows = _rows(steward, record)
+        took = [r["n"] for r in record["revisions"]
+                if _receiver(rows.get(r["transfer_ref"])) == (me["harness"], me["session_id"])
+                and args.rev in (None, r["n"])]
+        if not (pr._same(pr.current_recipient(record), me) or took):
             return _refuse("report=%s" % args.rq, "reporter-not-recipient")
     else:
         candidates = _open_received(me)
@@ -460,15 +480,15 @@ def report(args, steward):
         return _refuse(head, "report-empty")
     if not result:
         result = body.strip().splitlines()[0]
-    rows = _rows(steward, record)
+    rows = _rows(steward, record) if rows is None else rows
     if args.rev is not None:
         revision = args.rev
     else:
-        # The newest revision this session (or its confirmed predecessor) received; failing
+        # The newest revision this session (or an address it answers for) received; failing
         # that, the newest one delivered to it. A convenience only: the guidance's explicit
         # --rev is what separates a late report of an older revision.
-        mine = [(me["harness"], me["session_id"])] + [
-            (me["harness"], sid) for sid in pr._predecessors(me["harness"], me["session_id"])]
+        import peer_address
+        mine = [(who["harness"], who["session_id"]) for who in pr.answered_by(me, peer_address.View())]
         received = [r["n"] for r in record["revisions"]
                     if _received_by(rows.get(r["transfer_ref"]), mine)]
         delivered = [r["n"] for r in record["revisions"]
@@ -491,7 +511,7 @@ def report(args, steward):
     number, late, role = reserved["n"], reserved["late"], reserved["role"]
     synthetic = {"n": number, "revision": revision, "kind": kind, "result": reserved["result"],
                  "late": late, "elapsed": max(0.0, reserved["at"] - (target.get("created") or reserved["at"]))}
-    requester = pr.current_requester(record)
+    requester = _written(record["requester"])
     line = pr.render_line(record, role, report=synthetic)
     seal = pr.request_seal(request_id, revision, role)
     refs = [pr.ref_for(request_id, revision, role), "peer-request-seq:%d" % number]

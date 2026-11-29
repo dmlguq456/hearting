@@ -317,32 +317,37 @@ def _index():
 
 
 # --- identity following (N3) ------------------------------------------------
+#
+# A request keeps the addresses it was written with (``requester``/``recipient``); the session
+# that answers for each now is ``peer_address.holder``, the one resolver every request reader
+# calls with one ``peer_address.View`` per pass. Nothing resolved is ever written back as an
+# address (records, a row's ``to``, index keys).
+FOLLOWS_SPLIT = False  # whether a request follows a live background split (not yet: lineage only)
 
-def follow(endpoint, *, read_context=None):
+
+def follow(endpoint, *, read_context=None, view=None):
     """The session now answerable for ``endpoint``: a confirmed successor or itself.
 
-    Only the lineage Hearting already confirms moves a request. A read that fails
-    (unreadable, forked, unresolved) leaves it on the original session: it is
-    neither moved to a guessed session nor treated as lost.
+    A read that fails (unreadable, forked, unresolved) leaves it on the original session:
+    it is neither moved to a guessed session nor treated as lost.
     """
-    harness, sid = endpoint["harness"], endpoint["session_id"]
-    try:
-        import dispatch_seat_handover as handover
-        new_sid, new_harness = handover.session_successor(
-            sid, harness=harness, read_context=read_context)
-    except Exception:  # noqa: BLE001 - an unconfirmed observation never moves the request
-        return {"harness": harness, "session_id": sid}
-    if new_sid and new_harness in _HARNESSES and _SAFE.fullmatch(new_sid):
-        return {"harness": new_harness, "session_id": new_sid}
-    return {"harness": harness, "session_id": sid}
+    import peer_address
+    return peer_address.holder(endpoint, view or peer_address.View(read_context=read_context),
+                               link=FOLLOWS_SPLIT)
 
 
-def current_recipient(record):
-    return follow(record["recipient"])
+def answered_by(me, view):
+    """The written addresses ``me`` answers requests for now, ``me`` first."""
+    import peer_address
+    return peer_address.answered_by(me, view, link=FOLLOWS_SPLIT)
 
 
-def current_requester(record):
-    return follow(record["requester"])
+def current_recipient(record, view=None):
+    return follow(record["recipient"], view=view)
+
+
+def current_requester(record, view=None):
+    return follow(record["requester"], view=view)
 
 
 def _same(left, right):
@@ -351,31 +356,9 @@ def _same(left, right):
 
 def _predecessors(harness, sid):
     """Sessions whose confirmed successor is ``sid`` (reverse lineage, verified forward)."""
-    try:
-        import dispatch_seat_handover as handover
-        from peer_read_context import PeerReadContext
-        # The runner-published compact rows stand in for unchanged ledgers; a
-        # missing or unusable file falls back to the full read.
-        context = PeerReadContext(compact_lineage=True)
-        graph = handover.lineage_graph(read_context=context)
-        reverse = {}
-        for edge_harness, origin, target in graph.edges:
-            if edge_harness == harness:
-                reverse.setdefault(target, set()).add(origin)
-        found, pending = [], list(reverse.get(sid, ()))
-        seen = {sid}
-        while pending:
-            origin = pending.pop()
-            if origin in seen or not _SAFE.fullmatch(origin or ""):
-                continue
-            seen.add(origin)
-            if follow({"harness": harness, "session_id": origin},
-                      read_context=context).get("session_id") == sid:
-                found.append(origin)
-            pending.extend(reverse.get(origin, ()))
-        return found
-    except Exception:  # noqa: BLE001
-        return []
+    import peer_address
+    return [endpoint["session_id"] for endpoint in
+            peer_address.View().predecessors({"harness": harness, "session_id": sid})]
 
 
 # --- reservations: number and ref first, seal second, apply third -----------
@@ -789,8 +772,10 @@ def session_requests(harness, sid):
     Every request of the session is in it, however many there are; an interrupted
     confirmation is finished here first (:func:`settle`). A request whose first
     revision has no seal stays listed (state `preparing`, not confirmed)."""
-    keys = {"%s:%s" % (harness, sid)} | {"%s:%s" % (harness, old) for old in _predecessors(harness, sid)}
+    import peer_address
     me = {"harness": harness, "session_id": sid}
+    view = peer_address.View()
+    keys = {_key(endpoint) for endpoint in answered_by(me, view)}
     out, received = [], []
     for request_id, (requester_key, recipient_key) in sorted(_index().items()):
         if requester_key not in keys and recipient_key not in keys:
@@ -809,9 +794,9 @@ def session_requests(harness, sid):
                     parties = _index_load()
                     parties[request_id] = actual
                     _index_store(parties)
-        if requester_key in keys and _same(current_requester(record), me):
+        if requester_key in keys and _same(current_requester(record, view), me):
             out.append(record)
-        if recipient_key in keys and _same(current_recipient(record), me):
+        if recipient_key in keys and _same(current_recipient(record, view), me):
             received.append(record)
     key = lambda record: (record["state"] not in _OPEN_STATES + ("preparing",),  # noqa: E731
                           -record.get("updated", 0))

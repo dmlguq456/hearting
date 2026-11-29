@@ -1470,35 +1470,16 @@ def _pending_endpoint(endpoint, state, *, sender=False, producer_binding=None, r
             and (endpoint.get("name") is None or isinstance(endpoint.get("name"), str)))
 
 
-_PARKED_MEMO = {}
-_PARKED_MEMO_SECONDS = 1.0
+def _view(view=None):
+    """One pass's reading of the lineage and the split links (``peer_address.View``): the
+    caller's, or a fresh one for a single call. Nothing is kept between passes."""
+    if view is not None:
+        return view
+    import peer_address
+    return peer_address.View()
 
 
-def _parked_link(key, sid):
-    """``parked_successor`` (``key="successor"``) or ``parked_origin`` (``"origin"``) of a Claude
-    session, or None.
-
-    The link between a window's viewer and the background session that holds its conversation
-    is read live from the running processes and never stored. A scan asks about every row it
-    looks at, so the live records are read ONCE into a table (``session_registry.parked_links``)
-    that this process reuses for a second; each row then costs one lookup, and an empty table
-    (no window has a held conversation) costs nothing more."""
-    now = time.monotonic()
-    held = _PARKED_MEMO.get("table")
-    if held is None or now - held[0] >= _PARKED_MEMO_SECONDS:
-        try:
-            tools = str(Path(__file__).resolve().parents[1] / "tools")
-            if tools not in sys.path:
-                sys.path.insert(0, tools)
-            from fleet import session_registry
-            table = session_registry.parked_links("claude")
-        except Exception:
-            table = {}
-        held = _PARKED_MEMO["table"] = (now, table)
-    return (held[1].get(key) or {}).get(sid.lower()) if isinstance(sid, str) else None
-
-
-def _parked_recipient(original, created):
+def _parked_recipient(original, created, view=None):
     """The background session that took over this plain row's recipient, or ``original``.
 
     A sender that still addressed the window's old session id after its conversation went to
@@ -1509,14 +1490,49 @@ def _parked_recipient(original, created):
             or type(created) not in (int, float) or not math.isfinite(created)
             or not _valid_transfer_endpoint(original)):
         return original
-    found = _parked_link("successor", original["session_id"])
-    if (not found or type(found.get("started_at")) not in (int, float)
-            or created < found["started_at"]):
+    import peer_address
+    view = _view(view)
+    moved = peer_address.holder(original, view, lineage=False)
+    found = view.link(original["session_id"])  # the split that moved it, for when it began
+    if (moved["session_id"] == original["session_id"] or not found
+            or type(found.get("started_at")) not in (int, float) or created < found["started_at"]):
         return original
-    return {**original, "session_id": found["session_id"], "name": None}
+    return {**original, "session_id": moved["session_id"], "name": None}
 
 
-def pending_delivery_binding(row, *, include_acked=False):
+def _request_row(row):
+    """A sealed peer-request row bound to one exact session (its ``to``)."""
+    refs = [ref for ref in (row or {}).get("refs") or () if isinstance(ref, str)]
+    if any(ref.startswith("peer-watch:") for ref in refs) or not any(
+            ref.startswith("peer-request:") for ref in refs):
+        return False
+    import peer_request
+    return (_valid_transfer_endpoint(row.get("to"))
+            and any(peer_request.parse_ref(ref) for ref in refs))
+
+
+def _request_taker(row):
+    """The session that took a request row, once one did (rule 3): the claim of the write in
+    progress, then the exact receipt. Nothing re-resolves it after that."""
+    state = row.get("state")
+    if state == "unverified":
+        claim = row.get("rpc_claim")
+        taker = claim.get("recipient") if isinstance(claim, dict) else None
+    elif state == "received":
+        proof = row.get("exact_receiver_receipt")
+        taker = proof.get("effective_recipient") if isinstance(proof, dict) else None
+    else:
+        return None
+    return taker if _valid_transfer_endpoint(taker) else None
+
+
+def _taker_fields(row):
+    """What ``_request_taker`` reads from a stored row, for a binding rebuilt from its transfer."""
+    return {key: value for key, value in (row or {}).items()
+            if key in ("state", "rpc_claim", "exact_receiver_receipt")}
+
+
+def pending_delivery_binding(row, *, include_acked=False, view=None):
     """The current delivery binding without changing the immutable transfer target."""
     if not isinstance(row, dict):
         return None
@@ -1531,18 +1547,17 @@ def pending_delivery_binding(row, *, include_acked=False):
         except Exception:
             return None
         return binding
-    if any(ref.startswith("peer-request:") for ref in row.get("refs") or () if isinstance(ref, str)):
-        # A request's current receiver is its exact session, or the successor that
-        # Hearting's lineage confirms. An unconfirmed read keeps the original.
+    if _request_row(row):
+        # A request goes to the session that took it (rule 3), else to the one that holds its
+        # written address now (``peer_request.follow``). An unconfirmed read keeps the original.
         import peer_request
-        original = row.get("to")
-        if (_valid_transfer_endpoint(original)
-                and any(peer_request.parse_ref(ref) for ref in row.get("refs") or ())):
-            followed = peer_request.follow(original)
-            moved = (followed["harness"], followed["session_id"]) != (
-                original.get("harness"), original.get("session_id"))
-            return {"recipient": ({**followed, "name": None} if moved else dict(original)),
-                    "watches": []}
+        original = row["to"]
+        taker = _request_taker(row) or peer_request.follow(original, view=view)
+        followed = {"harness": taker["harness"], "session_id": taker["session_id"]}
+        moved = (followed["harness"], followed["session_id"]) != (
+            original.get("harness"), original.get("session_id"))
+        return {"recipient": ({**followed, "name": None} if moved else dict(original)),
+                "watches": []}
     bound = row.get("bound_to")
     if _valid_transfer_endpoint(bound):
         original = row.get("to") or {}
@@ -1554,7 +1569,7 @@ def pending_delivery_binding(row, *, include_acked=False):
     original = row.get("to")
     if not _valid_transfer_endpoint(original):
         return None
-    held = _parked_recipient(original, row.get("created"))
+    held = _parked_recipient(original, row.get("created"), view)
     if held is original:
         return {"recipient": dict(original), "watches": []}
     # `parked_from` names the id the row still carries, so a receipt for this binding can be
@@ -1563,10 +1578,16 @@ def pending_delivery_binding(row, *, include_acked=False):
             "parked_from": {"harness": original["harness"], "session_id": original["session_id"]}}
 
 
-def pending_delivery_recipient(row):
+def pending_delivery_recipient(row, *, view=None):
     """The exact session bound by a pane proof or a confirmed steward-watch handover."""
-    binding = pending_delivery_binding(row)
+    binding = pending_delivery_binding(row, view=view)
     return binding.get("recipient") if isinstance(binding, dict) else None
+
+
+def _index_recipient(row, view=None):
+    """The session whose index lists ``row``: a request row's written address (rule 1: it never
+    changes, so no index goes stale when the address moves on), else its delivery recipient."""
+    return row.get("to") if _request_row(row) else pending_delivery_recipient(row, view=view)
 
 
 def _valid_first_input_process(proof, original=None):
@@ -2259,7 +2280,7 @@ def _update_recipient_index(row, *, created):
     if dispatch_root is None:
         return
     lists = {}
-    for endpoint, field in ((pending_delivery_recipient(row), "rows"), (row.get("from"), "sent")):
+    for endpoint, field in ((_index_recipient(row), "rows"), (row.get("from"), "sent")):
         key = _index_key(endpoint)
         if key is not None:
             lists.setdefault(key, set()).add(field)
@@ -2362,6 +2383,7 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
     withheld = set()
     scanned = 0
     verified_all = True
+    view = _view()
     for name in names:
         if time.monotonic() > deadline:
             result.update(scanned=scanned, complete=False)
@@ -2385,8 +2407,10 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
             continue
         if not row or row.get("state") == "received":
             continue
-        binding = pending_delivery_binding(row)
-        recipient_key = _index_key((binding or {}).get("recipient"))
+        # A request row is listed under its written address (`_index_recipient`).
+        request = _request_row(row)
+        binding = None if request else pending_delivery_binding(row, view=view)
+        recipient_key = _index_key(row.get("to") if request else (binding or {}).get("recipient"))
         if (binding or {}).get("parked_from"):
             # The row names the window's old id but a background session took it: the old id's
             # index would omit it and look current once the link ends, so it is not published.
@@ -2512,23 +2536,31 @@ def _quarantine_pending(path, expected):
 
 
 def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False,
-                          deadline=None):
-    """Rows named by a current session index, or ``None`` to take the full scan.
+                          deadline=None, others=(), view=None):
+    """Rows named by current session indexes, or ``None`` to take the full scan.
 
     ``sent`` adds the rows this session sent, in the full scan's ref order.
+    ``others`` are the other written addresses whose request rows this session takes now
+    (``_request_addresses``): their indexes must be current too, and a request row is read
+    from any of them only when it is this session's now (rule 2; an index is a hint, so a
+    request listed by an older release under its then-resolved session is found the same).
     ``deadline`` stops reading as the full scan does; unread rows stay on disk.
     """
     dispatch_root = _recipient_index_write_root()
     if dispatch_root is None:
         return None
-    indexed = read_recipient_index(dispatch_root, recipient.get("harness"),
-                                   recipient.get("session_id"), sent=sent)
-    if not indexed.complete:
-        return None
-    received_refs = {entry["ref"] for entry in indexed}
-    sent_refs = {entry["ref"] for entry in indexed.sent}
+    own, listed, sent_refs = set(), set(), set()
+    for address in (recipient, *others):
+        indexed = read_recipient_index(dispatch_root, address.get("harness"),
+                                       address.get("session_id"), sent=sent and address is recipient)
+        if not indexed.complete:
+            return None
+        listed |= {entry["ref"] for entry in indexed}
+        if address is recipient:
+            own = {entry["ref"] for entry in indexed}
+            sent_refs = {entry["ref"] for entry in indexed.sent}
     rows = []
-    for ref in sorted(received_refs | sent_refs):
+    for ref in sorted(listed | sent_refs):
         if deadline is not None and time.monotonic() >= deadline:
             break
         try:
@@ -2542,9 +2574,12 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
             return None
         if not row or row["state"] == "received":
             continue
-        if ref in received_refs and not _same_transfer_session(
-                pending_delivery_recipient(row), recipient):
-            return None
+        if ref in listed and not _same_transfer_session(
+                pending_delivery_recipient(row, view=view), recipient):
+            if ref in own and not _request_row(row):
+                return None
+            if ref not in sent_refs:
+                continue  # a request this session no longer takes, or another address's own row
         if ref in sent_refs and not _same_transfer_session(row.get("from"), recipient):
             return None
         if not _registered_delivery_settled(row, read_context=read_context):
@@ -2552,17 +2587,33 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
     return rows
 
 
-def _scan_markers(recipient, sender):
+def _request_addresses(recipient, view):
+    """The other written addresses whose requests ``recipient`` takes now
+    (``peer_request.answered_by``), only those some request record names."""
+    try:
+        import peer_request
+        answered = peer_request.answered_by(recipient, view)[1:]
+        if not answered:
+            return []
+        parties = {key for pair in peer_request._index().values() for key in pair}
+        return [address for address in answered if peer_request._key(address) in parties]
+    except Exception:  # noqa: BLE001 - an unreadable record set never blocks ordinary delivery
+        return []
+
+
+def _scan_markers(recipient, sender, others=()):
     """Bytes of which every row a filtered scan can return contains at least one.
 
     A row names its sender in ``from`` and its recipient in ``to`` or
-    ``bound_to``; only a steward-watch notice can reach a confirmed successor
-    whose id it does not carry, and such a row always carries a
+    ``bound_to``; a request row reaches the session that holds its written
+    address, so ``others`` (the other addresses the recipient answers requests
+    for) are looked for too; only a steward-watch notice can reach a confirmed
+    successor whose id it does not carry, and such a row always carries a
     ``peer-watch:`` ref. ``None`` (scan every row in full) when an endpoint has
     no plain session id to look for.
     """
     markers = []
-    for endpoint in (recipient, sender):
+    for endpoint in (recipient, sender, *others):
         if endpoint is None:
             continue
         sid = endpoint.get("session_id") if isinstance(endpoint, dict) else None
@@ -2580,7 +2631,7 @@ _SCAN_MARKER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 
 
 def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=False,
-                  deadline=None, ref=None):
+                  deadline=None, ref=None, view=None):
     """Retained rows for ``recipient``/``sender`` (every row when neither is given),
     or only the rows whose ``refs`` carry ``ref`` (a ``peer-watch:<id>`` settle).
 
@@ -2588,7 +2639,9 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     once it passes, the scan stops and yields nothing more. Rows it did not
     reach stay exactly as they are on disk, so the next boundary, the Stop
     path or the runner still delivers them; a stopped scan publishes no index.
+    ``view`` is the caller's pass (``peer_address.View``); a scan reads one.
     """
+    view = _view(view)
     # Every row of one scan reads the same ledger roots; resolving them per row
     # cost seconds on each prompt once a few thousand rows had accumulated.
     # Resolve them once, and only when a row actually needs its transfer record:
@@ -2618,41 +2671,47 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     # addressed to that window's old session id which were made after it started
     # (`_parked_recipient`). Those rows name the old id, not this one: they are neither in
     # this session's index nor among its scan markers, so this scan looks for them itself.
-    origin = (_parked_link("origin", recipient["session_id"])
+    origin = (view.origin(recipient["session_id"])
               if recipient is not None and not strict and ref is None
               and isinstance(recipient, dict) and recipient.get("harness") == "claude"
               and isinstance(recipient.get("session_id"), str) else None)
     if origin:
         use_index = False
     if (use_index and recipient.get("harness") == "claude" and isinstance(recipient.get("session_id"), str)
-            and _parked_link("successor", recipient["session_id"])):
+            and view.link(recipient["session_id"])):
         # While this window's conversation is held elsewhere, the rows it still names but its
         # background session took are not in this scan; an index published now would look
         # current after the link ends and keep hiding them. Neither read nor publish one.
         use_index = False
+    # The other written addresses whose request rows this session takes now (its lineage
+    # predecessors and, following a split, the window it holds): their rows name them, not
+    # this session, so their indexes are read and their ids are looked for too.
+    others = (_request_addresses(recipient, view)
+              if recipient is not None and not strict and ref is None else [])
     if use_index:
         indexed = _indexed_pending_rows(pending, recipient, roots=roots,
                                         read_context=read_context,
-                                        sent=sender is not None, deadline=deadline)
+                                        sent=sender is not None, deadline=deadline,
+                                        others=others, view=view)
         if indexed is not None:
             for row in indexed:
                 yield row
             return
     # Read before any row (see `_index_generation`): a write for this session
     # during the scan keeps this pass from certifying an index without it.
-    generation = (_session_index_generation(_recipient_index_write_root(), recipient)
-                  if use_index else None)
+    generations = ({_index_key(address): _session_index_generation(_recipient_index_write_root(), address)
+                    for address in (recipient, *others)} if use_index else None)
     names = sorted(path.name for path in pending.glob("*.json"))
-    # The scan's markers include this session's id, so every row it received
-    # or sent is fully read here; both lists are published together.
-    observed = [] if use_index else None
+    # The scan's markers include these sessions' ids, so every row they received
+    # or this one sent is fully read here; the lists are published together.
+    observed = {key: [] for key in generations} if use_index else None
     observed_sent = [] if use_index else None
     verified_all = True
     # A well-formed row that names neither endpoint cannot match this filtered
     # scan, so it skips the full validation (transfer records, watch handover)
     # that cost most of a prompt once hundreds of live rows had accumulated.
     # Malformed rows still take the full read below, which quarantines them.
-    markers = None if strict else _scan_markers(recipient, sender)
+    markers = None if strict else _scan_markers(recipient, sender, others)
     if markers is not None and origin:
         markers += (origin["viewer_sid"].encode("ascii"),)
     wanted_ref = ref  # `ref` is reused below for a quarantine diagnostic
@@ -2700,13 +2759,14 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
             continue
         if wanted_ref is not None and wanted_ref not in (row.get("refs") or ()):
             continue
-        current_recipient = pending_delivery_recipient(row)
+        current_recipient = pending_delivery_recipient(row, view=view)
         receiver_match = recipient is not None and _same_transfer_session(current_recipient, recipient)
         sender_match = sender is not None and _same_transfer_session(row.get("from"), sender)
         if observed is not None and expected is not None:
             entry = {"ref": row["ref"], "state": row["state"], "mtime_ns": expected.st_mtime_ns}
-            if receiver_match:
-                observed.append(entry)
+            listed = _index_key(_index_recipient(row, view))
+            if listed in observed:
+                observed[listed].append(entry)
             if _same_transfer_session(row.get("from"), recipient):
                 observed_sent.append(entry)
         if (recipient is not None or sender is not None) and not (receiver_match or sender_match):
@@ -2718,8 +2778,10 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
         # index costs one small file. Future reads of it skip the scan.
         # A row this pass could not verify (or quarantined) leaves the index
         # unpublished: a partial observation is never current.
-        _publish_recipient_index(pending, recipient, observed, names, sent=observed_sent,
-                                 generation=generation)
+        for address in (recipient, *others):
+            _publish_recipient_index(pending, address, observed[_index_key(address)], names,
+                                     sent=observed_sent if address is recipient else None,
+                                     generation=generations[_index_key(address)])
 
 
 def _same_transfer_session(left, right):
@@ -2787,8 +2849,9 @@ def pending_messages(recipient, *, deadline=None):
     if not _valid_transfer_endpoint(recipient):
         return []
     rows = []
-    for row in _pending_rows(recipient=recipient, deadline=deadline):
-        current = pending_delivery_recipient(row)
+    view = _view()
+    for row in _pending_rows(recipient=recipient, deadline=deadline, view=view):
+        current = pending_delivery_recipient(row, view=view)
         if _same_transfer_session(current, recipient):
             rows.append(row)
     return rows
@@ -3187,10 +3250,12 @@ def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None):
             and current.get("receipt") == "hook-context-emitted"
             and receipt == "hook-context-inflight")
         exact_recipient = (_rpc_claim_recipient(recipient) == claim.get("recipient"))
+        # A request was matched to its holder once, when it was claimed (rule 3): from here on
+        # only the claim, its process and a withdrawn revision count, never a second resolve.
         if (not current or (current.get("state") != "pending" and not recover_hook_context)
                 or current.get("rpc_claim") != claim
                 or not exact_recipient
-                or (not claim.get("first_input")
+                or (not claim.get("first_input") and not _request_row(current)
                     and not _pending_target_matches(current, recipient))
                 or _registered_delivery_settled(current)
                 or _request_withdrawn(current)):
@@ -3710,9 +3775,10 @@ def _parse_peer_trailer_core(text, recipient=None, *, include_ref=False):
                     if (isinstance(refs, list)
                             and (pending is None or not isinstance(transfer_refs, list)
                                  or transfer_refs == pending_refs)):
+                        # A request row matches the session that took it (rule 3).
                         current = pending_delivery_binding(
-                            {"to": target, "refs": refs, "created": (pending or {}).get("created")},
-                            include_acked=True)
+                            {"to": target, "refs": refs, "created": (pending or {}).get("created"),
+                             **_taker_fields(pending)}, include_acked=True)
                         target_matches = bool(current and _same_transfer_session(
                             current.get("recipient"), recipient))
             elif _valid_pane_bound_endpoint(target) or _unresolved_target(target):
@@ -4172,7 +4238,7 @@ def _validated_missing_pending_receiver_proof(message):
     recipient = saved.get("effective_recipient")
     if not isinstance(recipient, dict):
         return None
-    candidate = _exact_receiver_evidence(ref, transfer, None, recipient)
+    candidate = _exact_receiver_evidence(ref, transfer, None, recipient, taken=message)
     fields = ("receipt_type", "provenance", "transfer_ref",
               "transfer_body_sha256", "effective_recipient", "recipient_binding")
     if (candidate is None
@@ -4422,8 +4488,11 @@ def _ordinary_receiver_guidance():
             "and keep working on it in this turn or the registered continuation.")
 
 
-def _exact_receiver_evidence(ref, transfer, pending, recipient, *, roots=None):
-    """Bind the validated original body to the receiver and current watch generation."""
+def _exact_receiver_evidence(ref, transfer, pending, recipient, *, roots=None, taken=None):
+    """Bind the validated original body to the receiver and current watch generation.
+
+    A request row's receiver is the session that took it (its claim, then its saved receipt;
+    ``taken`` carries that receipt when the row itself is gone): matched, never re-resolved."""
     if (not isinstance(transfer, dict) or transfer.get("message_id") != ref
             or type(transfer.get("schema_version")) is not int
             or transfer.get("schema_version") != 1
@@ -4447,8 +4516,8 @@ def _exact_receiver_evidence(ref, transfer, pending, recipient, *, roots=None):
     binding = (pending_delivery_binding(pending, include_acked=True)
                if (_valid_pane_bound_endpoint(target) or _unresolved_target(target)) and pending is not None
                else pending_delivery_binding(
-                   {"to": target, "refs": refs, "created": (pending or {}).get("created")},
-                   include_acked=True))
+                   {"to": target, "refs": refs, "created": (pending or {}).get("created"),
+                    **_taker_fields(pending or taken)}, include_acked=True))
     if not isinstance(binding, dict):
         return None
     effective = binding.get("recipient") or {}
@@ -5257,14 +5326,15 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
 
     if recipient["harness"] == "codex":
         retry_pending_codex(recipient, deadline=deadline)
-    rows = list(_pending_rows(recipient=recipient, sender=recipient, deadline=deadline))
+    view = _view()
+    rows = list(_pending_rows(recipient=recipient, sender=recipient, deadline=deadline, view=view))
     body_boundary = recipient["harness"] == "claude" or (
         recipient["harness"] == "opencode" and native_delivery and event == "PostToolUse")
     if body_boundary:
         for row in rows:
             if len(claims) >= claim_limit() or expired():
                 break
-            if not _same_transfer_session(pending_delivery_recipient(row), recipient):
+            if not _same_transfer_session(pending_delivery_recipient(row, view=view), recipient):
                 continue
             if recipient["harness"] == "claude" and _runtime_completion_copy(row):
                 continue

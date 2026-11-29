@@ -55,7 +55,6 @@ class Parked(unittest.TestCase):
         os.environ.update(HOME=str(self.home), CLAUDE_CONFIG_DIR=str(self.config),
                           XDG_STATE_HOME=str(self.home / ".local" / "state"),
                           AGENT_DISPATCH_JOBS=str(jobs), AGENT_PEER_LEDGER_ROOT=str(self.root / "peer"))
-        peer_message._PARKED_MEMO.clear()
         self.children = []
         self.addCleanup(self._reap)
 
@@ -65,7 +64,6 @@ class Parked(unittest.TestCase):
             child.kill()
             child.wait(timeout=10)
         self.children.clear()
-        peer_message._PARKED_MEMO.clear()
 
     def spawn(self, *argv):
         child = subprocess.Popen([sys.executable, "-c", HOLD, *argv],
@@ -104,7 +102,6 @@ class Parked(unittest.TestCase):
         stream = io.StringIO()
         peer_message.emit_peer_context({"harness": "claude", "session_id": sid}, "UserPromptSubmit",
                                        stream=stream, native_delivery=True)
-        peer_message._PARKED_MEMO.clear()
         return (json.loads(stream.getvalue())["hookSpecificOutput"]["additionalContext"]
                 if stream.getvalue() else "")
 
@@ -158,7 +155,6 @@ class Parked(unittest.TestCase):
         _text, ref = self.pend(OLD, self.started + 5)
         self.bg.kill()
         self.bg.wait()
-        peer_message._PARKED_MEMO.clear()
         self.assertEqual(self.hook(NEW), "")
         self.assertEqual([row["ref"] for row in peer_message.pending_messages({"harness": "claude", "session_id": OLD})], [ref])
 
@@ -186,22 +182,20 @@ class Parked(unittest.TestCase):
                 self.scene(parked=linked)
                 for index in range(40):
                     self.pend(OLD if index % 2 else OTHER, self.started + index)
-                peer_message._PARKED_MEMO.clear()
                 with self.reads() as read:
                     list(peer_message._pending_rows(strict=True))     # a send's duplicate check: every row
                 # With no job held by any window the raw records say so and nothing is judged.
                 self.assertEqual(read.call_count, 1 if linked else 0)
-                peer_message._PARKED_MEMO.clear()
                 with self.reads() as read:
                     peer_message.pending_messages({"harness": "claude", "session_id": NEW})
                     peer_message.pending_messages({"harness": "claude", "session_id": OLD})
-                self.assertEqual(read.call_count, 1 if linked else 0)  # the table is shared inside the second
+                # One read per pass (each call is its own pass); nothing is kept between passes.
+                self.assertEqual(read.call_count, 2 if linked else 0)
 
     def test_no_window_held_means_no_per_row_work(self):
         self.scene(parked=False)
         for index in range(10):
             self.pend(OLD, self.started + index)
-        peer_message._PARKED_MEMO.clear()
         with mock.patch.object(sr, "parked_successor") as one, mock.patch.object(sr, "parked_origin") as two, \
                 mock.patch.object(sr, "_parked_from_viewer", wraps=sr._parked_from_viewer) as judged:
             list(peer_message._pending_rows(strict=True))
@@ -220,8 +214,6 @@ class Parked(unittest.TestCase):
         module = importlib.util.module_from_spec(spec2)
         sys.modules["peer_steward_parked_1118"] = module
         spec2.loader.exec_module(module)
-        module.peer_message._PARKED_MEMO.clear()
-        self.addCleanup(module.peer_message._PARKED_MEMO.clear)
         return module
 
     def duty_after(self, steward, ref):
@@ -235,7 +227,6 @@ class Parked(unittest.TestCase):
         import peer_obligations
         steward = self.steward()
         self.scene()
-        steward.peer_message._PARKED_MEMO.clear()
         sender = {"harness": "claude", "session_id": SENDER, "name": None}
         text, ref = steward.peer_message.prepare_peer_message(
             "duty across the split", sender, {"harness": "claude", "session_id": OLD, "name": None}, defer=True)
@@ -247,7 +238,6 @@ class Parked(unittest.TestCase):
             duty = steward._schedule_message_obligation(row, "claude:" + OLD)
         self.assertEqual(duty["intent"]["to"]["session_id"], OLD)    # the duty keeps the row's own target
         self.assertEqual(duty["intent"]["identity"]["session_id"], NEW)         # and who is to take it now
-        steward.peer_message._PARKED_MEMO.clear()
         self.assertEqual(self.hook(NEW), text)
         self.assertEqual(self.state(ref), "received")
         for duty in (peer_obligations.ObligationStore().get("message-" + ref), self.duty_after(steward, ref)):
@@ -265,7 +255,6 @@ class Parked(unittest.TestCase):
             duty = steward._schedule_message_obligation(row, "claude:" + OLD)
         self.assertEqual(duty["intent"]["to"]["session_id"], OLD)
         self.scene()                                                  # the conversation goes to the background
-        steward.peer_message._PARKED_MEMO.clear()
         row = steward.peer_message._read_pending(ref)
         row.update(created=self.started + 30)
         steward.peer_message._save_pending(row)
@@ -297,20 +286,17 @@ class Parked(unittest.TestCase):
         self.scene()
         _text, ref = self.pend(OLD, self.started + 5, "after the split")
         recipient = {"harness": "claude", "session_id": OLD}
-        peer_message._PARKED_MEMO.clear()
         self.assertEqual(peer_message.pending_messages(recipient), [])     # NEW holds it now
         index = peer_message.recipient_index_path(peer_message._recipient_index_write_root(), "claude", OLD)
         self.assertFalse(index.is_file())                                  # nothing published while it is held
         self.bg.kill()
         self.bg.wait()
-        peer_message._PARKED_MEMO.clear()
         self.assertEqual([row["ref"] for row in peer_message.pending_messages(recipient)], [ref])
 
     def test_the_runner_does_not_publish_the_old_sessions_index_while_it_is_held(self):
         self.scene()
         _text, ref = self.pend(OLD, self.started + 5, "after the split")
         _text, other = self.pend(OLD, self.started - 60, "before the split")
-        peer_message._PARKED_MEMO.clear()
         root = peer_message._recipient_index_write_root()
         result = peer_message.rebuild_recipient_index(root)
         self.assertTrue(result["complete"])
@@ -318,7 +304,6 @@ class Parked(unittest.TestCase):
         self.assertTrue(peer_message.recipient_index_path(root, "claude", NEW).is_file())
         self.bg.kill()
         self.bg.wait()
-        peer_message._PARKED_MEMO.clear()
         self.assertEqual(sorted(row["ref"] for row in peer_message.pending_messages(
             {"harness": "claude", "session_id": OLD})), sorted([ref, other]))
 

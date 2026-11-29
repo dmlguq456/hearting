@@ -10,6 +10,7 @@ given. Fixtures and private roots only; no session, ledger or window of a real p
 import hashlib
 import json
 import re
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -303,6 +304,9 @@ class QuestionAnswerLine(unittest.TestCase):
         with failing:
             calls, ref, _row = self.f.courier(signal)
         self.assertEqual(calls, [])       # nothing reaches the window in full
+        # The next courier pass comes after the failed claim's retry backoff
+        # (`dispatch_pending_delivery.COURIER_RETRY_BASE_SECONDS`), as the runner's passes do.
+        time.sleep(0.2)
         calls, ref, _row = self.f.courier(signal)
         self.assertEqual(len(calls), 1)
         self.assert_pointer(signal, calls[0], ref, self.f.bodies[-1])

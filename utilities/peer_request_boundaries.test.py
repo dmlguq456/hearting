@@ -259,8 +259,10 @@ class CancelAtTheHandOverTest(Boundary):
             return pm._deliver_pending_codex_row(ref, timeout=1, start_interrupted=False)
 
     def notices(self, request_id, to):
+        # A notice row keeps the request's written address (B); it goes to whoever holds it now.
         return [row for row in self.rows() if (row.get("request") or {}).get("id") == request_id
-                and row["request"]["role"] == "cancel" and row["to"]["session_id"] == to[1]]
+                and row["request"]["role"] == "cancel" and row["to"]["session_id"] == B[1]
+                and pm.pending_delivery_recipient(row)["session_id"] == to[1]]
 
     def test_a_cancel_before_the_hand_over_is_not_handed_over(self):
         for successor in (None, B2):
