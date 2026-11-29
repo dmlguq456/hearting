@@ -109,6 +109,20 @@ class WrapWords(unittest.TestCase):
         self.assertEqual(texts(wrap_segments([("되돌리기 어렵습니다.", "k")], 10)), ["되돌리기 ", "어렵습니다", "."])
 
 
+class ExplorerExpandedQuestionWrap(unittest.TestCase):
+    def test_fleet_expanded_question_folds_at_spaces(self):
+        from tools.fleet.explorer import tables
+        text = ("같은 종도 어디서 본 것인지 구분할 수 있습니다. 남은 위험은 배포 뒤에 한 번 더 확인합니다.")
+        rows = tables._wrap(text, 12)
+        self.assertEqual(" ".join(row.strip() for row in rows), text)
+        self.assertFalse(any(row.startswith(" ") for row in rows))
+
+    def test_a_word_wider_than_the_row_is_still_cut_at_cells(self):
+        from tools.fleet.explorer import tables
+        rows = tables._wrap("가" * 25, 10)
+        self.assertTrue(all(len(row) <= 10 for row in rows))
+        self.assertEqual("".join(rows), "가" * 25)
+
 class Popup(unittest.TestCase):
     def present(self, question, columns=64):
         from tools.fleet.session_block import question_presentations
