@@ -32,7 +32,7 @@ def _env_picks_login():
     try:
         utilities = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "..", "utilities"))
         if utilities not in map(os.path.normpath, sys.path):
-            sys.path.insert(0, utilities)
+            sys.path.append(utilities)
         from dispatch_capacity_evidence import ENV_AUTH_NAMES
         return any(os.environ.get(name) for name in ENV_AUTH_NAMES)
     except Exception:
@@ -44,16 +44,20 @@ def _home():
 
     A registered Claude worker's ``CLAUDE_CONFIG_DIR`` is a masked home with no
     credential; its native Claude reads ``CLAUDE_SECURESTORAGE_CONFIG_DIR``
-    (empty = ``~/.claude``), so that store answers, unless the environment
-    picks the worker's login itself. Otherwise the config home, as before.
+    (empty = ``~/.claude``), so that store answers. Otherwise the config home,
+    as before. (`_credential` opens neither when the environment picks the login.)
     """
     store = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
-    if store is not None and not _env_picks_login():
+    if store is not None:
         return store or os.path.expanduser("~/.claude")
     return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 
 
 def _credential():
+    if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR") is not None and _env_picks_login():
+        # A worker whose environment picks its login is not the stored account, and its masked
+        # home may hold an earlier attempt's credential: open no file; unknown.
+        return _Credential(reason="credential-not-found")
     path = os.path.join(_home(), ".credentials.json")
     try:
         with open(path, encoding="utf-8") as fh:

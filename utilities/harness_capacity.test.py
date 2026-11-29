@@ -1441,6 +1441,37 @@ class ClaudeWorkerHomeGaugeTest(unittest.TestCase):
                 self.assertIsNone(report["scores"]["claude"])
                 self.assertEqual(report["sources"]["claude"], "unknown:no-fresh-taps")
 
+    def test_a_preserved_credential_in_the_mask_is_not_read_when_the_environment_picks_the_login(self):
+        """Review of PR 2009, round 2: the builder keeps a regular `.credentials.json` in a re-made
+        mask, so an earlier attempt's account C (cache 14% left, bound to that file) sits there.
+        A worker on B's token or API key, or whose name list cannot be read, must not take it."""
+        import builtins
+        (self.mask / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": "token-c"}}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CLAUDE_SECURESTORAGE_CONFIG_DIR": str(self.mask)}):
+            generation = self.api._credential().generation
+        fetched = self.now - self.FIXTURE["cache_age"]
+        self.cache._write("claude", self.payload(rl_5h=86, rl_7d=1, rl_ms=[]), fetched, fetched,
+                          credential_generation=generation)
+        real_import = builtins.__import__
+
+        def list_unreadable(name, globals=None, *args, **kwargs):
+            if name == "dispatch_capacity_evidence" and (globals or {}).get("__name__", "").endswith("usage_api"):
+                raise ImportError(name)
+            return real_import(name, globals, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"CLAUDE_SECURESTORAGE_CONFIG_DIR": str(self.mask)}):
+            self.assertEqual(self.report()["scores"]["claude"], 14.0)    # the file really is readable
+        for label, env, deny in (("oauth", {"CLAUDE_CODE_OAUTH_TOKEN": "b"}, False),
+                                 ("api key", {"ANTHROPIC_API_KEY": "b"}, False),
+                                 ("list unreadable", {}, True)):
+            with self.subTest(label), mock.patch.dict(os.environ, env), \
+                    mock.patch("builtins.__import__", side_effect=list_unreadable if deny else real_import):
+                report = self.report()
+                self.assertIsNone(report["scores"]["claude"])
+                self.assertEqual(report["sources"]["claude"], "unknown:no-fresh-taps")
+        self.assertEqual(self.report()["scores"]["claude"], None)        # the account's own store: no file, no cache
+
     def test_a_truly_unknown_gauge_stays_unknown_neither_full_nor_empty(self):
         self.taps()
         self.write_cache()

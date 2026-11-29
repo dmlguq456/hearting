@@ -168,7 +168,7 @@ class ClaudeUsageAccountTests(unittest.TestCase):
     def test_a_worker_whose_environment_picks_its_login_does_not_use_the_stored_account(self):
         """Review of PR 2009: the store variable is the stored login's place; a worker that
         inherited a token, API key or provider setting runs on another account, so its cache is
-        unknown (the mask, as before) and the name list is the capacity-scope reader's own."""
+        unknown (no credential file is opened) and the name list is the capacity-scope reader's own."""
         sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "utilities"))
         import dispatch_capacity_evidence as evidence
         self.cached()
@@ -177,12 +177,35 @@ class ClaudeUsageAccountTests(unittest.TestCase):
         base = {"CLAUDE_CONFIG_DIR": str(mask), "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(self.auth)}
         for name in evidence.ENV_AUTH_NAMES:
             with self.subTest(name=name), mock.patch.dict(os.environ, {**base, name: "b"}):
-                self.assertEqual(usage_api._home(), str(mask))
+                self.assertEqual(usage_api._credential().reason, "credential-not-found")
                 self.assertIsNone(usage_cache.read("claude")["payload"])
         with mock.patch.dict(os.environ, base):
             for name in evidence.ENV_AUTH_NAMES:
                 os.environ.pop(name, None)
             self.assertEqual(usage_api._home(), str(self.auth))
+
+    def test_a_preserved_credential_in_the_mask_is_not_opened_when_the_environment_picks_the_login(self):
+        """Review of PR 2009, round 2: the builder keeps a regular `.credentials.json` in a re-made
+        mask, so an earlier attempt's account C and its same-generation cache sit there."""
+        mask = self.root / "worker-home"
+        mask.mkdir()
+        (mask / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {"accessToken": "token-c"}}))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(mask)}):
+            os.environ.pop("CLAUDE_SECURESTORAGE_CONFIG_DIR", None)
+            self.cached()                                           # bound to C's physical path and token
+            self.assertEqual(usage_cache.read("claude")["payload"], {"rl_5h": 12})
+        base = {"CLAUDE_CONFIG_DIR": str(mask), "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(self.auth)}
+        with mock.patch("builtins.open", wraps=open) as opened:
+            for label, extra, modules in (("oauth", {"CLAUDE_CODE_OAUTH_TOKEN": "b"}, {}),
+                                          ("api key", {"ANTHROPIC_API_KEY": "b"}, {}),
+                                          ("list unreadable", {}, {"dispatch_capacity_evidence": None})):
+                with self.subTest(label), mock.patch.dict(os.environ, {**base, **extra}), \
+                        mock.patch.dict(sys.modules, modules):
+                    opened.reset_mock()
+                    self.assertEqual(usage_api._credential().reason, "credential-not-found")
+                    self.assertFalse([call for call in opened.call_args_list
+                                      if str(call.args[0]).endswith(".credentials.json")])
+                    self.assertIsNone(usage_cache.read("claude")["payload"])
 
     def test_a_process_without_the_store_variable_keeps_its_config_home(self):
         """The main session and Fleet itself set no store variable: same path before and after,
