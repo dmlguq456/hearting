@@ -48,8 +48,9 @@ def record(status,waiting=None):
     if harness!='claude':return
     path=os.path.join(os.environ['CLAUDE_CONFIG_DIR'],'sessions',str(os.getpid())+'.json')
     os.makedirs(os.path.dirname(path),exist_ok=True)
-    with open(path,'w') as f:f.write(json.dumps({'pid':os.getpid(),'procStart':start_of(os.getpid()),'sessionId':sid,
+    with open(path+'.tmp','w') as f:f.write(json.dumps({'pid':os.getpid(),'procStart':start_of(os.getpid()),'sessionId':sid,
         'status':status,**({'waitingFor':waiting} if waiting else {}),'statusUpdatedAt':int(time.time()*1000)}))
+    os.replace(path+'.tmp',path)
 def event(kind):
     import socket
     record('busy' if kind=='prompt' else 'idle')
