@@ -335,18 +335,21 @@ def _peer_body(text: str) -> str:
     return re.sub(r"^\s*<cross-session-message\b[^>]*>", "", body)
 
 
-def _peer_body_first_line(text: str, origin: dict | None = None) -> str:
+def _peer_body_first_line(text: str, origin: dict | None = None, transfer: dict | None = None) -> str:
     """The body's first line, read the way the receive record reads it
     (``session_tidy._received_prompt_line``: a verified large message's sealed
-    body, otherwise the unwrapped prompt). When that original cannot be read
-    now, the verified envelope's preview line is its first line, for the kind
-    only: acting still reads the complete original."""
+    body, otherwise the unwrapped prompt). When the verified transfer seals a
+    file reference whose original cannot be read now, the envelope's preview
+    line, tidied the same way, is its first line, for the kind only: acting
+    still reads the complete original. A message merely quoting the header
+    seals no reference, so its own first line decides."""
     import session_tidy
     body = _peer_body(text)
     line = session_tidy._received_prompt_line(body, origin or {})
     head = body.strip().splitlines()[:2]
-    if len(head) == 2 and _LONG_PEER_HEADER.fullmatch(line):
-        return head[1]
+    reference = ((transfer or {}).get("body_ref") or {}).get("presentation_mode") == "file-reference"
+    if reference and len(head) == 2 and _LONG_PEER_HEADER.fullmatch(line):
+        return session_tidy.prompt_first_line(head[1])
     return line
 
 
@@ -418,7 +421,7 @@ def peer_body_item(text: str, origin: dict | None = None) -> dict | None:
             pass
     try:
         import peer_request
-        kind, read_only = peer_request.message_kind(_peer_body_first_line(text or "", origin), transfer)
+        kind, read_only = peer_request.message_kind(_peer_body_first_line(text or "", origin, transfer), transfer)
     except Exception:  # noqa: BLE001 - an unreadable body reads as an ordinary message
         return None
     if read_only or kind == "steer":

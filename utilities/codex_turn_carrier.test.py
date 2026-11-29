@@ -712,6 +712,30 @@ class EquivalentInputTest(CarrierCase):
                 self.assertIn("another session's report arrived", out[0]["reason"])
                 self.assertEqual(self.stop(harness, sid, "card-1"), [])
 
+    # A short plain message quoting the long-message header: nothing is sealed as a file
+    # reference, so its own first line decides and the quoted second line is not its kind.
+    QUOTED_HEADER = ("Long peer message (4096 UTF-8 bytes). Preview only; do not act on it:\n"
+                     "[gate] Example heading in quoted documentation.")
+
+    def test_a_short_message_quoting_the_long_header_is_read_by_its_own_first_line(self):
+        self.assertEqual(len(self.QUOTED_HEADER.encode("utf-8")), 117)
+        hook = self.claude_hook()
+        # Claude's hook context first (its real flush), then each harness's prompt.
+        for harness, where in (("claude", "context"), ("claude", "prompt"), ("codex", "prompt")):
+            with self.subTest(harness=harness, where=where):
+                sid, rows, ref = self.representations(harness, self.QUOTED_HEADER)
+                self.assertNotIn("body_ref", carrier._sealed_transfer(ref))
+                tid = f"quote-{harness}-{where}"
+                if where == "context":
+                    shown = self.peer.emit_peer_context({"harness": "claude", "session_id": sid},
+                                                        "PostToolUse", stream=io.StringIO())
+                    self.assertEqual([row.get("ref") for row in shown], [ref])
+                    hook.note_turn_received({"session_id": sid, "prompt_id": tid}, [], hook._peer_items(shown))
+                else:
+                    self.assertTrue(rows[0][2].startswith(self.QUOTED_HEADER + "\n"))
+                    self.receive(harness, sid, tid, rows[0][2])
+                self.assertEqual(self.stop(harness, sid, tid), [])
+
     def test_a_sealed_request_whose_seal_cannot_be_read_keeps_its_line(self):
         # Seal lookup failure alone: the request's own line (``[요청 rq-…]``) still owes the pass.
         import peer_request
@@ -748,6 +772,8 @@ class EquivalentInputTest(CarrierCase):
             for number, (line, owed) in enumerate((
                     ("[handoff] Take card T-2.", 1), ("[gate] Answer the card.", 1),
                     ("[요청 rq-abcdef] [a] → [b] check", 1),
+                    # A color code is tidied away from the preview as from the original.
+                    ("\x1b[31m[gate]\x1b[0m Answer the card.", 1),
                     ("Installed; no answer needed.", 0), ("[report] T-2 finished", 0))):
                 with self.subTest(line=line):
                     text, _ref = self.peer.prepare_peer_message(
