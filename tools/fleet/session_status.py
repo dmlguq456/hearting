@@ -701,12 +701,13 @@ TITLE_TEXT = 600       # characters of a title the board's answer carries (to op
 DETAIL_LINES = 12      # indented lines shown under one opened item
 DETAIL_ROWS = 3        # rows one indented line takes in an opened item
 NOTE_ROWS = 8          # rows its `note:` line takes (the description is what an opened item is read for)
-BACKLOG_WORDS = {"updated": "updated", "old": "old document", "none": "No backlog document yet.", "campaign": "campaign"}
+BACKLOG_WORDS = {"updated": "updated", "old": "old document", "none": "No backlog document yet.", "campaign": "campaign", "topic": "topic"}
 # (the words Hearting puts there are English, as the panel's section names are)
 
 # The backlog is read by the one rule the artifact entrance reads it by (core/ARTIFACT_META.md `backlog.md`; `utilities/backlog_items.py`,
 # which both call): a job is a top-level `- ` bullet under a `##` heading, outside a code fence; the `갱신` line is read before the first heading;
-# the optional indented `kind:`, `state:`, `area:` and `date:` lines (11-26, scheme A) are its kind (`fix`, `task`, `note`; the earlier `improve`
+# a job's topic (11-29) is the nearest `###` line above it in its campaign (`####` is no topic, one before the first `##` is none, an empty one
+# names no topic group); the optional indented `kind:`, `state:`, `area:` and `date:` lines (11-26, scheme A) are its kind (`fix`, `task`, `note`; the earlier `improve`
 # is `task`; none, another value or two different values is no kind, drawn `TBD`), its state (`discuss`, `ready`, `waiting`; else none, `—`),
 # its one area (case and runs of blanks folded; the first name written is the group's name; none or two different is `No area`) and its date
 # (`YYYY-MM-DD`, a real one; else none, `—`); the optional `priority:` line (11-26, panel B) is the order the person gave (a positive whole number,
@@ -723,9 +724,10 @@ def _backlog_items():
 
 
 def parse_backlog(lines, detail=True):
-    """``{title, updated, groups}`` of a backlog document's lines; ``groups`` is ``[{name, items}]`` and an item
-    ``{text, kind, state, area, area_key, date, priority, source, note, lines, detail, has_detail, at}`` (``utilities/backlog_items.py``'s job, its title
-    and heading with the markdown taken off: ``text`` is ``(empty)`` for a bullet with no words).  ``lines`` (with ``detail``) are the
+    """``{title, updated, groups}`` of a backlog document's lines; ``groups`` is ``[{name, topics, items}]`` and an item
+    ``{text, kind, state, topic, area, area_key, date, priority, source, note, lines, detail, has_detail, at}`` (``utilities/backlog_items.py``'s job, its title
+    and heading with the markdown taken off: ``text`` is ``(empty)`` for a bullet with no words; ``topic`` its topic's name or ``None``; ``topics`` the
+    topic names the group's jobs stand under, in the order they first do).  ``lines`` (with ``detail``) are the
     indented lines under it, ``(name, value)``; ``detail`` the same as plain text (``date: 2026-11-20``), ``DETAIL_LINES`` of them."""
     parsed = _backlog_items().parse(lines, detail=detail)
     groups = []
@@ -736,8 +738,10 @@ def parse_backlog(lines, detail=True):
             # (``detail``: the indented lines as plain text, a line that sets the item's kind left out where it has one)
             shown = [f"{name}: {value}" if name else value for name, value in job["lines"] if not (name == "kind" and job["kind"])]
             items.append(dict(job, text=project_status._plain(job["title"]) or "(empty)",
+                              topic=project_status._plain(job["topic"]) if job.get("topic") else None,
                               detail=[transcript.clean(project_status._plain(text)) for text in shown][:DETAIL_LINES] if detail else []))
-        groups.append({"name": project_status._plain(heading.group(2)) if heading else "", "items": items})
+        groups.append({"name": project_status._plain(heading.group(2)) if heading else "",
+                       "topics": [project_status._plain(name) for name in group.get("topics") or []], "items": items})
     title = project_status._plain(parsed["title"]) if parsed["title"] else ""
     return {"title": title, "updated": parsed["updated"], "groups": groups}
 
@@ -776,6 +780,12 @@ def backlog_total(parsed):
     return sum(len(group["items"]) for group in parsed["groups"])
 
 
+def backlog_topics(parsed):
+    """``[(campaign name, topic name)]`` in the document's order: the topics holding at least one item, the same definition
+    ``utilities/backlog_items.counts()["topics"]`` counts by (the same name under another campaign is another topic)."""
+    return [(group["name"], name) for group in parsed["groups"] for name in group.get("topics") or []]
+
+
 def _updated_words(parsed, old, now):
     stamp = parsed["updated"]
     if stamp:
@@ -793,24 +803,47 @@ def backlog_board(parsed, old=False, now=None, cut=False, limit=None):
     """The board's answer (the BACKLOG popup, 11-26 scheme A): the document's head and one short row per item, newest first; the host groups,
     filters and finds on them (``utilities/session-shell/backlog-board.cjs``) and keeps that state while the board is open.
 
-    ``{title, updated, old, counts, total, sent, cut, campaigns, items}``: an item is ``[key, kind, date, area, state, title, campaign]`` (``kind``
-    ``fix``/``task``/``note`` or ``""``, ``date`` ``YYYY-MM-DD`` or ``""``, ``area`` the area's name or ``""``, ``state`` ``discuss``/``ready``/
-    ``waiting`` or ``""``, ``campaign`` the index of its heading in ``campaigns``).  ``limit`` is how many items are sent at most (the newest:
-    the answer's size decides it, and ``sent`` against ``total`` says how many more are in the document); ``cut``: the file is longer than is
-    read (the counts are of what was read)."""
+    ``{title, updated, old, counts, total, sent, cut, campaigns, items}``, and ``topics`` with a document that has one: an item is ``[key, kind,
+    date, area, state, title, campaign]`` (``kind`` ``fix``/``task``/``note`` or ``""``, ``date`` ``YYYY-MM-DD`` or ``""``, ``area`` the area's name
+    or ``""``, ``state`` ``discuss``/``ready``/``waiting`` or ``""``, ``campaign`` the index of its heading in ``campaigns``).  ``limit`` is how many
+    items are sent at most (the newest: the answer's size decides it, and ``sent`` against ``total`` says how many more are in the document);
+    ``cut``: the file is longer than is read (the counts are of what was read).
+
+    11-29 (topics): with a topic holding at least one item the answer also carries ``topics = [[topic name, campaign index], …]`` in the document's
+    order (every topic of the document, whatever ``limit``), each item row gets an eighth cell, its topic's index in ``topics`` (``-1``: no topic),
+    and ``counts`` gains ``topics``, the number of them.  A campaign with no row sent is added to ``campaigns`` for its topic's index.  A document with
+    no topic answers exactly as before (seven cells, no ``topics``, ``counts`` without it), so an older host and the panel's own lists read it as
+    they did; ``backlog_counts`` stays the shared counts the panel's list carries."""
     rows = _newest(_backlog_rows(parsed))
     if limit is not None:
         rows = rows[:max(0, int(limit))]
     campaigns, at = [], {}
-    items = []
+    items, pairs = [], []
     for campaign, item, key in rows:
         if campaign not in at:
             at[campaign] = len(campaigns)
             campaigns.append(campaign)
         items.append([key, item["kind"] or "", item["date"] or "", item["area"] or "", item["state"] or "",
                       transcript.clean(item["text"])[:TITLE_TEXT], at[campaign]])
-    return {"title": parsed["title"], "updated": _updated_words(parsed, old, now), "old": bool(old), "counts": backlog_counts(parsed),
-            "total": backlog_total(parsed), "sent": len(items), "cut": bool(cut), "campaigns": campaigns, "items": items}
+        pairs.append((campaign, item.get("topic")))
+    counts = backlog_counts(parsed)
+    answer = {"title": parsed["title"], "updated": _updated_words(parsed, old, now), "old": bool(old), "counts": counts,
+              "total": backlog_total(parsed), "sent": len(items), "cut": bool(cut), "campaigns": campaigns, "items": items}
+    if any(group.get("topics") for group in parsed["groups"]):
+        topics, index = [], {}
+        for campaign, name in backlog_topics(parsed):
+            if (campaign, name) in index:
+                continue
+            if campaign not in at:
+                at[campaign] = len(campaigns)
+                campaigns.append(campaign)
+            index[(campaign, name)] = len(topics)
+            topics.append([name, at[campaign]])
+        for row, (campaign, name) in zip(items, pairs):
+            row.append(index.get((campaign, name), -1))
+        answer["topics"] = topics
+        answer["counts"] = dict(counts, topics=len(topics))
+    return answer
 
 
 def backlog_path(root):
@@ -909,6 +942,7 @@ def backlog_detail(root, own, key, width, indent=0):
 
         2026-11-16 · FIX · Panel · Waiting        the date, kind, area and state (``—``, ``No area`` where there is none)
         campaign 2026-11-02_v4-open               the ``##`` heading the item stands under
+        topic <name>                              the ``###`` topic above it (11-29; no line where it has none)
         source …  /  note …                       its other indented lines, as written (a ``note:`` line wraps to ``NOTE_ROWS`` rows)
 
     Only that one item is read; ``own`` is not used (the key names the item whichever the window)."""
@@ -927,8 +961,11 @@ def backlog_detail(root, own, key, width, indent=0):
                        (item["area"] or "No area", "soft" if item["area"] else "dim"), (" · ", "dim"),
                        (STATE_MARKS[item["state"]], "soft" if item["state"] else "dim")]]
         out = [_cut_row(out[0], width)]
-        shown = [(BACKLOG_WORDS["campaign"], campaign or "—")] + [(name, value) for name, value in item["lines"] if name not in ("kind", "state", "area", "date")]
-        for name, value in shown[:1 + DETAIL_LINES]:
+        heads = [(BACKLOG_WORDS["campaign"], campaign or "—")]
+        if item.get("topic"):
+            heads.append((BACKLOG_WORDS["topic"], item["topic"]))
+        shown = heads + [(name, value) for name, value in item["lines"] if name not in ("kind", "state", "area", "date")]
+        for name, value in shown[:len(heads) + DETAIL_LINES]:
             text = transcript.clean(project_status._plain(value) if value else "")
             rows = _wrapped((name + " " + text) if name else text, room, NOTE_ROWS if name == "note" else DETAIL_ROWS, "soft")
             if name and rows and rows[0] and rows[0][0][0].startswith(name + " "):

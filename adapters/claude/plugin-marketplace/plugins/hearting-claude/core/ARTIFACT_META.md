@@ -311,7 +311,8 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   every campaign, that opens `all-campaigns.*`), **backlog** (one line that opens the
   root's `backlog.md`, see the next section; its meta is the total, the count of each kind, the
   count in Discuss and the file's `갱신` date (`6 total · FIX 2 · TASK 1 · NOTE 1 · TBD 2 · Discuss 1`,
-  `TBD n` only where some job has no kind; a document with no kind written on any line says `FIX ? · TASK ? · NOTE ?` and its `TBD`); there is no section when that regular file is absent or a link, and
+  `TBD n` only where some job has no kind; a document with no kind written on any line says `FIX ? · TASK ? · NOTE ?` and its `TBD`; a document with a
+  topic says its topic count and its job count first instead of the total, `3 topics · 5 items` (`주제 3 · 할 일 5`), and an old one keeps `5 total`); there is no section when that regular file is absent or a link, and
   `Counts unavailable` instead of the counts when it cannot be read or is over 1 MiB) and **records** (a link to the recent
   route reports page and a link to the ID index `campaigns/INDEX.md`), plus the root
   totals. The line counts are the constants `ENTRANCE_SPEC_LINES` and
@@ -367,18 +368,22 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 
 ### `backlog.md` — what was put off
 
-- **Place.** One file at the artifact root: `<artifact root>/backlog.md`, for the whole repo.
+- **Place.** One file at the artifact root: `<artifact root>/backlog.md`, for the whole repo; the jobs
+  that are done leave it for one closed record beside it, `<artifact root>/backlog-closed.md` (see
+  **Done** below).
 - **Form.** A title line, then `갱신 YYYY-MM-DD HH:MM`, then one `## <campaign folder name>`
-  heading per campaign, with `## Unassigned` for work with no campaign. A job is one top-level
-  `- ` bullet (a title line of at most 60 columns) with optional indented `date:`, `source:`,
-  `note:`, `kind:`, `area:`, `state:` and `priority:` lines (when it came up, where from, what the
-  person said then, what kind of work it is, where in the repo it mainly lands, how far it is, and
-  the order the person gave it).
+  heading per campaign, with `## Unassigned` for work with no campaign. Under a campaign, one or more
+  `### <topic>` headings (the result the person wants; see **Topic heading** below), and under a topic
+  the jobs. A job is one top-level `- ` bullet (a title line of at most 60 columns) with optional
+  indented `date:`, `source:`, `note:`, `kind:`, `area:`, `state:` and `priority:` lines (when it came
+  up, where from, what the person said then, what kind of work it is, where in the repo it mainly lands,
+  how far it is, and the order the person gave it).
   The title line carries no tag, status or owner mark; the kind, area, state and priority are those
   optional lines alone.
 
   ```text
   ## 2026-11-02_v4-open
+  ### 질문에 한 번 답하면 어디에 전달됐는지 안다
   - Resuming a route loses its stage
     date: 2026-11-26
     kind: fix
@@ -386,7 +391,23 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
     state: discuss
     source: the person, while resuming
     note: what was seen, and what the person said then
+  - The answered question says where it went
+    date: 2026-11-27
+    kind: task
+    area: Questions
   ```
+- **Topic heading.** A `###` line names the result the person wants to be able to do or see when the
+  work under it is done (`질문에 한 번 답하면 어디에 전달됐는지 안다`), not a part of the repo, a step of a
+  plan, or a batch of work: a campaign's own plan is not a topic. The part of the repo belongs to
+  `area:`, and one topic may span several areas. The name is read with its ends cut and its runs of
+  blanks folded to one; the first spelling written is the name shown. A job written under a campaign
+  with no `###` heading above it stands in `No topic`; a campaign may keep that form and gain topics
+  later, and a document with no `###` heading at all reads exactly as it did before topics existed.
+- **Topic identity.** A topic is its campaign heading and its folded name together: the same name under
+  the same campaign is one topic however many times it is written, and the same name under another
+  campaign is another topic (the board joins the campaign's name where it shows two of them together).
+  Topics are never merged for looking alike, by a reader or by a writer: only a person moves jobs from
+  one topic to another, and the moved jobs' `note:` lines then name the old topic.
 - **`kind:` line.** An indented line under a job, `kind: <value>`; the value is `fix` (the flow or
   result in use keeps a problem, however it is to be solved), `task` (something to do: an
   improvement, a new piece, a test, a clean-up, a look into something; an observation that now has
@@ -422,6 +443,14 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   below the first heading line and outside a code fence.
   - A heading line is `##` followed by a space, a tab or the end of the line, after at most three
     spaces: ` ## C` is a heading, four spaces make it no heading, and `###` is none.
+  - A topic line is `###` followed by a space, a tab or the end of the line, after at most three
+    spaces: ` ### T` is a topic, four spaces and `####` are none, and a `###` before the first `##`
+    heading is no topic. An empty `###` names `No topic`.
+  - A job's topic is the nearest topic line above it in its campaign; a job with none above it in its
+    campaign (or in a campaign with no topic) is `No topic`. A topic line closes no job: only a `##`
+    heading, a fence or another line at the left edge does.
+  - The number of topics is the number of topics holding at least one job: an empty `###` (one with no
+    `- ` under it) is not counted, and neither is `No topic`.
   - A `- ` line before the first heading is not a job. Neither is any line that does not start
     with `- ` at its left edge: `*`, `+` and numbered items, `-` with no space after it,
     indented lines, sub-bullets, `> - `.
@@ -436,14 +465,41 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   `갱신 YYYY-MM-DD HH:MM` (ASCII digits) with a date and time that exist; surrounding
   whitespace is ignored. The first line of that shape and a real time is the date; any other
   line, or `갱신 2026-13-45 99:99`, is no date.
-- **Who and when.** The session that puts a job off adds one line, at that moment, under the
-  campaign's heading (and refreshes `갱신`), with its `date:` line and its `kind:` line then, and
-  an `area:` and a `state:` line where they are known (each left out when it is not known). A
-  person writes it by hand.
-- **Done.** The line is deleted. The file holds open work only.
-- **Readers.** The panel's BACKLOG part, its board and the entrance only read it; no code writes
-  it. All three read the jobs and their lines by this one rule (`utilities/backlog_items.py`) and
-  count each kind (`FIX`, `TASK`, `NOTE`, `TBD`) and state the same. The entrance reads it by
+- **Who and when.** The session that puts a job off adds one line, at that moment, under its campaign
+  (and refreshes `갱신`), with its `date:` line and its `kind:` line then, and an `area:` and a
+  `state:` line where they are known (each left out when it is not known). A person writes it by hand.
+  A new request first looks for the topic of the same result, then:
+  - another case of a job already written → one indented line under that job
+    (`noteN: [MM-DD] … — source …`, the file's own habit), the job's other lines unchanged;
+  - a job finished apart from it → a sibling `- ` under the same topic;
+  - another result → a new `###` topic under the campaign;
+  - not sure which → a new topic (names are never merged for looking alike, and a wrong pairing is
+    worse than a second topic).
+- **Done.** A finished job is not deleted. Take the job's block — its `- ` line and every indented line
+  under it, up to the next line at the left edge (never a text replacement) — and append it at the end
+  of `<artifact root>/backlog-closed.md`, under a `## <campaign>` and `### <the same topic>` heading
+  when the last thing written there is not already those headings; and add one indented line under the
+  job, `closed: YYYY-MM-DD <the decision and its evidence: the PR, the board, the person's answer>`.
+  The job's siblings stay under the topic in the
+  open file; when the last job of a topic leaves, its `###` heading leaves too. A new closing always
+  appends to `backlog-closed.md` only: the older
+  `backlog-closed-*.md` files (such as `backlog-closed-1127.md`) and their `판정:` lines are read-only
+  history, and nothing is appended to or rewritten in them.
+- **Recurrence.** A request that is the same result again: find its topic by name in the open file
+  first, then in `backlog-closed.md` and the older `backlog-closed-*.md` files (a text search is enough;
+  no ID is needed). A closed topic is opened again with the same words as a `###` heading, and the new
+  job's `note:` names the history it continues:
+  `이력: backlog-closed.md "### <topic>"`.
+- **`backlog-closed.md`.** The closed record beside the open file: same place, same form (`##` campaign,
+  `###` topic, the job's block as it was, then `closed:`), append only — never inserted in the middle,
+  never rewritten. It is read as one history together with the older `backlog-closed-*.md` files, which
+  are never written; only the open `backlog.md` decides what is still open.
+- **Readers.** The panel's BACKLOG part, its board and the entrance only read it; no code writes it.
+  All three read the jobs, their lines and their topics by this one rule (`utilities/backlog_items.py`)
+  and count each kind (`FIX`, `TASK`, `NOTE`, `TBD`) and state the same. With a topic in the document
+  the board opens grouped by topic (`o`; `k`, `a`, `d` the other groupings), an opened job's lines carry
+  its `topic`, and the board's head and the entrance say both numbers (`39 topics · 99 items`,
+  `주제 39 · 할 일 99`); without one they read as before (`99 total`). The entrance reads it by
   name, never through a link, at most 1 MiB, the panel's own limit. No command, setting or step is
   added.
 

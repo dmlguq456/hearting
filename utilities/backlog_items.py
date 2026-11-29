@@ -6,18 +6,25 @@ it opens no file, writes nothing, warns of nothing and refuses nothing.  A value
 undecided (kind ``None``: drawn ``TBD``; state, area or date ``None``: drawn ``—`` or ``No area``; priority ``None``: the job is
 not among the panel's chosen ones); the document still opens.
 
-``parse(lines, detail=True)`` is ``{"title", "updated", "updated_text", "groups"}``: ``groups`` is ``[{"line", "heading", "jobs"}]``
-in the document's order (``line`` the heading line, its blanks cut; ``heading`` the text after ``##``), and a job is::
+``parse(lines, detail=True)`` is ``{"title", "updated", "updated_text", "groups"}``: ``groups`` is ``[{"line", "heading", "topics", "jobs"}]``
+in the document's order (``line`` the heading line, its blanks cut; ``heading`` the text after ``##``; ``topics`` the topic names that hold at least
+one job, in the order their first job stands), and a job is::
 
     {"title": <the raw text after "- ">, "kind": "fix"|"task"|"note"|None, "state": "discuss"|"ready"|"waiting"|None,
+     "topic": <its topic's name>|None,
      "area": <the area's name>|None, "area_key": <its folded name>|None, "date": "YYYY-MM-DD"|None,
      "priority": <a positive whole number>|None,
      "source": <first source: value>, "note": <first note: value>, "lines": [(name, value)], "has_detail": bool, "at": <order>}
 
-``priority`` (11-26, panel B) is the order the person gave (1 first); a session writes it only where the person said the order.
+``topic`` (11-29) is the nearest topic line above the job in its campaign — ``###`` after at most three spaces, then a blank or the end of the
+line, its ends and closing ``#``s cut and its runs of blanks folded to one; ``####`` is no topic, a ``###`` before the first ``##`` is none, an
+empty ``###`` names ``No topic`` — and ``None`` for a job with none above it (a campaign with no ``###``, or a ``- `` above the first one).  A
+topic line closes no job: only a ``##`` heading, a fence or another line at the left edge does.  ``priority`` (11-26, panel B) is the order the
+person gave (1 first); a session writes it only where the person said the order.
 ``lines`` (kept only with ``detail``) are the job's indented lines in order, ``name`` the lower-case line name
 (``kind``, ``area``, ``state``, ``date``, ``source``, ``note``) or ``None`` for a line of other text (a ``priority:`` line is one: it stands as written).
-``counts(parsed)`` is the number of jobs of each kind and state and in all.
+``counts(parsed)`` is the number of jobs of each kind and state and in all, the number of topics (a topic holding at least one job; the same
+name under another campaign is another topic) and the number of jobs with no topic.
 """
 import datetime
 import re
@@ -31,6 +38,7 @@ DETAIL_LINES = 12          # indented lines kept under one job
 _NAMED = re.compile(r"^(kind|area|state|date|priority|source|note):(.*)$", re.IGNORECASE)
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _HEADING = re.compile(r"^ {0,3}##(?:[ \t]|$)")
+_TOPIC = re.compile(r"^ {0,3}###(?:[ \t]|$)")
 _TITLE = re.compile(r"^#[ \t]+(.*?)[ \t]*#*[ \t]*$")
 _UPDATED = re.compile(r"^갱신 ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2})$")
 _DAY = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -73,10 +81,15 @@ def _one(values):
     return next(iter(values)) if len(values) == 1 else None
 
 
+def _topic_name(line):
+    """A topic line's name: its ends cut, its closing ``#``s cut, its runs of blanks one blank ('' for an empty ``###``)."""
+    return " ".join(line.strip()[3:].strip().rstrip("#").split())
+
+
 def parse(lines, detail=True):
     """The document's title, ``갱신`` time and jobs by the counting rule (core/ARTIFACT_META.md ``backlog.md``)."""
     title, updated, updated_text, groups = "", None, "", []
-    group, job, fence, seen = None, None, None, {}
+    group, job, topic, fence, seen = None, None, None, None, {}
     count = 0
 
     def close():
@@ -110,8 +123,16 @@ def parse(lines, detail=True):
         if _HEADING.match(raw):
             close()
             job = None
-            group = {"line": raw.strip(), "heading": raw.strip()[2:].strip().rstrip("#").strip(), "jobs": []}
+            topic = None
+            group = {"line": raw.strip(), "heading": raw.strip()[2:].strip().rstrip("#").strip(), "topics": [], "jobs": []}
             groups.append(group)
+            continue
+        if _TOPIC.match(raw):
+            # (a topic line closes the job above it, and names the jobs under it; before the first `##` it is no topic)
+            close()
+            job = None
+            if group is not None:
+                topic = _topic_name(raw) or None
             continue
         if group is None and updated is None:
             found = _stamp(raw)
@@ -143,10 +164,12 @@ def parse(lines, detail=True):
                 title = found.group(1)
             continue
         if raw.startswith("- "):
-            job = {"title": raw[2:], "kind": None, "state": None, "area": None, "area_key": None, "date": None, "priority": None,
+            job = {"title": raw[2:], "kind": None, "state": None, "topic": topic, "area": None, "area_key": None, "date": None, "priority": None,
                    "source": "", "note": "", "lines": [], "has_detail": False, "at": count,
                    "_values": {"kind": set(), "state": set(), "area": set(), "date": set(), "priority": set()}}
             count += 1
+            if topic and topic not in group["topics"]:
+                group["topics"].append(topic)
             group["jobs"].append(job)
     close()
     return {"title": title, "updated": updated, "updated_text": updated_text, "groups": groups}
@@ -158,11 +181,16 @@ def jobs(parsed):
 
 
 def counts(parsed):
-    """``{fix, task, note, tbd, discuss, ready, waiting, total}``: the jobs of each kind (``tbd``: no kind) and state, and all."""
-    out = {name: 0 for name in KINDS + ("tbd",) + STATES + ("total",)}
+    """``{fix, task, note, tbd, discuss, ready, waiting, total, topics, no_topic}``: the jobs of each kind (``tbd``: no kind) and state, all of
+    them, the topics holding at least one job (the same name under another campaign is another topic) and the jobs with no topic."""
+    out = {name: 0 for name in KINDS + ("tbd",) + STATES + ("total", "topics", "no_topic")}
+    for group in parsed["groups"]:
+        out["topics"] += len(group.get("topics") or [])
     for _heading, job in jobs(parsed):
         out[job["kind"] or "tbd"] += 1
         if job["state"]:
             out[job["state"]] += 1
+        if not job.get("topic"):
+            out["no_topic"] += 1
         out["total"] += 1
     return out

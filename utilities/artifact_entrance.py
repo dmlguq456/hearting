@@ -152,10 +152,12 @@ def _fallback_translator(message: str, /, **fields: Any) -> str:
         "entrance.section_campaigns": "Campaigns",
         "entrance.section_records": "Records",
         "entrance.section_backlog": "Backlog",
-        "entrance.backlog_note": ("Work handed off, and what you said then. "
-                                  "The session that postpones work writes one line each."),
+        "entrance.backlog_note": ("Work handed off, and what you said then, under the result you want. "
+                                  "A finished job moves to backlog-closed.md."),
         "entrance.backlog_open": "Open backlog.md",
         "entrance.backlog_count": "{count} total",
+        "entrance.backlog_topics": "{topics} topics",
+        "entrance.backlog_items": "{count} items",
         "entrance.backlog_kinds": "FIX {fix} · TASK {task} · NOTE {note}",
         "entrance.backlog_tbd": "TBD {tbd}",
         "entrance.backlog_discuss": "Discuss {discuss}",
@@ -602,18 +604,19 @@ BACKLOG_KINDS = ("fix", "task", "note")     # the kinds the line counts (`utilit
 
 
 def _backlog(root: Path) -> Optional[Dict[str, Any]]:
-    """The root's `backlog.md` as `{"count", "updated", "kinds", "states"}`, or None when there is no such regular file.
+    """The root's `backlog.md` as `{"count", "topics", "updated", "kinds", "states"}`, or None when there is no such regular file.
 
     Read by name from a no-follow fd, never written, never followed (a link is no file).  A file that
-    cannot be read or is over MAX_BACKLOG_BYTES keeps the line but has no count (`count`, `kinds` and `states` None).
-    The jobs, their kinds (`fix`, `task`, `note`, `tbd`) and their states (`discuss`, `ready`, `waiting`) are read by the one
+    cannot be read or is over MAX_BACKLOG_BYTES keeps the line but has no count (`count`, `topics`, `kinds` and `states` None).
+    The jobs, their kinds (`fix`, `task`, `note`, `tbd`), their states (`discuss`, `ready`, `waiting`) and their topics
+    (11-29: a topic holding at least one job, the same name under another campaign another topic) are read by the one
     rule the panel reads them by (core/ARTIFACT_META.md `backlog.md`; `utilities/backlog_items.py`)."""
     try:
         if not stat.S_ISREG(os.lstat(str(Path(root) / BACKLOG_NAME)).st_mode):
             return None
     except OSError:
         return None
-    entry: Dict[str, Any] = {"count": None, "updated": "", "kinds": None, "states": None}
+    entry: Dict[str, Any] = {"count": None, "topics": None, "updated": "", "kinds": None, "states": None}
     try:
         root_fd = open_root(os.path.realpath(str(root)))
         try:
@@ -638,7 +641,7 @@ def _backlog(root: Path) -> Optional[Dict[str, Any]]:
     import backlog_items
     parsed = backlog_items.parse(raw.decode("utf-8", "replace").splitlines(), detail=False)
     counts = backlog_items.counts(parsed)
-    entry.update({"count": counts["total"], "updated": parsed["updated_text"],
+    entry.update({"count": counts["total"], "topics": counts["topics"], "updated": parsed["updated_text"],
                   "kinds": {name: counts[name] for name in BACKLOG_KINDS + ("tbd",)},
                   "states": {name: counts[name] for name in backlog_items.STATES}})
     return entry
@@ -946,7 +949,12 @@ def entrance_sections(snapshot: Dict[str, Any], t) -> List[Dict[str, Any]]:
             # A document with no kind written anywhere (an old one) has every kind unknown, not none: `?`.
             sorted_any = any(kinds.get(name) for name in BACKLOG_KINDS)
             shown = {name: (_count(kinds.get(name, 0)) if sorted_any or not kinds.get("tbd") else "?") for name in BACKLOG_KINDS}
-            meta.append(t("entrance.backlog_count", count=_count(backlog["count"])))
+            # 11-29 (topics): a document with a topic says both numbers first (`3 topics · 5 items`); an old one keeps `5 total`.
+            if backlog.get("topics"):
+                meta.append(t("entrance.backlog_topics", topics=_count(backlog["topics"])))
+                meta.append(t("entrance.backlog_items", count=_count(backlog["count"])))
+            else:
+                meta.append(t("entrance.backlog_count", count=_count(backlog["count"])))
             meta.append(t("entrance.backlog_kinds", **shown))
             if kinds.get("tbd"):
                 meta.append(t("entrance.backlog_tbd", tbd=_count(kinds["tbd"])))

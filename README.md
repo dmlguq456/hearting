@@ -60,7 +60,8 @@ in a rose-bordered box. **Ctrl+]** always opens a popup, that question first:
 answer with **Tab**, **1–9**, and **Enter**, and the popup closes with
 `✓ answer sent`. Under the REPO row (the repository with its branch and `↑N`/`↓N` in parentheses) the **STATUS** head is a
 button (`STATUS 5 ›`) and the **BACKLOG** head (`BACKLOG +136 · Discuss 2 ›`) lists up to three items in the order you gave
-(their `priority:` lines), each state first; they open the project's status document and backlog. In a popup **←/→** move between sections, **f** opens
+(their `priority:` lines), each state first; they open the project's status document and backlog, and that board opens grouped by the result
+you want (its topics: `39 topics · 99 items`), with **k**/**a**/**d**/**o** changing the grouping. In a popup **←/→** move between sections, **f** opens
 Fleet in the same window, **p** folds the panel into a strip under the agent's
 screen, and **Esc** or **Ctrl+]** closes it. `hearting session shell disable`
 turns the panel off for new terminals. Keys, settings, the narrow-window

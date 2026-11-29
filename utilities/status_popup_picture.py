@@ -3,7 +3,7 @@
 
     python3 -I -B utilities/status_popup_picture.py <campaign.md | -> [--width 100] [--height 26] [--steps first,group,item,short,full]
                                                     [--fleet-line TEXT] [--now EPOCH] [--out FILE] [--kind status|backlog] [--own FOLDER]
-                                                    [--find TITLE] [--find-area AREA]
+                                                    [--find TITLE] [--find-area AREA] [--find-topic TOPIC]
 
 ``<document>`` is a ``campaign.md`` (the generated page) or any other status page; ``-`` is no document. ``--width`` and
 ``--height`` are the popup frame's size in cells (100 x 26 by default). The steps draw, in order: ``first`` the screen the
@@ -12,10 +12,12 @@ popup opens on, ``group`` the same with the first folded group opened, ``item`` 
 ``all N ▸`` opened, ``full`` the document read whole (``full document ›``). A page that is not the generated one has no list
 screen: ``first`` and ``full`` draw the one screen it always had.
 
-``--kind backlog`` draws the BACKLOG board (11-26, scheme A) the same way: ``<document>`` is a ``backlog.md`` (or ``-`` for none), and each step is
-the board opened afresh and then: ``first`` nothing (grouped by kind, the first group open), ``kind``/``area``/``date`` that key (``k``/``a``/``d``),
+``--kind backlog`` draws the BACKLOG board (11-26, scheme A; 11-29 topics) the same way: ``<document>`` is a ``backlog.md`` (or ``-`` for none), and
+each step is the board opened afresh and then: ``first`` nothing (grouped by topic where the document has one, else by kind, the first group
+open), ``kind``/``area``/``date``/``topic`` that key (``k``/``a``/``d``/``o``),
 ``discuss`` ``t`` once, ``typing`` ``/`` and the ``--find`` words, ``find`` those and Enter, ``detail`` those, Enter and Enter (the item found opened,
-its lines read as the popup reads them), ``findarea`` ``/ Tab``, the ``--find-area`` words and Enter, ``home``/``end``, ``full``; it has no Fleet lines.
+its lines read as the popup reads them), ``findarea`` ``/ Tab``, the ``--find-area`` words and Enter, ``findtopic`` ``/ Tab Tab``, the
+``--find-topic`` words and Enter, ``home``/``end``, ``full``; it has no Fleet lines.
 The board's keys and state are the host's own (``utilities/session-shell/backlog-board.cjs``).
 
 What it runs is the product's: the backend's own answer (``session_shell._status_popup``, which reads the document the way the
@@ -58,6 +60,7 @@ def main(argv=None):
     parser.add_argument("--own", default="")
     parser.add_argument("--find", default="", help="the backlog board's title to find (the typing, find and detail steps)")
     parser.add_argument("--find-area", default="", help="the backlog board's area to find (the findarea step)")
+    parser.add_argument("--find-topic", default="", help="the backlog board's topic to find (the findtopic step; 11-29)")
     args = parser.parse_args(argv)
     if args.width < 20 or args.height < 6:
         parser.error("the popup frame is at least 20 x 6 cells")
@@ -168,7 +171,7 @@ def backlog_picture(args, scratch, node, helper, columns, cols, rows, now, sessi
                 details[key] = got
     drawn = run_node(node, helper, scratch, {"mode": "draw", "cols": cols, "rows": rows, "answer": first, "document": doc, "fleet": None, "sections": SECTIONS,
                                        "keys": keys, "title_rest": title[len("BACKLOG"):], "word": "BACKLOG", "current": 1, "steps": steps, "details": details,
-                                       "find": args.find, "find_area": args.find_area})
+                                       "find": args.find, "find_area": args.find_area, "find_topic": args.find_topic})
     return "{} x {} popup frame\n\n{}\n".format(args.width, args.height, drawn.rstrip("\n"))
 
 
