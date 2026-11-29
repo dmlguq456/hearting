@@ -26,6 +26,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -2054,15 +2055,14 @@ class PeerLineTest(TidyCase):
         self.assertEqual(shown.count("[user] "), len(peer) + len(own))
 
 
-class MixedPeerLineTest(TidyCase):
-    """The person's own words are never hidden behind ``[peer]``: where a boundary is known (a complete paste
-    block, a complete cross-session envelope, a ``↳`` line, one text block of a Claude row) the lines are split;
-    a trailer or display tail has no boundary, so its whole piece reads peer (the shell does not send into a
-    box that holds a draft)."""
+class WholeRowPeerTest(TidyCase):
+    """``[peer]`` only when the whole user row is another session's; one word of the person's own keeps it
+    ``[user]`` (the row is never split, and nothing is searched for inside it)."""
 
-    REF = "a" * 32
     ENVELOPE = '<cross-session-message from="uds:/run/user/1000/cc-socks/4242.sock" from-name="peer-a">{}</cross-session-message>'
     TRAILER = "내일 보고하겠습니다\n\n(peer-from: codex [d4] 감독 ; ref=" + "a" * 32 + ")"
+    TAIL = "내일 보고하겠습니다\n\n— [d4] 감독"
+    TURN = "Another Claude session sent a message:\n<agent-message from=\"peer-a\">내일 배포하겠습니다</agent-message>"
     MINE = "이거 처리해 주세요"
 
     def tidy_lines(self, *contents, harness="claude", sid="mixed"):
@@ -2077,37 +2077,52 @@ class MixedPeerLineTest(TidyCase):
     def tags(self, *contents, **more):
         return [line.split("] ", 1)[0] + "]" for line in self.tidy_lines(*contents, **more) if line.startswith("[")]
 
-    def test_people_words_around_a_complete_boundary_stay_user(self):
-        paste = '<pasted_content id="p1">\n내일 보고하겠습니다\n\n— [d4]\n</pasted_content id="p1">'
+    def test_a_row_that_is_wholly_another_sessions_reads_peer(self):
         env = self.ENVELOPE.format("모레 끝내겠습니다")
-        cases = {
-            "before the paste": (f"{self.MINE}\n{paste}", ["[user]", "[peer]"]),
-            "after the paste": (f"{paste}\n{self.MINE}", ["[peer]", "[user]"]),
-            "a paste of the person's own": (f'<pasted_content id="p2">\n{self.MINE}\n</pasted_content id="p2">', ["[user]"]),
-            "before and after an envelope": (f"{self.MINE}\n{env}\n그리고 이것도", ["[user]", "[peer]", "[user]"]),
-            "after an arrow line": ("↳ 작업 끝: 설계 — 완료 (3분)\n" + self.MINE, ["[peer]", "[user]"]),
-            "an envelope in a paste, words beside it": (f'<pasted_content id="p3">\n{env}\n{self.MINE}\n</pasted_content id="p3">',
-                                                         ["[peer]", "[user]"]),
-            "one Claude row of text blocks": ([self.MINE, env, "마지막 말"], ["[user]", "[peer]", "[user]"]),
-            "peer block and trailer in separate blocks": ([self.MINE, self.TRAILER], ["[user]", "[peer]"]),
-        }
-        for name, (content, expected) in cases.items():
+        paste = '<pasted_content id="p1">\n{}\n</pasted_content id="p1">'
+        wholly = {"an envelope": env, "an envelope in a paste": paste.format(env), "a display tail": self.TAIL,
+                  "a display tail in a paste": paste.format(self.TAIL), "arrow lines": "↳ 작업 끝\n↳ 다음 단계",
+                  "a trailer": self.TRAILER, "a Claude agent-message turn": self.TURN}
+        for name, text in wholly.items():
             with self.subTest(name):
-                self.assertEqual(self.tags(content), expected)
-        lines = self.tidy_lines(f"{self.MINE}\n{env}\n그리고 이것도")
-        self.assertEqual([l for l in lines if l.startswith("[")], [f"[user] {self.MINE}", f"[peer] {env}", "[user] 그리고 이것도"])
+                self.assertEqual(self.tags(text), ["[peer]"])
 
-    def test_a_trailer_has_no_boundary_so_its_whole_piece_stays_peer(self):
-        self.assertEqual(self.tags(f"{self.MINE}\n{self.TRAILER}"), ["[peer]"])       # the known limit, not a goal
-        self.assertEqual(self.tags(f"{self.TRAILER}\n{self.MINE}"), ["[peer]"])
+    def test_one_word_of_the_persons_own_keeps_the_row_user(self):
+        env = self.ENVELOPE.format("모레 끝내겠습니다")
+        paste = '<pasted_content id="p1">\n{}\n</pasted_content id="p1">'
+        mixed = {"before an envelope": f"{self.MINE}\n{env}", "after an envelope": f"{env}\n{self.MINE}",
+                 "between two envelopes": f"{env}\n{self.MINE}\n{env}", "two envelopes": f"{env}{env}",
+                 "before a paste": f"{self.MINE}\n" + paste.format(self.TAIL), "after a paste": paste.format(env) + f"\n{self.MINE}",
+                 "inside a paste": paste.format(f"{env}\n{self.MINE}"), "before arrow lines": f"{self.MINE}\n↳ 작업 끝",
+                 "after arrow lines": f"↳ 작업 끝\n{self.MINE}", "inside arrow lines": "↳ 하나\n" + self.MINE + "\n↳ 둘",
+                 "after a trailer": f"{self.TRAILER}\n{self.MINE}", "after a display tail": f"{self.TAIL}\n{self.MINE}",
+                 "mid-row display mark": "본문 — [d4] 중간에 있는 표시", "before an agent-message turn": f"{self.MINE}\n{self.TURN}",
+                 "after an agent-message turn": f"{self.TURN}\n{self.MINE}",
+                 "the person's own paste": f'<pasted_content id="p2">\n{self.MINE}\n</pasted_content id="p2">'}
+        for name, text in mixed.items():
+            with self.subTest(name):
+                self.assertEqual(self.tags(text), ["[user]"])
+        self.assertEqual(self.tags([self.MINE, env]), ["[user]"])            # Claude's text blocks are one row
+        self.assertEqual(self.tags(f"{self.MINE}\n{env}"), ["[user]"])
+        self.assertEqual(self.tidy_lines(f"{self.MINE}\n{env}")[0], f"[user] {self.MINE}")
 
-    def test_claudes_agent_message_turn_reads_peer_through_the_runtimes_own_judgment(self):
-        turn = "Another Claude session sent a message:\n<agent-message from=\"peer-a\">내일 배포하겠습니다</agent-message>"
-        self.assertEqual(session_tidy_source(turn), "peer")
-        self.assertEqual(self.tags(turn), ["[peer]"])
-        self.assertEqual(self.tags(f"{self.MINE}\n{turn}"), ["[user]"])                 # words of his own: the person's turn
-        self.assertEqual(self.tags([self.MINE, turn]), ["[user]", "[peer]"])             # separate blocks split
-        self.assertEqual(tt.read_chunk("claude", self.iso.root / "mixed.jsonl", 0).text.count("[peer]"), 0)
+    def test_a_huge_or_unclosed_row_is_judged_in_linear_time_and_never_fails(self):
+        lines = "\n".join(f"↳ 줄 {n}" for n in range(1100))
+        rows = {"1,100 arrow lines": (lines, ["[peer]"]), "arrow lines with a human word last": (lines + f"\n{self.MINE}", ["[user]"])}
+        for tag in ("cross-session-message", "pasted_content id=\"p\"", "agent-message", "system-reminder"):
+            rows[f"8,192 unclosed <{tag.split()[0]}>"] = (f"<{tag}>" * 8192 + "</x>", ["[user]"])
+        for name, (text, expected) in rows.items():
+            with self.subTest(name):
+                begun = time.monotonic()
+                self.assertEqual(self.tags(text), expected)
+                self.assertLess(time.monotonic() - begun, 3.0)
+
+    def test_fleets_views_and_the_tidy_input_of_one_record_differ_only_in_the_peer_tag(self):
+        text = self.ENVELOPE.format("모레 끝내겠습니다")
+        self.assertEqual(self.tags(text), ["[peer]"])
+        path = self.iso.root / "mixed.jsonl"
+        self.assertEqual(tt.read_chunk("claude", path, 0).text, "[user] " + text)                  # Fleet: as before the PR
+        self.assertEqual(tt.read_chunk("claude", path, 0, peer=True).text, "[peer] " + text)       # the idle card: the tidy input's
 
 
 def session_tidy_source(text):
@@ -3236,6 +3251,24 @@ class RecentSessionsTest(TidyCase):
             got = {r["sid"]: r.get("skip", "") for r in tt.select_recent_sessions(seat, cwd=str(self.cwd), now=now)}
         self.assertEqual(got, {"worktree-gone": "", "away": "other-project", "same-record": ""})   # as before the PR
 
+    def test_a_gone_folder_is_compared_by_the_key_kept_on_disk_while_it_was_there_else_read_as_before(self):
+        now = time.time()
+        away, same, unknown = (self.iso.root / name for name in ("away", "same", "unknown"))
+        away.mkdir()
+        with self.iso.patched_environ():
+            seat = st.resolve_seat("claude", str(self.cwd))
+            batch_key = st.project_key_for(self.cwd)
+            st.project_key_for(away)                                         # the key the disk cache keeps for it
+            st.atomic_write_json(st._project_key_cache(), {**st.read_json(st._project_key_cache()),
+                                 str(same): {"key": batch_key, "at": now}})  # a gone folder of this very project
+            shutil.rmtree(away)
+            st._PROJECT_KEYS.clear()
+            for sid, folder in (("away-gone", away), ("same-gone", same), ("unknown-gone", unknown)):
+                st.record_event(seat, "claude", sid, "start", cwd=str(folder), now=now - 5)
+            got = {r["sid"]: r.get("skip", "") for r in tt.select_recent_sessions(seat, cwd=str(self.cwd), now=now)}
+            self.assertEqual(st.cached_project_key(unknown), "")              # asking writes nothing
+        self.assertEqual(got, {"away-gone": "other-project", "same-gone": "", "unknown-gone": ""})
+
     def test_one_directory_is_keyed_once_however_many_sessions_ran_in_it(self):
         sys.path.insert(0, str(ROOT / "tools" / "memory"))
         import mem
@@ -4186,6 +4219,24 @@ class TidyOneCallTest(TidyCase):
         self.assertEqual((item["cwd"], item["seat"]["key"], recorded), (str(a), seat_a.key, str(a)))
         self.hand_call(st.cmd_tidy, b, self.hand_args(cwd=str(b)))                    # --cwd stays as given
         self.assertEqual(sorted(i["cwd"] for i in self.queued()), sorted([str(a), str(b)]))
+
+    def test_a_pane_less_hand_call_keeps_the_harness_and_session_it_first_found_when_the_cwd_moves(self):
+        a, b = self.iso.root / "A", self.iso.root / "B"
+        a.mkdir()
+        b.mkdir()
+        now = time.time()
+        with self.iso.patched_environ():
+            # Shell B's project seat knows the Claude session (which ran in A); A's own newest session is Codex.
+            seat_b = st.session_seat(st.resolve_seat("claude", str(b)), "claude", "sid-A")
+            st.record_event(seat_b, "claude", "sid-A", "start", cwd=str(a), now=now - 60)
+            seat_a = st.resolve_seat("codex", str(a))
+            st.record_event(seat_a, "codex", "codex-newer", "start", cwd=str(a), now=now - 5)
+        self.hand_call(st.cmd_tidy, b, self.hand_args(harness=None))
+        item = self.queued()[0]
+        with self.iso.patched_environ():
+            seat_claude_a = st.resolve_seat("claude", str(a))
+        self.assertEqual((item["harness"], item["sid"], item["cwd"], item["seat"]["key"]),
+                         ("claude", "sid-A", str(a), seat_claude_a.key))
 
     def test_no_card_means_no_queue_and_no_clear(self):
         self.hook("claude", "prompt", "sid-A")

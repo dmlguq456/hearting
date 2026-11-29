@@ -423,6 +423,8 @@ class IdleBackgroundCardRunTest(RunnerCase):
             tt.mark_applied("claude", sid, old)
         with (self.projects / f"{sid}.jsonl").open("a") as f:
             f.write(json.dumps(claude_row("user", "New approved storage decision", str(self.cwd))) + "\n")
+            f.write(json.dumps(claude_row("user", "내일 보고하겠습니다\n\n(peer-from: codex [d4] 감독 ; ref=" + "a" * 32 + ")",
+                                          str(self.cwd))) + "\n")
         previous = "## 원래 목표\n" + original + "\n## 사용자 원문\n" + ("Keep this dated requirement exactly.\n" * 400) + "FULL-HISTORY-END"
         body = "\n\n".join("## " + field + "\n" + (original if i == 0 else "none")
                                for i, field in enumerate(row["label"] for row in st.card_format.fields()))
@@ -439,8 +441,10 @@ class IdleBackgroundCardRunTest(RunnerCase):
             self.assertIn("FULL-HISTORY-END", data["idle_card"]["previous_card"])
             self.assertEqual(data["idle_card"]["card_format"], st.card_format.policy())
             text = data["idle_card"]["conversation"]
-            if data["idle_card"]["append_caller_session_text"]:
-                text += next(row["text"] for row in data["sessions"] if row["sid"] == sid)
+            # The card's input and the sessions' input read one way: the peer row is tagged alike, and sent once.
+            self.assertTrue(data["idle_card"]["append_caller_session_text"])
+            text += next(row["text"] for row in data["sessions"] if row["sid"] == sid)
+            self.assertEqual((text.count("[peer] 내일 보고하겠습니다"), text.count("[user] 내일 보고하겠습니다")), (1, 0))
             self.assertIn(original, text)
             self.assertNotIn(original, data["sessions"][0]["text"])
             self.assertEqual(len(self.calls()), 1)

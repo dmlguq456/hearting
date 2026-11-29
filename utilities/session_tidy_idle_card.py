@@ -91,7 +91,7 @@ def input_context(item: dict, sessions: list[dict]) -> dict | None:
         except FileNotFoundError:
             pass
     chunk = transcripts.read_chunk(item["harness"], source, cursor=0,
-                                   sid=item["sid"], limit_bytes=max(1, size))
+                                   sid=item["sid"], limit_bytes=max(1, size), peer=True)
     if chunk.error:
         raise runner.RunnerFailure("idle card conversation: " + chunk.error)
     conversation = chunk.text
