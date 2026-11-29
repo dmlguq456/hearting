@@ -2589,14 +2589,17 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
 
 def _request_addresses(recipient, view):
     """The other written addresses whose requests ``recipient`` takes now
-    (``peer_request.answered_by``), only those some request record names."""
+    (``peer_request.answered_by``), only those some request record names. With no request
+    naming another session of its harness, nothing more is read (no lineage, no link)."""
     try:
         import peer_request
-        answered = peer_request.answered_by(recipient, view)[1:]
-        if not answered:
+        mine = peer_request._key(recipient)
+        parties = {key for pair in peer_request._index().values() for key in pair
+                   if key != mine and key.startswith(recipient["harness"] + ":")}
+        if not parties:
             return []
-        parties = {key for pair in peer_request._index().values() for key in pair}
-        return [address for address in answered if peer_request._key(address) in parties]
+        return [address for address in peer_request.answered_by(recipient, view)[1:]
+                if peer_request._key(address) in parties]
     except Exception:  # noqa: BLE001 - an unreadable record set never blocks ordinary delivery
         return []
 
