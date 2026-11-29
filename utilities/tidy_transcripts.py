@@ -633,7 +633,7 @@ _RUNTIME_OPENER = re.compile(r"<(?:task-notification|subagent|agent-message|syst
 
 def _peer_row(text: str) -> bool:
     """True only when the whole user row is another session's or the runtime's: one complete cross-session
-    envelope, a display form (``↳`` lines, or a body ending in its ``— [d4]`` tail), a body ending in the
+    envelope, a display form (a body ending in its ``— [d4]`` tail), a body ending in the
     sender trailer, Claude's ``<agent-message>`` turn alone, or one paste wrapper holding such a row.
     One linear look, no scan for pieces: a row with any words of the person's own stays ``[user]``."""
     body = text.strip()
@@ -645,8 +645,7 @@ def _peer_row(text: str) -> bool:
     last = body.rpartition("\n")[2]
     if _ENVELOPE_OPEN.match(body):
         return body.find(_ENVELOPE_CLOSE) == len(body) - len(_ENVELOPE_CLOSE)
-    return (all(line.startswith("↳ ") for line in body.split("\n"))
-            or re.fullmatch(_rt._DISPLAY_TAIL_LINE, last) is not None
+    return (re.fullmatch(_rt._DISPLAY_TAIL_LINE, last) is not None
             or _PEER_TRAILER_LINE.fullmatch(last) is not None
             or ("<agent-message" in body and len(_RUNTIME_OPENER.findall(body)) <= 8
                 and session_tidy.runtime_turn_source(body) == "peer"))

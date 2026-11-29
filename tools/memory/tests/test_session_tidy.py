@@ -2037,9 +2037,8 @@ class PeerLineTest(TidyCase):
                 f"내일 보고하겠습니다\n\n(peer-from: codex [d4] 감독 ; ref={self.REF})",
                 f"작업 끝\n\n(runtime-from: runtime [?] ; ref={self.REF})",
                 "내일 보고하겠습니다\n\n— [d4] 감독", "내일 보고하겠습니다\n\n— codex",
-                "↳ 작업 끝: 설계 — 완료 (3분)",
                 '<pasted_content id="p1">\n내일 보고하겠습니다\n\n— [d4]\n</pasted_content id="p1">']
-        own = ["보고서는 내일까지 부탁해요", "— 그냥 줄표로 시작한 내 말", "peer-from 이라는 말을 설명해 줘",
+        own = ["보고서는 내일까지 부탁해요", "— 그냥 줄표로 시작한 내 말", "↳ 질문에 답함: X", "↳ 작업 끝: 설계 — 완료 (3분)", "peer-from 이라는 말을 설명해 줘",
                "본문 — [d4] 중간에 있는 표시"]
         path = self.iso.root / "peer.jsonl"
         jsonl(path, [claude_row("user", text) for text in peer + own]
@@ -2081,11 +2080,16 @@ class WholeRowPeerTest(TidyCase):
         env = self.ENVELOPE.format("모레 끝내겠습니다")
         paste = '<pasted_content id="p1">\n{}\n</pasted_content id="p1">'
         wholly = {"an envelope": env, "an envelope in a paste": paste.format(env), "a display tail": self.TAIL,
-                  "a display tail in a paste": paste.format(self.TAIL), "arrow lines": "↳ 작업 끝\n↳ 다음 단계",
+                  "a display tail in a paste": paste.format(self.TAIL),
                   "a trailer": self.TRAILER, "a Claude agent-message turn": self.TURN}
         for name, text in wholly.items():
             with self.subTest(name):
                 self.assertEqual(self.tags(text), ["[peer]"])
+
+    def test_arrow_rows_are_not_peer(self):
+        for text in ("↳ 질문에 답함: X", "↳ 작업 끝: 설계 — 완료 (3분)", "↳ 작업 끝\n↳ 다음 단계"):
+            with self.subTest(text):
+                self.assertEqual(self.tags(text), ["[user]"])
 
     def test_one_word_of_the_persons_own_keeps_the_row_user(self):
         env = self.ENVELOPE.format("모레 끝내겠습니다")
@@ -2108,7 +2112,7 @@ class WholeRowPeerTest(TidyCase):
 
     def test_a_huge_or_unclosed_row_is_judged_in_linear_time_and_never_fails(self):
         lines = "\n".join(f"↳ 줄 {n}" for n in range(1100))
-        rows = {"1,100 arrow lines": (lines, ["[peer]"]), "arrow lines with a human word last": (lines + f"\n{self.MINE}", ["[user]"])}
+        rows = {"1,100 arrow lines": (lines, ["[user]"]), "arrow lines with a human word last": (lines + f"\n{self.MINE}", ["[user]"])}
         for tag in ("cross-session-message", "pasted_content id=\"p\"", "agent-message", "system-reminder"):
             rows[f"8,192 unclosed <{tag.split()[0]}>"] = (f"<{tag}>" * 8192 + "</x>", ["[user]"])
         for name, (text, expected) in rows.items():
