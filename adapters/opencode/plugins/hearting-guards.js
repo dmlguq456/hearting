@@ -1781,7 +1781,8 @@ const paneProjectionBusy = new Map()
 const paneProjectionRetryAt = new Map()
 let paneProjectionGeneration = 0
 async function projectPane(sid, ctx, retry = false) {
-  if (!sid || isWorkerSession() || !paneHint()) return
+  // OpenCode 2's server plugin cannot prove the TUI; its TUI entry projects the header.
+  if (!sid || ctx?.nativeHost === "v2" || isWorkerSession() || !paneHint()) return
   const binding = registerPaneContext(ctx)
   if (!binding.active) return
   let ownsSession = binding.ownsOrigin && paneNativeOrigin?.sid === sid
