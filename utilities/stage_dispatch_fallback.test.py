@@ -2981,6 +2981,30 @@ class FallbackTest(unittest.TestCase):
   self.assertIn("skipped-provider-refusal",result.stdout)
   self.assertNotIn("skipped-prior-unchanged-failure",result.stdout)
 
+ def test_provider_refusal_of_another_model_leaves_the_same_harness_tuple(self):
+  # Contrast to the case above: the refusal names a different model of the same harness, so the
+  # refusal does not widen to the harness and the codex tuple is still the one selected.
+  from model_profile import resolve_runtime_profile
+  with self.dispatch_env():
+   path=self.route(same_status="supported")
+   route=json.loads(path.read_text())
+   node=next(item for item in route["nodes"] if item["id"]=="plan")
+   model=resolve_runtime_profile("codex",node["model_profile"],source_root=ROOT)[0]["model"]
+  attempt="att-provider-refusal-other-model"
+  base=(f"capability=autopilot-code,route_id={route['route_id']},route_node=plan,"
+        "parent=owner,harness=codex,parent_harness=codex,parent_transport=headless,"
+        "parent_sandbox=workspace-write,child_harness=codex,launch_authority=conductor")
+  self.jobs.write_text(
+   f"2026-07-15T23:59:59Z\tdone\t/repo\t{self.repo}\tother-route\t"
+   "attempt_schema_version=2,registered_worker=1,route_id=rt-other-route,route_node=plan,"
+   "harness=claude,attempt_id=att-other-route-claude\n"
+   f"2026-07-16T00:00:00Z\tdone\t/repo\t{self.repo}\tworker-refused\t"
+   f"{base},attempt_id={attempt},note=dead-missing-result,provider_failure_kind=cyberPolicy,model={model}-other\n")
+  result=self.run_observed_chain(path,{attempt})
+  self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+  self.assertIn("selected_hop=same-harness-headless",result.stdout)
+  self.assertNotIn("skipped-provider-refusal",result.stdout)
+
  def test_registry_worker_deaths_do_not_spend_a_launch_tuple(self):
   path=self.route(same_status="supported"); route=json.loads(path.read_text())
   base=(f"capability=autopilot-code,route_id={route['route_id']},route_node=plan,"

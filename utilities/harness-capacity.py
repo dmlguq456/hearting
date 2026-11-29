@@ -689,22 +689,28 @@ def allocation_deficit(scores, counts, candidates, *, neutral=ORDERING_NEUTRAL_S
     }
 
 
-def short_of_share(deficit, window_total):
-    """Is a candidate with this `allocation_deficit` value still short of its share?
+def short_of_share(deficit, share, window_total):
+    """Has a candidate with this `allocation_deficit` value not yet passed its share?
 
     The one test both `rank_band` and `dispatch-batch.py` use to let a profile's
-    listed order speak: among candidates that are short of their share, the
-    order the profile lists them in picks first. A candidate that already took
+    listed order speak: among candidates still within their share, the order the
+    profile lists them in picks first. A candidate that already took more than
     its share is never picked ahead of one that has not, so the order never
     lets a harness exceed the share its headroom and weights give it, and the
     share itself (`allocation_deficit`) never reads the order.
 
-    `window_total` is the candidates' recent attempts (`allocation_deficit`'s
-    consumed sum). An empty window has consumed nothing, so no one is short of
-    anything yet and headroom keeps choosing as before. Rounded like the sort
-    key, so float noise cannot flip the answer.
+    The share is read off the *current* window: `share * window_total` against
+    what the candidate consumed. `deficit` counts one attempt further
+    (`share * (window_total + 1)` minus consumed), which on a full, sliding
+    window would read a harness that already holds more than its whole share as
+    short; `share` (the same call's value for empty counts) takes that extra
+    attempt back out. A candidate exactly on its share is still within it. A
+    share under one whole attempt of this window (a tiny weight, an empty
+    window) is no share the order may spend: headroom keeps choosing there as
+    before. Rounded like the sort key, so float noise cannot flip the answer.
     """
-    return int(window_total) > 0 and round(float(deficit), 9) > 0
+    return (round(float(share) * int(window_total), 9) >= 1
+            and round(float(deficit) - float(share), 9) >= 0)
 
 
 def gate_cutoff(usage_gate_used_percent=90):
@@ -859,12 +865,17 @@ def rank_band(candidates, states, counts, declared_order, scores, *, strategy="c
                                          headroom_exponent=headroom_exponent,
                                          harness_weights=harness_weights)
             window_total = sum(int(counts.get(name, 0)) for name in candidates)
+            share = allocation_deficit(scores, {}, candidates, preferred=preferred,
+                                       affinity_weight=affinity_weight,
+                                       headroom_exponent=headroom_exponent,
+                                       harness_weights=harness_weights)
+            short = {name: short_of_share(deficit[name], share[name], window_total) for name in candidates}
             key = lambda name: (
                 1 if is_gated(scores, name, usage_gate_used_percent=usage_gate_used_percent) else 0,
                 # The profile's listed order, only among peers short of their
                 # share; peers past it keep today's deficit order.
-                0 if short_of_share(deficit[name], window_total) else 1,
-                listed.get(name, len(listed)) if short_of_share(deficit[name], window_total) else 0,
+                0 if short[name] else 1,
+                listed.get(name, len(listed)) if short[name] else 0,
                 # Rounded so two identical inputs can never diverge on float
                 # noise; declared_order stays the deterministic final tiebreak.
                 round(-deficit[name], 9),

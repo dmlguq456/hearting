@@ -1552,6 +1552,49 @@ class SecurityTest(_ConfigHomeMixin, unittest.TestCase):
                     handle.write(text + extra)
                 self.assertEqual(rt.selected_providers()[0], "codex")
 
+    def test_a_recorded_window_lets_the_profile_order_pick_the_titler_first(self):
+        """2026-11-29: the title provider reads the same selector, so with recent attempts in the
+        window the profile's listed order picks first among harnesses within their share; an
+        empty window keeps the headroom choice (the earlier "Fleet title unchanged" holds only there)."""
+        path = os.path.join(self._tmp.name, "dispatch-defaults.yaml")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(
+                "schema_version: 3\n"
+                "harnesses:\n"
+                "  enabled: [claude, opencode]\n"
+                "profiles:\n"
+                + "".join(
+                    "  %s:\n"
+                    "    primary: [opencode, claude]\n"
+                    "    relief: []\n"
+                    "    last_resort: []\n"
+                    "    promote_relief_below: 0\n" % name
+                    for name in ("deep", "balanced-deep", "light", "mini")
+                )
+                + "allocation:\n"
+                "  strategy: balanced\n"
+                "  window: 30\n"
+                "  usage_gate_used_percent: 90\n"
+                "  harness_weights:\n"
+                "    opencode: 0.2\n"
+            )
+        os.environ["DISPATCH_DEFAULTS_CONFIG"] = path
+        os.environ["HARNESS_CAPACITY_SCORES"] = "claude:80,opencode:80"
+        ttl = mock.patch.dict(os.environ, {"FLEET_PROVIDER_ORDER_TTL_SECONDS": "0"})
+        ttl.start()
+        self.addCleanup(ttl.stop)
+        jobs = os.path.join(self._tmp.name, "jobs.log")
+        os.environ["AGENT_DISPATCH_JOBS"] = jobs
+        open(jobs, "w", encoding="utf-8").close()
+        self.assertEqual(rt.selected_providers()[0], "claude")  # empty window: headroom and weights
+        with open(jobs, "w", encoding="utf-8") as handle:
+            for index, harness in enumerate(["claude"] * 25 + ["opencode"] * 5):
+                handle.write(
+                    "2026-08-09T00:00:%02dZ\tdone\t/r\t/w\tn%d\tattempt_schema_version=2,"
+                    "registered_worker=1,attempt_id=att-title-%d,harness=%s\n" % (index, index, index, harness))
+        # OpenCode holds exactly its 1/6 of the window (5 of 30) and the profile lists it first.
+        self.assertEqual(rt.selected_providers()[0], "opencode")
+
     def test_tight_primary_capacity_promotes_declared_opencode_relief(self):
         self._pin_quality_boundary_config()
         os.environ["HARNESS_CAPACITY_SCORES"] = "claude:20,codex:30,opencode:100"

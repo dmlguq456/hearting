@@ -2626,6 +2626,78 @@ class DispatchBatchTest(unittest.TestCase):
         rows, _i, _d = self._assign(route, {"claude": 80.0, "codex": 5.0, "opencode": 80.0})
         self.assertNotIn("codex", {row[1] for row in rows})
 
+    # --- 2026-11-29 review round 1: a combination spends each family's share once, and a leg's
+    # place counts only its own checked candidates that are still short of their share ---
+
+    def _legs(self, policies, recent, *, weights=None, fixed_ids=()):
+        """A route of one leg per policy (each a `primary` list), the recent attempts oldest first."""
+        route = self._depth_affinity_route("balanced", same_band=True, affinity=False)
+        route["dispatch_allocation"]["harness_weights"] = weights or {}
+        template = route["nodes"][0]
+        route["nodes"] = []
+        for index, listed in enumerate(policies):
+            node = json.loads(json.dumps(template))
+            node.update(id=f"leg-{index}", parallel_leg_index=index, parallel_leg_count=len(policies))
+            node["harness_policy"] = {"primary": list(listed), "relief": [], "last_resort": [],
+                                      "promote_relief_below": 0}
+            route["nodes"].append(node)
+        self.jobs.write_text("".join(
+            f"2026-08-09T00:00:{index % 60:02d}Z\tdone\t/r\t/w\tn{index}\t"
+            "attempt_schema_version=2,registered_worker=1,"
+            f"attempt_id=att-leg-{index},harness={harness}\n"
+            for index, harness in enumerate(recent)), encoding="utf-8")
+        return route
+
+    def _place(self, route, scores=None, **kwargs):
+        scores = scores or {"claude": 80.0, "codex": 80.0, "opencode": 80.0}
+        with mock.patch.object(BATCH.DISPATCH_NODE, "resolve_checked_tuple", side_effect=resolve_side_effect), \
+             mock.patch.object(BATCH.CAPACITY, "capacity_scores", return_value=scores):
+            rows, _independence, _diag = BATCH.assign_harnesses(
+                route, route["nodes"], allow_degraded=False, jobs=self.jobs, **kwargs)
+        return [row[1] for row in rows]
+
+    OLD_C_FEW_O = ["claude"] * 25 + ["opencode"] * 5
+
+    def test_a_combination_spends_a_familys_share_once_across_its_legs(self):
+        # OpenCode holds exactly its 1/6 of a 30-attempt window (Claude 25, OpenCode 5; the
+        # recent order puts Claude oldest). Light legs list OpenCode first; the middle leg lists Claude.
+        weights = {"opencode": 0.2}
+        for count in (3, 4):
+            policies = [["opencode", "claude"]] + [["claude", "opencode"], ["opencode", "claude"]] * (count // 2)
+            policies = policies[:count] if count == 3 else [["opencode", "claude"], ["claude", "opencode"],
+                                                              ["opencode", "claude"], ["opencode", "claude"]]
+            placed = self._place(self._legs(policies, self.OLD_C_FEW_O, weights=weights))
+            # The first light leg fills OpenCode's share; no later light leg is handed it again.
+            self.assertEqual(placed.count("opencode"), 1, (count, placed))
+            self.assertEqual(placed[0], "opencode", (count, placed))
+        # Two legs stay one of each family (independence is checked before the allocation).
+        self.assertEqual(self._place(self._legs([["opencode", "claude"], ["claude", "opencode"]],
+                                                self.OLD_C_FEW_O, weights=weights)), ["opencode", "claude"])
+
+    def test_a_registered_fixed_leg_is_not_spent_twice(self):
+        # OpenCode holds exactly 5 of 30 with its registered leg already among them; the next new
+        # light leg may still take its share, and only then is it full.
+        weights = {"opencode": 0.2}
+        route = self._legs([["opencode", "claude"]] * 3, self.OLD_C_FEW_O, weights=weights)
+        fixed = {"leg-0": ("opencode", "cross-harness-headless", 2)}
+        placed = self._place(route, fixed=fixed)
+        self.assertEqual(placed, ["opencode", "opencode", "claude"])
+
+    def test_a_filled_familys_listed_place_moves_no_other_leg(self):
+        # Recent C 1, X 1, O 4 (equal shares of 6): OpenCode is past its share. Moving it inside the
+        # light leg's list leaves the relative order of Claude and Codex, so the placement stays.
+        recent = ["claude", "codex", "opencode", "opencode", "opencode", "opencode"]
+        deep = ["codex", "claude"]
+        placements = {
+            tuple(light): self._place(self._legs([light, deep], recent))
+            for light in (["codex", "opencode", "claude"], ["codex", "claude", "opencode"],
+                          ["opencode", "codex", "claude"])
+        }
+        self.assertEqual(set(map(tuple, placements.values())), {("claude", "codex")}, placements)
+        # Ties keep falling to the declared order, then the fallback ordinal, as before.
+        even = self._place(self._legs([["codex", "claude"], ["codex", "claude"]], []))
+        self.assertEqual(even, ["claude", "codex"])
+
     def test_capacity_aware_depth_affinity_stops_outside_the_margin(self):
         """Weight 0.65 is a 30-point margin. codex trails the best gauge by 15
         inside it and by 40 outside it; only the first may reorder."""

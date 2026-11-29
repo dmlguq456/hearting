@@ -5,6 +5,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import importlib.util
 import io
 import json
+import contextlib
 import os
 from pathlib import Path
 import sys
@@ -1013,7 +1014,12 @@ class ProfileOrderTests(unittest.TestCase):
     PROFILES = {"light": ["opencode", "claude", "codex"], "balanced": ["claude", "opencode", "codex"],
                 "balanced-deep": ["claude", "codex"], "deep": ["claude", "codex"]}
     WEIGHTS = {"opencode": 0.2, "codex": 0.5}
-    RECENT = ["claude"] * 12 + ["opencode"] + ["claude"] * 8 + ["codex"] + ["claude"] * 7 + ["opencode"]
+    # The report's before/after table input (oldest first; the public shape, not a live record):
+    # 28 Claude, 1 OpenCode, 1 Codex in the last 30. Scores: gauge A = Claude 92.5/85, OpenCode
+    # 93/85, Codex 6.1/15 (adjusted/raw); B' = A with no Claude gauge (neutral 50).
+    RECENT = ["claude"] * 3 + ["opencode"] + ["claude"] * 25 + ["codex"]
+    MIXED = ["light", "balanced", "deep", "balanced", "balanced-deep", "light", "deep", "balanced",
+             "balanced-deep", "balanced", "light", "deep", "balanced", "balanced-deep", "deep"] * 20
     EVEN = ["claude", "codex", "opencode"]
 
     def scores(self, **raw):
@@ -1046,14 +1052,31 @@ class ProfileOrderTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def scores_b(self):
+        scores = self.scores()
+        del scores["claude"]
+        return scores
+
     def test_twenty_picks_per_profile_follow_each_written_order(self):
-        # The design comparison's simulation, fixed: before, both were 16 Claude / 4 OpenCode.
-        self.assertEqual(self.counts(self.stream(["light"] * 20)), {"claude": 15, "codex": 0, "opencode": 5})
-        self.assertEqual(self.counts(self.stream(["balanced"] * 20)), {"claude": 17, "codex": 0, "opencode": 3})
-        # Mixed light/balanced work: OpenCode's bounded share goes to the light half.
+        # The report's table, fixed (gauge A, then B'): the first number is Claude, then OpenCode.
+        for scores, light, balanced in ((None, (14, 6), (15, 5)), (self.scores_b(), (7, 13), (8, 12))):
+            self.assertEqual(self.counts(self.stream(["light"] * 20, scores)),
+                             {"claude": light[0], "codex": 0, "opencode": light[1]})
+            self.assertEqual(self.counts(self.stream(["balanced"] * 20, scores)),
+                             {"claude": balanced[0], "codex": 0, "opencode": balanced[1]})
+        # Alternating light/balanced work: OpenCode's bounded share goes to the light half first.
         picks = self.stream(["light", "balanced"] * 10)
         self.assertEqual(self.counts(picks[0::2]), {"claude": 6, "codex": 0, "opencode": 4})
-        self.assertEqual(self.counts(picks[1::2]), {"claude": 9, "codex": 0, "opencode": 1})
+        self.assertEqual(self.counts(picks[1::2]), {"claude": 8, "codex": 0, "opencode": 2})
+
+    def test_three_hundred_mixed_picks_stay_inside_the_share_the_report_prints(self):
+        # Same input as the table's 300-pick rows: OpenCode in the light half, the balanced half, overall.
+        for scores, expected in ((None, (22, 38, 60)), (self.scores_b(), (47, 77, 124))):
+            picks = self.stream(self.MIXED, scores)
+            light = [n for n, p in zip(picks, self.MIXED) if p == "light"]
+            balanced = [n for n, p in zip(picks, self.MIXED) if p == "balanced"]
+            self.assertEqual((light.count("opencode"), balanced.count("opencode"), picks.count("opencode")),
+                             expected)
 
     def test_each_profile_picks_its_first_listed_harness_among_peers_short_of_share(self):
         # Neutral weights and near-equal headroom: after one attempt each, every peer is short.
@@ -1061,8 +1084,10 @@ class ProfileOrderTests(unittest.TestCase):
         for profile, first in (("light", "opencode"), ("balanced", "claude"), ("deep", "claude")):
             self.assertEqual(self.pick(profile, self.EVEN, scores, weights={}), first, profile)
         # A deep band that lists Codex first is heard as written, not with a light order.
-        self.assertEqual(self.pick("deep", self.EVEN, scores, policy=["codex", "claude"], weights={}), "codex")
-        self.assertEqual(self.pick("deep", self.EVEN, scores, policy=["claude", "codex"], weights={}), "claude")
+        # (Exactly on their shares, both are within them: equal gauges make the tie literal.)
+        level = self.scores(codex=(92.5, 85.0))
+        self.assertEqual(self.pick("deep", self.EVEN, level, policy=["codex", "claude"], weights={}), "codex")
+        self.assertEqual(self.pick("deep", self.EVEN, level, policy=["claude", "codex"], weights={}), "claude")
         # With the user's weights OpenCode is already past its share there: the next listed peer goes.
         self.assertEqual(self.pick("light", self.EVEN, scores), "claude")
         # An empty window has consumed no share: headroom and weights still choose, as before.
@@ -1121,9 +1146,98 @@ class ProfileOrderTests(unittest.TestCase):
             deficit = C.allocation_deficit(scores, counts, self.PROFILES["light"], headroom_exponent=2,
                                            harness_weights=self.WEIGHTS)
             name = self.pick("light", window[-30:], scores)
-            if any(C.short_of_share(value, sum(counts.values())) for value in deficit.values()):
-                self.assertTrue(C.short_of_share(deficit[name], sum(counts.values())), (name, deficit))
+            share = C.allocation_deficit(scores, {}, self.PROFILES["light"], headroom_exponent=2,
+                                         harness_weights=self.WEIGHTS)
+            short = {n: C.short_of_share(deficit[n], share[n], sum(counts.values())) for n in deficit}
+            if any(short.values()):
+                self.assertTrue(short[name], (name, deficit))
             window.append(name)
+
+
+class ShortOfShareTests(unittest.TestCase):
+    """2026-11-29: "short of its share" is read off the current window, not the next-attempt window.
+
+    `allocation_deficit` counts one attempt further (`share * (total + 1) - consumed`), so on a full
+    window that slides, a harness already past its share still reads positive. Review round 1:
+    with `light=[O, C]`, O listed first, a window of `O O O` kept picking O (C 0 of 300) where the
+    plain deficit order gave C 75 of 300 (window 3) and 10 of 300 (window 30).
+    """
+
+    NAMES = ["claude", "codex", "opencode"]
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"HARNESS_CAPACITY_BIAS": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def short(self, share, total, consumed):
+        return C.short_of_share(share * (total + 1) - consumed, share, total)
+
+    def test_the_test_reads_the_current_window(self):
+        self.assertTrue(self.short(0.5, 4, 1))       # owes one
+        self.assertTrue(self.short(0.5, 4, 2))       # exactly on its share: still within it
+        self.assertFalse(self.short(0.5, 4, 3))      # past it, though the next-attempt window says +0.5
+        self.assertFalse(self.short(0.5, 0, 0))      # empty window: the order has nothing to speak for
+        self.assertFalse(self.short(0.01, 30, 0))    # a share under one whole attempt of the window
+        self.assertTrue(self.short(0.04, 30, 0))     # 1.2 attempts of 30: a real share
+        self.assertFalse(self.short(0.0, 30, 0))
+        self.assertTrue(self.short(1 / 3, 3, 1))     # three level peers one attempt each: all within it
+
+    def drive(self, band, scores, weights, window_size, *, main=False):
+        """300 picks from a window that starts all OpenCode; Codex is limited. Returns the counts."""
+        states = {"claude": "ok", "codex": "limited", "opencode": "ok"}
+        window, out = ["opencode"] * window_size, []
+        for _ in range(300):
+            counts = {name: window[-window_size:].count(name) for name in self.NAMES}
+            with mock.patch.object(C, "short_of_share", return_value=False) if main else contextlib.nullcontext():
+                name = C.select({"primary": band, "relief": [], "last_resort": [], "promote_relief_below": 0},
+                                states, counts, self.NAMES, scores, strategy="balanced",
+                                usage_gate_used_percent=85, headroom_exponent=2, harness_weights=weights)[0]
+            window.append(name)
+            out.append(name)
+        return {name: out.count(name) for name in self.NAMES}
+
+    def test_the_first_listed_harness_does_not_hold_the_window(self):
+        score = C._CapacityScore
+        # Window 3: Claude 20/20 and OpenCode 90/90 with weight 0.2 -> shares 19.8% / 80.2%.
+        small = {"claude": score(20.0, 20.0), "codex": score(0.0, 0.0), "opencode": score(90.0, 90.0)}
+        # Window 30: Claude's adjusted 8 against raw 20 leaves it a 3% share.
+        wide = {"claude": score(8.0, 20.0), "codex": score(0.0, 0.0), "opencode": score(100.0, 100.0)}
+        for size, scores, expected in ((3, small, (75, 225)), (30, wide, (10, 290))):
+            ordered = self.drive(["opencode", "claude"], scores, {"opencode": 0.2}, size)
+            plain = self.drive(["opencode", "claude"], scores, {"opencode": 0.2}, size, main=True)
+            self.assertEqual((plain["claude"], plain["opencode"]), expected, size)  # the plain deficit order
+            self.assertEqual(ordered, plain, size)                                  # the list changes nothing here
+            self.assertEqual(ordered["codex"], 0)
+
+    def test_a_tiny_share_is_never_picked_ahead_by_the_listed_order(self):
+        score = C._CapacityScore
+        scores = {"claude": score(90.0, 90.0), "codex": score(0.0, 0.0), "opencode": score(90.0, 90.0)}
+        for size in (3, 30):
+            ordered = self.drive(["opencode", "claude"], scores, {"opencode": 0.001}, size)
+            plain = self.drive(["opencode", "claude"], scores, {"opencode": 0.001}, size, main=True)
+            self.assertEqual(ordered, plain, size)
+            self.assertEqual(ordered["opencode"], 0)
+
+    def test_exactly_level_peers_follow_the_listed_order_then_the_declared_order(self):
+        names = {name: "ok" for name in self.NAMES}
+        level = {name: C._CapacityScore(80.0, 80.0) for name in self.NAMES}
+        for listed in (["opencode", "claude", "codex"], ["codex", "opencode", "claude"]):
+            ranked = C.rank_band(listed, names, {name: 2 for name in self.NAMES}, self.NAMES, level,
+                                 strategy="balanced", usage_gate_used_percent=85)
+            self.assertEqual(ranked, listed)
+        # An empty window: nothing consumed, so declared order (the pre-change tie-break) decides.
+        ranked = C.rank_band(["opencode", "claude", "codex"], names, {}, self.NAMES, level,
+                             strategy="balanced", usage_gate_used_percent=85)
+        self.assertEqual(ranked, self.NAMES)
+
+    def test_a_gated_candidate_mixed_among_level_peers_keeps_its_place_behind_them(self):
+        names = {name: "ok" for name in self.NAMES}
+        scores = {"claude": C._CapacityScore(80.0, 80.0), "codex": C._CapacityScore(80.0, 10.0),
+                  "opencode": C._CapacityScore(80.0, 80.0)}
+        ranked = C.rank_band(["codex", "opencode", "claude"], names, {name: 2 for name in self.NAMES},
+                             self.NAMES, scores, strategy="balanced", usage_gate_used_percent=85)
+        self.assertEqual(ranked, ["opencode", "claude", "codex"])
 
 
 class ClaudeAccountAggregationTests(unittest.TestCase):

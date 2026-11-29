@@ -1217,17 +1217,16 @@ def assign_harnesses(
             policy = ROUTE_MODULE.DEFAULTS.restrict_harness_policy(policy, allowed)
         return policy
 
-    def listed_place(node, harness):
-        """The harness's place in the band of this leg's profile that lists it --
-        the order `rank_band` lets pick first among peers short of their share."""
+    def listed_place(node, harness, members):
+        """The harness's place among `members` -- this leg's checked candidates still
+        short of their share -- in the order the leg's profile lists them. Only the
+        relative order counts, so a candidate that left `members` moves no one."""
         policy = node_policy(node)
         if policy is None:
             return 0
-        for band in ("primary", "relief", "last_resort"):
-            names = list(policy.get(band, []))
-            if harness in names:
-                return names.index(harness)
-        return len(SUPPORTED_BATCH_HARNESSES)
+        listed = [name for band in ("primary", "relief", "last_resort") for name in policy.get(band, [])
+                  if name in members]
+        return listed.index(harness) if harness in listed else len(listed)
 
     def band_rank(node, harness):
         policy = node_policy(node)
@@ -1317,23 +1316,37 @@ def assign_harnesses(
                 # share. Candidate pool is `usable` (the whole family pool),
                 # not the legs in this one group, because a target share is
                 # only defined over the full candidate set.
-                deficit = CAPACITY.allocation_deficit(
-                    capacity, counts, usable,
+                share_args = dict(
                     preferred=CAPACITY.preferred_for_depth(allocation, 2),
                     affinity_weight=allocation.get("depth_affinity_weight", 0.5),
                     headroom_exponent=allocation.get("usage_headroom_exponent", 1),
                     harness_weights=effective_harness_weights(allocation),
                 )
+                deficit = CAPACITY.allocation_deficit(capacity, counts, usable, **share_args)
                 gate_order = (gated_legs, 0.0)
-                # rank_band's order key, per leg: legs on a family short of
-                # its share first, then the place each leg's own profile
-                # lists that family at; the share itself never reads it.
-                window_total = sum(int(counts.get(name, 0)) for name in usable)
-                short = [CAPACITY.short_of_share(deficit.get(row[0], 0.0), window_total) for row in rows]
+                # rank_band's order key, per leg: legs on a family short of its
+                # share first, then the place each leg's own profile lists that
+                # family at among the leg's checked, still-short candidates; the
+                # share itself never reads it. A leg sees the window with the
+                # legs before it already counted (a registered `fixed` leg is
+                # in `counts` already), so one family's share is not spent twice.
+                share = CAPACITY.allocation_deficit(capacity, {}, usable, **share_args)
+                gated_of = lambda name: CAPACITY.is_gated(capacity, name, usage_gate_used_percent=gate_pct)
+                seen, short, places = dict(counts), [], 0
+                for node, row, choices in zip(nodes, rows, options):
+                    total = sum(int(seen.get(name, 0)) for name in usable)
+                    behind = CAPACITY.allocation_deficit(capacity, seen, usable, **share_args)
+                    members = {choice[0] for choice in choices
+                               if CAPACITY.short_of_share(behind[choice[0]], share[choice[0]], total)
+                               and gated_of(choice[0]) == gated_of(row[0])}
+                    short.append(row[0] in members)
+                    places += listed_place(node, row[0], members) if row[0] in members else 0
+                    if not (fixed and str(node.get("id")) in fixed):
+                        seen[row[0]] = seen.get(row[0], 0) + 1
                 allocation_order = (
                     0.0,
                     sum(0 if item else 1 for item in short),
-                    sum(listed_place(node, row[0]) for node, row, item in zip(nodes, rows, short) if item),
+                    places,
                     round(-sum(deficit.get(row[0], 0.0) for row in rows), 9),
                 )
         else:
