@@ -423,6 +423,8 @@ class IdleBackgroundCardRunTest(RunnerCase):
             tt.mark_applied("claude", sid, old)
         with (self.projects / f"{sid}.jsonl").open("a") as f:
             f.write(json.dumps(claude_row("user", "New approved storage decision", str(self.cwd))) + "\n")
+            f.write(json.dumps(claude_row("user", "내일 보고하겠습니다\n\n(peer-from: codex [d4] 감독 ; ref=" + "a" * 32 + ")",
+                                          str(self.cwd))) + "\n")
         previous = "## 원래 목표\n" + original + "\n## 사용자 원문\n" + ("Keep this dated requirement exactly.\n" * 400) + "FULL-HISTORY-END"
         body = "\n\n".join("## " + field + "\n" + (original if i == 0 else "none")
                                for i, field in enumerate(row["label"] for row in st.card_format.fields()))
@@ -439,8 +441,10 @@ class IdleBackgroundCardRunTest(RunnerCase):
             self.assertIn("FULL-HISTORY-END", data["idle_card"]["previous_card"])
             self.assertEqual(data["idle_card"]["card_format"], st.card_format.policy())
             text = data["idle_card"]["conversation"]
-            if data["idle_card"]["append_caller_session_text"]:
-                text += next(row["text"] for row in data["sessions"] if row["sid"] == sid)
+            # The card's input and the sessions' input read one way: the peer row is tagged alike, and sent once.
+            self.assertTrue(data["idle_card"]["append_caller_session_text"])
+            text += next(row["text"] for row in data["sessions"] if row["sid"] == sid)
+            self.assertEqual((text.count("[peer] 내일 보고하겠습니다"), text.count("[user] 내일 보고하겠습니다")), (1, 0))
             self.assertIn(original, text)
             self.assertNotIn(original, data["sessions"][0]["text"])
             self.assertEqual(len(self.calls()), 1)
@@ -993,6 +997,135 @@ class RecentSessionsTest(RunnerCase):
         for sid in ("sid-A", "sid-fresh"):
             self.assertGreater(self.watermark(sid)["cursor"], 0)
         self.assertIsNone(self.watermark("sid-stale"))
+
+    def test_a_recent_session_of_another_project_is_left_unread_for_that_projects_own_tidy(self):
+        now = time.time()
+        other = self.iso.root / "other"
+        other.mkdir()
+        same = self.transcript("sid-same", [claude_row("user", "같은 프로젝트 세션의 결정", cwd=str(self.cwd))])
+        blank = self.transcript("sid-blank", [claude_row("user", "장부 cwd 없는 세션의 결정")])
+        away = self.transcript("sid-away", [claude_row("assistant", "다른 프로젝트 일은 내일 하겠습니다", cwd=str(other))])
+        self.transcript("sid-A", [claude_row("user", "지금 세션의 결정")])
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = st.resolve_seat("claude", str(self.cwd))
+            for sid, path, cwd in (("sid-same", same, str(self.cwd)), ("sid-blank", blank, ""),
+                                   ("sid-away", away, str(other))):
+                st.record_event(seat, "claude", sid, "start", transcript=str(path), cwd=cwd, now=now - 3600)
+        qid = self.enqueue("sid-A")
+        self.wait_status(qid, "notified")
+        doc = self.saved_input()
+        self.assertEqual({s["sid"]: s["role"] for s in doc["sessions"]},
+                         {"sid-A": "caller", "sid-same": "recent", "sid-blank": "recent"})
+        self.assertIn({"harness": "claude", "sid": "sid-away", "reason": "other-project"}, doc["skipped_sessions"])
+        self.assertNotIn("다른 프로젝트 일은", json.dumps(doc, ensure_ascii=False))
+        self.assertIsNone(self.watermark("sid-away"))                               # left for its own project
+        for sid in ("sid-A", "sid-same", "sid-blank"):
+            self.assertGreater(self.watermark(sid)["cursor"], 0)
+
+    def test_sessions_of_other_projects_use_no_read_place_and_their_journal_text_is_not_supplied(self):
+        import turn_change_record
+        now = time.time()
+        other = self.iso.root / "other"
+        other.mkdir()
+        same = self.transcript("sid-same", [claude_row("user", "같은 프로젝트 세션의 결정", cwd=str(self.cwd))])
+        away = [f"sid-away{n}" for n in range(runner.MAX_TARGETS - 1)]       # the five newest, all other projects
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = st.resolve_seat("claude", str(self.cwd))
+            st.record_event(seat, "claude", "sid-same", "start", transcript=str(same), cwd=str(self.cwd), now=now - 3600)
+            for n, sid in enumerate(away):
+                path = self.transcript(sid, [claude_row("user", f"다른 프로젝트 {n}", cwd=str(other))])
+                st.record_event(seat, "claude", sid, "start", transcript=str(path), cwd=str(other), now=now - 60 * (n + 1))
+            with mock.patch.object(runner, "start_detached", return_value=0):
+                item = runner.enqueue_item(seat, "claude", "sid-A", str(self.cwd))
+            run_dir = st.state_root() / "runs" / "batch-limit"
+            run_dir.mkdir(parents=True)
+            asked = []
+            with mock.patch.object(turn_change_record, "supplementary_records",
+                                   side_effect=lambda harness, sid, cwd: asked.append(sid) or []):
+                bundle = runner.assemble(item, "batch-limit", run_dir)
+        doc = json.loads(bundle.path.read_text(encoding="utf-8"))
+        self.assertEqual([s["sid"] for s in doc["sessions"]], ["sid-same"])      # read, though five newer ones came first
+        self.assertFalse(bundle.empty)
+        self.assertEqual(sorted(s["sid"] for s in doc["skipped_sessions"] if s["reason"] == "other-project"), sorted(away))
+        self.assertEqual(sorted(asked), sorted(["sid-A", "sid-same"]))             # no journal text of a skipped session
+        self.assertEqual([self.watermark(sid) for sid in away], [None] * len(away))
+
+
+
+class HandCallCwdTest(RunnerCase):
+    """A hand call runs in the Bash tool's cwd; without ``--cwd`` the session's ledger cwd comes first."""
+
+    def test_without_cwd_the_ledger_cwd_names_the_project_and_a_given_cwd_is_kept(self):
+        other = self.iso.root / "other"
+        other.mkdir()
+        self.transcript("sid-A", [claude_row("user", "다른 자리에서 돈 세션의 결정", cwd=str(other))])
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = st.resolve_seat("claude", str(self.cwd))
+            st.record_event(seat, "claude", "sid-A", "start", cwd=str(other))
+            other_key, here_key = st.project_key_for(str(other)), st.project_key_for(str(self.cwd))
+        self.assertNotEqual(other_key, here_key)
+        qid = self.enqueue("sid-A")                                 # the shell sits in self.cwd
+        self.wait_status(qid, "notified")
+        self.assertEqual(self.item(qid)["cwd"], str(other))
+        self.assertEqual((self.saved_input()["cwd"], self.saved_input()["project_key"]), (str(other), other_key))
+        result = self.cli("enqueue", "--harness", "claude", "--session-id", "sid-A", "--cwd", str(self.cwd))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        given = result.stdout.split()[0].split("=", 1)[1]
+        self.wait_status(given, "notified")
+        self.assertEqual(self.item(given)["cwd"], str(self.cwd))
+
+
+    def test_a_pane_less_call_reads_its_own_project_and_leaves_the_shells_project_unread(self):
+        a = self.iso.root / "A"
+        a.mkdir()
+        self.transcript("sid-A", [claude_row("user", "A 프로젝트에서 한 결정", cwd=str(a))])
+        self.transcript("sid-B", [claude_row("user", "셸이 있는 프로젝트의 다른 대화", cwd=str(self.cwd))])  # not in any ledger
+        with self.iso.patched_environ():
+            seat_a = st.session_seat(st.resolve_seat("claude", str(a)), "claude", "sid-A")
+            st.record_event(seat_a, "claude", "sid-A", "start", cwd=str(a))
+        result = self.cli("enqueue", "--harness", "claude", "--session-id", "sid-A", HERDR_PANE_ID="")   # the shell sits in self.cwd
+        self.assertEqual(result.returncode, 0, result.stderr)
+        qid = result.stdout.split()[0].split("=", 1)[1]
+        self.wait_status(qid, "notified")
+        self.assertEqual(self.item(qid)["cwd"], str(a))
+        self.assertEqual([s["sid"] for s in self.saved_input()["sessions"]], ["sid-A"])
+        self.assertIsNone(self.watermark("sid-B"))                               # B's own tidy still has all of it to read
+
+    def test_a_ledger_cwd_that_is_gone_does_not_stop_the_apply_step(self):
+        gone = self.iso.root / "gone"
+        gone.mkdir()
+        self.transcript("sid-A", [claude_row("user", "지운 폴더에서 돈 세션의 결정", cwd=str(gone))])
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = st.resolve_seat("claude", str(self.cwd))
+            st.record_event(seat, "claude", "sid-A", "start", cwd=str(gone))
+        gone.rmdir()
+        qid = self.enqueue("sid-A")
+        item = self.wait_status(qid, "notified")
+        self.assertEqual(item["cwd"], str(self.cwd))                             # the process cwd, as before the PR
+        self.assertEqual([s["sid"] for s in self.saved_input()["sessions"]], ["sid-A"])
+
+
+class PeerLineRunTest(RunnerCase):
+    """A ``[peer]`` line marks another session's words; this session's own promise stays as it was."""
+
+    def test_own_promises_stay_in_the_input_and_are_still_written(self):
+        self.transcript("sid-A", [
+            claude_row("user", "보고서 초안을 내일까지 부탁해요"),
+            claude_row("assistant", "내일 오전까지 보고서 초안을 드리겠습니다"),
+            claude_row("user", "다른 저장소 일은 제가 모레 끝내겠습니다\n\n(peer-from: codex [d4] 감독 ; ref=" + "a" * 32 + ")"),
+        ])
+        self.scenario([{"mode": "ok", "actions": [
+            {"kind": "add", "type": "unresolved-obligation", "tier": "working",
+             "body": "Deliver the report draft by tomorrow morning, as promised in this session."}]}])
+        qid = self.enqueue("sid-A")
+        self.wait_status(qid, "notified")
+        self.assertEqual(self.saved_input()["sessions"][0]["text"].splitlines(), [
+            "[user] 보고서 초안을 내일까지 부탁해요",
+            "[assistant] 내일 오전까지 보고서 초안을 드리겠습니다",
+            "[peer] 다른 저장소 일은 제가 모레 끝내겠습니다", "", "(peer-from: codex [d4] 감독 ; ref=" + "a" * 32 + ")"])
+        written = [r for r in self.records().values() if r[1] == "unresolved-obligation"]
+        self.assertEqual([(r[0], r[3]) for r in written],
+                         [("active", "Deliver the report draft by tomorrow morning, as promised in this session.")])
 
 
 class FailureTest(RunnerCase):

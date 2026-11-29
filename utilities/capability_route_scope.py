@@ -666,7 +666,7 @@ def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
     else:
         header = t("route.card.header", capability=route['capability'], shape=shape,
                    intensity=route['effective_intensity'], graph=graph, route_id=route['route_id'], gates=gates)
-    if route.get("profile_selection_contract_version") == PROFILE.CODE_ONE_SHOT_PROFILE_CONTRACT:
+    if route.get("profile_selection_contract_version") in PROFILE.SHARED_ONE_SHOT_CONTRACTS:
         selection = route["owner_profile_selection"]
         pin = ROUTE_AUTHORITY.selection_pin_rows(route).get("owner", {})
         if pin.get("model"):

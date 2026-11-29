@@ -16,6 +16,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
+import capability_route_nodes as NODES
 import model_profile as P
 import model_config as C
 import replica_batch_contract as B
@@ -252,7 +253,7 @@ class RouteDemand(unittest.TestCase):
             R.verify_route(route, ROOT)
 
     def test_old_quick_seals_and_continuations_keep_their_original_selection(self):
-        with patch_split(R, "_code_one_shot_profile", return_value=False):
+        with patch_split(R, "_quick_owner_profile", return_value=False):
             legacy_default = self.compose()
             legacy_demand = self.compose(profile_demands={"__owner__": demand()})
         current = self.compose(profile_demands={"one-shot": demand()})
@@ -477,7 +478,7 @@ class OneShotProfileContractGuards(unittest.TestCase):
         default = self.quick()
         explicit = self.quick(profile="deep")
         for route in (default, explicit):
-            self.assertEqual(route["profile_selection_contract_version"], 2)
+            self.assertEqual(route["profile_selection_contract_version"], 3)
             R.verify_route(route, R.ROOT)  # the control: the unforged route passes
         self.assertIsNone(self.one_shot(default).get("profile_explicit"))
         self.assertIs(self.one_shot(explicit).get("profile_explicit"), True)
@@ -491,9 +492,9 @@ class OneShotProfileContractGuards(unittest.TestCase):
             self.one_shot(route).pop("profile_explicit")
 
         cases = [
-            # (a) edition 2 only covers the quick solo code route: another capability or mode is refused
-            ("capability", default, lambda r: r.update(capability="autopilot-spec"), unsupported),
-            ("mode", default, lambda r: r.update(capability_mode="debug"), unsupported),
+            # (a) edition 2 is read under its own scope: on another recipe it is refused
+            ("edition 2 on another recipe", default, lambda r: r.update(
+                capability="autopilot-spec", capability_mode="api", profile_selection_contract_version=2), unsupported),
             # (b) the shared node's selection must be the owner's
             ("selection reason", default, selection("reason", "forged"), conflict),
             ("selection source", default, selection("source", "explicit"), conflict),
@@ -507,6 +508,16 @@ class OneShotProfileContractGuards(unittest.TestCase):
         for label, route, mutate, code in cases:
             with self.subTest(forgery=label):
                 self.refused(route, mutate, code)
+        # Edition 3 is read as "quick solo" alone (the judgment-first list only decides what a NEW route is sealed
+        # under): an edition-3 seal handed to a listed owner follows edition 3's own rule and verifies. Another
+        # capability is still a forgery, now refused by the sealed recipe rather than by the scope.
+        hand_attached = copy.deepcopy(default)
+        hand_attached.update(capability_mode="debug")
+        R.verify_route(self.reseal(hand_attached), R.ROOT)
+        other_capability = copy.deepcopy(default)
+        other_capability.update(capability="audit", capability_mode="default")
+        with self.assertRaisesRegex(ValueError, "differ from the sealed recipe"):
+            R.verify_route(self.reseal(other_capability), R.ROOT)
 
     def test_edition_two_continuation_drops_cut_frame_keys_and_keeps_edition_grade_and_source(self):
         fixture = F.TestContinuation()
@@ -525,7 +536,7 @@ class OneShotProfileContractGuards(unittest.TestCase):
                             registered_headless_evidence=self.registered_headless(), **options)
                         self.assertEqual([n["id"] for n in source["nodes"]],
                                          ["frame", "frame-alternative", "one-shot"])
-                        self.assertEqual(source["profile_selection_contract_version"], 2)
+                        self.assertEqual(source["profile_selection_contract_version"], 3)
                         source["runtime_lineage"] = {"runtime": "codex", "thread_id": "thread-source",
                             "node_turn_ids": {n["id"]: "turn-" + n["id"] for n in source["nodes"]}}
                         self.reseal(source)
@@ -537,7 +548,7 @@ class OneShotProfileContractGuards(unittest.TestCase):
                             requested_boundary="one-shot", reason="fixture retry")
                         self.assertEqual([n["id"] for n in continuation["nodes"]], ["one-shot"])
                         R.verify_route(continuation, source["cwd"])
-                        self.assertEqual(continuation["profile_selection_contract_version"], 2)
+                        self.assertEqual(continuation["profile_selection_contract_version"], 3)
                         self.assertEqual(continuation["owner_model_profile"], profile)
                         self.assertEqual(continuation["owner_profile_selection"]["source"], source_kind)
                         self.assertEqual(self.one_shot(continuation)["profile_selection"],
@@ -828,6 +839,241 @@ class TopExceptionRoute(unittest.TestCase):
         R.verify_route(route, R.ROOT)
         with self.assertRaisesRegex(ValueError, "profile-explicit-input-invalid:__owner__"):
             R._profile_input_maps(nodes, demands, {"__owner__": "summit"})
+
+
+# One row per recipe and mode: what a quick solo owner starts at when nothing says the work is easy or hard.
+# Written out here, not read from the compiler: `balanced`, except the owners whose own artifact is the judgment.
+QUICK_OWNER_ROWS = (
+    ("autopilot-apply", "default", "balanced"),
+    ("autopilot-code", "dev", "balanced"),
+    ("autopilot-code", "debug", "balanced-deep"),
+    ("autopilot-code", "audit", "balanced-deep"),
+    ("autopilot-design", "default", "balanced"),
+    ("autopilot-draft", "doc", "balanced"),
+    ("autopilot-draft", "paper", "balanced"),
+    ("autopilot-draft", "presentation", "balanced"),
+    ("autopilot-lab", "setup", "balanced"),
+    ("autopilot-lab", "eval", "balanced"),
+    ("autopilot-refine", "default", "balanced"),
+    ("autopilot-research", "academic", "balanced"),
+    ("autopilot-research", "market", "balanced"),
+    ("autopilot-research", "technology", "balanced"),
+    ("autopilot-ship", "default", "balanced"),
+    ("autopilot-ship", "package", "balanced"),
+    ("autopilot-spec", "api", "balanced"),
+    ("autopilot-spec", "app", "balanced"),
+    ("autopilot-spec", "cli", "balanced"),
+    ("autopilot-spec", "library", "balanced"),
+    ("autopilot-spec", "research", "balanced"),
+    ("autopilot-spec", "update", "balanced"),
+    ("analyze-project", "code", "balanced"),
+    ("analyze-project", "doc", "balanced"),
+    ("analyze-project", "paper", "balanced"),
+    ("analyze-user", "init", "balanced"),
+    ("analyze-user", "update", "balanced"),
+    ("audit", "default", "balanced-deep"),
+)
+EASY, IMPORTANT, HARD = (demand(), demand("important"), demand("difficult-uncertain"))
+
+
+class QuickOwnerDefaultByRecipe(unittest.TestCase):
+    """Every recipe's quick solo owner: explicit choice, then a received demand, then the product default."""
+
+    setUp = F.TestRoute.setUp
+    _restore_agent_home = F.TestRoute._restore_agent_home
+    args = F.TestRoute.args
+    dispatch = F.TestRoute.dispatch
+    nested = F.TestRoute.nested
+    registered_headless = F.TestRoute.registered_headless
+
+    def compose(self, capability, mode, **kwargs):
+        options = dict(capability=capability, capability_mode=mode, shape="solo", graph=None, slug="quick-owner",
+                       cwd=ROOT, artifact_root=self._tmp_home.name, spec_read="fixture", unassigned=True,
+                       registered_headless_evidence=self.registered_headless(),
+                       dispatch_evidence=self.dispatch(self.nested()))
+        return R.compose_route(**(options | kwargs))
+
+    def staged(self, capability, mode, intensity):
+        return R.compile_route(**self.args(
+            capability=capability, capability_mode=mode, requested_intensity=intensity, predicates=[],
+            transport="headless", inline_reason=None,
+            dispatch_evidence=self.dispatch(self.nested()), registered_headless_evidence=self.registered_headless()))
+
+    def sealed(self, route):
+        """Seal a route again after a test edited it; the hash check is never what must refuse it."""
+        route["route_hash"] = R.route_hash(route)
+        route["route_id"] = "rt-" + route["route_hash"].split(":", 1)[1][:16]
+        return route
+
+    def test_the_table_names_every_recipe_and_mode_once(self):
+        registry = R.TOPO.load_registry()
+        declared = {(row["capability"], mode) for row in registry["recipes"]
+                    if row["capability"] not in R.TOPO.COMPILER_INTERNAL_CAPABILITIES
+                    and row["capability"] != R.TOPO.UNIT_CAPABILITY for mode in row["modes"]}
+        self.assertEqual([row[:2] for row in QUICK_OWNER_ROWS], sorted({row[:2] for row in QUICK_OWNER_ROWS},
+                         key=[row[:2] for row in QUICK_OWNER_ROWS].index))
+        self.assertEqual({row[:2] for row in QUICK_OWNER_ROWS}, declared)
+        self.assertEqual(len(declared), len(QUICK_OWNER_ROWS))
+
+    def test_every_recipe_by_difficulty_pin_and_old_seals(self):
+        for capability, mode, default in QUICK_OWNER_ROWS:
+            shared = default == "balanced"
+            edition, source = (3, "product-default") if shared else (1, "legacy")
+            cases = [
+                ("none", {}, default, source),
+                ("local", {"profile_demands": {"__owner__": EASY}}, "light", "matrix"),
+                ("important", {"profile_demands": {"__owner__": IMPORTANT}}, "balanced-deep", "matrix"),
+                ("difficult", {"profile_demands": {"__owner__": HARD}}, "deep", "matrix"),
+                ("explicit", {"profile": "deep"}, "deep", "explicit"),
+                ("explicit beats demand", {"profile": "light", "profile_demands": {"__owner__": HARD}},
+                 "light", "explicit"),
+            ]
+            for label, options, profile, selected_from in cases:
+                with self.subTest(recipe=capability, mode=mode, case=label):
+                    route = self.compose(capability, mode, **options)
+                    node = next(n for n in route["nodes"] if n["id"] == "one-shot")
+                    self.assertEqual((route["owner_model_profile"], node["model_profile"]), (profile, profile))
+                    self.assertEqual(route["owner_profile_selection"]["resolved_profile"], profile)
+                    if label == "none":
+                        self.assertEqual(route["profile_selection_contract_version"], edition)
+                        self.assertEqual(route["owner_profile_selection"]["source"], source)
+                        if shared:
+                            self.assertEqual((route["owner_profile_selection"]["judgment_floor"],
+                                              route["owner_profile_selection"]["reason"]),
+                                             ("unknown", "no-difficulty-evidence"))
+                    elif shared:
+                        self.assertEqual(route["owner_profile_selection"]["source"], selected_from)
+                    R.verify_route(route, ROOT)
+            with self.subTest(recipe=capability, mode=mode, case="pin"):
+                route = self.compose(capability, mode, profile_demands={"__owner__": EASY},
+                                     selection_pins={"owner": {"harness": "codex", "model": "fixture-model",
+                                                               "effort": "high"}})
+                R.verify_route(route, ROOT)
+                with tempfile.TemporaryDirectory() as td:
+                    path = Path(td) / "route.json"
+                    path.write_text(json.dumps(route), encoding="utf-8")
+                    pin = P.route_selection_pin(path, adapter="codex", worker_type="owner")
+                self.assertEqual((route["owner_model_profile"], pin["status"], pin["model"]),
+                                 ("light", "applied", "fixture-model"))
+
+    def test_old_seals_are_read_under_their_own_edition(self):
+        for capability, mode, default in QUICK_OWNER_ROWS:
+            shared = default == "balanced"
+            with patch_split(R, "_quick_owner_profile", return_value=False):
+                edition_one = self.compose(capability, mode)
+                edition_one_demand = self.compose(capability, mode, profile_demands={"__owner__": EASY})
+            with self.subTest(recipe=capability, mode=mode, edition=1):
+                for old, profile in ((edition_one, "balanced-deep"), (edition_one_demand, "light")):
+                    self.assertEqual((old["profile_selection_contract_version"], old["owner_model_profile"]), (1, profile))
+                    original = R.canonical(old)
+                    self.assertTrue(R.verify_route(old, ROOT)["_registry_current"])
+                    continuation = R.build_continuation_route(
+                        old, resume_from_node="one-shot", requested_boundary="one-shot",
+                        reason="fixture retry", artifact_root=old["artifact_root"])
+                    for key in ("profile_selection_contract_version", "owner_model_profile", "owner_profile_selection"):
+                        self.assertEqual(continuation[key], old[key])
+                    R.verify_route(continuation, ROOT)
+                    self.assertEqual(R.canonical(old), original)
+                # a seal of edition 1 is never read as the product default
+                forged = copy.deepcopy(edition_one)
+                forged["profile_selection_contract_version"] = 3
+                with self.assertRaises(ValueError):
+                    R.verify_route(self.sealed(forged), ROOT)
+            with self.subTest(recipe=capability, mode=mode, edition=2):
+                with mock.patch.object(P, "QUICK_OWNER_PROFILE_CONTRACT", 2):
+                    edition_two = self.compose(capability, mode)
+                code_dev = (capability, mode) == ("autopilot-code", "dev")
+                self.assertEqual(edition_two["profile_selection_contract_version"], 2 if shared else 1)
+                if code_dev:
+                    R.verify_route(edition_two, ROOT)
+                elif shared:  # edition 2 never covered this recipe: its seal here is a forgery
+                    with self.assertRaisesRegex(ValueError, "^profile-selection-version-unsupported$"):
+                        R.verify_route(edition_two, ROOT)
+
+    def test_a_later_judgment_list_never_refuses_a_route_already_open_under_edition_three(self):
+        # The judgment-first list is read only when a NEW route is sealed. Verify, a continuation and a retry
+        # read edition 3 as "quick solo", so a pair added to the list after install cannot make them refuse.
+        academic, market = ("autopilot-research", "academic"), ("autopilot-research", "market")
+        opened = {pair: [self.compose(*pair), self.compose(*pair, profile_demands={"__owner__": EASY})]
+                  for pair in (academic, market)}
+        for pair, routes in opened.items():
+            self.assertEqual([r["profile_selection_contract_version"] for r in routes], [3, 3], pair)
+        grown = NODES.JUDGMENT_FIRST_OWNERS | {academic}
+        with mock.patch.object(NODES, "JUDGMENT_FIRST_OWNERS", grown):
+            for pair, routes in opened.items():
+                for route in routes:
+                    with self.subTest(recipe=pair, grade=route["owner_model_profile"]):
+                        R.verify_route(copy.deepcopy(route), ROOT)
+                        continuation = R.build_continuation_route(
+                            copy.deepcopy(route), resume_from_node="one-shot", requested_boundary="one-shot",
+                            reason="fixture retry", artifact_root=route["artifact_root"])
+                        self.assertEqual(continuation["profile_selection_contract_version"], 3)
+                        R.verify_route(continuation, ROOT)
+            # a route sealed NOW on a listed pair is a judgment owner: edition 1, the recipe's grade
+            fresh = self.compose(*academic)
+            self.assertEqual((fresh["profile_selection_contract_version"], fresh["owner_model_profile"]),
+                             (1, "balanced-deep"))
+        debug = self.compose("autopilot-code", "debug")
+        self.assertEqual((debug["profile_selection_contract_version"], debug["owner_model_profile"]),
+                         (1, "balanced-deep"))
+        # and the other way: an edition-3 seal on a pair the list holds today is read by edition 3's own rule
+        with mock.patch.object(NODES, "JUDGMENT_FIRST_OWNERS", frozenset()):
+            by_hand = self.compose("autopilot-code", "debug")
+        self.assertEqual((by_hand["profile_selection_contract_version"], by_hand["owner_model_profile"]),
+                         (3, "balanced"))
+        R.verify_route(by_hand, ROOT)
+
+    def test_review_and_test_slots_and_the_staged_owner_keep_their_defaults(self):
+        registry = R.TOPO.load_registry()
+        for recipe in registry["recipes"]:
+            capability = recipe["capability"]
+            if capability in R.TOPO.COMPILER_INTERNAL_CAPABILITIES or capability == R.TOPO.UNIT_CAPABILITY:
+                continue
+            declared = {n["id"]: n["model_profile"] for n in recipe["standard_plus"]["nodes"] if "model_profile" in n}
+            for mode in recipe["modes"]:
+                for intensity in ("standard",):
+                    with self.subTest(recipe=capability, mode=mode, intensity=intensity):
+                        route = self.staged(capability, mode, intensity)
+                        self.assertEqual(route["owner_model_profile"], "deep")
+                        self.assertNotIn(route["profile_selection_contract_version"], (2, 3))
+                        for node in route["nodes"]:
+                            if node["id"] in declared and node.get("dispatch_depth") == 2:
+                                self.assertEqual(node["model_profile"], declared[node["id"]], node["id"])
+        solo_review = self.compose("autopilot-code", "dev", intensity="standard")
+        self.assertEqual({n["id"]: n["model_profile"] for n in solo_review["nodes"]},
+                         {"impl-review": "deep", "one-shot": "balanced"})
+        strong = self.compose("autopilot-code", "dev", intensity="strong", signals=["shared-contract"])
+        self.assertEqual({n["id"]: n["model_profile"] for n in strong["nodes"] if n["id"] != "one-shot"}.get("test"), "light")
+        self.assertTrue(all(n["model_profile"] in ("deep", "light") for n in strong["nodes"] if n["id"] != "one-shot"))
+
+    def test_a_unit_leg_a_route_frame_and_a_resource_resume_keep_their_grade(self):
+        gate = self.args()["tracked_gate_evidence"]
+        unit = R.compile_route("unit", "default", "quick", ROOT, self._tmp_home.name, predicates=[], transport=None,
+                               inline_reason=None, tracking="tracked", tracked_gate_evidence=gate,
+                               registered_headless_evidence=self.registered_headless(), unit="general/explore")
+        framed = R.compile_route("route-frame", "default", "quick", ROOT, self._tmp_home.name, predicates=[],
+                                 transport=None, inline_reason=None, tracking="tracked", tracked_gate_evidence=gate,
+                                 registered_headless_evidence=self.registered_headless(), shape="framed")
+        resume = self.compose("autopilot-lab", "setup", graph="resume-run,run-verify", dispatch_evidence=None)
+        for label, route in (("unit", unit), ("route-frame", framed), ("resource-resume", resume)):
+            with self.subTest(route=label):
+                self.assertEqual(route["owner_model_profile"], "balanced-deep")
+                self.assertEqual(route["profile_selection_contract_version"], 1)
+                if label != "route-frame":  # a quick route-frame is only a compile result: verify refuses its shape
+                    R.verify_route(route, ROOT)
+        # NOT the scope function: edition 3 reads "quick solo" and a resume is one. A hand-made edition-3 resume is
+        # refused by the composed-node comparison (the resume's nodes carry no selection stamp and keep their grade).
+        forged = copy.deepcopy(resume)
+        selection = P.resolve_profile_demand(None, explicit_profile=None, legacy=True, existing_versioned_stage=True,
+                                             code_one_shot_default=True)
+        forged["profile_selection_contract_version"], forged["owner_model_profile"] = 3, "balanced"
+        forged["owner_profile_selection"] = selection
+        node = next(n for n in forged["nodes"] if n["id"] == "one-shot")
+        node["model_profile"], node["profile_selection"] = "balanced", selection
+        for key in ("profile_demand", "profile_explicit"):
+            node.pop(key, None)
+        with self.assertRaisesRegex(ValueError, "composed route nodes differ from embedded composed recipe"):
+            R.verify_route(self.sealed(forged), ROOT)
 
 
 if __name__ == "__main__":

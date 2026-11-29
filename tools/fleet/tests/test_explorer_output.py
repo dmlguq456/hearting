@@ -466,5 +466,25 @@ class EnglishWords(TempCase):
         self.assertEqual(korean.notes, ("읽지 못함 · 원문 위치 확인 불가",))
 
 
+class PeerTextKeepsItsDisplay(TempCase):
+    """Only the session-tidy input tags another session's words ``[peer]``; Fleet's earlier-generation and
+    focus views read the same record as before: the row after the assistant's answer is a user row."""
+
+    def test_earlier_generation_and_focus_show_a_peer_row_as_a_user_row_as_before(self):
+        from tools.fleet.explorer import focus, output
+        path = self.dir / "peer.jsonl"
+        rows = [("assistant", "우리 답변"), ("user", "내일 배포하겠습니다\n\n(peer-from: codex [d4] 감독 ; ref=" + "a" * 32 + ")"),
+                ("user", "이거 처리해 주세요")]
+        path.write_text("\n".join(json.dumps({"type": kind, "cwd": "/w", "sessionId": "s",
+                                              "message": {"role": kind, "content": text}}) for kind, text in rows),
+                        encoding="utf-8")
+        shown, error = output._read_transcript("claude", str(path), "s", "이전", "CL")
+        self.assertEqual(error, "")
+        self.assertEqual([row.text.split(" ", 3)[2] for row in shown], ["»", "«", "«"])      # assistant, user, user
+        dialogue = focus.read_dialogue({"harness": "claude", "sid": "s", "transcript": {"path": str(path), "status": "available"}})
+        self.assertEqual([line.split(":", 1)[0] for line in dialogue if line[:5] in ("assis", "user:")], ["assistant", "user", "user"])
+        self.assertNotIn("peer", "\n".join(dialogue).replace("(peer-from", ""))
+
+
 if __name__ == "__main__":
     unittest.main()

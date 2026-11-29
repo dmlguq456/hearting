@@ -359,6 +359,36 @@ class MessageQuestionTest(unittest.TestCase):
         self.assertNotEqual(state.ui_translator()("questions.registered"),
                             state.ui_translator()("questions.registered_choices"))
 
+    def test_ask_without_choices_hints_the_agent_on_stderr_only(self):
+        import session_tidy as tidy
+        from fleet import process_identity
+        hint = lambda: state.ui_translator()("questions.no_choices_hint")  # noqa: E731
+        with mock.patch("dispatch_parent_completion.interactive_parent_identity", return_value=("claude", "native-question-session")), \
+             mock.patch.object(tidy, "resolve_seat", return_value=self.f.seat()), \
+             mock.patch.object(process_identity, "current_launch_context", return_value=None), \
+             mock.patch.dict(os.environ, {"HEARTING_LANG": "ko"}):
+            plain = _run("ask", "free question")
+            self.assertEqual(plain[0], 0)
+            self.assertEqual(plain[2].strip(), hint())
+            self.assertNotIn(hint(), plain[1])
+            self.assertEqual(len(plain[1].splitlines()), 2)
+            self.assertEqual(plain[1].splitlines()[1], state.ui_translator()("questions.registered"))
+            self.assertEqual(_run("ask", "q two", "--choice", "A", "--choice", "B")[2], "")
+            self.assertEqual(_run("ask", "q three", "--secret")[2], "")
+            js = _run("ask", "q four", "--json")
+            self.assertEqual(set(json.loads(js[1])), {"id", "state"})
+            self.assertEqual(js[2].strip(), hint())
+            # A registration that already ended at this prompt gets no hint.
+            real = state.register_message
+            def ended(*a, **k):
+                value = dict(real(*a, **k))
+                value["lifecycle"] = "closed"
+                return value
+            with mock.patch.object(state, "register_message", ended):
+                gone = _run("ask", "q five")
+            self.assertEqual((gone[0], gone[2]), (1, ""))
+        self.assertNotEqual(hint(), state.ui_translator()("questions.registered"))
+
     def test_one_line_cli_resolves_each_harness_without_a_supplied_sid_or_tag(self):
         import session_tidy as tidy
         from fleet import process_identity
@@ -371,7 +401,7 @@ class MessageQuestionTest(unittest.TestCase):
             with self.subTest(harness=harness), mock.patch.dict(os.environ, env), \
                  mock.patch.object(tidy, "resolve_seat", return_value=self.f.seat(harness, sid)) as resolve, \
                  mock.patch.object(process_identity, "current_launch_context", return_value=None):
-                code, out, err = _run("ask", "one line", "--json")
+                code, out, err = _run("ask", "one line", "--choice", "A", "--json")
             self.assertEqual((code, err), (0, ""))
             envelope = state.read_selected_request(json.loads(out)["id"])
             self.assertEqual((envelope["harness"], envelope["session_id"]), (harness, sid))

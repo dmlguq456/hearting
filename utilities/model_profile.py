@@ -186,7 +186,9 @@ def top_stage_tier_notes(route, *, rows=(), degradations=()) -> list[dict]:
     return notes
 RESOLVER_VERSION = "profile-demand/v1"
 CODE_ONE_SHOT_DEFAULT_RESOLVER = "profile-demand/v2"
-CODE_ONE_SHOT_PROFILE_CONTRACT = 2
+CODE_ONE_SHOT_PROFILE_CONTRACT = 2   # `autopilot-code/dev` quick solo only; routes sealed so keep reading as such
+QUICK_OWNER_PROFILE_CONTRACT = 3     # the same rule for every quick solo owner but the judgment-first ones
+SHARED_ONE_SHOT_CONTRACTS = (CODE_ONE_SHOT_PROFILE_CONTRACT, QUICK_OWNER_PROFILE_CONTRACT)
 DEMAND_SCHEMA_VERSION = 1
 DEMAND_JUDGMENTS = ("predetermined", "important", "difficult-uncertain")
 DEMAND_SCOPES = ("short-local", "extended-multistep")
@@ -861,14 +863,14 @@ def selection_receipt(args):
     if version is None:
         return {"profile_selection_source": "legacy", "profile_resolver_version": "-",
                 "profile_demand_digest": "-", "profile_judgment_floor": "unknown"}
-    if type(version) is not int or version not in (1, CODE_ONE_SHOT_PROFILE_CONTRACT):
+    if type(version) is not int or version not in (1, *SHARED_ONE_SHOT_CONTRACTS):
         raise ModelProfileError("unsupported profile selection contract", "profile-selection-version-unsupported")
     profile = args.resolved_model_settings["profile"]
     if _lower_launch_verified(args, route, node_id, selection, profile):
         profile = selection["resolved_profile"]  # the sealed selection is still checked as sealed
     validate_profile_selection(
         selection, demand, profile=profile, existing_versioned_stage=True,
-        code_one_shot_default=version == CODE_ONE_SHOT_PROFILE_CONTRACT and node_id in (None, "one-shot"),
+        code_one_shot_default=version in SHARED_ONE_SHOT_CONTRACTS and node_id in (None, "one-shot"),
     )
     receipt = {"profile_selection_source": selection["source"],
                "profile_resolver_version": selection["resolver_version"],

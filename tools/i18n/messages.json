@@ -2510,6 +2510,10 @@
    "en": "awaiting delivery",
    "ko": "전달 대기"
   },
+  "questions.no_choices_hint": {
+   "en": "Registered without choices. From the next question, when the answer can be picked, give two or more with --choice (mark the recommended one with --recommend).",
+   "ko": "선지 없이 등록했습니다. 다음 질문부터, 고를 수 있는 답이면 --choice 둘 이상(권장은 --recommend)으로 등록하세요."
+  },
   "questions.registered": {
    "en": "Waiting for your answer. Reply in Fleet or in this session.",
    "ko": "질문 대기 중입니다. Fleet에서 답하거나 이 창에 답해 주세요."
@@ -2859,7 +2863,7 @@
    "ko": "모델 {model} 고정"
   },
   "route.card.code_owner_profile": {
-   "en": "code owner {profile} · {reason}",
+   "en": "maker owner {profile} · {reason}",
    "ko": "제작 owner {profile} · {reason}"
   },
   "route.card.confirmation": {
