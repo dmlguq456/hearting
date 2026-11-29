@@ -158,70 +158,78 @@ class AdoptionTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
 
-    def _observer_pace(self):
-        """The interval and sleep the installed observer actually uses, from one real loop turn."""
-        import resource_run_registry as registry_api
-        registry = self.base / 'pace' / 'index.json'
-        registry.parent.mkdir()
-        row = {**registry_api.proc_identity(os.getpid()), 'run_id': 'lead-run', 'status': 'running'}
-        registry.write_text(json.dumps({'runs': {'lead-run': row}}))
-        calls, slept = [], []
-        class Stop(BaseException):
-            pass
-        def stop(seconds):
-            slept.append(seconds)
-            raise Stop
-        with mock.patch.object(registry_api, 'observe_run_if_due',
-                               side_effect=lambda *a, **kw: calls.append(kw)), \
-             self.assertRaises(Stop):
-            OBS.watch_resource(registry, 'lead-run', sleep=stop)
-        return calls[0].get('interval_seconds', 60.0), slept[0]
-
-    def _contend(self, *, observer, until=600):
-        """An older-release supervisor polls every second with its one-minute default; the observer
-        (if any) polls at its own pace, half a second of work after each sleep. Returns who read when
-        and when the metric files were read, on a virtual clock through the real `observe_experiment`."""
+    def _contend(self, *, observer_at=None, work=0.5, until=900):
+        """A supervisor polls every second with its one-minute default from t=0 and reads first; the
+        real observer loop starts at `observer_at` (if any) and spends `work` seconds after each
+        observation. Both run the real `observe_run_if_due` on a virtual clock. Returns who read
+        when, and when the metric files were read."""
         import resource_progress as progress
         import resource_metric_sources as sources
+        import resource_run_registry as registry_api
         root = Path(tempfile.mkdtemp(dir=self.base))
         (root / 'output' / 'logs').mkdir(parents=True)
         (root / 'output' / 'logs' / 'epochs.jsonl').write_text(json.dumps({'epoch': 1}) + '\n')
         (root / 'artifact').mkdir()
         registry = root / 'index.json'
-        registry.write_text('{}\n')
-        run = {'run_id': 'lead-run', 'started_at': 0, 'artifact_root': str(root / 'artifact'), 'status': 'running'}
-        reads, metric_reads, clock = [], [], [0.0]
-        read_sources = sources.read_sources
+        row = {**registry_api.proc_identity(os.getpid()), 'run_id': 'lead-run', 'status': 'running',
+               'started_at': 0, 'output_dir': str(root / 'output'), 'artifact_root': str(root / 'artifact')}
+        registry.write_text(json.dumps({'runs': {'lead-run': row}}))
+        reads, metric_reads, clock, caller = [], [], [0.0], ['supervisor']
+        next_tick = [0]
+        class Done(BaseException):
+            pass
+        observe, real_observe, read_sources = (registry_api.observe_run_if_due,
+                                               progress.observe_experiment, sources.read_sources)
+        def look(*a, **kw):
+            seen = real_observe(*a, **kw)
+            if seen.get('metric_root') is not None:
+                reads.append((caller[0], clock[0]))
+            return seen
         def counted(*a, **kw):
             metric_reads.append(clock[0])
             return read_sources(*a, **kw)
-        def look(who, now, **kw):
-            clock[0] = now
-            seen = progress.observe_experiment(run, registry, now, root=str(root / 'output'), row_key='run',
-                started_at=0, status='working', alive=True, notify_events=False, **kw)
-            if seen.get('metric_root') is not None:
-                reads.append((who, now))
+        def advance(to):  # the supervisor's one-second polls up to `to`
+            while next_tick[0] <= to:
+                if next_tick[0] > until:
+                    raise Done
+                clock[0], caller[0] = float(next_tick[0]), 'supervisor'
+                observe('lead-run', row, registry, now=clock[0])
+                next_tick[0] += 1
+            clock[0] = to
+        def observer_turn(*a, **kw):
+            caller[0] = 'observer'
+            view = observe(*a, **kw)
+            advance(clock[0] + work)
+            return view
         with mock.patch.object(progress, '_observation_state_path', return_value=root / 'state.json'), \
+             mock.patch.object(progress, 'observe_experiment', side_effect=look), \
              mock.patch.object(sources, 'read_sources', side_effect=counted):
-            next_watch = 0.5 if observer else None
-            for second in range(1, until + 1):
-                if next_watch is not None and next_watch < second:
-                    look('observer', next_watch, poll_interval_seconds=observer[0])
-                    next_watch += observer[1] + 0.5
-                look('supervisor', float(second))
+            try:
+                advance(observer_at if observer_at is not None else until + 1)
+            except Done:
+                return reads, metric_reads
+            with mock.patch.object(registry_api, 'observe_run_if_due', side_effect=observer_turn), \
+                 self.assertRaises(Done):
+                OBS.watch_resource(registry, 'lead-run', sleep=lambda seconds: advance(clock[0] + seconds),
+                                   clock=lambda: clock[0])
         return reads, metric_reads
 
-    def test_the_installed_observer_leads_the_reads_an_older_supervisor_polls_for(self):
-        interval, sleep = self._observer_pace()
-        reads, metric_reads = self._contend(observer=(interval, sleep))
-        # Every read is the installed observer's, so its rules judge and notify; none is the supervisor's.
-        self.assertEqual({who for who, _ in reads}, {'observer'})
-        self.assertGreaterEqual(len(reads), 600 // 60 + 1)
-        # And the metric files are read at each of its reads, not every other one.
-        self.assertEqual(metric_reads, [at for _, at in reads])
+    def test_the_installed_observer_takes_the_reads_within_one_lap_of_a_supervisor_that_read_first(self):
+        for observer_at in (20.5, 40.5):
+            for work in (0.5, 10):
+                with self.subTest(observer_at=observer_at, work=work):
+                    reads, metric_reads = self._contend(observer_at=observer_at, work=work)
+                    first = next(at for who, at in reads if who == 'observer')
+                    self.assertLessEqual(first, observer_at + 60)
+                    after = [read for read in reads if read[1] >= first]
+                    # From then on every read is the installed observer's, about every 50 s.
+                    self.assertEqual({who for who, _ in after}, {'observer'})
+                    self.assertGreaterEqual(len(after), (900 - first) // 60 + 1)
+                    # And the metric files are read at each of its reads, not every other one.
+                    self.assertEqual([at for at in metric_reads if at >= first], [at for _, at in after])
         # Without an observer, the supervisor still reads once a minute as before.
-        reads, metric_reads = self._contend(observer=None)
-        self.assertEqual(reads, [('supervisor', float(at)) for at in range(1, 601, 60)])
+        reads, metric_reads = self._contend()
+        self.assertEqual(reads, [('supervisor', float(at)) for at in range(0, 901, 60)])
         self.assertEqual(metric_reads, [at for _, at in reads])
 
     def test_compute_adoption_does_not_inherit_installer_project_identity(self):

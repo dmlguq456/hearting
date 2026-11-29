@@ -1480,6 +1480,36 @@ class ExperimentObservationTest(unittest.TestCase):
             if stop:  # the comparison covers a stop being told
                 self.assertIn("stagnant", {(look.get("stagnation") or {}).get("state") for look in fifty.values()})
 
+    def test_a_fifty_second_reader_still_retries_an_unconfirmed_notice_once_a_minute(self):
+        # Reads follow the observer's 50 s; re-offering a notice no session confirmed stays at 60 s.
+        import session_notice
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "artifact").mkdir()
+            registry = base / "index.json"
+            registry.write_text("{}\n")
+            run = {"run_id": "retry-run", "started_at": 0, "artifact_root": str(base / "artifact"),
+                   "status": "running", "planned_seconds": 400, "session": {"harness": "claude", "id": "owner"}}
+            offered, clock = {}, [0]
+            def notify(_harness, _session, **kw):
+                offered.setdefault(clock[0], set()).add(kw["key"])
+                return {"state": "sent-ambiguous"}
+            with mock.patch.object(progress, "_observation_state_path", return_value=base / "state.json"), \
+                 mock.patch.object(session_notice, "notify", side_effect=notify):
+                for clock[0] in range(50, 1001, 50):
+                    progress.observe_experiment(run, registry, clock[0], row_key="run", started_at=0,
+                        status="working", alive=True, poll_interval_seconds=50,
+                        progress={"completed": 1, "total": 10, "unit": "epoch",
+                                  "updated_at": clock[0], "age_s": 0})
+        seen, previous, retries = set(), None, 0
+        for at in sorted(offered):
+            if offered[at] <= seen:  # only a retry: no new notice to tell
+                retries += 1
+                self.assertGreaterEqual(at - previous, 60, at)
+            seen |= offered[at]
+            previous = at
+        self.assertGreater(retries, 3)
+
     def test_eta_total_follows_the_runs_own_step_from_any_look(self):
         step = 130 * 60
         looks = self._epoch_run(step=step, total=50, until=20 * step + 6000)

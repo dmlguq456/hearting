@@ -2091,7 +2091,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             if isinstance(run.get("observation"), dict) else {})
         incoming_source_bindings = declared_observation.get("source_bindings")
         previous_poll = previous.get("last_observer_poll_at")
-        # A caller polling faster than a minute (the installed observer) re-reads each poll.
+        # A caller polling faster than a minute (the installed observer) re-reads its sources each poll.
         read_every = min(60.0, max(1.0, float(poll_interval_seconds)))
         if (not final and isinstance(previous_poll, (int, float))
                 and not isinstance(previous_poll, bool)
@@ -2484,7 +2484,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         delivery = []
         received_events = set()
         should_deliver = (not isinstance(previous.get("last_delivery_at"), (int, float))
-                          or float(now) - float(previous.get("last_delivery_at", 0)) >= read_every
+                          or float(now) - float(previous.get("last_delivery_at", 0)) >= 60.0
                           or new_event)
         if notify_events and outbox and should_deliver:
             try:

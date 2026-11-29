@@ -134,7 +134,16 @@ def ensure_resource(registry, run_id):
 OBSERVE_SECONDS = 50.0
 
 
-def watch_resource(registry, run_id, *, sleep=time.sleep):
+def _until_next_read(view, now):
+    """Wake 50 s after the shared last read, whoever made it, less the work since; a beat
+    missed while working is still taken before a supervisor's minute."""
+    read_at = (((view or {}).get('experiment_observation') or {}).get('observation') or {}).get('at')
+    if not isinstance(read_at, (int, float)) or isinstance(read_at, bool) or now - read_at >= 60.0:
+        return OBSERVE_SECONDS
+    return min(OBSERVE_SECONDS, max(1.0, float(read_at) + OBSERVE_SECONDS - now))
+
+
+def watch_resource(registry, run_id, *, sleep=time.sleep, clock=time.time):
     registry = Path(registry)
     runner = load_tool('resource-runner')
     import resource_run_registry as RR
@@ -149,13 +158,14 @@ def watch_resource(registry, run_id, *, sleep=time.sleep):
             if liveness == 'exited' and runner.read_sentinel(row.get('sentinel')) is not None:
                 row, _ = runner.settle(registry, run_id, row)
             try:
-                RR.observe_run_if_due(run_id, row, registry, interval_seconds=OBSERVE_SECONDS)
+                view = RR.observe_run_if_due(run_id, row, registry, now=clock(),
+                                             interval_seconds=OBSERVE_SECONDS)
             except Exception:  # optional observation retries without losing terminal delivery
                 sleep(OBSERVE_SECONDS)
                 continue
             if RR.resource_never_started(row) or (liveness == 'exited' and row.get('ended_at') is not None):
                 return 0
-            sleep(OBSERVE_SECONDS)
+            sleep(_until_next_read(view, clock()))
     return 0
 
 
