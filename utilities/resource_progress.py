@@ -2099,12 +2099,19 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             if isinstance(run.get("observation"), dict) else {})
         incoming_source_bindings = declared_observation.get("source_bindings")
         previous_poll = previous.get("last_observer_poll_at")
-        if (not final and isinstance(previous_poll, (int, float))
-                and not isinstance(previous_poll, bool)
-                and float(now) - float(previous_poll) < max(1.0, float(poll_interval_seconds))
+        judged_at = (previous.get("observation") or {}).get("at")
+        fresh_poll = (isinstance(previous_poll, (int, float)) and not isinstance(previous_poll, bool)
+                      and float(now) - float(previous_poll) < max(1.0, float(poll_interval_seconds)))
+        # Within a minute of the last judgment a faster caller (the installed observer) only marks
+        # its claim, so a supervisor's minute stays unreached; judging stays once a minute.
+        claim = (isinstance(judged_at, (int, float)) and not isinstance(judged_at, bool)
+                 and float(now) - float(judged_at) < 60.0)
+        if (not final and (fresh_poll or claim)
                 and status == previous.get("public_status")
                 and not (isinstance(incoming_source_bindings, list)
                          and incoming_source_bindings)):
+            if not fresh_poll:
+                _write_observation_state(state_path, {**previous, "last_observer_poll_at": float(now)})
             cached_observation = dict(previous.get("observation") or {})
             cached_observation["checkpoint_due"] = False
             cached_observation["due_checkpoint_at"] = None
@@ -2499,7 +2506,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         received_events = set()
         should_deliver = (not isinstance(previous.get("last_delivery_at"), (int, float))
                           or float(now) - float(previous.get("last_delivery_at", 0)) >= 60.0
-                          or new_event)
+                          or new_event or final)  # a final's last look may be the observer's
         if notify_events and outbox and should_deliver:
             try:
                 from session_notice import notify, quiet_subject
