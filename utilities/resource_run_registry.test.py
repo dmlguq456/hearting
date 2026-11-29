@@ -1029,16 +1029,18 @@ class ResourceRegistryTest(unittest.TestCase):
             self.assertIsNone(public["rows"][0]["started_at"])
             self.assertEqual(public["rows"][0]["clock_scope"], "unknown")
 
+            # The no-source phrase now says what makes metrics readable, so a notice may span parts.
+            whole = lambda event: " ".join(event["texts"])
             first_notice = next(event for event in first_state["outbox"]
-                if "raw counter=finished_cells:11" in event["text"])
+                if "raw counter=finished_cells:11" in whole(event))
             resumed_notice = next(event for event in final_state["outbox"]
-                if "raw counter=finished_cells:21" in event["text"])
+                if "raw counter=finished_cells:21" in whole(event))
             self.assertNotEqual(first_notice["key"], resumed_notice["key"])
             self.assertEqual(first_notice["recipients"], resumed_notice["recipients"])
-            self.assertIn("admission=unknown", resumed_notice["text"])
-            self.assertIn("samples denied/valid=1/2", resumed_notice["text"])
-            self.assertIn("raw counter=finished_cells:21", notices[-1]["text"])
-            self.assertIn("samples denied/valid=1/2", notices[-1]["text"])
+            self.assertIn("admission=unknown", whole(resumed_notice))
+            self.assertIn("samples denied/valid=1/2", whole(resumed_notice))
+            self.assertIn("raw counter=finished_cells:21", " ".join(item["text"] for item in notices[-3:]))
+            self.assertIn("samples denied/valid=1/2", " ".join(item["text"] for item in notices[-3:]))
             self.assertEqual(notices[-1]["lineage"], resumed_notice["recipients"][0]["lineage"])
 
             mismatched_execution = {**raw_row, "execution": {"kind": "local-resource",
