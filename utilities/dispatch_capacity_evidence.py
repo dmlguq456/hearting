@@ -54,10 +54,14 @@ def _json(path):
         return {}
 
 
+_API_NAMES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+              "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+_OAUTH_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
+ENV_AUTH_NAMES = _API_NAMES + (_OAUTH_TOKEN,)  # each makes the environment, not the stored login, pick the account
+
+
 def _api_configured(env):
-    return any(env.get(k) for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-                                    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
-                                    "CLAUDE_CODE_USE_FOUNDRY"))
+    return any(env.get(k) for k in _API_NAMES)
 
 
 def _scope_parts(harness, env=None):
@@ -74,7 +78,7 @@ def _scope_parts(harness, env=None):
     runtime = Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude").expanduser().resolve()
     if _api_configured(env):
         return {}  # API/provider throttling is not subscription quota.
-    token = env.get("CLAUDE_CODE_OAUTH_TOKEN")
+    token = env.get(_OAUTH_TOKEN)
     config = runtime / ".claude.json" if env.get("CLAUDE_CONFIG_DIR") else home / ".claude.json"
     account = _json(config).get("oauthAccount") or {}
     if not isinstance(account, dict):
