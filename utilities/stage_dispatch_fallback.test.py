@@ -2966,7 +2966,13 @@ class FallbackTest(unittest.TestCase):
   base=(f"capability=autopilot-code,route_id={route['route_id']},route_node=plan,"
         "parent=owner,harness=codex,parent_harness=codex,parent_transport=headless,"
         "parent_sandbox=workspace-write,child_harness=codex,launch_authority=conductor")
+  # A Claude attempt of another route puts Claude past its small share (shipped worker affinity
+  # codex), so the codex row the refusal names is ranked first rather than the listed-first
+  # Claude, which would otherwise still be short of its share (2026-11-29 profile order).
   self.jobs.write_text(
+   f"2026-07-15T23:59:59Z\tdone\t/repo\t{self.repo}\tother-route\t"
+   "attempt_schema_version=2,registered_worker=1,route_id=rt-other-route,route_node=plan,"
+   "harness=claude,attempt_id=att-other-route-claude\n"
    f"2026-07-16T00:00:00Z\tdone\t/repo\t{self.repo}\tworker-refused\t"
    f"{base},attempt_id={attempt},note=dead-missing-result,provider_failure_kind=cyberPolicy,model={model}\n")
   result=self.run_observed_chain(path,{attempt})
@@ -3318,10 +3324,11 @@ class FallbackTest(unittest.TestCase):
                                "field_weights":{"claude":0.95,"codex":0.85,"opencode":1.0}}})
   self.assertEqual(ranked[-1],"opencode")
  def test_the_field_row_multiplies_once_and_the_receipt_prints_that_one_product(self):
-  # Equal headroom, claude 6 and codex 5 recent attempts, claude 0.95 vs codex 0.85: one product
-  # leaves claude's share a hair above codex's, so the lighter-used codex still leads; multiplying
-  # the row a second time (0.9025 vs 0.7225) would hand the lead to claude. The receipt's `w=`
-  # is the same single product.
+  # Equal headroom, claude 11 and codex 8 recent attempts, claude 0.95 vs codex 0.85: one product
+  # puts claude just past its share (10.56 of 20), so codex, still short of its share, leads;
+  # multiplying the row a second time (0.9025 vs 0.7225, claude 11.11 of 20) would leave both
+  # short and hand the lead to the listed-first claude (2026-11-29 profile order). The
+  # receipt's `w=` is the same single product.
   import dispatch_allocation_receipt as REC
   row={"claude":0.95,"codex":0.85,"opencode":1.0}
   node=self._depth_affinity_node(2)
@@ -3330,7 +3337,7 @@ class FallbackTest(unittest.TestCase):
   route["field"]="code"
   route["dispatch_allocation"]["field_weights"]=row
   with mock.patch.object(F,"_usage_states",return_value={"claude":"ok","codex":"ok","opencode":"ok"}), \
-       mock.patch.object(F,"attempt_counts",return_value={"claude":6,"codex":5,"opencode":0}), \
+       mock.patch.object(F,"attempt_counts",return_value={"claude":11,"codex":8,"opencode":0}), \
        mock.patch.object(F.CAPACITY,"capacity_scores",return_value={"claude":80,"codex":80,"opencode":80}):
    _hops,context=F.ordered_fallback_hops(route,node,self.jobs)
   self.assertEqual(context["rank"],["codex","claude"])
