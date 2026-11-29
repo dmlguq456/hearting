@@ -1530,6 +1530,28 @@ class SecurityTest(_ConfigHomeMixin, unittest.TestCase):
         os.environ["HARNESS_CAPACITY_SCORES"] = "claude:80,codex:80"
         self.assertEqual(rt.selected_providers()[0], "claude")
 
+    def test_a_dropped_cell_keeps_the_rest_of_the_policy_steering_the_titler(self):
+        """A wrong optional cell used to make the whole file unreadable here, so the
+        titler fell back to the fixed provider order and dropped every other choice.
+        The cell alone is dropped now (Fleet MODELS names it: this worker writes no
+        output of its own), and a healthy weight still steers the order."""
+        self._pin_quality_boundary_config()
+        path = os.environ["DISPATCH_DEFAULTS_CONFIG"]
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        os.environ["HARNESS_CAPACITY_SCORES"] = "claude:80,codex:80,opencode:80"
+        # The provider-order cache is keyed by the config path, not its content.
+        ttl = mock.patch.dict(os.environ, {"FLEET_PROVIDER_ORDER_TTL_SECONDS": "0"})
+        ttl.start()
+        self.addCleanup(ttl.stop)
+        self.assertEqual(rt.selected_providers()[0], "claude")
+        for extra in ("  harness_weights:\n    claude: 0.2\n",
+                      "  harness_weights:\n    claude: 0.2\n    codxe: 0.5\n  depth_affinity_weight: 1.2\n"):
+            with self.subTest(extra=extra):
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(text + extra)
+                self.assertEqual(rt.selected_providers()[0], "codex")
+
     def test_tight_primary_capacity_promotes_declared_opencode_relief(self):
         self._pin_quality_boundary_config()
         os.environ["HARNESS_CAPACITY_SCORES"] = "claude:20,codex:30,opencode:100"

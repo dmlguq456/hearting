@@ -133,6 +133,16 @@ class DispatchSettingsTest(unittest.TestCase):
                 self.assertIn("schema_version must be an integer, got " + shown, str(caught.exception))
                 self.assertEqual(self.path.read_text(), text)
 
+    def test_a_scalar_owner_order_gets_the_validator_error_not_a_type_error(self):
+        # Dispatch reads drop a wrong `owner_order`; the editor stays strict and
+        # names it instead of failing on the previous values with TypeError.
+        text = USER.replace("capabilities:\n", "  owner_order: 123\ncapabilities:\n")
+        self.write(text)
+        with self.assertRaisesRegex(settings.DispatchSettingsUsageError,
+                                    "allocation.owner_order must be a list of distinct known harnesses"):
+            settings.set_allocation({"window": 40})
+        self.assertEqual(self.path.read_text(), text)
+
     def test_invalid_values_and_unknown_keys_leave_the_file_unchanged(self):
         self.write()
         for updates in ({"usage_gate_used_percent": 101}, {"harness_weights.codex": 0.0},
