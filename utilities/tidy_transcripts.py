@@ -603,17 +603,32 @@ def _codex_compact_observation(sid: str, source: Path, anchor: dict) -> dict:
 # Normalizing rows (text) and pulling out question tool records
 # ---------------------------------------------------------------------------
 
-def _text_of_jsonl_row(data, harness: str) -> tuple[str, str]:
-    """``(role, text)`` for one Claude/Codex row, ("", "") when it carries no dialogue."""
+def _queued_texts(att) -> list:
+    """The person's words in a mid-turn ``queued_command`` attachment; none for a task notification."""
+    if not isinstance(att, dict) or att.get("type") != "queued_command":
+        return []
+    origin, prompt = att.get("origin"), att.get("prompt")
+    kind = origin.get("kind") if isinstance(origin, dict) else origin
+    parts = [b.get("text") if isinstance(b, dict) else None for b in prompt] if isinstance(prompt, list) else [prompt]
+    parts = [_rt._user_text(t) for t in parts if isinstance(t, str)]
+    return [] if "task-notification" in (att.get("commandMode"), kind) or any(
+        t.lstrip().startswith("<task-notification") for t in parts) else parts
+
+
+def _text_of_jsonl_row(data, harness: str, peer: bool = False) -> tuple[str, str]:
+    """``(role, text)`` for one Claude/Codex row, ("", "") when it carries no dialogue.  ``peer`` (the tidy
+    input only) also reads Claude's mid-turn ``queued_command`` rows."""
     if not isinstance(data, dict):
         return "", ""
     if harness == "claude":
         if data.get("isSidechain") or data.get("isMeta"):
             return "", ""
-        if data.get("type") not in ("user", "assistant"):
+        if peer and data.get("type") == "attachment":
+            texts, role = _queued_texts(data.get("attachment")), "user"
+        elif data.get("type") not in ("user", "assistant"):
             return "", ""
-        texts = _rt._claude_text(data)
-        role = data["type"]
+        else:
+            texts, role = _rt._claude_text(data), data["type"]
     else:
         texts = _rt._codex_text(data)
         payload = data.get("payload") or {}
@@ -919,7 +934,7 @@ def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chun
         except ValueError:
             continue
         chunk.rows += 1
-        role, text = _text_of_jsonl_row(data, harness)
+        role, text = _text_of_jsonl_row(data, harness, peer)
         if text:
             texts.append(_dialogue_line(role, text, peer))
         if harness == "claude":
