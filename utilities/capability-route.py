@@ -177,7 +177,7 @@ from capability_route_nodes import (  # noqa: F401
     _frameless_recipe, _load_sd160_snapshots, _no_model_node, _one_leg_frame_recipe,
     _owner_node, _profile_input_maps, _quick_frame_diversity, _quick_gate_bindings,
     one_shot_owner_default, one_shot_review_declared, one_shot_review_node, one_shot_review_nodes,
-    _code_one_shot_profile, _shared_one_shot_profile_input,
+    _quick_owner_profile, _shared_one_shot_profile_input,
     _recipe_has_frame, _resolve_owner_profile, _sd160_snapshot_path, _seal_confirmation_mode,
     _seal_profile_demands, _seal_small_work_confirmation, _seal_terminal_commit_support,
     _stamp_frame_profiles, _unit_blocks_digest, _verify_profile_contract, unit_leg_node,
@@ -765,7 +765,7 @@ def build_continuation_route(
     if pins:
         route["selection_pins"]={"contract_version":SELECTION_PIN_CONTRACT_VERSION,**pins}
     route.update(result)
-    if route.get("profile_selection_contract_version") in (1, PROFILE.CODE_ONE_SHOT_PROFILE_CONTRACT):
+    if route.get("profile_selection_contract_version") in (1, *PROFILE.SHARED_ONE_SHOT_CONTRACTS):
         retained = {node["id"] for node in route_nodes} | {"__owner__"}
         for key in ("profile_demands", "explicit_profiles"):
             route[key] = {k: v for k, v in route.get(key, {}).items() if k in retained}
@@ -1679,7 +1679,8 @@ def _compile_from_recipe(registry, recipe, capability, capability_mode, requeste
         explicit_profiles = {**{n["id"]: profile for n in nodes if not _no_model_node(n)},
                              "__owner__": profile, **(explicit_profiles or {})}
     profile_demands, explicit_profiles = _profile_input_maps(nodes, profile_demands, explicit_profiles, effective)
-    shared = _code_one_shot_profile(capability, capability_mode, effective, form)
+    # A resource-resume graph checks a finished run's results, so its owner keeps the recipe's grade.
+    shared = _quick_owner_profile(capability, capability_mode, effective, form) and not resume_recipe
     owner_demand = _shared_one_shot_profile_input(profile_demands) if shared else profile_demands.get("__owner__")
     owner_explicit = _shared_one_shot_profile_input(explicit_profiles) if shared else explicit_profiles.get("__owner__")
     owner_model_profile, owner_profile_selection = _resolve_owner_profile(
@@ -1751,7 +1752,7 @@ def _compile_from_recipe(registry, recipe, capability, capability_mode, requeste
       "schema_version":ROUTE_SCHEMA_VERSION,"capability":capability,"capability_mode":capability_mode,
       "requested_intensity":requested_intensity,"effective_intensity":effective,
       "owner_model_profile":owner_model_profile,
-      "profile_selection_contract_version":PROFILE.CODE_ONE_SHOT_PROFILE_CONTRACT if shared else 1,
+      "profile_selection_contract_version":PROFILE.QUICK_OWNER_PROFILE_CONTRACT if shared else 1,
       "persona_independence_contract_version":1,
       "profile_demands":profile_demands,"explicit_profiles":explicit_profiles,
       "owner_profile_demand":owner_demand,"owner_profile_selection":owner_profile_selection,

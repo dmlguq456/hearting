@@ -22,7 +22,23 @@ from replica_batch_contract import MAX_TOP_LEGS
 
 
 def _code_one_shot_profile(capability, mode, effective, form):
+    """Edition 2's scope, kept only to read the routes sealed under it."""
     return (capability, mode, effective, form) == ("autopilot-code", "dev", "quick", "solo")
+
+
+# A quick owner whose own artifact IS the judgment (a verdict, a root cause) keeps the recipe's
+# `balanced-deep` when nothing says the work is easy; every other quick solo owner starts at `balanced`.
+JUDGMENT_FIRST_OWNERS = frozenset({("autopilot-code", "debug"), ("autopilot-code", "audit"), ("audit", "default"),
+                                  ("route-frame", "default")})
+
+
+def _quick_owner_profile(capability, mode, effective, form):
+    """Edition 3's scope: the one place that says which quick owners start from the product default."""
+    return (effective, form) == ("quick", "solo") and (capability, mode) not in JUDGMENT_FIRST_OWNERS
+
+
+_ONE_SHOT_PROFILE_SCOPES = {PROFILE.CODE_ONE_SHOT_PROFILE_CONTRACT: _code_one_shot_profile,
+                            PROFILE.QUICK_OWNER_PROFILE_CONTRACT: _quick_owner_profile}
 
 
 def _shared_one_shot_profile_input(values):
@@ -431,12 +447,13 @@ def _verify_profile_contract(route):
             if node.get("dispatch_depth") == 2 and node.get("model_profile") == PROFILE.TOP_PROFILE:
                 raise ValueError("profile-top-needs-selection-contract:" + str(node.get("id")))
         return
-    if type(version) is not int or version not in (1, PROFILE.CODE_ONE_SHOT_PROFILE_CONTRACT):
+    if type(version) is not int or version not in (1, *PROFILE.SHARED_ONE_SHOT_CONTRACTS):
         raise ValueError("profile-selection-version-unsupported")
-    shared = version == PROFILE.CODE_ONE_SHOT_PROFILE_CONTRACT
+    shared = version in PROFILE.SHARED_ONE_SHOT_CONTRACTS
     form = ROUTE_FORM.route_form(route)
-    if shared and not _code_one_shot_profile(route.get("capability"), route.get("capability_mode"),
-                                            route.get("effective_intensity"), form):
+    # A seal is read under the scope of its own edition: an edition-2 seal on another recipe is a forgery.
+    if shared and not _ONE_SHOT_PROFILE_SCOPES[version](route.get("capability"), route.get("capability_mode"),
+                                                       route.get("effective_intensity"), form):
         raise ValueError("profile-selection-version-unsupported")
     demands, explicit = _profile_input_maps(route.get("nodes", []), route.get("profile_demands"),
                                             route.get("explicit_profiles"), route.get("effective_intensity"))

@@ -41,6 +41,11 @@ CLI_STAGE=unique_attempt_id("att-cli-stage")
 CLI_REPLAY=unique_attempt_id("att-cli-replay")
 import dispatch_runtime_support as RUNTIME_SUPPORT
 from split_module_fixture import patch_split, set_split
+# What a quick owner starts at when nothing says the work is easy or hard: `balanced`, except the
+# owners whose own artifact is the judgment (a verdict, a root cause). Written out here, not read from the compiler.
+JUDGMENT_FIRST_QUICK_OWNERS={("autopilot-code","debug"),("autopilot-code","audit"),("audit","default")}
+def quick_owner_default(capability,mode):
+ return "balanced-deep" if (capability,mode) in JUDGMENT_FIRST_QUICK_OWNERS else "balanced"
 ALL=["atomic-outcome","known-scope","no-shared-contract","no-resource-run","no-artifact-handoff","no-independent-verifier","focused-verification"]
 
 DD_CONFIG_A="""schema_version: 1
@@ -302,7 +307,7 @@ class TestRoute(unittest.TestCase):
      self.assertEqual(route["owner_dispatch_depth"],1)
      self.assertEqual(route["max_dispatch_depth"],1)
      self.assertEqual(owner["dispatch_depth"],1)
-     profile="balanced" if (recipe["capability"],mode)==("autopilot-code","dev") else "balanced-deep"
+     profile=quick_owner_default(recipe["capability"],mode)
      self.assertEqual(route["owner_model_profile"],profile)
      self.assertEqual(owner["model_profile"],profile)
      self.assertEqual(owner["execution_surface"],"registered-headless")
@@ -353,7 +358,7 @@ class TestRoute(unittest.TestCase):
      transport=None,tracking="tracked",
      tracked_gate_evidence=self.args()["tracked_gate_evidence"],
      registered_headless_evidence=self.registered_headless())
-    profile="balanced" if (recipe["capability"],mode)==("autopilot-code","dev") else "balanced-deep"
+    profile=quick_owner_default(recipe["capability"],mode)
     self.assertEqual(quick["owner_model_profile"],profile)
     self.assertEqual(
      next(n for n in quick["nodes"] if n["id"]=="one-shot")["model_profile"],
