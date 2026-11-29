@@ -189,6 +189,10 @@ const contextAlertBySession = new Map()
 const modelWindowBySession = new Map()
 const v2SessionInfo = new Map()
 const v2WorkerSessions = new Set()
+// A registered worker's session, by its title or agent (the event path and the delivery agree).
+function v2WorkerInfo(info, agent) {
+  return String(info?.title || "").startsWith("hearting-worker-") || String(agent || info?.agent || "").startsWith("hearting-")
+}
 const v2ContractSessions = new Set()
 const v2ActiveSession = new AsyncLocalStorage()
 let terminalContract = ""
@@ -1269,10 +1273,7 @@ async function setupOpenCodeV2(ctx) {
   const markSession = async (sessionID, agent) => {
     const info = await sessionInfo(sessionID)
     const title = String(info?.title || "")
-    const selectedAgent = String(agent || info?.agent || "")
-    if (title.startsWith("hearting-worker-") || selectedAgent.startsWith("hearting-")) {
-      v2WorkerSessions.add(sessionID)
-    }
+    if (v2WorkerInfo(info, agent)) v2WorkerSessions.add(sessionID)
     if (title.startsWith("hearting-worker-att-") && !info?.parentID && !info?.parent_id) {
       v2ContractSessions.add(sessionID)
     } else {
@@ -1356,8 +1357,12 @@ async function setupOpenCodeV2(ctx) {
           const controller = new AbortController()
           const timer = setTimeout(() => controller.abort(), 1000)
           try {
-            const result = await ctx.session.wait({ sessionID: sid }, { signal: controller.signal })
-            if (result?.error || controller.signal.aborted) throw new Error("native-idle-unavailable")
+            let result
+            try { result = await ctx.session.wait({ sessionID: sid }, { signal: controller.signal }) } catch (error) {
+              if (!controller.signal.aborted) throw error
+            }
+            if (controller.signal.aborted) throw new Error("native-idle-timeout")
+            if (result?.error) throw new Error("native-idle-unavailable")
           } finally { clearTimeout(timer) }
         },
         // V2 exposes the post-compaction user messages as session.context.
@@ -2048,6 +2053,12 @@ const OWED_STATES = new Set(["pending", "claimed", "sent-ambiguous"])
 // (task) session: neither changes, so its carriers stop spawning helpers for it.
 const v2ForeignSessions = new WeakMap()
 function v2ForeignSession(ctx, sid) { return !!v2ForeignSessions.get(ctx)?.has(sid) }
+function v2MarkForeign(ctx, sid) {
+  if (!v2ForeignSessions.has(ctx)) v2ForeignSessions.set(ctx, new Set())
+  v2ForeignSessions.get(ctx).add(sid)
+}
+// Instances the host tore down (a reload or an install): nothing of theirs starts a new send.
+const v2DisposedContexts = new WeakSet()
 function knownChildSession(sid) {
   return !!(sid && (sessionInfoById.get(sid)?.parentID || v2SessionInfo.get(sid)?.parentID))
 }
@@ -2290,48 +2301,67 @@ function createCompletionCarrier(ctx) {
   // this way is tried once per new message (pendingPeerDelivery still checks root, directory
   // and idle before it sends); a busy one is left to its next `session.idle`, the ordinary
   // path. The listing helper runs at the first look, then only when the folder gained a
-  // `.json` file naming this harness (every harness's messages change the folder). An attempt
-  // that ran to its end goes in peerTried; one a transient failure cut short (not PEER_ENDED)
-  // is retried each tick, without a listing, for CARRIER_ROOTS_RETRY_MS, then stops.
-  let peerFolder = null // { path, mtime, names }: the look of the last tick
-  const peerTried = new Map()
-  const peerRetry = new Map() // session -> { since, refs }
+  // `.json` file addressed to this harness (every harness's messages change the folder), and
+  // again while a cut-short list still has sessions this instance has not tried. A session
+  // is named by a key over all its pending refs: the helper leaves out the ones whose key is
+  // unchanged and the other directory's, child and worker sessions, so they do not fill its
+  // 32 places. An attempt that ran to its end goes in peerTried; one a transient failure cut
+  // short (not PEER_ENDED) is retried each tick, without a listing, for CARRIER_ROOTS_RETRY_MS.
+  let peerFolder = null // { path, mtime, names }: the look of the last tick; names null = unknown
+  let peerMore = false // the last list was cut short with something new in it: list again
+  const peerTried = new Map() // session -> key
+  const peerRetry = new Map() // session -> { since, key }
   const PEER_ENDED = new Set(["processed", "no-pending-rows", "not-root-session", "root-or-status-blocked", "not-idle:busy"])
   const opencodeBound = (name) => {
-    try { return readFileSync(path.join(peerFolder.path, name), "utf8").includes('"opencode"') } catch { return false }
+    let fd
+    try {
+      fd = openSync(path.join(peerFolder.path, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      const buffer = Buffer.alloc(65537) // the size the helper itself reads: a larger file is no message
+      const length = readSync(fd, buffer, 0, buffer.length, 0)
+      const row = length < buffer.length ? JSON.parse(buffer.toString("utf8", 0, length)) : null
+      return row?.state === "pending" && [row.to, row.bound_to].some(side => side?.harness === "opencode")
+    } catch { return false } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
   }
   async function waitingPeers() {
     const none = new Map()
-    let look = null // taken before the listing, kept only once it succeeded
+    let look = null // the folder as seen before the listing; kept only once the listing succeeded
     if (peerFolder) {
-      let mtime, names
       try {
-        mtime = statSync(peerFolder.path).mtimeMs
-        if (mtime === peerFolder.mtime) return none
-        names = readdirSync(peerFolder.path)
+        const mtime = statSync(peerFolder.path, { bigint: true }).mtimeNs
+        if (mtime === peerFolder.mtime && peerFolder.names && !peerMore) return none
+        const names = readdirSync(peerFolder.path)
+        look = { path: peerFolder.path, mtime, names: new Set(names) }
+        const before = peerFolder.names
+        if (before && !peerMore && !names.some(name => !before.has(name) && !name.startsWith(".")
+            && name.endsWith(".json") && opencodeBound(name))) { peerFolder = look; return none }
       } catch { return none }
-      const before = peerFolder.names
-      look = { ...peerFolder, mtime, names: new Set(names) }
-      if (!names.some(name => !before.has(name) && !name.startsWith(".") && name.endsWith(".json")
-          && opencodeBound(name))) { peerFolder = look; return none }
     }
-    const { code, out } = await pendingPeerSpawn(null, ["--recipients"], 3000)
+    peerMore = false
+    const skip = [...peerTried, ...[...peerRetry].map(([id, retry]) => [id, retry.key])]
+      .map(([id, key]) => `${id}:${key}`).concat([...(v2ForeignSessions.get(ctx) || [])])
+      .slice(-256).flatMap(entry => ["--skip-session", entry])
+    const { code, out } = await pendingPeerSpawn(null, ["--recipients", ...skip], 3000)
     let listed = null
     try { listed = code === 0 ? JSON.parse(out || "null") : null } catch {}
     if (typeof listed?.directory !== "string" || !listed.sessions || typeof listed.sessions !== "object") return none
-    peerFolder = look || { path: listed.directory, mtime: null, names: new Set() }
-    if (!look) try { peerFolder = { ...peerFolder, mtime: statSync(listed.directory).mtimeMs, names: new Set(readdirSync(listed.directory)) } } catch {}
+    if (look) peerFolder = look
+    else {
+      // The first list: the folder could not be looked at before it. Its names are the ones
+      // the list read only if the folder time did not move since the helper read it.
+      let names = new Set(), mtime = null, at = null
+      try { at = BigInt(listed.mtime_ns) } catch {}
+      try {
+        names = new Set(readdirSync(listed.directory))
+        mtime = statSync(listed.directory, { bigint: true }).mtimeNs
+      } catch (error) { if (error?.code !== "ENOENT") names = null }
+      peerFolder = { path: listed.directory, mtime, names: mtime === at ? names : null }
+    }
+    for (const id of Array.isArray(listed.gone) ? listed.gone : []) { peerTried.delete(id); peerRetry.delete(id) }
     const fresh = new Map()
-    for (const [id, refs] of Object.entries(listed.sessions)) {
-      if (!Array.isArray(refs)) continue
-      const tried = peerTried.get(id)
-      if (!tried || refs.some(ref => !tried.has(ref))) fresh.set(id, refs)
+    for (const [id, key] of Object.entries(listed.sessions)) {
+      if ((peerRetry.get(id) ?? { key: peerTried.get(id) }).key !== key) fresh.set(id, key)
     }
-    for (const id of [...peerTried.keys(), ...peerRetry.keys()]) {
-      if (Object.hasOwn(listed.sessions, id)) continue
-      peerTried.delete(id)
-      peerRetry.delete(id)
-    }
+    peerMore = listed.truncated === true && fresh.size > 0
     return fresh
   }
 
@@ -2340,19 +2370,21 @@ function createCompletionCarrier(ctx) {
     const todo = new Map(fresh)
     for (const [id, retry] of peerRetry) {
       if (todo.has(id)) continue
-      if (Date.now() - retry.since < CARRIER_ROOTS_RETRY_MS) todo.set(id, retry.refs)
-      else { peerRetry.delete(id); peerTried.set(id, new Set(retry.refs)) }
+      if (Date.now() - retry.since < CARRIER_ROOTS_RETRY_MS) todo.set(id, retry.key)
+      else { peerRetry.delete(id); peerTried.set(id, retry.key) }
     }
-    for (const [id, refs] of todo) {
+    for (const [id, key] of todo) {
+      if (v2DisposedContexts.has(ctx)) return
       let result = "skipped"
-      if (!idlePeers.includes(id) && !v2ForeignSession(ctx, id) && !knownChildSession(id)
+      if (v2WorkerSessions.has(id) || knownChildSession(id)) v2MarkForeign(ctx, id)
+      else if (!idlePeers.includes(id) && !v2ForeignSession(ctx, id)
           && !["busy", "retry", "blocked", "working"].includes(status.get(id))) {
         result = await pendingPeerDelivery(ctx, id).catch(() => "delivery-error")
       }
       if (result === "skipped" || PEER_ENDED.has(result)) {
         peerRetry.delete(id)
-        peerTried.set(id, new Set(refs))
-      } else peerRetry.set(id, { since: fresh.has(id) ? Date.now() : peerRetry.get(id)?.since ?? Date.now(), refs })
+        peerTried.set(id, key)
+      } else peerRetry.set(id, { since: fresh.has(id) ? Date.now() : peerRetry.get(id)?.since ?? Date.now(), key })
     }
   }
 
@@ -2726,7 +2758,7 @@ function createCompletionCarrier(ctx) {
       await watchWake(sid)
     },
     forget(sid) { sessions.delete(sid); status.delete(sid); forgetDeferred(sid, [...deferredIds(sid)]) },
-    dispose(silent = false) { if (!silent) log("dispose", "", "context-disposed", { sessions: [...sessions] }); if (timer) clearInterval(timer); timer = null; sessions.clear() },
+    dispose(silent = false) { v2DisposedContexts.add(ctx); if (!silent) log("dispose", "", "context-disposed", { sessions: [...sessions] }); if (timer) clearInterval(timer); timer = null; sessions.clear() },
   }
 }
 
@@ -2957,13 +2989,18 @@ function peerToolContextAsync(sid, timeoutMs = 2500, drainMs = 1000) {
   })
 }
 
-function pendingPeerProcessIdentity() {
+function pendingPeerProcessStart(pid) {
   try {
-    const stat = readFileSync("/proc/self/stat", "utf8")
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
     const split = stat.lastIndexOf(") ")
     const start = stat.slice(split + 2).trim().split(/\s+/)[19]
-    return split >= 0 && /^\d+$/.test(start) ? { pid: process.pid, start } : null
+    return split >= 0 && /^\d+$/.test(start) ? start : null
   } catch { return null }
+}
+
+function pendingPeerProcessIdentity() {
+  const start = pendingPeerProcessStart("self")
+  return start ? { pid: process.pid, start } : null
 }
 
 function reconnectPeerObligations() {
@@ -3092,6 +3129,18 @@ function pendingPeerIsNativeRoot(info, sid, origin) {
   if (typeof info.directory !== "string" || typeof info.slug !== "string"
       || typeof info.title !== "string" || typeof info.version !== "string") return false
   try { return realpathSync(info.directory) === origin.directory } catch { return false }
+}
+
+// "root" here, "other" when the session itself says it is a child or lives in another directory,
+// "unknown" when the read gave no complete answer (a transient failure, never a verdict).
+function pendingPeerNativeRootState(info, sid, origin) {
+  if (pendingPeerIsNativeRoot(info, sid, origin)) return "root"
+  if (info?.id !== sid) return "unknown"
+  if (info.parentID) return "other"
+  try {
+    const directory = info.location?.directory ?? info.directory
+    return typeof directory === "string" && realpathSync(directory) !== origin.directory ? "other" : "unknown"
+  } catch { return "unknown" }
 }
 
 function pendingPeerNativeStatusType(statuses, sid) {
@@ -3448,8 +3497,11 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     pendingPeerTrace(ctx, sid, "guard", "locally-blocked", { local_status: local, host: "v2" })
     return "root-or-status-blocked"
   }
+  // A registered worker is never a recipient, wherever the plugin learned of it.
+  if (v2WorkerSessions.has(sid)) { v2MarkForeign(ctx, sid); return "not-root-session" }
+  if (v2DisposedContexts.has(ctx)) return "disposed"
   const origin = carrierOrigin(ctx)
-  if (!origin) return "root-or-status-blocked"
+  if (!origin) return "origin-unavailable"
   pendingPeerBusy.add(sid)
   let timer
   const bounded = async (call, timeoutMs = 1000) => {
@@ -3474,25 +3526,31 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     // reaches the helper. A definite other-directory or child answer is kept.
     let info = null
     try { info = pendingPeerSdkData(await bounded(client.get({ path: { id: sid } }))) } catch {}
-    if (!pendingPeerIsNativeRoot(info, sid, origin)) {
-      if (info && typeof info === "object" && info.id === sid) {
-        if (!v2ForeignSessions.has(ctx)) v2ForeignSessions.set(ctx, new Set())
-        v2ForeignSessions.get(ctx).add(sid)
-      }
-      pendingPeerTrace(ctx, sid, "native-root", "rejected", { host: "v2" })
+    const rootState = info?.id === sid && v2WorkerInfo(info) ? "worker" : pendingPeerNativeRootState(info, sid, origin)
+    if (rootState !== "root") {
+      // Only the session's own answer excludes it; a read that gave none is tried again.
+      if (rootState === "unknown") return "root-unconfirmed"
+      v2MarkForeign(ctx, sid)
+      pendingPeerTrace(ctx, sid, "native-root", "rejected", { host: "v2", reason: rootState })
       return "not-root-session"
     }
     const rows = await pendingPeerCommandAsync(sid)
     if (!Array.isArray(rows)) { pendingPeerTrace(ctx, sid, "pending", "pending-read-unavailable"); return "pending-read-unavailable" }
     if (!rows.length) return "no-pending-rows"
     pendingPeerTrace(ctx, sid, "pending", "rows-found", { row_count: rows.length, host: "v2" })
-    try { await bounded(client.wait({ sessionID: sid }), 1500) } catch {
-      pendingPeerTrace(ctx, sid, "native-status", "not-idle", { host: "v2" })
-      return "not-idle:busy"
+    try { await bounded(client.wait({ sessionID: sid }), 1500) } catch (error) {
+      // A wait that ran out its time says busy; one that failed says nothing about the session.
+      const timeout = /timeout$/.test(String(error?.message || ""))
+      pendingPeerTrace(ctx, sid, "native-status", timeout ? "not-idle" : "wait-unavailable", { host: "v2" })
+      return timeout ? "not-idle:busy" : "wait-unavailable"
     }
     let messages = await history()
     if (!messages) { pendingPeerTrace(ctx, sid, "native-history", "unavailable", { host: "v2" }); return "history-unavailable" }
-    let sent = false
+    let sent = false, released = false
+    // What the idle wait and the history read left unseen: a turn or form that began meanwhile,
+    // or an instance the host tore down, ends the attempt before any claim is taken.
+    const changed = () => v2DisposedContexts.has(ctx)
+      || ["blocked", "working", "busy", "retry"].includes(pendingPeerStatus.get(sid))
     for (const row of rows.slice(0, 5)) {
       if (!row || typeof row.ref !== "string" || !row.ref || typeof row.text !== "string") continue
       const matches = exact(messages, row)
@@ -3511,6 +3569,10 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       }
       // One send per pass: the prompt starts a native turn, so the session is busy afterwards.
       if (sent || row.state !== "pending") continue
+      if (changed()) return v2DisposedContexts.has(ctx) ? "disposed" : "root-or-status-blocked"
+      // Another live process holds this row's claim (the session shell, another instance): it
+      // ends the claim itself (sent, released or exited), so no reservation is tried meanwhile.
+      if (row.rpc_claim?.pid > 1 && pendingPeerProcessStart(row.rpc_claim.pid) === String(row.rpc_claim.start)) return "claim-held"
       const identity = pendingPeerProcessIdentity()
       if (!identity) return "claim-unavailable"
       const reserved = pendingPeerCommand(sid, ["--reserve", row.ref,
@@ -3520,7 +3582,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
         "--claim-token", reserved.rpc_claim?.token || "",
         "--claim-pid", String(identity.pid), "--claim-start", identity.start])
       if (reserved.ref !== row.ref || reserved.state !== "pending" || reserved.text !== row.text
-          || !pendingPeerRoot(ctx, sid) || carrierOrigin(ctx) !== origin) {
+          || !pendingPeerRoot(ctx, sid) || carrierOrigin(ctx) !== origin || changed()) {
         releaseReservation(); return "claim-mismatch"
       }
       const claimed = pendingPeerCommand(sid, ["--begin-write", row.ref,
@@ -3528,7 +3590,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
         "--claim-pid", String(identity.pid), "--claim-start", identity.start])
       if (!claimed || claimed.ref !== row.ref || claimed.state !== "unverified"
           || claimed.rpc_claim?.token !== reserved.rpc_claim?.token) {
-        releaseReservation(); continue
+        releaseReservation(); released = true; continue
       }
       sent = true
       let accepted = false
@@ -3552,7 +3614,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
         refs: [row.ref], prompt_accepted: accepted, match_count: saved.length, host: "v2",
       })
     }
-    return "processed"
+    return released && !sent ? "write-not-started" : "processed"
   } catch (error) {
     pendingPeerTrace(ctx, sid, "delivery", "delivery-error", {
       error_name: typeof error?.name === "string" ? error.name : null, host: "v2",

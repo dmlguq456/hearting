@@ -2354,28 +2354,31 @@ const extract = (start, end) => {
   return source.slice(a, b)
 }
 const setup = new Function('ctx', 'path', 'readdirSync', 'readFileSync', 'realpathSync', 'createHash',
-  'setInterval', 'isWorkerSession', 'pendingPeerDelivery', 'pendingPeerSpawn', 'statSync', `
+  'setInterval', 'isWorkerSession', 'pendingPeerDelivery', 'pendingPeerSpawn', 'statSync', 'openSync', 'readSync', 'closeSync', `
+   const constants = {O_RDONLY: 0, O_NOFOLLOW: 0, O_NONBLOCK: 0}, v2WorkerSessions = new Set()
    const sessionInfoById = new Map(), v2SessionInfo = new Map();
    const carrierCommand = async () => null, baseDir = () => ctx.directory;
    ${extract('const CARRIER_ENV =', '// One bounded sweep step')}
    ${extract('function createCompletionCarrier(ctx)', '// Session card / tidy notice')}
-   return {carrier: createCompletionCarrier(ctx),
+   return {carrier: createCompletionCarrier(ctx), workers: v2WorkerSessions,
      foreign: id => { if (!v2ForeignSessions.has(ctx)) v2ForeignSessions.set(ctx, new Set()); v2ForeignSessions.get(ctx).add(id) },
      child: id => v2SessionInfo.set(id, {parentID: 'P'})}`)
 
 const folder = {mtime: 100, files: new Map()}
-const addFile = (name, harness = 'opencode') => { folder.files.set(name, JSON.stringify({state: 'pending', to: {harness}})); folder.mtime++ }
+const reads = {readdir: 0, body: 0}
+const addFile = (name, to = 'opencode', from = 'codex') => { folder.files.set(name, JSON.stringify({state: 'pending', from: {harness: from}, to: {harness: to}})); folder.mtime++ }
 const inFolder = dir => dir === '/fx/pending'
 const outcome = {W: 'not-idle:busy', F: 'not-root-session'}
 const tried = []
-let listing = {}, spawns = 0, now = 1000, failList = false
+let listing = {}, spawns = 0, now = 1000, failList = false, cut = false, listArgs = [], duringList = null, folderAtList = null, holdList = null
 Date.now = () => now
+const keyOf = refs => refs.join(',')
 const make = nativeHost => {
   let tick = null
   const api = setup({directory: '/fx', nativeHost, client: {session: {promptAsync: async () => ({})},
       app: {log: async () => {}}}}, path,
-    dir => inFolder(dir) ? [...folder.files.keys()] : fs.readdirSync(dir),
-    (file, ...rest) => file.startsWith('/fx/pending/') ? folder.files.get(path.basename(file)) : fs.readFileSync(file, ...rest),
+    dir => { if (inFolder(dir)) { reads.readdir++; return [...folder.files.keys()] } return fs.readdirSync(dir) },
+    (file, ...rest) => fs.readFileSync(file, ...rest),
     fs.realpathSync, createHash,
     fn => { tick = fn; return {unref() {}} }, () => false,
     // The real delivery marks another directory's session from its native root check.
@@ -2385,12 +2388,28 @@ const make = nativeHost => {
       const value = Array.isArray(outcome[id]) ? (outcome[id].length > 1 ? outcome[id].shift() : outcome[id][0]) : outcome[id]
       return value || 'processed'
     },
+    // The helper's answer: the sessions whose key is not skipped, as `peer-message.py pending --recipients`.
     async (sid, options) => {
-      assert.equal(sid, null); assert.deepEqual(options, ['--recipients']); spawns++
+      assert.equal(sid, null); assert.equal(options[0], '--recipients'); spawns++
       if (failList) return {code: 1, out: ''}
-      return {code: 0, out: JSON.stringify({directory: '/fx/pending', sessions: listing})}
+      const known = new Map()
+      for (let i = 1; i < options.length; i += 2) {
+        assert.equal(options[i], '--skip-session')
+        const [id, key = ''] = options[i + 1].split(/:(.*)/s)
+        known.set(id, key)
+      }
+      listArgs = [...known]
+      const at = String(folder.mtime)
+      if (duringList) { duringList(); duringList = null }
+      if (holdList) { const held = holdList; holdList = null; await held }
+      return {code: 0, out: JSON.stringify({directory: '/fx/pending', mtime_ns: folderAtList === null ? at : folderAtList, truncated: cut,
+        sessions: Object.fromEntries(Object.entries(listing).filter(([id, refs]) => !known.has(id) || (known.get(id) && known.get(id) !== keyOf(refs))).map(([id, refs]) => [id, keyOf(refs)])),
+        gone: [...known].filter(([id, key]) => key && !(id in listing)).map(([id]) => id)})}
     },
-    file => { assert(inFolder(file)); return {mtimeMs: folder.mtime} })
+    (file, options) => { assert(inFolder(file)); assert.equal(options.bigint, true); return {mtimeNs: BigInt(folder.mtime)} },
+    file => path.basename(file),
+    (name, buffer) => buffer.write(folder.files.get(name) ?? '', 0, 'utf8') + (reads.body++, 0),
+    () => {})
   return {api, tick: () => tick}
 }
 const drain = async () => { for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve)) }
@@ -2406,13 +2425,19 @@ await run()
 assert.deepEqual(tried, ['B'])
 assert.equal(spawns, 1)
 // After it the folder names are the baseline: an unchanged folder, a changed time with no new
-// name, a new message of another harness, and only lock or hidden files each spawn nothing.
+// name, a new message of another harness (also one only the sender of which is OpenCode), and
+// only lock or hidden files each spawn nothing.
 await run(4)
 folder.mtime++; await run()
 addFile('m1.json', 'codex'); await run()
+addFile('m1b.json', 'codex', 'opencode'); await run()
 folder.files.set('.lock-m1', 'opencode'); folder.files.set('.m2.json', JSON.stringify({to: {harness: 'opencode'}})); folder.mtime++; await run()
-assert.equal(spawns, 1, 'a folder change without a new OpenCode message spawned the listing helper')
+assert.equal(spawns, 1, 'a folder change without a new message to OpenCode spawned the listing helper')
 assert.deepEqual(tried, ['B'])
+// An unchanged folder time reads no names and no file at all.
+const readsBefore = {...reads}
+await run(5)
+assert.deepEqual(reads, readsBefore, 'a folder time that did not move still read the folder')
 // A busy session is tried once however often the folder changes, and again for a new message.
 listing = {B: ['b1'], W: ['w1']}
 addFile('m3.json'); await run()
@@ -2423,18 +2448,24 @@ assert.equal(count('W'), 1)
 assert.equal(count('B'), 1)
 listing = {B: ['b1'], W: ['w2', 'w1']}; addFile('m4.json'); await run()
 assert.equal(spawns, 3)
+assert(listArgs.some(([id, key]) => id === 'B' && key === 'b1') && listArgs.some(([id, key]) => id === 'W' && key === 'w1'), 'tried sessions were not named with their keys')
 assert.equal(count('W'), 2)
 // A session whose status says it is working is left to its own idle event.
 api.carrier.status('K', 'working'); listing = {K: ['k1']}; addFile('m5.json'); await run()
 assert.equal(count('K'), 0)
-// Another directory's session is asked once; a child session never.
-api.child('C'); listing = {F: ['f1'], C: ['c1']}; addFile('m6.json'); await run()
-listing = {F: ['f2', 'f1'], C: ['c2', 'c1']}; addFile('m7.json'); await run()
+// Another directory's session is asked once; a child and a worker session never, and none of
+// them is asked for again by the helper (the list leaves them out).
+api.child('C'); api.workers.add('R'); listing = {F: ['f1'], C: ['c1'], R: ['r1']}; addFile('m6.json'); await run()
+listing = {F: ['f2', 'f1'], C: ['c2', 'c1'], R: ['r2']}; addFile('m7.json'); await run()
 assert.equal(count('F'), 1)
 assert.equal(count('C'), 0)
+assert.equal(count('R'), 0)
+const foreignArgs = listArgs.filter(([, key]) => key === '').map(([id]) => id).sort()
+assert.deepEqual(foreignArgs, ['C', 'F', 'R'], 'the helper was not told the confirmed exclusions')
 // A transient failure is tried again on the next tick with no listing; a finished attempt never.
-const transient = ['native-api-unavailable', 'pending-read-unavailable', 'history-unavailable',
-  'claim-unavailable', 'claim-mismatch', 'delivery-error', 'inactive-session']
+const transient = ['native-api-unavailable', 'pending-read-unavailable', 'history-unavailable', 'claim-unavailable',
+  'claim-mismatch', 'delivery-error', 'inactive-session', 'root-unconfirmed', 'wait-unavailable', 'origin-unavailable',
+  'claim-held', 'write-not-started', 'disposed']
 const finished = ['processed', 'no-pending-rows', 'not-root-session', 'root-or-status-blocked', 'not-idle:busy']
 listing = {}
 for (const value of transient) { outcome[`t-${value}`] = [value, 'processed']; listing[`t-${value}`] = ['r1'] }
@@ -2452,14 +2483,70 @@ assert(limited >= 12 && limited <= 14, `retry count ${limited}`)
 await run(3); assert.equal(count('L'), limited)
 listing = {L: ['l2', 'l1']}; addFile('m10.json'); await run()
 assert.equal(count('L'), limited + 1)
+// Other sessions' new messages neither renew a retry's sixty seconds nor drop it.
+outcome.M = ['delivery-error']; listing = {M: ['m1']}; addFile('m11.json'); await run()
+for (let i = 0; i < 18; i++) { listing = {M: ['m1'], [`O${i}`]: ['o']}; addFile(`o${i}.json`); await run() }
+assert(count('M') >= 12 && count('M') <= 14, `a target's retry was renewed by other sessions: ${count('M')}`)
+// A new message to the target (a ref older than the others too) is a new key and starts again.
+const stopped = count('M')
+listing = {M: ['m0', 'm1']}; addFile('m12.json'); await run()
+assert.equal(count('M'), stopped + 1)
+// A retry in progress is not dropped by a list it is not in, even a cut-short one.
+outcome.P = ['history-unavailable', 'history-unavailable', 'processed']; listing = {P: ['p1']}; addFile('m13.json'); await run()
+listing = {P: ['p1'], Q1: ['q'], Q2: ['q']}; cut = true; addFile('m14.json'); await run()
+cut = false; await run()
+assert(count('P') >= 3, 'a list that left the retrying session out dropped its retry')
+// A retry the helper reports gone (no pending row left in the whole folder) stops.
+outcome.G = ['delivery-error']; listing = {G: ['g1']}; addFile('m15.json'); await run()
+const gone = count('G'); listing = {}; addFile('m16.json'); await run(3)
+assert.equal(count('G'), gone, 'a session with no pending row left was still retried')
+// A list cut short with something new in it is followed by another, with no new message.
+listing = {X1: ['x'], X2: ['x']}; cut = true; addFile('m17.json'); await run()
+const cutSpawns = spawns
+listing = {X1: ['x'], X2: ['x'], X3: ['x']}; await run()
+assert.equal(spawns, cutSpawns + 1, 'a cut-short list was not continued')
+assert.equal(count('X3'), 1)
+cut = false; await run(2)
+assert.equal(spawns, cutSpawns + 2, 'a list that was no longer cut short was repeated')
 // A listing that failed is asked again next tick: the new message is not marked as seen.
-failList = true; listing = {Z: ['z1']}; addFile('m11.json'); await run()
+failList = true; listing = {Z: ['z1']}; addFile('m18.json'); await run()
 const asked = spawns
 failList = false; await run()
 assert.equal(spawns, asked + 1)
 assert.equal(count('Z'), 1)
-api.carrier.dispose(true)
-console.log(JSON.stringify({tried, spawns}))
+// A message posted while a list runs: the folder time moved since the helper read it, so the
+// names read afterwards are not its names, and the next tick lists again with no new message.
+const mark = spawns
+listing = {Y1: ['y']}; duringList = () => { addFile('late.json') }; addFile('m19.json'); await run()
+assert.equal(spawns, mark + 1)
+listing = {Y1: ['y'], Y2: ['y']}
+await run()
+assert.equal(spawns, mark + 2, 'the first list did not stand for a folder that changed while it ran')
+assert.equal(count('Y2'), 1)
+await run(3); assert.equal(spawns, mark + 2)
+// The same for an instance's very first list, which has no look from before it: a message
+// posted while it runs is found by the next tick, and a stable folder lists once.
+{
+  const second = make('v2')
+  const next = async () => { now += 5000; second.tick()(); await drain() }
+  listing = {}; addFile('first-a.json'); duringList = () => { addFile('first-late.json') }
+  const base = spawns
+  await next()
+  assert.equal(spawns, base + 1)
+  listing = {Y3: ['y']}
+  await next()
+  assert.equal(spawns, base + 2, 'the first list did not stand for a folder that changed while it ran')
+  assert.equal(count('Y3'), 1)
+  await next(); await next(); assert.equal(spawns, base + 2, 'a stable folder listed again')
+  second.api.carrier.dispose(true)
+}
+// An instance disposed while its list runs tries nothing when the list returns.
+listing = {D1: ['d']}; addFile('m20.json')
+let release; holdList = new Promise(resolve => { release = resolve })
+await run()
+api.carrier.dispose(true); release(); await drain()
+assert.equal(count('D1'), 0, 'a disposed instance tried a session')
+console.log(JSON.stringify({tried: tried.length, spawns}))
 """
         result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT, env=dict(
             BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js")),
@@ -2548,6 +2635,441 @@ console.log(JSON.stringify({ sent: sent.length }))
         sent, row = self.run_two_instances(claimed_elsewhere=True)
         self.assertEqual(sent, 0)
         self.assertEqual(row["state"], "pending")
+
+
+SCENARIO_HELPER = r"""
+import importlib.util, json, sys
+from pathlib import Path
+root = Path(sys.argv[1]); sys.path.insert(0, str(root / "utilities"))
+spec = importlib.util.spec_from_file_location("peer_fixture", root / "utilities/peer-message.py")
+peer = importlib.util.module_from_spec(spec); spec.loader.exec_module(peer)
+cmd, args = sys.argv[2], sys.argv[3:]
+recipient = lambda sid: {"harness": "opencode", "session_id": sid}
+if cmd == "post":
+    refs = []
+    for sid, text, created in json.loads(args[0]):
+        _text, ref = peer.prepare_peer_message(text, {"harness": "codex", "session_id": "sender"}, recipient(sid), defer=True)
+        if created:
+            peer._save_pending(dict(peer._read_pending(ref), created=created))
+        refs.append(ref)
+    print(json.dumps(refs))
+elif cmd == "row":
+    print(json.dumps(peer._read_pending(args[0])))
+elif cmd == "hold":
+    from dispatch_contract import process_start_ticks
+    ref, sid, pid = args
+    print(json.dumps(bool(peer.reserve_pending_herdr(ref, recipient(sid), claimant={
+        "pid": int(pid), "start": process_start_ticks(int(pid))}))))
+elif cmd == "release":
+    print(json.dumps(bool(peer.release_pending_herdr_claim(peer._read_pending(args[0])))))
+elif cmd == "finish":
+    row = peer._read_pending(args[0])
+    peer._save_pending(dict(row, state="queued", rpc_claim=None, receipt="fixture-completed", actual_message_id="msg_other"))
+"""
+
+# `python3` on the plugin's PATH: logs each call, and fails or holds the one the case names.
+SCENARIO_SHIM = r"""#!/bin/sh
+echo "$*" >> "$SHIM_LOG"
+case " $* " in
+  *" --begin-write "*) if [ -e "$FAIL_BEGIN" ]; then rm -f "$FAIL_BEGIN"; exit 1; fi ;;
+  *" --recipients "*)
+    if [ -e "$HOLD_LIST" ] && [ ! -e "$HELD_ONCE" ]; then
+      : > "$HELD_ONCE"; out=$("$REAL_PYTHON" "$@")
+      while [ -e "$HOLD_LIST" ]; do sleep 0.05; done
+      printf '%s' "$out"; exit 0
+    fi ;;
+  *" --reserve "*|*" --queued "*|*" --received "*|*" --release-reservation "*) ;;
+  *" pending "*) if [ -e "$FAIL_READ" ]; then rm -f "$FAIL_READ"; exit 1; fi ;;
+esac
+exec "$REAL_PYTHON" "$@"
+"""
+
+SCENARIO_PRELUDE = r"""
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
+const env = process.env
+const ticks = []
+globalThis.setInterval = fn => { ticks.push(fn); return { unref() {} } }
+const realNow = Date.now.bind(Date), clock = { off: 0 }
+Date.now = () => realNow() + clock.off
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const helper = (...args) => execFileSync(env.REAL_PYTHON, [env.HELPER, env.AGENT_HOME, ...args], { encoding: 'utf8', env }).trim()
+const post = (...specs) => JSON.parse(helper('post', JSON.stringify(specs.map(([sid, text, created]) => [sid, text || 'fixture', created || null]))))
+const rowOf = ref => JSON.parse(helper('row', ref))
+const log = () => fs.existsSync(env.SHIM_LOG) ? fs.readFileSync(env.SHIM_LOG, 'utf8').split('\n').filter(Boolean) : []
+const calls = needle => log().filter(line => line.includes('peer-message.py') && line.includes(needle)).length
+const flag = name => { fs.writeFileSync(env[name], ''); return () => fs.rmSync(env[name], { force: true }) }
+const makeWorld = (directory = process.cwd()) => {
+  const w = { directory, info: {}, getCalls: {}, waitCalls: {}, prompts: [], sent: {}, hooks: {} }
+  w.get = async sid => {
+    w.getCalls[sid] = (w.getCalls[sid] || 0) + 1
+    if (w.hooks.get) await w.hooks.get(sid)
+    const info = typeof w.info[sid] === 'function' ? w.info[sid](w.getCalls[sid]) : w.info[sid]
+    return info ?? { id: sid, projectID: 'p', title: 'Session', time: { created: 1, updated: 1 }, location: { directory: w.directory } }
+  }
+  w.wait = async sid => { w.waitCalls[sid] = (w.waitCalls[sid] || 0) + 1; if (w.hooks.wait) await w.hooks.wait(sid) }
+  w.context = async sid => { if (w.hooks.context) await w.hooks.context(sid); return w.sent[sid] || [] }
+  w.prompt = async (sid, text) => {
+    if (w.hooks.prompt) await w.hooks.prompt(sid)
+    w.prompts.push([sid, text])
+    ;(w.sent[sid] ||= []).push({ type: 'user', id: 'msg_' + w.prompts.length, text, time: { created: Date.now() } })
+  }
+  return w
+}
+const start = async (w, tag = 'a') => {
+  const mod = (await import(pathToFileURL(env.PLUGIN_PATH).href + '?' + tag)).default
+  const queue = [], waiting = []
+  const emit = event => { queue.push(event); waiting.splice(0).forEach(go => go()) }
+  const noop = { hook: async () => {} }
+  const ctx = { location: { directory: w.directory }, tool: noop, shell: noop, permission: noop,
+    session: { hook: async () => {}, get: ({ sessionID }) => w.get(sessionID), wait: ({ sessionID }) => w.wait(sessionID),
+      context: ({ sessionID }) => w.context(sessionID), prompt: ({ sessionID, text }) => w.prompt(sessionID, text) },
+    event: { subscribe: async function* ({ signal }) {
+      while (!signal.aborted) {
+        if (queue.length) { yield queue.shift(); continue }
+        await new Promise(resolve => { waiting.push(resolve); signal.addEventListener('abort', resolve, { once: true }) })
+      } } } }
+  const before = ticks.length
+  const cleanup = await mod.setup(ctx)
+  assert.equal(ticks.length, before + 1, 'the instance arms one timer at start')
+  const tick = ticks[before]
+  return { emit, cleanup, tick: () => tick() }
+}
+const quiet = async (...worlds) => {
+  let last = '', still = 0
+  for (let i = 0; i < 100 && still < 3; i++) {
+    await sleep(300)
+    const now = JSON.stringify([log().length, worlds.map(w => [w.prompts.length, w.getCalls, w.waitCalls])])
+    still = now === last ? still + 1 : 0; last = now
+  }
+}
+const step = async (instance, ...worlds) => { instance.tick(); await sleep(50); await quiet(...worlds) }
+const until = async (check, what) => { for (let i = 0; i < 200; i++) { if (check()) return; await sleep(50) } assert.fail('timed out: ' + what) }
+const done = out => console.log(JSON.stringify(out))
+"""
+
+
+class ResumedV2DeliveryTest(unittest.TestCase):
+    """The real plugin (`setup`) with the real `peer-message.py`, as an install restarted it:
+    each case is one order of events the review of PR 2006 found to send wrongly or to stall."""
+
+    def run_scenario(self, body, *, timeout=150):
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required for the native plugin harness")
+        with ExitStack() as stack:
+            root = Path(fixture_tempdir(stack))
+            (root / "harness" / "dispatch").mkdir(parents=True)
+            (root / "harness" / "dispatch" / "jobs.log").touch()
+            (root / "bin").mkdir()
+            (root / "bin" / "python3").write_text(SCENARIO_SHIM)
+            (root / "bin" / "python3").chmod(0o755)
+            (root / "helper.py").write_text(SCENARIO_HELPER)
+            env = {**BASE_ENV, "HOME": str(root / "home"), "XDG_STATE_HOME": str(root / "state"),
+                   "XDG_CONFIG_HOME": str(root / "config"), "XDG_DATA_HOME": str(root / "data"),
+                   "XDG_CACHE_HOME": str(root / "cache"), "AGENT_PEER_LEDGER_ROOT": str(root / "peer"),
+                   "HARNESS_STATE_ROOT": str(root / "harness"),
+                   "AGENT_DISPATCH_JOBS": str(root / "harness" / "dispatch" / "jobs.log"),
+                   "AGENT_RUNTIME_ROOT": str(root / "runtime"), "AGENT_HOME": str(ROOT),
+                   "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}", "REAL_PYTHON": sys.executable,
+                   "HELPER": str(root / "helper.py"), "SHIM_LOG": str(root / "shim.log"),
+                   "FAIL_BEGIN": str(root / "fail-begin"), "HOLD_LIST": str(root / "hold-list"),
+                   "HELD_ONCE": str(root / "held-once"), "FAIL_READ": str(root / "fail-read"),
+                   "PLUGIN_PATH": str(ROOT / "adapters/opencode/plugins/hearting-guards.js"),
+                   "PYTHONDONTWRITEBYTECODE": "1"}
+            (root / "scenario.mjs").write_text(SCENARIO_PRELUDE + body)
+            run = subprocess.run([node, str(root / "scenario.mjs")], cwd=root, env=env,
+                                 text=True, capture_output=True, timeout=timeout)
+            self.assertEqual(run.returncode, 0, run.stdout[-3000:] + run.stderr[-3000:])
+            return json.loads(run.stdout.strip().splitlines()[-1])
+
+    def test_a_turn_that_starts_or_asks_after_the_idle_wait_is_not_sent_to(self):
+        # The wait said idle; before the history answers the user starts a turn, or the
+        # session opens a form: nothing may reserve or send (PRD R12). The control is sent.
+        out = self.run_scenario(r"""
+const w = makeWorld()
+const [busy, asking, free] = post(['ses_afterwaitbusy'], ['ses_afterwaitform'], ['ses_afterwaitfree'])
+const gates = {}                                          // each wait is held until its event was seen
+w.hooks.wait = sid => sid === 'ses_afterwaitfree' ? undefined : new Promise(resolve => { gates[sid] = resolve })
+const events = { ses_afterwaitbusy: sid => ({ type: 'session.execution.started', data: { sessionID: sid } }),
+  ses_afterwaitform: sid => ({ type: 'form.created', data: { sessionID: sid, form: { id: 'form_1' } } }) }
+const a = await start(w)
+a.tick()
+for (let n = 0; n < 2; n++) {
+  await until(() => Object.keys(gates).length > n, 'a held wait')
+  const sid = Object.keys(gates)[n]
+  a.emit(events[sid](sid)); await sleep(500)
+  gates[sid]()
+}
+await quiet(w)
+done({ prompts: w.prompts.map(p => p[0]).sort(), reserves: calls('--reserve'), rows: [busy, asking, free].map(r => rowOf(r).state),
+  claims: [busy, asking].map(r => rowOf(r).rpc_claim) })
+await a.cleanup()
+""")
+        self.assertEqual(out["prompts"], ["ses_afterwaitfree"], out)
+        self.assertEqual(out["rows"][:2], ["pending", "pending"], out)
+        self.assertEqual(out["claims"], [None, None], out)
+
+    def test_an_instance_disposed_while_listing_or_waiting_starts_nothing(self):
+        out = self.run_scenario(r"""
+const [sid] = ['ses_disposedlisting']
+const [ref] = post([sid])
+const wa = makeWorld(), wb = makeWorld()
+const release = flag('HOLD_LIST')                       // the listing helper holds its answer
+const a = await start(wa, 'old')
+a.tick()
+await until(() => calls('--recipients') === 1, 'the old listing')
+await a.cleanup()                                        // reload: the old instance is disposed
+const b = await start(wb, 'new')
+b.tick()
+await sleep(300); release()                              // the old listing now answers
+await quiet(wa, wb)
+const afterListing = { oldGets: wa.getCalls[sid] || 0, oldWaits: wa.waitCalls[sid] || 0, oldPrompts: wa.prompts.length,
+  newPrompts: wb.prompts.length, reserves: calls('--reserve'), state: rowOf(ref).state }
+// Disposed while the idle wait is open: no reservation follows.
+const [ref2] = post(['ses_disposedwaiting'])
+const wc = makeWorld(); let wake
+wc.hooks.wait = () => new Promise(resolve => { wake = resolve })
+const c = await start(wc, 'third')
+c.tick()
+await until(() => wc.waitCalls.ses_disposedwaiting, 'the wait')
+await c.cleanup(); const before = calls('--reserve'); wake()
+await quiet(wc)
+const afterWait = { reserves: calls('--reserve') - before, prompts: wc.prompts.length, row: rowOf(ref2) }
+// Disposed after the write began: the exact receipt is still taken.
+const [ref3] = post(['ses_disposedsent'])
+const wd = makeWorld(); let release3
+wd.hooks.prompt = () => new Promise(resolve => { release3 = resolve })
+const d = await start(wd, 'fourth')
+d.tick()
+await until(() => calls('--begin-write') >= 1 && release3, 'the write')
+await d.cleanup(); release3()
+await quiet(wd)
+done({ afterListing, afterWait: { reserves: afterWait.reserves, prompts: afterWait.prompts, state: afterWait.row.state, claim: afterWait.row.rpc_claim ?? null },
+  started: { prompts: wd.prompts.length, state: rowOf(ref3).state } })
+await b.cleanup()
+""")
+        self.assertEqual(out["afterListing"], {"oldGets": 0, "oldWaits": 0, "oldPrompts": 0, "newPrompts": 1,
+                                               "reserves": 1, "state": out["afterListing"]["state"]})
+        self.assertIn(out["afterListing"]["state"], {"queued", "unverified"})
+        self.assertEqual(out["afterWait"], {"reserves": 0, "prompts": 0, "state": "pending", "claim": None})
+        self.assertEqual(out["started"], {"prompts": 1, "state": "queued"})
+
+    def test_a_worker_a_child_and_a_root_in_one_list_only_the_root_is_sent_to(self):
+        out = self.run_scenario(r"""
+const w = makeWorld()
+const root = { id: 'x', projectID: 'p', title: 'Session', time: { created: 1, updated: 1 }, location: { directory: w.directory } }
+const sids = { root: 'ses_normalroot', fresh: 'ses_workerunseen', known: 'ses_workerclassified', child: 'ses_nativechild' }
+w.info[sids.fresh] = { ...root, id: sids.fresh, title: 'hearting-worker-att-fixture' }
+w.info[sids.child] = { ...root, id: sids.child, parentID: 'ses_normalroot' }
+// Classified from its own event, as the event path does; later reads of it look ordinary.
+w.info[sids.known] = n => ({ ...root, id: sids.known, title: n === 1 ? 'hearting-worker-att-known' : 'Session' })
+const a = await start(w)
+a.emit({ type: 'session.execution.started', data: { sessionID: sids.known } })
+await until(() => w.getCalls[sids.known] >= 1, 'the worker event')
+await sleep(300)
+post(...Object.values(sids).map(sid => [sid]))
+a.tick()
+await quiet(w)
+done({ prompts: w.prompts.map(p => p[0]), waits: w.waitCalls })
+await a.cleanup()
+""")
+        self.assertEqual(out["prompts"], ["ses_normalroot"], out)
+        self.assertEqual(sorted(out["waits"]), ["ses_normalroot"], out)
+
+    def test_dead_sessions_filling_the_list_do_not_hide_a_live_one_beyond_it(self):
+        # 33 waiting sessions: the 32 newest are gone (their read fails), the oldest is a live
+        # resting root. No new message comes: the listing goes on past the sessions it tried.
+        out = self.run_scenario(r"""
+const w = makeWorld()
+const live = 'ses_liveoldest', dead = Array.from({ length: 32 }, (_, i) => `ses_dead${String(i).padStart(2, 'a')}`)
+const base = realNow() / 1000 - 1000
+post([live, 'old', base], ...dead.map((sid, i) => [sid, 'new', base + 10 + i]))
+for (const sid of dead) w.info[sid] = { error: { name: 'NotFoundError' } }
+const a = await start(w)
+for (let i = 0; i < 4; i++) { clock.off += 5000; await step(a, w) }
+done({ prompts: w.prompts.map(p => p[0]), listings: calls('--recipients') })
+await a.cleanup()
+""")
+        self.assertEqual(out["prompts"], ["ses_liveoldest"], out)
+        self.assertLessEqual(out["listings"], 4, out)
+
+    def test_a_retry_in_progress_survives_a_list_it_is_not_in(self):
+        out = self.run_scenario(r"""
+const w = makeWorld()
+const target = 'ses_retrytarget'
+let broken = true
+w.hooks.context = async sid => { if (sid === target && broken) throw new Error('history unavailable') }
+post([target, 'waiting'])
+const a = await start(w)
+a.tick(); await sleep(50); await quiet(w)
+const first = w.getCalls[target]
+const dead = Array.from({ length: 32 }, (_, i) => `ses_newerdead${String(i).padStart(2, 'a')}`)
+for (const sid of dead) w.info[sid] = { error: { name: 'NotFoundError' } }
+post(...dead.map(sid => [sid, 'newer']))
+clock.off += 5000; await step(a, w)
+broken = false
+clock.off += 5000; await step(a, w)
+done({ first, prompts: w.prompts.map(p => p[0]).filter(sid => sid === target) })
+await a.cleanup()
+""")
+        self.assertEqual(out["first"], 1, out)
+        self.assertEqual(out["prompts"], [ "ses_retrytarget"], out)
+
+    def test_a_late_older_message_of_a_session_with_sixteen_is_a_new_message(self):
+        out = self.run_scenario(r"""
+const w = makeWorld()
+const sid = 'ses_manyrefs', base = realNow() / 1000 - 1000
+w.hooks.wait = async () => { throw new Error('native-idle-timeout') }   // the session is busy: the attempt ends
+post(...Array.from({ length: 16 }, (_, i) => [sid, `m${i}`, base + 100 + i]))
+const a = await start(w)
+a.tick(); await sleep(50); await quiet(w)
+const first = w.getCalls[sid]
+post([sid, 'older', base])
+clock.off += 5000; await step(a, w)
+done({ first, second: w.getCalls[sid] })
+await a.cleanup()
+""")
+        self.assertEqual(out["first"], 1, out)
+        self.assertEqual(out["second"], 2, out)
+
+    def test_a_transient_failure_is_tried_again_and_not_taken_for_an_end(self):
+        out = self.run_scenario(r"""
+const results = {}
+const retried = async (name, sid, arrange, directory) => {
+  const w = makeWorld(directory)
+  const [ref] = post([sid])
+  const finish = arrange(w, sid)
+  const a = await start(w, name)
+  const mine = () => w.prompts.filter(p => p[0] === sid).length
+  for (let i = 0; i < 4; i++) { clock.off += 5000; await step(a, w); if (mine()) break; finish?.(i) }
+  results[name] = { prompts: mine(), state: rowOf(ref).state }
+  await a.cleanup()
+}
+await retried('get', 'ses_getfailsonce', (w, sid) => { let n = 0; w.hooks.get = async s => { if (s === sid && n++ === 0) throw new Error('unavailable') } })
+await retried('incomplete', 'ses_getincomplete', (w, sid) => { w.info[sid] = n => n === 1 ? { id: sid } : undefined })
+await retried('wait', 'ses_waitfailsonce', (w, sid) => { let n = 0; w.hooks.wait = async s => { if (s === sid && n++ === 0) throw new Error('execution error') } })
+await retried('begin', 'ses_beginfailsonce', () => { flag('FAIL_BEGIN') })
+const later = process.cwd() + '/later'
+await retried('origin', 'ses_originlater', (w, sid) => { w.directory = later; return i => { if (i === 0) fs.mkdirSync(later) } }, later)
+done(results)
+""")
+        for name, got in out.items():
+            self.assertEqual(got["prompts"], 1, (name, out))
+
+    def test_busy_stays_an_end_and_a_wrong_directory_stays_an_end(self):
+        out = self.run_scenario(r"""
+const w = makeWorld()
+w.hooks.wait = async () => { throw new Error('native-idle-timeout') }
+const other = { id: 'ses_otherdir', projectID: 'p', title: 'x', time: { created: 1, updated: 1 }, location: { directory: '/tmp' } }
+w.info.ses_otherdir = other
+post(['ses_busyonly'], ['ses_otherdir'])
+const a = await start(w)
+for (let i = 0; i < 4; i++) { clock.off += 5000; await step(a, w) }
+done({ gets: w.getCalls, waits: w.waitCalls, prompts: w.prompts.length })
+await a.cleanup()
+""")
+        self.assertEqual(out["gets"], {"ses_busyonly": 1, "ses_otherdir": 1}, out)
+        self.assertEqual(out["waits"], {"ses_busyonly": 1}, out)
+        self.assertEqual(out["prompts"], 0)
+
+    def test_a_message_posted_while_the_first_list_runs_is_found_by_the_next_tick(self):
+        out = self.run_scenario(r"""
+const w = makeWorld()
+post(['ses_firstlisted'])
+const release = flag('HOLD_LIST')                       // the helper has read the folder; its answer waits
+const a = await start(w)
+a.tick()
+await until(() => calls('--recipients') === 1 && fs.existsSync(env.HELD_ONCE), 'the first listing')
+await sleep(200)
+post(['ses_postedduring'])                              // lands after the helper read, before the answer
+release()
+await quiet(w)
+const early = w.prompts.map(p => p[0]).sort()
+for (let i = 0; i < 3; i++) { clock.off += 5000; await step(a, w) }
+done({ early, prompts: w.prompts.map(p => p[0]).sort(), listings: calls('--recipients') })
+await a.cleanup()
+""")
+        self.assertEqual(out["early"], ["ses_firstlisted"], out)
+        self.assertEqual(out["prompts"], ["ses_firstlisted", "ses_postedduring"], out)
+        self.assertLessEqual(out["listings"], 2, out)
+
+    def test_a_stable_folder_runs_the_listing_helper_once_and_a_new_folder_is_found(self):
+        out = self.run_scenario(r"""
+const w = makeWorld()
+const a = await start(w)
+// No pending folder yet: the listing sees nothing; the folder appears with a message later.
+for (let i = 0; i < 3; i++) { clock.off += 5000; await step(a, w) }
+const empty = calls('--recipients')
+post(['ses_folderappears'])
+clock.off += 5000; await step(a, w)
+const after = calls('--recipients')
+for (let i = 0; i < 3; i++) { clock.off += 5000; await step(a, w) }
+done({ empty, after, settled: calls('--recipients'), prompts: w.prompts.map(p => p[0]) })
+await a.cleanup()
+""")
+        self.assertEqual(out["empty"], 1, out)
+        self.assertEqual(out["after"], 2, out)
+        self.assertEqual(out["settled"], 2, out)
+        self.assertEqual(out["prompts"], ["ses_folderappears"], out)
+
+    def test_other_sessions_new_messages_do_not_renew_a_targets_sixty_seconds(self):
+        out = self.run_scenario(r"""
+const w = makeWorld()
+const target = 'ses_alwaysunreadable'
+w.hooks.context = async sid => { if (sid === target) throw new Error('history unavailable') }
+post([target])
+const a = await start(w)
+for (let i = 0; i < 18; i++) { clock.off += 5000; post([`ses_other${String.fromCharCode(97 + i)}`]); await step(a, w) }
+const stopped = w.getCalls[target]
+post([target, 'a new message to the target'])
+clock.off += 5000; await step(a, w)
+done({ stopped, renewed: w.getCalls[target] })
+await a.cleanup()
+""", timeout=300)
+        self.assertLessEqual(out["stopped"], 14, out)
+        self.assertGreater(out["renewed"], out["stopped"], out)
+
+    def test_a_live_claim_holder_is_waited_for_without_reserving_and_each_ending_is_met(self):
+        out = self.run_scenario(r"""
+import { spawn } from 'node:child_process'
+const result = {}
+const holderOf = () => spawn('sleep', ['120'], { stdio: 'ignore' })
+const scenario = async (name, sid, act) => {
+  const w = makeWorld()
+  const [ref] = post([sid])
+  const holder = holderOf()
+  assert.equal(helper('hold', ref, sid, String(holder.pid)), 'true')
+  const a = await start(w, name)
+  const base = calls('--reserve'), reserves = () => calls('--reserve') - base
+  for (let i = 0; i < 3; i++) { clock.off += 5000; await step(a, w) }
+  const held = { reserves: reserves(), prompts: w.prompts.length }
+  await act(ref, holder, sid)
+  for (let i = 0; i < 3; i++) { clock.off += 5000; await step(a, w); if (w.prompts.length) break }
+  result[name] = { held, prompts: w.prompts.length, state: rowOf(ref).state }
+  holder.kill(); await a.cleanup()
+}
+await scenario('released', 'ses_ownerreleases', ref => helper('release', ref))
+await scenario('finished', 'ses_ownerfinishes', ref => helper('finish', ref))
+await scenario('exited', 'ses_ownerexits', async (_ref, holder) => { holder.kill(); await sleep(300) })
+const w = makeWorld(); const sid = 'ses_readfailswhileheld'
+const [ref] = post([sid]); const holder = holderOf(); helper('hold', ref, sid, String(holder.pid))
+const a = await start(w, 'readfail'); flag('FAIL_READ')
+for (let i = 0; i < 2; i++) { clock.off += 5000; await step(a, w) }
+helper('release', ref)
+for (let i = 0; i < 3; i++) { clock.off += 5000; await step(a, w); if (w.prompts.length) break }
+result.readfail = { prompts: w.prompts.length }
+holder.kill(); await a.cleanup()
+done(result)
+""", timeout=300)
+        for name in ("released", "finished", "exited"):
+            self.assertEqual(out[name]["held"], {"reserves": 0, "prompts": 0}, (name, out))
+        self.assertEqual(out["released"]["prompts"], 1, out)
+        self.assertEqual(out["exited"]["prompts"], 1, out)
+        self.assertEqual(out["finished"]["prompts"], 0, out)
+        self.assertEqual(out["finished"]["state"], "queued", out)
+        self.assertEqual(out["readfail"]["prompts"], 1, out)
 
 
 if __name__ == "__main__":

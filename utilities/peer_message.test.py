@@ -1372,8 +1372,9 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         # has seen no event of; the per-session `pending --to-session-id` read stays the authority.
         def opencode(sid):
             return {"harness": "opencode", "session_id": sid}
+        folder_path = peer_message.peer_state_root() / "peer-messages" / "pending"
         empty = peer_message.pending_recipient_sessions("opencode")
-        self.assertEqual(empty["sessions"], {})
+        self.assertEqual((empty["sessions"], empty["gone"], empty["truncated"], empty["mtime_ns"]), ({}, [], False, None))
         self.assertFalse(Path(empty["directory"]).exists(), "listing created the pending folder")
         _text, older = self.pending("older to a", recipient=opencode("ses_a"))
         _text, newer = self.pending("newer to b", recipient=opencode("ses_b"))
@@ -1389,14 +1390,74 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
             self.assertEqual(peer_message.main(["pending", "--to-harness", "opencode", "--recipients"]), 0)
         listed = json.loads(out.getvalue())
         self.assertEqual(listed["directory"], str(folder))
-        self.assertEqual(list(listed["sessions"].items()), [("ses_a", [newest, older]), ("ses_b", [newer])])
-        self.assertEqual(peer_message.pending_recipient_sessions("opencode", limit=1, refs_per_session=1)["sessions"],
-                         {"ses_a": [newest]})
+        self.assertEqual(listed["mtime_ns"], str(folder_time), "the folder time is the one read before the names")
+        self.assertEqual(list(listed["sessions"]), ["ses_a", "ses_b"])
+        self.assertFalse(listed["truncated"])
+        self.assertEqual(peer_message.pending_recipient_sessions("opencode", limit=1)["sessions"].keys(), {"ses_a"})
+        self.assertTrue(peer_message.pending_recipient_sessions("opencode", limit=1)["truncated"])
         self.assertEqual({path.name: (path.stat().st_mtime_ns, path.stat().st_size) for path in folder.iterdir()},
                          before)
         self.assertEqual(folder.stat().st_mtime_ns, folder_time)
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(peer_message.main(["pending", "--to-harness", "opencode"]), 2)
+        # A key names the whole pending set of a session: an older ref posted late changes it.
+        key_a = listed["sessions"]["ses_a"]
+        _text, late = self.pending("late and old to a", recipient=opencode("ses_a"))
+        peer_message._save_pending(dict(peer_message._read_pending(late), created=1.0))
+        after = peer_message.pending_recipient_sessions("opencode")["sessions"]
+        self.assertNotEqual(after["ses_a"], key_a)
+        self.assertEqual(after["ses_b"], listed["sessions"]["ses_b"])
+
+    def test_pending_recipients_leaves_out_what_the_caller_has_seen_and_reports_what_is_gone(self):
+        def opencode(sid):
+            return {"harness": "opencode", "session_id": sid}
+        for index in range(33):
+            _text, ref = self.pending(f"to {index}", recipient=opencode(f"ses_{index:02d}"))
+            peer_message._save_pending(dict(peer_message._read_pending(ref), created=1000.0 + index))
+        first = peer_message.pending_recipient_sessions("opencode")
+        self.assertTrue(first["truncated"])
+        self.assertEqual(list(first["sessions"]), [f"ses_{index:02d}" for index in range(32, 0, -1)])
+        # The caller met the 32 newest: a bare id is never listed again, a keyed id only when its key changed.
+        seen = [f"{sid}:{key}" if index % 2 else sid for index, (sid, key) in enumerate(first["sessions"].items())]
+        second = peer_message.pending_recipient_sessions("opencode", skip=seen)
+        self.assertEqual(list(second["sessions"]), ["ses_00"])
+        self.assertFalse(second["truncated"])
+        self.assertEqual(second["gone"], [])
+        _text, more = self.pending("another to 31", recipient=opencode("ses_31"))
+        third = peer_message.pending_recipient_sessions("opencode", skip=seen)
+        self.assertEqual(sorted(third["sessions"]), ["ses_00", "ses_31"])
+        # A keyed session with no pending row left is reported gone, a bare one is not.
+        gone = peer_message.pending_recipient_sessions("opencode", skip=["ses_zzz:abc", "ses_yyy"])
+        self.assertEqual(gone["gone"], ["ses_zzz"])
+        # The same through the command.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(peer_message.main(["pending", "--to-harness", "opencode", "--recipients",
+                                                "--skip-session", "ses_zzz:abc"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["gone"], ["ses_zzz"])
+
+    def test_pending_recipients_takes_only_rows_with_their_own_ref_and_a_known_schema(self):
+        def opencode(sid):
+            return {"harness": "opencode", "session_id": sid}
+        _text, good = self.pending("a good one", recipient=opencode("ses_good"))
+        folder = peer_message.peer_state_root() / "peer-messages" / "pending"
+        stub = {"state": "pending", "to": opencode("ses_stub")}
+        for name, row in (("a" * 32, dict(stub)),                                              # no ref, no schema
+                          ("b" * 32, dict(stub, ref="c" * 32, schema_version=1)),               # another file's ref
+                          ("d" * 32, dict(stub, ref="d" * 32, schema_version=9))):              # a schema nobody reads
+            (folder / f"{name}.json").write_text(json.dumps(row))
+        (folder / ("e" * 32 + ".json")).write_text('{"state": "pending", "to": {"harness": "opencode"}')
+        self.assertEqual(list(peer_message.pending_recipient_sessions("opencode")["sessions"]), ["ses_good"])
+
+    def test_pending_recipients_misses_a_row_whose_recorded_harness_is_not_the_one_it_resolves_to(self):
+        # Known limit: the list takes a row whose raw text names the harness. A row recorded for
+        # another harness that `pending_delivery_recipient` resolves to a confirmed OpenCode
+        # successor is not listed, though the exact per-session read would return it.
+        _text, ref = self.pending("recorded for codex")
+        self.assertNotIn(b'"opencode"', (peer_message.peer_state_root() / "peer-messages" / "pending" / f"{ref}.json").read_bytes())
+        successor = {"harness": "opencode", "session_id": "ses_successor"}
+        with mock.patch.object(peer_message, "pending_delivery_recipient", return_value=successor):
+            self.assertEqual(peer_message.pending_recipient_sessions("opencode")["sessions"], {})
 
     def test_pending_retry_reuses_ref_but_different_body_or_sid_does_not(self):
         text, ref = self.pending()

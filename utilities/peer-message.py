@@ -5437,25 +5437,37 @@ def cmd_context(args):
     return 0
 
 
-def pending_recipient_sessions(harness, limit=32, refs_per_session=16):
-    """The sessions of ``harness`` with a ``pending`` row, newest message first, each with
-    its newest pending refs: discovery for an OpenCode 2 plugin instance an install or a
-    restart started, which has seen no event of a session that was already resting.
+def pending_recipient_sessions(harness, limit=32, skip=()):
+    """The sessions of ``harness`` with a ``pending`` row, newest message first, each with a
+    key naming its whole set of pending refs: discovery for an OpenCode 2 plugin instance an
+    install or a restart started, which has seen no event of a session that was already
+    resting.
+
+    ``skip`` holds ``SID`` (never list it: the caller met it as another directory's, a child
+    or a worker) or ``SID:KEY`` (list it only once its key changed). ``truncated`` says that
+    more sessions than ``limit`` remain, ``gone`` which ``SID:KEY`` entries have no pending row
+    left, and ``mtime_ns`` the folder time read before its names, so a caller can tell
+    whether the names it reads afterwards are the ones this list was made from.
 
     Read-only (nothing is created, locked or quarantined); the per-session
     ``pending --to-session-id`` read stays the authority for what is sent."""
     directory = peer_state_root() / "peer-messages" / "pending"
-    found = {}
+    try:
+        mtime = str(directory.stat().st_mtime_ns)
+    except OSError:
+        mtime = None
     try:
         names = os.listdir(directory)
     except OSError:
         names = []
+    found = {}
     needle = json.dumps(harness).encode()
     for name in names:
         if name.startswith(".") or not name.endswith(".json"):
             continue
         row, raw = _raw_pending_row(directory / name)
-        if not isinstance(row, dict) or row.get("state") != "pending" or needle not in raw:
+        if (not isinstance(row, dict) or row.get("state") != "pending" or needle not in raw
+                or row.get("ref") != name[:-5] or row.get("schema_version") not in (1, 2)):
             continue
         try:
             recipient = pending_delivery_recipient(row)
@@ -5464,15 +5476,19 @@ def pending_recipient_sessions(harness, limit=32, refs_per_session=16):
         if _valid_transfer_endpoint(recipient) and recipient["harness"] == harness:
             created = row.get("created") if isinstance(row.get("created"), (int, float)) else 0
             found.setdefault(recipient["session_id"], []).append((created, name[:-5]))
-    order = sorted(found, key=lambda sid: -max(found[sid])[0])[:limit]
-    return {"directory": str(directory), "sessions": {
-        sid: [ref for _created, ref in sorted(found[sid], reverse=True)[:refs_per_session]]
-        for sid in order}}
+    keys = {sid: hashlib.sha256("\n".join(sorted(ref for _c, ref in rows)).encode()).hexdigest()[:16]
+            for sid, rows in found.items()}
+    known = dict(entry.partition(":")[::2] for entry in skip)
+    order = [sid for sid in sorted(found, key=lambda sid: -max(found[sid])[0])
+             if sid not in known or (known[sid] and known[sid] != keys[sid])]
+    return {"directory": str(directory), "mtime_ns": mtime, "truncated": len(order) > limit,
+            "sessions": {sid: keys[sid] for sid in order[:limit]},
+            "gone": [sid for sid, key in known.items() if key and sid not in found]}
 
 
 def cmd_pending(args):
     if getattr(args, "recipients", False):
-        print(json.dumps(pending_recipient_sessions(args.to_harness), ensure_ascii=False))
+        print(json.dumps(pending_recipient_sessions(args.to_harness, skip=args.skip_session), ensure_ascii=False))
         return 0
     if not args.to_session_id:
         print("pending: give --to-session-id, or --recipients to list waiting sessions", file=sys.stderr)
@@ -6734,6 +6750,7 @@ def main(argv=None):
     p_pending.add_argument("--to-session-id")
     intent = p_pending.add_mutually_exclusive_group()
     intent.add_argument("--recipients", action="store_true")
+    p_pending.add_argument("--skip-session", action="append", default=[])
     intent.add_argument("--claim")
     intent.add_argument("--queued")
     intent.add_argument("--resuming")

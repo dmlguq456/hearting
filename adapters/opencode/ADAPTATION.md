@@ -397,17 +397,30 @@ The post-tool context helper is asynchronous too. Service `/global/health` laten
 **After an install** (2026-11-29). An install changes the OpenCode config, so OpenCode starts
 the plugin again, and the new instance has seen no event of a session that was already
 resting. An OpenCode 2 instance therefore runs this 5 s pass from its start: at its first
-look, and after that only when the pending folder gained a `.json` file naming `opencode`
-(read from the folder's names, not by a helper), `peer-message.py pending --recipients`
-names the sessions a message waits for, and one with no known status is tried once per new
-message through the same root, directory and `session.wait` checks and the same
-reserve/begin-write claim (two instances that find one message send it once); a busy one is
-left to its next `session.idle`. A try cut short by a transient failure (API not ready,
-read or history unavailable, claim not taken) is tried again each tick without a listing,
-for 60 s. Measured on a resting 2.0.32 window with one click after its last prompt
-(the session shell keeps that `unsettled`) and release B installed: before, nothing in
-94 s without typing; after, delivered in 8 s, with an open Message Actions dialog, an
-unsent draft and an open permission form left as they were.
+look, and after that only when the pending folder gained a `.json` file whose recipient is
+`opencode` (read from the folder's names and that file, not by a helper),
+`peer-message.py pending --recipients` lists the sessions a message waits for. Each comes
+with a key over all its pending refs, and the helper leaves out the sessions whose key this
+instance has already tried and the ones it knows to be another directory's, a child's or a
+worker's, so those do not fill its 32 places; a list cut short is followed by another on the
+next tick while it still has something new. A listed session is tried once per key through
+the delivery's own checks (not a registered worker, root session of this directory,
+`session.wait` idle, status unchanged since the wait) and the same reserve/begin-write claim
+(two instances that find one message send it once; a claim a live process holds is not
+reserved over). A busy session, another directory's, a child and a worker end the try (a busy
+one is left to its next `session.idle`). A try cut short by a transient failure (`get` refused
+or incomplete, `wait` failed, the directory not yet known, the history unread, the claim
+released before the write began or held by a live process) is tried again each tick without a
+listing, for 60 s from the first failure of that set of refs; other sessions' messages do not
+renew it. An instance the host tore down starts nothing; a send already begun is still
+settled. The API path types nothing into the composer, so an open Message Actions dialog and
+an unsent draft stay as they were and the message still arrives. A native permission or
+question form that waits for an answer holds the message (the form event marks the session
+blocked) until it is answered. Measured on a resting 2.0.32 window with one click after its
+last prompt (the session shell keeps that `unsettled`) and release B installed: before,
+nothing in 94 s without typing; after, delivered in 8 s. Not covered: a message put back to
+`pending` under the same file name is found only by a session this instance already retries
+(a rename-free change gives the folder no new name to see).
 
 A completion prompt that OpenCode accepted but whose exact text did not appear in the
 native history keeps its claim (log `sent-unobserved-held`): a later idle pass settles it
