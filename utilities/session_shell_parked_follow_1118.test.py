@@ -142,6 +142,18 @@ class ParkedPanel(unittest.TestCase):
         self.assertIn(str(self.config / "sessions" / ("%d.json" % self.bg.pid)), out["watch"])
         self.assertIn(str(self.config / "sessions" / ("%d.json" % self.viewer.pid)), out["watch"])
 
+    def test_the_request_column_reads_the_session_the_held_one_was_cleared_into(self):
+        """The window's link points at NEW, which was then cleared into NEWER: requests are read
+        for the session that holds the conversation now, the same one delivery and the list use."""
+        import dispatch_seat_handover as handover
+        newer = "9c8b7a6d-1e2f-4a3b-8c4d-5e6f7a8b9c0e"
+        self.scene()
+        with mock.patch.object(handover, "session_successor",
+                               side_effect=lambda sid, **kw: (newer, "claude") if sid == NEW else ("", "")), \
+                mock.patch.object(shell, "_request_views", return_value=([], [])) as views:
+            self.project()
+        self.assertEqual(views.call_args.args[:2], ("claude", newer))
+
     def test_panel_context_is_the_number_of_the_bottom_line(self):
         """The window's bottom line is the held process's own statusline script; the panel
         must show the same number for the same callback (rounding half up, no ceiling)."""

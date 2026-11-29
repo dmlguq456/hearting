@@ -3774,6 +3774,11 @@ class ObligationStore:
                         return record
                 else:
                     effective = (message or {}).get("bound_to") or original
+                    if (isinstance((message or {}).get("request"), dict)
+                            and isinstance((recipient_binding or {}).get("recipient"), dict)):
+                        # A request is written to one address and held by another now: the
+                        # binding the evidence names (the cancel re-reads it under the row lock).
+                        effective = recipient_binding["recipient"]
                 if not isinstance(effective, dict):
                     return record
                 if evidence.get("kind") == "recipient-session-absent":

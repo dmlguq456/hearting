@@ -257,16 +257,19 @@ class CompactPredecessors(Isolated):
         self.assertEqual(self.predecessors("claude", "claude-d"), ["claude-a", "claude-b", "claude-c"])
         self.assertEqual(self.predecessors("claude", "claude-c"), [])
 
-    def test_follow_passes_the_context_only_when_given(self):
+    def test_follow_reads_through_one_context_per_view_and_passes_the_one_it_is_given(self):
         self.lineage_fixture()
         handover.publish_lineage_rows(self.dispatch_root)
         endpoint = {"harness": "claude", "session_id": "claude-a"}
         self.assertEqual(peer_request.follow(endpoint)["session_id"], "claude-c")
         self.assertEqual(peer_request.follow(endpoint, read_context=PeerReadContext(compact_lineage=True))["session_id"],
                          "claude-c")
+        given = PeerReadContext(compact_lineage=True)
         with mock.patch.object(handover, "session_successor", return_value=("", "")) as successor:
             peer_request.follow(endpoint)
-        self.assertIsNone(successor.call_args.kwargs["read_context"])
+            self.assertIsInstance(successor.call_args.kwargs["read_context"], PeerReadContext)
+            peer_request.follow(endpoint, read_context=given)
+        self.assertIs(successor.call_args.kwargs["read_context"], given)
 
 
 class SameScreen(Isolated):

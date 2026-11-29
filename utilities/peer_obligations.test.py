@@ -1249,6 +1249,29 @@ class ObligationStoreTest(unittest.TestCase):
         proof.assert_called_once_with("claude", recipient["session_id"], agents=())
         self.assertEqual(cancelled["observation"]["reason"], "recipient-session-ended")
 
+    def test_a_request_ended_at_the_session_that_held_its_address_is_settled_by_that_evidence(self):
+        ref, digest = "3" * 32, "4" * 64
+        written = {"harness": "claude", "session_id": "sid-written"}
+        holder = {"harness": "claude", "session_id": "sid-holder"}
+        identity = {"server": "default", "pane": "", **written}
+        refs = ["peer-request:rq-abc123:1:request"]
+        duty = self.store.create("message-" + ref, "message", identity,
+                                 {"ref": ref, "body_digest": digest, "to": dict(written), "refs": refs})
+        pending = {"ref": ref, "body_sha256": digest, "state": "pending", "to": dict(written), "refs": refs,
+                   "request": {"id": "rq-abc123", "revision": 1, "role": "request"}}
+        evidence = {"kind": "recipient-session-ended", "server": "default", "lifetime": "ended",
+                    "harness": "claude", "session_id": holder["session_id"],
+                    "recipient_binding": {"recipient": dict(holder), "watches": []}}
+        from fleet.collectors import steward
+        import dispatch_seat_handover as handover
+        with mock.patch.object(steward, "session_liveness", return_value="ended"), \
+                mock.patch.object(handover, "_chain_end", return_value=("sid-holder", "self")):
+            cancelled = self.store.cancel_message_delivery(
+                duty["id"], expected_revision=duty["revision"], ref=ref,
+                body_digest=digest, identity=identity, message=pending, evidence=evidence)
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(cancelled["observation"]["reason"], "recipient-session-ended")
+
     def test_unknown_native_lifetime_does_not_cancel_the_message(self):
         ref, digest = "7" * 32, "8" * 64
         recipient = {"harness": "codex", "session_id": "sid-native-unknown"}

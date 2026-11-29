@@ -882,10 +882,11 @@ def message_kind(text="", transfer=None):
 
 # --- retention --------------------------------------------------------------
 
-def prune(now=None, *, examine=64):
+def prune(now=None, *, examine=64, live=None):
     """Remove records closed for more than the retention period. An open request, or
     one not yet confirmed (`preparing`), is never removed for its age: it stays until it
-    is cancelled. Returns the removed ids.
+    is cancelled, and ``live(record)`` keeps a closed one whose message is still being
+    delivered (its reader finds that message through the record). Returns the removed ids.
     A removed record leaves the index by itself (the index follows the files)."""
     now = time.time() if now is None else now
     try:
@@ -901,7 +902,8 @@ def prune(now=None, *, examine=64):
         if record is None:
             continue
         stamp = record.get("updated") or record.get("created") or now
-        if record["state"] not in _CLOSED_STATES or now - stamp < RETENTION_SECONDS:
+        if (record["state"] not in _CLOSED_STATES or now - stamp < RETENTION_SECONDS
+                or live is not None and live(record)):
             continue
         with contextlib.suppress(OSError, ValueError):
             with request_lock(request_id):
@@ -914,7 +916,7 @@ def prune(now=None, *, examine=64):
     return removed
 
 
-def maintain(now=None):
+def maintain(now=None, *, live=None):
     """The runner's due pass: settle every interrupted confirmation, then prune.
     Returns ``{"settled": n, "pruned": n}``."""
     settled = 0
@@ -925,7 +927,7 @@ def maintain(now=None):
             after = load_settled(request_id)
             if after is not None and len(_sending(after)) < before:
                 settled += 1
-    return {"settled": settled, "pruned": len(prune(now))}
+    return {"settled": settled, "pruned": len(prune(now, live=live))}
 
 
 def load_any(request_id):

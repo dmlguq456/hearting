@@ -5,8 +5,10 @@ A request record, a row's ``to`` and an index key hold only the written address 
 session that answers for it now is ``peer_address.holder`` — confirmed lineage, then a live
 background split (both Claude facts agree), then lineage again — read once per pass and never
 kept (rule 2). Once a session claimed a row, writing, output, its receipt and settling match that
-claim only (rule 3). Without a split nothing changes: the flows below are byte for byte what
-``origin/main`` printed and wrote (``GOLDEN``, recorded from main ``050e393a1``).
+claim only (rule 3). With no handover and no split at all nothing changes: those flows are byte
+for byte what ``origin/main`` printed and wrote (``GOLDEN``, recorded from main ``050e393a1``).
+That claim stops there: a confirmed handover already changes what a request to the old address
+prints and where a new revision is written (see ``peer_request_address_fix1_1129.test.py``).
 
 Real request records, pending rows, transfer records and indexes under a private root; only the
 carrier's far end is replaced (``peer_request.test.Fixture``). Real child processes carry the
@@ -242,7 +244,7 @@ class LineageWithoutSplit(Base):
         ref = self.row(request_id)["ref"]
         pm.rebuild_recipient_index(root, time_budget_s=5.0)
         self.assertEqual([e["ref"] for e in pm.read_recipient_index(root, *P)], [ref])
-        self.assertEqual([e["ref"] for e in pm.read_recipient_index(root, *W)], [])
+        self.assertEqual([e["ref"] for e in pm.read_recipient_index(root, *W)], [ref])   # and under its holder (older readers)
         self.assertEqual([r["ref"] for r in pm.pending_messages({"harness": W[0], "session_id": W[1]})], [ref])
         # An older release listed it under the session it resolved to then: still found from there.
         pending, names = pm._pending_dir(), pm._pending_names(pm._pending_dir())

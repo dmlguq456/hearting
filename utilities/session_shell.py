@@ -1514,7 +1514,11 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # Requests sent and received: the open work, read from the request records (not from the
     # recent-message tail, so a request does not leave when newer messages push it out).
     request_errors = []
-    request_views, request_paths = _request_views(harness, read_sid, time.time(), request_errors, view=links)
+    # The requests of the session that holds the conversation now (its lineage end after a clear).
+    asked = peer_address.holder({"harness": harness, "session_id": read_sid}, links) if parked else {
+        "harness": harness, "session_id": read_sid}
+    request_views, request_paths = _request_views(
+        asked["harness"], asked["session_id"], time.time(), request_errors, view=links)
     watched.extend(request_paths)
     # 11-16: the other session's model and effort as far as the values Fleet's shared producer already read
     # for the session displays (``session_doers`` in the cache this projection reads above) know them.

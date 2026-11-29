@@ -1515,7 +1515,7 @@ def _request_taker(row):
     """The session that took a request row, once one did (rule 3): the claim of the write in
     progress, then the exact receipt. Nothing re-resolves it after that."""
     state = row.get("state")
-    if state == "unverified":
+    if state in ("unverified", "queued"):
         claim = row.get("rpc_claim")
         taker = claim.get("recipient") if isinstance(claim, dict) else None
     elif state == "received":
@@ -1526,10 +1526,43 @@ def _request_taker(row):
     return taker if _valid_transfer_endpoint(taker) else None
 
 
-def _taker_fields(row):
-    """What ``_request_taker`` reads from a stored row, for a binding rebuilt from its transfer."""
-    return {key: value for key, value in (row or {}).items()
-            if key in ("state", "rpc_claim", "exact_receiver_receipt")}
+def _ledger_taker(transfer):
+    """The session the ledger's exact receipt for ``transfer`` names, once its pending row is
+    gone (the retention pass removes received rows); ``None`` unless exactly one session did."""
+    try:
+        takers = {(r["to"]["harness"], r["to"]["session_id"]) for r in _iter_records()
+                  if r.get("transfer_ref") == transfer["message_id"] and r.get("kind") == "notice"
+                  and (r.get("delivery") or {}).get("receipt") == "exact-peer-ref"
+                  and (r.get("delivery") or {}).get("status") == "received"
+                  and r.get("receipt_provenance") == _EXACT_RECEIVER_PROVENANCE
+                  and r.get("received_transfer_body_sha256") == transfer.get("body_sha256")}
+    except (OSError, ValueError, KeyError, TypeError, UnicodeError, RuntimeError):
+        return None
+    return {"harness": next(iter(takers))[0], "session_id": next(iter(takers))[1]} if len(takers) == 1 else None
+
+
+def received_ledger_row(ref):
+    """What the ledger's receipt says of a received request row the retention pass removed: a
+    stand-in with only its state, its written address and who took it (``None`` when unknown)."""
+    try:
+        transfer = _read_transfer_record(ref)
+        taker = _ledger_taker(transfer)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return ({"state": "received", "to": transfer.get("to"),
+             "exact_receiver_receipt": {"effective_recipient": taker}} if taker else None)
+
+
+def _taker_fields(row, transfer=None):
+    """What ``_request_taker`` reads from a stored row, for a binding rebuilt from its transfer;
+    without the row, from the ledger's receipt for that (request) transfer."""
+    if row or not isinstance(transfer, dict) or not any(
+            str(ref).startswith("peer-request:") for ref in transfer.get("refs") or ()):
+        return {key: value for key, value in (row or {}).items()
+                if key in ("state", "rpc_claim", "exact_receiver_receipt")}
+    taker = _ledger_taker(transfer)
+    return ({"state": "received", "exact_receiver_receipt": {"effective_recipient": taker}}
+            if taker else {})
 
 
 def pending_delivery_binding(row, *, include_acked=False, view=None):
@@ -1584,10 +1617,14 @@ def pending_delivery_recipient(row, *, view=None):
     return binding.get("recipient") if isinstance(binding, dict) else None
 
 
-def _index_recipient(row, view=None):
-    """The session whose index lists ``row``: a request row's written address (rule 1: it never
-    changes, so no index goes stale when the address moves on), else its delivery recipient."""
-    return row.get("to") if _request_row(row) else pending_delivery_recipient(row, view=view)
+def _index_keys(row, view=None):
+    """The sessions whose index lists ``row``: its delivery recipient (what a reader of the
+    older form looks up) and, for a request, also its written address (rule 1: it never changes,
+    so no index goes stale when the address moves on)."""
+    keys = [_index_key(pending_delivery_recipient(row, view=view))]
+    if _request_row(row):
+        keys.append(_index_key(row.get("to")))
+    return [key for key in dict.fromkeys(keys) if key is not None]
 
 
 def _valid_first_input_process(proof, original=None):
@@ -2280,8 +2317,7 @@ def _update_recipient_index(row, *, created):
     if dispatch_root is None:
         return
     lists = {}
-    for endpoint, field in ((_index_recipient(row), "rows"), (row.get("from"), "sent")):
-        key = _index_key(endpoint)
+    for key, field in [(key, "rows") for key in _index_keys(row)] + [(_index_key(row.get("from")), "sent")]:
         if key is not None:
             lists.setdefault(key, set()).add(field)
     for (harness, session_id), fields in lists.items():
@@ -2407,23 +2443,21 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
             continue
         if not row or row.get("state") == "received":
             continue
-        # A request row is listed under its written address (`_index_recipient`).
-        request = _request_row(row)
-        binding = None if request else pending_delivery_binding(row, view=view)
-        recipient_key = _index_key(row.get("to") if request else (binding or {}).get("recipient"))
+        binding = pending_delivery_binding(row, view=view)
+        recipient_keys = _index_keys(row, view)
         if (binding or {}).get("parked_from"):
             # The row names the window's old id but a background session took it: the old id's
             # index would omit it and look current once the link ends, so it is not published.
             withheld.add(_index_key(binding["parked_from"]))
         sender_key = _index_key(row.get("from"))
-        if recipient_key is None and sender_key is None:
+        if not recipient_keys and sender_key is None:
             continue
         try:
             mtime_ns = path.lstat().st_mtime_ns
         except OSError:
             continue
         entry = {"ref": row["ref"], "state": row["state"], "mtime_ns": mtime_ns}
-        for key, field in ((recipient_key, "rows"), (sender_key, "sent")):
+        for key, field in [(key, "rows") for key in recipient_keys] + [(sender_key, "sent")]:
             if key is not None:
                 groups.setdefault(key, {"rows": [], "sent": []})[field].append(entry)
     if not verified_all:
@@ -2590,12 +2624,12 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
 def _request_addresses(recipient, view):
     """The other written addresses whose requests ``recipient`` takes now
     (``peer_request.answered_by``), only those some request record names. With no request
-    naming another session of its harness, nothing more is read (no lineage, no link)."""
+    naming another session, nothing more is read (no lineage, no link)."""
     try:
         import peer_request
         mine = peer_request._key(recipient)
         parties = {key for pair in peer_request._index().values() for key in pair
-                   if key != mine and key.startswith(recipient["harness"] + ":")}
+                   if key != mine}
         if not parties:
             return []
         return [address for address in peer_request.answered_by(recipient, view)[1:]
@@ -2767,9 +2801,9 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
         sender_match = sender is not None and _same_transfer_session(row.get("from"), sender)
         if observed is not None and expected is not None:
             entry = {"ref": row["ref"], "state": row["state"], "mtime_ns": expected.st_mtime_ns}
-            listed = _index_key(_index_recipient(row, view))
-            if listed in observed:
-                observed[listed].append(entry)
+            for listed in _index_keys(row, view):
+                if listed in observed:
+                    observed[listed].append(entry)
             if _same_transfer_session(row.get("from"), recipient):
                 observed_sent.append(entry)
         if (recipient is not None or sender is not None) and not (receiver_match or sender_match):
@@ -3312,7 +3346,8 @@ def mark_pending_prompt_queued(ref, claim, *, receipt="claude-pty-prompt-submitt
         if (not row or row.get("state") != "unverified" or row.get("no_trailer")
                 or row.get("rpc_claim") != claim):
             return False
-        _save_pending(dict(row, state="queued", rpc_claim=None, receipt=receipt))
+        _save_pending(dict(row, state="queued", rpc_claim=claim if _request_row(row) else None,
+                           receipt=receipt))
         return True
 
 
@@ -3770,18 +3805,20 @@ def _parse_peer_trailer_core(text, recipient=None, *, include_ref=False):
             pending = _read_pending(ref)
             target_matches = False
             if _valid_transfer_endpoint(target):
-                target_matches = all(target.get(key) == recipient.get(key)
-                                     for key in ("harness", "session_id"))
+                pending_refs = (pending or {}).get("refs")
+                refs = transfer_refs if isinstance(transfer_refs, list) else pending_refs
+                # A request is the session's that took or holds it (rule 3), not whoever its
+                # written address names: only another row matches by the address alone.
+                target_matches = not any(str(item).startswith("peer-request:") for item in refs or ()) and all(
+                    target.get(key) == recipient.get(key) for key in ("harness", "session_id"))
                 if not target_matches:
-                    pending_refs = (pending or {}).get("refs")
-                    refs = transfer_refs if isinstance(transfer_refs, list) else pending_refs
                     if (isinstance(refs, list)
                             and (pending is None or not isinstance(transfer_refs, list)
                                  or transfer_refs == pending_refs)):
                         # A request row matches the session that took it (rule 3).
                         current = pending_delivery_binding(
                             {"to": target, "refs": refs, "created": (pending or {}).get("created"),
-                             **_taker_fields(pending)}, include_acked=True)
+                             **_taker_fields(pending, record)}, include_acked=True)
                         target_matches = bool(current and _same_transfer_session(
                             current.get("recipient"), recipient))
             elif _valid_pane_bound_endpoint(target) or _unresolved_target(target):
@@ -3937,8 +3974,12 @@ def _exact_alias_body_is_unreadable(text, recipient):
     if not target_matches and _valid_transfer_endpoint(target):
         refs = transfer.get("refs")
         if isinstance(refs, list) and all(isinstance(item, str) for item in refs):
+            try:
+                pending = _read_pending(ref)
+            except (OSError, ValueError):
+                pending = None
             binding = pending_delivery_binding(
-                {"to": target, "refs": refs}, include_acked=True)
+                {"to": target, "refs": refs, **_taker_fields(pending, transfer)}, include_acked=True)
             target_matches = bool(binding and _same_transfer_session(
                 binding.get("recipient"), recipient))
     if not target_matches:
@@ -4111,7 +4152,7 @@ def recover_missing_pending_receipt(ref, intent, *, roots=None, read_context=Non
     if any(sender.get(key) != transfer_sender.get(key) for key in ("harness", "session_id")):
         return None
     binding = pending_delivery_binding(
-        {"to": target, "refs": refs}, include_acked=True)
+        {"to": target, "refs": refs, **_taker_fields(None, transfer)}, include_acked=True)
     if binding is None:
         return None
     effective = binding.get("recipient") or {}
@@ -4149,7 +4190,7 @@ def recover_missing_pending_receipt(ref, intent, *, roots=None, read_context=Non
              "received_at": notice.get("ts")}
     return ({"ref": ref, "body_sha256": transfer["body_sha256"], "state": "received",
              "from": dict(transfer_sender), "to": dict(target),
-             "refs": list(refs), "receipt": "exact-peer-ref",
+             "refs": list(refs), "receipt": "exact-peer-ref", "request": transfer.get("request"),
              "received_at": notice.get("ts"), "exact_receiver_receipt": proof},
             dict(effective))
 
@@ -4520,7 +4561,7 @@ def _exact_receiver_evidence(ref, transfer, pending, recipient, *, roots=None, t
                if (_valid_pane_bound_endpoint(target) or _unresolved_target(target)) and pending is not None
                else pending_delivery_binding(
                    {"to": target, "refs": refs, "created": (pending or {}).get("created"),
-                    **_taker_fields(pending or taken)}, include_acked=True))
+                    **_taker_fields(pending or taken, transfer)}, include_acked=True))
     if not isinstance(binding, dict):
         return None
     effective = binding.get("recipient") or {}
@@ -4575,14 +4616,18 @@ def _reference_target_matches(record, recipient, ref):
     if not _valid_transfer_endpoint(recipient):
         return False
     if _valid_transfer_endpoint(target):
-        return all(target.get(key) == recipient.get(key) for key in ("harness", "session_id"))
+        if all(target.get(key) == recipient.get(key) for key in ("harness", "session_id")):
+            return True
+        if not isinstance(record.get("request"), dict):
+            return False
     try:
         bound = pending_delivery_recipient(_read_pending(ref))
     except (OSError, ValueError, KeyError, TypeError):
         return False
     return bool(bound and bound.get("harness") == recipient.get("harness")
                 and bound.get("session_id") == recipient.get("session_id")
-                and (_unresolved_target(target) or bound.get("pane_id") == target.get("pane_id")))
+                and (_valid_transfer_endpoint(target) or _unresolved_target(target)
+                     or bound.get("pane_id") == target.get("pane_id")))
 
 
 def _inline_verified_reference(payload, *, identity_matches):
@@ -5441,8 +5486,19 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
               if event else {"context": text})
     if system:
         output["system"] = "\n\n".join(system)
-    print(json.dumps(output, ensure_ascii=False), file=stream)
-    stream.flush()
+    try:
+        print(json.dumps(output, ensure_ascii=False), file=stream)
+        stream.flush()
+    except BrokenPipeError:
+        # A reader that is gone failed the one atomic write: nothing was shown, so a request goes
+        # back to pending for whoever holds it next. A larger output may have been partly written,
+        # and any other row stays unverified (never shown twice), as before.
+        import select
+        if len(json.dumps(output, ensure_ascii=False).encode()) + 1 <= select.PIPE_BUF:
+            for row in claims:
+                if _request_row(row):
+                    release_unstarted_pending_write(row)
+        raise
     for row in claims:
         native_boundary = bool(native_delivery and event in _NATIVE_BOUNDARY_EVENTS)
         if native_boundary and not row.get("no_trailer"):
@@ -5460,7 +5516,8 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
             if (current and current["state"] == "unverified"
                     and current.get("rpc_claim") == row["rpc_claim"]):
                 receipt = "hook-context-emitted" if native_boundary else "context-emitted"
-                _save_pending(dict(current, state="queued", rpc_claim=None, receipt=receipt))
+                _save_pending(dict(current, state="queued", receipt=receipt,
+                                   rpc_claim=current["rpc_claim"] if _request_row(current) else None))
     for ref in warnings:
         with pending_lock(ref):
             current = _read_pending(ref)
@@ -5552,7 +5609,8 @@ def cmd_pending(args):
                 or claim.get("token") != args.claim_token
                 or claim.get("pid") != claimant["pid"]
                 or claim.get("start") != claimant["start"]
-                or not _same_transfer_session(pending_delivery_recipient(row), recipient)):
+                or not (_same_transfer_session(pending_delivery_recipient(row), recipient)
+                        or _request_row(row) and claim.get("recipient") == _rpc_claim_recipient(recipient))):
             return 1
         if release_ref:
             return 0 if release_pending_herdr_claim(

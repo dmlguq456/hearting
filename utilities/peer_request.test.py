@@ -81,8 +81,9 @@ class Fixture(unittest.TestCase):
         self.patch(peer_message, "deliver_pending_codex", self._deliver_codex)
         import dispatch_seat_handover as handover
         self.patch(handover, "session_successor", self._successor)
-        self.patch(handover, "lineage_graph", lambda **k: mock.Mock(edges=tuple(
-            (h, old, new[0]) for (h, old), new in self.successors.items())))
+        self.patch(handover, "lineage_graph", lambda **k: mock.Mock(
+            edges=tuple((h, old, new[0]) for (h, old), new in self.successors.items()),
+            seat_edges=tuple(((h, old), (new[1], new[0])) for (h, old), new in self.successors.items())))
 
     def _restore(self):
         os.environ.clear()

@@ -242,7 +242,15 @@ class View:
 
     def __init__(self, *, read_context=None, links=None):
         self._context, self._links = read_context, links
-        self._compact, self._holders, self._before = None, {}, {}
+        self._holders, self._before = {}, {}
+
+    def _read(self):
+        """The one lineage observation of this pass (compact rows stand in for unchanged
+        ledgers; a missing file falls back to the full read): forward and reverse share it."""
+        if self._context is None:
+            from peer_read_context import PeerReadContext
+            self._context = PeerReadContext(compact_lineage=True)
+        return self._context
 
     def links(self):
         if self._links is None:
@@ -268,7 +276,7 @@ class View:
         try:
             import dispatch_seat_handover as handover
             new_sid, new_harness = handover.session_successor(
-                sid, harness=harness, read_context=read_context or self._context)
+                sid, harness=harness, read_context=read_context or self._read())
         except Exception:  # noqa: BLE001 - an unconfirmed observation never moves the address
             return {"harness": harness, "session_id": sid}
         if new_sid and new_harness in HARNESSES and _LINEAGE_SID.fullmatch(new_sid):
@@ -285,26 +293,21 @@ class View:
     def _read_predecessors(self, harness, sid):
         try:
             import dispatch_seat_handover as handover
-            if self._compact is None:
-                from peer_read_context import PeerReadContext
-                # The runner-published compact rows stand in for unchanged ledgers; a
-                # missing or unusable file falls back to the full read.
-                self._compact = PeerReadContext(compact_lineage=True)
-            graph = handover.lineage_graph(read_context=self._compact)
+            # ``seat_edges`` is the relation ``session_successor`` follows forward (a retire
+            # handover to another harness included), so both directions read the same one.
             reverse = {}
-            for edge_harness, origin, target in graph.edges:
-                if edge_harness == harness:
-                    reverse.setdefault(target, set()).add(origin)
-            found, pending, seen = [], list(reverse.get(sid, ())), {sid}
+            for origin, target in handover.lineage_graph(read_context=self._read()).seat_edges:
+                reverse.setdefault(target, set()).add(origin)
+            found, pending, seen = [], list(reverse.get((harness, sid), ())), {(harness, sid)}
             while pending:
-                origin = pending.pop()
-                if origin in seen or not _LINEAGE_SID.fullmatch(origin or ""):
+                vertex = pending.pop()
+                if vertex in seen or vertex[0] not in HARNESSES or not _LINEAGE_SID.fullmatch(vertex[1] or ""):
                     continue
-                seen.add(origin)
-                if self.successor({"harness": harness, "session_id": origin},
-                                  self._compact).get("session_id") == sid:
-                    found.append({"harness": harness, "session_id": origin})
-                pending.extend(reverse.get(origin, ()))
+                seen.add(vertex)
+                origin = {"harness": vertex[0], "session_id": vertex[1]}
+                if _vertex(self.successor(origin)) == (harness, sid):
+                    found.append(origin)
+                pending.extend(reverse.get(vertex, ()))
             return found
         except Exception:  # noqa: BLE001
             return []

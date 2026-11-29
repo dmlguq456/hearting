@@ -5474,6 +5474,21 @@ def _watch_publish_ready_receipt(target, native_state, arm, expected, server,
     return _WATCH_RECEIPT_PENDING if readiness_pending else False
 
 
+def _request_message_live(record):
+    """True while a message of ``record`` (a revision, a follow-up or a report) is not received:
+    retention keeps the record that lets the reader of its written address find that row."""
+    import peer_request
+    refs = peer_request.message_refs(record) + [r.get("transfer_ref") for r in record["reports"]]
+    for ref in filter(None, refs):
+        try:
+            row = peer_message._read_pending(ref)
+        except (OSError, ValueError):
+            return True
+        if row is not None and row.get("state") != "received":
+            return True
+    return False
+
+
 def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=None, handoff_acceptance=False):
     """Persist exact transport ownership without copying the sealed message body."""
     sender = row.get("from") or {}
@@ -7740,7 +7755,7 @@ def _runner_maintenance_pass(store):
             # 14 days go; an open request is never removed for its age.
             try:
                 import peer_request
-                request_counts = peer_request.maintain()
+                request_counts = peer_request.maintain(live=_request_message_live)
                 result["peer_requests_settled"] = request_counts["settled"]
                 result["peer_requests_pruned"] = request_counts["pruned"]
             except (OSError, ValueError, ImportError):
@@ -8478,11 +8493,15 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
     pinned = peer_message.pending_delivery_recipient(row)
     held_elsewhere = False
     if (request is not None and pinned is not None and peer_message._request_row(row)
-            and peer_message._same_transfer_session(row.get("to"), recipient)):
+            and peer_message._same_transfer_session(row.get("to"), recipient)
+            and not peer_message._same_transfer_session(pinned, recipient)):
         # A request goes to whoever holds its address now; the carrier that holder's callback
-        # runs takes it there (rule 3). Accepted and sealed is "queued for its next turn".
-        held_elsewhere = not peer_message._same_transfer_session(pinned, recipient)
-    elif pinned is not None and not peer_message._same_transfer_session(pinned, recipient):
+        # runs takes it there (rule 3). Accepted and sealed is "queued for its next turn" unless
+        # that session's end is confirmed, which no next turn follows (as it always was).
+        from peer_steward_native import native_lifetime
+        held_elsewhere = native_lifetime(pinned["harness"], pinned["session_id"]) != "ended"
+    if (not held_elsewhere and pinned is not None
+            and not peer_message._same_transfer_session(pinned, recipient)):
         # The same retained request may outlive its original name association. Keep
         # its exact recipient and controller; a current namesake is no send authority.
         if producer_binding is None:

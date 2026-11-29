@@ -114,7 +114,10 @@ def _rows(steward, record):
         if not ref:
             continue
         try:
-            rows[ref] = steward.peer_message._read_pending(ref)
+            # A received revision the retention pass removed is told by the ledger's receipt.
+            rows[ref] = (steward.peer_message._read_pending(ref)
+                         or (steward.peer_message.received_ledger_row(ref)
+                             if any(ref == r["transfer_ref"] for r in record["revisions"]) else None))
         except (OSError, ValueError):
             rows[ref] = None
     return rows
@@ -128,12 +131,19 @@ def _receiver(row):
 
 
 def _received_by(row, sessions):
-    """True when the revision's transfer row was received at one of ``sessions`` (exact receipt):
-    written to one of them, or taken by one of them."""
+    """True when the revision's transfer row was received by one of ``sessions`` (exact receipt):
+    the session its receipt names, else (an older row without one) the session it was written to."""
     if not row or row.get("state") != "received":
         return False
     to = row.get("to") or {}
-    return (to.get("harness"), to.get("session_id")) in sessions or _receiver(row) in sessions
+    return (_receiver(row) or (to.get("harness"), to.get("session_id"))) in sessions
+
+
+def _took(record, rows, me):
+    """The revisions of ``record`` whose exact receipt names ``me``: who may answer them and open
+    their sealed bodies, wherever the written address resolves now."""
+    return [r["n"] for r in record["revisions"]
+            if _receiver(rows.get(r["transfer_ref"])) == (me["harness"], me["session_id"])]
 
 
 def _written(endpoint):
@@ -448,9 +458,7 @@ def report(args, steward):
         # Who may answer: the session that holds the request's address now, or the one that
         # took a revision of it in (its exact receipt), also after the address moved on.
         rows = _rows(steward, record)
-        took = [r["n"] for r in record["revisions"]
-                if _receiver(rows.get(r["transfer_ref"])) == (me["harness"], me["session_id"])
-                and args.rev in (None, r["n"])]
+        took = [n for n in _took(record, rows, me) if args.rev in (None, n)]
         if not (pr._same(pr.current_recipient(record), me) or took):
             return _refuse("report=%s" % args.rq, "reporter-not-recipient")
     else:
@@ -538,8 +546,8 @@ def report(args, steward):
 
 # --- show ------------------------------------------------------------------
 
-def _party(record, me):
-    return any(pr._same(who, me) for who in (
+def _party(record, me, rows):
+    return _took(record, rows, me) or any(pr._same(who, me) for who in (
         record["requester"], record["recipient"], pr.current_requester(record),
         pr.current_recipient(record)))
 
@@ -572,10 +580,10 @@ def show(args, steward):
     if record is None:
         print("request=%s reason=request-unknown" % args.rq)
         return 1
-    if not _party(record, me):
+    rows = _rows(steward, record)
+    if not _party(record, me, rows):
         print("request=%s reason=not-a-party" % args.rq)
         return 1
-    rows = _rows(steward, record)
     for line in pr.describe(record, rows=rows):
         print(line)
     if record["state"] == "preparing":
@@ -595,7 +603,7 @@ def show(args, steward):
             return 1
         refs = [("revision %d" % revision["n"], revision["transfer_ref"])] + [
             ("followup %d" % (index + 1), ref) for index, ref in enumerate(revision.get("followups") or ())]
-    if args.report is None and pr._same(pr.current_recipient(record), me) \
+    if args.report is None and (pr._same(pr.current_recipient(record), me) or _took(record, rows, me)) \
             and record["state"] in pr._OPEN_STATES:
         for kind, command in pr.report_commands(record["id"], revision["n"]).items():
             print("report-%s: %s" % (kind, command))
