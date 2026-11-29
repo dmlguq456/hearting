@@ -638,12 +638,8 @@ def _declares_top(harness):
     Only an automatic frame-leg assignment asks: a harness the user named keeps the
     wrapper's own typed `profile-top-undeclared`, and a config that cannot be read
     is not a place a `top` leg could run."""
-    from model_profile import ModelProfileError, resolve_runtime_profile
-    try:
-        resolve_runtime_profile(harness, "top")
-    except ModelProfileError:
-        return False
-    return True
+    from model_profile import declares_runtime_profile
+    return declares_runtime_profile(harness, "top")
 
 
 def _usage(jobs, profile=None, recheck=False):

@@ -555,6 +555,19 @@ def resolve_profile(adapter: str, config_path: str | Path, profile: str) -> dict
     return resolve_profile_values(adapter, load_config(config_path), profile)
 
 
+def declares_runtime_profile(adapter: str, profile: str) -> bool:
+    """Whether the harness's selected runtime model config declares `profile`.
+
+    The one answer the automatic `top` frame-leg assignment (dispatch-owner) and
+    the replacement pre-check (dispatch_replacement) both ask; a config that
+    cannot be read is not a place such a leg could run."""
+    try:
+        resolve_runtime_profile(adapter, profile)
+    except ModelProfileError:
+        return False
+    return True
+
+
 def resolve_runtime_profile(
     adapter: str,
     profile: str,

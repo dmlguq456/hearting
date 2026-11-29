@@ -3,8 +3,9 @@
 // Reads this TUI's actual current session selection from the native route and
 // records it in a scoped runtime-state file. The server identity publisher
 // verifies that record against the same process lifecycle (pid + start) and
-// the exact session id before its own SDK check; this entry publishes nothing
-// itself: no identity report, no peer write, no client calls. Routes without
+// the exact session id before its own SDK check; this entry publishes no
+// identity report, no peer write, no client calls. It only asks the shared pane
+// projector for this TUI's own header when the selection moves and on idle. Routes without
 // a selected session (home, custom, unknown) and teardown remove the record,
 // so a blank home never claims an identity. Teardown is also the TUI's exit:
 // it clears the selected session's Fleet wait, as Claude's SessionEnd and
@@ -155,6 +156,31 @@ function reportResumeOnce(mem, sid, own) {
   }
 }
 
+function projectPaneHeader(sid) {
+  // OpenCode 2 runs the server plugin in `serve`, which cannot prove this TUI nor
+  // know its pane. This TUI can: the shared projector's own may_report proof finds
+  // this process as its opencode ancestor and the record just written, and the
+  // pane is this TUI's HERDR_PANE_ID. Fire-and-forget; no retry, no timer.
+  for (const root of heartingRoots()) {
+    const script = path.join(root, "tools", "fleet", "herdr_projection.py")
+    if (!existsSync(script)) continue
+    try {
+      const child = spawn("python3", [script, "--harness", "opencode", "--session-id", sid,
+        "--no-report-session"], { detached: true, stdio: "ignore" })
+      child.on("error", () => {})
+      child.unref?.()
+    } catch {}
+    return
+  }
+}
+
+function projectOnIdle(type, event, sid) {
+  if (type !== "session.idle" || !sid) return
+  const props = (event && event.properties) || {}
+  const idleSid = cleanSid(props.sessionID) || cleanSid((props.info || {}).id)
+  if (!idleSid || idleSid === sid) projectPaneHeader(sid)
+}
+
 function syncRecord(api, mem, sourceHint = null) {
   const env = (typeof process !== "undefined" && process.env) || {}
   const own = ownLifecycle()
@@ -175,7 +201,8 @@ function syncRecord(api, mem, sourceHint = null) {
     const key = "S:" + sid
     const changed = mem.last !== key || (sourceHint && mem.source !== sourceHint)
     if (!changed) return true
-    if (mem.last !== key) {
+    const moved = mem.last !== key
+    if (moved) {
       mem.last = key
       mem.sequence = Math.max(Date.now() * 1000, (mem.sequence || 0) + 1)
       mem.source = ""
@@ -192,6 +219,7 @@ function syncRecord(api, mem, sourceHint = null) {
     writeFileSync(tmp, body, { encoding: "utf8", mode: 0o600 })
     renameSync(tmp, file)
     reportResumeOnce(mem, sid, own)
+    if (moved) projectPaneHeader(sid)
     return true
   } catch { return false }
 }
@@ -241,6 +269,7 @@ async function tui(api) {
       }))
       else unsubs.push(api.event.on(type, (event) => {
         syncRecord(api, mem, lifecycleSource(type, event, selectedSid(api)))
+        projectOnIdle(type, event, selectedSid(api))
       }))
     }
   } catch {
@@ -319,6 +348,7 @@ function setup(api) {
         const sid = selectedSid(api)
         if (type === "session.deleted" && deletedSid(event) === sid) clearRecord()
         syncRecord(api, mem, lifecycleSource(type, event, sid))
+        projectOnIdle(type, event, sid)
       }))
     }
   } catch {
