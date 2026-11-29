@@ -5,10 +5,11 @@ The list shows a window by the name Claude gave its process when it registered,
 ``<folder>-<xx>`` (``nameSource: derived``), kept across /clear, compaction and an in-process
 resume. Fleet's number is stored per session id. After compaction, a resume (in a new process or
 in the same one) and a conversation sent to the background, the number the window's row shows
-is the name's number, and the name itself never changes. A number another live session holds is
+is the name's number, and the name itself never changes (a conversation sent to the background
+is the exception since 11-29: it takes its own new number and the window's stays reserved). A number another live session holds is
 never taken, and a number a session moves off stays its address while it lives: it never reaches
 another session. Only certain evidence moves a number: the window's own record with its process
-start time, not a row a later writer replaced, and for a held conversation the window #1849 chose.
+start time, not a row a later writer replaced.
 Real child processes stand in for Claude; their records sit in an isolated Claude home. Made-up
 ids only.
 """
@@ -260,7 +261,7 @@ class SessionNameNumber(unittest.TestCase):
         self.assertIsNone(session_tags.assigned_tag("claude", OLD))
 
     # --- conversation sent to the background (#1849) -----------------------------------------
-    def test_background_split_shows_the_window_name_number(self):
+    def test_background_split_gives_the_conversation_its_own_number(self):
         self.spawn("first", "--resume", OLD)
         self.record("first", OLD, "proj-8e")
         self.fleet_pass(self.row("first", OLD))
@@ -274,15 +275,17 @@ class SessionNameNumber(unittest.TestCase):
         self.record("viewer", OLD, "proj-82", parkedJobId=JOB)
         rows = self.fleet_pass(self.row("viewer", OLD), self.row("held", NEW, kind="bg"))
         self.assertEqual([s.session_id for s in rows], [NEW])
-        self.assertSame("viewer", NEW)
+        # 11-29: the conversation has its own number (never the window's); the window's stays reserved.
+        self.assertNotEqual(session_tags.assigned_tag("claude", NEW), "82")
+        self.assertEqual(session_tags.assigned_tag("claude", OLD), "82")
 
-    def test_split_seen_first_still_shows_the_window_name_number(self):
+    def test_split_seen_first_gives_the_conversation_its_own_number(self):
         self.spawn("viewer", "--resume", OLD)
         self.spawn("held", "--session-id", NEW, "--fork-session", "--resume", "/h/.claude/projects/p/%s.jsonl" % OLD)
         self.record("held", NEW, kind="bg", jobId=JOB, startedAt=1_700_000_500_000)
         self.record("viewer", OLD, "proj-82", parkedJobId=JOB)
         self.fleet_pass(self.row("viewer", OLD), self.row("held", NEW, kind="bg"))
-        self.assertSame("viewer", NEW)
+        self.assertNotEqual(session_tags.assigned_tag("claude", NEW), "82")   # 11-29: its own new number
 
     # --- what never moves --------------------------------------------------------------------
     def test_a_number_another_live_session_holds_is_never_taken(self):
@@ -451,8 +454,8 @@ class SessionNameNumber(unittest.TestCase):
                 self.assertEqual(session_tags.assigned_tag(harness, OLD), current)
                 self.assertNotEqual(session_tags.assigned_tag("claude", EARLIER), current)
 
-    # --- a held conversation is named only by the window #1849 chose (review 4) ------------------
-    def test_a_held_conversation_takes_no_name_from_another_process(self):
+    # --- a held conversation is named by no window while parked (review 4, 11-29) ---------------
+    def test_a_held_conversation_takes_no_name_from_any_process(self):
         for other_sid in (OLD, NEW):
             with self.subTest(other=other_sid):
                 self.fresh()
@@ -470,7 +473,9 @@ class SessionNameNumber(unittest.TestCase):
                 self.spawn("other", "--resume", other_sid)
                 self.record("other", other_sid, "proj-91")
                 session_tags.assign(rows)
-                self.assertEqual(session_tags.assigned_tag("claude", NEW), "82")
+                # 11-29: the window's name names no one while it is parked, so the conversation
+                # keeps its own number whatever other process reports.
+                self.assertNotEqual(session_tags.assigned_tag("claude", NEW), "82")
 
     # --- a retired earlier session hands its seat over (review 5) --------------------------------
     def test_a_retired_earlier_session_hands_its_seat_to_the_next_report(self):
