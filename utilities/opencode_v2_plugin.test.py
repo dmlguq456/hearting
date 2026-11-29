@@ -2334,5 +2334,172 @@ await cleanup()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+
+class RestartedV2InstanceTest(unittest.TestCase):
+    """An install restarts the OpenCode 2 plugin: the new instance has seen no event of a
+    session that was already resting, and still delivers its waiting peer message."""
+
+    def test_a_restarted_v2_instance_tries_a_resting_recipient_once_per_new_message(self):
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required for behavioral carrier checks")
+        script = r"""
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import {createHash} from 'node:crypto'
+const source = fs.readFileSync(process.env.PLUGIN_PATH, 'utf8')
+const extract = (start, end) => {
+  const a = source.indexOf(start), b = source.indexOf(end, a)
+  assert(a >= 0 && b > a, `missing actual source: ${start}`)
+  return source.slice(a, b)
+}
+const setup = new Function('ctx', 'path', 'readdirSync', 'readFileSync', 'realpathSync', 'createHash',
+  'setInterval', 'isWorkerSession', 'pendingPeerDelivery', 'pendingPeerSpawn', 'statSync', `
+   const sessionInfoById = new Map(), v2SessionInfo = new Map();
+   const carrierCommand = async () => null, baseDir = () => ctx.directory;
+   ${extract('const CARRIER_ENV =', '// One bounded sweep step')}
+   ${extract('function createCompletionCarrier(ctx)', '// Session card / tidy notice')}
+   return {carrier: createCompletionCarrier(ctx),
+     foreign: id => { if (!v2ForeignSessions.has(ctx)) v2ForeignSessions.set(ctx, new Set()); v2ForeignSessions.get(ctx).add(id) },
+     child: id => v2SessionInfo.set(id, {parentID: 'P'})}`)
+const folder = {mtime: 100}
+const outcome = {W: 'not-idle:busy', F: 'not-root-session'}
+const tried = []
+let listing = {}, spawns = 0
+const make = nativeHost => {
+  let tick = null
+  const api = setup({directory: '/fx', nativeHost, client: {session: {promptAsync: async () => ({})},
+      app: {log: async () => {}}}}, path, fs.readdirSync, fs.readFileSync, fs.realpathSync, createHash,
+    fn => { tick = fn; return {unref() {}} }, () => false,
+    // The real delivery marks another directory's session from its native root check.
+    async (_ctx, id) => { tried.push(id); if (outcome[id] === 'not-root-session') api.foreign(id); return outcome[id] || 'processed' },
+    async (sid, options) => {
+      assert.equal(sid, null); assert.deepEqual(options, ['--recipients']); spawns++
+      return {code: 0, out: JSON.stringify({directory: '/fx/pending', sessions: listing})}
+    },
+    file => { assert.equal(file, '/fx/pending'); return {mtimeMs: folder.mtime} })
+  return {api, tick: () => tick}
+}
+const drain = async () => { for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve)) }
+const count = id => tried.filter(value => value === id).length
+assert.equal(make(undefined).tick(), null, 'an OpenCode 1 instance still arms on its first env()')
+const {api, tick} = make('v2')
+assert.equal(typeof tick(), 'function', 'the OpenCode 2 instance did not arm its timer at start')
+const run = async (times = 1) => { for (let i = 0; i < times; i++) { tick()(); await drain() } }
+// A resting session this instance never saw an event of is tried at the first look.
+listing = {B: ['b1']}
+await run()
+assert.deepEqual(tried, ['B'])
+// The first look had no stamp: one more listing, then an unchanged folder spawns nothing.
+await run(4)
+assert.equal(spawns, 2)
+assert.deepEqual(tried, ['B'])
+// A busy session is tried once however often the folder changes, and again for a new message.
+listing = {B: ['b1'], W: ['w1']}
+for (let i = 0; i < 4; i++) { folder.mtime++; await run() }
+assert.equal(count('W'), 1)
+assert.equal(count('B'), 1)
+listing = {B: ['b1'], W: ['w2', 'w1']}; folder.mtime++; await run()
+assert.equal(count('W'), 2)
+// A session whose status says it is working is left to its own idle event.
+api.carrier.status('K', 'working'); listing = {K: ['k1']}; folder.mtime++; await run()
+assert.equal(count('K'), 0)
+// Another directory's session is asked once; a child session never.
+api.child('C'); listing = {F: ['f1'], C: ['c1']}; folder.mtime++; await run()
+listing = {F: ['f2', 'f1'], C: ['c2', 'c1']}; folder.mtime++; await run()
+assert.equal(count('F'), 1)
+assert.equal(count('C'), 0)
+api.carrier.dispose(true)
+console.log(JSON.stringify({tried, spawns}))
+"""
+        result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT, env=dict(
+            BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js")),
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def run_two_instances(self, *, claimed_elsewhere=False):
+        """Two plugin instances (separate module loads, as after a restart) of one directory
+        find the same waiting message; the real `peer-message.py` claim decides who sends."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required for the native plugin harness")
+        spec = importlib.util.spec_from_file_location("opencode_idle_peer", ROOT / "utilities/peer-message.py")
+        peer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(peer)
+        script = r"""
+import assert from 'node:assert/strict'
+import { pathToFileURL } from 'node:url'
+const ticks = []
+globalThis.setInterval = fn => { ticks.push(fn); return { unref() {} } }
+const sid = process.env.TARGET_SID
+const sent = [], waiting = []
+let released = false
+const nativeResponse = data => ({ data, response: { ok: true, status: 200 } })
+const session = {
+  get: async () => nativeResponse({ id: sid, projectID: 'fixture', title: 'fixture',
+    location: { directory: process.cwd() }, time: { created: 1, updated: 1 } }),
+  // Neither instance passes its idle check before both listed the row as pending.
+  wait: () => new Promise(resolve => {
+    waiting.push(resolve)
+    if (waiting.length >= 2) { released = true; waiting.splice(0).forEach(go => go()) }
+  }),
+  messages: async () => nativeResponse(sent.map((text, index) => ({ info: { id: `msg_${index}`,
+    sessionID: sid, role: 'user', time: { created: Date.now() } }, parts: [{ type: 'text', text }] }))),
+  promptAsync: async request => { sent.push(request.body.parts[0].text); return { response: { ok: true, status: 204 } } },
+}
+const instances = []
+for (const tag of ['a', 'b']) {
+  const { AgentHarnessGuards } = await import(pathToFileURL(process.env.PLUGIN_PATH).href + '?' + tag)
+  instances.push(await AgentHarnessGuards({ directory: process.cwd(), nativeHost: 'v2',
+    client: { session, app: { log: async () => {} } } }, { initialize: false }))
+}
+assert.equal(ticks.length, 2, 'each instance arms its timer at start')
+for (const tick of ticks) tick()
+for (let i = 0; i < 150 && !released; i++) await new Promise(resolve => setTimeout(resolve, 100))
+assert(released, 'the two instances did not both reach the idle check')
+await new Promise(resolve => setTimeout(resolve, 4000))   // room for a second send, were one made
+for (const hooks of instances) hooks.dispose?.({ silent: true })
+console.log(JSON.stringify({ sent: sent.length }))
+"""
+        with ExitStack() as stack:
+            root = Path(fixture_tempdir(stack))
+            sid = "ses_idleholdfixture"
+            recipient = {"harness": "opencode", "session_id": sid}
+            (root / "harness" / "dispatch").mkdir(parents=True)
+            (root / "harness" / "dispatch" / "jobs.log").touch()
+            state = {"HOME": str(root / "home"), "XDG_STATE_HOME": str(root / "state"),
+                     "XDG_CONFIG_HOME": str(root / "config"), "XDG_DATA_HOME": str(root / "data"),
+                     "XDG_CACHE_HOME": str(root / "cache"), "AGENT_PEER_LEDGER_ROOT": str(root / "peer"),
+                     "HARNESS_STATE_ROOT": str(root / "harness"),
+                     "AGENT_DISPATCH_JOBS": str(root / "harness" / "dispatch" / "jobs.log"),
+                     "AGENT_RUNTIME_ROOT": str(root / "runtime")}
+            with mock.patch.dict(os.environ, state):
+                _text, ref = peer.prepare_peer_message("[report] idle hold fixture", {
+                    "harness": "codex", "session_id": "sender"}, recipient, defer=True)
+                if claimed_elsewhere:
+                    # The session shell's courier holds the claim from its own live process.
+                    holder = subprocess.Popen(["sleep", "60"])
+                    stack.callback(holder.wait)
+                    stack.callback(holder.kill)
+                    from dispatch_contract import process_start_ticks
+                    self.assertTrue(peer.reserve_pending_herdr(ref, recipient, claimant={
+                        "pid": holder.pid, "start": process_start_ticks(holder.pid)}))
+                run = subprocess.run([node, "--input-type=module", "-e", script], cwd=root, env={
+                    **BASE_ENV, **state, "AGENT_HOME": str(ROOT), "TARGET_SID": sid,
+                    "PLUGIN_PATH": str(ROOT / "adapters/opencode/plugins/hearting-guards.js"),
+                    "PYTHONDONTWRITEBYTECODE": "1"}, text=True, capture_output=True, timeout=40)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                return json.loads(run.stdout.strip().splitlines()[-1])["sent"], peer._read_pending(ref)
+
+    def test_two_v2_instances_that_find_one_waiting_message_send_it_once(self):
+        sent, row = self.run_two_instances()
+        self.assertEqual(sent, 1)
+        self.assertIn(row["state"], {"queued", "unverified"})
+
+    def test_a_message_the_shell_courier_holds_is_not_sent_by_a_restarted_instance(self):
+        sent, row = self.run_two_instances(claimed_elsewhere=True)
+        self.assertEqual(sent, 0)
+        self.assertEqual(row["state"], "pending")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1367,6 +1367,37 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ambiguous"):
                 peer_message.read_peer_payload(ref)
 
+    def test_pending_recipients_lists_waiting_opencode_sessions_newest_first_and_writes_nothing(self):
+        # An OpenCode 2 plugin instance an install restarted asks this for the sessions it
+        # has seen no event of; the per-session `pending --to-session-id` read stays the authority.
+        def opencode(sid):
+            return {"harness": "opencode", "session_id": sid}
+        empty = peer_message.pending_recipient_sessions("opencode")
+        self.assertEqual(empty["sessions"], {})
+        self.assertFalse(Path(empty["directory"]).exists(), "listing created the pending folder")
+        _text, older = self.pending("older to a", recipient=opencode("ses_a"))
+        _text, newer = self.pending("newer to b", recipient=opencode("ses_b"))
+        _text, newest = self.pending("newest to a", recipient=opencode("ses_a"))
+        self.pending("to a codex session")
+        _text, sent = self.pending("in flight to c", recipient=opencode("ses_c"))
+        peer_message._save_pending(dict(peer_message._read_pending(sent), state="unverified"))
+        folder = Path(empty["directory"])
+        before = {path.name: (path.stat().st_mtime_ns, path.stat().st_size) for path in folder.iterdir()}
+        folder_time = folder.stat().st_mtime_ns
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(peer_message.main(["pending", "--to-harness", "opencode", "--recipients"]), 0)
+        listed = json.loads(out.getvalue())
+        self.assertEqual(listed["directory"], str(folder))
+        self.assertEqual(list(listed["sessions"].items()), [("ses_a", [newest, older]), ("ses_b", [newer])])
+        self.assertEqual(peer_message.pending_recipient_sessions("opencode", limit=1, refs_per_session=1)["sessions"],
+                         {"ses_a": [newest]})
+        self.assertEqual({path.name: (path.stat().st_mtime_ns, path.stat().st_size) for path in folder.iterdir()},
+                         before)
+        self.assertEqual(folder.stat().st_mtime_ns, folder_time)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(peer_message.main(["pending", "--to-harness", "opencode"]), 2)
+
     def test_pending_retry_reuses_ref_but_different_body_or_sid_does_not(self):
         text, ref = self.pending()
         renamed = dict(self.sender, name="renamed")

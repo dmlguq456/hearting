@@ -2,7 +2,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawnSync, spawn } from "node:child_process"
-import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync, statSync } from "node:fs"
 import { createHash } from "node:crypto"
 
 if (!process.env.PYTHONPYCACHEPREFIX && !process.env.PYTHONDONTWRITEBYTECODE) {
@@ -2284,6 +2284,35 @@ function createCompletionCarrier(ctx) {
     } finally { clearTimeout(timeout); busy.delete(sid) }
   }
 
+  // OpenCode 2: a plugin instance an install or a restart started has seen no event of a
+  // session that was already resting, so the timer runs from the instance's start and, when
+  // the pending folder changed, asks which sessions a peer message waits for. A session met
+  // this way is tried once per new message (pendingPeerDelivery still checks root, directory
+  // and idle before it sends); a busy one is left to its next `session.idle`, the ordinary
+  // path. An unchanged folder spawns nothing.
+  let peerFolder = null
+  const peerTried = new Map()
+  async function waitingPeers() {
+    let mtime = null
+    try { if (peerFolder) mtime = statSync(peerFolder.path).mtimeMs } catch {}
+    if (peerFolder && mtime === peerFolder.mtime) return []
+    const { code, out } = await pendingPeerSpawn(null, ["--recipients"], 3000)
+    let listed = null
+    try { listed = code === 0 ? JSON.parse(out || "null") : null } catch {}
+    if (typeof listed?.directory !== "string" || !listed.sessions || typeof listed.sessions !== "object") return []
+    // Stamped with the look taken before the listing, so a write during it is seen next tick.
+    peerFolder = { path: listed.directory, mtime }
+    const fresh = []
+    for (const [id, refs] of Object.entries(listed.sessions)) {
+      if (!Array.isArray(refs)) continue
+      const tried = peerTried.get(id)
+      if (!tried || refs.some(ref => !tried.has(ref))) fresh.push(id)
+      peerTried.set(id, new Set(refs))
+    }
+    for (const id of peerTried.keys()) if (!Object.hasOwn(listed.sessions, id)) peerTried.delete(id)
+    return fresh
+  }
+
   async function owed(sid) {
     await loadRoots(sid)
     if (!sid) return false
@@ -2550,6 +2579,47 @@ function createCompletionCarrier(ctx) {
     }
   }
 
+  // One timer per instance: the first env() arms it, and on OpenCode 2 the instance's start.
+  function arm() {
+    if (timer) return
+    timer = setInterval(() => {
+      const v2 = ctx.nativeHost === "v2"
+      const idlePeers = []
+      for (const id of sessions) {
+        // OpenCode 2: every plugin instance of the shared service sees every
+        // session; one known to be another directory's or a child spawns nothing.
+        if (v2 && v2ForeignSession(ctx, id)) continue
+        // The watch pass runs after the completion carrier has settled (deliver holds `busy`
+        // until then, so a pass started beside it would always turn back), and not at all
+        // when the carrier just opened this session's turn.
+        opened.delete(id)
+        deliver(id).catch(() => {}).finally(() => {
+          if (status.get(id) === "idle" && !opened.has(id)) watchWake(id).catch(() => {})
+        })
+        if (status.get(id) === "idle") idlePeers.push(id)
+      }
+      if (!v2) {
+        for (const id of idlePeers) pendingPeerDelivery(ctx, id).catch(() => {})
+        return
+      }
+      // One idle-peer pass at a time, one session after another: the helper
+      // children never pile up on the shared service, however many are idle.
+      if (peerSweep) return
+      peerSweep = (async () => {
+        for (const id of idlePeers) {
+          if (sessions.has(id) && status.get(id) === "idle") await pendingPeerDelivery(ctx, id).catch(() => {})
+        }
+        for (const id of await waitingPeers().catch(() => [])) {
+          if (idlePeers.includes(id) || v2ForeignSession(ctx, id) || knownChildSession(id)
+              || ["busy", "retry", "blocked", "working"].includes(status.get(id))) continue
+          await pendingPeerDelivery(ctx, id).catch(() => {})
+        }
+      })().finally(() => { peerSweep = null })
+    }, CARRIER_INTERVAL_MS)
+    timer.unref?.()
+  }
+  if (ctx.nativeHost === "v2" && available()) arm()
+
   return {
     async activate(sid) {
       if (!sid || !available()) return false
@@ -2568,38 +2638,7 @@ function createCompletionCarrier(ctx) {
       // sessions only, so a launch from it must not be told this carrier will wake it.
       if (knownChildSession(sid)) return null
       sessions.add(sid)
-      if (!timer) {
-        timer = setInterval(() => {
-          const v2 = ctx.nativeHost === "v2"
-          const idlePeers = []
-          for (const id of sessions) {
-            // OpenCode 2: every plugin instance of the shared service sees every
-            // session; one known to be another directory's or a child spawns nothing.
-            if (v2 && v2ForeignSession(ctx, id)) continue
-            // The watch pass runs after the completion carrier has settled (deliver holds `busy`
-            // until then, so a pass started beside it would always turn back), and not at all
-            // when the carrier just opened this session's turn.
-            opened.delete(id)
-            deliver(id).catch(() => {}).finally(() => {
-              if (status.get(id) === "idle" && !opened.has(id)) watchWake(id).catch(() => {})
-            })
-            if (status.get(id) === "idle") idlePeers.push(id)
-          }
-          if (!v2) {
-            for (const id of idlePeers) pendingPeerDelivery(ctx, id).catch(() => {})
-            return
-          }
-          // One idle-peer pass at a time, one session after another: the helper
-          // children never pile up on the shared service, however many are idle.
-          if (peerSweep) return
-          peerSweep = (async () => {
-            for (const id of idlePeers) {
-              if (sessions.has(id) && status.get(id) === "idle") await pendingPeerDelivery(ctx, id).catch(() => {})
-            }
-          })().finally(() => { peerSweep = null })
-        }, CARRIER_INTERVAL_MS)
-        timer.unref?.()
-      }
+      arm()
       log("env", sid, "carrier-armed")
       return `${CARRIER_KIND}:${sid}`
     },
@@ -2809,8 +2848,9 @@ function pendingPeerSpawn(sid, options, timeoutMs) {
     const finish = (code) => { if (finished) return; finished = true; clearTimeout(timer); resolve({ code, out }) }
     const timer = setTimeout(() => { try { child?.kill("SIGKILL") } catch {} finish(null) }, timeoutMs)
     try {
+      // No sid: `--recipients`, the sessions any message waits for (createCompletionCarrier).
       child = spawn("python3", [path.join(root, "utilities", "peer-message.py"),
-        "pending", "--to-harness", "opencode", "--to-session-id", sid, ...options], {
+        "pending", "--to-harness", "opencode", ...(sid ? ["--to-session-id", sid] : []), ...options], {
         cwd: root, env: { ...process.env, AGENT_HOME: root, HEARTING_PEER_DISPLAY_GATE: "2" }, stdio: ["ignore", "pipe", "ignore"],
       })
     } catch { finish(null); return }
