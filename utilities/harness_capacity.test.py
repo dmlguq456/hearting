@@ -19,6 +19,8 @@ MODULE = Path(__file__).with_name("harness-capacity.py")
 SPEC = importlib.util.spec_from_file_location("harness_capacity_under_test", MODULE)
 C = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(C)
+sys.path.insert(0, str(MODULE.parent))
+import dispatch_capacity_evidence  # noqa: E402
 
 
 _STATE_TMP = None
@@ -1345,7 +1347,9 @@ class ClaudeWorkerHomeGaugeTest(unittest.TestCase):
     a Claude owner and none inside a Codex owner. A registered Claude worker's CLAUDE_CONFIG_DIR is
     its masked worker home, holding neither the credential (so the account cache never bound) nor
     statusline taps; its native Claude reads the store CLAUDE_SECURESTORAGE_CONFIG_DIR names
-    (empty = ~/.claude). The gauge now reads the account the worker runs on."""
+    (empty = ~/.claude). The account cache follows that store (Fleet `usage_api._home`) unless the
+    worker's environment picks its own login; the statusline taps stay where they always were, the
+    config home, so a mask yields no taps rather than another account's."""
 
     FIXTURE = ClaudeAccountCacheTest.FIXTURE
     credential = ClaudeAccountCacheTest.credential
@@ -1366,11 +1370,14 @@ class ClaudeWorkerHomeGaugeTest(unittest.TestCase):
         self.state = self.root / "fleet-state"
         self.state.mkdir()
         self.now = self.FIXTURE["now"]
-        patch = mock.patch.dict(os.environ, {
+        env = {key: value for key, value in os.environ.items()
+               if key not in dispatch_capacity_evidence.ENV_AUTH_NAMES}
+        env.update({
             "HOME": str(self.user), "CLAUDE_CONFIG_DIR": str(self.mask),
             "HEARTING_WORKER_HOME": str(self.mask), "CLAUDE_SECURESTORAGE_CONFIG_DIR": "",
             "FLEET_USAGE_STATE_DIR": str(self.state),
             "HARNESS_CAPACITY_SCORES": "codex:12,opencode:34", "AGENT_DISPATCH_JOBS": ""})
+        patch = mock.patch.dict(os.environ, env, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
         scope = mock.patch("dispatch_capacity_evidence._scope_candidates", return_value={})
@@ -1401,12 +1408,14 @@ class ClaudeWorkerHomeGaugeTest(unittest.TestCase):
         with self.main_session():
             self.assertEqual(C.capacity_scores(now=self.now)["claude"], worker)
 
-    def test_a_claude_worker_falls_back_to_its_accounts_taps(self):
+    def test_a_worker_never_reads_taps_outside_its_own_config_home(self):
+        """The mask holds no taps. The account home's taps were written by sessions that may run
+        another account's config, so no cache and a bare mask is unknown, as on main."""
         self.taps()
         self.credential()
         report = self.report()
-        self.assertEqual(report["sources"]["claude"], "taps")
-        self.assertEqual(report["freshness"]["claude"]["raw_headroom"], self.FIXTURE["taps_score"])
+        self.assertIsNone(report["scores"]["claude"])
+        self.assertEqual(report["sources"]["claude"], "unknown:no-fresh-taps")
         self.assertFalse((self.mask / ".statusline").exists())   # nothing was written into the mask
 
     def test_a_worker_on_another_account_does_not_read_this_accounts_gauge(self):
@@ -1420,6 +1429,17 @@ class ClaudeWorkerHomeGaugeTest(unittest.TestCase):
             report = self.report()
         self.assertIsNone(report["scores"]["claude"])
         self.assertEqual(report["sources"]["claude"], "unknown:no-fresh-taps")
+
+    def test_a_worker_whose_environment_picks_its_login_does_not_read_the_file_accounts_cache(self):
+        """Review of PR 2009: A's file credential and cache (14% left); the worker inherited B's
+        token or API/provider setting, which `claude -p` prefers over the stored login."""
+        self.write_cache(self.payload(rl_5h=86, rl_7d=1, rl_ms=[]))
+        self.assertEqual(self.report()["scores"]["claude"], 14.0)       # no environment login: A's cache
+        for name in dispatch_capacity_evidence.ENV_AUTH_NAMES:
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: "b"}):
+                report = self.report()
+                self.assertIsNone(report["scores"]["claude"])
+                self.assertEqual(report["sources"]["claude"], "unknown:no-fresh-taps")
 
     def test_a_truly_unknown_gauge_stays_unknown_neither_full_nor_empty(self):
         self.taps()
@@ -1443,6 +1463,20 @@ class ClaudeWorkerHomeGaugeTest(unittest.TestCase):
                                           "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(self.home)}):
             report = self.report()
         self.assertEqual((report["scores"]["claude"], report["sources"]["claude"]), (70.0, "taps"))
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
+    def test_an_unreadable_config_path_is_unknown_not_an_error_for_the_whole_placement(self):
+        """Review of PR 2009: a config home whose parent cannot be searched raised PermissionError
+        out of the score read and stopped the placement. Claude alone is unknown."""
+        parent = self.root / "sealed"
+        (parent / "config").mkdir(parents=True)
+        parent.chmod(0)
+        self.addCleanup(parent.chmod, 0o700)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(parent / "config"),
+                                          "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(parent / "config")}):
+            report = self.report()
+        self.assertIsNone(report["scores"]["claude"])
+        self.assertEqual(report["sources"]["claude"], "unknown:no-fresh-taps")
 
     def test_a_skipped_claude_gauge_is_not_read_inside_a_worker(self):
         self.write_cache()

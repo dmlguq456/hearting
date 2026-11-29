@@ -9,6 +9,7 @@ import json
 import math
 import os
 import socket
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -24,18 +25,30 @@ class _Credential:
         self.token, self.generation, self.reason = token, generation, reason
 
 
+def _env_picks_login():
+    """True when the environment (token, API key, provider) picks the login; unreadable counts as true.
+
+    The variable list is the capacity-scope reader's, in `utilities/`."""
+    try:
+        utilities = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "..", "utilities"))
+        if utilities not in map(os.path.normpath, sys.path):
+            sys.path.insert(0, utilities)
+        from dispatch_capacity_evidence import ENV_AUTH_NAMES
+        return any(os.environ.get(name) for name in ENV_AUTH_NAMES)
+    except Exception:
+        return True
+
+
 def _home():
     """Where Claude keeps this process's credential.
 
-    ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` names that store when it is set; empty
-    means ``~/.claude``, the native default (the worker-home builder reads it
-    the same way). A registered Claude worker always runs with it set, because
-    its ``CLAUDE_CONFIG_DIR`` is a masked worker home holding no credential:
-    reading the mask left every usage read inside a Claude worker unknown.
-    Otherwise this is the config home, as before.
+    A registered Claude worker's ``CLAUDE_CONFIG_DIR`` is a masked home with no
+    credential; its native Claude reads ``CLAUDE_SECURESTORAGE_CONFIG_DIR``
+    (empty = ``~/.claude``), so that store answers, unless the environment
+    picks the worker's login itself. Otherwise the config home, as before.
     """
     store = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
-    if store is not None:
+    if store is not None and not _env_picks_login():
         return store or os.path.expanduser("~/.claude")
     return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 

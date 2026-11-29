@@ -165,6 +165,37 @@ class ClaudeUsageAccountTests(unittest.TestCase):
             self.assertEqual(usage_api._home(), str(mask))
             self.assertIsNone(usage_cache.read("claude")["payload"])
 
+    def test_a_worker_whose_environment_picks_its_login_does_not_use_the_stored_account(self):
+        """Review of PR 2009: the store variable is the stored login's place; a worker that
+        inherited a token, API key or provider setting runs on another account, so its cache is
+        unknown (the mask, as before) and the name list is the capacity-scope reader's own."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "utilities"))
+        import dispatch_capacity_evidence as evidence
+        self.cached()
+        mask = self.root / "worker-home"
+        mask.mkdir()
+        base = {"CLAUDE_CONFIG_DIR": str(mask), "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(self.auth)}
+        for name in evidence.ENV_AUTH_NAMES:
+            with self.subTest(name=name), mock.patch.dict(os.environ, {**base, name: "b"}):
+                self.assertEqual(usage_api._home(), str(mask))
+                self.assertIsNone(usage_cache.read("claude")["payload"])
+        with mock.patch.dict(os.environ, base):
+            for name in evidence.ENV_AUTH_NAMES:
+                os.environ.pop(name, None)
+            self.assertEqual(usage_api._home(), str(self.auth))
+
+    def test_a_process_without_the_store_variable_keeps_its_config_home(self):
+        """The main session and Fleet itself set no store variable: same path before and after,
+        whether or not a login is picked by the environment."""
+        home = self.root / "home"
+        env = {key: value for key, value in os.environ.items()
+               if key != "CLAUDE_SECURESTORAGE_CONFIG_DIR"}
+        for config, expected in ((str(self.auth), str(self.auth)), ("", str(home / ".claude"))):
+            for extra in ({}, {"CLAUDE_CODE_OAUTH_TOKEN": "b"}, {"ANTHROPIC_API_KEY": "b"}):
+                with mock.patch.dict(os.environ, {**env, **extra, "HOME": str(home),
+                                                  "CLAUDE_CONFIG_DIR": config}, clear=True):
+                    self.assertEqual(usage_api._home(), expected)
+
     def test_missing_invalid_unreadable_and_legacy_unbound_cache_are_unknown(self):
         self.cached()
         for content, reason in ((None, "credential-not-found"), ("{", "credential-invalid"),
