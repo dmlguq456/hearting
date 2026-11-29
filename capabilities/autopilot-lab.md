@@ -218,11 +218,13 @@ For `eval`, `eval-run` is likewise a supervised detached run whose termination
 advances `metrics`, and `sync` is the terminal node.
 
 Release activation attaches checks to existing runs without restarting them;
-`hearting run resource-observers` repeats this operation. That observer looks every
-20 seconds, well inside a supervisor's minute, so the installed release judges and
-notifies even for a route sealed on an older one; metric files are still read once a
-minute and an unconfirmed notice is offered again no sooner than a minute later. A
-run that declares source bindings may still be judged by that older release. For scoring alongside
+`hearting run resource-observers` repeats this operation. That observer renews its claim
+on a run every 20 seconds, ahead of a supervisor's minute, so the installed release judges
+and notifies even for a route sealed on an older one; judging and metric reads stay once a
+minute and a run's last look is judged in full. If one turn plus its 20-second sleep passes
+a minute, the older release may read once and the next turn takes the run back. An
+unconfirmed notice returns no sooner than a minute later, except for a new event or a final
+look. A run that declares source bindings may still be judged by that older release. For scoring alongside
 a live resource, `resource-runner observe` takes the usual start arguments and
 its own run id/log. It inherits the resource's route/node and recipients, records
 its own exit, and leaves the stage predecessor unchanged.

@@ -1434,9 +1434,11 @@ class ExperimentObservationTest(unittest.TestCase):
         self.assertEqual(tracker["longest_quiet_seconds"], step)
         self.assertEqual(tracker["unit_seconds"], step)  # and the time per unit the ETA is made of
 
-    def _epoch_run(self, *, step, total, first=0, until, poll=600, planned=None, unit="epoch", stop=None):
+    def _epoch_run(self, *, step=None, total, first=0, until, poll=600, planned=None, unit="epoch", stop=None,
+                   rises=None, start=None):
         """The real observer on a virtual clock for a run whose counter rises every `step` seconds
-        from `first`; returns `{time: observation}` for every look."""
+        (or at each of `rises`) from `first`; returns `{time: observation}` for every look, the
+        first at `start` (default: one poll in)."""
         looks = {}
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1449,9 +1451,13 @@ class ExperimentObservationTest(unittest.TestCase):
             run = {"run_id": "eta-run", "started_at": 0, "artifact_root": str(base / "artifact"),
                    "status": "running", **({"planned_seconds": planned} if planned else {})}
             with mock.patch.object(progress, "_observation_state_path", return_value=base / "state.json"):
-                for now in range(poll, until + 1, poll):
-                    done = int(min(now, stop or now) // step)
-                    written = done * step
+                for now in range(poll if start is None else start, until + 1, poll):
+                    if rises is None:
+                        done = int(min(now, stop or now) // step)
+                        written = done * step
+                    else:
+                        done = len([at for at in rises if at <= now])
+                        written = max([at for at in rises if at <= now], default=0)
                     looks[now] = progress.observe_experiment(run, registry, now, row_key="run",
                         started_at=0, status="running", alive=True, notify_events=False,
                         poll_interval_seconds=min(poll, 60),
@@ -1459,25 +1465,26 @@ class ExperimentObservationTest(unittest.TestCase):
                                   "updated_at": written, "age_s": now - written})["observation"]
         return looks
 
-    def test_a_twenty_second_reader_judges_as_the_minute_reader_did(self):
-        # The installed observer looks every 20 seconds; rate, step, ETA and the stop it tells match
-        # what a one-minute reader gives at the same instants (every 5 minutes both looked).
-        for step, total, unit, stop in ((130 * 60, 50, "epoch", 6 * 130 * 60), (60, 1000, "step", None)):
-            twenty = self._epoch_run(step=step, total=total, unit=unit, poll=20, until=10 * step + 4 * 3600, stop=stop)
-            minute = self._epoch_run(step=step, total=total, unit=unit, poll=60, until=10 * step + 4 * 3600, stop=stop)
-            for now in range(300, 10 * step + 4 * 3600 + 1, 300):
-                if now % step == 0 and now <= (stop or now):
-                    continue  # the look an increase lands on: its one-look rate is the gap since the last look
-                with self.subTest(step=step, now=now):
-                    for key in ("reached", "eta_seconds", "predicted_total_seconds", "rate_per_second"):
-                        expected, actual = minute[now].get(key), twenty[now].get(key)
-                        if isinstance(expected, float):
-                            self.assertAlmostEqual(actual, expected, places=6)
-                        else:
-                            self.assertEqual(actual, expected, key)
-                    self.assertEqual((twenty[now].get("stagnation") or {}).get("state"),
-                                     (minute[now].get("stagnation") or {}).get("state"))
-            if stop:  # the comparison covers a stop being told
+    def test_a_twenty_second_reader_judges_only_where_the_minute_reader_does(self):
+        # Between its minute looks the observer only marks its claim, so each look that judges, with
+        # every rate, step, ETA, quiet time and stop it tells, is the one-minute reader's at the same
+        # instant, and the looks in between give that look back. Even rises (130 min with a stop, 60 s)
+        # and uneven ones that once split the two readers (6001, 6041, 15081 s).
+        cases = ((dict(step=130 * 60, total=50, stop=6 * 130 * 60), 10 * 130 * 60 + 4 * 3600),
+                 (dict(step=60, total=1000, unit="step"), 4 * 3600),
+                 (dict(rises=(6001, 6041, 15081), total=70, unit="step"), 20000))
+        between = lambda look: {key: value for key, value in look.items()
+                                if key not in ("checkpoint_due", "due_checkpoint_at")}
+        for case, until in cases:
+            twenty = self._epoch_run(poll=20, start=0, until=until, **case)
+            minute = self._epoch_run(poll=60, start=0, until=until, **case)
+            for now, look in twenty.items():
+                with self.subTest(case=case, now=now):
+                    if now % 60 == 0:
+                        self.assertEqual(look, minute[now])
+                    else:
+                        self.assertEqual(between(look), between(minute[now - now % 60]))
+            if "stop" in case:  # the comparison covers a stop being told
                 self.assertIn("stagnant", {(look.get("stagnation") or {}).get("state") for look in twenty.values()})
 
     def test_a_twenty_second_reader_still_retries_an_unconfirmed_notice_once_a_minute(self):
