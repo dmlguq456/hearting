@@ -178,16 +178,6 @@ class StartArrangesItsTabTest(_StartHarness):
             self.assertEqual(peer._tidy_after_start(args, True, surface), " layout=tidied")
             self.assertEqual(len(self.tidies), 1)
 
-    def test_a_tmux_start_matches_its_pane_by_the_bare_id(self):
-        args = SimpleNamespace(placement="split", beside="%3@/tmp/tmux-fixture/default",
-                               pane="%5@/tmp/tmux-fixture/default")
-        for tab, tidied in ((("%3", "%5"), 1), (("%3", "%4", "%6", "%7"), 0)):
-            self.tidies.clear()
-            surface = SimpleNamespace(name="tmux", layout=lambda pane, tab=tab: {
-                "panes": [{"pane_id": pane} for pane in tab]})
-            peer._tidy_after_start(args, True, surface)
-            self.assertEqual(len(self.tidies), tidied, tab)
-
     def test_the_start_target_records_its_window_server(self):
         recorded = []
         with mock.patch.object(peer.peer_message, "grant_steward",

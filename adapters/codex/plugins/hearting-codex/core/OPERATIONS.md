@@ -3124,8 +3124,9 @@ grid-split and empty-shell decision. Only when none has room does it create one
 unfocused tab. A peer start with a reference pane finishes inside that tab —
 free grid cell, then an agent-free empty shell, then a split of the reference
 pane itself — only while the tab holds fewer than four panes; a tab of four
-or more takes no fifth, and the start reuses a confirmed empty shell of another
-tab of the workspace, else opens a new tab; another tab's pane is not split. Existing
+or more takes no fifth: the start reuses a confirmed empty shell of that tab, else
+of another tab of the workspace, else opens a new tab, and another tab's pane is
+not split. Existing
 tab names, layouts and sizes are preserved apart from filling an available grid
 cell. Openings in one workspace serialize on the
 peer-start claim `peer-starts/<sha256(session:workspace)>.lock`, the file pinned
@@ -3219,8 +3220,8 @@ panes: a peer start from the supervisor's pane opens the supervised session
 inside that tab and then arranges that tab once as `pane tidy` does, which puts
 the `⚑` pane at the top left. A supervisor tab that already holds four panes
 takes no fifth: the start reuses a confirmed empty shell of that tab, else of
-another tab of the workspace (another tab's pane, which may be someone else's, is not split), else opens a new tab, and then leaves the supervisor's tab
-alone. Fleet shows the arrangement without changing it. The
+another tab of the workspace, else opens a new tab (another tab's pane, which may
+be someone else's, is not split), and then leaves the supervisor's tab alone. Fleet shows the arrangement without changing it. The
 WHERE cell of a session's main row names its pane: Herdr `<workspace>:<tab>·<pane>`
 from the pane observation Fleet already reads, or tmux
 `<session>:<window>.<pane>` from one `list-panes` on the server `$TMUX` names
@@ -3236,7 +3237,7 @@ which with no `--pane` or `--beside` uses the calling pane (`HERDR_PANE_ID`)
 as its placement reference, in the Git primary checkout (the calling cwd outside
 Git) unless `--cwd` names another. `--beside` fixes the reference tab and
 placement stays inside it while that tab holds fewer than four panes; with four
-or more the start reuses a confirmed empty shell or opens a new tab, as above;
+or more the start takes a confirmed empty shell or a new tab, in the order above;
 it does not select the split direction; `--pane` retains explicit reuse. Placement follows the window
 contract above, and `start` holds the workspace claim through launch so
 concurrent starts cannot claim the same shell or subdivide a stale layout.
@@ -3247,15 +3248,7 @@ arranges that tab once with the same `pane tidy` arrangement inside its own
 workspace claim (tidy re-enters it); an already matching grid moves nothing.
 Its outcome ends the same receipt line as `layout=tidied|unchanged|unconfirmed:<note>`,
 and a tidy that cannot run leaves the start result as it is. A start that opened
-its pane in another tab leaves the reference tab alone and prints no `layout=`.
-When `retire` closes a pane it arranges the tab it left once the same way, after
-the close is recorded and receipted, so waiting for the workspace claim or an
-interrupt there cannot change the finished retire. The tab is the one the pane
-was in before the close; inside the claim the first remaining pane that a fresh
-read still places in that tab, in reading order, is the reference, so only a
-`⚑` pane moves (to the front) and no other order changes. A failed close, a tab
-with nothing left or no longer readable, a pane moved to another tab, or a tidy
-that cannot run leaves the retire result as it is. The new pane's
+its pane in another tab leaves the reference tab alone and prints no `layout=`. The new pane's
 split-cwd and launcher preparation finish under one fixed
 five-minute monotonic deadline, including a stable foreground-shell snapshot after bootstrap,
 before its single start request; caller-provided panes keep their existing path.

@@ -167,7 +167,6 @@ def _grid_matches(layout, cells):
 
 
 def _tidy_order(layout, caller):
-    caller = tmux_address(caller)[0] or caller  # a tmux layout lists bare ids
     panes = _reading(layout)
     first = next((p["pane_id"] for p in panes if any(
         _SUPERVISOR.match(p.get(key) or "") for key in ("display_agent", "title"))), caller)
@@ -861,8 +860,7 @@ class TmuxSurface:
         return None
 
     def lock_key(self, session):
-        socket = _real(self.socket) if self.socket else None
-        return hashlib.sha256(f"tmux:{socket}:{session}".encode()).hexdigest()
+        return hashlib.sha256(f"tmux:{self.socket}:{session}".encode()).hexdigest()
 
     def workspace_of(self, pane):
         found = self._describe(pane, "#{session_id}")
@@ -881,7 +879,7 @@ class TmuxSurface:
         except ValueError:
             return None
         ids = [p["pane_id"] for p in panes]
-        if self._target(pane) not in ids or len(ids) != len(set(ids)):
+        if pane not in ids or len(ids) != len(set(ids)):
             return None
         # Pane rects sit inside borders and status lines, so their union is the grid area.
         # A zoomed window reports overlapping rects; it is irregular, never a grid.
@@ -934,10 +932,9 @@ class TmuxSurface:
         return pane if pane and pane != avoid else None
 
     def split(self, pane, direction, cwd=None):
-        target = self._target(pane)
-        return target and self._created(self._tmux(
-            "split-window", "-d", "-t", target, "-h" if direction == "right" else "-v", "-l", "50%",
-            *(["-c", cwd] if cwd else []), "-P", "-F", "#{pane_id}"), target)
+        return self._created(self._tmux(
+            "split-window", "-d", "-t", pane, "-h" if direction == "right" else "-v", "-l", "50%",
+            *(["-c", cwd] if cwd else []), "-P", "-F", "#{pane_id}"), pane)
 
     def new_tab(self, session, cwd=None):
         return self._created(self._tmux(
@@ -1214,7 +1211,7 @@ class TmuxSurface:
                   "identity": identity, "names": (session_name, name),
                   "active": active.strip() if active is not None else None,
                   "tabs": {t["tab_id"] for t in tabs or []}, "original_layout": original}
-        if (self._target(pane) not in identity or len(focus) != 1 or active is None or tabs is None
+        if (pane not in identity or len(focus) != 1 or active is None or tabs is None
                 or any(not re.fullmatch(r"%[0-9]+", p["pane_id"]) for p in panes)):
             raise _TidyError("pane-snapshot-unconfirmed")
         if not layout["zoomed"]:
@@ -1290,8 +1287,7 @@ def place(surface, pane=None, workspace=None, *, same_tab=False):
     if found:
         return found
     if same_tab and len(layout["panes"]) < 4:
-        rect = next((p.get("rect") for p in layout["panes"]
-                     if p.get("pane_id") == (tmux_address(pane)[0] or pane)), None)
+        rect = next((p.get("rect") for p in layout["panes"] if p.get("pane_id") == pane), None)
         keys = ("x", "y", "width", "height")
         if not isinstance(rect, dict) or any(type(rect.get(k)) is not int for k in keys):
             return None
@@ -1722,10 +1718,8 @@ def _tidy_tmux(surface, base, desired, cells, result):
         raise
 
 
-def tidy_panes(*, near=None, tab=None):
-    """Rearrange only the caller's existing panes, once, with no typed input.
-
-    ``tab`` names the tab the caller means: a pane that has moved elsewhere is not tidied."""
+def tidy_panes(*, near=None):
+    """Rearrange only the caller's existing panes, once, with no typed input."""
     from session_tidy import is_worker
     if is_worker():
         return TidyResult("none", notes=["worker-refused"])
@@ -1751,8 +1745,6 @@ def tidy_panes(*, near=None, tab=None):
                         raise _TidyError("pane-caller-unconfirmed")
                 base = surface.tidy_snapshot(near.pane)
                 result.tab = base["tab_id"]
-                if tab and base["tab_id"] != tab:
-                    raise _TidyError("pane-tab-changed")
                 if base.get("zoomed"):
                     raise _TidyError("pane-tab-zoomed")
                 result.panes = [p["pane_id"] for p in _reading(base)]
@@ -1784,21 +1776,6 @@ def tidy_panes(*, near=None, tab=None):
             if not result.panes:
                 result.notes.append("pane-layout-unconfirmed")
     return result
-
-
-def tidy_tab(surface, workspace, tab, candidates):
-    """Tidy ``tab`` once after a close, keeping its panes' reading order.
-
-    ``candidates`` are its other panes as read before the close. Inside the workspace claim
-    the first one a fresh read still places in that tab gives the reference, its first pane
-    in reading order, so only a ``⚑`` supervisor moves. A tab with none left is skipped."""
-    with workspace_lock(surface, workspace):
-        for pane in candidates:
-            layout = surface.layout(pane)
-            if layout and (layout["workspace_id"], layout["tab_id"]) == (workspace, tab):
-                first = _reading(layout)[0]["pane_id"]
-                return tidy_panes(near=Near(surface, pane=first, same_tab=True), tab=tab)
-    return None
 
 
 def _labels(labels, group):
