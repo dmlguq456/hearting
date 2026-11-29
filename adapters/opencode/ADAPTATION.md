@@ -394,6 +394,16 @@ The post-tool context helper is asynchronous too. Service `/global/health` laten
 | 9 | p95 1060 ms, max 1188 ms | p95 1.1 ms, max 28.7 ms, 0 over 200 ms | p95 1.2 ms |
 | 21 | p50 2333 ms, 25 samples in 40 s | p50 0.9 ms, p95 1.1 ms, 511 samples | — |
 
+**After an install** (2026-11-29). An install changes the OpenCode config, so OpenCode starts
+the plugin again, and the new instance has seen no event of a session that was already
+resting. An OpenCode 2 instance therefore starts its existing 5 s tick at its start. Each tick
+looks at the pending folder's time (the first tick always lists); when it moved,
+`peer-message.py pending --recipients` names the sessions a message waits for, and each resting
+root session of this directory (the ordinary foreign, child and worker checks) joins the
+instance's own session list with its status filled, so the same tick then sends, completes and
+wakes it as for any session it was told of. A listing that failed is asked again on the next
+tick; a busy session joins by its own next `session.idle`.
+
 A completion prompt that OpenCode accepted but whose exact text did not appear in the
 native history keeps its claim (log `sent-unobserved-held`): a later idle pass settles it
 from history, and only the existing 120 s claim lease, once expired, makes it deliverable

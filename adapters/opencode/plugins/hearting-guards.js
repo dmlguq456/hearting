@@ -2,7 +2,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawnSync, spawn } from "node:child_process"
-import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync, statSync } from "node:fs"
 import { createHash } from "node:crypto"
 
 if (!process.env.PYTHONPYCACHEPREFIX && !process.env.PYTHONDONTWRITEBYTECODE) {
@@ -2048,6 +2048,10 @@ const OWED_STATES = new Set(["pending", "claimed", "sent-ambiguous"])
 // (task) session: neither changes, so its carriers stop spawning helpers for it.
 const v2ForeignSessions = new WeakMap()
 function v2ForeignSession(ctx, sid) { return !!v2ForeignSessions.get(ctx)?.has(sid) }
+function v2MarkForeign(ctx, sid) {
+  if (!v2ForeignSessions.has(ctx)) v2ForeignSessions.set(ctx, new Set())
+  v2ForeignSessions.get(ctx).add(sid)
+}
 function knownChildSession(sid) {
   return !!(sid && (sessionInfoById.get(sid)?.parentID || v2SessionInfo.get(sid)?.parentID))
 }
@@ -2550,6 +2554,70 @@ function createCompletionCarrier(ctx) {
     }
   }
 
+  // OpenCode 2: an instance an install started has seen no event of an already resting session. When the
+  // pending folder's time moved (the first look lists), `pending --recipients` names the sessions a message
+  // waits for; each resting root session of this directory joins `sessions` with its status filled.
+  let peerFolder = null // { directory, mtime }: the folder as the last listing read it
+  async function adoptWaitingPeers() {
+    const client = ctx.client?.session, origin = carrierOrigin(ctx)
+    if (!origin || typeof client?.get !== "function" || typeof client?.wait !== "function") return
+    if (peerFolder) {
+      let now = null; try { now = statSync(peerFolder.directory, { bigint: true }).mtimeNs } catch {}
+      if (now === peerFolder.mtime) return
+    }
+    const { code, out } = await pendingPeerSpawn(null, ["--recipients"], 3000)
+    const listed = code === 0 ? JSON.parse(out || "null") : null // a bad listing throws: asked again next tick
+    if (typeof listed?.directory !== "string" || !Array.isArray(listed.sessions)) return
+    peerFolder = { directory: listed.directory, mtime: listed.mtime_ns == null ? null : BigInt(listed.mtime_ns) }
+    const within = (call, ms) => Promise.race([call, new Promise((_, no) => setTimeout(no, ms).unref?.())])
+    for (const id of listed.sessions) {
+      if (!timer) return // the instance was disposed meanwhile
+      if (sessions.has(id) || v2ForeignSession(ctx, id) || v2WorkerSessions.has(id) || knownChildSession(id)) continue
+      const info = pendingPeerSdkData(await within(client.get({ path: { id } }), 1000).catch(() => null))
+      if (!pendingPeerIsNativeRoot(info, id, origin) || String(info.title || "").startsWith("hearting-worker-")) {
+        if (info?.id === id) v2MarkForeign(ctx, id); continue
+      }
+      try { await within(client.wait({ sessionID: id }), 1500) } catch { continue }
+      if (!["busy", "retry", "blocked", "working"].includes(status.get(id))) { status.set(id, "idle"); sessions.add(id) }
+    }
+  }
+
+  function arm() {
+    if (timer) return
+    timer = setInterval(() => {
+      const v2 = ctx.nativeHost === "v2"
+      const idlePeers = []
+      for (const id of sessions) {
+        // OpenCode 2: every plugin instance of the shared service sees every
+        // session; one known to be another directory's or a child spawns nothing.
+        if (v2 && v2ForeignSession(ctx, id)) continue
+        // The watch pass runs after the completion carrier has settled (deliver holds `busy`
+        // until then, so a pass started beside it would always turn back), and not at all
+        // when the carrier just opened this session's turn.
+        opened.delete(id)
+        deliver(id).catch(() => {}).finally(() => {
+          if (status.get(id) === "idle" && !opened.has(id)) watchWake(id).catch(() => {})
+        })
+        if (status.get(id) === "idle") idlePeers.push(id)
+      }
+      if (!v2) {
+        for (const id of idlePeers) pendingPeerDelivery(ctx, id).catch(() => {})
+        return
+      }
+      // One idle-peer pass at a time, one session after another: the helper
+      // children never pile up on the shared service, however many are idle.
+      if (peerSweep) return
+      peerSweep = (async () => {
+        for (const id of idlePeers) {
+          if (sessions.has(id) && status.get(id) === "idle") await pendingPeerDelivery(ctx, id).catch(() => {})
+        }
+        await adoptWaitingPeers().catch(() => {})
+      })().finally(() => { peerSweep = null })
+    }, CARRIER_INTERVAL_MS)
+    timer.unref?.()
+  }
+  if (ctx.nativeHost === "v2" && available()) arm()
+
   return {
     async activate(sid) {
       if (!sid || !available()) return false
@@ -2568,38 +2636,7 @@ function createCompletionCarrier(ctx) {
       // sessions only, so a launch from it must not be told this carrier will wake it.
       if (knownChildSession(sid)) return null
       sessions.add(sid)
-      if (!timer) {
-        timer = setInterval(() => {
-          const v2 = ctx.nativeHost === "v2"
-          const idlePeers = []
-          for (const id of sessions) {
-            // OpenCode 2: every plugin instance of the shared service sees every
-            // session; one known to be another directory's or a child spawns nothing.
-            if (v2 && v2ForeignSession(ctx, id)) continue
-            // The watch pass runs after the completion carrier has settled (deliver holds `busy`
-            // until then, so a pass started beside it would always turn back), and not at all
-            // when the carrier just opened this session's turn.
-            opened.delete(id)
-            deliver(id).catch(() => {}).finally(() => {
-              if (status.get(id) === "idle" && !opened.has(id)) watchWake(id).catch(() => {})
-            })
-            if (status.get(id) === "idle") idlePeers.push(id)
-          }
-          if (!v2) {
-            for (const id of idlePeers) pendingPeerDelivery(ctx, id).catch(() => {})
-            return
-          }
-          // One idle-peer pass at a time, one session after another: the helper
-          // children never pile up on the shared service, however many are idle.
-          if (peerSweep) return
-          peerSweep = (async () => {
-            for (const id of idlePeers) {
-              if (sessions.has(id) && status.get(id) === "idle") await pendingPeerDelivery(ctx, id).catch(() => {})
-            }
-          })().finally(() => { peerSweep = null })
-        }, CARRIER_INTERVAL_MS)
-        timer.unref?.()
-      }
+      arm()
       log("env", sid, "carrier-armed")
       return `${CARRIER_KIND}:${sid}`
     },
@@ -2810,7 +2847,7 @@ function pendingPeerSpawn(sid, options, timeoutMs) {
     const timer = setTimeout(() => { try { child?.kill("SIGKILL") } catch {} finish(null) }, timeoutMs)
     try {
       child = spawn("python3", [path.join(root, "utilities", "peer-message.py"),
-        "pending", "--to-harness", "opencode", "--to-session-id", sid, ...options], {
+        "pending", "--to-harness", "opencode", ...(sid ? ["--to-session-id", sid] : []), ...options], {
         cwd: root, env: { ...process.env, AGENT_HOME: root, HEARTING_PEER_DISPLAY_GATE: "2" }, stdio: ["ignore", "pipe", "ignore"],
       })
     } catch { finish(null); return }
@@ -3396,10 +3433,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     let info = null
     try { info = pendingPeerSdkData(await bounded(client.get({ path: { id: sid } }))) } catch {}
     if (!pendingPeerIsNativeRoot(info, sid, origin)) {
-      if (info && typeof info === "object" && info.id === sid) {
-        if (!v2ForeignSessions.has(ctx)) v2ForeignSessions.set(ctx, new Set())
-        v2ForeignSessions.get(ctx).add(sid)
-      }
+      if (info && typeof info === "object" && info.id === sid) v2MarkForeign(ctx, sid)
       pendingPeerTrace(ctx, sid, "native-root", "rejected", { host: "v2" })
       return "not-root-session"
     }

@@ -1367,6 +1367,46 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ambiguous"):
                 peer_message.read_peer_payload(ref)
 
+    def test_pending_recipients_lists_waiting_opencode_sessions_newest_first_and_writes_nothing(self):
+        # An OpenCode 2 plugin instance an install restarted asks this for the sessions it has seen
+        # no event of; the per-session `pending --to-session-id` read stays the authority.
+        def opencode(sid):
+            return {"harness": "opencode", "session_id": sid}
+        folder = peer_message.peer_state_root() / "peer-messages" / "pending"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(peer_message.main(["pending", "--to-harness", "opencode", "--recipients"]), 0)
+        empty = json.loads(out.getvalue())
+        self.assertEqual((empty["sessions"], empty["directory"]), ([], str(folder)))
+        self.assertFalse(folder.exists(), "listing created the pending folder")
+        self.pending("older to a", recipient=opencode("ses_a"))
+        self.pending("newer to b", recipient=opencode("ses_b"))
+        self.pending("newest to a", recipient=opencode("ses_a"))
+        self.pending("to a codex session")
+        _text, sent = self.pending("in flight to c", recipient=opencode("ses_c"))
+        peer_message._save_pending(dict(peer_message._read_pending(sent), state="unverified"))
+        before = {path.name: (path.stat().st_mtime_ns, path.stat().st_size) for path in folder.iterdir()}
+        folder_time = folder.stat().st_mtime_ns
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(peer_message.main(["pending", "--to-harness", "opencode", "--recipients"]), 0)
+        listed = json.loads(out.getvalue())
+        self.assertEqual(listed["mtime_ns"], str(folder_time), "the folder time is the one read before the names")
+        self.assertEqual(listed["sessions"], ["ses_a", "ses_b"])
+        self.assertEqual(peer_message.pending_recipient_sessions("opencode", limit=1)["sessions"], ["ses_a"])
+        self.assertEqual({path.name: (path.stat().st_mtime_ns, path.stat().st_size) for path in folder.iterdir()}, before)
+        self.assertEqual(folder.stat().st_mtime_ns, folder_time)
+
+    def test_pending_recipients_takes_only_pending_rows_that_resolve_to_a_valid_opencode_session(self):
+        def opencode(sid):
+            return {"harness": "opencode", "session_id": sid}
+        self.pending("a good one", recipient=opencode("ses_good"))
+        folder = peer_message.peer_state_root() / "peer-messages" / "pending"
+        (folder / ("e" * 32 + ".json")).write_text('{"state": "pending", "to": {"harness": "opencode"}')
+        (folder / ("f" * 32 + ".json")).write_text(json.dumps({"state": "pending", "to": {"harness": "opencode"}}))
+        (folder / ("g" * 32 + ".json")).write_text("[]")
+        self.assertEqual(peer_message.pending_recipient_sessions("opencode")["sessions"], ["ses_good"])
+
     def test_pending_retry_reuses_ref_but_different_body_or_sid_does_not(self):
         text, ref = self.pending()
         renamed = dict(self.sender, name="renamed")

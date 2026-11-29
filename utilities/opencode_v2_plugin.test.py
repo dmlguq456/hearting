@@ -754,6 +754,119 @@ console.log(JSON.stringify(out))
                 capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_a_restarted_instance_adopts_resting_peers_into_its_own_tick(self):
+        # An install starts the plugin again: the new instance has seen no event of a session that
+        # was already resting, and its tick used to start only after the first turn. The tick now
+        # runs from the instance's start, lists the sessions a peer message waits for when the
+        # pending folder's time moved, and adds this directory's resting root sessions to its own
+        # `sessions` (the ordinary tick sends, completes and wakes them from there).
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required for behavioral carrier checks")
+        with ExitStack() as stack:
+            script = Path(fixture_tempdir(stack)) / "adopt.mjs"
+            script.write_text(r"""
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import {createHash} from 'node:crypto'
+const source = fs.readFileSync(process.env.PLUGIN_PATH, 'utf8')
+const extract = (start, end) => {
+  const a = source.indexOf(start), b = source.indexOf(end, a)
+  assert(a >= 0 && b > a, `missing actual source: ${start}`)
+  return source.slice(a, b)
+}
+const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'adopt-'))
+const touch = () => { const t = new Date(Date.now() + (touch.n = (touch.n || 0) + 1) * 1000); fs.utimesSync(folder, t, t) }
+const nativeResponse = data => ({data, response: {ok: true, status: 200}})
+const info = (id, extra = {}) => ({id, projectID: 'fixture', directory: process.cwd(), slug: id, title: id,
+  version: '1', time: {created: 1, updated: 1}, ...extra})
+const natives = {
+  B: info('B'), C: info('C', {directory: os.tmpdir()}), K: info('K', {parentID: 'B'}),
+  W: info('W', {title: 'hearting-worker-att-1'}), X: info('X'), Y: info('Y'),
+}
+const run = async (cfg) => {
+  const listings = [], gets = [], waits = [], deliveries = [], commands = []
+  let tick
+  const pendingPeerSpawn = async (sid, options) => {
+    listings.push(options)
+    const step = cfg.listing(listings.length)
+    if (step === 'fail') return {code: 1, out: ''}
+    if (step === 'garbage') return {code: 0, out: 'not json'}
+    return {code: 0, out: JSON.stringify({directory: folder, mtime_ns: String(fs.statSync(folder, {bigint: true}).mtimeNs), sessions: step})}
+  }
+  const session = {
+    get: async ({path: target}) => { gets.push(target.id); return natives[target.id] ? nativeResponse(natives[target.id]) : {error: 'gone'} },
+    wait: async ({sessionID}) => { waits.push(sessionID); if (sessionID === 'X') throw Error('timeout') },
+  }
+  const ctx = {nativeHost: 'v2', directory: process.cwd(), client: {session: {...session, promptAsync: async () => ({})}, app: {log: async () => {}}}}
+  const setup = new Function('ctx', 'carrierCommand', 'path', 'readdirSync', 'readFileSync', 'realpathSync', 'createHash',
+    'setInterval', 'setTimeout', 'baseDir', 'isWorkerSession', 'pendingPeerDelivery', 'pendingPeerSpawn', 'statSync', 'v2WorkerSessions',
+    `const pendingPeerStatus = new Map();
+     const sessionInfoById = new Map(), v2SessionInfo = new Map();
+     ${extract('function pendingPeerRoot(ctx, sid)', 'function nativeMessageTime')}
+     ${extract('function sdkResponseData(result)', 'function runCompactHook')}
+     ${extract('async function compactMessages(ctx, sid)', '// A declared sub-session')}
+     ${extract('const CARRIER_ENV =', '// One bounded sweep step')}
+     ${extract('function createCompletionCarrier(ctx)', '// Session card / tidy notice')}
+     return createCompletionCarrier(ctx);`)
+  const carrier = setup(ctx, async (action, sid) => { commands.push(`${action}:${sid}`); return null }, path, fs.readdirSync, fs.readFileSync, fs.realpathSync, createHash,
+    fn => {tick = fn; return {unref() {}}}, setTimeout, x => x.directory, () => false,
+    async (c, id) => { deliveries.push(id) }, pendingPeerSpawn, fs.statSync, new Set())
+  const drain = async () => { for (let i = 0; i < 100; i++) await new Promise(resolve => setImmediate(resolve)) }
+  const lap = async () => { tick(); await drain() }
+  return {carrier, lap, listings, gets, waits, deliveries, commands, get tick() { return tick }}
+}
+const out = {}
+// 1. A fresh instance (no env(), no status event) lists once at its first tick, adopts the resting root
+//    session only, and delivers to it on the tick after.
+{
+  const t = await run({listing: () => ['B', 'C', 'K', 'W', 'X']})
+  assert.equal(typeof t.tick, 'function', 'the timer runs from the instance start')
+  await t.lap()
+  assert.equal(t.listings.length, 1)
+  assert.deepEqual(t.deliveries, [], 'adoption sends nothing itself')
+  assert.deepEqual(t.waits, ['B', 'X'], 'foreign, child and worker sessions are never waited on')
+  await t.lap()
+  assert.deepEqual(t.deliveries, ['B'], JSON.stringify(t.deliveries))
+  // The adopted session is also looked after by the tick's completion carrier and watch wake
+  // (their helper reads name it); the other directory's, the child and the worker never are.
+  const named = new Set(t.commands.map(entry => entry.split(':')[1]))
+  assert.deepEqual([...named].sort(), ['B'], JSON.stringify(t.commands))
+  // The foreign ones are remembered: a changed folder asks again but reads none of them twice.
+  touch(); t.gets.length = 0
+  await t.lap(); await t.lap()
+  assert.deepEqual(t.gets.sort(), ['B', 'X'].filter(id => id === 'X'), JSON.stringify(t.gets))
+  out.adopt = {listings: t.listings.length, deliveries: t.deliveries}
+}
+// 2. Helper calls: none while the folder time stands still, one per change.
+{
+  const t = await run({listing: () => ['B']})
+  for (let i = 0; i < 6; i++) await t.lap()
+  assert.equal(t.listings.length, 1, 'a resting folder costs no helper call after the first look')
+  touch(); await t.lap(); await t.lap()
+  assert.equal(t.listings.length, 2)
+  out.calls = t.listings.length
+}
+// 3. A failed or unreadable listing is asked again on the next tick, with no other retry state.
+{
+  const t = await run({listing: n => n === 1 ? 'fail' : n === 2 ? 'garbage' : ['B']})
+  await t.lap(); await t.lap(); await t.lap()
+  assert.equal(t.listings.length, 3)
+  await t.lap(); await t.lap()
+  assert.equal(t.listings.length, 3, 'a good listing ends the asking')
+  assert(t.deliveries.includes('B'))
+  out.retry = t.listings.length
+}
+console.log(JSON.stringify(out))
+""")
+            result = subprocess.run([node, str(script)], cwd=ROOT, env=dict(BASE_ENV,
+                PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js")),
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout), {
+                "adopt": {"listings": 2, "deliveries": ["B", "B", "B"]}, "calls": 2, "retry": 3})
+
     def test_post_tool_context_reads_a_flushed_line_after_the_timeout_kill(self):
         node = shutil.which("node")
         self.assertIsNotNone(node, "node is required for behavioral carrier checks")

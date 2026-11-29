@@ -5437,7 +5437,32 @@ def cmd_context(args):
     return 0
 
 
+def pending_recipient_sessions(harness, limit=32):
+    """Read-only discovery: ``harness``'s sessions with a ``pending`` row (newest first), and the folder time."""
+    directory = peer_state_root() / "peer-messages" / "pending"
+    try:
+        mtime, names = str(directory.stat().st_mtime_ns), os.listdir(directory)
+    except OSError:
+        mtime, names = None, []
+    found = {}
+    for name in names:
+        row, raw = _raw_pending_row(directory / name) if name.endswith(".json") else (None, b"")
+        try:
+            recipient = (pending_delivery_recipient(row)
+                         if row and row.get("state") == "pending" and json.dumps(harness).encode() in raw else None)
+        except Exception:
+            continue
+        if _valid_transfer_endpoint(recipient) and recipient["harness"] == harness:
+            at = row.get("created") if isinstance(row.get("created"), (int, float)) else 0
+            found[recipient["session_id"]] = max(found.get(recipient["session_id"], 0), at)
+    return {"directory": str(directory), "mtime_ns": mtime,
+            "sessions": sorted(found, key=lambda sid: -found[sid])[:limit]}
+
+
 def cmd_pending(args):
+    if getattr(args, "recipients", False) or not args.to_session_id:
+        print(json.dumps(pending_recipient_sessions(args.to_harness)))
+        return 0
     recipient = {"harness": args.to_harness, "session_id": args.to_session_id}
     if _valid_transfer_endpoint(recipient):
         if declares_display_gate(recipient):
@@ -6692,8 +6717,9 @@ def main(argv=None):
 
     p_pending = sub.add_parser("pending")
     p_pending.add_argument("--to-harness", required=True)
-    p_pending.add_argument("--to-session-id", required=True)
+    p_pending.add_argument("--to-session-id")
     intent = p_pending.add_mutually_exclusive_group()
+    intent.add_argument("--recipients", action="store_true")
     intent.add_argument("--claim")
     intent.add_argument("--queued")
     intent.add_argument("--resuming")
