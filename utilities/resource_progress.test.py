@@ -1936,6 +1936,17 @@ class ExperimentObservationTest(unittest.TestCase):
         declared = "; ".join(progress._notice_texts(run, "final", {**bare, "undeclared": None}, None, []))
         self.assertIn("마지막=지표 없음", declared)
 
+    def test_a_notice_without_metric_sources_says_what_makes_them_readable(self):
+        run = {"run_id": "r1", "status": "running"}
+        observation = {"summary": {}, "elapsed_seconds": 3720, "planned_seconds": None, "undeclared": None}
+        for lang, word in (("Korean", "tensorboard/ 바로 아래 이벤트 파일"),
+                           ("English", "event file directly under tensorboard/")):
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": lang}):
+                text = "; ".join(progress._notice_texts(run, "checkpoint", observation, None, []))
+            self.assertIn(word, text)
+            self.assertIn("logs/epochs.jsonl", text)
+            self.assertIn("valid-epoch-NNNN.json", text)
+
     @mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "Korean"})
     def test_a_declared_run_carries_its_step_loss_and_the_time_since_its_last_update(self):
         run = {"run_id": "r1", "status": "running"}
