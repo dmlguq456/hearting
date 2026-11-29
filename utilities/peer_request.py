@@ -881,10 +881,13 @@ def message_kind(text="", transfer=None):
     """``(kind, read_only)``: the sealed request role first, then the first line.
 
     One answer for the ledger kind, the Codex follow-through pass and the Claude
-    record hook. Ordinary messages stay steer."""
+    record hook. A sealed handoff transfer is a handoff whatever its card's first
+    line says. Ordinary messages stay steer."""
     seal = (transfer or {}).get("request") if isinstance(transfer, dict) else None
     if valid_seal(seal):
         return _ROLE_KIND[seal["role"]]
+    if isinstance(transfer, dict) and transfer.get("handoff") is not None:
+        return "handoff", False
     first = (text or "").strip().splitlines()[0].strip() if (text or "").strip() else ""
     for prefix, answer in _PREFIX_KIND:
         if first.startswith(prefix):

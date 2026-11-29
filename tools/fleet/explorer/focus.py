@@ -1145,11 +1145,12 @@ def _field_view(module, policy, profile_map=None, model_config=None):
 
 
 def _field_overrides(policy):
-    """Field names the user's ``allocation.harness_weights`` overrides (blocks or one number)."""
+    """Field names the user's ``allocation.harness_weights`` overrides (a number or a block with
+    a cell left): a row whose cells were all dropped, or an empty mapping, applies nothing."""
     weights = (policy.get("allocation") or {}).get("harness_weights")
     if not isinstance(weights, dict):
         return []
-    return [name for name in weights if name not in ("claude", "codex", "opencode")]
+    return [name for name, value in weights.items() if value and name not in ("claude", "codex", "opencode")]
 
 
 _ALLOCATION_OPTIONAL = ("usage_gate_used_percent", "depth_affinity", "depth_affinity_weight",
@@ -1284,7 +1285,8 @@ def read_model_config(refresh=True):
         spec = importlib.util.spec_from_file_location("fleet_dispatch_defaults", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        policy, _warnings = module.load_validated(module.default_config_path(), module.default_topology_path())
+        policy, ignored, _warnings = module.load_with_ignored(module.default_config_path(),
+                                                             module.default_topology_path())
         for profile, bands in (policy.get("profiles") or {}).items():
             note = ""
             if bands.get("relief"):
@@ -1299,6 +1301,8 @@ def read_model_config(refresh=True):
             field_view = None          # an unreadable field table leaves only its own line out
         allocation = {"fields": _allocation_fields(policy, field_view),
                       "note": "new dispatch decisions only · running and sealed routes keep their choice"}
+        if ignored:                    # a wrong optional cell reads as its default: say which one
+            allocation["ignored"] = list(ignored)
         if field_view:
             allocation["field_view"] = field_view
         allocation["field_overrides"] = _field_overrides(policy)

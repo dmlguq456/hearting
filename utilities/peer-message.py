@@ -5395,7 +5395,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 _save_pending(dict(current, sender_notice_receipt="context-emitted"))
     # What the flushed context showed: the follow-through state counts a sealed
     # body from another session as a received peer request (PG-44).
-    return [{"text": row.get("text") or "",
+    return [{"text": row.get("text") or "", "ref": row["ref"],
              "peer": (not row.get("no_trailer") and row.get("producer_binding") is None
                       and (row.get("from") or {}).get("harness") in {"claude", "codex", "opencode"})}
             for row in claims]
