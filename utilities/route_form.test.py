@@ -201,6 +201,70 @@ class SameAnswerTest(FormFixtures):
         self.assertNotEqual(cell["effective_intensity"], "quick")
 
 
+def _load_route_visibility():
+    spec = importlib.util.spec_from_file_location("route_visibility_for_route_form",
+                                                  HERE.parent / "tools" / "fleet" / "route_visibility.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["route_visibility_for_route_form"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class RealizedFormIsTheWordShownTest(FormFixtures):
+    """A route says `team` where its nodes are a team's, whatever `selection.shape` recorded: `--shape solo --signal ...`
+    in a kind with no one-shot review grows into the kind's team route under a `solo` record."""
+
+    def grown_design_route(self):
+        return self.compose(capability="autopilot-design", capability_mode="default", shape="solo",
+                            signals=["independent-verifier"], slug="rf-grown-design")
+
+    def words(self, route):
+        """(card header word, 'split stages' answer, visibility summary head, detail head, recorded shape, bounded shape)."""
+        RV = _load_route_visibility()
+        header = R.compose_card(route).splitlines()[0]
+        word = next(w for w in ("team", "solo", "direct") if f"{w}(" in header)
+        stages = next(a["answer"] for a in R.compose_observations(route)["pre_execution_answers"] if a["question"] == 4)
+        desc = RV.describe(route)
+        detail = next(text for label, text, _tone in RV.detail_lines(desc) if label == "route")
+        return (word, stages, RV.summary_text(desc).split("·")[0], detail.split(" · ")[0],
+                route["selection"]["shape"], RV.bounded(desc)["codes"]["shape"])
+
+    def test_a_solo_that_a_signal_grew_into_a_team_reads_team_and_records_solo(self):
+        route = self.grown_design_route()
+        self.assertEqual((RF.route_form(route), route["selection"]["shape"], route["execution_topology"]),
+                         ("staged", "solo", "staged"))
+        word, stages, summary, detail, recorded, bounded = self.words(route)
+        self.assertEqual((word, summary, detail), ("team", "team", "team"))
+        self.assertNotIn("단일", stages)   # not "one run": the stages are listed
+        self.assertEqual((recorded, bounded), ("solo", "solo"))   # the record and `bounded()` keep the recorded value
+
+    def test_a_research_market_and_a_lab_eval_that_a_signal_grew_read_team_too(self):
+        # their topologies (`map-reduce`, `staged+resource`) are Fleet's `team` as well: the head, the split stages, the summary and the detail agree
+        for capability, mode in (("autopilot-research", "market"), ("autopilot-lab", "eval")):
+            with self.subTest(capability):
+                route = self.compose(capability=capability, capability_mode=mode, shape="solo",
+                                     signals=["independent-verifier"], slug=f"rf-grown-{mode}")
+                self.assertEqual((RF.route_form(route), route["selection"]["shape"]), ("staged", "solo"))
+                word, stages, summary, detail, recorded, bounded = self.words(route)
+                self.assertEqual((word, summary, detail), ("team", "team", "team"))
+                self.assertNotIn("단일", stages)
+                self.assertEqual((recorded, bounded), ("solo", "solo"))
+
+    def test_a_code_solo_at_standard_and_a_plain_team_and_an_old_solo_team_record_read_what_they_are(self):
+        solo = self.compose(shape="solo", intensity="standard", slug="rf-solo-standard")
+        team = self.compose(shape="staged", slug="rf-plain-team")
+        old = self.solo_signal_team_route()    # the record an older release sealed: `solo` over a team's nodes
+        expected = {"code solo standard": (solo, ("solo", "solo", "solo", "solo", "solo")),
+                    "code team": (team, ("team", "team", "team", "staged", "staged")),
+                    "old solo-record team": (old, ("team", "team", "team", "solo", "solo"))}
+        for label, (route, (word, summary, detail, recorded, bounded)) in expected.items():
+            with self.subTest(label):
+                got = self.words(route)
+                self.assertEqual((got[0], got[2], got[3], got[4], got[5]), (word, summary, detail, recorded, bounded))
+        self.assertIn("단일", self.words(solo)[1])   # a solo is one run
+        self.assertNotIn("단일", self.words(team)[1])
+
+
 class AllowanceTableTest(unittest.TestCase):
     def test_the_values_are_the_ones_the_five_places_held(self):
         self.assertEqual(RF.FORM_INTENSITIES["direct"], ("direct",))
@@ -215,6 +279,24 @@ class AllowanceTableTest(unittest.TestCase):
         self.assertIs(RP.SHAPE_INTENSITY, RF.SHAPE_INTENSITY)
         self.assertIs(COMPOSE.SHAPE_INTENSITY, RF.SHAPE_INTENSITY)
         self.assertEqual(RF.INTENSITY_SHAPE, {"direct": "direct", "quick": "solo"})
+
+    def test_team_is_the_typed_word_for_the_recorded_staged(self):
+        # The record keeps `staged`; a person types `team`; a text a person reads moves it back.
+        self.assertEqual(RF.SHAPE_ALIASES, {"team": "staged"})
+        self.assertEqual((RF.canonical_shape("team"), RF.canonical_shape("staged"), RF.canonical_shape("solo")),
+                         ("staged", "staged", "solo"))
+        self.assertEqual((RF.shape_word("staged"), RF.shape_word("team"), RF.shape_word("framed")),
+                         ("team", "team", "framed"))
+        self.assertEqual((RF.canonical_shape(None), RF.shape_word(["x"])), (None, ["x"]))
+        # compose accepts the typed word, lists it, and keeps the recorded values for everything it reads
+        self.assertIn("team", COMPOSE.COMPOSE_SHAPE_WORDS)
+        self.assertEqual(set(COMPOSE.COMPOSE_SHAPES) | {"team"}, set(COMPOSE.COMPOSE_SHAPE_WORDS))
+        self.assertNotIn("team", COMPOSE.COMPOSE_SHAPES)
+        # a refusal repeats the word the person typed; the allowed values are the form's own
+        self.assertEqual(RF.intensity_mismatch("staged", "quick", typed="team"),
+                         "compose-shape-intensity-mismatch:team (allowed: standard,strong,thorough,adversarial)")
+        self.assertEqual(RF.intensity_mismatch("staged", "quick"),
+                         "compose-shape-intensity-mismatch:staged (allowed: standard,strong,thorough,adversarial)")
 
     def test_the_refusal_text_is_the_text_compose_always_gave(self):
         self.assertEqual(RF.intensity_mismatch("direct", "standard"),
