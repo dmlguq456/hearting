@@ -130,7 +130,7 @@ def popup(binding,request):
     return _popup(binding,request)
 m._panel_popup=popup
 m.session_questions=lambda harness,sid,**_kw:[]
-m._request_views=lambda harness,sid,now,errors=None:([],[])
+m._request_views=lambda harness,sid,now,errors=None,view=None:([],[])
 raise SystemExit(m._backend())
 """
 

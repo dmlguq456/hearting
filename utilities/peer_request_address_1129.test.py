@@ -274,6 +274,230 @@ class LineageWithoutSplit(Base):
         self.assertEqual([c.args[1:3] for c in read.call_args_list], [W])
 
 
+class SplitFollows(Base):
+    """A request written to the window follows its conversation to the background session while
+    both Claude facts agree, and returns when they stop (design 5.1)."""
+
+    def reset(self):
+        self._reap()
+        for path in (self.root / "home" / ".claude" / "sessions").iterdir():
+            path.unlink()
+
+    def short_lived(self):
+        child = self.spawn()
+        from fleet import session_registry as sr
+        start = sr._proc_start(child.pid)
+        self.end_background(child)
+        return {"pid": child.pid, "start": start}
+
+    # --- the third review's eight scenes, and each fact alone ---------------------------------
+    def test_the_eight_scenes_and_each_fact_alone(self):
+        request_id, _ = self.ask()
+        other = "f1a3c5e7-9b2d-4f6a-8c0e-2d4f6a8c0e1a"
+
+        def normal():
+            self.split()
+
+        def fork_session():          # a deliberate --fork-session: the window holds no job
+            self.window(job=None), self.background()
+
+        def other_conversation():    # the job agrees, the background resumed another id
+            self.window(), self.background(resumes=other)
+
+        def resume_only():           # the background resumed the window, the job is another
+            self.window(), self.background(job=JOB2)
+
+        def reused_pid():            # same pid, another process start
+            win = self.window()
+            self.record(win, sessionId=W[1], kind="interactive", parkedJobId=JOB, procStart="1")
+            self.background()
+
+        def broken():
+            win = self.window()
+            (self.root / "home" / ".claude" / "sessions" / ("%d.json" % win.pid)).write_text("{broken")
+            self.background()
+
+        def taken_back():
+            self.split()
+            self.take_back()
+
+        def ended():
+            self.split()
+            self.end_background()
+
+        def second():                # a second background resumes the window directly
+            self.window(job=JOB2)
+            self.background()
+            self.background(sid=BG2[1], job=JOB2)
+
+        def same_id_twice():         # two live backgrounds answer to one id: no link at all
+            self.split()
+            self.background(job=JOB2, resumes=other)
+
+        for scene, expected in ((normal, BG), (fork_session, W), (other_conversation, W),
+                                (resume_only, W), (reused_pid, W), (broken, W), (taken_back, W),
+                                (ended, W), (second, BG2), (same_id_twice, W)):
+            with self.subTest(scene=scene.__name__):
+                self.reset()
+                scene()
+                self.assertEqual(self.holder(W), expected[1])
+                self.assertEqual(self.bound(self.row(request_id)), expected[1])
+                self.assertEqual(self.listed(expected), [request_id])          # list = delivery = panel
+                for elsewhere in {W, BG, BG2} - {expected}:
+                    self.assertEqual(self.listed(elsewhere), [])
+
+    # --- 1: no index (read before, published during, or after) loses the request -----------
+    def test_an_index_read_before_the_split_does_not_hide_the_request(self):
+        root = pm._recipient_index_write_root()
+        request_id, _ = self.ask()
+        pm.rebuild_recipient_index(root, time_budget_s=5.0)
+        self.assertEqual(pm.pending_messages({"harness": BG[0], "session_id": BG[1]}), [])
+        self.split()
+        self.assertIn("[요청 %s]" % request_id, self.hook(BG))
+        self.assertEqual(self.row(request_id)["exact_receiver_receipt"]["effective_recipient"]["session_id"], BG[1])
+        self.take_back()
+        self.assertEqual(self.hook(W), "")                                   # once
+
+    def test_an_index_published_during_the_split_does_not_hide_it_after(self):
+        root = pm._recipient_index_write_root()
+        self.split()
+        request_id, _ = self.ask()
+        pm.rebuild_recipient_index(root, time_budget_s=5.0)
+        pm.pending_messages({"harness": BG[0], "session_id": BG[1]})         # BG's scan publishes too
+        self.take_back()
+        self.assertIn("[요청 %s]" % request_id, self.hook(W))
+        self.assertEqual(self.hook(W), "")
+        self.assertEqual(self.hook(BG), "")
+
+    # --- 2: claim once; write, output, receipt and settling follow the claim ----------------
+    def test_a_claim_made_while_split_is_finished_by_its_taker(self):
+        self.split()
+        request_id, _ = self.ask()
+        row = self.row(request_id)
+        me = {"harness": BG[0], "session_id": BG[1]}
+        claimed = pm.reserve_pending_herdr(row["ref"], me, receipt="hook-context-inflight")
+        self.assertTrue(claimed)
+        self.take_back()                                                     # just before the write
+        writing = pm.begin_pending_write(claimed, recipient=me, receipt="hook-context-inflight")
+        self.assertIsNotNone(writing)
+        self.end_background()                                                # just before the receipt
+        self.assertEqual(pm.receive_peer_message(writing["text"], me), 0)
+        row = pm._read_pending(row["ref"])
+        self.assertEqual(row["state"], "received")
+        self.assertEqual(row["exact_receiver_receipt"]["effective_recipient"]["session_id"], BG[1])
+        self.assertIsNotNone(pm._validated_pending_receiver_proof(row))      # just after the receipt
+        self.assertEqual(self.hook(W), "")
+
+    def test_a_claim_whose_process_died_before_writing_goes_to_whoever_holds_it(self):
+        self.split()
+        request_id, _ = self.ask()
+        dead = self.short_lived()
+        self.assertTrue(pm.reserve_pending_herdr(self.row(request_id)["ref"], {"harness": BG[0], "session_id": BG[1]},
+                                                 receipt="hook-context-inflight", claimant=dead))
+        self.take_back()
+        self.assertIn("[요청 %s]" % request_id, self.hook(W))
+        self.assertEqual(self.row(request_id)["exact_receiver_receipt"]["effective_recipient"]["session_id"], W[1])
+        self.assertEqual(self.hook(W), "")
+
+    def test_a_receipt_saved_by_the_background_stays_valid_after_the_split_ends(self):
+        self.split()
+        request_id, _ = self.ask()
+        self.hook(BG)
+        for change in (self.take_back, self.end_background):
+            change()
+            row = self.row(request_id)
+            self.assertEqual(row["state"], "received")
+            self.assertIsNotNone(pm._validated_pending_receiver_proof(row))
+            self.assertEqual(self.bound(row), BG[1])
+            self.assertEqual(self.hook(W), "")
+
+    # --- 3: who may answer ---------------------------------------------------------------------
+    def test_the_background_answers_what_it_received_during_and_after_the_split(self):
+        self.split()
+        request_id, _ = self.ask()
+        self.hook(BG)
+        rc, out = self.report(BG, request_id, partial=True, result="during", rev=1, received=False)
+        self.assertEqual(rc, 0, out)
+        self.take_back()
+        rc, out = self.report(BG, request_id, partial=True, result="after, by its receipt", received=False)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("revision=1", out)
+        rc, out = self.report(W, request_id, partial=True, result="the window holds it again", received=False)
+        self.assertEqual(rc, 0, out)
+        self.end_background()                                                # BG reopened later: same id
+        rc, out = self.report(BG, request_id, result="final", rev=1, received=False)
+        self.assertEqual(rc, 0, out)
+        rc, out = self.report(("claude", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"), request_id, result="x")
+        self.assertIn("reporter-not-recipient", out)
+
+    # --- 4: answers, new revisions and cancels are sealed to the written address -------------
+    def test_an_answer_to_the_window_follows_the_split_and_comes_back(self):
+        rc, out = self.request(W, "cx", "from the window")
+        self.assertEqual(rc, 0, out)
+        request_id = out.split()[0].split("=")[1]
+        self.ack(self.row(request_id)["ref"], CX)
+        self.split()
+        self.assertEqual(self.listed(BG, "out"), [request_id])
+        self.report(CX, request_id, result="done", received=False)
+        reply = pm._read_pending(pr.load(request_id)["reports"][0]["transfer_ref"])
+        self.assertEqual(reply["to"]["session_id"], W[1])
+        self.assertEqual(self.bound(reply), BG[1])
+        self.take_back()
+        self.assertEqual(self.listed(W, "out"), [request_id])
+        self.assertEqual(self.listed(BG, "out"), [])
+        self.assertIn("[요청 답 %s]" % request_id, self.hook(W))
+        self.assertEqual(self.hook(W), "")
+        self.assertEqual(self.hook(BG), "")
+
+    def test_a_new_revision_and_a_cancel_reach_whoever_holds_the_window_then(self):
+        request_id, _ = self.ask()
+        self.split()
+        self.hook(BG)
+        rc, out = self.request(A, request_id, "new head", rev="판2")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.row(request_id, 2)["to"]["session_id"], W[1])
+        self.take_back()
+        self.assertIn("[요청 %s]" % request_id, self.hook(W))
+        self.assertEqual(self.row(request_id, 2)["state"], "received")
+        other, _ = self.ask(text="to be cancelled")
+        self.record(self.win, sessionId=W[1], kind="interactive", startedAt=1, parkedJobId=JOB)   # split again
+        self.hook(BG)
+        rc, out = self.request(A, other, cancel=True, reason="no longer needed")
+        self.assertIn("state=cancelled notice=", out)
+        self.end_background()
+        self.assertIn("[요청 취소 %s]" % other, self.hook(W))
+
+    # --- 5: a request to the window while it is split is accepted as queued, once -----------
+    def test_a_request_to_the_window_while_split_exits_zero_and_reaches_the_background_once(self):
+        self.split()
+        rc, out = self.request(A, "win", "while split")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("delivery=queued-not-delivered", out)
+        request_id = out.split()[0].split("=")[1]
+        self.assertIn("[요청 %s]" % request_id, self.hook(BG))
+        self.assertEqual(self.hook(BG), "")
+        self.assertEqual(len(pr._record_ids()), 1)
+
+    # --- 6: a clear, then a split: lineage, the link, then lineage again --------------------
+    def test_a_request_to_the_window_before_its_clear_follows_the_next_split(self):
+        first, _ = self.ask("pre")
+        second, _ = self.ask("pre", "second")
+        self.successors[P] = (W[1], W[0])
+        self.split()
+        self.assertEqual(self.holder(P), BG[1])
+        self.assertEqual(set(self.listed(BG)), {first, second})
+        self.assertEqual(self.listed(W), [])
+        self.assertEqual(self.bound(self.row(first)), BG[1])
+        self.take_back()
+        self.assertEqual(set(self.listed(W)), {first, second})
+        text = self.hook(W)
+        self.assertIn("[요청 %s]" % first, text)
+        self.assertIn("[요청 %s]" % second, text)
+        self.successors[BG] = (BG2[1], BG2[0])                              # a clear inside the background
+        self.record(self.win, sessionId=W[1], kind="interactive", startedAt=1, parkedJobId=JOB)
+        self.assertEqual(self.holder(P), BG2[1])
+
+
 # What main 050e393a1 printed and wrote for `NoSplitIsMainByteForByte.observe` (three harnesses in
 # this order, one private root), normalized by `_normal`. Recorded by running the same method on main.
 GOLDEN = {

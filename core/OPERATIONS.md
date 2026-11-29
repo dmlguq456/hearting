@@ -3812,8 +3812,12 @@ kept there as late and closes nothing. The guidance and `show` print each report
 with its revision (`--rev N`); a report without `--rev` is taken for the newest revision
 received (else delivered), so when reporting an older revision's work use the `--rev` given. A revision superseded or cancelled before delivery
 is not sent; a delivered one is not recalled, and the cancel notice reaches the receiver
-at its next boundary. A request follows only a successor that Hearting's lineage confirms,
-and an unconfirmed same-name session neither inherits nor may report it. A report is not
+at its next boundary. A request and its answers keep the addresses they were written to; the
+session that answers for one now is the successor Hearting's lineage confirms or, while a
+Claude window's conversation goes on in the background (both live facts agree), that
+background session, read afresh each time and not in reverse. The session that took a
+revision in may still report it after the address moved on, and an unconfirmed same-name
+session neither inherits nor may report it. A report is not
 approval, release or a user answer. Running the same `report` command again sends a new
 report with the next number; a transfer retry of one report keeps it one report.
 The seal keeps a revision's or report's body from changing after it is sent; it is not a

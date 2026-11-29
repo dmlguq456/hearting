@@ -87,7 +87,7 @@ m._popup_view_model=vm
 def questions(harness,sid,**_kw):
     return json.load(open({questions!r})).get(sid,[])
 m.session_questions=questions
-def requests(harness,sid,now,errors=None):
+def requests(harness,sid,now,errors=None,view=None):
     record={{'id':'req-0001','state':'open','title':'표 본문 요청','requester':{{'harness':harness,'session_id':sid,'name':'e9'}},
             'recipient':{{'harness':'claude','session_id':OTHER,'name':'e12'}},'revisions':[{{'n':1,'state':'current','transfer_ref':'t1'}}],
             'reports':[],'updated':now}}

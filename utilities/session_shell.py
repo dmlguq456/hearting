@@ -1035,7 +1035,7 @@ def _request_body(peer, ref):
     return text
 
 
-def _request_views(harness, sid, now, errors=None):
+def _request_views(harness, sid, now, errors=None, view=None):
     """``(views, watched)``: what this session sent and received as requests, read from the
     request records (the index only narrows which; never the recent-message tail), with the
     delivery rows of their messages. The files read are watched so a change repaints the panel.
@@ -1044,7 +1044,7 @@ def _request_views(harness, sid, now, errors=None):
     ``errors`` (the panel keeps it beside its content, never on screen)."""
     try:
         import peer_request
-        listing = peer_request.session_requests(harness, sid)
+        listing = peer_request.session_requests(harness, sid, view=view)
     except Exception as exc:  # noqa: BLE001 - a display read never stops the panel
         if errors is not None:
             errors.append("%s: %s" % (type(exc).__name__, str(exc)[:96]))
@@ -1225,20 +1225,23 @@ PANEL_STYLE_KEYS = ("dim", "loc_repo", "g_idle", "g_work", "g_dead", "g_blocked"
                     *("stg%d_%s" % (i, on) for i in range(5) for on in ("on", "off")))
 
 
-def _panel_read_target(harness, sid, native_pid, native_start):
+def _panel_read_target(harness, sid, native_pid, native_start, view=None):
     """The session this panel READS: ``(sid, pid, start, parked)``.
 
     A Claude window whose conversation was sent to the background (``/bg``, or the left arrow
     on an empty prompt) stays the shell's viewer of the old session id, while the conversation
-    goes on as another session in another process (``session_registry.parked_successor``, read
-    live each time; it never stores the link). The panel then draws that session's route
-    chain, context, NOW, peers and requests. Input, delivery and questions keep the host's own
-    ids: only what the panel reads changes. No link, or any doubt, reads the host's own."""
+    goes on as another session in another process (the split link of ``view``, the projection's
+    one ``peer_address.View``: read live each time, never stored; requests and delivery read the
+    same). The panel then draws that session's route chain, context, NOW, peers and requests.
+    Input, delivery and questions keep the host's own ids: only what the panel reads changes.
+    No link, a link of another viewer process, or any doubt, reads the host's own."""
     if harness == "claude" and native_pid:
         try:
-            from fleet import session_registry
-            found = session_registry.parked_successor(
-                harness, sid, viewer_pid=int(native_pid), viewer_start=native_start)
+            import peer_address
+            found = (view or peer_address.View()).link(sid)
+            if found and (found["viewer_pid"] != int(native_pid) or native_start is not None
+                          and str(found["viewer_start"]) != str(native_start)):
+                found = None
         except Exception:
             found = None
         if found:
@@ -1310,7 +1313,9 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     from fleet.session_work import observe as observe_work, open_count, recent_memory, shown_records
     from fleet.session_panel import MEMORY_ITEMS, presentation, request_rows, resource_rows, usage_rows
     from fleet.session_line import peer_message_rows
-    read_sid, read_pid, read_start, parked = _panel_read_target(harness, sid, native_pid, native_start)
+    import peer_address
+    links = peer_address.View()  # one reading of the split link for this projection
+    read_sid, read_pid, read_start, parked = _panel_read_target(harness, sid, native_pid, native_start, links)
     counts, route = human_wait_state.cached_statusline(harness, read_sid)
     view = human_wait_state.cached_view(request=False) or {}
     if side and expanded:
@@ -1509,7 +1514,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # Requests sent and received: the open work, read from the request records (not from the
     # recent-message tail, so a request does not leave when newer messages push it out).
     request_errors = []
-    request_views, request_paths = _request_views(harness, read_sid, time.time(), request_errors)
+    request_views, request_paths = _request_views(harness, read_sid, time.time(), request_errors, view=links)
     watched.extend(request_paths)
     # 11-16: the other session's model and effort as far as the values Fleet's shared producer already read
     # for the session displays (``session_doers`` in the cache this projection reads above) know them.

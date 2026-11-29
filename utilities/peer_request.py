@@ -322,7 +322,7 @@ def _index():
 # that answers for each now is ``peer_address.holder``, the one resolver every request reader
 # calls with one ``peer_address.View`` per pass. Nothing resolved is ever written back as an
 # address (records, a row's ``to``, index keys).
-FOLLOWS_SPLIT = False  # whether a request follows a live background split (not yet: lineage only)
+FOLLOWS_SPLIT = True  # a request follows a live background split as well as confirmed lineage
 
 
 def follow(endpoint, *, read_context=None, view=None):
@@ -765,7 +765,7 @@ def unconfirmed(record):
 
 # --- reads -----------------------------------------------------------------
 
-def session_requests(harness, sid):
+def session_requests(harness, sid, *, view=None):
     """``{"out": [...], "in": [...]}`` for a session, including its confirmed
     predecessors' requests, read from the records (the index only narrows which).
 
@@ -774,7 +774,7 @@ def session_requests(harness, sid):
     revision has no seal stays listed (state `preparing`, not confirmed)."""
     import peer_address
     me = {"harness": harness, "session_id": sid}
-    view = peer_address.View()
+    view = view or peer_address.View()
     keys = {_key(endpoint) for endpoint in answered_by(me, view)}
     out, received = [], []
     for request_id, (requester_key, recipient_key) in sorted(_index().items()):
