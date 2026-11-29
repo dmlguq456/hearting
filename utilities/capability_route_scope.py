@@ -21,6 +21,7 @@ import route_plan as ROUTE_PLAN
 import route_authority as ROUTE_AUTHORITY
 import owner_write_advisory as OWNER_WRITE_ADVISORY
 import resource_resume as RESOURCE_RESUME
+import route_form as ROUTE_FORM
 
 from capability_route_base import (
     canonical_routes_dir, ORDER, route_hash, TOPO, UI_TEXT,
@@ -466,7 +467,7 @@ def compose_observations(route, t=None):
         # 11-20: a unit route has no intensity, so "is it standard+" has no answer (the record keeps `quick`).
         ("standard+", t("route.a.not_applicable") if route.get("capability") == TOPO.UNIT_CAPABILITY
          else t("route.a.yes") if route["effective_intensity"] in {"standard", "strong", "thorough", "adversarial"} else t("route.a.no")),
-        (t("route.q.split_stages"), t("route.a.stages_declared", count=len(nodes)) if shape == "staged" else t("route.frame.pending") if shape == "framed" else t("route.a.single_run")),
+        (t("route.q.split_stages"), t("route.a.stages_declared", count=len(nodes)) if ROUTE_FORM.route_form(route) == "staged" else t("route.frame.pending") if shape == "framed" else t("route.a.single_run")),
         (t("route.q.inline_exception"), str(selection.get("inline_reason") or selection.get("selection_basis") or unknown) if shape == "direct" else t("route.a.not_applicable")),
         (t("route.q.delegation_surface"), t("route.a.surface", native=native_label, headless=seen if headless else unknown)),
         ("lineage·RUNLOG", t("route.a.lineage")),
@@ -651,6 +652,8 @@ def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
     shape = route.get("selection", {}).get("shape") or shape_for_intensity(route["effective_intensity"])
     ids = [node["id"] for node in route["nodes"]]
     framed = shape == "framed"
+    realized = ROUTE_FORM.route_form(route)    # the form the nodes realize: `--shape solo --signal ...` can seal a team under a `solo` record
+    shape = ROUTE_FORM.shape_word(realized if realized in ("direct", "solo", "staged") else shape)    # the recorded `staged` reads `team` in the header
     graph = "→".join(ids) if ids else "-"
     t = UI_TEXT.translator()
     gates = ",".join(sorted({row["gate"] for row in route.get("human_gate_bindings") or []})) or t("route.none")

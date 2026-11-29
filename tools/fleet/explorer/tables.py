@@ -2700,18 +2700,11 @@ def draw_questions(grid, vm, state, x=34, y=3, words_room=None):
 
 
 def _wrap(text, width):
-    """Wrap by screen cells, so a wide glyph never straddles the right edge."""
-    from .grid import cell_width
+    """Wrap at spaces first, the question popup's rule; a wider word is cut at cells."""
+    from ..session_line import wrap_words
     text, width = str(text), max(1, int(width))
-    rows, current, used = [], "", 0
-    for char in text:
-        w = cell_width(char)
-        if used + w > width:
-            rows.append(current)
-            current, used = "", 0
-        current += char
-        used += w
-    return rows + [current] if current or not rows else rows
+    rows = wrap_words([(text, "plain")], width)
+    return ["".join(char for char, _key in row) for row in rows] or [""]
 
 
 def _route_harness_width(routes, narrow):
