@@ -129,6 +129,11 @@ def ensure_resource(registry, run_id):
                          str(Path(registry).resolve()), run_id], resource_lock(registry, run_id))
 
 
+# The installed release's observer reads just before any supervisor's one-minute
+# poll, so its rules judge and notify even for a route sealed on an older release.
+OBSERVE_SECONDS = 50.0
+
+
 def watch_resource(registry, run_id, *, sleep=time.sleep):
     registry = Path(registry)
     runner = load_tool('resource-runner')
@@ -144,13 +149,13 @@ def watch_resource(registry, run_id, *, sleep=time.sleep):
             if liveness == 'exited' and runner.read_sentinel(row.get('sentinel')) is not None:
                 row, _ = runner.settle(registry, run_id, row)
             try:
-                RR.observe_run_if_due(run_id, row, registry)
+                RR.observe_run_if_due(run_id, row, registry, interval_seconds=OBSERVE_SECONDS)
             except Exception:  # optional observation retries without losing terminal delivery
-                sleep(60)
+                sleep(OBSERVE_SECONDS)
                 continue
             if RR.resource_never_started(row) or (liveness == 'exited' and row.get('ended_at') is not None):
                 return 0
-            sleep(60)
+            sleep(OBSERVE_SECONDS)
     return 0
 
 
