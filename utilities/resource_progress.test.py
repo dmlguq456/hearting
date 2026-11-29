@@ -1412,6 +1412,87 @@ class ExperimentObservationTest(unittest.TestCase):
                 self.assertEqual(step[1], two_hours[1])
                 self.assertTrue(all(size <= 2048 for size in step[1]))
 
+    def test_an_increase_an_older_reader_wrote_still_teaches_the_step(self):
+        # An older reader of the same record writes each increase and no step: this one then sees the
+        # same counter (delta 0), and must learn the step from how far the last-increase time moved.
+        step, signal = 130 * 60, {"total": 50, "unit": "epoch", "stream_id": "counter",
+                                  "generation": "generation-a"}
+        increases = [600 + step * index for index in range(3)]
+        tracker, _, _ = progress._advance_progress_tracker(None, {**signal, "completed": 1}, 0)
+        stagnant_at = None
+        for now in range(60, increases[-1] + 4 * 3600, 60):
+            if now in increases:  # the older reader's increase branch, as it was before the step was learned
+                value = increases.index(now) + 2
+                tracker = {**tracker, "last_sample": value, "last_sample_at": now,
+                           "last_increase_at": now, "active_episode_id": None}
+            completed = sum(at <= now for at in increases) + 1
+            tracker, _, result = progress._advance_progress_tracker(
+                tracker, {**signal, "completed": completed}, now)
+            if now > increases[-1] and stagnant_at is None and result["stagnation"] is not None:
+                stagnant_at = now
+        self.assertEqual(stagnant_at, increases[-1] + 1.5 * step)  # not at two hours
+        self.assertEqual(tracker["longest_quiet_seconds"], step)
+        self.assertEqual(tracker["unit_seconds"], step)  # and the time per unit the ETA is made of
+
+    def _epoch_run(self, *, step, total, first=0, until, poll=600, planned=None, unit="epoch"):
+        """The real observer on a virtual clock for a run whose counter rises every `step` seconds
+        from `first`; returns `{time: observation}` for every look."""
+        looks = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "artifact").mkdir()
+            (base / "registry" / "bundle").mkdir(parents=True)
+            registry = base / "registry" / "index.json"
+            registry.write_text("{}\n")
+            (base / "registry" / "bundle" / "run-record.json").write_text(
+                json.dumps({"run_id": "eta-run", "started_at": 0}))
+            run = {"run_id": "eta-run", "started_at": 0, "artifact_root": str(base / "artifact"),
+                   "status": "running", **({"planned_seconds": planned} if planned else {})}
+            with mock.patch.object(progress, "_observation_state_path", return_value=base / "state.json"):
+                for now in range(poll, until + 1, poll):
+                    done = int(now // step)
+                    written = done * step
+                    looks[now] = progress.observe_experiment(run, registry, now, row_key="run",
+                        started_at=0, status="running", alive=True, notify_events=False,
+                        progress={"completed": first + done, "total": total, "unit": unit,
+                                  "updated_at": written, "age_s": now - written})["observation"]
+        return looks
+
+    def test_eta_total_follows_the_runs_own_step_from_any_look(self):
+        step = 130 * 60
+        looks = self._epoch_run(step=step, total=50, until=20 * step + 6000)
+        for epochs in (3, 13, 20):
+            for lag in (30 * 60, 60 * 60, 90 * 60):  # in the epoch, not just at the instant of its increase
+                now = epochs * step + lag
+                now -= now % 600
+                with self.subTest(epochs=epochs, lag=lag):
+                    seen = looks[now]
+                    self.assertAlmostEqual(seen["predicted_total_seconds"], 50 * step, delta=0.1 * 50 * step)
+                    self.assertEqual(seen["eta_seconds"], (50 - epochs) * step)
+
+    def test_eta_total_of_a_fine_step_run_is_what_the_observed_rate_gave(self):
+        looks = self._epoch_run(step=60, total=1000, until=3600, poll=60, unit="step")
+        seen = looks[1800]
+        self.assertAlmostEqual(seen["predicted_total_seconds"], 1000 * 60, delta=0.01 * 1000 * 60)
+        self.assertAlmostEqual(seen["rate_per_second"], 1 / 60)
+
+    def test_eta_of_a_resumed_run_does_not_divide_the_earlier_steps_by_this_elapsed(self):
+        step = 130 * 60
+        looks = self._epoch_run(step=step, total=50, first=30, until=5 * step + 3600)
+        seen = looks[4 * step + 1800 - (4 * step + 1800) % 600]
+        self.assertEqual(seen["reached"], 34)
+        self.assertEqual(seen["eta_seconds"], 16 * step)
+        self.assertAlmostEqual(seen["predicted_total_seconds"], seen["elapsed_seconds"] + 16 * step, places=3)
+
+    def test_eta_stays_unknown_until_the_step_is_known(self):
+        step = 130 * 60
+        looks = self._epoch_run(step=step, total=50, until=2 * step + 1200)
+        for now in (3600, step - 600):  # no increase yet
+            self.assertIsNone(looks[now]["eta_seconds"])
+            self.assertIsNone(looks[now]["predicted_total_seconds"])
+        self.assertIsNone(looks[step + 3600]["predicted_total_seconds"])  # one increase: no interval yet
+        self.assertIsNotNone(looks[2 * step + 600]["predicted_total_seconds"])
+
     def test_virtual_checkpoint_schedule_and_independent_matrix_rows(self):
         rows = []
         for index in range(13):
