@@ -1624,6 +1624,22 @@ console.log(JSON.stringify({before, gets, commands: f.commands, unavailable: una
         self.assertEqual(result["unavailable"], [])
         self.assertEqual(result["reads"], ["/proc/self/cmdline", "/proc/self/stat"])
 
+    def test_opencode_2_server_plugin_skips_the_pane_projection_its_tui_owns(self):
+        # OpenCode 2 runs this plugin in `serve`, which can never prove the TUI (and its
+        # HERDR_PANE_ID is the first TUI's). The TUI entry projects the header instead.
+        result = self.run_pane_projection_fixture(r'''
+const results = {};
+for (const host of ["v1", "v2"]) {
+ const f = fixture();let gets = 0;
+ const ctx = f.ctx(async ({path}) => {gets++;return {data: {id: path.id}}});
+ if (host === "v2") ctx.nativeHost = "v2";
+ await f.scope.projectPane("ses_A", ctx);
+ results[host] = [gets, f.commands.length];
+}
+console.log(JSON.stringify(results));
+''')
+        self.assertEqual(result, {"v1": [1, 1], "v2": [0, 0]})
+
     def test_opencode_peer_identity_publication_requires_exact_sdk_top_level_session(self):
         result = self.run_pane_projection_fixture(r'''
 const commands = [];

@@ -902,7 +902,8 @@ def _project_tmux(harness, session_id, pane, *, worker=None, observation=None,
 
 def _assign_observed_tag(harness, session_id, pane):
     try:
-        from .session_tags import assign_observed
+        # Absolute: this file also runs as a script (the pane-header CLI), where `.` has no package.
+        from fleet.session_tags import assign_observed
         assign_observed(harness, session_id, pane_id=pane)
     except Exception:
         pass  # Optional numbering never rejects a successful native report.
