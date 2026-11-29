@@ -6617,6 +6617,47 @@ class ClosedNativeFrameCapacityRecoveryTest(unittest.TestCase):
             self.assertIsNotNone(R._capacity_hold(self.jobs, self.meta, allow_frame_peer=False))
 
 
+    def test_peer_precheck_ranks_the_candidates_the_frame_selector_ranks(self):
+        """2026-11-29: the pre-check lets the replacement proceed when the ordinary frame
+        selector would pick the successful peer. It ranks the selector's candidates: the
+        route's sealed evidence, `top` declarations, and the allocation's `owner_order`."""
+        capacity = R._capacity_reader()
+        base = json.loads(self.path.read_text())
+        policy = {"primary": ["claude", "codex", "opencode"], "relief": [], "last_resort": [],
+                  "promote_relief_below": 0}
+        def hold(evidence, *, declares=("claude", "codex", "opencode"), owner_order=None):
+            route = json.loads(json.dumps(base))
+            route["dispatch_evidence"] = {"tuples": [{"status": "supported", "child_harness": name}
+                                                     for name in evidence]}
+            route["dispatch_allocation"] = {"strategy": "balanced", "window": 30, "harness_order":
+                ["claude", "codex", "opencode"], "usage_gate_used_percent": 85, **(
+                {"owner_order": owner_order} if owner_order else {})}
+            for node in route["nodes"]:
+                node["harness_policy"] = dict(policy)
+            with mock.patch.object(R, "_route", return_value=(None, route)), \
+                 mock.patch("dispatch_capacity_evidence.harness_hold", return_value={"label": "limited"}), \
+                 mock.patch("dispatch_capacity_evidence.usage_states",
+                            return_value={"claude": "ok", "codex": "ok", "opencode": "ok"}), \
+                 mock.patch("model_config.resolve_config", return_value=({}, "fixture")), \
+                 mock.patch("model_profile.resolve_profile_values",
+                            side_effect=lambda harness, _config, profile: {"model": f"{harness}-{profile}"}), \
+                 mock.patch("model_profile.declares_runtime_profile", side_effect=lambda h, _p: h in declares), \
+                 mock.patch.object(R, "_capacity_reader", return_value=capacity), \
+                 mock.patch.object(capacity, "capacity_report", return_value={
+                    "scores": {"claude": 80, "codex": 80, "opencode": 80}, "sources": {}}), \
+                 mock.patch("dispatch_allocation.attempt_counts",
+                            return_value={"claude": 0, "codex": 3, "opencode": 0}):
+                return R._capacity_hold(self.jobs, self.meta, allow_frame_peer=True)
+        # Recent attempts codex 3 and opencode 0: OpenCode is the one furthest under its share
+        # and would win the ranking; the selector never sees it when the sealed evidence leaves
+        # it out (a third, unapproved candidate) or it does not declare `top`.
+        self.assertIsNone(hold(("claude", "codex")))
+        self.assertIsNone(hold(("claude", "codex", "opencode"), declares=("claude", "codex")))
+        self.assertIsNotNone(hold(("claude", "codex", "opencode")))
+        # The allocation's owner_order is the selector's own preference over the ranked band.
+        self.assertIsNone(hold(("claude", "codex", "opencode"), owner_order=["codex", "opencode", "claude"]))
+        self.assertIsNotNone(hold(("claude", "codex", "opencode"), owner_order=["opencode", "codex", "claude"]))
+
     def test_d5_disabled_successful_frame_peer_cannot_release_a_new_capacity_choice(self):
         config=self.root/'d5-frame-policy.yaml'
         config.write_text((R.ROOT/'profiles/dispatch-defaults.yaml').read_text().replace(

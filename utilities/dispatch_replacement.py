@@ -2933,6 +2933,14 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
                 policy = DC._route_module().DEFAULTS.restrict_harness_policy(policy, enabled)
             allocation = route.get('dispatch_allocation') or {}
             profile = source.get('model_profile')
+            if isinstance(policy, dict):
+                # Rank the same candidates the ordinary frame selector (dispatch-owner) ranks:
+                # the route's sealed evidence, and for `top` the harnesses that declare it.
+                from model_profile import declares_runtime_profile
+                supported = route_authority.depth1_supported_harnesses(route, worker_type='frame')
+                policy = {**policy, **{band: [h for h in policy.get(band) or [] if h in supported
+                                              and (profile != 'top' or declares_runtime_profile(h, 'top'))]
+                                       for band in ('primary', 'relief', 'last_resort')}}
             if (peer_harness and isinstance(policy, dict) and profile
                     and allocation.get('strategy') in {'balanced', 'capacity-aware'}):
                 try:
@@ -2958,6 +2966,7 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
                         affinity_weight=allocation.get('depth_affinity_weight', .5),
                         headroom_exponent=allocation.get('usage_headroom_exponent', 1),
                         harness_weights=effective_harness_weights(allocation),
+                        preference_order=allocation.get('owner_order'),
                     )
                     if selected == peer_harness:
                         # The following normal dispatch-owner start consumes the
