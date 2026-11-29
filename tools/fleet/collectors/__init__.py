@@ -506,6 +506,13 @@ def merge_parked_viewers(sessions, *, links=None):
     return merged
 
 
+def session_number(sess):
+    """The number a row shows. A merged row shows the window's: the number stays with the
+    window's address while the session holding its conversation is shown (``session_tags._parked``)."""
+    from ..session_handle import resolve_tag
+    return resolve_tag(sess.harness, getattr(sess, "_parked_viewer", None) or sess.session_id)
+
+
 def apply_session_aliases(sessions):
     """Attach each row's prior session ids (resume/fork), display-join use only.
 
@@ -821,10 +828,9 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
     except Exception:
         pass
     try:
-        from ..session_handle import resolve_tag
         for s in sessions:
             if s.harness in {"claude", "codex", "opencode"} and s.session_id:
-                s.session_tag = resolve_tag(s.harness, s.session_id)
+                s.session_tag = session_number(s)
     except Exception:
         pass
 

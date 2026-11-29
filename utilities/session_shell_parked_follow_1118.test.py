@@ -134,8 +134,8 @@ class ParkedPanel(unittest.TestCase):
         self.assertEqual(out["context"], 23)                  # CTX, from the tap NEW's process wrote
         self.assertEqual(out["native_display"]["model"], "Held Model")
         self.assertEqual(out["native_display"]["effort"], "max")
-        self.assertIn("[74]", out["footer"])                  # the number Fleet gave NEW
-        self.assertNotIn("[c7]", out["footer"])
+        self.assertIn("[c7]", out["footer"])                  # the window's number, as Fleet's merged row
+        self.assertNotIn("[74]", out["footer"])               # (it stays on the window's address, 11-29)
         self.assertIn("23%", out["footer"])                   # the same number the bottom line shows
         # The host's own turn record stays the viewer's: input readiness is not moved.
         self.assertEqual(out["turn_record"], str(self.config / "sessions" / ("%d.json" % self.viewer.pid)))

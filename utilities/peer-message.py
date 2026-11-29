@@ -102,6 +102,11 @@ def peer_alias(harness, session_id):
         return "[?]"
     try:
         tag = handle.resolve_tag(harness, session_id)
+        # A background session holding a window's conversation answers by the window's number
+        # while the link holds (read now, as Fleet's merged row shows it).
+        origin = _view().origin(session_id) if str(harness).lower() == "claude" else None
+        if origin:
+            tag = handle.resolve_tag(harness, origin["viewer_sid"]) or tag
     except Exception:
         return "[?]"
     return f"[{tag}]" if isinstance(tag, str) and re.fullmatch(r"[0-9a-f]{2}", tag) else "[?]"

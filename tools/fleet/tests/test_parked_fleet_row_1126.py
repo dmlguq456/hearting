@@ -6,8 +6,8 @@ conversation goes on as another session in another process. Real child processes
 fixed argv and their records sit in an isolated Claude home; the one judgment
 (``session_registry.steady_parked_links``, read once per pass) links them only when both facts
 agree. Then Fleet draws one row (the held session, in the viewer's window, also answering to the
-old id and carrying its waits for the person), the held session continues the window's number,
-and the window's pane header names the held session. With one fact only, or when the merge
+old id and carrying its waits for the person) showing the window's number, which stays on the
+window's address (11-29), and the window's pane header names the held session. With one fact only, or when the merge
 refuses, everything stays as two rows with their own numbers. A read that fails does not change
 what the previous pass decided. Made-up ids only.
 """
@@ -226,24 +226,52 @@ class ParkedFleetRow(Split):
         self.assertEqual(answering, [NEW])
 
     # --- one number ------------------------------------------------------------------------
-    def test_held_session_continues_the_window_number_and_frees_its_own(self):
+    def test_the_merged_row_shows_the_window_number_and_the_window_keeps_it(self):
         sessions = self.split(parked=False)
         window_tag = session_tags.assign_observed("claude", OLD, pid=self.children["viewer"].pid,
                                                   proc_start=sr._proc_start(self.children["viewer"].pid))
         session_tags.assign(sessions)
         held_tag = session_tags.assigned_tag("claude", NEW)
         self.assertTrue(window_tag and held_tag and window_tag != held_tag)
-        # Claude writes parkedJobId into the window's record: one row, and it keeps the window's number.
+        # Claude writes parkedJobId into the window's record: one row, and it shows the window's
+        # number. The number stays on the window's address; it is not copied (11-29).
+        self.park()
+        sessions, _ = self.number_pass(self.rows())
+        self.assertEqual([collectors.session_number(s) for s in sessions], [window_tag])
+        self.assertEqual(session_tags.assigned_tag("claude", OLD), window_tag)
+        self.assertEqual(session_tags.assigned_tag("claude", NEW), held_tag)
+        # The link ends (the window holds no job): the window shows its number, the conversation its own.
+        self.park(job=None)
+        sessions, _ = self.number_pass(self.rows())
+        self.assertEqual([collectors.session_number(s) for s in sessions], [window_tag, held_tag])
+
+    def test_the_window_number_answers_for_the_conversation_then_for_the_window(self):
+        # 11-29 (design 1.4): `[82]` reaches the held session while linked and the window after;
+        # the held session signs with the window's number while linked, its own after; a clear of
+        # the window after the link continues the window's number.
+        import importlib.util
+        import peer_address
+        spec = importlib.util.spec_from_file_location(
+            "peer_message_number_1129", Path(_TOOLS_DIR).parent / "utilities" / "peer-message.py")
+        peer_message = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(peer_message)
+        sessions = self.split(parked=False)
+        window_tag = session_tags.assign_observed("claude", OLD, pid=self.children["viewer"].pid,
+                                                  proc_start=sr._proc_start(self.children["viewer"].pid))
+        session_tags.assign(sessions)
+        held_tag = session_tags.assigned_tag("claude", NEW)
         self.park()
         self.number_pass(self.rows())
-        self.assertEqual(session_tags.assigned_tag("claude", NEW), window_tag)
-        self.assertIsNone(session_tags.assigned_tag("claude", OLD))
-        snapshot = json.loads(session_tags._path().read_text())["assignments"]
-        self.assertNotIn(held_tag, [row["tag"] for row in snapshot])
-        # The link ends (the window holds no job): the number stays with the conversation.
+        self.assertEqual(peer_address.resolve("[%s]" % window_tag)[0], {"harness": "claude", "session_id": NEW})
+        self.assertEqual(peer_message.peer_alias("claude", NEW), "[%s]" % window_tag)
+        self.assertEqual(peer_message.peer_alias("claude", OLD), "[%s]" % window_tag)
         self.park(job=None)
         self.number_pass(self.rows())
-        self.assertEqual(session_tags.assigned_tag("claude", NEW), window_tag)
+        self.assertEqual(peer_address.resolve("[%s]" % window_tag)[0], {"harness": "claude", "session_id": OLD})
+        self.assertEqual(peer_address.resolve("[%s]" % held_tag)[0], {"harness": "claude", "session_id": NEW})
+        self.assertEqual(peer_message.peer_alias("claude", NEW), "[%s]" % held_tag)
+        cleared = "9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+        self.assertEqual(session_tags.inherit("claude", OLD, cleared), window_tag)
 
     def test_one_fact_only_keeps_both_numbers(self):
         sessions = self.split(parked=False)
@@ -300,7 +328,7 @@ class ParkedFleetRow(Split):
                 viewer_path.write_text(whole)
                 self.assertEqual([s.session_id for s in sessions], [NEW])
                 self.assertEqual(self.snapshot(), settled)   # the number file is not rewritten
-                self.assertEqual(session_tags.assigned_tag("claude", NEW), window_tag)
+                self.assertEqual([collectors.session_number(s) for s in sessions], [window_tag])
                 self.assertEqual([agent.get("held_session") for agent in returned], [NEW])
                 self.assertEqual(list(herdr_projection._tag_metadata_targets(returned)), [])  # no header write
         # A read that decides (the window holds no job) ends the link at once.
@@ -400,9 +428,9 @@ class ParkedFleetRow(Split):
             command = herdr_projection._metadata_command("herdr", "claude", OLD, PANE, held=NEW)
         self.assertEqual(command[command.index("--display-agent") + 1], "[%s] ⚑ claude" % window_tag)
         self.assertIn("the conversation goes on", command[command.index("--title") + 1])
-        # The re-check right before sending passes: the number it prepared is the number now.
+        # The re-check right before sending passes: the number it prepared is the window's now.
         self.assertEqual(command[command.index("--display-agent") + 1][1:3],
-                         session_tags.assigned_tag("claude", NEW))
+                         session_tags.assigned_tag("claude", OLD))
         # Once herdr holds that header, the next pass writes nothing.
         sent = herdr_projection._metadata_command("herdr", "claude", OLD, PANE, held=NEW)
         self.agents = [dict(self.agents[0], display_agent=sent[sent.index("--display-agent") + 1],
@@ -412,11 +440,11 @@ class ParkedFleetRow(Split):
         # A pane whose herdr record has no title is judged by its number only.
         self.assertEqual(list(herdr_projection._tag_metadata_targets(
             [{key: value for key, value in returned[0].items() if key != "title"}])), [])
-        # The link ends and the window goes on as its own session: its header names it again.
+        # The link ends and the window goes on as its own session: its header names it again,
+        # with the same number (it never left the window).
         self.park(job=None)
         _, returned = self.number_pass(self.rows())
-        own = session_tags.assigned_tag("claude", OLD)
-        self.assertTrue(own and own != window_tag)
+        self.assertEqual(session_tags.assigned_tag("claude", OLD), window_tag)
         self.assertEqual(list(herdr_projection._tag_metadata_targets(returned)), [((PANE, "claude", OLD), None)])
 
     def herdr_sends(self):
