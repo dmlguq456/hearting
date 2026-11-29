@@ -3121,9 +3121,11 @@ fill the equivalent grid by splitting right. A full or irregular tab first
 reuses an agent-free foreground shell with an empty visible prompt there, then
 checks the other tabs in the same workspace, newest first, using the same
 grid-split and empty-shell decision. Only when none has room does it create one
-unfocused tab. A peer start with a reference pane instead finishes inside that
-tab — free grid cell, then an agent-free empty shell, then a split of the
-reference pane itself — and does not fill another tab or create one. Existing
+unfocused tab. A peer start with a reference pane finishes inside that tab —
+free grid cell, then an agent-free empty shell, then a split of the reference
+pane itself — only while the tab holds fewer than four panes; a tab of four
+or more takes no fifth, and the start goes on as above to another tab with room,
+else a new tab. Existing
 tab names, layouts and sizes are preserved apart from filling an available grid
 cell. Openings in one workspace serialize on the
 peer-start claim `peer-starts/<sha256(session:workspace)>.lock`, the file pinned
@@ -3229,7 +3231,8 @@ Same-seat succession uses `peer-steward.py start <name> --kind <harness>`,
 which with no `--pane` or `--beside` uses the calling pane (`HERDR_PANE_ID`)
 as its placement reference, in the Git primary checkout (the calling cwd outside
 Git) unless `--cwd` names another. `--beside` fixes the reference tab and
-placement stays inside it; it does not select the split direction; `--pane`
+placement stays inside it while that tab holds fewer than four panes; it does not
+select the split direction; `--pane`
 retains explicit reuse. Placement follows the window
 contract above, and `start` holds the workspace claim through launch so
 concurrent starts cannot claim the same shell or subdivide a stale layout.
@@ -3239,7 +3242,12 @@ A start that opened its pane by splitting a pane of the reference tab then
 arranges that tab once with the same `pane tidy` arrangement inside its own
 workspace claim (tidy re-enters it); an already matching grid moves nothing.
 Its outcome ends the same receipt line as `layout=tidied|unchanged|unconfirmed:<note>`,
-and a tidy that cannot run leaves the start result as it is. The new pane's
+and a tidy that cannot run leaves the start result as it is. A start that opened
+its pane in another tab leaves the reference tab alone and prints no `layout=`.
+When `retire` closes a pane it arranges the tab it left once the same way, with
+the tab's first remaining pane in reading order as the reference so no order
+changes; a failed close, a tab with nothing left, or a tidy that cannot run
+leaves the retire result as it is. The new pane's
 split-cwd and launcher preparation finish under one fixed
 five-minute monotonic deadline, including a stable foreground-shell snapshot after bootstrap,
 before its single start request; caller-provided panes keep their existing path.

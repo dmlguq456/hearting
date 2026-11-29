@@ -1158,6 +1158,31 @@ def _close_pane(pane):
         return False
 
 
+def _close_pane_and_tidy(pane):
+    """`_close_pane`, then one tidy of the tab it leaves; the tidy never changes the result.
+
+    A closed pane leaves its siblings uneven, so a retired seat's tab is arranged again.
+    A failed close, a tab with nothing left, or any trouble in reading or tidying means
+    no tidy at all (the next tidy or `hearting run pane tidy` arranges it)."""
+    surface = remaining = None
+    try:
+        surface = (_tmux_surface(pane) if terminal_surface.is_tmux_pane(pane)
+                   else _herdr_surface())
+        layout = surface.layout(pane) if surface is not None else None
+        gone = terminal_surface.tmux_address(pane)[0] or pane  # a layout lists bare tmux ids
+        remaining = next((p["pane_id"] for p in (layout or {}).get("panes", ())
+                          if p.get("pane_id") != gone), None)
+    except Exception:  # noqa: BLE001 - reading is only for the tidy
+        remaining = None
+    closed = _close_pane(pane)
+    if closed and remaining:
+        try:
+            terminal_surface.tidy_tab(surface, remaining)
+        except Exception:  # noqa: BLE001 - the pane is closed whatever the tidy does
+            pass
+    return closed
+
+
 def _start_pane_screen(pane):
     """Return the visible screen verbatim; never interpret it as a prompt."""
     try:
@@ -1808,6 +1833,14 @@ def _tidy_after_start(args, started, surface):
     a tidy that cannot run leaves the start result as it is."""
     if not started or getattr(args, "placement", None) != "split" or not args.beside:
         return ""
+    try:
+        # A pane split into another tab leaves the reference tab as the start found it.
+        layout = surface.layout(args.beside)
+        new = terminal_surface.tmux_address(args.pane)[0] or args.pane
+        if layout and new not in [p.get("pane_id") for p in layout["panes"]]:
+            return ""
+    except Exception:  # noqa: BLE001 - an unreadable tab is the tidy's own note
+        pass
     try:
         result = terminal_surface.tidy_panes(
             near=terminal_surface.Near(surface, pane=args.beside, same_tab=True))
@@ -2716,7 +2749,7 @@ def _finish_retire_cleanup(store, duty, ident, foreground):
                 return 0 if _complete_gone_retire(store, duty) else 1
             return 1
         handover = _retire_handover(duty)
-        if not _close_pane(pane):
+        if not _close_pane_and_tidy(pane):
             current = store.get(duty["id"]) or duty
             store.update(duty["id"], state="cleanup-pending",
                          observation={**(current.get("observation") or {}),
@@ -3307,7 +3340,7 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
             if not _retire_shell_returned(_retire_pane_info(pane), identity):
                 return finish("shell-changed", pending=True)
             handover = _retire_handover(duty) if duty is not None else _seat_handover(ident, own_sid, own_harness)
-            if not _close_pane(pane):
+            if not _close_pane_and_tidy(pane):
                 return finish("pane-close-failed", handover=handover, pending=True)
             return finish("normal-exit", True, handover=handover,
                           detail=(f"background-stopped:{stopped.strip()}") if stopped else None)

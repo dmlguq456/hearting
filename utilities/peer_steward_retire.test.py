@@ -46,6 +46,41 @@ def _resting_claude_shell():
     return stack
 
 
+class _TabAfterClose:
+    """A herdr tab of ``panes`` side by side; once ``w1:pOld`` is closed it is no longer listed."""
+
+    def __init__(self, panes=("w1:pOld", "w1:pSib", "w1:pOther")):
+        self.panes, self.closed, self.tidies, self.events = list(panes), False, [], []
+
+    def layout(self, argv):
+        live = [p for p in self.panes if not (self.closed and p == "w1:pOld")]
+        rects = [{"x": 10 * i, "y": 0, "width": 10, "height": 20} for i in range(len(live))]
+        return {"workspace_id": "w1", "tab_id": "w1:t1",
+                "area": {"x": 0, "y": 0, "width": 10 * len(live), "height": 20},
+                "panes": [{"pane_id": p, "rect": r} for p, r in zip(live, rects)]}
+
+    def wrap(self, run):
+        def wrapped(argv, **kwargs):
+            if argv[:3] == ["herdr", "pane", "layout"]:
+                return _herdr_json({"result": {"layout": self.layout(argv)}})
+            result = run(argv, **kwargs)
+            if argv[:3] == ["herdr", "pane", "close"] and result.returncode == 0 \
+                    and "error" not in result.stdout:
+                self.closed = True
+                self.events.append("close")
+            return result
+        return wrapped
+
+    def record(self, effect=None):
+        def tidy_panes(*, near=None):
+            self.events.append("tidy")
+            self.tidies.append(near.pane)
+            if isinstance(effect, BaseException):
+                raise effect
+            return effect or terminal_surface.TidyResult("herdr", tab="w1:t1")
+        return mock.patch.object(terminal_surface, "tidy_panes", side_effect=tidy_panes)
+
+
 class GridStartTest(_TmpRootMixin, unittest.TestCase):
     """Start through the shared pane opener; its placement cases live in terminal_surface.test.py."""
     FULL = [(10, 2, 200, 100)]
@@ -143,7 +178,8 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
                     (self.TWO, None, "split", "w1:p1", "down"),
                     (self.THREE, None, "split", "w1:p0", "down"),
                     (self.FOUR, "w1:p3", "reuse", "w1:p3", None),
-                    (self.FOUR, None, "split", "w1:p0", "right")):
+                    # A tab of four takes no fifth pane: a new tab (no other tab here).
+                    (self.FOUR, None, "tab", "w1", None)):
                 with self.subTest(kind=kind, action=action, target=target):
                     calls = []
                     def run(argv, **kwargs):
@@ -201,8 +237,8 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
                         else:
                             self.assertEqual(create[create.index("--workspace") + 1], "w1")
 
-    def test_beside_a_full_reference_tab_splits_that_pane_instead_of_spilling(self):
-        """The reference tab wins over a newer tab with room: split it, never fill another."""
+    def test_beside_a_full_reference_tab_fills_the_other_tab_and_leaves_the_reference_alone(self):
+        """A tab of four takes no fifth pane: the newer tab with room does, and no tidy runs."""
         reference = self.layout(self.FOUR)
         reference["tab_id"] = "w1:t1"
         newer = self.layout(self.TWO)
@@ -226,7 +262,7 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
                 return _herdr_json({"result": {"panes": [
                     {"pane_id": pane["pane_id"], "workspace_id": "w1", "tab_id": layout["tab_id"]}
                     for layout in (reference, newer) for pane in layout["panes"]
-                ] + [{"pane_id": "w1:pNew", "workspace_id": "w1", "tab_id": "w1:t1"}]}})
+                ] + [{"pane_id": "w1:pNew", "workspace_id": "w1", "tab_id": "w1:t2"}]}})
             if action == ["pane", "split"]:
                 return _herdr_json({"result": {"pane": {"pane_id": "w1:pNew", "focused": False}}})
             if action == ["tab", "create"]:
@@ -262,19 +298,16 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
             rc = peer_steward.main(["start", "grid", "--kind", "codex",
                                     "--beside", "w1:p0", "--cwd", str(self.tmp_root)])
         self.assertEqual(rc, 0, printed.call_args_list)
-        # The split's own tab is then arranged once by the shared tidy (its reads are tidy's).
-        self.assertEqual(tidied.call_args.kwargs["near"].pane, "w1:p0")
-        self.assertTrue(printed.call_args[0][0].endswith(" layout=tidied"), printed.call_args)
+        # The reference tab was not touched, so it is not arranged; the receipt says nothing of it.
+        tidied.assert_not_called()
+        self.assertNotIn(" layout=", printed.call_args[0][0])
         splits = [a for a in calls if a[1:3] == ["pane", "split"]]
         self.assertEqual(len(splits), 1, calls)
         split = splits[0]
-        self.assertEqual(split[split.index("--pane") + 1], "w1:p0")
+        self.assertEqual(split[split.index("--pane") + 1], "w1:p2-1")
         self.assertIn("--no-focus", split)
-        self.assertEqual(split[split.index("--direction") + 1], "right")
+        self.assertEqual(split[split.index("--direction") + 1], "down")
         self.assertFalse(any(a[1:3] == ["tab", "create"] for a in calls))
-        self.assertFalse(any(a[1:3] == ["tab", "list"] for a in calls))
-        self.assertFalse(any(a[1:3] == ["pane", "layout"]
-                             and a[a.index("--pane") + 1].startswith("w1:p2-") for a in calls))
         start = next(a for a in calls if a[1:3] == ["agent", "start"])
         self.assertEqual(start[start.index("--pane") + 1], "w1:pNew")
 
@@ -1304,6 +1337,65 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
         with patch_split(peer_steward, "_retire_process_record", return_value=None), \
              patch_split(peer_steward, "_retire_zombie_matches", return_value=True):
             self.assertEqual(peer_steward._retire_subject_state(duty), "gone")
+
+    def test_a_retire_arranges_the_tab_it_leaves_once_after_the_close(self):
+        tab = _TabAfterClose()
+        world = _RetireWorld()
+        world.run = tab.wrap(world.run)
+        with tab.record():
+            rc, line = self.retire(world)
+        self.assertEqual((rc, line), (0, "retired=true reason=normal-exit agent=codex name=old pane=w1:pOld"))
+        # The tab's first remaining pane in reading order stands for the tab; nothing else is read.
+        self.assertEqual((tab.tidies, tab.events), (["w1:pSib"], ["close", "tidy"]))
+
+    def test_a_tidy_that_fails_or_refuses_changes_nothing_of_the_retire(self):
+        for effect in (RuntimeError("tidy broke"), terminal_surface.TidyResult("herdr", notes=["pane-tab-inactive"]),
+                       terminal_surface.TidyResult("none", notes=["worker-refused"])):
+            with self.subTest(effect=repr(effect)):
+                tab, world = _TabAfterClose(), _RetireWorld()
+                world.run = tab.wrap(world.run)
+                with tab.record(effect):
+                    rc, line = self.retire(world)
+                self.assertEqual((rc, line),
+                                 (0, "retired=true reason=normal-exit agent=codex name=old pane=w1:pOld"))
+                self.assertEqual(tab.tidies, ["w1:pSib"])
+                self.assertEqual(world.actions(), [
+                    ["herdr", "pane", "send-keys", "w1:pOld", "ctrl+d"],
+                    ["herdr", "pane", "close", "w1:pOld"]])
+
+    def test_no_tidy_when_the_close_fails_or_the_pane_was_alone_or_the_tab_is_unreadable(self):
+        for name, tab, close_error in (("close-failed", _TabAfterClose(), True),
+                                       ("alone", _TabAfterClose(("w1:pOld",)), False)):
+            with self.subTest(name=name):
+                world = _RetireWorld()
+                world.close_error = close_error
+                world.run = tab.wrap(world.run)
+                with tab.record():
+                    rc, line = self.retire(world)
+                self.assertEqual(tab.tidies, [])
+                self.assertEqual(rc == 0 and line.startswith("retired=true"), not close_error)
+        world, tab = _RetireWorld(), _TabAfterClose()
+        inner = tab.wrap(world.run)
+        world.run = lambda argv, **kw: (subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+                                        if argv[:3] == ["herdr", "pane", "layout"] else inner(argv, **kw))
+        with tab.record():
+            rc, line = self.retire(world)
+        self.assertEqual((rc, tab.tidies), (0, []))
+        self.assertTrue(line.startswith("retired=true"), line)
+
+    def test_a_tmux_pane_is_closed_and_its_window_arranged_through_the_tmux_surface(self):
+        address = "%3@/tmp/tmux-fixture/default"
+        seen = {"closed": False}
+        panes = [{"pane_id": "%3", "rect": {"x": 0, "y": 0, "width": 10, "height": 20}},
+                 {"pane_id": "%4", "rect": {"x": 10, "y": 0, "width": 10, "height": 20}}]
+        surface = SimpleNamespace(name="tmux", layout=lambda pane: {
+            "panes": panes if not seen["closed"] else panes[1:], "area": {"x": 0, "y": 0, "width": 20, "height": 20},
+            "workspace_id": "$1", "tab_id": "@1"})
+        with mock.patch.object(peer_steward, "_tmux_surface", return_value=surface), \
+             mock.patch.object(peer_steward, "_close_pane", side_effect=lambda pane: seen.update(closed=True) or True), \
+             mock.patch.object(terminal_surface, "tidy_tab") as tidy:
+            self.assertTrue(peer_steward._close_pane_and_tidy(address))
+        tidy.assert_called_once_with(surface, "%4")
 
     def test_exact_opencode_native_status_overrides_stale_herdr_state(self):
         world = _RetireWorld(harness="opencode", status="working")
@@ -2368,6 +2460,51 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
             peer_steward._finish_retire_cleanup(store, duty, duty["intent"]["identity"], foreground)
         close.assert_called_once_with("w1:pOld")
         self.assert_authority()
+
+    def test_the_cleanup_arranges_the_tab_it_leaves_once_and_a_tidy_failure_changes_nothing(self):
+        for effect in (None, RuntimeError("tidy broke")):
+            with self.subTest(effect=repr(effect)):
+                store, duty = self.booking()
+                foreground = duty["intent"]["identity"]["foreground"]
+                info = {"pane_id": "w1:pOld", "shell_pid": 101, "foreground_process_group_id": 101}
+                tab = _TabAfterClose()
+
+                def close(pane):
+                    tab.closed = True
+                    tab.events.append("close")
+                    return True
+                surface = terminal_surface.HerdrSurface(
+                    lambda argv: tab.wrap(None)(argv) if argv[1:3] == ["pane", "layout"] else None)
+                with mock.patch.object(peer_steward, "_caller_pane", return_value="w9:pObserver"), \
+                     mock.patch.object(peer_steward, "_retire_pane_info", return_value=info), \
+                     mock.patch.object(peer_steward, "_retire_shell_returned", return_value=True), \
+                     patch_split(peer_steward, "_proc_start_ticks", return_value="700"), \
+                     mock.patch.object(peer_steward, "_herdr_surface", return_value=surface), \
+                     mock.patch.object(peer_steward, "_close_pane", side_effect=close), tab.record(effect):
+                    self.assertEqual(peer_steward._finish_retire_cleanup(
+                        store, duty, duty["intent"]["identity"], foreground), 0)
+                self.assertEqual((tab.tidies, tab.events), (["w1:pSib"], ["close", "tidy"]))
+                self.assertEqual((store.get(duty["id"])["state"], store.get(duty["id"])["result"]),
+                                 ("complete", "normal-exit"))
+                self.assert_authority()
+
+    def test_a_cleanup_whose_close_fails_arranges_nothing(self):
+        store, duty = self.booking()
+        foreground = duty["intent"]["identity"]["foreground"]
+        info = {"pane_id": "w1:pOld", "shell_pid": 101, "foreground_process_group_id": 101}
+        tab = _TabAfterClose()
+        surface = terminal_surface.HerdrSurface(
+            lambda argv: tab.wrap(None)(argv) if argv[1:3] == ["pane", "layout"] else None)
+        with mock.patch.object(peer_steward, "_caller_pane", return_value="w9:pObserver"), \
+             mock.patch.object(peer_steward, "_retire_pane_info", return_value=info), \
+             mock.patch.object(peer_steward, "_retire_shell_returned", return_value=True), \
+             patch_split(peer_steward, "_proc_start_ticks", return_value="700"), \
+             mock.patch.object(peer_steward, "_herdr_surface", return_value=surface), \
+             mock.patch.object(peer_steward, "_close_pane", return_value=False), tab.record():
+            self.assertEqual(peer_steward._finish_retire_cleanup(
+                store, duty, duty["intent"]["identity"], foreground), 1)
+        self.assertEqual(tab.tidies, [])
+        self.assertEqual(store.get(duty["id"])["state"], "cleanup-pending")
 
     def test_completed_legacy_retire_repairs_via_the_same_command(self):
         store, duty = self.booking()

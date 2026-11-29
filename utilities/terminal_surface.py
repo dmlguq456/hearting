@@ -1271,8 +1271,9 @@ def place(surface, pane=None, workspace=None, *, same_tab=False):
 
     Fill the reference tab, then the newest other tab of its workspace, then add a tab.
     With only a workspace, reuse an empty shell or add a tab; nobody's pane is split.
-    ``same_tab`` keeps placement inside the reference tab: when it has no grid cell or
-    empty shell left, split the reference pane itself instead of reading other tabs.
+    ``same_tab`` keeps placement inside the reference tab while it holds fewer than four
+    panes: with no grid cell or empty shell left, split the reference pane itself. A tab
+    of four or more never gets a fifth: it falls through to another tab, then a new one.
     """
     if pane is None:
         panes = surface.panes(workspace)
@@ -1285,7 +1286,7 @@ def place(surface, pane=None, workspace=None, *, same_tab=False):
     found = _tab_cell(surface, layout)
     if found:
         return found
-    if same_tab:
+    if same_tab and len(layout["panes"]) < 4:
         rect = next((p.get("rect") for p in layout["panes"] if p.get("pane_id") == pane), None)
         keys = ("x", "y", "width", "height")
         if not isinstance(rect, dict) or any(type(rect.get(k)) is not int for k in keys):
@@ -1774,6 +1775,15 @@ def tidy_panes(*, near=None):
             if not result.panes:
                 result.notes.append("pane-layout-unconfirmed")
     return result
+
+
+def tidy_tab(surface, pane):
+    """Tidy the tab of ``pane`` once, keeping its panes' reading order.
+
+    The tab's first pane in reading order is the reference, so only a ``⚑`` supervisor
+    moves to the front. Raises nothing the caller must handle beyond what a read raises."""
+    first = _reading(surface.layout(pane))[0]["pane_id"]
+    return tidy_panes(near=Near(surface, pane=first, same_tab=True))
 
 
 def _labels(labels, group):

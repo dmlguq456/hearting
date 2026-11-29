@@ -156,6 +156,38 @@ class StartArrangesItsTabTest(_StartHarness):
         tmux_receipt = Path(peer.__file__).read_text().split("def _tmux_started", 1)[1].split("\ndef ", 1)[0]
         self.assertIn("_tidy_after_start(args, True, surface)", tmux_receipt)
 
+    def test_a_start_that_split_another_tab_leaves_the_reference_tab_alone(self):
+        def surface(*tab):
+            layout = {"panes": [{"pane_id": pane} for pane in tab]}
+            return SimpleNamespace(name="herdr", layout=lambda pane: layout)
+        args = SimpleNamespace(placement="split", beside="w1:pOld", pane="w1:pNew")
+        for tab, receipt, tidied in ((("w1:pOld", "w1:pA", "w1:pB", "w1:pC"), "", 0),
+                                     (("w1:pOld", "w1:pNew"), " layout=tidied", 1)):
+            with self.subTest(tab=tab):
+                self.tidies.clear()
+                self.assertEqual(peer._tidy_after_start(args, True, surface(*tab)), receipt)
+                self.assertEqual(len(self.tidies), tidied)
+
+    def test_an_unreadable_reference_tab_still_gets_the_tidy_and_its_note(self):
+        def unreadable(pane):
+            raise RuntimeError("no layout")
+        args = SimpleNamespace(placement="split", beside="w1:pOld", pane="w1:pNew")
+        for read in (unreadable, lambda pane: None):
+            self.tidies.clear()
+            surface = SimpleNamespace(name="herdr", layout=read)
+            self.assertEqual(peer._tidy_after_start(args, True, surface), " layout=tidied")
+            self.assertEqual(len(self.tidies), 1)
+
+    def test_a_tmux_start_matches_its_pane_by_the_bare_id(self):
+        args = SimpleNamespace(placement="split", beside="%3@/tmp/tmux-fixture/default",
+                               pane="%5@/tmp/tmux-fixture/default")
+        for tab, tidied in ((("%3", "%5"), 1), (("%3", "%4", "%6", "%7"), 0)):
+            self.tidies.clear()
+            surface = SimpleNamespace(name="tmux", layout=lambda pane, tab=tab: {
+                "panes": [{"pane_id": pane} for pane in tab]})
+            peer._tidy_after_start(args, True, surface)
+            self.assertEqual(len(self.tidies), tidied, tab)
+
     def test_the_start_target_records_its_window_server(self):
         recorded = []
         with mock.patch.object(peer.peer_message, "grant_steward",
