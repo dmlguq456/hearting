@@ -51,6 +51,8 @@ PROGRESS_FRESH_SECONDS = 600
 ETA_ATTENTION_RATIO = 1.5
 ETA_ATTENTION_UNPLANNED_SECONDS = 6 * 3600
 ETA_ATTENTION_KINDS = frozenset({"eta-over-plan", "eta-over-six-hours"})
+# A run with no plan length is told once that it passed six hours; later notices do not repeat it.
+UNPLANNED_SIX_HOUR_KINDS = frozenset({"eta-over-six-hours", "elapsed-over-six-hours"})
 STAGNATION_SECONDS = 2.0 * 3600  # no increase this long is stagnant, unless the run's step is longer
 ATTENTION_IDENTITY_KEYS = ("kind", "metric", "epoch", "op", "threshold", "episode_id",
                            "generation", "since", "source_value_hash")
@@ -2314,6 +2316,13 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                 catalog_context.append(_experiment_context(run, identity, observation, bool(
                     decision_metric.get("key") if isinstance(decision_metric, dict) else decision_metric)))
             return catalog_context[0]
+        # What a notice may say: the six-hour attention of a run without a plan only the first time.
+        six_hour = [item for item in observation["attention"]
+                    if item.get("kind") in UNPLANNED_SIX_HOUR_KINDS]
+        six_hour_told = bool(previous.get("six_hour_told")) or bool(six_hour and notify_events)
+        said = ({**observation, "attention": [item for item in observation["attention"]
+                                              if item not in six_hour]}
+                if previous.get("six_hour_told") and six_hour else observation)
         event_specs = []
         quiet_checkpoint = False
         seen = set(previous.get("event_keys", []))
@@ -2321,7 +2330,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         known = {item.get("key") for item in outbox if isinstance(item, dict)}
         if notify_events and final:
             event_specs.append(("final", f"final:{identity}"))
-        if (notify_events and observation["attention"]
+        if (notify_events and said["attention"]
                 and (not final or source_signal_changed and source_observations)):
             # The same attention is the same digest; one that cleared and came back, or
             # whose size grew by the rule's own step, is a different one (an ETA attention
@@ -2357,7 +2366,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             notice_texts = _notice_texts({**run, "row_id": str(identity),
                                           **({"status": status} if event_kind == "final" and status else {})},
                                          event_kind,
-                observation, record_locator, sources or previous.get("sources", []),
+                said, record_locator, sources or previous.get("sources", []),
                 _experiment_lines(experiment(), first=first_notice, final=event_kind == "final"),
                 _experiment_optional(experiment(), first=first_notice, final=event_kind == "final"))
             outbox.append({"key": event_key, "kind": event_kind,
@@ -2382,6 +2391,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                           else last_admission_observed_at),
                       "progress_tracker": progress_tracker,
                       "eta_attention": eta_episode,
+                      "six_hour_told": six_hour_told,
                       "progress_sample": next_progress,
                       "progress_at": (progress_tracker.get("last_sample_at")
                                       if isinstance(progress_tracker, dict) else None),

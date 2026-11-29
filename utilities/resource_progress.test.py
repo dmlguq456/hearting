@@ -2958,6 +2958,45 @@ class CatalogNoticeTest(unittest.TestCase):
         self.assertTrue(text.endswith("; 표: hearting run experiment_catalog leaderboard --group '소리 분리 개선'"), text)
         self.assertNotIn("정본 이름 없음", text)
 
+    def unplanned(self):
+        run = self.run_spec()
+        run["observation"] = {"keys": {"valid": ["SISNRi"]}}
+        return run
+
+    def six_hour_tells(self, texts):
+        return [key for key, text in texts.items()
+                if "elapsed-over-six-hours" in text or "eta-over-six-hours" in text]
+
+    def test_an_unplanned_runs_six_hour_attention_is_told_once_not_on_every_notice(self):
+        run = self.unplanned()
+        told, seen = [], set()
+        for count, now in enumerate((7 * 3600, 8 * 3600, 13 * 3600, 26 * 3600, 39 * 3600), 1):
+            self.epochs(count)
+            texts = {key: text for key, text in self.observe(now, run).items() if key not in seen}
+            seen.update(texts)
+            told.append(self.six_hour_tells(texts))
+        self.assertEqual(len(told[0]), 1, told)            # the first crossing is told
+        self.assertEqual(sum(len(item) for item in told[1:]), 0, told)  # no later notice repeats it
+        self.assertEqual(sum(len(item) for item in told), 1)
+        # A planned run keeps its own over-plan attention as before.
+        planned = self.run_spec("planned-run")
+        planned["observation"]["time_budget"] = {"seconds": 3600}
+        self.epochs(1)
+        with mock.patch.object(progress, "_observation_state_path",
+                               return_value=self.root / "runtime" / "planned.json"):
+            texts = self.observe(2 * 3600, planned)
+            later = self.observe(3 * 3600, planned)
+        self.assertTrue(any("over-plan" in text for text in texts.values()), texts)
+        self.assertTrue(all("over-plan" in text for text in later.values()), later)  # unchanged
+        # A new run (new comparison) is told once again.
+        self.epochs(1)
+        other = self.unplanned()
+        other["run_id"] = "other-run"
+        other_path = self.root / "runtime" / "other.json"
+        with mock.patch.object(progress, "_observation_state_path", return_value=other_path):
+            again = self.observe(7 * 3600, other)
+        self.assertEqual(len(self.six_hour_tells(again)), 1, again)
+
     def test_a_new_name_reaches_the_next_event_and_the_old_text_is_not_rewritten(self):
         self.register()
         first = self.observe(3600)
