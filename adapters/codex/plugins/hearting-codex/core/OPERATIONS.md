@@ -1793,8 +1793,8 @@ native suffix is a preferred candidate, with the native name unchanged. A full
 Fleet collection also moves a live Claude window's number to the name the session
 list shows for it (`<folder>-<xx>`, `nameSource: derived`, read from that
 interactive process's own record with its start time; a window sent to the
-background names the held session from the window #1849 chose, and the held
-session keeps that number after the link ends). Windows try in the order Fleet
+background names no one while parked: the held session keeps its own number and
+the window's stays reserved for the window's next session). Windows try in the order Fleet
 first stored them. A number moves only when it is free or its holder is the
 same window's earlier session, confirmed in that process, absent from the
 collection, and unchanged since the collection started. A live shell binding
