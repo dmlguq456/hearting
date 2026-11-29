@@ -2091,8 +2091,6 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             if isinstance(run.get("observation"), dict) else {})
         incoming_source_bindings = declared_observation.get("source_bindings")
         previous_poll = previous.get("last_observer_poll_at")
-        # A caller polling faster than a minute (the installed observer) re-reads its sources each poll.
-        read_every = min(60.0, max(1.0, float(poll_interval_seconds)))
         if (not final and isinstance(previous_poll, (int, float))
                 and not isinstance(previous_poll, bool)
                 and float(now) - float(previous_poll) < max(1.0, float(poll_interval_seconds))
@@ -2110,7 +2108,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         last_observed_at = previous.get("last_observed_at")
         should_read_sources = (metric_root is not None and
             (final or not isinstance(last_observed_at, (int, float))
-             or float(now) - float(last_observed_at) >= read_every))
+             or float(now) - float(last_observed_at) >= 60.0))
         if should_read_sources:
             try:
                 decoded = __import__("resource_metric_sources").read_sources(metric_root, cursor=cursor)
@@ -2142,7 +2140,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         admission_roots = _admission_roots(run, registry, metric_root)
         should_read_admission = bool(admission_roots and (final
             or not isinstance(last_admission_observed_at, (int, float))
-            or float(now) - float(last_admission_observed_at) >= read_every))
+            or float(now) - float(last_admission_observed_at) >= 60.0))
         if should_read_admission:
             try:
                 admission_decoded = __import__("resource_metric_sources").read_admission_sources(
@@ -2485,7 +2483,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         received_events = set()
         should_deliver = (not isinstance(previous.get("last_delivery_at"), (int, float))
                           or float(now) - float(previous.get("last_delivery_at", 0)) >= 60.0
-                          or new_event)
+                          or new_event or final)  # a final's last look may be the observer's
         if notify_events and outbox and should_deliver:
             try:
                 from session_notice import notify, quiet_subject

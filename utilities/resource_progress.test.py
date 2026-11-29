@@ -1459,29 +1459,29 @@ class ExperimentObservationTest(unittest.TestCase):
                                   "updated_at": written, "age_s": now - written})["observation"]
         return looks
 
-    def test_a_fifty_second_reader_judges_as_the_minute_reader_did(self):
-        # The installed observer reads every 50 seconds; rate, step, ETA and the stop it tells match
+    def test_a_twenty_second_reader_judges_as_the_minute_reader_did(self):
+        # The installed observer looks every 20 seconds; rate, step, ETA and the stop it tells match
         # what a one-minute reader gives at the same instants (every 5 minutes both looked).
         for step, total, unit, stop in ((130 * 60, 50, "epoch", 6 * 130 * 60), (60, 1000, "step", None)):
-            fifty = self._epoch_run(step=step, total=total, unit=unit, poll=50, until=10 * step + 4 * 3600, stop=stop)
+            twenty = self._epoch_run(step=step, total=total, unit=unit, poll=20, until=10 * step + 4 * 3600, stop=stop)
             minute = self._epoch_run(step=step, total=total, unit=unit, poll=60, until=10 * step + 4 * 3600, stop=stop)
             for now in range(300, 10 * step + 4 * 3600 + 1, 300):
                 if now % step == 0 and now <= (stop or now):
                     continue  # the look an increase lands on: its one-look rate is the gap since the last look
                 with self.subTest(step=step, now=now):
                     for key in ("reached", "eta_seconds", "predicted_total_seconds", "rate_per_second"):
-                        expected, actual = minute[now].get(key), fifty[now].get(key)
+                        expected, actual = minute[now].get(key), twenty[now].get(key)
                         if isinstance(expected, float):
                             self.assertAlmostEqual(actual, expected, places=6)
                         else:
                             self.assertEqual(actual, expected, key)
-                    self.assertEqual((fifty[now].get("stagnation") or {}).get("state"),
+                    self.assertEqual((twenty[now].get("stagnation") or {}).get("state"),
                                      (minute[now].get("stagnation") or {}).get("state"))
             if stop:  # the comparison covers a stop being told
-                self.assertIn("stagnant", {(look.get("stagnation") or {}).get("state") for look in fifty.values()})
+                self.assertIn("stagnant", {(look.get("stagnation") or {}).get("state") for look in twenty.values()})
 
-    def test_a_fifty_second_reader_still_retries_an_unconfirmed_notice_once_a_minute(self):
-        # Reads follow the observer's 50 s; re-offering a notice no session confirmed stays at 60 s.
+    def test_a_twenty_second_reader_still_retries_an_unconfirmed_notice_once_a_minute(self):
+        # The observer looks every 20 s; re-offering a notice no session confirmed waits 60 s.
         import session_notice
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1496,9 +1496,9 @@ class ExperimentObservationTest(unittest.TestCase):
                 return {"state": "sent-ambiguous"}
             with mock.patch.object(progress, "_observation_state_path", return_value=base / "state.json"), \
                  mock.patch.object(session_notice, "notify", side_effect=notify):
-                for clock[0] in range(50, 1001, 50):
+                for clock[0] in range(20, 1001, 20):
                     progress.observe_experiment(run, registry, clock[0], row_key="run", started_at=0,
-                        status="working", alive=True, poll_interval_seconds=50,
+                        status="working", alive=True, poll_interval_seconds=20,
                         progress={"completed": 1, "total": 10, "unit": "epoch",
                                   "updated_at": clock[0], "age_s": 0})
         seen, previous, retries = set(), None, 0
