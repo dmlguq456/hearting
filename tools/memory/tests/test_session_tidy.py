@@ -2025,6 +2025,30 @@ def codex_row(kind: str, text: str) -> dict:
                                                  "content": [{"type": block, "text": text}]}}
 
 
+class PeerLineTest(TidyCase):
+    """Another session's or the runtime's words in a user row read ``[peer]``; the person's stay ``[user]``."""
+
+    REF = "a" * 32
+
+    def test_peer_shapes_read_peer_and_everything_else_keeps_its_role(self):
+        peer = ['<cross-session-message from="uds:/run/user/1000/cc-socks/4242.sock" from-name="peer-a">'
+                "모레까지 끝내겠습니다</cross-session-message>",
+                f"내일 보고하겠습니다\n\n(peer-from: codex [d4] 감독 ; ref={self.REF})",
+                f"작업 끝\n\n(runtime-from: runtime [?] ; ref={self.REF})",
+                "내일 보고하겠습니다\n\n— [d4] 감독", "내일 보고하겠습니다\n\n— codex",
+                "↳ 작업 끝: 설계 — 완료 (3분)",
+                '<pasted_content id="p1">\n내일 보고하겠습니다\n\n— [d4]\n</pasted_content id="p1">']
+        own = ["보고서는 내일까지 부탁해요", "— 그냥 줄표로 시작한 내 말", "peer-from 이라는 말을 설명해 줘",
+               "본문 — [d4] 중간에 있는 표시"]
+        path = self.iso.root / "peer.jsonl"
+        jsonl(path, [claude_row("user", text) for text in peer + own]
+              + [claude_row("assistant", f"알겠습니다 (peer-from: codex [d4] ; ref={self.REF})")])
+        lines = [line for line in tt.read_chunk("claude", path, 0).text.split("\n") if line.startswith("[")]
+        self.assertEqual([line.split("] ", 1)[0] + "]" for line in lines],
+                         ["[peer]"] * len(peer) + ["[user]"] * len(own) + ["[assistant]"])
+        self.assertIn("[user] 보고서는 내일까지 부탁해요", lines)
+
+
 class TailFirstReadingTest(TidyCase):
     """The newest unread range is read first; an old unread front is never overwritten by a newer end."""
 
@@ -3120,6 +3144,163 @@ class RecentSessionsTest(TidyCase):
         self.assertEqual([r["sid"] for r in opencode], ["ses_fixture0000000000000001"])
         self.assertEqual(claude, [])
 
+    def test_a_ledger_session_of_another_project_is_marked_to_skip_and_the_rest_are_not(self):
+        now = 1_800_000_000.0
+        other = self.iso.root / "other"
+        other.mkdir()
+        with self.library():
+            seat = st.resolve_seat("claude", str(self.cwd))
+            st.record_event(seat, "claude", "same", "start", cwd=str(self.cwd), now=now - 5)
+            st.record_event(seat, "claude", "blank", "start", now=now - 5)
+            st.record_event(seat, "claude", "away", "start", cwd=str(other), now=now - 5)
+            marked = {r["sid"]: r.get("skip", "") for r in tt.select_recent_sessions(seat, cwd=str(self.cwd), now=now)}
+            unasked = {r["sid"]: r.get("skip", "") for r in tt.select_recent_sessions(seat, now=now)}
+        self.assertEqual(marked, {"same": "", "blank": "", "away": "other-project"})
+        self.assertEqual(unasked, {"same": "", "blank": "", "away": ""})
+
+
+# ---------------------------------------------------------------------------
+# Peer text as each harness records it (texts from the product senders)
+# ---------------------------------------------------------------------------
+
+PEER_FORMS = ("short-envelope", "pasted", "hook-context", "long-reference", "request", "human")
+PEER_SENDER = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012", "name": "하팅 감독"}
+CLAUDE_ENVELOPE = '<cross-session-message from="uds:/run/user/1000/cc-socks/4242.sock" from-name="peer-a">{}</cross-session-message>'
+OWN_PROMPT = "보고서는 내일까지 부탁해요"
+
+
+def load_peer_senders():
+    """``peer-message`` and ``peer_request``: the product senders behind ``peer-steward prompt``/``request``."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("tidy_forms_peer_message", ROOT / "utilities" / "peer-message.py")
+    pm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pm)
+    import peer_request
+    return pm, peer_request
+
+
+def peer_form_rows(pm, pr, harness):
+    """``{form: (rows, peer texts)}`` for one recipient harness; ``rows`` are ``(kind, text)`` in
+    record order and each peer text is one user row. Old form (trailer) and display form both."""
+    old, new = ({"harness": harness, "session_id": f"{tag}-{harness}"} for tag in ("old", "new"))
+    pm.note_display_ready(new)
+
+    def both(body, **kwargs):
+        sealed, _ref = pm.prepare_peer_message(body, PEER_SENDER, old, defer=True, **kwargs)
+        _text, ref = pm.prepare_peer_message(body + " (표시형)", PEER_SENDER, new, defer=True, **kwargs)
+        return [sealed, pm.pasted_text(pm._read_pending(ref))]
+
+    def request(recipient, title):
+        record, reserved = pr.open_request(dict(PEER_SENDER, name=""), dict(recipient, name=""), title=title)
+        line = pr.render_line(record, "request", revision=1, body_lines=2)
+        sealed, ref = pm.prepare_peer_message(
+            "첫 줄\n둘째 줄", PEER_SENDER, recipient, defer=True, refs=[pr.ref_for(record["id"], 1, "request")],
+            request={"seal": pr.request_seal(record["id"], 1, "request"), "line": line, "ref": reserved["ref"]})
+        return pm.pasted_text(pm._read_pending(ref))
+
+    short, shown = both("내일 오전까지 하팅 보고를 드리겠습니다")
+    forms = {"short-envelope": [CLAUDE_ENVELOPE.format(short), CLAUDE_ENVELOPE.format("모레 끝내겠습니다")]
+             if harness == "claude" else [short],
+             "pasted": ['<pasted_content id="p1">\n' + shown + '\n</pasted_content id="p1">']
+             if harness == "claude" else [shown]}
+    with mock.patch.object(pm, "_reference_access_evidence_valid", return_value=True):
+        forms["long-reference"] = both("하팅 쪽 긴 보고는 금요일까지 마치겠습니다. " * 120,
+                                       reference_evidence={"schema": "fixture"})
+    forms["request"] = [request(old, "설계 검토 부탁"), request(new, "표시형 설계 검토 부탁")]
+    out = {form: ([("user", text) for text in texts], texts) for form, texts in forms.items()}
+    if harness == "claude":
+        # Claude delivers a peer body at a prompt/tool boundary as hook context (`emit_peer_context`);
+        # its record keeps that as an `attachment` row beside the person's own prompt.
+        hooked = {"harness": "claude", "session_id": "hook-claude"}
+        pm.note_display_ready(hooked)
+        pm.prepare_peer_message("hook 맥락으로 온 약속: 오늘 밤 배포하겠습니다", PEER_SENDER, hooked, defer=True)
+        buf = io.StringIO()
+        pm.emit_peer_context(hooked, "UserPromptSubmit", stream=buf)
+        context = json.loads(buf.getvalue())["hookSpecificOutput"]["additionalContext"]
+        out["hook-context"] = ([("user", OWN_PROMPT), ("hook", context)], [context])
+    out["human"] = ([("user", OWN_PROMPT)], [])
+    return out
+
+
+def write_harness_record(iso, harness, sid, rows, cwd):
+    """One conversation record in the harness's own on-disk shape; returns ``(source, sid)``."""
+    if harness == "claude":
+        path = iso.claude_dir / "projects" / "-forms" / f"{sid}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        out = []
+        for kind, text in rows:
+            if kind == "hook":
+                out.append({"type": "attachment", "cwd": cwd, "sessionId": sid, "attachment": {
+                    "type": "hook_additional_context", "hookEvent": "UserPromptSubmit", "content": [text]}})
+            else:
+                out.append({"type": kind, "cwd": cwd, "sessionId": sid, "message": {"role": kind, "content": text}})
+        jsonl(path, out)
+        return path, sid
+    if harness == "codex":
+        sid = "33333333-3333-4333-8333-" + hashlib.sha256(sid.encode()).hexdigest()[:12]
+        path = iso.codex_home / "sessions" / "2026" / "11" / "29" / f"rollout-2026-11-29T01-00-00-{sid}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        jsonl(path, [{"type": "session_meta", "payload": {"id": sid, "cwd": cwd}}]
+              + [codex_row(kind, text) for kind, text in rows])
+        return path, sid
+    db = iso.root / f"opencode-{sid}.db"
+    con = sqlite3.connect(db)
+    try:
+        con.executescript("CREATE TABLE session (id text PRIMARY KEY, project_id text NOT NULL, parent_id text, slug text "
+                          "NOT NULL, directory text NOT NULL, title text NOT NULL, version text NOT NULL, time_created "
+                          "integer NOT NULL, time_updated integer NOT NULL);"
+                          "CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer "
+                          "NOT NULL, time_updated integer NOT NULL, data text NOT NULL);"
+                          "CREATE TABLE part (id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL, "
+                          "time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);")
+        sid = "ses_forms" + sid.replace("-", "")[:17].ljust(17, "0")
+        con.execute("INSERT INTO session VALUES (?, 'prj', NULL, 'forms', ?, 'forms', '1.0.0', 1, 1)", (sid, cwd))
+        for n, (kind, text) in enumerate(rows, 1):
+            con.execute("INSERT INTO message VALUES (?, ?, ?, ?, ?)",
+                        (f"msg_{n:03d}", sid, n, n, json.dumps({"role": kind, "time": {"created": n}})))
+            con.execute("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)",
+                        (f"prt_{n:03d}", f"msg_{n:03d}", sid, n, n, json.dumps({"type": "text", "text": text})))
+        con.commit()
+    finally:
+        con.close()
+    return db, sid
+
+
+def line_label(chunk_text, text):
+    """The tag the tidy input gave ``text`` (``[peer]``/``[user]``/…), or ``none`` when no line holds it."""
+    for tag in ("peer", "user", "assistant"):
+        if f"[{tag}] {text.strip()}" in chunk_text:
+            return f"[{tag}]"
+    return "none"
+
+
+class PeerFormsByHarnessTest(TidyCase):
+    """Each form a peer message really arrives in, as each harness records it, reads ``[peer]``.
+
+    Claude's hook context is an ``attachment`` row, not a dialogue line, so it never reaches the tidy
+    input at all; the person's own prompt beside it stays ``[user]``."""
+
+    EXPECTED = {"hook-context": "none", "human": "[user]"}
+
+    def test_every_form_reads_peer_in_every_harness(self):
+        with self.iso.patched_environ({"AGENT_PEER_LEDGER_ROOT": str(self.iso.root / "peer")}):
+            pm, pr = load_peer_senders()
+            for harness in ("claude", "codex", "opencode"):
+                forms = peer_form_rows(pm, pr, harness)
+                self.assertEqual(tuple(sorted(forms, key=PEER_FORMS.index)),
+                                 tuple(f for f in PEER_FORMS if harness == "claude" or f != "hook-context"))
+                for form, (rows, texts) in forms.items():
+                    with self.subTest(form=form, harness=harness):
+                        source, sid = write_harness_record(self.iso, harness, f"{form}-{harness}", rows, str(self.cwd))
+                        chunk = tt.read_chunk(harness, source, 0, sid)
+                        self.assertEqual(chunk.error, "")
+                        for text in texts:
+                            self.assertEqual(line_label(chunk.text, text), self.EXPECTED.get(form, "[peer]"), text[:80])
+                        self.assertEqual(line_label(chunk.text, OWN_PROMPT),
+                                         "[user]" if form in ("hook-context", "human") else "none")
+                        self.assertFalse(any(line.startswith("[user] ") and "peer-from" in line
+                                             for line in chunk.text.split("\n")), chunk.text)
+
 
 class LocateTest(TidyCase):
 
@@ -3846,6 +4027,24 @@ class TidyOneCallTest(TidyCase):
         self.assertEqual(len(self.queued()), 1)
         self.assertEqual(self.reservation(seat)["status"], "reserved")
         self.assertEqual(len(self.started), 1)
+
+    def test_a_hand_call_without_cwd_uses_the_ledger_cwd_for_the_card_and_the_queue(self):
+        other = self.iso.root / "other"
+        other.mkdir()
+        self.hook("claude", "prompt", "sid-A", cwd=other)              # the session works in `other`
+        scratch = self.iso.root / "scratch"                             # where the Bash tool happens to sit
+        scratch.mkdir()
+        env = {"HERDR_PANE_ID": PANE, "HEARTING_TIDY_TEST_ROOT": str(self.iso.root),
+               "HEARTING_TIDY_HERDR": str(self.fake_herdr)}
+        args = SimpleNamespace(harness="claude", session_id="sid-A", cwd=None, file=None, text="손으로 부른 카드",
+                               no_clear=True, no_continue=False, handoff=None)
+        with self.iso.patched_environ(env), contextlib.redirect_stdout(io.StringIO()), contextlib.chdir(scratch), \
+                mock.patch.object(runner, "start_detached", return_value=None):
+            self.assertEqual(st.cmd_tidy(args), 0)
+            seat = st.session_seat(st.resolve_seat("claude", str(other)), "claude", "sid-A")
+            ledger_cwd = st.session_summary(seat)[("claude", "sid-A")]["cwd"]
+        self.assertEqual([item["cwd"] for item in self.queued()], [str(other)])
+        self.assertEqual(ledger_cwd, str(other))                        # the card did not record the scratch folder
 
     def test_no_card_means_no_queue_and_no_clear(self):
         self.hook("claude", "prompt", "sid-A")

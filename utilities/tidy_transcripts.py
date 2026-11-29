@@ -624,7 +624,17 @@ def _text_of_jsonl_row(data, harness: str) -> tuple[str, str]:
     return (role, text) if text else ("", "")
 
 
+def _peer_text(text: str) -> bool:
+    """Another session's or the runtime's words in a user row (sender trailer, Claude's
+    cross-session envelope, display form, also inside the runtime's paste wrapper)."""
+    wrapped = session_tidy._PROMPT_PASTE_BLOCK.fullmatch(text.strip())
+    body = wrapped.group("body") if wrapped else text
+    return (any(mark in body for mark in ("(peer-from:", "(runtime-from:", "<cross-session-message"))
+            or _rt._display_form_text(body))
+
+
 def _dialogue_line(role: str, text: str) -> str:
+    role = "peer" if role == "user" and _peer_text(text) else role
     return f"[{role}] {text}" if role else text
 
 
@@ -1648,19 +1658,25 @@ def select_recent_sessions(seat, cwd=None, now: Optional[float] = None, days: in
     it is confirmed to belong to the seat: the seat has no pane (harness + project
     key) and the record's own cwd resolves to the same project key.  Nothing is
     guessed from a path alone, and a pane seat gets no unledgered record at all.
+    A ledger session whose own cwd is another project than ``cwd`` comes back with
+    ``skip: other-project``: its conversation belongs to that project's tidy.
     """
     now = now_epoch() if now is None else now
     horizon = now - days * 86400
     found: dict = {}
+    batch_key = session_tidy.project_key_for(cwd) if cwd else ""
     for row in session_tidy.session_summary(seat).values():
         transcript = row["transcript"] or ""
         located = locate_transcript(row["harness"], row["sid"], transcript or None)
         info = _stat(located) if located and row["harness"] != "opencode" else None
         last = max(float(row["last_seen"] or 0), info.st_mtime if info else 0.0)
         if last >= horizon:
-            found[(row["harness"], row["sid"])] = {
+            entry = found[(row["harness"], row["sid"])] = {
                 "harness": row["harness"], "sid": row["sid"], "transcript": str(located or transcript),
                 "cwd": row["cwd"], "last_active": last, "source": "ledger"}
+            own_key = session_tidy.project_key_for(row["cwd"]) if batch_key and row["cwd"] else ""
+            if own_key and own_key != batch_key:
+                entry["skip"] = "other-project"
     if seat.kind == "project" and seat.harness in HARNESSES:
         for item in _discover(seat.harness, horizon):
             key = (item["harness"], item["sid"])

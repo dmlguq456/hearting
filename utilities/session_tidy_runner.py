@@ -524,7 +524,7 @@ def _target_sessions(item: dict, seat) -> list:
     for row in recent:
         if (row["harness"], row["sid"]) != (caller["harness"], caller["sid"]):
             targets.append({"harness": row["harness"], "sid": row["sid"], "role": "recent",
-                            "transcript": row.get("transcript") or ""})
+                            "transcript": row.get("transcript") or "", "skip": row.get("skip", "")})
     return targets[:MAX_TARGETS]
 
 
@@ -548,6 +548,10 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
     for target in targets:
         if remaining <= 0:
             break
+        if target.get("skip"):
+            # Another project's session: left unread (its watermark too) for that project's own tidy.
+            skipped.append({"harness": target["harness"], "sid": target["sid"], "reason": target["skip"]})
+            continue
         if not target["transcript"]:
             skipped.append({"harness": target["harness"], "sid": target["sid"], "reason": "no-record"})
             continue

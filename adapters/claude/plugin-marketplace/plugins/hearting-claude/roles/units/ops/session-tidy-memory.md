@@ -80,9 +80,10 @@ only — no Markdown fence, no prose:
   condition (this week's usage, limit, credit or time to reset of a harness, or a temporary
   outage) goes to `working`, which expires, even when it is a `decision` or a
   `user-correction`. Do not move such a `user_choices` answer to `durable`.
-- An `unresolved-obligation` is a promise a session in `sessions[]` made itself. A promise of
-  another session (another project's included) that the conversation only quotes or relays is
-  not this project's open work: do not record it, except what is itself a `decision` or an `artifact-pointer`.
+- An `unresolved-obligation` is a promise a session in `sessions[]` made itself. A `[peer]` line
+  is another session's message, not the user's. A promise of another session (another project's
+  included) that a `[peer]` line carries or the conversation only quotes or relays is not this
+  project's open work: do not record it, except what is itself a `decision` or an `artifact-pointer`.
 - Skip chatter, status narration, progress, anything already in `existing_records`,
   anything the user did not decide or correct, and anything that will not matter after
   three weeks. Empty `actions` is a correct answer.

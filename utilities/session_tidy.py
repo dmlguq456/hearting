@@ -4398,6 +4398,13 @@ def write_session_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: st
                           prompt_seq=read_prompt_seq(seat) if prompt_seq is None else prompt_seq)
 
 
+def _ledger_cwd(caller: tuple[Seat, str, str], cwd: str) -> str:
+    """The caller session's own cwd from its ledger, else ``cwd``: a hand call without ``--cwd`` runs
+    in the Bash tool's cwd, which can sit in a test scratch folder, not in the session's project."""
+    seat, harness, sid = caller
+    return (session_summary(seat).get((harness, sid)) or {}).get("cwd") or cwd
+
+
 def _write_caller_card(args, cwd: str) -> tuple[Optional[tuple[Seat, str, str]], str]:
     """Write the calling session's card; (caller, printed line), caller None when nothing was written."""
     if args.text is not None:
@@ -4412,6 +4419,7 @@ def _write_caller_card(args, cwd: str) -> tuple[Optional[tuple[Seat, str, str]],
     if caller is None:
         return None, "card=none reason=no-seat"
     seat, harness, sid = caller
+    cwd = args.cwd or _ledger_cwd(caller, cwd)
     card = write_session_card(seat, harness, sid, body, cwd=cwd)
     advice = card_name_advice(card.get("body", "") if isinstance(card, dict) else "", cwd)
     return caller, f"card={card_text_path(seat)} seat={seat.key}" + ("\n" + advice if advice else "")
@@ -4485,6 +4493,7 @@ def cmd_enqueue(args) -> int:
     if caller is None:
         print("enqueue=none reason=no-seat")
         return 0
+    cwd = args.cwd or _ledger_cwd(caller, cwd)
     line, _idle = _enqueue_caller(caller, cwd, no_clear=bool(args.no_clear),
                                   no_continue=bool(args.no_continue))
     print(line)
@@ -4535,6 +4544,7 @@ def cmd_tidy(args) -> int:
         print("enqueue=none reason=no-card")
         return 1
     handoff = bool(args.handoff)
+    cwd = args.cwd or _ledger_cwd(caller, cwd)
     line, idle_context = _enqueue_caller(caller, cwd, no_clear=bool(args.no_clear),
                                          no_continue=bool(args.no_continue))
     print(line)
