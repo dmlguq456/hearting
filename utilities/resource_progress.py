@@ -1104,7 +1104,7 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None):
     if delta < 0:
         tracker.update(first_observed_at=sample_at, last_sample=value,
                        last_sample_at=sample_at, last_increase_at=None,
-                       active_episode_id=None)
+                       increase_seen_at=None, active_episode_id=None)
         return tracker, {"completed": value, "total": total, "unit": unit}, \
             {"rate_per_second": None, "comparison_valid": False, "stagnation": None}
     rate = None
@@ -1119,7 +1119,15 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None):
             tracker["longest_quiet_seconds"] = max(sample_at - quiet_from,
                                                    _step_seconds(previous.get("longest_quiet_seconds")) or 0)
         tracker.update(last_increase_at=sample_at, active_episode_id=None)
-    tracker.update(last_sample=value, last_sample_at=sample_at)
+    else:
+        # An increase another reader of this record wrote (an older version writes none of the step)
+        # still ended a stretch: learn it from how far the last-increase time moved since this one saw it.
+        moved, seen = _number(tracker.get("last_increase_at")), _number(tracker.get("increase_seen_at"))
+        if moved is not None and seen is not None and moved > seen:
+            tracker["longest_quiet_seconds"] = max(moved - seen,
+                                                   _step_seconds(tracker.get("longest_quiet_seconds")) or 0)
+    tracker.update(last_sample=value, last_sample_at=sample_at,
+                   increase_seen_at=tracker.get("last_increase_at"))
     anchor = tracker.get("last_increase_at")
     anchor_kind = "last-increase"
     if not isinstance(anchor, (int, float)) or isinstance(anchor, bool):

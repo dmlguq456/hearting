@@ -1412,6 +1412,27 @@ class ExperimentObservationTest(unittest.TestCase):
                 self.assertEqual(step[1], two_hours[1])
                 self.assertTrue(all(size <= 2048 for size in step[1]))
 
+    def test_an_increase_an_older_reader_wrote_still_teaches_the_step(self):
+        # An older reader of the same record writes each increase and no step: this one then sees the
+        # same counter (delta 0), and must learn the step from how far the last-increase time moved.
+        step, signal = 130 * 60, {"total": 50, "unit": "epoch", "stream_id": "counter",
+                                  "generation": "generation-a"}
+        increases = [600 + step * index for index in range(3)]
+        tracker, _, _ = progress._advance_progress_tracker(None, {**signal, "completed": 1}, 0)
+        stagnant_at = None
+        for now in range(60, increases[-1] + 4 * 3600, 60):
+            if now in increases:  # the older reader's increase branch, as it was before the step was learned
+                value = increases.index(now) + 2
+                tracker = {**tracker, "last_sample": value, "last_sample_at": now,
+                           "last_increase_at": now, "active_episode_id": None}
+            completed = sum(at <= now for at in increases) + 1
+            tracker, _, result = progress._advance_progress_tracker(
+                tracker, {**signal, "completed": completed}, now)
+            if now > increases[-1] and stagnant_at is None and result["stagnation"] is not None:
+                stagnant_at = now
+        self.assertEqual(stagnant_at, increases[-1] + 1.5 * step)  # not at two hours
+        self.assertEqual(tracker["longest_quiet_seconds"], step)
+
     def test_virtual_checkpoint_schedule_and_independent_matrix_rows(self):
         rows = []
         for index in range(13):
