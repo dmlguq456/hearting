@@ -2129,6 +2129,52 @@ class WholeRowPeerTest(TidyCase):
         self.assertEqual(tt.read_chunk("claude", path, 0, peer=True).text, "[peer] " + text)       # the idle card: the tidy input's
 
 
+class QueuedInputTest(TidyCase):
+    """Words typed mid-turn (Claude ``queued_command`` rows) reach the tidy input only; Fleet's views stay as they were."""
+
+    ENV = WholeRowPeerTest.ENVELOPE.format("모레 끝내겠습니다")
+
+    @staticmethod
+    def queued(prompt, mode="prompt", kind=None, **more):
+        att = {"type": "queued_command", "prompt": prompt, "commandMode": mode}
+        if kind:
+            att["origin"] = {"kind": kind}
+        return {"type": "attachment", "attachment": att, **more}
+
+    def lines(self, *rows, peer=True):
+        path = self.iso.root / "queued.jsonl"
+        jsonl(path, list(rows))
+        with self.library():
+            text = tt.read_chunk("claude", path, 0, peer=peer).text
+            return text.split("\n") if text else []
+
+    def test_a_person_words_read_user_and_a_peer_words_read_peer(self):
+        self.assertEqual(self.lines(self.queued("이것도 봐 주세요")), ["[user] 이것도 봐 주세요"])
+        self.assertEqual(self.lines(self.queued("/clear", kind="human")), ["[user] /clear"])
+        for text in (self.ENV, "보고합니다\n\n— [d4] 감독", "보고합니다\n\n(peer-from: codex [d4] 감독 ; ref=" + "a" * 32 + ")"):
+            self.assertEqual("\n".join(self.lines(self.queued(text))), "[peer] " + text)
+
+    def test_notifications_and_queue_operations_give_no_line(self):
+        note = "<task-notification>\n<task-id>b</task-id>\n</task-notification>"
+        for row in (self.queued("완료", mode="task-notification"), self.queued("완료", kind="task-notification"),
+                    self.queued(note), self.queued("\n  " + note),
+                    {"type": "queue-operation", "operation": "enqueue", "content": "이것도 봐 주세요"}):
+            self.assertEqual(self.lines(row), [])
+
+    def test_fleets_views_keep_ignoring_them(self):
+        self.assertEqual(self.lines(self.queued("이것도 봐 주세요"), peer=False), [])
+
+    def test_a_block_list_prompt_and_a_sidechain_row(self):
+        self.assertEqual(self.lines(self.queued([{"type": "text", "text": "하나"}, {"type": "text", "text": "둘"}])),
+                         ["[user] 하나", "둘"])
+        self.assertEqual(self.lines(self.queued("남의 말", isSidechain=True), self.queued("메타", isMeta=True)), [])
+
+    def test_rows_keep_the_order_they_were_recorded_in(self):
+        said = lambda role, t: {"type": role, "message": {"role": role, "content": t}}
+        self.assertEqual(self.lines(said("user", "처음"), self.queued("도중"), said("assistant", "답"), self.queued("또")),
+                         ["[user] 처음", "[user] 도중", "[assistant] 답", "[user] 또"])
+
+
 def session_tidy_source(text):
     return st.runtime_turn_source(text)
 
