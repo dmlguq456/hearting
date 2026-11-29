@@ -9,6 +9,7 @@ import json
 import math
 import os
 import socket
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -24,11 +25,39 @@ class _Credential:
         self.token, self.generation, self.reason = token, generation, reason
 
 
+def _env_picks_login():
+    """True when the environment (token, API key, provider) picks the login; unreadable counts as true.
+
+    The variable list is the capacity-scope reader's, in `utilities/`."""
+    try:
+        utilities = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "..", "utilities"))
+        if utilities not in map(os.path.normpath, sys.path):
+            sys.path.append(utilities)
+        from dispatch_capacity_evidence import ENV_AUTH_NAMES
+        return any(os.environ.get(name) for name in ENV_AUTH_NAMES)
+    except Exception:
+        return True
+
+
 def _home():
+    """Where Claude keeps this process's credential.
+
+    A registered Claude worker's ``CLAUDE_CONFIG_DIR`` is a masked home with no
+    credential; its native Claude reads ``CLAUDE_SECURESTORAGE_CONFIG_DIR``
+    (empty = ``~/.claude``), so that store answers. Otherwise the config home,
+    as before. (`_credential` opens neither when the environment picks the login.)
+    """
+    store = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+    if store is not None:
+        return store or os.path.expanduser("~/.claude")
     return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 
 
 def _credential():
+    if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR") is not None and _env_picks_login():
+        # A worker whose environment picks its login is not the stored account, and its masked
+        # home may hold an earlier attempt's credential: open no file; unknown.
+        return _Credential(reason="credential-not-found")
     path = os.path.join(_home(), ".credentials.json")
     try:
         with open(path, encoding="utf-8") as fh:
