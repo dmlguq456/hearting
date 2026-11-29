@@ -262,9 +262,12 @@ theme, `#B4233C` on a `light*` theme; `auto` takes the dark red) for paragraphs,
 inner lists and a heading with text under it. Tables (any line with `|`), quotes, code,
 list shapes it cannot draw exactly, text that needs its surroundings (indented code,
 reference definitions, HTML) and answers past 20,000 characters stay bold only, as does a
-window that was already open (reopen it). The window loads the mod through `CLAUDE_CODE_PLUGIN_DIRS` (a copy under
-`$XDG_CACHE_HOME/hearting/session-shell/mods/`); no Claude setting is written, and a
-Claude outside the shell, registered workers and any `claude -p` started from the window are unchanged. Only link text changes
+window that was already open (reopen it). The window starts its native Claude (first
+start and reopen alike) with `--plugin-dir <copy>`, a copy of the mod under
+`$XDG_CACHE_HOME/hearting/session-shell/mods/`; no Claude setting and no environment
+variable is written. A Claude outside the shell, registered workers, a `claude -p` and any
+`claude` a person starts inside the window get no argument. If the copy cannot be made or
+is damaged, only that window starts without the mod (bold only). Only link text changes
 hue. Codex already draws strong red; OpenCode is out of scope.
 
 ## Left arrow stays in the conversation

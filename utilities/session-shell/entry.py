@@ -19,7 +19,6 @@ try:
 except OSError:
     _CODE_ROOT_FD = None
 sys.path.insert(0, str(ROOT / "utilities"))
-import environment_inheritance
 import session_shell
 
 
@@ -51,49 +50,51 @@ def asset_root(node):
     return cache / "hearting" / "session-shell" / asset_key(node)
 
 
-def wrapped_command(harness, command):
-    # A configuration override selects Codex's embedded backend. Preserve its
-    # native shared-daemon ingress and per-thread queue instead.
-    return list(command)
-
-
 MOD_FILES = (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.js")
 
 
 def window_mod():
-    """The red-emphasis mod folder this release ships, as a verified content-keyed copy under the cache.
+    """The red-emphasis mod folder this release ships, as a content-keyed copy under the cache, or None.
 
-    Claude writes type files into every plugin folder it loads, so the window never
-    loads the release's own folder. A copy that differs from the release's files is
-    prepared again; any failure leaves the window without the mod.
+    Claude writes type files into every plugin folder it loads, so the window never loads
+    the release's own folder. A copy that is damaged or is a link is left as it is (another
+    window may use it) and this window starts without the mod; a new release has a new name.
     """
     import hashlib
-    source = ROOT / "adapters" / "claude" / "mods" / "emphasis-color"
     try:
+        source = ROOT / "adapters" / "claude" / "mods" / "emphasis-color"
         payload = {name: (source / name).read_bytes() for name in MOD_FILES}
         key = hashlib.sha256(b"\0".join(payload[name] for name in MOD_FILES)).hexdigest()[:16]
-        target = Path(environment_inheritance.window_mod_root(os.environ)) / f"emphasis-color-{key}"
+        target = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "hearting/session-shell/mods" / f"emphasis-color-{key}"
         def intact():
             try:
-                return all((target / name).read_bytes() == data for name, data in payload.items())
+                return not target.is_symlink() and all((target / name).read_bytes() == data for name, data in payload.items())
             except OSError:
                 return False
-        if ":" not in str(target) and not intact():
+        if not intact() and not os.path.lexists(target):
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=target.parent))
             try:
                 for name, data in payload.items():
                     (stage / name).parent.mkdir(parents=True, exist_ok=True)
                     (stage / name).write_bytes(data)
-                shutil.rmtree(target, ignore_errors=True)  # only reached when the copy is missing or damaged
-                os.rename(stage, target)  # a window that staged it first wins
+                os.rename(stage, target)  # a window that was first wins; the winner's copy is then checked
             except OSError:
                 pass
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
-        return target if ":" not in str(target) and intact() else None
-    except (OSError, KeyError):
+        return target if intact() else None
+    except Exception:
         return None
+
+
+def wrapped_command(harness, command):
+    # A configuration override selects Codex's embedded backend. Preserve its
+    # native shared-daemon ingress and per-thread queue instead.
+    # Claude's window loads the red-emphasis mod by an argument: it reaches this native
+    # start only, never a child, a worker or a `claude` the user starts inside the window.
+    mod = window_mod() if harness == "claude" and os.path.basename(command[0]) == "claude" else None
+    return [command[0], "--plugin-dir", str(mod), *command[1:]] if mod else list(command)
 
 
 def native_environment(harness, environment):
@@ -101,17 +102,7 @@ def native_environment(harness, environment):
 
     The HEARTING panel takes that right side, as it does for Claude and Codex;
     OpenCode then shows Context in its footer. An explicit choice wins.
-
-    Claude's window also loads the red-emphasis mod through `CLAUDE_CODE_PLUGIN_DIRS`
-    (environment only; no user setting is written). An existing value is kept and
-    the mod path appended once.
     """
-    if harness == "claude":
-        mod = window_mod()
-        current = environment.get("CLAUDE_CODE_PLUGIN_DIRS", "")
-        if mod is None or str(mod) in current.split(":"):
-            return environment
-        return dict(environment, CLAUDE_CODE_PLUGIN_DIRS=f"{current}:{mod}" if current else str(mod))
     if harness != "opencode":
         return environment
     raw = environment.get("OPENCODE_CLI_CONFIG_CONTENT")
@@ -150,7 +141,7 @@ def main(argv=None):
     harness, executable, *native_args = args
     command = [executable, *native_args]
     def original():
-        os.execvpe(executable, command, environment_inheritance.without_window_mod(os.environ))
+        os.execvpe(executable, command, os.environ)
     if (os.environ.get("HEARTING_SHELL_SOCKET") or not sys.stdin.isatty() or not sys.stdout.isatty()
             or not session_shell.policy()[0] or not interactive(harness, native_args)):
         original()
@@ -180,12 +171,9 @@ def main(argv=None):
                    HEARTING_SHELL_TOKEN=os.urandom(32).hex(),
                    HEARTING_SHELL_PYTHON=sys.executable,
                    HEARTING_SHELL_LAYOUT=json.dumps(session_shell.display_policy(), separators=(",", ":")))
-        # The started native gets the mod folder; the display process and anything else does not.
-        native = {key: env[key] for key in ("CLAUDE_CODE_PLUGIN_DIRS",) if harness == "claude" and key in env}
-        env = environment_inheritance.without_window_mod(env)
         try:
             return pty_owner.run(harness, command, wrapped_command(harness, command), node,
-                                 Path(__file__).with_name("host.cjs"), env, directory, native)
+                                 Path(__file__).with_name("host.cjs"), env, directory)
         except pty_owner.BeforeStartError:
             original()
 

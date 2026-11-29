@@ -54,10 +54,10 @@ Official surfaces: [CLI flags](https://code.claude.com/docs/en/cli-reference),
 `~/.claude/*` should point at `claude_setting/*`, not directly at common files.
 
 `adapters/claude/mods/emphasis-color/` is not an installed surface: the session shell's
-Claude window loads a cached copy through `CLAUDE_CODE_PLUGIN_DIRS` (appended to a value
-the user set; `utilities/session-shell/entry.py`), draws `**strong**` red through the
-`ui.render` mod hook, and leaves other blocks to the engine. Registered workers do not
-inherit it (`utilities/environment_inheritance.py`).
+Claude window starts its native Claude with `--plugin-dir <cached copy>`
+(`utilities/session-shell/entry.py`, the one start `pty_owner.py` makes), draws `**strong**`
+red through the `ui.render` mod hook, and leaves other blocks to the engine. An argument is not
+inherited, so workers, `claude -p` and a `claude` started inside the window never carry it.
 
 ## Worklog And Agent Notes Realization
 

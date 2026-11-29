@@ -16,15 +16,17 @@ const isList = (l) => LISTISH.test(l)
 const sameKind = (block, l) => block.some((x) => { const m = LISTISH.exec(x); return m && m[1].slice(-1) === LISTISH.exec(l)[1].slice(-1) })
 
 const many = (text, re) => (text.match(re) || []).length
-const tooBig = (t) => t.length > LIMIT.chars || many(t, /\*\*|`|\[/g) > LIMIT.marks || many(t, /^ *([-*+]|\d{1,9}[.)]) /gm) > LIMIT.items || many(t, /\n\s*\n/g) > LIMIT.blocks
+const tooBig = (t) => t.length > LIMIT.chars || many(t, /\*\*|`|\[/g) > LIMIT.marks || many(t, /^ *([-*+]|\d{1,9}[.)]) /gm) > LIMIT.items || many(t, /\n\s*\n/g) + 1 > LIMIT.blocks
 // Text whose meaning depends on its surroundings (indented code, reference definitions, HTML) is never split.
 function needsContext(text) {
+  // A reference definition, whose name may run over lines (never past a blank line or 999 characters).
+  if (/^ {0,3}\[(?:\\.|[^\]\n\\]|\n(?!\s*\n)){0,999}\]:/m.test(text)) return true
   let fence = null; let prev = ''
   for (const l of text.split('\n')) {
     const f = FENCE.exec(l)
     if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length) fence = null; continue }
     if (f) { fence = f[1]; continue }
-    if ((/^( {4}|\t)/.test(l) && !(LISTISH.test(l) && /\S/.test(prev))) || /^ {0,3}\[[^\]]*\]:/.test(l) || /<[A-Za-z/!?]/.test(l.replace(/`[^`]*`/g, ''))) return true
+    if ((/^( {4}|\t)/.test(l) && !(LISTISH.test(l) && /\S/.test(prev))) || /<[A-Za-z/!?]/.test(l.replace(/`[^`]*`/g, ''))) return true
     prev = l
   }
   return false
