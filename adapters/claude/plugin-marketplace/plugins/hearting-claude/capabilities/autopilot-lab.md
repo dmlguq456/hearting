@@ -260,8 +260,10 @@ when no increase has been observed. It stretches to 1.5x the longest stretch the
 same comparison already went without an increase before one came, or, before any,
 to 1.5x the plan's time per unit (planned time / total), and is never shorter than
 two hours. A run first observed partway through a step learns that partial stretch
-as its step, which then replaces the plan. No progress signal means stagnation and ETA
-are unknown. A new run, row, or source generation starts a new comparison. Do not
+as its step, which then replaces the plan; an increase another reader of the record wrote
+teaches it the same way. The ETA is the units left times the run's own time per unit between its
+last two increases (at any look, not only when one was just seen; unknown before two increases). No progress
+signal means stagnation and ETA are unknown. A new run, row, or source generation starts a new comparison. Do not
 subtract admission samples or spans from elapsed time, or infer a rate or ETA
 from them. Existing lifecycle, optional-failure, recipient, and delivery-receipt
 semantics remain authoritative.
