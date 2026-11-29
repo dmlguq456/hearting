@@ -266,9 +266,9 @@ class AdoptionTest(unittest.TestCase):
         reads, metric_reads = self._contend(observer_at=20.5, work=0.5, delay=10.5)
         self._assert_observer_leads(reads, metric_reads, by=20.5 + 10.5)
 
-    def _watch_alone(self, run, *, world, until, interval=None, base=0.0):
+    def _watch_alone(self, run, *, world, until, interval=None, base=0.0, after=None):
         """The real observer loop alone on a virtual clock from `base` (the run's own start), no work
-        time: `world(t)` sets the run's files before each look at `base + t`."""
+        time: `world(t)` sets the run's files before each look at `base + t`, `after(t, view)` sees it."""
         import resource_run_registry as registry_api
         root = Path(run['artifact_root']).parent
         registry = root / 'index.json'
@@ -283,6 +283,8 @@ class AdoptionTest(unittest.TestCase):
             world(clock[0])
             kw.pop('now', None)
             views[clock[0]] = observe(*a, now=base + clock[0], **kw)
+            if after:
+                after(clock[0], views[clock[0]])
             return views[clock[0]]
         def sleep(seconds):
             clock[0] += seconds
@@ -326,6 +328,92 @@ class AdoptionTest(unittest.TestCase):
                     main_writes = len(writes)
                 else:  # the 20 s claims write no public record
                     self.assertEqual(len(writes), main_writes)
+
+    def _shown_progress(self, run, *, until=300, interval=None, world=lambda now: None, fail_first_record=False):
+        """(time, reached, stagnation) of the public record after each observer look, and the times
+        of the looks that judged; `fail_first_record` makes the first record's `os.replace` hit EIO."""
+        import errno
+        import resource_progress as progress
+        root = Path(run['artifact_root']).parent
+        start = run.pop('_start')
+        shown, judged, real_replace, failed = [], [], os.replace, []
+        def replace(src, dst, *a, **kw):
+            if fail_first_record and not failed and str(dst).startswith(run['artifact_root']):
+                failed.append(dst)
+                raise OSError(errno.EIO, 'first public record replace')
+            return real_replace(src, dst, *a, **kw)
+        def after(now, view):
+            record = progress.read_public_run_record(run['artifact_root'], run['run_id'])
+            shown.append((now, (record or {}).get('progress', {}).get('reached'),
+                          ((record or {}).get('stagnation') or {}).get('state')) if record else (now, None, None))
+            if ((view.get('experiment_observation') or {}).get('observation') or {}).get('at') == start + now:
+                judged.append(now)
+        with mock.patch.object(progress, '_observation_state_path', return_value=root / 'state.json'), \
+             mock.patch.object(os, 'replace', side_effect=replace):
+            self._watch_alone(run, world=world, until=until, interval=interval, base=start, after=after)
+        return shown, judged
+
+    def _progress_run(self, name, **extra):
+        root, run, start = self._live_run(name, **extra)
+        (root / 'output' / 'progress.json').write_text(json.dumps(
+            {'reached_epoch': 2, 'total_epochs': 10, 'updated_at': start}))
+        return root, {**run, '_start': start}, start
+
+    def test_a_look_after_a_failed_first_record_keeps_the_progress_last_read(self):
+        # (a) The first public record fails once: the next looks judge without reading metrics.
+        main = self._shown_progress(self._progress_run('eio-run')[1], interval=60.0, fail_first_record=True)[0]
+        shown = self._shown_progress(self._progress_run('eio-run')[1], fail_first_record=True)[0]
+        written = [(now, value) for now, *value in shown if value != [None, None]]
+        self.assertEqual({tuple(value) for _, value in written}, {(2, 'observing')}, shown)
+        first_main = next(now for now, *value in main if value == [2, 'observing'])
+        self.assertLessEqual(written[0][0], first_main, (shown, main))
+
+    def test_a_bound_run_keeps_the_progress_last_read_on_every_look(self):
+        # (b) A valid independent counter binding (cells=21) makes every look judge.
+        root, run, start = self._progress_run('bound-run')
+        (root / 'writer').mkdir()
+        (root / 'writer' / 'observation.json').write_text(json.dumps({'observed_at': start, 'finished_cells': 21}))
+        (root / 'proof').mkdir()
+        (root / 'proof' / 'writer.json').write_text(json.dumps({'target': 'bound-run', 'writer': 'writer-run'}))
+        proof = hashlib.sha256((root / 'proof' / 'writer.json').read_bytes()).hexdigest()
+        run.update(path_namespace={'/nas': str(root)}, observation={'source_bindings': [{
+            'target_run_id': 'bound-run', 'row_key': 'run', 'path': '/nas/writer/observation.json',
+            'writer_run_id': 'writer-run', 'timestamp_pointer': '/observed_at', 'scope': 'shared-results',
+            'counters': [{'name': 'finished_cells', 'pointer': '/finished_cells', 'comparison_eligible': False}],
+            'proofs': [{'path': '/nas/proof/writer.json', 'sha256': proof,
+                        'assertions': [{'pointer': '/target', 'equals': 'bound-run'},
+                                       {'pointer': '/writer', 'equals': 'writer-run'}]}]}]})
+        shown, judged = self._shown_progress(run)
+        self.assertGreater(len(judged), len(shown) // 2, judged)  # bindings bypass the claim-only look
+        later = [tuple(value) for now, *value in shown if now > 0]
+        self.assertEqual(set(later), {(2, 'observing')}, shown)
+        counters = json.loads((root / 'state.json').read_text())['observation']['source_observations']
+        self.assertEqual([item['value'] for item in counters], [21])
+
+    def test_a_progress_file_removed_is_unknown_at_the_next_real_read(self):
+        # (c) Keeping the last read value never hides a file that a real read no longer finds.
+        results = {}
+        for interval in (60.0, 20.0):
+            root, run, start = self._progress_run('gone-run')
+            gone = lambda now, path=root / 'output' / 'progress.json': now >= 130 and path.unlink(missing_ok=True)
+            shown, judged = self._shown_progress(run, interval=interval, world=gone)
+            results[interval] = {now: tuple(value) for now, *value in shown if now in judged}
+        read = min(now for now in results[20.0] if now >= 130)
+        self.assertEqual(read, 180)
+        self.assertNotEqual(results[20.0][read], (2, 'observing'))
+        self.assertEqual(results[20.0][read], results[60.0][read])
+        self.assertEqual({value for now, value in results[20.0].items() if 0 < now < 130}, {(2, 'observing')})
+
+    def test_a_broken_observation_state_is_written_again(self):
+        # (d) An observation state whose `observation` is not a mapping does not fail every look.
+        root, run, start = self._progress_run('broken-run')
+        (root / 'state.json').write_text(json.dumps({'observation': 'broken', 'last_observer_poll_at': start - 30,
+                                                     'public_status': 'working'}))
+        run.pop('_start')
+        import resource_progress as progress
+        with mock.patch.object(progress, '_observation_state_path', return_value=root / 'state.json'):
+            self._watch_alone(run, world=lambda now: None, until=40, base=start)
+        self.assertIsInstance(json.loads((root / 'state.json').read_text())['observation'], dict)
 
     def test_a_rule_already_told_is_not_registered_again_under_twenty_second_looks(self):
         import resource_progress as progress
