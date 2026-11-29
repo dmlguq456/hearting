@@ -158,7 +158,7 @@ Portable behavior contract = `roles/response-policy.md`.
   use the reported fallback and never borrow a Claude-native tool to claim
   Codex parity.
 - Every question to the person, including the §0.4 card (choices 진행(권장) /
-  수정 / 중단), is registered with `hearting run questions ask`; use the shared
+  수정 / 중단), is registered with `hearting run questions ask`; give pickable answers as `--choice` options (2+, one recommended); use the shared
   response policy. A plain-text card is the fallback.
 - Completion arrives through Codex's native queue for this thread. Detached
   shell output does not wake you; for other long-running work follow
