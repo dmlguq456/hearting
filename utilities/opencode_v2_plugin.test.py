@@ -2362,22 +2362,35 @@ const setup = new Function('ctx', 'path', 'readdirSync', 'readFileSync', 'realpa
    return {carrier: createCompletionCarrier(ctx),
      foreign: id => { if (!v2ForeignSessions.has(ctx)) v2ForeignSessions.set(ctx, new Set()); v2ForeignSessions.get(ctx).add(id) },
      child: id => v2SessionInfo.set(id, {parentID: 'P'})}`)
-const folder = {mtime: 100}
+
+const folder = {mtime: 100, files: new Map()}
+const addFile = (name, harness = 'opencode') => { folder.files.set(name, JSON.stringify({state: 'pending', to: {harness}})); folder.mtime++ }
+const inFolder = dir => dir === '/fx/pending'
 const outcome = {W: 'not-idle:busy', F: 'not-root-session'}
 const tried = []
-let listing = {}, spawns = 0
+let listing = {}, spawns = 0, now = 1000, failList = false
+Date.now = () => now
 const make = nativeHost => {
   let tick = null
   const api = setup({directory: '/fx', nativeHost, client: {session: {promptAsync: async () => ({})},
-      app: {log: async () => {}}}}, path, fs.readdirSync, fs.readFileSync, fs.realpathSync, createHash,
+      app: {log: async () => {}}}}, path,
+    dir => inFolder(dir) ? [...folder.files.keys()] : fs.readdirSync(dir),
+    (file, ...rest) => file.startsWith('/fx/pending/') ? folder.files.get(path.basename(file)) : fs.readFileSync(file, ...rest),
+    fs.realpathSync, createHash,
     fn => { tick = fn; return {unref() {}} }, () => false,
     // The real delivery marks another directory's session from its native root check.
-    async (_ctx, id) => { tried.push(id); if (outcome[id] === 'not-root-session') api.foreign(id); return outcome[id] || 'processed' },
+    async (_ctx, id) => {
+      tried.push(id)
+      if (outcome[id] === 'not-root-session') api.foreign(id)
+      const value = Array.isArray(outcome[id]) ? (outcome[id].length > 1 ? outcome[id].shift() : outcome[id][0]) : outcome[id]
+      return value || 'processed'
+    },
     async (sid, options) => {
       assert.equal(sid, null); assert.deepEqual(options, ['--recipients']); spawns++
+      if (failList) return {code: 1, out: ''}
       return {code: 0, out: JSON.stringify({directory: '/fx/pending', sessions: listing})}
     },
-    file => { assert.equal(file, '/fx/pending'); return {mtimeMs: folder.mtime} })
+    file => { assert(inFolder(file)); return {mtimeMs: folder.mtime} })
   return {api, tick: () => tick}
 }
 const drain = async () => { for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve)) }
@@ -2385,30 +2398,66 @@ const count = id => tried.filter(value => value === id).length
 assert.equal(make(undefined).tick(), null, 'an OpenCode 1 instance still arms on its first env()')
 const {api, tick} = make('v2')
 assert.equal(typeof tick(), 'function', 'the OpenCode 2 instance did not arm its timer at start')
-const run = async (times = 1) => { for (let i = 0; i < times; i++) { tick()(); await drain() } }
-// A resting session this instance never saw an event of is tried at the first look.
-listing = {B: ['b1']}
+const run = async (times = 1) => { for (let i = 0; i < times; i++) { now += 5000; tick()(); await drain() } }
+// A resting session this instance never saw an event of is tried at the first look, which
+// lists once whatever the folder holds.
+addFile('m0.json', 'codex'); listing = {B: ['b1']}
 await run()
 assert.deepEqual(tried, ['B'])
-// The first look had no stamp: one more listing, then an unchanged folder spawns nothing.
+assert.equal(spawns, 1)
+// After it the folder names are the baseline: an unchanged folder, a changed time with no new
+// name, a new message of another harness, and only lock or hidden files each spawn nothing.
 await run(4)
-assert.equal(spawns, 2)
+folder.mtime++; await run()
+addFile('m1.json', 'codex'); await run()
+folder.files.set('.lock-m1', 'opencode'); folder.files.set('.m2.json', JSON.stringify({to: {harness: 'opencode'}})); folder.mtime++; await run()
+assert.equal(spawns, 1, 'a folder change without a new OpenCode message spawned the listing helper')
 assert.deepEqual(tried, ['B'])
 // A busy session is tried once however often the folder changes, and again for a new message.
 listing = {B: ['b1'], W: ['w1']}
-for (let i = 0; i < 4; i++) { folder.mtime++; await run() }
+addFile('m3.json'); await run()
+assert.equal(spawns, 2)
+for (let i = 0; i < 4; i++) { addFile(`x${i}.json`, 'codex'); await run() }
+assert.equal(spawns, 2)
 assert.equal(count('W'), 1)
 assert.equal(count('B'), 1)
-listing = {B: ['b1'], W: ['w2', 'w1']}; folder.mtime++; await run()
+listing = {B: ['b1'], W: ['w2', 'w1']}; addFile('m4.json'); await run()
+assert.equal(spawns, 3)
 assert.equal(count('W'), 2)
 // A session whose status says it is working is left to its own idle event.
-api.carrier.status('K', 'working'); listing = {K: ['k1']}; folder.mtime++; await run()
+api.carrier.status('K', 'working'); listing = {K: ['k1']}; addFile('m5.json'); await run()
 assert.equal(count('K'), 0)
 // Another directory's session is asked once; a child session never.
-api.child('C'); listing = {F: ['f1'], C: ['c1']}; folder.mtime++; await run()
-listing = {F: ['f2', 'f1'], C: ['c2', 'c1']}; folder.mtime++; await run()
+api.child('C'); listing = {F: ['f1'], C: ['c1']}; addFile('m6.json'); await run()
+listing = {F: ['f2', 'f1'], C: ['c2', 'c1']}; addFile('m7.json'); await run()
 assert.equal(count('F'), 1)
 assert.equal(count('C'), 0)
+// A transient failure is tried again on the next tick with no listing; a finished attempt never.
+const transient = ['native-api-unavailable', 'pending-read-unavailable', 'history-unavailable',
+  'claim-unavailable', 'claim-mismatch', 'delivery-error', 'inactive-session']
+const finished = ['processed', 'no-pending-rows', 'not-root-session', 'root-or-status-blocked', 'not-idle:busy']
+listing = {}
+for (const value of transient) { outcome[`t-${value}`] = [value, 'processed']; listing[`t-${value}`] = ['r1'] }
+for (const value of finished) { outcome[`f-${value}`] = [value]; listing[`f-${value}`] = ['r1'] }
+const before = spawns
+addFile('m8.json'); await run(3)
+assert.equal(spawns, before + 1, 'a retry listed the folder again')
+for (const value of transient) assert.equal(count(`t-${value}`), 2, `${value} was not tried again once`)
+for (const value of finished) assert.equal(count(`f-${value}`), 1, `${value} ended the attempt but was tried again`)
+// The retry stops at CARRIER_ROOTS_RETRY_MS and stays stopped until a new message.
+outcome.L = ['delivery-error']; listing = {L: ['l1']}; addFile('m9.json'); await run()
+for (let i = 0; i < 20; i++) await run()
+const limited = count('L')
+assert(limited >= 12 && limited <= 14, `retry count ${limited}`)
+await run(3); assert.equal(count('L'), limited)
+listing = {L: ['l2', 'l1']}; addFile('m10.json'); await run()
+assert.equal(count('L'), limited + 1)
+// A listing that failed is asked again next tick: the new message is not marked as seen.
+failList = true; listing = {Z: ['z1']}; addFile('m11.json'); await run()
+const asked = spawns
+failList = false; await run()
+assert.equal(spawns, asked + 1)
+assert.equal(count('Z'), 1)
 api.carrier.dispose(true)
 console.log(JSON.stringify({tried, spawns}))
 """

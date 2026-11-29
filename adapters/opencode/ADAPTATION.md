@@ -396,12 +396,15 @@ The post-tool context helper is asynchronous too. Service `/global/health` laten
 
 **After an install** (2026-11-29). An install changes the OpenCode config, so OpenCode starts
 the plugin again, and the new instance has seen no event of a session that was already
-resting. An OpenCode 2 instance therefore runs this 5 s pass from its start: when the
-pending folder changed, `peer-message.py pending --recipients` names the sessions a message
-waits for, and one with no known status is tried once per new message through the same
-root, directory and `session.wait` checks and the same reserve/begin-write claim (two
-instances that find one message send it once); a busy one is left to its next
-`session.idle`. Measured on a resting 2.0.32 window with one click after its last prompt
+resting. An OpenCode 2 instance therefore runs this 5 s pass from its start: at its first
+look, and after that only when the pending folder gained a `.json` file naming `opencode`
+(read from the folder's names, not by a helper), `peer-message.py pending --recipients`
+names the sessions a message waits for, and one with no known status is tried once per new
+message through the same root, directory and `session.wait` checks and the same
+reserve/begin-write claim (two instances that find one message send it once); a busy one is
+left to its next `session.idle`. A try cut short by a transient failure (API not ready,
+read or history unavailable, claim not taken) is tried again each tick without a listing,
+for 60 s. Measured on a resting 2.0.32 window with one click after its last prompt
 (the session shell keeps that `unsettled`) and release B installed: before, nothing in
 94 s without typing; after, delivered in 8 s, with an open Message Actions dialog, an
 unsent draft and an open permission form left as they were.

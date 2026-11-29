@@ -2289,28 +2289,71 @@ function createCompletionCarrier(ctx) {
   // the pending folder changed, asks which sessions a peer message waits for. A session met
   // this way is tried once per new message (pendingPeerDelivery still checks root, directory
   // and idle before it sends); a busy one is left to its next `session.idle`, the ordinary
-  // path. An unchanged folder spawns nothing.
-  let peerFolder = null
+  // path. The listing helper runs at the first look, then only when the folder gained a
+  // `.json` file naming this harness (every harness's messages change the folder). An attempt
+  // that ran to its end goes in peerTried; one a transient failure cut short (not PEER_ENDED)
+  // is retried each tick, without a listing, for CARRIER_ROOTS_RETRY_MS, then stops.
+  let peerFolder = null // { path, mtime, names }: the look of the last tick
   const peerTried = new Map()
+  const peerRetry = new Map() // session -> { since, refs }
+  const PEER_ENDED = new Set(["processed", "no-pending-rows", "not-root-session", "root-or-status-blocked", "not-idle:busy"])
+  const opencodeBound = (name) => {
+    try { return readFileSync(path.join(peerFolder.path, name), "utf8").includes('"opencode"') } catch { return false }
+  }
   async function waitingPeers() {
-    let mtime = null
-    try { if (peerFolder) mtime = statSync(peerFolder.path).mtimeMs } catch {}
-    if (peerFolder && mtime === peerFolder.mtime) return []
+    const none = new Map()
+    let look = null // taken before the listing, kept only once it succeeded
+    if (peerFolder) {
+      let mtime, names
+      try {
+        mtime = statSync(peerFolder.path).mtimeMs
+        if (mtime === peerFolder.mtime) return none
+        names = readdirSync(peerFolder.path)
+      } catch { return none }
+      const before = peerFolder.names
+      look = { ...peerFolder, mtime, names: new Set(names) }
+      if (!names.some(name => !before.has(name) && !name.startsWith(".") && name.endsWith(".json")
+          && opencodeBound(name))) { peerFolder = look; return none }
+    }
     const { code, out } = await pendingPeerSpawn(null, ["--recipients"], 3000)
     let listed = null
     try { listed = code === 0 ? JSON.parse(out || "null") : null } catch {}
-    if (typeof listed?.directory !== "string" || !listed.sessions || typeof listed.sessions !== "object") return []
-    // Stamped with the look taken before the listing, so a write during it is seen next tick.
-    peerFolder = { path: listed.directory, mtime }
-    const fresh = []
+    if (typeof listed?.directory !== "string" || !listed.sessions || typeof listed.sessions !== "object") return none
+    peerFolder = look || { path: listed.directory, mtime: null, names: new Set() }
+    if (!look) try { peerFolder = { ...peerFolder, mtime: statSync(listed.directory).mtimeMs, names: new Set(readdirSync(listed.directory)) } } catch {}
+    const fresh = new Map()
     for (const [id, refs] of Object.entries(listed.sessions)) {
       if (!Array.isArray(refs)) continue
       const tried = peerTried.get(id)
-      if (!tried || refs.some(ref => !tried.has(ref))) fresh.push(id)
-      peerTried.set(id, new Set(refs))
+      if (!tried || refs.some(ref => !tried.has(ref))) fresh.set(id, refs)
     }
-    for (const id of peerTried.keys()) if (!Object.hasOwn(listed.sessions, id)) peerTried.delete(id)
+    for (const id of [...peerTried.keys(), ...peerRetry.keys()]) {
+      if (Object.hasOwn(listed.sessions, id)) continue
+      peerTried.delete(id)
+      peerRetry.delete(id)
+    }
     return fresh
+  }
+
+  async function sweepWaitingPeers(idlePeers) {
+    const fresh = await waitingPeers().catch(() => new Map())
+    const todo = new Map(fresh)
+    for (const [id, retry] of peerRetry) {
+      if (todo.has(id)) continue
+      if (Date.now() - retry.since < CARRIER_ROOTS_RETRY_MS) todo.set(id, retry.refs)
+      else { peerRetry.delete(id); peerTried.set(id, new Set(retry.refs)) }
+    }
+    for (const [id, refs] of todo) {
+      let result = "skipped"
+      if (!idlePeers.includes(id) && !v2ForeignSession(ctx, id) && !knownChildSession(id)
+          && !["busy", "retry", "blocked", "working"].includes(status.get(id))) {
+        result = await pendingPeerDelivery(ctx, id).catch(() => "delivery-error")
+      }
+      if (result === "skipped" || PEER_ENDED.has(result)) {
+        peerRetry.delete(id)
+        peerTried.set(id, new Set(refs))
+      } else peerRetry.set(id, { since: fresh.has(id) ? Date.now() : peerRetry.get(id)?.since ?? Date.now(), refs })
+    }
   }
 
   async function owed(sid) {
@@ -2609,11 +2652,7 @@ function createCompletionCarrier(ctx) {
         for (const id of idlePeers) {
           if (sessions.has(id) && status.get(id) === "idle") await pendingPeerDelivery(ctx, id).catch(() => {})
         }
-        for (const id of await waitingPeers().catch(() => [])) {
-          if (idlePeers.includes(id) || v2ForeignSession(ctx, id) || knownChildSession(id)
-              || ["busy", "retry", "blocked", "working"].includes(status.get(id))) continue
-          await pendingPeerDelivery(ctx, id).catch(() => {})
-        }
+        await sweepWaitingPeers(idlePeers)
       })().finally(() => { peerSweep = null })
     }, CARRIER_INTERVAL_MS)
     timer.unref?.()
