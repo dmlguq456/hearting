@@ -237,8 +237,12 @@ def evaluate_observation(*, now, started_at, planned_seconds=None, progress=None
                          previous_progress=None, previous_progress_at=None,
                          samples=(), decision_metric=None, direction=None,
                          baseline=None, final=False, optional_rules=None,
-                         last_checkpoint_at=None):
-    """Pure virtual-clock evaluator shared by local and remote resource watchers."""
+                         last_checkpoint_at=None, step_seconds=None):
+    """Pure virtual-clock evaluator shared by local and remote resource watchers.
+
+    `step_seconds` is the run's own time per unit between its last two increases (the tracker's
+    `unit_seconds`): the ETA is the units left times it, at any look. Until it is known (one
+    increase) the rate is the last look-to-look change, which only an increase seen within a look gives."""
     now, started_at = float(now), float(started_at)
     schedule = _schedule(started_at, planned_seconds, now, last_checkpoint_at)
     elapsed = schedule["elapsed_seconds"]
@@ -263,7 +267,11 @@ def evaluate_observation(*, now, started_at, planned_seconds=None, progress=None
               and math.isfinite(float(progress["updated_at"]))):
             progress_age = now - float(progress["updated_at"])
             progress_fresh = 0 <= progress_age <= 600
-    if (type(reached) is int and reached >= 0
+    step = _step_seconds(step_seconds)
+    if step and type(reached) is int and type(total) is int and 0 <= reached <= total and total > 0:
+        rate, eta = 1 / step, (total - reached) * step
+        predicted_total = elapsed + eta
+    elif (type(reached) is int and reached >= 0
             and (total is None or type(total) is int and total > 0 and reached <= total)
             and isinstance(previous_progress, dict)
             and type(previous_progress.get("completed")) is int
@@ -1104,7 +1112,8 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None):
     if delta < 0:
         tracker.update(first_observed_at=sample_at, last_sample=value,
                        last_sample_at=sample_at, last_increase_at=None,
-                       increase_seen_at=None, active_episode_id=None)
+                       increase_seen_at=None, increase_seen_value=None, unit_seconds=None,
+                       active_episode_id=None)
         return tracker, {"completed": value, "total": total, "unit": unit}, \
             {"rate_per_second": None, "comparison_valid": False, "stagnation": None}
     rate = None
@@ -1113,7 +1122,9 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None):
         if rate_time_valid and 0 < duration <= 600:
             rate = delta / duration
         # The stretch this increase ended is a step (from a late first observation, part of one).
-        quiet_from = _number(previous.get("last_increase_at"))
+        quiet_from = previous_increase = _number(previous.get("last_increase_at"))
+        if previous_increase is not None and sample_at > previous_increase:
+            tracker["unit_seconds"] = (sample_at - previous_increase) / delta  # this run's time per unit
         quiet_from = _number(previous.get("first_observed_at")) if quiet_from is None else quiet_from
         if quiet_from is not None and sample_at > quiet_from:
             tracker["longest_quiet_seconds"] = max(sample_at - quiet_from,
@@ -1126,8 +1137,11 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None):
         if moved is not None and seen is not None and moved > seen:
             tracker["longest_quiet_seconds"] = max(moved - seen,
                                                    _step_seconds(tracker.get("longest_quiet_seconds")) or 0)
+            units = value - tracker["increase_seen_value"] if type(tracker.get("increase_seen_value")) is int else 0
+            if units > 0:
+                tracker["unit_seconds"] = (moved - seen) / units
     tracker.update(last_sample=value, last_sample_at=sample_at,
-                   increase_seen_at=tracker.get("last_increase_at"))
+                   increase_seen_at=tracker.get("last_increase_at"), increase_seen_value=value)
     anchor = tracker.get("last_increase_at")
     anchor_kind = "last-increase"
     if not isinstance(anchor, (int, float)) or isinstance(anchor, bool):
@@ -2229,7 +2243,8 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         observation = evaluate_observation(
             now=now, started_at=schedule_started, planned_seconds=plan,
             progress=evaluation_progress, previous_progress=previous_progress,
-            previous_progress_at=previous_progress_at, samples=samples,
+            previous_progress_at=previous_progress_at, step_seconds=(progress_tracker or {}).get("unit_seconds"),
+            samples=samples,
             decision_metric=(decision_metric.get("key") if isinstance(decision_metric, dict)
                              else decision_metric),
             direction=(decision_metric.get("direction") if isinstance(decision_metric, dict)
