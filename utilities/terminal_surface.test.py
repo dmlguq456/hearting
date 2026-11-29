@@ -455,6 +455,41 @@ class PlacementTest(_IsolatedMixin, unittest.TestCase):
             with self.subTest(payload=payload):
                 self.assertIsNone(ts.place(ts.HerdrSurface(layout_of(payload)), "w1:p0"))
 
+    def test_same_tab_splits_inside_a_tab_of_fewer_than_four_and_never_a_fifth(self):
+        same = lambda fake: ts.place(ts.HerdrSurface(fake), "w1:p0", same_tab=True)  # noqa: E731
+        for rects, expected in ((FULL, ("split", "w1:p0", "right")), (TWO, ("split", "w1:p1", "down")),
+                                (THREE, ("split", "w1:p0", "down"))):
+            with self.subTest(panes=len(rects)):
+                self.assertEqual(same(FakeHerdr([rects, TWO])), expected)
+        # Three side by side fit no grid cell, yet a fourth still joins the tab.
+        row = [(10, 2, 60, 100), (70, 2, 60, 100), (130, 2, 80, 100)]
+        self.assertEqual(same(FakeHerdr([row])), ("split", "w1:p0", "down"))
+        # Four or more: an empty shell here or in another tab, else a new tab. Never a fifth
+        # in this tab, and never a split of another tab's pane (it may be someone else's).
+        five = FOUR + [(10, 102, 200, 20)]
+        self.assertEqual(same(FakeHerdr([FOUR])), ("tab", "w1", None))
+        self.assertEqual(same(FakeHerdr([five])), ("tab", "w1", None))
+        self.assertEqual(same(FakeHerdr([FOUR, FOUR])), ("tab", "w1", None))
+        self.assertEqual(same(FakeHerdr([five], free={"w1:p4"})), ("reuse", "w1:p4", None))
+        # Without same_tab the answer for a full tab was and stays the same.
+        self.assertEqual(self.place(FakeHerdr([FOUR, TWO])), ("split", "w1:p2-1", "down"))
+        self.assertEqual(self.place(FakeHerdr([FOUR, FULL])), ("split", "w1:p2-0", "right"))
+
+    def test_a_full_tab_never_splits_another_tabs_pane_for_a_fifth(self):
+        """Another tab holds an editor, a user's shell or another project's pane: none is split."""
+        same = lambda fake: ts.place(ts.HerdrSurface(fake), "w1:p0", same_tab=True)  # noqa: E731
+        for name, others in (("a lone editor", [FULL]), ("two panes", [TWO]), ("three panes", [THREE]),
+                             ("an editor and a user shell", [FULL, TWO])):
+            with self.subTest(name=name):
+                fake = FakeHerdr([FOUR, *others])
+                self.assertEqual(same(fake), ("tab", "w1", None))
+                self.assertEqual([a for a in fake.calls if a[:2] == ["pane", "split"]], [])
+        # A confirmed empty shell of the newest other tab is reused, as before.
+        self.assertEqual(same(FakeHerdr([FOUR, FULL, TWO], free={"w1:p2-1", "w1:p3-0"})),
+                         ("reuse", "w1:p3-0", None))
+        # The shell of the reference tab comes first.
+        self.assertEqual(same(FakeHerdr([FOUR, TWO], free={"w1:p3", "w1:p2-0"})), ("reuse", "w1:p3", None))
+
     def test_workspace_only_reuses_an_empty_shell_or_adds_a_tab_without_splitting(self):
         fake = FakeHerdr([TWO], free={"w1:p1"})
         self.assertEqual(self.place(fake, pane=None, workspace="w1"), ("reuse", "w1:p1", None))
@@ -501,6 +536,18 @@ class OpenPaneHerdrTest(_IsolatedMixin, unittest.TestCase):
 
     def creations(self, fake):
         return [args for args in fake.calls if args[:2] in (["pane", "split"], ["tab", "create"], ["pane", "run"])]
+
+    def test_a_handover_from_a_full_tab_leaves_another_tabs_editor_whole_and_pane_open_is_unchanged(self):
+        """Review reproduction: an editor alone in another tab keeps its width; `pane open` still fills it."""
+        other = [(10, 2, 200, 100)]
+        fake = FakeHerdr([FOUR, other])
+        editor = fake.panes["w1:p2-0"]["rect"]
+        result = self.open(fake, "true", near=ts.Near(ts.HerdrSurface(fake), pane="w1:p0", same_tab=True))
+        self.assertEqual((result.placement, editor["width"], len(fake.tabs)), ("tab", 200, 3), result)
+        self.assertEqual([a for a in fake.calls if a[:2] == ["pane", "split"]], [])
+        fake = FakeHerdr([FOUR, other])
+        result = self.open(fake, "true")  # the default: without same_tab the newest other tab is filled
+        self.assertEqual((result.placement, fake.panes["w1:p2-0"]["rect"]["width"]), ("split", 100))
 
     def test_title_and_labels_use_the_hearting_source_only(self):
         fake = FakeHerdr([FULL])
@@ -1071,6 +1118,19 @@ class OpenPaneTmuxTest(_IsolatedMixin, unittest.TestCase):
                 return
             time.sleep(.05)
         self.fail(f"pane {pane} never ran its command")
+
+    def test_a_window_of_four_takes_no_fifth_pane_and_three_still_do(self):
+        near = self.start_server()
+        ids = [self.reference]
+        for i in range(3):
+            split = self.tmux("split-window", "-d", "-t", self.reference, "-h" if i % 2 == 0 else "-v",
+                              "-P", "-F", "#{pane_id}", "sleep 600")
+            self.assertEqual(split.returncode, 0, split.stderr)
+            ids.append(split.stdout.strip())
+        workspace = near.surface.workspace_of(ids[0])
+        self.assertEqual(ts.place(near.surface, ids[0], same_tab=True), ("tab", workspace, None))
+        self.tmux("kill-pane", "-t", ids[3])
+        self.assertEqual(ts.place(near.surface, ids[0], same_tab=True)[0], "split")
 
     def test_d1_five_opens_fill_the_grid_then_one_window_with_default_and_top_borders(self):
         for border in (None, "top"):
