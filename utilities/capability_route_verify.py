@@ -618,7 +618,7 @@ def _verify_route(route, expected_cwd, *, allow_stale_registry):
     form=route_form(route)
     # The shared one-shot contract has already recomputed the owner's selection
     # and checked the node against it. Earlier seals use their recipe defaults.
-    if route.get("profile_selection_contract_version") != PROFILE.CODE_ONE_SHOT_PROFILE_CONTRACT:
+    if route.get("profile_selection_contract_version") not in PROFILE.SHARED_ONE_SHOT_CONTRACTS:
         selected_owner, _ = _resolve_owner_profile(
             effective, registry, route.get("owner_profile_demand"),
             (route.get("explicit_profiles") or {}).get("__owner__"),
