@@ -363,7 +363,8 @@ class OpenCodeGuardProjectionTest(unittest.TestCase):
         resolved = projector.opencode_guard_layout(bundle.resolve(), self.home)
         self.assertTrue(projector.opencode_guard_health(resolved))
         preflight = (SOURCE_ROOT / "adapters/opencode/bin/preflight.sh").read_text()
-        self.assertIn('root = pathlib.Path(state.get("active_root") or sys.argv[2])\n', preflight)
+        # Only a record-less source home is resolved; a recorded bundle root keeps its spelling.
+        self.assertIn('root = pathlib.Path(state.get("active_root") or pathlib.Path(sys.argv[2]).resolve())\n', preflight)
         self.package.write_text(self.package.read_text() + "// foreign\n")
         self.assertTrue(projector.opencode_guard_health(layout))
 
