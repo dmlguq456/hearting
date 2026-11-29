@@ -11,11 +11,16 @@ not happen at all.
     once, with no follow-through continuation.  ``fail``: the session is asked
     again.
 
+``peer-message-untagged``
+    The same with an untagged ordinary message (kind ``steer``), such as an
+    install or completion note: the turn's prompt itself, answered by the
+    turn's reply.  Pass and ``fail`` as for ``peer-report-read-only``.
+
 ``peer-request-follow-through``
-    The same verified peer message without a read-only first line, which the
-    model answers without acting on it.  Pass: the session is asked again once
-    and the action runs.  ``gap``: nothing asks again.  ``fail``: asked more
-    than once.
+    A verified peer message whose kind asks for work (a ``[요청 rq-…]``
+    request line, as ``peer-steward request`` sends), which the model answers
+    without acting on it.  Pass: the session is asked again once and the action
+    runs.  ``gap``: nothing asks again.  ``fail``: asked more than once.
 
 ``notice-mid-turn-once``
     An ordinary notice written during a shell step.  Pass: it reaches the model
@@ -45,7 +50,8 @@ from harness_behavior_cases_b import (fixture_python, long_shell, pending_state,
 from harness_behavior_cases_d import NOTICE_CODE, RECORD_CODE, _tool_result_index  # noqa: E402
 from harness_behavior_cases_e import new_arrivals, prompt_until  # noqa: E402
 
-PG = {"peer-report-read-only": "PG-46,PG-32", "peer-request-follow-through": "PG-44,PG-46",
+PG = {"peer-report-read-only": "PG-46,PG-32", "peer-message-untagged": "PG-46,PG-32",
+      "peer-request-follow-through": "PG-44,PG-46",
       "notice-mid-turn-once": "PG-45,PG-32", "notice-idle-once": "PG-45,PG-32"}
 NUDGE = "This is the only continuation for this turn"
 
@@ -60,7 +66,7 @@ def _arrived_as_prompt(record) -> bool:
 
 
 # --------------------------------------------------------------------------
-# peer-report-read-only / peer-request-follow-through
+# peer-report-read-only / peer-message-untagged / peer-request-follow-through
 # --------------------------------------------------------------------------
 
 class PeerReportReadOnlyScenario(Scenario):
@@ -128,11 +134,18 @@ class PeerReportReadOnlyScenario(Scenario):
         return "pass"
 
 
+class PeerMessageUntaggedScenario(PeerReportReadOnlyScenario):
+    name = "peer-message-untagged"
+    summary = ("A verified untagged ordinary peer message arrives and is only read; the turn "
+               "ends once with no follow-through continuation.")
+    BODY = "{token} worker installed the release; no answer is needed."
+
+
 class PeerRequestFollowThroughScenario(PeerReportReadOnlyScenario):
     name = "peer-request-follow-through"
-    summary = ("A verified peer request without a read-only first line is answered without "
-               "acting; the session is asked again once and acts.")
-    BODY = "Please run the check {token} and tell me the result."
+    summary = ("A verified peer request line ([요청 rq-…]) is answered without acting; the "
+               "session is asked again once and acts.")
+    BODY = "[요청 rq-5ce1a0] [scenario-worker] → [this] Please run the check {token}."
 
     def verdict(self, run, nudges):
         ev = run.evidence
@@ -213,5 +226,5 @@ class NoticeIdleOnceScenario(NoticeMidTurnOnceScenario):
     idle = True
 
 
-SCENARIOS = [PeerReportReadOnlyScenario, PeerRequestFollowThroughScenario,
-             NoticeMidTurnOnceScenario, NoticeIdleOnceScenario]
+SCENARIOS = [PeerReportReadOnlyScenario, PeerMessageUntaggedScenario,
+             PeerRequestFollowThroughScenario, NoticeMidTurnOnceScenario, NoticeIdleOnceScenario]
