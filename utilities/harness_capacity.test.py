@@ -1000,6 +1000,132 @@ class CapacityPolicyTests(unittest.TestCase):
                     preferred="claude", affinity_weight=weight, headroom_exponent=exponent), {"claude": 1.0})
 
 
+class ProfileOrderTests(unittest.TestCase):
+    """2026-11-29: a profile's listed order picks first among peers short of their share.
+
+    The fixture is the measured shape of the gap (no live reading): Codex sits on
+    the 85% gate, Claude and OpenCode have room, `harness_weights` lower Codex and
+    OpenCode, and the window is mostly Claude. Before the change `light` and
+    `balanced` picked identically because only `declared_order` broke a tie.
+    """
+
+    NAMES = ["claude", "codex", "opencode"]
+    PROFILES = {"light": ["opencode", "claude", "codex"], "balanced": ["claude", "opencode", "codex"],
+                "balanced-deep": ["claude", "codex"], "deep": ["claude", "codex"]}
+    WEIGHTS = {"opencode": 0.2, "codex": 0.5}
+    RECENT = ["claude"] * 12 + ["opencode"] + ["claude"] * 8 + ["codex"] + ["claude"] * 7 + ["opencode"]
+    EVEN = ["claude", "codex", "opencode"]
+
+    def scores(self, **raw):
+        values = {"claude": (92.5, 85.0), "codex": (6.1, 15.0), "opencode": (93.0, 85.0)}
+        values.update(raw)
+        return {name: C._CapacityScore(*pair) for name, pair in values.items()}
+
+    def pick(self, profile, window, scores, *, policy=None, weights=None):
+        counts = {name: list(window).count(name) for name in self.NAMES}
+        band = {"primary": list(policy or self.PROFILES[profile]), "relief": [], "last_resort": [],
+                "promote_relief_below": 0}
+        return C.select(band, {name: "ok" for name in self.NAMES}, counts, self.NAMES, scores,
+                        strategy="balanced", usage_gate_used_percent=85, headroom_exponent=2,
+                        harness_weights=self.WEIGHTS if weights is None else weights)[0]
+
+    def stream(self, profiles, scores=None, *, recent=None, policy=None):
+        scores = scores or self.scores()
+        window, out = list(self.RECENT if recent is None else recent), []
+        for profile in profiles:
+            name = self.pick(profile, window[-30:], scores, policy=policy)
+            window.append(name)
+            out.append(name)
+        return out
+
+    def counts(self, picks):
+        return {name: picks.count(name) for name in self.NAMES}
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"HARNESS_CAPACITY_BIAS": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_twenty_picks_per_profile_follow_each_written_order(self):
+        # The design comparison's simulation, fixed: before, both were 16 Claude / 4 OpenCode.
+        self.assertEqual(self.counts(self.stream(["light"] * 20)), {"claude": 15, "codex": 0, "opencode": 5})
+        self.assertEqual(self.counts(self.stream(["balanced"] * 20)), {"claude": 17, "codex": 0, "opencode": 3})
+        # Mixed light/balanced work: OpenCode's bounded share goes to the light half.
+        picks = self.stream(["light", "balanced"] * 10)
+        self.assertEqual(self.counts(picks[0::2]), {"claude": 6, "codex": 0, "opencode": 4})
+        self.assertEqual(self.counts(picks[1::2]), {"claude": 9, "codex": 0, "opencode": 1})
+
+    def test_each_profile_picks_its_first_listed_harness_among_peers_short_of_share(self):
+        # Neutral weights and near-equal headroom: after one attempt each, every peer is short.
+        scores = self.scores(codex=(90.0, 85.0))
+        for profile, first in (("light", "opencode"), ("balanced", "claude"), ("deep", "claude")):
+            self.assertEqual(self.pick(profile, self.EVEN, scores, weights={}), first, profile)
+        # A deep band that lists Codex first is heard as written, not with a light order.
+        self.assertEqual(self.pick("deep", self.EVEN, scores, policy=["codex", "claude"], weights={}), "codex")
+        self.assertEqual(self.pick("deep", self.EVEN, scores, policy=["claude", "codex"], weights={}), "claude")
+        # With the user's weights OpenCode is already past its share there: the next listed peer goes.
+        self.assertEqual(self.pick("light", self.EVEN, scores), "claude")
+        # An empty window has consumed no share: headroom and weights still choose, as before.
+        for profile in ("light", "balanced"):
+            self.assertEqual(self.pick(profile, [], scores, weights={}), "opencode", profile)
+            self.assertEqual(self.pick(profile, [], scores), "claude", profile)
+
+    def test_the_usage_gate_still_comes_before_the_order(self):
+        # OpenCode is listed first for light but sits on the gate: it is never picked.
+        gated = self.scores(opencode=(93.0, 15.0))
+        self.assertNotIn("opencode", self.stream(["light"] * 20, gated))
+        # Codex listed first and gated stays behind the ungated peers, as today.
+        self.assertNotIn("codex", self.stream(["light"] * 20, policy=["codex", "opencode", "claude"]))
+        ranked = C.rank_band(["codex", "opencode", "claude"], {name: "ok" for name in self.NAMES},
+                             {name: 1 for name in self.NAMES}, self.NAMES, self.scores(),
+                             strategy="balanced", usage_gate_used_percent=85, headroom_exponent=2,
+                             harness_weights=self.WEIGHTS)
+        self.assertEqual(ranked[-1], "codex")
+        # Even a gated harness that is listed first and short of its share ranks behind its peers.
+        ranked = C.rank_band(["opencode", "claude", "codex"], {name: "ok" for name in self.NAMES},
+                             {name: 1 for name in self.NAMES}, self.NAMES,
+                             self.scores(opencode=(93.0, 15.0), codex=(90.0, 85.0)),
+                             strategy="balanced", usage_gate_used_percent=85, headroom_exponent=2,
+                             harness_weights={})
+        self.assertEqual(ranked, ["claude", "codex", "opencode"])
+
+    def test_deep_profiles_keep_their_picks_while_codex_is_gated(self):
+        for profile in ("balanced-deep", "deep"):
+            self.assertEqual(self.stream([profile] * 20), ["claude"] * 20, profile)
+
+    def test_the_share_never_reads_the_order(self):
+        scores = self.scores(codex=(90.0, 85.0))
+        counts = {"claude": 4, "codex": 1, "opencode": 2}
+        base = C.allocation_deficit(scores, counts, self.PROFILES["light"], headroom_exponent=2,
+                                    harness_weights=self.WEIGHTS)
+        for order in (self.PROFILES["balanced"], ["codex", "opencode", "claude"]):
+            self.assertEqual(C.allocation_deficit(scores, counts, order, headroom_exponent=2,
+                                                  harness_weights=self.WEIGHTS), base)
+        # Each harness's total over a long run is the same whatever the profile's order.
+        light = self.counts(self.stream(["light"] * 300, scores, recent=[]))
+        balanced = self.counts(self.stream(["balanced"] * 300, scores, recent=[]))
+        for name in self.NAMES:
+            self.assertLessEqual(abs(light[name] - balanced[name]), 1, (name, light, balanced))
+        # The user's flat weights stay flat: selecting never rewrites them.
+        weights = dict(self.WEIGHTS)
+        self.pick("light", self.EVEN, scores, weights=weights)
+        self.pick("deep", self.EVEN, scores, weights=weights)
+        self.assertEqual(weights, self.WEIGHTS)
+
+    def test_order_never_lets_a_harness_pass_its_share(self):
+        # An OpenCode-first profile still gives OpenCode no more than its share of any window.
+        scores = self.scores(codex=(90.0, 85.0))
+        window = list(self.EVEN)
+        for _ in range(120):
+            counts = {name: window[-30:].count(name) for name in self.NAMES}
+            deficit = C.allocation_deficit(scores, counts, self.PROFILES["light"], headroom_exponent=2,
+                                           harness_weights=self.WEIGHTS)
+            name = self.pick("light", window[-30:], scores)
+            if any(C.short_of_share(value, sum(counts.values())) for value in deficit.values()):
+                self.assertTrue(C.short_of_share(deficit[name], sum(counts.values())), (name, deficit))
+            window.append(name)
+
+
 class ClaudeAccountAggregationTests(unittest.TestCase):
     """C-6: account-wide claude headroom must merge windows, not pick one file.
 

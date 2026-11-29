@@ -689,6 +689,24 @@ def allocation_deficit(scores, counts, candidates, *, neutral=ORDERING_NEUTRAL_S
     }
 
 
+def short_of_share(deficit, window_total):
+    """Is a candidate with this `allocation_deficit` value still short of its share?
+
+    The one test both `rank_band` and `dispatch-batch.py` use to let a profile's
+    listed order speak: among candidates that are short of their share, the
+    order the profile lists them in picks first. A candidate that already took
+    its share is never picked ahead of one that has not, so the order never
+    lets a harness exceed the share its headroom and weights give it, and the
+    share itself (`allocation_deficit`) never reads the order.
+
+    `window_total` is the candidates' recent attempts (`allocation_deficit`'s
+    consumed sum). An empty window has consumed nothing, so no one is short of
+    anything yet and headroom keeps choosing as before. Rounded like the sort
+    key, so float noise cannot flip the answer.
+    """
+    return int(window_total) > 0 and round(float(deficit), 9) > 0
+
+
 def gate_cutoff(usage_gate_used_percent=90):
     """Headroom cutoff below which a `balanced` candidate is gated.
 
@@ -811,8 +829,18 @@ def rank_band(candidates, states, counts, declared_order, scores, *, strategy="c
     branch keeps its own documented contract (max fresh headroom breaks the
     tie when every candidate is gated — `core/OPERATIONS.md` SD-16) untouched,
     and `capacity-aware` below keeps unknown-gauge exclusion untouched too.
+
+    `candidates` arrive in the order the profile lists them (the band of the
+    sealed or configured `harness_policy`). In the general `balanced` branch
+    that order picks first among the peers still short of their share
+    (`short_of_share`); the gate class stays outermost, an empty window keeps
+    the headroom order, and the share never depends on the order, so equal
+    headroom still cycles round-robin, only in the listed order (2026-11-29:
+    `light` and `balanced` picked identically because only `declared_order`
+    ever broke a tie).
     """
     if strategy == "balanced":
+        listed = {name: index for index, name in enumerate(candidates)}
         candidates = [
             name for name in candidates
             if not _limited(states.get(name, "unknown"))
@@ -830,8 +858,13 @@ def rank_band(candidates, states, counts, declared_order, scores, *, strategy="c
                                          affinity_weight=affinity_weight,
                                          headroom_exponent=headroom_exponent,
                                          harness_weights=harness_weights)
+            window_total = sum(int(counts.get(name, 0)) for name in candidates)
             key = lambda name: (
                 1 if is_gated(scores, name, usage_gate_used_percent=usage_gate_used_percent) else 0,
+                # The profile's listed order, only among peers short of their
+                # share; peers past it keep today's deficit order.
+                0 if short_of_share(deficit[name], window_total) else 1,
+                listed.get(name, len(listed)) if short_of_share(deficit[name], window_total) else 0,
                 # Rounded so two identical inputs can never diverge on float
                 # noise; declared_order stays the deterministic final tiebreak.
                 round(-deficit[name], 9),

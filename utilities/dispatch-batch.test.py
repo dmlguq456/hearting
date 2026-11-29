@@ -2603,6 +2603,29 @@ class DispatchBatchTest(unittest.TestCase):
                 self.assertEqual({row[1] for row in with_affinity},
                                  {"claude", "codex"})
 
+    def test_each_leg_profile_order_leads_among_families_short_of_share(self):
+        """2026-11-29: with history in the window, each leg's own profile order
+        picks first among families short of their share, as `rank_band` does;
+        the usage gate still comes first, so a gated first-listed family is skipped."""
+        self.jobs.write_text("".join(
+            f"2026-08-09T00:00:0{index}Z\tdone\t/r\t/w\tn{index}\t"
+            "attempt_schema_version=2,registered_worker=1,"
+            f"attempt_id=att-batch-order-{index},harness={harness}\n"
+            for index, harness in enumerate(["claude", "codex", "opencode"])
+        ), encoding="utf-8")
+        route = self._depth_affinity_route("balanced", same_band=True, affinity=False)
+        route["nodes"][0]["harness_policy"]["primary"] = ["opencode", "claude", "codex"]
+        route["nodes"][1]["harness_policy"]["primary"] = ["claude", "opencode", "codex"]
+        even = {"claude": 80.0, "codex": 80.0, "opencode": 80.0}
+        rows, _i, _d = self._assign(route, even)
+        self.assertEqual([row[1] for row in rows], ["opencode", "claude"])
+        route["nodes"][0]["harness_policy"]["primary"] = ["codex", "claude", "opencode"]
+        route["nodes"][1]["harness_policy"]["primary"] = ["opencode", "codex", "claude"]
+        rows, _i, _d = self._assign(route, even)
+        self.assertEqual([row[1] for row in rows], ["codex", "opencode"])
+        rows, _i, _d = self._assign(route, {"claude": 80.0, "codex": 5.0, "opencode": 80.0})
+        self.assertNotIn("codex", {row[1] for row in rows})
+
     def test_capacity_aware_depth_affinity_stops_outside_the_margin(self):
         """Weight 0.65 is a 30-point margin. codex trails the best gauge by 15
         inside it and by 40 outside it; only the first may reorder."""

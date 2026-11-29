@@ -73,7 +73,9 @@ schema_version: 4
 harnesses:
   enabled: [claude, codex, opencode]
 
-# Capacity reorders only within a band. OpenCode is not a quality peer of the
+# Capacity reorders only within a band, and there the order a profile lists its
+# harnesses in picks first among those still short of their share (the share
+# itself never reads the order). OpenCode is not a quality peer of the
 # two primary harnesses: it is left out of `deep` entirely (2026-09-30: OpenCode
 # is not used for deep-level work, so `deep` lists no OpenCode and neither does
 # its failover), holds only a last-resort seat for balanced-deep and balanced, and

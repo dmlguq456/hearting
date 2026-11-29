@@ -1208,13 +1208,31 @@ def assign_harnesses(
         else {harness: None for harness in SUPPORTED_BATCH_HARNESSES}
     )
 
-    def band_rank(node, harness):
+    def node_policy(node):
         policy = node.get("harness_policy")
         if not isinstance(policy, dict):
-            return 0
+            return None
         if enabled is not None and not (fixed and str(node.get("id")) in fixed):
             allowed = [h for h in enabled if not isinstance(pool, list) or h in pool]
             policy = ROUTE_MODULE.DEFAULTS.restrict_harness_policy(policy, allowed)
+        return policy
+
+    def listed_place(node, harness):
+        """The harness's place in the band of this leg's profile that lists it --
+        the order `rank_band` lets pick first among peers short of their share."""
+        policy = node_policy(node)
+        if policy is None:
+            return 0
+        for band in ("primary", "relief", "last_resort"):
+            names = list(policy.get(band, []))
+            if harness in names:
+                return names.index(harness)
+        return len(SUPPORTED_BATCH_HARNESSES)
+
+    def band_rank(node, harness):
+        policy = node_policy(node)
+        if policy is None:
+            return 0
         bands = ["primary", "relief", "last_resort"]
         threshold = policy.get("promote_relief_below", 0)
         primary = [CAPACITY.raw_headroom(capacity, name) for name in policy.get("primary", [])]
@@ -1286,6 +1304,7 @@ def assign_harnesses(
                 )
                 allocation_order = (
                     float(sum(counts.get(row[0], 0) for row in rows)),
+                    0, 0,
                     0.0,
                 )
             else:
@@ -1306,14 +1325,22 @@ def assign_harnesses(
                     harness_weights=effective_harness_weights(allocation),
                 )
                 gate_order = (gated_legs, 0.0)
+                # rank_band's order key, per leg: legs on a family short of
+                # its share first, then the place each leg's own profile
+                # lists that family at; the share itself never reads it.
+                window_total = sum(int(counts.get(name, 0)) for name in usable)
+                short = [CAPACITY.short_of_share(deficit.get(row[0], 0.0), window_total) for row in rows]
                 allocation_order = (
                     0.0,
+                    sum(0 if item else 1 for item in short),
+                    sum(listed_place(node, row[0]) for node, row, item in zip(nodes, rows, short) if item),
                     round(-sum(deficit.get(row[0], 0.0) for row in rows), 9),
                 )
         else:
             gate_order = (0, 0.0)
             allocation_order = (
                 -sum(CAPACITY.ordering_score(capacity, row[0]) for row in rows),
+                0, 0,
                 sum(counts.get(row[0], 0) for row in rows),
             )
         # A soft depth preference stays inside usage and quality gates and

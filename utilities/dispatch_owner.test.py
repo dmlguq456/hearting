@@ -104,6 +104,19 @@ class UnreadGaugeTest(unittest.TestCase):
         self.assertIn("capacity_headroom.claude=unknown", text)
         self.assertIn("capacity_source.claude=skipped:limited", text)
 
+    def test_the_cascade_line_names_the_profile_order_where_balanced_reads_it(self):
+        def cascade(strategy):
+            lines = OWNER._audit("eligible", "claude", "configured-" + strategy, ["opencode", "claude", "codex"],
+                                 None, {h: "ok" for h in self.STATES},
+                                 allocation={"strategy": strategy, "window": 30, "usage_gate_used_percent": 85,
+                                             "depth_affinity": {}, "depth_affinity_weight": 0.5,
+                                             "usage_headroom_exponent": 1})
+            return next(line for line in lines if line.startswith("trace.1="))
+        self.assertEqual(cascade("balanced"),
+                         "trace.1=cascade=explicit>hard-eligibility>quality-band>capacity>profile-order>recent-attempt-balance")
+        self.assertEqual(cascade("capacity-aware"),
+                         "trace.1=cascade=explicit>hard-eligibility>quality-band>capacity>recent-attempt-balance")
+
 
 class GaugeCacheChainTest(unittest.TestCase):
     """Two consecutive starts: the second reads the usage cache the first left behind.

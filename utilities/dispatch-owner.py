@@ -834,8 +834,10 @@ def _audit(
         lines.append(f"rejected.{n}={item}:usage-{states[item]}")
     if fallback:
         lines.append(f"fallback.1={fallback}:configured-candidates-ineligible")
+    # `balanced` lets the profile's listed order pick first among peers short of their share.
+    profile_order = "profile-order>" if (allocation or {}).get("strategy") == "balanced" else ""
     lines += [
-        "trace.1=cascade=explicit>hard-eligibility>quality-band>capacity>recent-attempt-balance",
+        f"trace.1=cascade=explicit>hard-eligibility>quality-band>capacity>{profile_order}recent-attempt-balance",
         f"trace.2=explicit={explicit or 'none'};authorized={int(bool(explicit and explicit in _defaults.DISPATCHABLE_HARNESSES))}",
         "trace.3=eligibility=" + ",".join(f"{h}:{states[h]}" for h in sorted(states)),
         f"trace.4=configured={','.join(configured)};selected={adapter or '-'};source={source};deviation_reason={reason}",
