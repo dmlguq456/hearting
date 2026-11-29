@@ -1920,7 +1920,13 @@ def _notice_texts(run, event_kind, observation, record_path, sources, name_lines
     if len(text) <= 600:
         # The catalog's optional pieces (metric line, words, table command) only while it stays one part.
         front, end = _fit_optional(name_lines, entries, optional)
-        return ["; ".join([*name_lines, *front, *entries, *end])]
+        whole = "; ".join([*name_lines, *front, *entries, *end])
+        if not source_lines or source_lines[-1] != t("resource.source_unavailable") or bare:
+            return [whole]
+        # What makes metrics readable, after the short phrase, only while the notice stays one part.
+        entries[-1] += t("resource.source_unavailable_next")
+        longer = "; ".join([*name_lines, *front, *entries, *end])
+        return [longer if len(longer) <= 600 else whole]
     # Keep every field in immutable bounded parts; numbered chunks can be
     # concatenated in order when a path is longer than one notice.
     output = []

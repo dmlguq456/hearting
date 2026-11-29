@@ -2655,8 +2655,12 @@
    "ko": "폴더"
   },
   "resource.source_unavailable": {
-   "en": "source metrics unavailable — needs logs/epochs.jsonl, valid-epoch-NNNN.json, or an event file directly under tensorboard/",
-   "ko": "지표 출처 없음 — logs/epochs.jsonl · valid-epoch-NNNN.json · tensorboard/ 바로 아래 이벤트 파일 중 하나 필요"
+   "en": "source metrics unavailable",
+   "ko": "지표 출처 없음"
+  },
+  "resource.source_unavailable_next": {
+   "en": " — needs logs/epochs.jsonl, valid-epoch-NNNN.json, or an event file directly under tensorboard/",
+   "ko": " — logs/epochs.jsonl · valid-epoch-NNNN.json · tensorboard/ 바로 아래 이벤트 파일 중 하나 필요"
   },
   "resource.stagnant": {
    "en": "no observed increase for {duration} since {anchor}",

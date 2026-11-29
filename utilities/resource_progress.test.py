@@ -1936,16 +1936,29 @@ class ExperimentObservationTest(unittest.TestCase):
         declared = "; ".join(progress._notice_texts(run, "final", {**bare, "undeclared": None}, None, []))
         self.assertIn("마지막=지표 없음", declared)
 
-    def test_a_notice_without_metric_sources_says_what_makes_them_readable(self):
+    def test_the_next_action_of_a_no_source_notice_is_added_only_while_it_stays_one_part(self):
         run = {"run_id": "r1", "status": "running"}
         observation = {"summary": {}, "elapsed_seconds": 3720, "planned_seconds": None, "undeclared": None}
         for lang, word in (("Korean", "tensorboard/ 바로 아래 이벤트 파일"),
                            ("English", "event file directly under tensorboard/")):
             with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": lang}):
-                text = "; ".join(progress._notice_texts(run, "checkpoint", observation, None, []))
-            self.assertIn(word, text)
-            self.assertIn("logs/epochs.jsonl", text)
-            self.assertIn("valid-epoch-NNNN.json", text)
+                roomy = progress._notice_texts(run, "checkpoint", observation, None, [])
+                self.assertEqual(len(roomy), 1)
+                self.assertIn(word, roomy[0])
+                self.assertIn("logs/epochs.jsonl", roomy[0])
+                self.assertIn("valid-epoch-NNNN.json", roomy[0])
+                real = progress._ui_translator()
+                old = lambda key, **kw: "" if key == "resource.source_unavailable_next" else real(key, **kw)
+                added = skipped = 0
+                for size in range(0, 700, 7):   # the record path takes the room, edge to edge
+                    now = progress._notice_texts(run, "checkpoint", observation, "r" * size, [])
+                    with mock.patch.object(progress, "_ui_translator", return_value=old):
+                        before = progress._notice_texts(run, "checkpoint", observation, "r" * size, [])
+                    self.assertEqual(len(now), len(before), size)   # never one more part than the short phrase
+                    if len(now) == 1:
+                        added += word in now[0]
+                        skipped += word not in now[0]
+                self.assertTrue(added and skipped, (added, skipped))
 
     @mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "Korean"})
     def test_a_declared_run_carries_its_step_loss_and_the_time_since_its_last_update(self):
