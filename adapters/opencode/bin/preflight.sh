@@ -246,8 +246,10 @@ sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parents[3] / "tools/install"))
 import projector, runtime_activation
 home = pathlib.Path(sys.argv[3])
 state = projector.opencode_activation(home)
-# The installer renders the guard import from this same unresolved root.
-root = pathlib.Path(state.get("active_root") or sys.argv[2])
+# The installer renders the guard import from the recorded root exactly as
+# written; only a record-less source home is canonicalized (its `hearting`
+# symlink would otherwise differ from the import the installer wrote).
+root = pathlib.Path(state.get("active_root") or pathlib.Path(sys.argv[2]).resolve())
 layout = projector.opencode_guard_layout(root, home)
 issues = projector.opencode_guard_health(layout) + runtime_activation.duplicate_sources("opencode")
 scan = set()

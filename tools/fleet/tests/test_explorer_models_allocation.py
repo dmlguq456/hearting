@@ -133,6 +133,38 @@ class AllocationEditor(_Isolated):
         self.assertEqual(self.path.read_bytes(), self.original)
 
 
+class DroppedCell(_Isolated):
+    """A wrong optional cell reads as its default; MODELS names it where the section's note sits."""
+
+    def test_the_dropped_cell_is_named_in_red_above_the_note_and_its_siblings_stay(self):
+        text = self.original.decode()
+        text = text.replace("  depth_affinity_weight: 0.85\n", "  depth_affinity_weight: 1.2\n", 1)
+        text = text.replace("  harness_weights:\n", "  harness_weights:\n    design:\n      claude: 0.7\n"
+                            "      opencdoe: 0.9\n", 1)
+        self.assertNotEqual(text, self.original.decode())
+        self.path.write_text(text)
+        allocation = focus.read_model_config()["allocation"]
+        self.assertEqual(allocation["ignored"], [
+            "allocation.depth_affinity_weight ignored: allocation.depth_affinity_weight must be a number from 0.0 to 1.0",
+            "allocation.harness_weights.design.opencdoe ignored: "
+            "allocation.harness_weights.design names an unknown harness: 'opencdoe'"])
+        self.assertEqual(allocation["values"]["depth_affinity_weight"], 0.5)
+        self.assertEqual(allocation["values"]["depth_affinity"], {"owner": "claude", "worker": "codex"})
+        self.assertIn("design", allocation["field_overrides"])
+        values = load_fixture(FIXTURES / "view_model.json").to_mapping()
+        values["models"] = dict(values["models"], allocation=allocation)
+        frame = draw(ExplorerViewModel.from_mapping(values), NavState(view="MODELS", title="MODELS"), 200, 90, beat=1)
+        rows = frame.text_rows()
+        y, x = next((index, row.find("allocation.depth_affinity_weight ignored"))
+                    for index, row in enumerate(rows) if "allocation.depth_affinity_weight ignored" in row)
+        self.assertEqual(frame.cells[y][x][1], "g_blocked")
+        self.assertIn("allocation.harness_weights.design.opencdoe ignored", rows[y + 1])
+        self.assertIn("new dispatch decisions only", rows[y + 2])
+        # A valid file draws no such line.
+        self.path.write_bytes(self.original)
+        self.assertNotIn("ignored", focus.read_model_config()["allocation"])
+
+
 USER_ROWS = """    claude: 0.5
     # kept comment
     design:
@@ -258,6 +290,25 @@ class FieldRows(_Isolated):
         _frame, rows = self.screen(opened=True)
         self.assertIn("your rows: design, docs · read only, edit the file to change",
                       next(row for row in rows if "read only" in row))
+
+    def test_a_row_with_no_applied_cell_is_not_listed_as_yours(self):
+        shipped = self.original
+
+        def read_only_line(rows):
+            self.original = shipped                    # `policy` rewrites its own base each call
+            self.policy(rows)
+            return next(row.strip() for row in self.screen(opened=True)[1] if "read only" in row), \
+                focus.read_model_config()["allocation"]["field_overrides"]
+        # Both cells wrong (`design: {}` once dropped): the table shows the registry row, not yours.
+        line, overrides = read_only_line("    design:\n      opencdoe: 0.7\n      codex: 1.2\n    docs: 0.5\n")
+        self.assertEqual((overrides, line.startswith("your rows: docs · ")), (["docs"], True), line)
+        # One wrong cell beside a valid one: the row stays yours, with the valid cell applied.
+        line, overrides = read_only_line("    design:\n      opencdoe: 0.7\n      claude: 0.7\n")
+        self.assertEqual((overrides, line.startswith("your rows: design · ")), (["design"], True), line)
+        # An empty mapping written in the file applies nothing either (it was listed before).
+        for empty in ("    design: {}\n", "    design:\n"):
+            line, overrides = read_only_line(empty)
+            self.assertEqual((overrides, line), ([], "read only, edit the file to change"))
 
     def test_saving_another_value_keeps_the_field_blocks_comments_and_order(self):
         self.policy(USER_ROWS)

@@ -61,6 +61,7 @@ class NativeBackgroundChainTest(unittest.TestCase):
             project = str(Path(temporary) / "SR_ModelA_SD")
             Path(project).mkdir()
             (Path(project) / ".git").mkdir()
+            (Path(project) / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
             executable = "/opt/claude/versions/8.7.6"
             argv = {71: ["claude", "daemon", "run"],
                     72: ["claude bg-pty-host", "--bg-pty-host", "/tmp/fixture.sock"],

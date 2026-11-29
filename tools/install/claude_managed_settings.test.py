@@ -130,6 +130,19 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
             settings = self._read_user_settings(claude_home)
             self.assertNotIn("env", settings)
 
+    def test_a_second_merge_with_identical_bytes_does_not_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active_root, claude_home = self._fixture(tmp)
+            self._write_user_settings(claude_home, {"hooks": {}, "statusLine": STATUS_LINE})
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}):
+                first = runtime_activation._merge_claude_settings(active_root, None)
+                previous = {"managed_config": {"claude_hooks": first["managed_hooks"],
+                                               "claude_values": first["managed_values"]}}
+                with mock.patch.object(runtime_activation, "_atomic_json") as write:
+                    second = runtime_activation._merge_claude_settings(active_root, previous)
+            write.assert_not_called()
+            self.assertEqual(second["added"], 1)
+
     def test_auto_memory_enabled_applies_default_when_absent(self):
         with tempfile.TemporaryDirectory() as tmp:
             active_root, claude_home = self._fixture(tmp, auto_memory=False)
