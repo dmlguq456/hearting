@@ -91,9 +91,10 @@ def _parked(sessions):
     """``{viewer key: held key}`` for every window Fleet's rows show merged into the session it holds.
 
     The pass's one decision, carried by the merged row (``collectors.merge_parked_viewers`` sets
-    ``_parked_viewer``): while it holds, the window's old id is not an observation of a session,
-    and the held session continues its number. A link the merge refused (a second row, a row of
-    another process start) is no decision here either, so the window keeps its own number."""
+    ``_parked_viewer``): while it holds, the window's old id is not an observation of a session.
+    The held session does not inherit the window's number: it takes its own new one from the
+    start, and the window's number stays reserved for the window's next session. A link the merge
+    refused (a second row, a row of another process start) is no decision here either."""
     return {(sess.harness, viewer): (sess.harness, sess.session_id) for sess in sessions
             for viewer in (getattr(sess, "_parked_viewer", None),)
             if viewer and getattr(sess, "session_id", None) and sess.harness == "claude"}
@@ -107,8 +108,6 @@ def _inventory(sessions):
     live = {}
     claude_processes = {}
     viewers = _parked(sessions)
-    chosen = {(sess.harness, sess._parked_viewer): tuple(map(str, getattr(sess, "_parked_viewer_process", ())))
-              for sess in sessions if getattr(sess, "_parked_viewer", None)}
     for sess in sessions:
         harness, sid = sess.harness, getattr(sess, "session_id", None)
         if harness not in {"claude", "codex", "opencode"} or not isinstance(sid, str) or not sid:
@@ -157,13 +156,13 @@ def _inventory(sessions):
             # The session list shows this window as `<folder>-<xx>`: Claude names an interactive
             # process once, when it registers, and keeps that name across /clear, compaction and
             # an in-process resume. Only a record carrying this process's start time counts. A
-            # window sent to the background names the held session, from the window #1849 chose.
-            named = live.get(viewers.get(key, key))
+            # window sent to the background names no one meanwhile: the held session has its own
+            # number and the window's name waits for the window's next session.
+            named = live.get(key)
             tag = derived_tag(record.get("name")) if record.get("nameSource") == "derived" else None
             if (harness == "claude" and named is not None and tag and record.get("kind") == "interactive"
                     and record.get("procStart") is not None
-                    and (chosen.get(key) == (str(pid), str(start)) if key in viewers
-                         else key not in viewers.values())):
+                    and key not in viewers.values()):
                 bundle = (tag, str(pid), str(start))   # the name with the process that bears it
                 named["_registered"] = bundle if named.get("_registered", bundle) == bundle else ""
     for key, processes in claude_processes.items():
@@ -237,7 +236,6 @@ def assign(sessions):
                 carried = {held for (_, viewer), held in viewers.items()
                            if viewer in session_registry._STEADY_UNCONFIRMED}
         return _assign(live, agents, baseline=baseline,
-                       lineage={held: viewer for viewer, held in viewers.items()},
                        viewers=viewers, carried=carried)
     except (OSError, ValueError, TypeError, ImportError):
         return []

@@ -1809,6 +1809,13 @@ def _tidy_after_start(args, started, surface):
     if not started or getattr(args, "placement", None) != "split" or not args.beside:
         return ""
     try:
+        # A pane split into another tab leaves the reference tab as the start found it.
+        layout = surface.layout(args.beside)
+        if layout and args.pane not in [p.get("pane_id") for p in layout["panes"]]:
+            return ""
+    except Exception:  # noqa: BLE001 - an unreadable tab is the tidy's own note
+        pass
+    try:
         result = terminal_surface.tidy_panes(
             near=terminal_surface.Near(surface, pane=args.beside, same_tab=True))
     except Exception as exc:  # noqa: BLE001 - the started session stays as it is
