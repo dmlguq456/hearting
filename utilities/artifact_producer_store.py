@@ -100,10 +100,12 @@ RUNTIME_OWNED_EXACT = ("_scratch",)          # `.`-prefix is a separate predicat
 ENTRANCE_NAMES = ("README.md", "index.html", "all-campaigns.md", "all-campaigns.html",
                   "recent-route-reports.md", "recent-route-reports.html",
                   "all-spec.md", "all-spec.html")
-# CORE §3 root documents that a person or a session writes (`backlog.md`). Not canonical records:
-# admission, census and residue never take them as input, and Hearting only reads them. They are
-# not entrance files (Hearting does not rewrite them), so they stay out of ENTRANCE_NAMES.
-ROOT_DOCUMENT_NAMES = ("backlog.md",)
+# CORE §3 root documents that a person or a session writes (`backlog.md` and its closed record
+# `backlog-closed.md`). Not canonical records: admission, census and residue never take them as input,
+# and Hearting only reads them. They are not entrance files (Hearting does not rewrite them), so they
+# stay out of ENTRANCE_NAMES. The older dated `backlog-closed-*.md` files are not in this tuple: they
+# are read-only history, and residue keeps counting them as it did.
+ROOT_DOCUMENT_NAMES = ("backlog.md", "backlog-closed.md")
 COMPAT_OVERRIDE_FIELDS = ("schema_version", "contract", "canonical_root",
                           "reason", "issuer", "created_at", "expires_at")
 WAIVER_FIELDS = ("reason", "issuer", "created_at", "expires_at")

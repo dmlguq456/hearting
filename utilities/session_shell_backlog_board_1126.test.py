@@ -123,7 +123,7 @@ class ReadingTest(unittest.TestCase):
             for name, value in want.items():
                 self.assertEqual(job[name], value, (body, name))
         counts = backlog_items.counts(backlog_items.parse(SAMPLE.splitlines()))
-        self.assertEqual(counts, {"fix": 3, "task": 3, "note": 1, "tbd": 1, "discuss": 2, "ready": 1, "waiting": 1, "total": 8})
+        self.assertEqual(counts, {"fix": 3, "task": 3, "note": 1, "tbd": 1, "discuss": 2, "ready": 1, "waiting": 1, "total": 8, "topics": 0, "no_topic": 8})
 
     def test_nothing_is_written_and_a_strange_document_still_opens(self):
         from fleet import session_status
@@ -238,7 +238,7 @@ class BoardTest(unittest.TestCase):
     def test_the_head_and_the_kind_groups_newest_first(self):
         self.node(r"""
 const st=fresh(),s=screen(st);
-assert.deepEqual([s[0],...s.slice(2,5)],['Sample backlog','8 total · FIX 3 · TASK 3 · TBD 1 · NOTE 1','group [Kind] Area Date · showing 8 · Discuss 2','']);
+assert.deepEqual([s[0],...s.slice(2,5)],['Sample backlog','8 total · FIX 3 · TASK 3 · TBD 1 · NOTE 1','group [Kind] Area Date Topic · showing 8 · Discuss 2','']);
 assert.match(s[1],/^updated (2026-)?11-26 09:30$/);
 // the first group open, the others folded with their counts, in the order FIX, TASK, TBD, NOTE
 assert.deepEqual(s.filter(l=>/[▾▸] (FIX|TASK|TBD|NOTE) \d/.test(l)).map(l=>l.trim().replace(/^▶ /,'')),['▾ FIX 3','▸ TASK 3','▸ TBD 1','▸ NOTE 1']);
@@ -268,7 +268,7 @@ assert(/Sample question popup/.test(chosen(st)));
 const st=fresh();
 board.setAxis(b,st.bs,st.t,'area');
 let s=screen(st);
-assert(s.includes('group Kind [Area] Date · showing 8 · Discuss 2'));
+assert(s.includes('group Kind [Area] Date Topic · showing 8 · Discuss 2'));
 assert.deepEqual(s.filter(l=>/^(▶ |  )[▾▸] /.test(l)).map(l=>l.slice(2)),['▾ panel 2','▸ Questions 1','▸ Routing 2','▸ Workers 1','▸ No area 2']);
 assert.deepEqual(items(st),['TASK  2026-11-26  panel               Sample panel head hides the count','TASK  —           panel      Waiting  Sample undated job']);
 board.setAxis(b,st.bs,st.t,'date');s=screen(st);
@@ -277,7 +277,7 @@ assert.deepEqual(s.filter(l=>/^(▶ |  )[▾▸] /.test(l)).map(l=>l.slice(2)),[
 assert.deepEqual(items(st).map(l=>l.replace(/ +/g,' ')),['TASK 2026-11-26 panel Sample panel head hides the count','NOTE 2026-11-26 Routing Sample routing note to keep',
   'TASK 2026-11-26 Workers Discuss Sample worker leg runs twice']);
 assert(/Sample panel head/.test(chosen(st)));
-board.setAxis(b,st.bs,st.t,'kind');assert(screen(st).includes('group [Kind] Area Date · showing 8 · Discuss 2'));
+board.setAxis(b,st.bs,st.t,'kind');assert(screen(st).includes('group [Kind] Area Date Topic · showing 8 · Discuss 2'));
 assert.equal(board.setAxis(b,st.bs,st.t,'kind'),false);                     // the same key again changes nothing
 """)
 
@@ -286,11 +286,11 @@ assert.equal(board.setAxis(b,st.bs,st.t,'kind'),false);                     // t
 const st=fresh(),seen=[];
 for(let i=0;i<5;i++){board.cycleFilter(b,st.bs,st.t);const s=screen(st);seen.push([s[3],items(st).length,s.filter(l=>l.includes('▸')&&!l.includes('full document')).length]);}
 assert.deepEqual(seen,[
-  ['group [Kind] Area Date · showing 2 of 8 · Discuss 2 · state Discuss',2,0],
-  ['group [Kind] Area Date · showing 1 of 8 · Discuss 2 · state Ready',1,0],
-  ['group [Kind] Area Date · showing 1 of 8 · Discuss 2 · state Waiting',1,0],
-  ['group [Kind] Area Date · showing 4 of 8 · Discuss 2 · state No state',4,0],
-  ['group [Kind] Area Date · showing 8 · Discuss 2',3,3]]);
+  ['group [Kind] Area Date Topic · showing 2 of 8 · Discuss 2 · state Discuss',2,0],
+  ['group [Kind] Area Date Topic · showing 1 of 8 · Discuss 2 · state Ready',1,0],
+  ['group [Kind] Area Date Topic · showing 1 of 8 · Discuss 2 · state Waiting',1,0],
+  ['group [Kind] Area Date Topic · showing 4 of 8 · Discuss 2 · state No state',4,0],
+  ['group [Kind] Area Date Topic · showing 8 · Discuss 2',3,3]]);
 """)
 
     def test_find_a_title_or_an_area_and_esc_undoes_one_thing_at_a_time(self):
@@ -301,22 +301,22 @@ assert.equal(board.typing(st.bs),true);
 assert.deepEqual(board.inputRow(b,st.bs,96).map(p=>p.text).join(''),'/ Title: SAME▏   Tab field · Enter find · Esc cancel');
 board.type(b,st.bs,st.t,'enter');
 assert.equal(board.typing(st.bs),false);
-assert.equal(screen(st)[3],'group [Kind] Area Date · showing 1 of 8 · Discuss 2 · find Title "SAME"');
+assert.equal(screen(st)[3],'group [Kind] Area Date Topic · showing 1 of 8 · Discuss 2 · find Title "SAME"');
 assert(/Sample same title/.test(chosen(st)));
 // `Tab` first: an area's name, case and blanks folded
 assert.equal(board.back(b,st.bs,st.t),true);
 board.startFind(st.bs);board.type(b,st.bs,st.t,'tab');type('rout');board.type(b,st.bs,st.t,'backspace');type('t');board.type(b,st.bs,st.t,'enter');
-assert.equal(screen(st)[3],'group [Kind] Area Date · showing 2 of 8 · Discuss 2 · find Area "rout"');
+assert.equal(screen(st)[3],'group [Kind] Area Date Topic · showing 2 of 8 · Discuss 2 · find Area "rout"');
 assert.deepEqual(items(st).map(l=>l.split('  ').pop().trim()),['Sample route resume loses its stage','Sample routing note to keep']);
 // nothing found: one line says so
 board.back(b,st.bs,st.t);board.startFind(st.bs);type('없는 제목');board.type(b,st.bs,st.t,'enter');
-assert(screen(st).some(l=>l.includes('nothing matches · Esc clears')));assert.equal(screen(st)[3],'group [Kind] Area Date · showing 0 of 8 · Discuss 2 · find Title "없는 제목"');
+assert(screen(st).some(l=>l.includes('nothing matches · Esc clears')));assert.equal(screen(st)[3],'group [Kind] Area Date Topic · showing 0 of 8 · Discuss 2 · find Title "없는 제목"');
 // Esc: what is typed, then the opened items, then what was found, then the state; then nothing (the popup closes)
 board.back(b,st.bs,st.t);board.cycleFilter(b,st.bs,st.t);board.startFind(st.bs);type('x');
 const t=st.t;t.items.add(t.sel);
 const undo=[];for(let i=0;i<5;i++){undo.push(board.back(b,st.bs,t));}
 assert.deepEqual(undo,[true,true,true,false,false]);
-assert.equal(board.typing(st.bs),false);assert.equal(t.items.size,0);assert.equal(screen(st)[3],'group [Kind] Area Date · showing 8 · Discuss 2');
+assert.equal(board.typing(st.bs),false);assert.equal(t.items.size,0);assert.equal(screen(st)[3],'group [Kind] Area Date Topic · showing 8 · Discuss 2');
 """)
 
     def test_home_end_and_the_detail_of_one_item(self):

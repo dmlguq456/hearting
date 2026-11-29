@@ -194,8 +194,9 @@ class ClassificationTests(ResidueFixture):
         self.assertEqual(RES._prune_empty(self.root), [])
 
     def test_a_root_document_is_never_residue(self):
-        self.seed("backlog.md", "# Backlog\n## 2026-01-01_some-campaign\n- a job\n")
         self.assertTrue(P.ROOT_DOCUMENT_NAMES)  # the loop below has something to do
+        for name in P.ROOT_DOCUMENT_NAMES:     # `backlog.md` and its closed record `backlog-closed.md` (11-29)
+            self.seed(name, "# Backlog\n## 2026-01-01_some-campaign\n- a job\n")
         for name in P.ROOT_DOCUMENT_NAMES:
             self.assertTrue(RES._is_runtime_owned_entry(self.root / name), name)
         self.assertEqual(list(RES.iter_residue_files(self.root)), [])

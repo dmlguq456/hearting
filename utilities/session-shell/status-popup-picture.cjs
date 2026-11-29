@@ -56,7 +56,7 @@ const answer = input.answer, entries = statusList.entriesOf(answer);
 const board = backlogBoard.fromAnswer(answer);
 function boardSteps() {
   const shots = [];
-  const fresh = () => { const t = { sel: '', fold: new Set(), items: new Set(), more: {}, scroll: 0 }, bs = backlogBoard.newState(); backlogBoard.prepare(board, bs, t); return { t, bs }; };
+  const fresh = () => { const t = { sel: '', fold: new Set(), items: new Set(), more: {}, scroll: 0 }, bs = backlogBoard.newState(board); backlogBoard.prepare(board, bs, t); return { t, bs }; };
   const shot = (label, { t, bs }) => {
     const view = statusList.layout(backlogBoard.entries(board, bs, { width: inner, measure: cellWidth }), t, { width: inner, measure: cellWidth });
     const typed = backlogBoard.inputRow(board, bs, inner, cellWidth);
@@ -64,11 +64,20 @@ function boardSteps() {
     shots.push(`--- ${label} ---\n${s.text}`);
   };
   const typeAll = (st, text) => { for (const ch of Buffer.from(text, 'utf8').toString('latin1')) backlogBoard.type(board, st.bs, st.t, '', ch); };
-  const find = (st, text, area) => { backlogBoard.startFind(st.bs); if (area) backlogBoard.type(board, st.bs, st.t, 'tab'); typeAll(st, text); };
+  // (the finder's field: the title, an area (one `Tab`) or a topic (two, 11-29))
+  const find = (st, text, field = 'title') => {
+    backlogBoard.startFind(st.bs);
+    if (field === 'area' || field === 'topic') backlogBoard.type(board, st.bs, st.t, 'tab');
+    if (field === 'topic') backlogBoard.type(board, st.bs, st.t, 'tab');
+    typeAll(st, text);
+  };
   for (const step of input.steps) {
     const st = fresh();
-    if (step === 'first') shot('first screen (grouped by kind)', st);
-    else if (step === 'kind' || step === 'area' || step === 'date') { backlogBoard.setAxis(board, st.bs, st.t, step); shot(`${step[0]}: grouped by ${step}`, st); }
+    if (step === 'first') shot(`first screen (grouped by ${st.bs.axis})`, st);
+    else if (step === 'kind' || step === 'area' || step === 'date' || step === 'topic') {
+      backlogBoard.setAxis(board, st.bs, st.t, step);
+      shot(`${step === 'topic' ? 'o' : step[0]}: grouped by ${step}`, st);
+    }
     else if (step === 'discuss') { backlogBoard.cycleFilter(board, st.bs, st.t); shot('t: only Discuss', st); }
     else if (step === 'typing') { find(st, input.find || ''); shot(`/ ${input.find || ''}: being typed`, st); }
     else if (step === 'find' || step === 'detail') {
@@ -80,7 +89,8 @@ function boardSteps() {
         if (input.details && input.details[key]) st.t.more[key] = statusList.rowsOf(input.details[key]);
       }
       shot(step === 'find' ? `/ ${input.find || ''} Enter: a title found` : `/ ${input.find || ''} Enter Enter: the item opened`, st);
-    } else if (step === 'findarea') { find(st, input.find_area || '', true); backlogBoard.type(board, st.bs, st.t, 'enter'); shot(`/ Tab ${input.find_area || ''} Enter: an area found`, st); }
+    } else if (step === 'findarea') { find(st, input.find_area || '', 'area'); backlogBoard.type(board, st.bs, st.t, 'enter'); shot(`/ Tab ${input.find_area || ''} Enter: an area found`, st); }
+    else if (step === 'findtopic') { find(st, input.find_topic || '', 'topic'); backlogBoard.type(board, st.bs, st.t, 'enter'); shot(`/ Tab Tab ${input.find_topic || ''} Enter: a topic found`, st); }
     else if (step === 'end' || step === 'home') { backlogBoard.ends(board, st.bs, st.t, step === 'end'); shot(step === 'end' ? 'End: the last item' : 'Home: the first item', st); }
     else if (step === 'full') { const s = screen(statusList.rowsOf(input.document || answer), 0, ''); shots.push(`--- full document ---\n${s.text}`); }
   }

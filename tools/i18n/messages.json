@@ -358,13 +358,17 @@
    "en": "Discuss {discuss}",
    "ko": "Discuss {discuss}"
   },
+  "entrance.backlog_items": {
+   "en": "{count} items",
+   "ko": "할 일 {count}"
+  },
   "entrance.backlog_kinds": {
    "en": "FIX {fix} · TASK {task} · NOTE {note}",
    "ko": "FIX {fix} · TASK {task} · NOTE {note}"
   },
   "entrance.backlog_note": {
-   "en": "Work handed off, and what you said then. The session that postpones work writes one line each.",
-   "ko": "맡긴 일과 그때 하신 말. 일을 미루는 세션이 한 줄씩 적습니다."
+   "en": "Work handed off, and what you said then, under the result you want. A finished job moves to backlog-closed.md.",
+   "ko": "맡긴 일과 그때 하신 말을 원하는 결과(주제) 아래에 적습니다. 끝난 일은 backlog-closed.md로 옮겨집니다."
   },
   "entrance.backlog_open": {
    "en": "Open backlog.md",
@@ -373,6 +377,10 @@
   "entrance.backlog_tbd": {
    "en": "TBD {tbd}",
    "ko": "TBD {tbd}"
+  },
+  "entrance.backlog_topics": {
+   "en": "{topics} topics",
+   "ko": "주제 {topics}"
   },
   "entrance.backlog_unavailable": {
    "en": "Counts unavailable",
@@ -1919,8 +1927,8 @@
    "ko": "REQUEST"
   },
   "fleet.session_panel.popup_backlog": {
-   "en": "↑↓ · Enter open · k/a/d group · t state · / find · Home/End",
-   "ko": "↑↓ · Enter 열기 · k/a/d 묶음 · t 상태 · / 찾기 · Home/End"
+   "en": "↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End",
+   "ko": "↑↓ · Enter 열기 · k/a/d/o 묶음 · t 상태 · / 찾기 · Home/End"
   },
   "fleet.session_panel.popup_fold": {
    "en": "p fold panel",
