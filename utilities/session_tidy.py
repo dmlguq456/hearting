@@ -389,6 +389,15 @@ def _project_key_cache() -> Path:
     return state_root() / "project-keys.json"
 
 
+def cached_project_key(cwd, cache=None) -> str:
+    """The key ``project_key_for`` stored on disk for ``cwd`` while it was fresh, else ""; it computes and
+    writes nothing, so it answers for a folder that is gone."""
+    cache = read_json(_project_key_cache()) if cache is None else cache
+    hit = cache.get(str(cwd)) if isinstance(cache, dict) else None
+    fresh = isinstance(hit, dict) and now_epoch() - float(hit.get("at", 0)) < PROJECT_KEY_TTL_SEC
+    return str(hit.get("key") or "") if fresh else ""
+
+
 def project_key_for(cwd) -> str:
     """The memory tool's project key (origin, common root, marker), never raising.
 
@@ -401,10 +410,9 @@ def project_key_for(cwd) -> str:
         return _PROJECT_KEYS[cwd]
     now = now_epoch()
     cache = read_json(_project_key_cache())
-    hit = cache.get(cwd) if isinstance(cache, dict) else None
-    if isinstance(hit, dict) and hit.get("key") and now - float(hit.get("at", 0)) < PROJECT_KEY_TTL_SEC:
-        _PROJECT_KEYS[cwd] = str(hit["key"])
-        return _PROJECT_KEYS[cwd]
+    if hit := cached_project_key(cwd, cache):
+        _PROJECT_KEYS[cwd] = hit
+        return hit
     key = ""
     try:
         memory_dir = str(Path(__file__).resolve().parents[1] / "tools" / "memory")
@@ -4398,8 +4406,23 @@ def write_session_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: st
                           prompt_seq=read_prompt_seq(seat) if prompt_seq is None else prompt_seq)
 
 
-def _write_caller_card(args, cwd: str) -> tuple[Optional[tuple[Seat, str, str]], str]:
-    """Write the calling session's card; (caller, printed line), caller None when nothing was written."""
+def _hand_caller(args) -> tuple[Optional[tuple[Seat, str, str]], str]:
+    """The calling session and the one cwd its seat, card and queue all use.  ``--cwd`` is kept as given;
+    without it the session's ledger cwd comes first (a hand call runs in the Bash tool's cwd, which can
+    sit in a scratch folder) when that folder still exists, else the process cwd, as before."""
+    cwd = args.cwd or os.getcwd()
+    caller = resolve_caller(args.harness, args.session_id, cwd)
+    ledger = "" if caller is None or args.cwd else (session_summary(caller[0]).get(caller[1:]) or {}).get("cwd") or ""
+    if ledger and ledger != cwd and os.path.isdir(ledger):
+        cwd = ledger
+        if caller[0].kind == "project":      # only the project seat's key follows the cwd; harness and id stay
+            seat = session_seat(seat_for_project(caller[0].harness, project_key_for(cwd)), caller[1], caller[2])
+            caller = (seat, caller[1], caller[2])
+    return caller, cwd
+
+
+def _write_caller_card(args) -> tuple[Optional[tuple[Seat, str, str]], str, str]:
+    """Write the calling session's card; (caller, printed line, cwd), caller None when nothing was written."""
     if args.text is not None:
         body = args.text
     elif args.file:
@@ -4407,22 +4430,21 @@ def _write_caller_card(args, cwd: str) -> tuple[Optional[tuple[Seat, str, str]],
     else:
         body = sys.stdin.read()
     if not sanitize_body(body):
-        return None, "card=none reason=empty-body"
-    caller = resolve_caller(args.harness, args.session_id, cwd)
+        return None, "card=none reason=empty-body", ""
+    caller, cwd = _hand_caller(args)
     if caller is None:
-        return None, "card=none reason=no-seat"
+        return None, "card=none reason=no-seat", cwd
     seat, harness, sid = caller
     card = write_session_card(seat, harness, sid, body, cwd=cwd)
     advice = card_name_advice(card.get("body", "") if isinstance(card, dict) else "", cwd)
-    return caller, f"card={card_text_path(seat)} seat={seat.key}" + ("\n" + advice if advice else "")
+    return caller, f"card={card_text_path(seat)} seat={seat.key}" + ("\n" + advice if advice else ""), cwd
 
 
 def cmd_card(args) -> int:
     if is_worker():
         print("card=none reason=worker")
         return 0
-    _caller, line = _write_caller_card(args, args.cwd or os.getcwd())
-    print(line)
+    print(_write_caller_card(args)[1])
     return 0
 
 
@@ -4480,8 +4502,7 @@ def cmd_enqueue(args) -> int:
     if is_worker():
         print("enqueue=none reason=worker")
         return 0
-    cwd = args.cwd or os.getcwd()
-    caller = resolve_caller(args.harness, args.session_id, cwd)
+    caller, cwd = _hand_caller(args)
     if caller is None:
         print("enqueue=none reason=no-seat")
         return 0
@@ -4527,8 +4548,7 @@ def cmd_tidy(args) -> int:
     if is_worker():
         print("card=none reason=worker")
         return 0
-    cwd = args.cwd or os.getcwd()
-    caller, line = _write_caller_card(args, cwd)
+    caller, line, cwd = _write_caller_card(args)
     print(line)
     if caller is None:
         # No card means no queue and no clear booking, exactly as a failed card step did.

@@ -624,7 +624,37 @@ def _text_of_jsonl_row(data, harness: str) -> tuple[str, str]:
     return (role, text) if text else ("", "")
 
 
-def _dialogue_line(role: str, text: str) -> str:
+_ENVELOPE_OPEN = re.compile(r"<cross-session-message\b[^>]*>")
+_ENVELOPE_CLOSE = "</cross-session-message>"
+_PEER_TRAILER_LINE = re.compile(r"\((?:peer|runtime)-from:[^\n]*\)[ \t]*")
+# ``runtime_turn_source`` rescans from every opener, so it judges only a row with a handful of them.
+_RUNTIME_OPENER = re.compile(r"<(?:task-notification|subagent|agent-message|system-reminder|shell)")
+
+
+def _peer_row(text: str) -> bool:
+    """True only when the whole user row is another session's or the runtime's: one complete cross-session
+    envelope, a display form (a body ending in its ``— [d4]`` tail), a body ending in the
+    sender trailer, Claude's ``<agent-message>`` turn alone, or one paste wrapper holding such a row.
+    One linear look, no scan for pieces: a row with any words of the person's own stays ``[user]``."""
+    body = text.strip()
+    wrapped = session_tidy._PROMPT_PASTE_BLOCK.fullmatch(body)
+    if wrapped:
+        body = wrapped.group("body").strip()
+    if not body:
+        return False
+    last = body.rpartition("\n")[2]
+    if _ENVELOPE_OPEN.match(body):
+        return body.find(_ENVELOPE_CLOSE) == len(body) - len(_ENVELOPE_CLOSE)
+    return (re.fullmatch(_rt._DISPLAY_TAIL_LINE, last) is not None
+            or _PEER_TRAILER_LINE.fullmatch(last) is not None
+            or ("<agent-message" in body and len(_RUNTIME_OPENER.findall(body)) <= 8
+                and session_tidy.runtime_turn_source(body) == "peer"))
+
+
+def _dialogue_line(role: str, text: str, peer: bool = False) -> str:
+    """One tidy-input line.  ``peer`` (the tidy input only; Fleet's views keep ``[user]``) tags a user
+    row that is wholly another session's ``[peer]``."""
+    role = "peer" if peer and role == "user" and _peer_row(text) else role
     return f"[{role}] {text}" if role else text
 
 
@@ -878,7 +908,7 @@ def _complete_rows(path: Path, cursor: int, limit: int) -> tuple[list, int, bool
         return rows, new_cursor, new_cursor >= size, skipped
 
 
-def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chunk) -> None:
+def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chunk, peer: bool = False) -> None:
     """Fill ``chunk`` (rows, text, choices) from whole JSONL rows; ``before`` is where they start."""
     texts: list = []
     uses: dict = {}
@@ -891,7 +921,7 @@ def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chun
         chunk.rows += 1
         role, text = _text_of_jsonl_row(data, harness)
         if text:
-            texts.append(_dialogue_line(role, text))
+            texts.append(_dialogue_line(role, text, peer))
         if harness == "claude":
             chunk.choices.extend(_claude_choices(data, uses))
         else:
@@ -899,14 +929,14 @@ def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chun
     chunk.text = "\n".join(texts)
 
 
-def _read_jsonl(harness: str, path: Path, cursor: int, limit: int) -> Chunk:
+def _read_jsonl(harness: str, path: Path, cursor: int, limit: int, peer: bool = False) -> Chunk:
     chunk = Chunk(harness, str(path), cursor, cursor)
     try:
         lines, new_cursor, eof, skipped = _complete_rows(path, cursor, limit)
     except OSError as exc:
         chunk.error = f"unreadable: {exc.__class__.__name__}"
         return chunk
-    _digest_rows(harness, path, lines, cursor, chunk)
+    _digest_rows(harness, path, lines, cursor, chunk, peer)
     chunk.cursor_to, chunk.eof, chunk.skipped_oversize = new_cursor, eof, skipped
     return chunk
 
@@ -986,7 +1016,7 @@ def _open_question(part, updated_ms) -> bool:
             and now_epoch() - float(updated_ms or 0) / 1000 < OPEN_QUESTION_STALE_SEC)
 
 
-def _digest_opencode(rows, chunk: Chunk) -> None:
+def _digest_opencode(rows, chunk: Chunk, peer: bool = False) -> None:
     """Fill ``chunk`` (rows, text, choices) from ``_opencode_session`` rows, oldest first."""
     texts = []
     for row in rows:
@@ -998,12 +1028,12 @@ def _digest_opencode(rows, chunk: Chunk) -> None:
                 continue
             text = _rt._opencode_text(part).strip()
             if text:
-                texts.append(_dialogue_line(role, text))
+                texts.append(_dialogue_line(role, text, peer))
     chunk.text = "\n".join(texts)
 
 
 def _read_opencode(db_path: Path, session_id: str, cursor: int, limit: int,
-                   cursor_unit: Optional[list] = None) -> Chunk:
+                   cursor_unit: Optional[list] = None, peer: bool = False) -> Chunk:
     chunk = Chunk("opencode", str(db_path), cursor, cursor)
     if not session_id:
         chunk.error = "no session id"
@@ -1045,21 +1075,22 @@ def _read_opencode(db_path: Path, session_id: str, cursor: int, limit: int,
         if len(rows) < page:
             break
         page = min(page * 2, OPENCODE_CHUNK_PAGE_MAX)
-    _digest_opencode(taken, chunk)
+    _digest_opencode(taken, chunk, peer)
     chunk.cursor_to, chunk.eof, chunk.unit = last, exhausted, unit
     return chunk
 
 
 def read_chunk(harness: str, source, cursor: int = 0, sid: Optional[str] = None,
-               limit_bytes: int = DEFAULT_CHUNK_BYTES) -> Chunk:
-    """A bounded read of whole rows after ``cursor``; ``cursor_to`` covers exactly what was read."""
+               limit_bytes: int = DEFAULT_CHUNK_BYTES, peer: bool = False) -> Chunk:
+    """A bounded read of whole rows after ``cursor``; ``cursor_to`` covers exactly what was read.
+    ``peer`` tags a wholly peer user row ``[peer]``, as the tidy input does; Fleet's views leave it off."""
     limit = max(1, int(limit_bytes))
     cursor = max(0, int(cursor or 0))
     if harness == "opencode":
         cursor_unit: list = []          # the unit the first page saw, kept for every retry
-        return _opencode_retry(lambda: _read_opencode(Path(source), sid or "", cursor, limit, cursor_unit))
+        return _opencode_retry(lambda: _read_opencode(Path(source), sid or "", cursor, limit, cursor_unit, peer))
     if harness in ("claude", "codex"):
-        return _read_jsonl(harness, Path(source), cursor, limit)
+        return _read_jsonl(harness, Path(source), cursor, limit, peer)
     return Chunk(harness, str(source), cursor, cursor, error="unknown harness")
 
 
@@ -1490,7 +1521,7 @@ def _read_opencode_tail(db_path: Path, sid: str, mark: dict, limit: int) -> Chun
                 break
             used += size
             taken.append(row)
-    _digest_opencode(list(reversed(taken)), chunk)
+    _digest_opencode(list(reversed(taken)), chunk, peer=True)
     chunk.cursor_from, chunk.cursor_to = low, hi
     chunk.pending_after = _subtract(ranges, low, hi)
     chunk.eof = not chunk.pending_after
@@ -1510,7 +1541,7 @@ def _read_jsonl_tail(harness: str, path: Path, mark: dict, limit: int) -> Chunk:
     except OSError as exc:
         chunk.error = f"unreadable: {exc.__class__.__name__}"
         return chunk
-    _digest_rows(harness, path, lines, start, chunk)
+    _digest_rows(harness, path, lines, start, chunk, peer=True)
     chunk.cursor_from, chunk.cursor_to, chunk.skipped_oversize = start, hi, skipped
     chunk.pending_after = _subtract(plan["ranges"], start, hi)
     chunk.eof = not chunk.pending_after
@@ -1648,25 +1679,33 @@ def select_recent_sessions(seat, cwd=None, now: Optional[float] = None, days: in
     it is confirmed to belong to the seat: the seat has no pane (harness + project
     key) and the record's own cwd resolves to the same project key.  Nothing is
     guessed from a path alone, and a pane seat gets no unledgered record at all.
+    A ledger session whose own cwd is another project than ``cwd`` comes back with
+    ``skip: other-project``: its conversation belongs to that project's tidy.
     """
     now = now_epoch() if now is None else now
     horizon = now - days * 86400
     found: dict = {}
+    batch_key = session_tidy.project_key_for(cwd) if cwd else ""
     for row in session_tidy.session_summary(seat).values():
         transcript = row["transcript"] or ""
         located = locate_transcript(row["harness"], row["sid"], transcript or None)
         info = _stat(located) if located and row["harness"] != "opencode" else None
         last = max(float(row["last_seen"] or 0), info.st_mtime if info else 0.0)
         if last >= horizon:
-            found[(row["harness"], row["sid"])] = {
+            entry = found[(row["harness"], row["sid"])] = {
                 "harness": row["harness"], "sid": row["sid"], "transcript": str(located or transcript),
                 "cwd": row["cwd"], "last_active": last, "source": "ledger"}
+            # A folder that is gone answers only from the key stored while it was there; none, read as before.
+            own_key = ("" if not (batch_key and row["cwd"]) else session_tidy.project_key_for(row["cwd"])
+                       if os.path.isdir(row["cwd"]) else session_tidy.cached_project_key(row["cwd"]))
+            if own_key and own_key != batch_key:
+                entry["skip"] = "other-project"
     if seat.kind == "project" and seat.harness in HARNESSES:
         for item in _discover(seat.harness, horizon):
             key = (item["harness"], item["sid"])
             if not item["sid"] or key in found or not item["cwd"]:
                 continue
-            if session_tidy.project_key_for(item["cwd"]) != seat.project_key:
+            if session_tidy.project_key_for(item["cwd"]) != (batch_key or seat.project_key):
                 continue
             item["source"] = "project-key"
             found[key] = item
