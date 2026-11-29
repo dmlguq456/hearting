@@ -141,6 +141,30 @@ class ClaudeUsageAccountTests(unittest.TestCase):
         self.start({"rl_5h": 38})
         self.assertEqual(usage_cache.read("claude")["payload"]["rl_5h"], 38)
 
+    def test_a_masked_worker_home_reads_the_store_claude_names(self):
+        """2026-11-29: a registered Claude worker runs with CLAUDE_CONFIG_DIR set to its masked
+        worker home, which holds no credential, and CLAUDE_SECURESTORAGE_CONFIG_DIR naming the
+        store its native Claude reads (empty = ~/.claude). Reading only the mask made the account
+        cache unknown inside every Claude worker; the store's generation is the main session's."""
+        self.cached()
+        main = usage_cache.read("claude")["payload"]
+        mask = self.root / "worker-home"
+        mask.mkdir()
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(mask),
+                                          "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(self.auth)}):
+            self.assertEqual(usage_api._home(), str(self.auth))
+            self.assertEqual(usage_cache.read("claude")["payload"], main)
+        home = self.root / "home"
+        (home / ".claude").mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(mask), "HOME": str(home),
+                                          "CLAUDE_SECURESTORAGE_CONFIG_DIR": ""}):
+            self.assertEqual(usage_api._home(), str(home / ".claude"))
+        # Without the store variable the config home answers as before: the bare mask is unknown.
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(mask)}):
+            os.environ.pop("CLAUDE_SECURESTORAGE_CONFIG_DIR", None)
+            self.assertEqual(usage_api._home(), str(mask))
+            self.assertIsNone(usage_cache.read("claude")["payload"])
+
     def test_missing_invalid_unreadable_and_legacy_unbound_cache_are_unknown(self):
         self.cached()
         for content, reason in ((None, "credential-not-found"), ("{", "credential-invalid"),

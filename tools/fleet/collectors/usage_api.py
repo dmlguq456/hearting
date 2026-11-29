@@ -25,6 +25,18 @@ class _Credential:
 
 
 def _home():
+    """Where Claude keeps this process's credential.
+
+    ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` names that store when it is set; empty
+    means ``~/.claude``, the native default (the worker-home builder reads it
+    the same way). A registered Claude worker always runs with it set, because
+    its ``CLAUDE_CONFIG_DIR`` is a masked worker home holding no credential:
+    reading the mask left every usage read inside a Claude worker unknown.
+    Otherwise this is the config home, as before.
+    """
+    store = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+    if store is not None:
+        return store or os.path.expanduser("~/.claude")
     return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 
 

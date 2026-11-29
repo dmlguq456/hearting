@@ -113,6 +113,25 @@ def _headroom(windows, now) -> float | None:
     return _CapacityScore(score, unadjusted) if score != unadjusted else score
 
 
+def _claude_tap_home() -> Path:
+    """The config home whose statusline taps describe this process's Claude account.
+
+    Taps live where Claude sessions write them, the config home. A registered
+    Claude worker's config home is a mask that never holds session state, so
+    there the taps are read from the home holding the account's credential
+    (Fleet's `usage_api._home`, the same store the account cache is bound to).
+    """
+    home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    if (home / ".statusline").is_dir():
+        return home
+    _fleet_collectors()
+    try:
+        from fleet.collectors import usage_api
+        return Path(usage_api._home())
+    except Exception:
+        return home
+
+
 def _claude_capacity_reading(now: float, stale_after: int) -> tuple[float | None, dict | None]:
     """Read Claude headroom and conservative file-freshness context.
 
@@ -125,7 +144,7 @@ def _claude_capacity_reading(now: float, stale_after: int) -> tuple[float | None
     authoritative over a lower value written again. Legacy taps without a reset
     retain their historical mtime ordering; they prove no window transition.
     """
-    home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    home = _claude_tap_home()
     files = []
     try:
         files = sorted(

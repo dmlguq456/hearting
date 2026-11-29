@@ -1340,6 +1340,130 @@ class ClaudeAccountCacheTest(unittest.TestCase):
         self.assertIsNone(C.gauge_limit_epoch("claude", now=self.now))  # ...but never a hard-limit claim
 
 
+class ClaudeWorkerHomeGaugeTest(unittest.TestCase):
+    """2026-11-29: 35 of 43 placements in 36 hours saw Claude as unknown, every one decided inside
+    a Claude owner and none inside a Codex owner. A registered Claude worker's CLAUDE_CONFIG_DIR is
+    its masked worker home, holding neither the credential (so the account cache never bound) nor
+    statusline taps; its native Claude reads the store CLAUDE_SECURESTORAGE_CONFIG_DIR names
+    (empty = ~/.claude). The gauge now reads the account the worker runs on."""
+
+    FIXTURE = ClaudeAccountCacheTest.FIXTURE
+    credential = ClaudeAccountCacheTest.credential
+    taps = ClaudeAccountCacheTest.taps
+    payload = ClaudeAccountCacheTest.payload
+    write_cache = ClaudeAccountCacheTest.write_cache
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.user = self.root / "user"
+        self.home = self.user / ".claude"                   # the account's home: credential and taps
+        (self.home / ".statusline").mkdir(parents=True)
+        self.mask = self.root / "worker-home"               # the worker's CLAUDE_CONFIG_DIR
+        self.mask.mkdir()
+        (self.mask / "worker-home.json").write_text('{"harness": "claude"}', encoding="utf-8")
+        self.state = self.root / "fleet-state"
+        self.state.mkdir()
+        self.now = self.FIXTURE["now"]
+        patch = mock.patch.dict(os.environ, {
+            "HOME": str(self.user), "CLAUDE_CONFIG_DIR": str(self.mask),
+            "HEARTING_WORKER_HOME": str(self.mask), "CLAUDE_SECURESTORAGE_CONFIG_DIR": "",
+            "FLEET_USAGE_STATE_DIR": str(self.state),
+            "HARNESS_CAPACITY_SCORES": "codex:12,opencode:34", "AGENT_DISPATCH_JOBS": ""})
+        patch.start()
+        self.addCleanup(patch.stop)
+        scope = mock.patch("dispatch_capacity_evidence._scope_candidates", return_value={})
+        scope.start()
+        self.addCleanup(scope.stop)
+        C._fleet_collectors()
+        from fleet.collectors import usage_api, usage_cache
+        self.api, self.cache = usage_api, usage_cache
+
+    def report(self, **kwargs):
+        return C.capacity_report(now=self.now, **kwargs)
+
+    def main_session(self):
+        """The same machine read from the user's own session: no mask, no store variable."""
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("CLAUDE_SECURESTORAGE_CONFIG_DIR", "HEARTING_WORKER_HOME")}
+        env["CLAUDE_CONFIG_DIR"] = str(self.home)
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def test_a_claude_worker_reads_its_accounts_cache_as_the_main_session_does(self):
+        self.taps()
+        self.write_cache()
+        report = self.report()
+        self.assertEqual(report["sources"]["claude"], f"cache:{self.FIXTURE['cache_age']}s")
+        self.assertAlmostEqual(report["scores"]["claude"], 1415700 / 14182)
+        # `capacity_scores` is the read both placement sites (stage start, parallel batch) make.
+        worker = C.capacity_scores(now=self.now)["claude"]
+        with self.main_session():
+            self.assertEqual(C.capacity_scores(now=self.now)["claude"], worker)
+
+    def test_a_claude_worker_falls_back_to_its_accounts_taps(self):
+        self.taps()
+        self.credential()
+        report = self.report()
+        self.assertEqual(report["sources"]["claude"], "taps")
+        self.assertEqual(report["freshness"]["claude"]["raw_headroom"], self.FIXTURE["taps_score"])
+        self.assertFalse((self.mask / ".statusline").exists())   # nothing was written into the mask
+
+    def test_a_worker_on_another_account_does_not_read_this_accounts_gauge(self):
+        self.taps()
+        self.write_cache(token="token-a")                         # account A: cache and taps
+        other = self.root / "account-b"
+        other.mkdir()
+        (other / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": "token-b"}}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CLAUDE_SECURESTORAGE_CONFIG_DIR": str(other)}):
+            report = self.report()
+        self.assertIsNone(report["scores"]["claude"])
+        self.assertEqual(report["sources"]["claude"], "unknown:no-fresh-taps")
+
+    def test_a_truly_unknown_gauge_stays_unknown_neither_full_nor_empty(self):
+        self.taps()
+        self.write_cache()
+        os.environ.pop("CLAUDE_SECURESTORAGE_CONFIG_DIR")          # nothing names the account's store
+        report = self.report()
+        self.assertIsNone(report["scores"]["claude"])
+        self.assertEqual(report["sources"]["claude"], "unknown:no-fresh-taps")
+        scores = report["scores"]
+        self.assertEqual(C.ordering_score(scores, "claude"), C.ORDERING_NEUTRAL_SCORE)
+        self.assertFalse(C.is_gated(scores, "claude", usage_gate_used_percent=85))
+
+    def test_a_config_home_with_its_own_taps_keeps_reading_them(self):
+        self.taps()
+        own = self.root / "own-config"
+        (own / ".statusline").mkdir(parents=True)
+        tap = own / ".statusline" / "s.json"
+        tap.write_text(json.dumps({"rate_limits": {"five_hour": {"used_percentage": 30}}}), encoding="utf-8")
+        os.utime(tap, (self.now - 5, self.now - 5))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(own),
+                                          "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(self.home)}):
+            report = self.report()
+        self.assertEqual((report["scores"]["claude"], report["sources"]["claude"]), (70.0, "taps"))
+
+    def test_a_skipped_claude_gauge_is_not_read_inside_a_worker(self):
+        self.write_cache()
+        with mock.patch.object(C, "_claude_cache_score", side_effect=AssertionError("read")), \
+             mock.patch.object(C, "_claude_capacity_reading", side_effect=AssertionError("read")):
+            report = self.report(skip={"claude": "not-needed"})
+        self.assertIsNone(report["scores"]["claude"])
+        self.assertEqual(report["sources"]["claude"], "skipped:not-needed")
+
+    def test_the_usage_gate_comes_first_once_claude_is_seen(self):
+        self.write_cache(self.payload(rl_5h=90, rl_7d=1, rl_ms=[]))   # 10% left, under the 85% gate
+        scores = self.report()["scores"]
+        self.assertEqual(C.raw_headroom(scores, "claude"), 10.0)
+        policy = {"primary": ["claude", "opencode"], "relief": [], "last_resort": [], "promote_relief_below": 0}
+        states = {name: "ok" for name in C.HARNESSES}
+        picked, *_ = C.select(policy, states, {"claude": 0, "opencode": 9}, list(C.HARNESSES), scores,
+                              strategy="balanced", usage_gate_used_percent=85, headroom_exponent=2,
+                              harness_weights={"opencode": 0.2})
+        self.assertEqual(picked, "opencode")
+
+
 class CodexGaugeReaderTests(unittest.TestCase):
     """The codex gauge must not starve on idle: live probe first, rollout second.
 
