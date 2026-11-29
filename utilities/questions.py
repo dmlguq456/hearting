@@ -526,6 +526,8 @@ def _ask(args):
         print(value["id"])
         print(HWS.ui_translator()("questions.registered_choices" if args.choice
                                   else "questions.registered"))
+    if not ended and not args.choice and not args.secret:  # agent-facing, apart from the person's notice
+        print(HWS.ui_translator()("questions.no_choices_hint"), file=sys.stderr)
     return 1 if ended else 0
 
 

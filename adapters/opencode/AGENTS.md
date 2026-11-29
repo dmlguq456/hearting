@@ -162,7 +162,7 @@ Portable behavior contract = `roles/response-policy.md`.
   Before claiming a tool works, run its check; exit 69 means unavailable, so
   use the reported fallback or keep the adapter row partial.
 - Every question, including the §0.4 card (진행(권장) /
-  수정 / 중단), is registered with `hearting run questions ask`; a text card is
+  수정 / 중단), is registered with `hearting run questions ask`; give the options you can with `--choice` (two or more, recommended marked, in the person's language), free text stays open; a text card is
   the fallback.
 - If the hearting guard plugin is unavailable or untrusted, run the guards
   explicitly (README Session Command Reference).

@@ -174,6 +174,10 @@ Each clause is one contract line plus the signal that it was violated.
   With choices, a prompt that is not one choice number or a choice's wording leaves
   the question open; if that prompt was in fact the answer, record it with
   `hearting run questions answer <id>`.
+  When the answer can be picked from a few options, give at least two with
+  `--choice` (mark the recommended one with `--recommend`) in the person's
+  language; the free-text row stays open anyway. Leave out `--choice` only when
+  the answer is a name, path, number or secret (`--secret`).
   Registration returns immediately; only work dependent on the answer waits.
   Plain question marks do not register a wait. The private S4 message is the
   source for this question; structured frame interviews, the §0.4 entry card,

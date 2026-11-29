@@ -151,7 +151,7 @@ Portable behavior contract = `roles/response-policy.md`.
 ## Claude Notes
 
 - Every question to the person, including the §0.4 card (choices 진행(권장) /
-  수정 / 중단), is registered with `hearting run questions ask`; use the shared
+  수정 / 중단), is registered with `hearting run questions ask`; give the options you can with `--choice` (two or more, recommended marked, in the person's language), free text stays open; use the shared
   response policy. A plain-text card is the fallback.
 - CronCreate, ScheduleWakeup, Monitor, and backgrounded waits follow the
   shared "Do not build your own waiting" guidance above.
