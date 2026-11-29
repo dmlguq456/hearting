@@ -143,7 +143,8 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
                     (self.TWO, None, "split", "w1:p1", "down"),
                     (self.THREE, None, "split", "w1:p0", "down"),
                     (self.FOUR, "w1:p3", "reuse", "w1:p3", None),
-                    (self.FOUR, None, "split", "w1:p0", "right")):
+                    # A tab of four takes no fifth pane: a new tab (no other tab here).
+                    (self.FOUR, None, "tab", "w1", None)):
                 with self.subTest(kind=kind, action=action, target=target):
                     calls = []
                     def run(argv, **kwargs):
@@ -201,8 +202,9 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
                         else:
                             self.assertEqual(create[create.index("--workspace") + 1], "w1")
 
-    def test_beside_a_full_reference_tab_splits_that_pane_instead_of_spilling(self):
-        """The reference tab wins over a newer tab with room: split it, never fill another."""
+    def test_beside_a_full_reference_tab_opens_a_new_tab_and_never_splits_another_tabs_pane(self):
+        """A tab of four takes no fifth pane, and the newer tab with room is not split either: it holds
+        a pane that may be someone else's, so the start opens a new tab and no tidy runs."""
         reference = self.layout(self.FOUR)
         reference["tab_id"] = "w1:t1"
         newer = self.layout(self.TWO)
@@ -226,7 +228,7 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
                 return _herdr_json({"result": {"panes": [
                     {"pane_id": pane["pane_id"], "workspace_id": "w1", "tab_id": layout["tab_id"]}
                     for layout in (reference, newer) for pane in layout["panes"]
-                ] + [{"pane_id": "w1:pNew", "workspace_id": "w1", "tab_id": "w1:t1"}]}})
+                ] + [{"pane_id": "w1:pTab", "workspace_id": "w1", "tab_id": "w1:t3"}]}})
             if action == ["pane", "split"]:
                 return _herdr_json({"result": {"pane": {"pane_id": "w1:pNew", "focused": False}}})
             if action == ["tab", "create"]:
@@ -262,21 +264,15 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
             rc = peer_steward.main(["start", "grid", "--kind", "codex",
                                     "--beside", "w1:p0", "--cwd", str(self.tmp_root)])
         self.assertEqual(rc, 0, printed.call_args_list)
-        # The split's own tab is then arranged once by the shared tidy (its reads are tidy's).
-        self.assertEqual(tidied.call_args.kwargs["near"].pane, "w1:p0")
-        self.assertTrue(printed.call_args[0][0].endswith(" layout=tidied"), printed.call_args)
-        splits = [a for a in calls if a[1:3] == ["pane", "split"]]
-        self.assertEqual(len(splits), 1, calls)
-        split = splits[0]
-        self.assertEqual(split[split.index("--pane") + 1], "w1:p0")
-        self.assertIn("--no-focus", split)
-        self.assertEqual(split[split.index("--direction") + 1], "right")
-        self.assertFalse(any(a[1:3] == ["tab", "create"] for a in calls))
-        self.assertFalse(any(a[1:3] == ["tab", "list"] for a in calls))
-        self.assertFalse(any(a[1:3] == ["pane", "layout"]
-                             and a[a.index("--pane") + 1].startswith("w1:p2-") for a in calls))
+        # The reference tab was not touched, so it is not arranged; the receipt says nothing of it.
+        tidied.assert_not_called()
+        self.assertNotIn(" layout=", printed.call_args[0][0])
+        self.assertEqual([a for a in calls if a[1:3] == ["pane", "split"]], [], calls)
+        created = [a for a in calls if a[1:3] == ["tab", "create"]]
+        self.assertEqual(len(created), 1, calls)
+        self.assertIn("--no-focus", created[0])
         start = next(a for a in calls if a[1:3] == ["agent", "start"])
-        self.assertEqual(start[start.index("--pane") + 1], "w1:pNew")
+        self.assertEqual(start[start.index("--pane") + 1], "w1:pTab")
 
 
 class ProjectStartTest(_TmpRootMixin, unittest.TestCase):

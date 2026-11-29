@@ -6,8 +6,9 @@ conversation goes on as another session in another process. Real child processes
 fixed argv and their records sit in an isolated Claude home; the one judgment
 (``session_registry.steady_parked_links``, read once per pass) links them only when both facts
 agree. Then Fleet draws one row (the held session, in the viewer's window, also answering to the
-old id and carrying its waits for the person), the held session continues the window's number,
-and the window's pane header names the held session. With one fact only, or when the merge
+old id and carrying its waits for the person), the held session keeps its own number (11-29: it
+never takes the window's, which stays reserved for the window's next session), and the window's
+pane header names the held session with that number. With one fact only, or when the merge
 refuses, everything stays as two rows with their own numbers. A read that fails does not change
 what the previous pass decided. Made-up ids only.
 """
@@ -226,24 +227,25 @@ class ParkedFleetRow(Split):
         self.assertEqual(answering, [NEW])
 
     # --- one number ------------------------------------------------------------------------
-    def test_held_session_continues_the_window_number_and_frees_its_own(self):
+    def test_held_session_keeps_its_own_number_and_the_window_number_stays_reserved(self):
         sessions = self.split(parked=False)
         window_tag = session_tags.assign_observed("claude", OLD, pid=self.children["viewer"].pid,
                                                   proc_start=sr._proc_start(self.children["viewer"].pid))
         session_tags.assign(sessions)
         held_tag = session_tags.assigned_tag("claude", NEW)
         self.assertTrue(window_tag and held_tag and window_tag != held_tag)
-        # Claude writes parkedJobId into the window's record: one row, and it keeps the window's number.
+        # Claude writes parkedJobId into the window's record: one row; both numbers stay as they were.
         self.park()
         self.number_pass(self.rows())
-        self.assertEqual(session_tags.assigned_tag("claude", NEW), window_tag)
-        self.assertIsNone(session_tags.assigned_tag("claude", OLD))
+        self.assertEqual(session_tags.assigned_tag("claude", NEW), held_tag)
+        self.assertEqual(session_tags.assigned_tag("claude", OLD), window_tag)   # reserved, not observed
         snapshot = json.loads(session_tags._path().read_text())["assignments"]
-        self.assertNotIn(held_tag, [row["tag"] for row in snapshot])
-        # The link ends (the window holds no job): the number stays with the conversation.
+        self.assertEqual(sorted(row["tag"] for row in snapshot), sorted([window_tag, held_tag]))
+        # The link ends (the window holds no job): the same two numbers, the window's back on its row.
         self.park(job=None)
         self.number_pass(self.rows())
-        self.assertEqual(session_tags.assigned_tag("claude", NEW), window_tag)
+        self.assertEqual((session_tags.assigned_tag("claude", OLD), session_tags.assigned_tag("claude", NEW)),
+                         (window_tag, held_tag))
 
     def test_one_fact_only_keeps_both_numbers(self):
         sessions = self.split(parked=False)
@@ -278,10 +280,15 @@ class ParkedFleetRow(Split):
         self.agents = [{"agent": "claude", "pane_id": PANE, "display_agent": "[%s] claude" % window_tag,
                         "agent_session": {"kind": "id", "value": OLD}}]
         session_tags.assign(self.rows())
+        held_tag = session_tags.assigned_tag("claude", NEW)
         self.park()
         sessions, _ = self.number_pass(self.rows())
         self.assertEqual([s.session_id for s in sessions], [NEW])
         settled = self.snapshot()
+        # herdr holds the header the link wrote (the held session's own number).
+        sent = herdr_projection._metadata_command("herdr", "claude", OLD, PANE, held=NEW)
+        self.agents = [dict(self.agents[0], display_agent=sent[sent.index("--display-agent") + 1],
+                            title=sent[sent.index("--title") + 1])]
         real = sr._live_claude_records
 
         def unread(*_a, **_k):
@@ -300,7 +307,7 @@ class ParkedFleetRow(Split):
                 viewer_path.write_text(whole)
                 self.assertEqual([s.session_id for s in sessions], [NEW])
                 self.assertEqual(self.snapshot(), settled)   # the number file is not rewritten
-                self.assertEqual(session_tags.assigned_tag("claude", NEW), window_tag)
+                self.assertEqual(session_tags.assigned_tag("claude", NEW), held_tag)
                 self.assertEqual([agent.get("held_session") for agent in returned], [NEW])
                 self.assertEqual(list(herdr_projection._tag_metadata_targets(returned)), [])  # no header write
         # A read that decides (the window holds no job) ends the link at once.
@@ -376,7 +383,7 @@ class ParkedFleetRow(Split):
         self.assertEqual([s.session_id for s in sessions], [OLD, NEW])
 
     # --- the pane header -------------------------------------------------------------------
-    def test_window_pane_header_follows_the_held_session_with_the_same_number(self):
+    def test_window_pane_header_follows_the_held_session_with_its_number(self):
         self.split(parked=False)
         window_tag = session_tags.assign_observed("claude", OLD, pane_id=PANE, pid=self.children["viewer"].pid,
                                                   proc_start=sr._proc_start(self.children["viewer"].pid))
@@ -389,16 +396,17 @@ class ParkedFleetRow(Split):
                         "agent_session": {"kind": "id", "value": OLD}}]
         self.assertEqual(list(herdr_projection._tag_metadata_targets(self.agents)), [])
         session_tags.assign(self.rows())
+        held_tag = session_tags.assigned_tag("claude", NEW)
         titles.write(NEW, "the conversation goes on", now=time.time())
         self.park()
         _, returned = self.number_pass(self.rows())
         self.assertEqual([(agent["pane_id"], agent.get("held_session")) for agent in returned], [(PANE, NEW)])
-        # Same number, stale title: the window's pane is a target, and its header names the held session.
+        # The held session's own number and title: the window's pane is a target, and its header names it.
         targets = list(herdr_projection._tag_metadata_targets(returned))
         self.assertEqual(targets, [((PANE, "claude", OLD), NEW)])
         with mock.patch.object(herdr_projection, "is_steward", lambda h, s, **k: s == OLD):
             command = herdr_projection._metadata_command("herdr", "claude", OLD, PANE, held=NEW)
-        self.assertEqual(command[command.index("--display-agent") + 1], "[%s] ⚑ claude" % window_tag)
+        self.assertEqual(command[command.index("--display-agent") + 1], "[%s] ⚑ claude" % held_tag)
         self.assertIn("the conversation goes on", command[command.index("--title") + 1])
         # The re-check right before sending passes: the number it prepared is the number now.
         self.assertEqual(command[command.index("--display-agent") + 1][1:3],
@@ -415,8 +423,7 @@ class ParkedFleetRow(Split):
         # The link ends and the window goes on as its own session: its header names it again.
         self.park(job=None)
         _, returned = self.number_pass(self.rows())
-        own = session_tags.assigned_tag("claude", OLD)
-        self.assertTrue(own and own != window_tag)
+        self.assertEqual(session_tags.assigned_tag("claude", OLD), window_tag)   # the window's own number, back
         self.assertEqual(list(herdr_projection._tag_metadata_targets(returned)), [((PANE, "claude", OLD), None)])
 
     def herdr_sends(self):
@@ -487,11 +494,19 @@ class ParkedFleetRow(Split):
         self.agents = [self.window_header()]
         self.park()
         self.agents[0]["title"] = "a title from somewhere else"
-        sends = [self.send_pass(self.rows(), sent, echo=False) for _ in range(4)]
+
+        def pass_keeping_the_title():
+            # herdr takes the new number (it shows the held session's) but keeps reporting its own title.
+            count = self.send_pass(self.rows(), sent, echo=False)
+            if count:
+                call = sent()[-1]
+                self.agents[0]["display_agent"] = call[call.index("--display-agent") + 1]
+            return count
+        sends = [pass_keeping_the_title() for _ in range(4)]
         self.assertEqual(sends, [1, 0, 0, 0])
         # A new title of the held session is a new header: sent once again.
         titles.write(NEW, "the conversation, renamed", now=time.time() + 5)
-        self.assertEqual([self.send_pass(self.rows(), sent, echo=False) for _ in range(2)], [1, 0])
+        self.assertEqual([pass_keeping_the_title() for _ in range(2)], [1, 0])
 
     # --- the pane proof reads the same module ----------------------------------------------
     def test_pane_proof_withdraws_on_one_fact(self):
