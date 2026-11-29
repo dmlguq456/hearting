@@ -3168,5 +3168,107 @@ class CatalogNoticeTest(unittest.TestCase):
         self.assertEqual(persisted["outbox"][0]["key"], state["outbox"][0]["key"])  # the queue was moved or rewritten by nothing
 
 
+class HiddenSixHourNoticeKeyTest(unittest.TestCase):
+    """A six-hour attention told once and then hidden from the notice text does not make the
+    same text a new notice (a new delivery id wakes the session) when only it moves.
+
+    An unplanned 70-step run whose counter rises at 60, 420, 480, 1021 and 1061 s: the ETA
+    over six hours stands at 420 and again, with another episode, around 1040.  The real
+    observer reads the run's own files; only the delivery (`session_notice.notify`) is a stand-in.
+    """
+    RISES = (60, 420, 480, 1021, 1061)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.output = self.root / "run"
+        (self.output / "logs").mkdir(parents=True)
+        (self.root / "artifact").mkdir()
+        self.registered = {}
+        self.now = 0.0
+        for patch in (mock.patch.object(progress, "_observation_state_path",
+                                        return_value=self.root / "state.json"),
+                      mock.patch("session_notice.notify", side_effect=self.notify)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def notify(self, *_a, **kw):
+        self.registered.setdefault(kw["key"], self.now)
+        return {"state": "acked"}  # every notice reaches the session and is acked
+
+    def losses(self, *values):
+        (self.output / "logs" / "epochs.jsonl").write_text("".join(json.dumps(
+            {"epoch": epoch, "split": "valid", "losses": {"loss": value}}) + "\n"
+            for epoch, value in enumerate(values, 1)))
+
+    def run_spec(self, rules=({"metric": "loss", "op": "gt", "threshold": 2},)):
+        return {"run_id": "rule-run", "started_at": 0, "artifact_root": str(self.root / "artifact"),
+                "route_id": "r", "node": "train", "notify": {"harness": "claude", "id": "owner"},
+                "progress_file": str(self.root / "progress.json"), "rules": list(rules),
+                "observation": {"keys": {"valid": ["loss"]}}}
+
+    def look(self, run, now, interval=60.0):
+        self.now = float(now)
+        done = [at for at in self.RISES if at <= now]
+        (self.root / "progress.json").write_text(json.dumps(
+            {"schema_version": 1, "run_id": "rule-run", "node": "train", "completed": len(done),
+             "total": 70, "unit": "step", "updated_at": done[-1] if done else 0}))
+        read = progress.read_progress(run, now)
+        progress.observe_experiment(run, self.root / "registry.json", now, root=str(self.output),
+            row_key="run", started_at=0, poll_interval_seconds=interval, alive=True,
+            progress={key: read[key] for key in ("completed", "total", "unit", "updated_at", "age_s")})
+
+    def told(self):
+        return sorted(set(self.registered.values()))
+
+    def test_a_rule_already_told_is_not_told_again_whenever_the_reads_fall(self):
+        # One 60 s read from 0 or 19 s (when a supervisor started), or 20 s direct calls.
+        for start, step, told in ((0, 60, [0.0, 420.0]), (19, 60, [19.0, 439.0]), (0, 20, [0.0, 420.0])):
+            with self.subTest(start=start, step=step):
+                self.setUp()
+                self.losses(3.0)
+                run = self.run_spec()
+                for now in range(start, 1301, step):
+                    self.look(run, now, interval=float(step))
+                # The rule at the start, the six-hour ETA once; its later episode is hidden and
+                # the rule's text again is no new notice (main: 1039 and 1040).
+                self.assertEqual(self.told(), told, self.registered)
+
+    def test_a_rule_first_told_with_the_six_hour_attention_is_not_told_again(self):
+        # The rule stands first at the read where the six-hour ETA stands (439).
+        self.losses(1.0)
+        run = self.run_spec()
+        for now in range(19, 1301, 60):
+            if now == 439:
+                self.losses(1.0, 3.0)
+            self.look(run, now)
+            if now == 439:
+                # The state an earlier release leaves for a run it already told (installed while
+                # the run goes on): its key counts the six-hour attention, and nothing else marks it.
+                state = json.loads((self.root / "state.json").read_text())
+                identities = [progress.attention_identity(item, state["eta_attention"])
+                              for item in state["observation"]["attention"]]
+                old = hashlib.sha256(json.dumps(identities, sort_keys=True, separators=(",", ":"),
+                                                ensure_ascii=False).encode()).hexdigest()[:16]
+                self.assertEqual(state["event_keys"], [f"attention:run:{old}"])
+            if now == 499:
+                self.assertEqual(self.told(), [439.0], self.registered)  # the next read
+        # Nor at 1039, where only the hidden six-hour attention moved (main: 499 and 1039).
+        self.assertEqual(self.told(), [439.0], self.registered)
+        # A new attention unrelated to the hidden one is told at once, as before.
+        run["rules"].append({"metric": "loss", "op": "gt", "threshold": 1})
+        self.look(run, 1339)
+        self.assertEqual(self.told(), [439.0, 1339.0], self.registered)
+
+    def test_the_next_read_with_the_six_hour_attention_still_standing_tells_nothing_new(self):
+        # Past six hours both stand at the first read; the next read hides the six-hour one.
+        self.losses(3.0)
+        run = self.run_spec()
+        self.RISES = (7 * 3600 - 60, 7 * 3600, 7 * 3600 + 60, 7 * 3600 + 120)  # still rising
+        for now in (7 * 3600, 7 * 3600 + 60, 7 * 3600 + 120):
+            self.look(run, now)
+        self.assertEqual(self.told(), [7 * 3600.0], self.registered)
+
 if __name__ == "__main__":
     unittest.main()

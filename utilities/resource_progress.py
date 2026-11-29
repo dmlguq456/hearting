@@ -2341,18 +2341,29 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             # The same attention is the same digest; one that cleared and came back, or
             # whose size grew by the rule's own step, is a different one (an ETA attention
             # carries its episode and size step; the others carry their epoch or episode).
-            identities = [attention_identity(item, eta_episode)
-                          for item in observation["attention"]]
-            attention_digest = hashlib.sha256(json.dumps(identities, sort_keys=True,
-                separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()[:16]
+            # The digest counts what the notice says (`said`): a hidden six-hour attention
+            # whose episode moves does not make the same text a new notice.
+            def digest(items, episode=eta_episode):
+                return hashlib.sha256(json.dumps([attention_identity(item, episode)
+                    for item in items], sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False).encode()).hexdigest()[:16]
             # A new or changed attention is `attention:` whenever it appears; the same
             # attention again at a periodic checkpoint is `attention-checkpoint:`, which
             # waits for the recipient's next input instead of waking it (session_notice).
-            attention_told = any(
-                key == f"attention:{identity}:{attention_digest}"
-                or (key.startswith(f"attention-checkpoint:{identity}:")
-                    and key.endswith(f":{attention_digest}"))
-                for key in (seen | known) if isinstance(key, str))
+            def told(value):
+                return any(key == f"attention:{identity}:{value}"
+                    or (key.startswith(f"attention-checkpoint:{identity}:")
+                        and key.endswith(f":{value}"))
+                    for key in (seen | known) if isinstance(key, str))
+            attention_digest = digest(said["attention"])
+            # The last notice that carried the six-hour attention (also under the key an
+            # earlier release counted with it) told the rest too: quietly mark the rest told.
+            before = previous.get("observation") if isinstance(previous.get("observation"), dict) else {}
+            before = [item for item in before.get("attention") or [] if isinstance(item, dict)]
+            rest = [item for item in before if item.get("kind") not in UNPLANNED_SIX_HOUR_KINDS]
+            if rest and rest != before and told(digest(before, previous.get("eta_attention"))):
+                seen.add(f"attention:{identity}:{digest(rest)}")
+            attention_told = told(attention_digest)
             if observation["checkpoint_due"] and attention_told:
                 slot = int(observation["due_checkpoint_at"])
                 event_specs.append(("attention", f"attention-checkpoint:{identity}:{slot}:{attention_digest}"))
