@@ -32,7 +32,8 @@ Real Herdr pane injection (PG-33, PG-25)
     ``herdr-peer-prompt``     the TUI runs in a pane of a private Herdr server
                               (Claude prompt suggestions on); ``peer-steward
                               prompt`` must reach the model, Herdr must detect the
-                              agent, and ``herdr agent wait`` must return.
+                              agent, ``herdr agent wait`` must return, and the pane
+                              header must read ``[xx] <harness>``.
 
 Owner execution posture (PG-34)
     ``owner-publish``         the realized registered-owner posture (Codex: the
@@ -944,6 +945,15 @@ def _agents_for_pane(payload, pane: str) -> list[dict]:
     return found
 
 
+def pane_header(tui, harness: str) -> tuple[dict, bool]:
+    """The pane's ``display_agent`` and ``title`` as Herdr holds them, and whether both read
+    ``[xx] <harness>`` (a steward mark may sit between)."""
+    pane = ((_json(tui.herdr("pane", "get", tui.pane).stdout) or {}).get("result") or {}).get("pane") or {}
+    shown = {key: pane.get(key) for key in ("display_agent", "title")}
+    return shown, all(re.match(rf"^\[[0-9a-f]{{2}}\] (⚑ )?{harness}\b", str(value or ""))
+                      for value in shown.values())
+
+
 SHELL_STATUS_CODE = r"""
 import session_shell
 binding, reason = session_shell.exact_binding(args["harness"], args["sid"])
@@ -1124,7 +1134,12 @@ class HerdrPeerPromptScenario(Scenario):
             return "error"
         ev["verdict_injection"] = "pass" if arrived else "fail"
         ev["verdict_detection"] = "pass" if detected and returned else "fail"
-        if not arrived or not (detected and returned):
+        # The pane header (number and title) is the identity surface all three share.
+        wait_for(lambda: pane_header(tui, run.harness)[1], 20)
+        ev["pane_header"], shown = pane_header(tui, run.harness)
+        ev["verdict_header"] = "pass" if shown else "fail"
+        run.note(f"pane header {ev['pane_header']}")
+        if not arrived or not (detected and returned) or not shown:
             return "fail"
         return "pass"
 

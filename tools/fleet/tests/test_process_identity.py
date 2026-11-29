@@ -541,6 +541,70 @@ setInterval(() => {}, 1000);
                     process.communicate(timeout=5)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the TUI identity bridge")
+    def test_pane_header_is_projected_once_per_selection_and_once_per_idle(self):
+        # OpenCode 2's server plugin cannot prove its TUI, so this TUI asks the shared
+        # projector for its own header: when the selection moves and on idle, nothing else.
+        source = ROOT / "adapters/opencode/tui/hearting-tui-identity.ts"
+        script = r'''import { pathToFileURL } from "node:url";
+import { readFileSync, existsSync } from "node:fs";
+const plugin = await import(pathToFileURL(process.env.HEARTING_PLUGIN));
+const handlers = {};
+const events = { on: (type, fn) => { (handlers[type] ||= []).push(fn); return () => {}; } };
+const fire = (type, properties = {}) => (handlers[type] || []).forEach((fn) => fn({ type, properties }));
+const lifecycle = { onDispose: () => {} };
+const route = { current: { name: "session", params: { sessionID: "ses_one" } } };
+const v2 = process.env.HEARTING_API === "v2";
+const api = v2
+  ? { ui: { router: { current: () => ({ type: "session", sessionID: route.current.params.sessionID }) } },
+      event: events, lifecycle }
+  : { route, event: events, lifecycle, slots: { register: () => {} } };
+if (v2) plugin.default.setup(api); else await plugin.default.tui(api);
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const calls = () => existsSync(process.env.HEARTING_PROJECTION_LOG)
+  ? readFileSync(process.env.HEARTING_PROJECTION_LOG, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+const settle = async (count) => { for (let i = 0; i < 60 && calls().length < count; i++) await wait(50); await wait(250); return calls().length; };
+const seen = [];
+seen.push(await settle(1));                                   // selection recorded
+fire("message.updated"); fire("session.status", { sessionID: "ses_one" }); await wait(300);
+seen.push(calls().length);                                    // same selection again: none
+fire("session.idle", { sessionID: "ses_other" });
+await wait(300); seen.push(calls().length);                  // another session's idle: none
+fire("session.idle", { sessionID: "ses_one" });
+seen.push(await settle(2));                                   // own idle: one
+route.current = { name: "session", params: { sessionID: "ses_two" } };
+fire("tui.session.select", { sessionID: "ses_two" });
+seen.push(await settle(3));                                   // selection moved: one more
+route.current = { name: "home", params: {} };
+fire("session.deleted", { info: { id: "ses_two" } }); await wait(300);
+seen.push(calls().length);                                    // cleared selection: none
+process.stdout.write(JSON.stringify({ seen, calls: calls() }) + "\n");
+process.exit(0);
+'''
+        with tempfile.TemporaryDirectory(prefix="opencode-identity-header-") as temporary:
+            root = Path(temporary)
+            projector = root / "home" / "tools" / "fleet" / "herdr_projection.py"
+            projector.parent.mkdir(parents=True)
+            projector.write_text("import json, os, sys\n"
+                                 "open(os.environ['HEARTING_PROJECTION_LOG'], 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n")
+            for api in ("v1", "v2"):
+                entry = root / (api + ".mjs")
+                shutil.copyfile(source, entry)
+                state, log = root / ("state-" + api), root / ("projection-" + api + ".log")
+                state.mkdir()
+                done = subprocess.run(
+                    [shutil.which("node"), "--input-type=module", "-e", script],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+                    env={**os.environ, "XDG_STATE_HOME": str(state), "AGENT_HOME": str(root / "home"),
+                         "HEARTING_PLUGIN": str(entry), "HEARTING_API": api,
+                         "HEARTING_PROJECTION_LOG": str(log)})
+                self.assertEqual(done.returncode, 0, done.stderr)
+                result = json.loads(done.stdout.strip().splitlines()[-1])
+                self.assertEqual(result["seen"], [1, 1, 1, 2, 3, 3], api)
+                self.assertEqual(result["calls"], [
+                    ["--harness", "opencode", "--session-id", sid, "--no-report-session"]
+                    for sid in ("ses_one", "ses_one", "ses_two")], api)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the TUI identity bridge")
     def test_tui_teardown_clears_the_selected_sessions_wait_only(self):
         # The TUI's exit is its session's end (Claude SessionEnd, utilities/codex_tui_exit.py).
         from fleet import interaction

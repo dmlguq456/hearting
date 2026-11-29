@@ -306,7 +306,7 @@ class OracleTest(unittest.TestCase):
         self.assertEqual(verdict, "pass")
         self.assertTrue(ev["root_next_action_ran"])
 
-    def herdr(self, agent):
+    def herdr(self, agent, header="[3a] opencode"):
         scenario, run = ce.HerdrPeerPromptScenario(), _Run()
         run.harness = "opencode"
         run.fixture = SimpleNamespace(requests=[])
@@ -315,7 +315,9 @@ class OracleTest(unittest.TestCase):
 
         def herdr(*args, **kwargs):
             payload = ([{"pane_id": "w1:p1", "agent": agent, "agent_status": "idle"}]
-                       if args[:2] == ("agent", "list") else {})
+                       if args[:2] == ("agent", "list") else
+                       {"result": {"pane": {"display_agent": header, "title": header}}}
+                       if args[:2] == ("pane", "get") else {})
             return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
         run.tui = SimpleNamespace(pane="w1:p1", settle=lambda *a: True,
                                   screen=lambda: "composer empty", herdr=herdr)
@@ -334,6 +336,15 @@ class OracleTest(unittest.TestCase):
         for wrong in ("codex", None):
             verdict, ev = self.herdr(wrong)
             self.assertEqual((verdict, ev["verdict_detection"]), ("fail", "fail"), wrong)
+
+    def test_herdr_pane_header_must_read_number_and_harness_in_both_fields(self):
+        verdict, ev = self.herdr("opencode", "[3a] opencode summary")
+        self.assertEqual((verdict, ev["verdict_header"]), ("pass", "pass"))
+        self.assertEqual(self.herdr("opencode", "[b0] \u2691 opencode")[0], "pass")
+        for header in (None, "opencode", "[3a] claude", "[3] opencode"):
+            verdict, ev = self.herdr("opencode", header)
+            self.assertEqual((verdict, ev["verdict_header"], ev["verdict_detection"]),
+                             ("fail", "fail", "pass"), header)
 
 
 class SourceGuardTest(unittest.TestCase):
