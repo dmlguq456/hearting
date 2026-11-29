@@ -1158,29 +1158,30 @@ def _close_pane(pane):
         return False
 
 
-def _close_pane_and_tidy(pane):
-    """`_close_pane`, then one tidy of the tab it leaves; the tidy never changes the result.
+def _tidy_plan(pane):
+    """The tab `pane` is in and its other panes, read before the last safety check.
 
-    A closed pane leaves its siblings uneven, so a retired seat's tab is arranged again.
-    A failed close, a tab with nothing left, or any trouble in reading or tidying means
-    no tidy at all (the next tidy or `hearting run pane tidy` arranges it)."""
-    surface = remaining = None
+    A closed pane leaves its siblings uneven. Unreadable or nothing left means no tidy."""
     try:
         surface = (_tmux_surface(pane) if terminal_surface.is_tmux_pane(pane)
                    else _herdr_surface())
-        layout = surface.layout(pane) if surface is not None else None
+        layout = surface.layout(pane)
         gone = terminal_surface.tmux_address(pane)[0] or pane  # a layout lists bare tmux ids
-        remaining = next((p["pane_id"] for p in (layout or {}).get("panes", ())
-                          if p.get("pane_id") != gone), None)
+        rest = [p["pane_id"] for p in layout["panes"] if p["pane_id"] != gone]
+        return (surface, layout["workspace_id"], layout["tab_id"], rest) if rest else None
     except Exception:  # noqa: BLE001 - reading is only for the tidy
-        remaining = None
-    closed = _close_pane(pane)
-    if closed and remaining:
+        return None
+
+
+def _tidy_closed(plan):
+    """Arrange the tab a retired pane left, once, after the retire is recorded.
+
+    Waiting for the claim or an interrupt here never changes the finished retire."""
+    if plan:
         try:
-            terminal_surface.tidy_tab(surface, remaining)
-        except Exception:  # noqa: BLE001 - the pane is closed whatever the tidy does
+            terminal_surface.tidy_tab(*plan)
+        except (Exception, KeyboardInterrupt):  # noqa: BLE001 - the pane is closed and recorded
             pass
-    return closed
 
 
 def _start_pane_screen(pane):
@@ -2741,6 +2742,7 @@ def _finish_retire_cleanup(store, duty, ident, foreground):
             store.update(duty["id"], state="cleanup-pending", observation=observation,
                          cleanup="pending")
             return 1
+        plan = _tidy_plan(pane)  # read before the last shell check, never between it and the close
         final_info = _retire_pane_info(pane)
         if (not final_info or final_info.get("shell_pid") != foreground.get("shell_pid")
                 or _proc_start_ticks(foreground.get("shell_pid")) != foreground.get("shell_start")
@@ -2749,7 +2751,7 @@ def _finish_retire_cleanup(store, duty, ident, foreground):
                 return 0 if _complete_gone_retire(store, duty) else 1
             return 1
         handover = _retire_handover(duty)
-        if not _close_pane_and_tidy(pane):
+        if not _close_pane(pane):
             current = store.get(duty["id"]) or duty
             store.update(duty["id"], state="cleanup-pending",
                          observation={**(current.get("observation") or {}),
@@ -2769,6 +2771,7 @@ def _finish_retire_cleanup(store, duty, ident, foreground):
         print(f"retired=true reason=normal-exit agent={ident['harness']} "
               f"name={ident['name']} pane={pane}"
               + (f" handover={handover}" if handover else ""))
+        _tidy_closed(plan)
         return 0
     finally:
         _HERDR_SESSION = old_server
@@ -3337,13 +3340,16 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
         if info is None:
             return finish("shell-return-unverified", pending=True)
         if _retire_shell_returned(info, identity):
+            plan = _tidy_plan(pane)  # read before the last shell check, never between it and the close
             if not _retire_shell_returned(_retire_pane_info(pane), identity):
                 return finish("shell-changed", pending=True)
             handover = _retire_handover(duty) if duty is not None else _seat_handover(ident, own_sid, own_harness)
-            if not _close_pane_and_tidy(pane):
+            if not _close_pane(pane):
                 return finish("pane-close-failed", handover=handover, pending=True)
-            return finish("normal-exit", True, handover=handover,
+            done = finish("normal-exit", True, handover=handover,
                           detail=(f"background-stopped:{stopped.strip()}") if stopped else None)
+            _tidy_closed(plan)
+            return done
         time.sleep(min(.1, max(0, deadline - time.monotonic())))
     current_tasks, screen_block = observed_dialog()
     if current_tasks is None:

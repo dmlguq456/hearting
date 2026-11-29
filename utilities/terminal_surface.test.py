@@ -464,15 +464,31 @@ class PlacementTest(_IsolatedMixin, unittest.TestCase):
         # Three side by side fit no grid cell, yet a fourth still joins the tab.
         row = [(10, 2, 60, 100), (70, 2, 60, 100), (130, 2, 80, 100)]
         self.assertEqual(same(FakeHerdr([row])), ("split", "w1:p0", "down"))
-        # Four or more: another tab with room, an empty shell, else a new tab. Never this tab.
+        # Four or more: an empty shell here or in another tab, else a new tab. Never a fifth
+        # in this tab, and never a split of another tab's pane (it may be someone else's).
         five = FOUR + [(10, 102, 200, 20)]
         self.assertEqual(same(FakeHerdr([FOUR])), ("tab", "w1", None))
         self.assertEqual(same(FakeHerdr([five])), ("tab", "w1", None))
-        self.assertEqual(same(FakeHerdr([FOUR, TWO])), ("split", "w1:p2-1", "down"))
         self.assertEqual(same(FakeHerdr([FOUR, FOUR])), ("tab", "w1", None))
         self.assertEqual(same(FakeHerdr([five], free={"w1:p4"})), ("reuse", "w1:p4", None))
         # Without same_tab the answer for a full tab was and stays the same.
         self.assertEqual(self.place(FakeHerdr([FOUR, TWO])), ("split", "w1:p2-1", "down"))
+        self.assertEqual(self.place(FakeHerdr([FOUR, FULL])), ("split", "w1:p2-0", "right"))
+
+    def test_a_full_tab_never_splits_another_tabs_pane_for_a_fifth(self):
+        """Another tab holds an editor, a user's shell or another project's pane: none is split."""
+        same = lambda fake: ts.place(ts.HerdrSurface(fake), "w1:p0", same_tab=True)  # noqa: E731
+        for name, others in (("a lone editor", [FULL]), ("two panes", [TWO]), ("three panes", [THREE]),
+                             ("an editor and a user shell", [FULL, TWO])):
+            with self.subTest(name=name):
+                fake = FakeHerdr([FOUR, *others])
+                self.assertEqual(same(fake), ("tab", "w1", None))
+                self.assertEqual([a for a in fake.calls if a[:2] == ["pane", "split"]], [])
+        # A confirmed empty shell of the newest other tab is reused, as before.
+        self.assertEqual(same(FakeHerdr([FOUR, FULL, TWO], free={"w1:p2-1", "w1:p3-0"})),
+                         ("reuse", "w1:p3-0", None))
+        # The shell of the reference tab comes first.
+        self.assertEqual(same(FakeHerdr([FOUR, TWO], free={"w1:p3", "w1:p2-0"})), ("reuse", "w1:p3", None))
 
     def test_workspace_only_reuses_an_empty_shell_or_adds_a_tab_without_splitting(self):
         fake = FakeHerdr([TWO], free={"w1:p1"})
@@ -520,6 +536,18 @@ class OpenPaneHerdrTest(_IsolatedMixin, unittest.TestCase):
 
     def creations(self, fake):
         return [args for args in fake.calls if args[:2] in (["pane", "split"], ["tab", "create"], ["pane", "run"])]
+
+    def test_a_handover_from_a_full_tab_leaves_another_tabs_editor_whole_and_pane_open_is_unchanged(self):
+        """Review reproduction: an editor alone in another tab keeps its width; `pane open` still fills it."""
+        other = [(10, 2, 200, 100)]
+        fake = FakeHerdr([FOUR, other])
+        editor = fake.panes["w1:p2-0"]["rect"]
+        result = self.open(fake, "true", near=ts.Near(ts.HerdrSurface(fake), pane="w1:p0", same_tab=True))
+        self.assertEqual((result.placement, editor["width"], len(fake.tabs)), ("tab", 200, 3), result)
+        self.assertEqual([a for a in fake.calls if a[:2] == ["pane", "split"]], [])
+        fake = FakeHerdr([FOUR, other])
+        result = self.open(fake, "true")  # the default: without same_tab the newest other tab is filled
+        self.assertEqual((result.placement, fake.panes["w1:p2-0"]["rect"]["width"]), ("split", 100))
 
     def test_title_and_labels_use_the_hearting_source_only(self):
         fake = FakeHerdr([FULL])
@@ -1046,7 +1074,6 @@ class TidyCallerTest(_IsolatedMixin, unittest.TestCase):
             self.assertEqual(fake.mutations(), [])
 
 
-@unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
 class TidyTabTest(_IsolatedMixin, unittest.TestCase):
     """The tab a closed pane left is arranged once, without reordering what is left."""
 
@@ -1061,6 +1088,17 @@ class TidyTabTest(_IsolatedMixin, unittest.TestCase):
         """Herdr's close: the sibling takes the closed pane's place."""
         fake.trees["w1:t1"] = fake.remove(fake.trees["w1:t1"], pane)
         del fake.panes[pane]
+
+    @staticmethod
+    def tidy(fake, candidates=("w1:p1",), tab="w1:t1"):
+        return ts.tidy_tab(ts.HerdrSurface(fake), "w1", tab, list(candidates))
+
+    def move_to_another_tab(self, fake, pane):
+        """The person drags ``pane`` into a tab of their own (an editor tab)."""
+        fake.trees["w1:t1"] = fake.remove(fake.trees["w1:t1"], pane)
+        fake.trees["w1:t2"] = pane
+        fake.panes[pane]["tab_id"] = "w1:t2"
+        fake.tabs.append({"tab_id": "w1:t2", "workspace_id": "w1", "number": 2, "label": "editor"})
 
     def retired(self, before, gone="w1:p0"):
         fake = FakeTidyHerdr(before)
@@ -1082,7 +1120,7 @@ class TidyTabTest(_IsolatedMixin, unittest.TestCase):
                 identity = {p: (v["terminal_id"], v["shell_pid"]) for p, v in fake.panes.items()}
                 focus = (fake.focused_pane, fake.focused_tab)
                 uneven = self.rows(fake) != counts
-                result = ts.tidy_tab(ts.HerdrSurface(fake), "w1:p1")
+                result = self.tidy(fake)
                 self.assertEqual(result.notes, [], result)
                 self.assertEqual(result.changed, uneven, result)  # a tab already even is left alone
                 self.assertEqual(result.panes, order)  # reading order kept, nobody sent to the front
@@ -1091,7 +1129,7 @@ class TidyTabTest(_IsolatedMixin, unittest.TestCase):
                 self.assertEqual(identity, {p: (v["terminal_id"], v["shell_pid"]) for p, v in fake.panes.items()})
                 self.assertEqual([t["tab_id"] for t in fake.tabs], ["w1:t1"])
                 fake.calls.clear()
-                again = ts.tidy_tab(ts.HerdrSurface(fake), "w1:p1")
+                again = self.tidy(fake)
                 self.assertEqual((again.notes, again.changed, fake.mutations()), ([], False, []))
 
     def test_a_close_leaves_a_tab_uneven_that_the_tidy_then_evens(self):
@@ -1099,27 +1137,81 @@ class TidyTabTest(_IsolatedMixin, unittest.TestCase):
             with self.subTest(before=before):
                 fake = self.retired(before)
                 self.assertEqual(self.rows(fake), uneven)
-                ts.tidy_tab(ts.HerdrSurface(fake), "w1:p1")
+                self.tidy(fake)
                 self.assertEqual(self.rows(fake), even)
 
     def test_the_supervisor_mark_moves_that_pane_first_and_nothing_else_does(self):
         fake = self.retired(5)
         fake.panes["w1:p3"]["display_agent"] = "[50] ⚑ codex"
         order = [p["pane_id"] for p in ts._reading(fake.layout_snapshot("w1:t1"))]
-        result = ts.tidy_tab(ts.HerdrSurface(fake), "w1:p1")
+        result = self.tidy(fake)
         self.assertEqual(result.notes, [], result)
         self.assertEqual(result.panes, ["w1:p3"] + [p for p in order if p != "w1:p3"])
 
     def test_an_unreadable_or_hidden_tab_is_a_note_or_an_error_never_a_move(self):
         fake = self.retired(4)  # three left, the top one wide: it needs moves
         fake.focused_tab = "w1:t9"  # the person is looking at another tab
-        result = ts.tidy_tab(ts.HerdrSurface(fake), "w1:p1")
+        result = self.tidy(fake)
         self.assertEqual(result.notes, ["pane-tab-inactive"])
         self.assertEqual(fake.mutations(), [])
-        with self.assertRaises(ts._TidyError):
-            ts.tidy_tab(ts.HerdrSurface(lambda argv: _done({"error": {"code": "gone"}}, 1)), "w1:p1")
+        self.assertIsNone(ts.tidy_tab(ts.HerdrSurface(lambda argv: _done({"error": {"code": "gone"}}, 1)),
+                                      "w1", "w1:t1", ["w1:p1"]))
 
 
+    def test_a_remaining_pane_that_is_not_first_in_reading_order_never_moves_to_the_front(self):
+        fake = self.retired(5)  # four left; the reference is the first in reading order, not the one named
+        order = [p["pane_id"] for p in ts._reading(fake.layout_snapshot("w1:t1"))]
+        result = self.tidy(fake, ["w1:p4", "w1:p1"])
+        self.assertEqual(result.notes, [], result)
+        self.assertEqual(result.panes, order)
+        self.assertNotEqual(order[0], "w1:p4")
+
+    def test_a_candidate_dragged_to_another_tab_before_the_close_is_skipped_for_the_next_one(self):
+        fake = self.retired(5)  # w1:p0 closed; w1:p1..p4 left
+        self.move_to_another_tab(fake, "w1:p1")
+        focus = fake.focused_tab
+        result = self.tidy(fake, ["w1:p1", "w1:p2", "w1:p3", "w1:p4"])
+        self.assertEqual((result.tab, result.notes), ("w1:t1", []), result)
+        self.assertTrue(fake.mutations())  # three panes in a tab of rows [2, 1] need moves
+        self.assertEqual(fake.layout_snapshot("w1:t2")["panes"][0]["rect"], fake.area)  # the editor is whole
+        self.assertNotIn("w1:p1", {a[2] for a in fake.mutations()})
+        self.assertEqual(fake.focused_tab, focus)
+
+    def test_a_candidate_dragged_away_right_before_the_tidy_snapshot_tidies_nothing_else(self):
+        fake = self.retired(5)
+        reads = []
+
+        def run(argv):
+            out = fake(argv)
+            if fake.calls[-1][:2] == ["pane", "layout"]:
+                reads.append(1)
+                if len(reads) == 1:  # answered for the first candidate, then it is dragged away
+                    self.move_to_another_tab(fake, "w1:p1")
+            return out
+        result = ts.tidy_tab(ts.HerdrSurface(run), "w1", "w1:t1", ["w1:p1", "w1:p2"])
+        self.assertEqual(result.notes[:1], ["pane-tab-changed"], result)
+        self.assertEqual(fake.mutations(), [])  # neither the editor tab nor this one was touched
+        self.assertEqual(fake.layout_snapshot("w1:t2")["panes"][0]["rect"], fake.area)
+
+    def test_a_tab_with_no_surviving_candidate_is_never_tidied(self):
+        fake = self.retired(3)
+        self.move_to_another_tab(fake, "w1:p1")
+        fake.calls.clear()
+        self.assertIsNone(self.tidy(fake, ["w1:p1"]))  # the only candidate left the tab
+        self.assertIsNone(self.tidy(fake, []))
+        self.assertIsNone(self.tidy(fake, ["w1:p2"], tab="w1:tGone"))  # the tab it meant is gone
+        self.assertEqual(fake.mutations(), [])
+
+    def test_the_tidy_waits_inside_the_workspace_claim_before_reading_the_tab(self):
+        fake, held = self.retired(4), []
+        surface = ts.HerdrSurface(fake)
+        real = surface.layout
+        surface.layout = lambda pane: held.append(bool(ts._HELD)) or real(pane)
+        self.assertEqual(ts.tidy_tab(surface, "w1", "w1:t1", ["w1:p1"]).notes, [])
+        self.assertTrue(held and all(held), held)  # every read, the first one too, is under the claim
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
 class OpenPaneTmuxTest(_IsolatedMixin, unittest.TestCase):
     """A private tmux server per test: its socket is in the test directory, never $TMUX."""
 
@@ -1273,13 +1365,51 @@ class TidyTmuxTest(_IsolatedMixin, unittest.TestCase):
         self.assertEqual(self.tmux("kill-pane", "-t", ids[0]).returncode, 0)
         base = near.surface.tidy_snapshot(ids[1])
         focus = self.focus()
-        result = ts.tidy_tab(near.surface, ids[1])
+        layout = near.surface.layout(ids[1])
+        result = ts.tidy_tab(near.surface, layout["workspace_id"], layout["tab_id"], [ids[1]])
         self.assertEqual(result.notes, [], result)
         final = near.surface.tidy_snapshot(ids[1])
         self.assertEqual(final["identity"], base["identity"])
         self.assertEqual(self.focus(), focus)
         rows = sorted({p["rect"]["y"] for p in final["panes"]})
         self.assertEqual([sum(p["rect"]["y"] == y for p in final["panes"]) for y in rows], [2, 2])
+
+    def test_a_pane_named_with_its_server_is_read_tidied_and_split_like_its_bare_id(self):
+        near, ids = self.make_panes(3)
+        surface = near.surface
+        address = surface.address(ids[1])
+        self.assertTrue(address.startswith(f"{ids[1]}@"), address)
+        self.assertEqual(surface.layout(address), surface.layout(ids[1]))
+        self.assertEqual(surface.tidy_snapshot(address), surface.tidy_snapshot(ids[1]))
+        self.assertEqual(ts.place(surface, address, same_tab=True)[0], "split")
+        result = ts.tidy_panes(near=ts.Near(surface, pane=address))
+        self.assertEqual(result.notes, [], result)
+        layout = surface.layout(address)
+        tidied = ts.tidy_tab(surface, layout["workspace_id"], layout["tab_id"], [address])
+        self.assertEqual(tidied.notes, [], tidied)
+        made = surface.split(address, "right")
+        self.assertRegex(made, r"^%[0-9]+$")
+        self.assertIn(made, [p["pane_id"] for p in surface.layout(ids[1])["panes"]])
+
+    def test_a_pane_named_with_another_server_is_refused_everywhere(self):
+        near, ids = self.make_panes(3)
+        surface, other = near.surface, f"{ids[1]}@{self.root}/another.sock"
+        self.assertIsNone(surface.layout(other))
+        self.assertIsNone(surface.workspace_of(other))
+        with self.assertRaises(ts._TidyError):
+            surface.tidy_snapshot(other)
+        self.assertFalse(surface.split(other, "right"))
+        self.assertEqual(len(surface.layout(ids[1])["panes"]), 3)
+        result = ts.tidy_panes(near=ts.Near(surface, pane=other))
+        self.assertTrue(result.notes and not result.changed, result)
+
+    def test_the_claim_key_is_the_same_for_a_socket_however_it_is_written(self):
+        link = self.root / "link.sock"
+        link.symlink_to(self.root / "real.sock")
+        self.assertEqual(ts.TmuxSurface(socket=str(link)).lock_key("$1"),
+                         ts.TmuxSurface(socket=str(self.root / "real.sock")).lock_key("$1"))
+        self.assertNotEqual(ts.TmuxSurface(socket=str(link)).lock_key("$1"),
+                            ts.TmuxSurface(socket=str(self.root / "other.sock")).lock_key("$1"))
 
     def test_a_window_of_four_takes_no_fifth_pane_and_three_still_do(self):
         near, ids = self.make_panes(4)
