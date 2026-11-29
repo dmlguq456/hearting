@@ -1,5 +1,6 @@
 """Fleet's shared semantic palette, usable without initializing a screen."""
 from .render_cells import _A_B, _A_D, _A_REVERSE, _NAME_HUE, _MUTED_256, _HARNESS_256
+from .route_visibility import TEAM_TOPOLOGIES
 
 _HUE_OF = {
     None: ("d", 0), "dim": ("d", _A_D), "head": ("d", _A_D),
@@ -195,7 +196,7 @@ def route_form(capability, shape, field=None):
     shape = str(shape or "").strip()
     if shape in ("one-shot-owner", "solo"):
         return "solo"
-    return "team" if shape in ("staged", "staged+resource", "transactional-owner", "map-reduce") else ""
+    return "team" if shape in TEAM_TOPOLOGIES else ""
 
 
 def kind_intensity_key(field, word):

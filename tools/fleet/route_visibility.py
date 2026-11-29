@@ -108,6 +108,26 @@ def read_outcome(record):
     return dict(data, _path=path)
 
 
+# The record's word `staged` is the `team` form; a text a person reads says `team`, a code keeps the record's word.
+_SHAPE_WORD = {"staged": "team"}
+# The execution topologies a person reads as `team` (the owner and a worker for each stage): the one place that lists them;
+# `palette.route_form` reads the same set.
+TEAM_TOPOLOGIES = ("staged", "staged+resource", "transactional-owner", "map-reduce")
+
+
+def _shape_word(shape):
+    return _SHAPE_WORD.get(shape, shape)
+
+
+def _form_word(desc):
+    """The word a person reads for the route's form: the form it realized (its topology), not the recorded `selection.shape`
+    -- `--shape solo --signal ...` can leave `solo` recorded over a team's nodes. The code keeps the record's word."""
+    shape = desc.get("shape")
+    if shape in ("solo", "staged") and desc.get("topology") in TEAM_TOPOLOGIES:
+        shape = "team"
+    return _shape_word(shape)
+
+
 def _shape(record):
     selection = record.get("selection") if isinstance(record.get("selection"), dict) else {}
     shape = selection.get("shape")
@@ -610,7 +630,7 @@ def summary_text(desc, current=True):
         return ""
     verification = desc.get("verification") or {}
     unit = _is_unit_route(desc)
-    parts = [] if unit else ["%s·%s" % (desc.get("shape") or "unknown",
+    parts = [] if unit else ["%s·%s" % (_form_word(desc) or "unknown",
                                         _BASIS_WORD.get((desc.get("basis") or {}).get("kind"), "basis unrecorded"))]
     if current and desc.get("current"):
         if (desc.get("next") or {}).get("kind") == "no-response":
@@ -645,7 +665,7 @@ def detail_lines(desc):
         lines = [("unit", named or "·", "info")]
     else:
         lines = [("route", "%s · %s · %s %s" % (
-            desc.get("shape"), _BASIS_WORD.get(basis.get("kind"), "basis unrecorded"),
+            _form_word(desc), _BASIS_WORD.get(basis.get("kind"), "basis unrecorded"),
             desc.get("capability") or "·", desc.get("intensity") or ""), "info")]
     if basis.get("notes"):
         lines.append(("why", "; ".join(basis["notes"]), "dim"))
