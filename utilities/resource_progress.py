@@ -2099,8 +2099,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             if isinstance(run.get("observation"), dict) else {})
         incoming_source_bindings = declared_observation.get("source_bindings")
         previous_poll = previous.get("last_observer_poll_at")
-        prior = previous.get("observation") if isinstance(previous.get("observation"), dict) else {}
-        judged_at = prior.get("at")
+        judged_at = (previous.get("observation") or {}).get("at")
         fresh_poll = (isinstance(previous_poll, (int, float)) and not isinstance(previous_poll, bool)
                       and float(now) - float(previous_poll) < max(1.0, float(poll_interval_seconds)))
         # Within a minute of the last judgment a faster caller (the installed observer) only marks
@@ -2113,7 +2112,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                          and incoming_source_bindings)):
             if not fresh_poll:
                 _write_observation_state(state_path, {**previous, "last_observer_poll_at": float(now)})
-            cached_observation = dict(prior)
+            cached_observation = dict(previous.get("observation") or {})
             cached_observation["checkpoint_due"] = False
             cached_observation["due_checkpoint_at"] = None
             return {"available": True, "observation": cached_observation,
@@ -2125,8 +2124,6 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         should_read_sources = (metric_root is not None and
             (final or not isinstance(last_observed_at, (int, float))
              or float(now) - float(last_observed_at) >= 60.0))
-        # A look that does not read the metric files this time keeps the progress last read there.
-        value = previous.get("source_progress") if metric_root is not None and not should_read_sources else None
         if should_read_sources:
             try:
                 decoded = __import__("resource_metric_sources").read_sources(metric_root, cursor=cursor)
@@ -2138,22 +2135,22 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                 if not decoded.get("sources") and previous.get("sources"):
                     warnings.append("previous-metric-source-not-currently-present")
                 value = decoded.get("progress") if isinstance(decoded.get("progress"), dict) else None
+                stamp = value.get("source_updated_at") if value else None
+                if (value and isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+                        and started is not None and float(stamp) < float(started)
+                        and float(now) - float(stamp) > PROGRESS_FRESH_SECONDS):
+                    value = None   # an old progress file left in the folder before this run began
+                if value and progress is None:
+                    progress = {"completed": value.get("reached_epoch"),
+                                "total": value.get("total_epochs"), "unit": "epoch",
+                                "updated_at": value.get("updated_at"),
+                                "age_s": (float(now) - float(value["source_updated_at"])
+                                    if isinstance(value.get("source_updated_at"), (int, float))
+                                    else None),
+                                "source_generation": value.get("source_generation"),
+                                "stream_id": value.get("source_path") or "counter"}
             except (OSError, ValueError, TypeError, RuntimeError, OverflowError, RecursionError) as exc:
                 warnings.append("metric-source-unavailable:" + str(exc))
-        stamp = value.get("source_updated_at") if value else None
-        if (value and isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
-                and started is not None and float(stamp) < float(started)
-                and float(now) - float(stamp) > PROGRESS_FRESH_SECONDS):
-            value = None   # an old progress file left in the folder before this run began
-        if value and progress is None:
-            progress = {"completed": value.get("reached_epoch"),
-                        "total": value.get("total_epochs"), "unit": "epoch",
-                        "updated_at": value.get("updated_at"),
-                        "age_s": (float(now) - float(value["source_updated_at"])
-                            if isinstance(value.get("source_updated_at"), (int, float))
-                            else None),
-                        "source_generation": value.get("source_generation"),
-                        "stream_id": value.get("source_path") or "counter"}
         last_admission_observed_at = previous.get("last_admission_observed_at")
         admission_roots = _admission_roots(run, registry, metric_root)
         should_read_admission = bool(admission_roots and (final
@@ -2409,7 +2406,6 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                       "eta_attention": eta_episode,
                       "six_hour_told": six_hour_told,
                       "progress_sample": next_progress,
-                      "source_progress": value,
                       "progress_at": (progress_tracker.get("last_sample_at")
                                       if isinstance(progress_tracker, dict) else None),
                       "admission_latest": admission_decoded.get("latest"),
