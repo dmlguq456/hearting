@@ -32,13 +32,19 @@ JUDGMENT_FIRST_OWNERS = frozenset({("autopilot-code", "debug"), ("autopilot-code
                                   ("route-frame", "default")})
 
 
+def _quick_solo_profile(capability, mode, effective, form):
+    """Edition 3's scope as every reader sees it: any quick solo route. The list above is not read here, so
+    adding a pair to it later never turns an already sealed edition-3 route into a refusal."""
+    return (effective, form) == ("quick", "solo")
+
+
 def _quick_owner_profile(capability, mode, effective, form):
-    """Edition 3's scope: the one place that says which quick owners start from the product default."""
-    return (effective, form) == ("quick", "solo") and (capability, mode) not in JUDGMENT_FIRST_OWNERS
+    """Sealing only: which quick owners a NEW route starts from the product default (edition 3)."""
+    return _quick_solo_profile(capability, mode, effective, form) and (capability, mode) not in JUDGMENT_FIRST_OWNERS
 
 
 _ONE_SHOT_PROFILE_SCOPES = {PROFILE.CODE_ONE_SHOT_PROFILE_CONTRACT: _code_one_shot_profile,
-                            PROFILE.QUICK_OWNER_PROFILE_CONTRACT: _quick_owner_profile}
+                            PROFILE.QUICK_OWNER_PROFILE_CONTRACT: _quick_solo_profile}
 
 
 def _shared_one_shot_profile_input(values):

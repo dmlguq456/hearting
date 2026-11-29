@@ -256,7 +256,9 @@ source=legacy, demand_digest=null, judgment_floor=unknown and
 reason=unannotated-existing-stage. Existing sealed routes retain their original
 bytes/hash. New ad-hoc stages provide either an explicit profile or demand inputs.
 
-The unannotated quick owner=balanced-deep and standard+ owner=deep are compatibility
+The unannotated defaults are: a quick owner whose result is itself the judgment (code debug,
+code audit, audit) and a resource-resume check keep `balanced-deep`; every other quick solo owner starts at
+`balanced` when nothing shows the work is hard; a standard+ owner is `deep`. They are compatibility
 defaults (a solo owner at `standard` or higher, which makes the work itself, defaults to the `balanced`
 its recipe declares), used only when neither an explicit profile nor an owner demand is supplied. A complete owner demand
 selects its model through the same resolver as a stage; intensity does not impose
