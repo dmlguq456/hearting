@@ -1018,6 +1018,35 @@ class RecentSessionsTest(RunnerCase):
         for sid in ("sid-A", "sid-same", "sid-blank"):
             self.assertGreater(self.watermark(sid)["cursor"], 0)
 
+    def test_sessions_of_other_projects_use_no_read_place_and_their_journal_text_is_not_supplied(self):
+        import turn_change_record
+        now = time.time()
+        other = self.iso.root / "other"
+        other.mkdir()
+        same = self.transcript("sid-same", [claude_row("user", "같은 프로젝트 세션의 결정", cwd=str(self.cwd))])
+        away = [f"sid-away{n}" for n in range(runner.MAX_TARGETS - 1)]       # the five newest, all other projects
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = st.resolve_seat("claude", str(self.cwd))
+            st.record_event(seat, "claude", "sid-same", "start", transcript=str(same), cwd=str(self.cwd), now=now - 3600)
+            for n, sid in enumerate(away):
+                path = self.transcript(sid, [claude_row("user", f"다른 프로젝트 {n}", cwd=str(other))])
+                st.record_event(seat, "claude", sid, "start", transcript=str(path), cwd=str(other), now=now - 60 * (n + 1))
+            with mock.patch.object(runner, "start_detached", return_value=0):
+                item = runner.enqueue_item(seat, "claude", "sid-A", str(self.cwd))
+            run_dir = st.state_root() / "runs" / "batch-limit"
+            run_dir.mkdir(parents=True)
+            asked = []
+            with mock.patch.object(turn_change_record, "supplementary_records",
+                                   side_effect=lambda harness, sid, cwd: asked.append(sid) or []):
+                bundle = runner.assemble(item, "batch-limit", run_dir)
+        doc = json.loads(bundle.path.read_text(encoding="utf-8"))
+        self.assertEqual([s["sid"] for s in doc["sessions"]], ["sid-same"])      # read, though five newer ones came first
+        self.assertFalse(bundle.empty)
+        self.assertEqual(sorted(s["sid"] for s in doc["skipped_sessions"] if s["reason"] == "other-project"), sorted(away))
+        self.assertEqual(sorted(asked), sorted(["sid-A", "sid-same"]))             # no journal text of a skipped session
+        self.assertEqual([self.watermark(sid) for sid in away], [None] * len(away))
+
+
 
 class HandCallCwdTest(RunnerCase):
     """A hand call runs in the Bash tool's cwd; without ``--cwd`` the session's ledger cwd comes first."""
@@ -1040,6 +1069,36 @@ class HandCallCwdTest(RunnerCase):
         given = result.stdout.split()[0].split("=", 1)[1]
         self.wait_status(given, "notified")
         self.assertEqual(self.item(given)["cwd"], str(self.cwd))
+
+
+    def test_a_pane_less_call_reads_its_own_project_and_leaves_the_shells_project_unread(self):
+        a = self.iso.root / "A"
+        a.mkdir()
+        self.transcript("sid-A", [claude_row("user", "A 프로젝트에서 한 결정", cwd=str(a))])
+        self.transcript("sid-B", [claude_row("user", "셸이 있는 프로젝트의 다른 대화", cwd=str(self.cwd))])  # not in any ledger
+        with self.iso.patched_environ():
+            seat_a = st.session_seat(st.resolve_seat("claude", str(a)), "claude", "sid-A")
+            st.record_event(seat_a, "claude", "sid-A", "start", cwd=str(a))
+        result = self.cli("enqueue", "--harness", "claude", "--session-id", "sid-A", HERDR_PANE_ID="")   # the shell sits in self.cwd
+        self.assertEqual(result.returncode, 0, result.stderr)
+        qid = result.stdout.split()[0].split("=", 1)[1]
+        self.wait_status(qid, "notified")
+        self.assertEqual(self.item(qid)["cwd"], str(a))
+        self.assertEqual([s["sid"] for s in self.saved_input()["sessions"]], ["sid-A"])
+        self.assertIsNone(self.watermark("sid-B"))                               # B's own tidy still has all of it to read
+
+    def test_a_ledger_cwd_that_is_gone_does_not_stop_the_apply_step(self):
+        gone = self.iso.root / "gone"
+        gone.mkdir()
+        self.transcript("sid-A", [claude_row("user", "지운 폴더에서 돈 세션의 결정", cwd=str(gone))])
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = st.resolve_seat("claude", str(self.cwd))
+            st.record_event(seat, "claude", "sid-A", "start", cwd=str(gone))
+        gone.rmdir()
+        qid = self.enqueue("sid-A")
+        item = self.wait_status(qid, "notified")
+        self.assertEqual(item["cwd"], str(self.cwd))                             # the process cwd, as before the PR
+        self.assertEqual([s["sid"] for s in self.saved_input()["sessions"]], ["sid-A"])
 
 
 class PeerLineRunTest(RunnerCase):

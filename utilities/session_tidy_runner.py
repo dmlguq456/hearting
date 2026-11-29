@@ -516,16 +516,14 @@ def _target_sessions(item: dict, seat) -> list:
     if not caller["transcript"]:
         located = tt.locate_transcript(caller["harness"], caller["sid"])
         caller["transcript"] = str(located) if located else ""
-    targets = [caller]
     try:
         recent = tt.select_recent_sessions(st.physical_seat(seat), cwd=item["cwd"])
     except BaseException:  # noqa: BLE001
         recent = []
-    for row in recent:
-        if (row["harness"], row["sid"]) != (caller["harness"], caller["sid"]):
-            targets.append({"harness": row["harness"], "sid": row["sid"], "role": "recent",
-                            "transcript": row.get("transcript") or "", "skip": row.get("skip", "")})
-    return targets[:MAX_TARGETS]
+    rows = [{"harness": row["harness"], "sid": row["sid"], "role": "recent", "transcript": row.get("transcript") or "",
+             "skip": row.get("skip", "")} for row in recent if (row["harness"], row["sid"]) != (caller["harness"], caller["sid"])]
+    # The read limit counts only what is read; sessions left to their own project cost no place in it.
+    return [caller] + [t for t in rows if t["skip"]][:MAX_TARGETS] + [t for t in rows if not t["skip"]][:MAX_TARGETS - 1]
 
 
 MAX_SILENT_HOPS = 16
@@ -546,12 +544,12 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
     remaining = TOTAL_CHUNK_BYTES
     targets = _target_sessions(item, seat)
     for target in targets:
-        if remaining <= 0:
-            break
         if target.get("skip"):
             # Another project's session: left unread (its watermark too) for that project's own tidy.
             skipped.append({"harness": target["harness"], "sid": target["sid"], "reason": target["skip"]})
             continue
+        if remaining <= 0:
+            break
         if not target["transcript"]:
             skipped.append({"harness": target["harness"], "sid": target["sid"], "reason": "no-record"})
             continue
@@ -589,7 +587,7 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
                 unread.append(_unread_entry(target, chunk))
             break
     from turn_change_record import supplementary_records
-    automatic_records = [row for target in targets for row in supplementary_records(
+    automatic_records = [row for target in targets if not target.get("skip") for row in supplementary_records(
         target['harness'], target['sid'], item['cwd'])]
     pending = _pending_decisions(project_key)
     conversation = "\n".join(s["text"] for s in sessions)

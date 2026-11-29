@@ -4398,15 +4398,22 @@ def write_session_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: st
                           prompt_seq=read_prompt_seq(seat) if prompt_seq is None else prompt_seq)
 
 
-def _ledger_cwd(caller: tuple[Seat, str, str], cwd: str) -> str:
-    """The caller session's own cwd from its ledger, else ``cwd``: a hand call without ``--cwd`` runs
-    in the Bash tool's cwd, which can sit in a test scratch folder, not in the session's project."""
-    seat, harness, sid = caller
-    return (session_summary(seat).get((harness, sid)) or {}).get("cwd") or cwd
+def _hand_caller(args) -> tuple[Optional[tuple[Seat, str, str]], str]:
+    """The calling session and the one cwd its seat, card and queue all use.  ``--cwd`` is kept as given;
+    without it the session's ledger cwd comes first (a hand call runs in the Bash tool's cwd, which can
+    sit in a scratch folder) when that folder still exists, else the process cwd, as before."""
+    cwd = args.cwd or os.getcwd()
+    caller = resolve_caller(args.harness, args.session_id, cwd)
+    ledger = "" if caller is None or args.cwd else (session_summary(caller[0]).get(caller[1:]) or {}).get("cwd") or ""
+    if ledger and ledger != cwd and os.path.isdir(ledger):
+        cwd = ledger
+        if caller[0].kind == "project":      # a project seat is keyed by its cwd
+            caller = resolve_caller(args.harness, args.session_id, cwd) or caller
+    return caller, cwd
 
 
-def _write_caller_card(args, cwd: str) -> tuple[Optional[tuple[Seat, str, str]], str]:
-    """Write the calling session's card; (caller, printed line), caller None when nothing was written."""
+def _write_caller_card(args) -> tuple[Optional[tuple[Seat, str, str]], str, str]:
+    """Write the calling session's card; (caller, printed line, cwd), caller None when nothing was written."""
     if args.text is not None:
         body = args.text
     elif args.file:
@@ -4414,23 +4421,21 @@ def _write_caller_card(args, cwd: str) -> tuple[Optional[tuple[Seat, str, str]],
     else:
         body = sys.stdin.read()
     if not sanitize_body(body):
-        return None, "card=none reason=empty-body"
-    caller = resolve_caller(args.harness, args.session_id, cwd)
+        return None, "card=none reason=empty-body", ""
+    caller, cwd = _hand_caller(args)
     if caller is None:
-        return None, "card=none reason=no-seat"
+        return None, "card=none reason=no-seat", cwd
     seat, harness, sid = caller
-    cwd = args.cwd or _ledger_cwd(caller, cwd)
     card = write_session_card(seat, harness, sid, body, cwd=cwd)
     advice = card_name_advice(card.get("body", "") if isinstance(card, dict) else "", cwd)
-    return caller, f"card={card_text_path(seat)} seat={seat.key}" + ("\n" + advice if advice else "")
+    return caller, f"card={card_text_path(seat)} seat={seat.key}" + ("\n" + advice if advice else ""), cwd
 
 
 def cmd_card(args) -> int:
     if is_worker():
         print("card=none reason=worker")
         return 0
-    _caller, line = _write_caller_card(args, args.cwd or os.getcwd())
-    print(line)
+    print(_write_caller_card(args)[1])
     return 0
 
 
@@ -4488,12 +4493,10 @@ def cmd_enqueue(args) -> int:
     if is_worker():
         print("enqueue=none reason=worker")
         return 0
-    cwd = args.cwd or os.getcwd()
-    caller = resolve_caller(args.harness, args.session_id, cwd)
+    caller, cwd = _hand_caller(args)
     if caller is None:
         print("enqueue=none reason=no-seat")
         return 0
-    cwd = args.cwd or _ledger_cwd(caller, cwd)
     line, _idle = _enqueue_caller(caller, cwd, no_clear=bool(args.no_clear),
                                   no_continue=bool(args.no_continue))
     print(line)
@@ -4536,15 +4539,13 @@ def cmd_tidy(args) -> int:
     if is_worker():
         print("card=none reason=worker")
         return 0
-    cwd = args.cwd or os.getcwd()
-    caller, line = _write_caller_card(args, cwd)
+    caller, line, cwd = _write_caller_card(args)
     print(line)
     if caller is None:
         # No card means no queue and no clear booking, exactly as a failed card step did.
         print("enqueue=none reason=no-card")
         return 1
     handoff = bool(args.handoff)
-    cwd = args.cwd or _ledger_cwd(caller, cwd)
     line, idle_context = _enqueue_caller(caller, cwd, no_clear=bool(args.no_clear),
                                          no_continue=bool(args.no_continue))
     print(line)
