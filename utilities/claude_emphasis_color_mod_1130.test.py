@@ -34,15 +34,16 @@ const { register } = await import(pathToFileURL(file).href)
 let handler
 register((event, selector, fn) => { handler = fn })
 const mk = (t) => (props) => ({ t, ...props })
-const walk = (node, acc) => {
-  if (Array.isArray(node)) { node.forEach((n) => walk(n, acc)); return acc }
+const walk = (node, acc, depth = 1) => {
+  if (Array.isArray(node)) { node.forEach((n) => walk(n, acc, depth)); return acc }
+  acc.count += 1; acc.depth = Math.max(acc.depth, depth)
   if (typeof node === 'string') { acc.text += node; return acc }
   if (!node || typeof node !== 'object') return acc
   if (node.engine !== undefined) { acc.engines.push({ text: node.engine, first: node.first }); return acc }
   if (node.color) acc.colors.push(node.color)
   if (node.bold) acc.bold += 1
-  if (node.t === 'Link') acc.links.push(node.href)
-  walk(node.children, acc)
+  if (node.t === 'Link') { acc.links.push(node.href); acc.maxHref = Math.max(acc.maxHref, node.href.length) }
+  walk(node.children, acc, depth + 1)
   return acc
 }
 const out = []
@@ -54,7 +55,7 @@ for (const c of JSON.parse(fs.readFileSync(casesFile, 'utf8'))) {
   const next = async (e) => { await new Promise((r) => setTimeout(r, 1)); return { engine: e.props.text, first: e.props.isFirstOfReply } }
   const e = { props: { text: c.text, isFirstOfReply: c.first !== false, isSummary: c.summary === true } }
   const res = await handler($, e, next)
-  out.push(walk(res, { engines: [], colors: [], bold: 0, links: [], text: '' }))
+  out.push(walk(res, { engines: [], colors: [], bold: 0, links: [], text: '', count: 0, depth: 0, maxHref: 0 }))
 }
 console.log(JSON.stringify(out))
 """
@@ -155,6 +156,70 @@ class BlockSplitTest(unittest.TestCase):
             self.assertGreater(r["bold"], 0)
 
 
+class ReviewFindingsTest(unittest.TestCase):
+    """Every reproduction input of the first independent review (PR 2024, head 5d681bc)."""
+
+    def whole(self, text):
+        r = run_cases([{"text": text}])[0]
+        self.assertEqual(r["engines"], [{"text": text, "first": True}], text)  # one call, the text unchanged
+        self.assertEqual(r["colors"], [], text)
+
+    def test_tables_without_a_leading_pipe_or_with_alignment_go_to_the_engine(self):
+        for text in ("Column A | Column B\n--- | ---\n**cell** | value", "A | B\n:---: | ---:\n**x** | y", "**x** | y\n-- | --"):
+            r = run_cases([{"text": text}])[0]
+            self.assertEqual(r["colors"], [], text)
+            self.assertTrue(any("|" in x["text"] for x in r["engines"]), text)
+
+    def test_list_edges_the_mod_cannot_draw_exactly_go_to_the_engine(self):
+        for text in ("**intro**\n- - -", "**intro**\n* * *", "**intro**\n_ _ _", "- - -\n- **x**", "-     **literal**", "- > **quoted**", "- ## **heading**",
+                     "- 1. **inner ordered**", "- ```\n- **x**", "-   **outer**\n  - inner", "- **outer**\n   - three", "- **outer**\n    - four",
+                     "- **a**\n  - **b**\n    - **c**\n  * **d**", "- **a**\n    - **skips**", "1. **a**\n  - **b**", "- **a**\n  - **b**\n   - **odd indent**", "  - **starts inner**", "-  **two spaces**",
+                     "1. **a**\n   - **under ordered**", "- **a**\n  1. **ordered under bullet**"):
+            self.whole(text)
+
+    def test_exact_list_shapes_stay_drawn(self):
+        for text in ("**intro**\n- 항목 **x**\n- 둘", "- **a**\n  - **b**\n    - **c**\n- **d**", "1. **a**\n2. **b**", "**intro**\n1. **a**\n2. **b**"):
+            r = run_cases([{"text": text}])[0]
+            self.assertEqual(r["engines"], [], text)
+            self.assertIn(DARK, r["colors"], text)
+
+    def test_text_that_needs_its_surroundings_is_never_split(self):
+        for text in ("    first\n\n\n    last\n\nafter code\n\n**end**", "\tcode\n\n\n\tmore\n\n**end**", "para\n\n    - looks like code\n\n**end**",
+                     "[ref]:/wheel\n\n**separate**\n\nRead [ref].", "[ref]:\n  /url\n  \"title\"\n\n**x**\n\nRead [ref].", "[^1]: note\n\n**x**\n\nsee[^1]",
+                     "<!--\n\n**comment**\n\n-->", "<div>\n\n**x**\n\n</div>", "**x**\n\n<https://example.com>", "**x**\n\nuse <br> here"):
+            self.whole(text)
+        for text in ("`List<String>` and **굵게**", "```\n    indented code\n```\n\n**굵게**", "- **a**\n  - **b**\n    - **c**"):
+            r = run_cases([{"text": text}])[0]
+            self.assertIn(DARK, r["colors"], text)
+
+    def test_oversize_answers_are_not_drawn_and_what_is_drawn_stays_far_inside_the_limits(self):
+        words = "word " * 20001
+        for text in ("**start** " + words + "END_MARKER", "\n".join("- **item**" for _ in range(2500)), "\n".join("- **item**" for _ in range(501)),
+                     "**x** " + " ".join("`c`" for _ in range(801)), "\n\n".join("**p** x" for _ in range(501)),
+                     "**red** [label](https://example.com/" + "a" * 2040 + ")"):
+            r = run_cases([{"text": text}])[0]
+            self.assertEqual(r["colors"], [], text[:30])
+            self.assertEqual(sum(len(x["text"]) for x in r["engines"]) > 0, True)
+            self.assertEqual(r["count"] <= 3, True, "an engine hand-over is a few elements")
+        for text in ("\n".join("- **x** `c` [l](https://e.com/%d)" % i for i in range(150)), " ".join("**s%d**" % i for i in range(399)),
+                     "**red** [label](https://example.com/" + "a" * 1960 + ")", "\n\n".join("**p%d** x" % i for i in range(399)),
+                     "\n".join("- **i%d**" % i for i in range(399))):
+            r = run_cases([{"text": text}])[0]
+            self.assertIn(DARK, r["colors"], text[:30])
+            self.assertLess(r["count"], 20000 // 2, "far under the 20,000-element limit")
+            self.assertLessEqual(r["depth"], 32)
+            self.assertLess(r["maxHref"], 2048)
+            self.assertLess(len(text), 100000 // 4)
+
+    def test_links_with_entities_or_escapes_and_codes_with_line_breaks_go_to_the_engine(self):
+        for text in ("**red** with [A &amp; B](https://example.com/?x=1&amp;y=2)", "**red** [a](https://example.com/\\#x)", "**red** [a\\#](https://example.com/)",
+                     "**red** with `two\nwords`", "A**😀**B", "**😀** x", "x **a**😀"):
+            r = run_cases([{"text": text}])[0]
+            self.assertEqual(r["colors"], [], text)
+        r = run_cases([{"text": "**red** [A & B](https://example.com/?x=1&y=2)"}])[0]
+        self.assertIn(DARK, r["colors"])
+
+
 class WindowLoadTest(unittest.TestCase):
     def setUp(self):
         self.cache = tempfile.TemporaryDirectory(prefix="emph-cache-")
@@ -197,6 +262,87 @@ class WindowLoadTest(unittest.TestCase):
         with mock.patch.dict(entry.os.environ, {"XDG_CACHE_HOME": "/proc/none"}):
             self.assertEqual(entry.native_environment("claude", {}), {}, "a cache that cannot be written leaves the window without the mod")
 
+    def test_a_damaged_or_missing_copy_is_prepared_again_and_never_loaded_as_it_is(self):
+        mod = self.staged(entry.native_environment("claude", {}))
+        for damage in (lambda: (mod / "hooks/register.js").write_text("export function register("), lambda: (mod / "hooks/register.js").unlink(),
+                       lambda: (mod / "hooks/hooks.json").write_text("{}"), lambda: (mod / ".claude-plugin/plugin.json").unlink()):
+            damage()
+            again = self.staged(entry.native_environment("claude", {}))
+            self.assertEqual(again, mod)
+            for name in entry.MOD_FILES:
+                self.assertEqual((mod / name).read_bytes(), (MOD / name).read_bytes(), name)
+            (mod / "tsconfig.json").write_text("{}")  # what Claude itself adds is not a damage
+            self.assertEqual(sorted(p.name for p in mod.parent.iterdir()), [mod.name])
+        with mock.patch.object(entry.shutil, "rmtree", lambda *a, **k: None), mock.patch.object(entry.os, "rename", side_effect=OSError):
+            (mod / "hooks/register.js").write_text("x")
+            self.assertEqual(entry.native_environment("claude", {}), {}, "a copy that cannot be repaired leaves the window without the mod")
+
+    def test_a_failed_copy_leaves_nothing_and_a_colon_in_the_cache_path_leaves_the_mod_out(self):
+        writes = []
+        real = Path.write_bytes
+        def failing(path, data):
+            writes.append(path)
+            if len(writes) == 3:
+                raise OSError(28, "No space left on device")
+            return real(path, data)
+        with mock.patch.object(Path, "write_bytes", failing):
+            self.assertEqual(entry.native_environment("claude", {}), {})
+        root = Path(entry.environment_inheritance.window_mod_root(entry.os.environ))
+        self.assertEqual(sorted(p.name for p in root.iterdir()), [], "its own .stage-* is taken back")
+        with tempfile.TemporaryDirectory(prefix="emph:cache-") as td, mock.patch.dict(entry.os.environ, {"XDG_CACHE_HOME": td}):
+            self.assertEqual(entry.native_environment("claude", {"CLAUDE_CODE_PLUGIN_DIRS": "/mine"}), {"CLAUDE_CODE_PLUGIN_DIRS": "/mine"})
+            self.assertEqual(list(Path(td).iterdir()), [])
+
+    def test_every_non_window_start_drops_only_the_folder_the_window_added(self):
+        mod = self.staged(entry.native_environment("claude", {}))
+        team = "/opt/team/session-shell/mods/emphasis-color-team-tools"
+        value = f"{team}:{mod}:/home/u/plugins"
+        window = {"CLAUDE_CODE_PLUGIN_DIRS": value, "XDG_CACHE_HOME": self.cache.name}
+        for env_extra, args in (({}, ["-p", "x"]), ({"HEARTING_SHELL_SOCKET": "/x"}, []), ({}, ["--output-format", "json"])):
+            with mock.patch.object(entry.os, "execvpe", side_effect=SystemExit(0)) as run, mock.patch.dict(entry.os.environ, {**window, **env_extra}):
+                with self.assertRaises(SystemExit):
+                    entry.main(["claude", "/bin/true", *args])
+            self.assertEqual(run.call_args.args[2]["CLAUDE_CODE_PLUGIN_DIRS"], f"{team}:/home/u/plugins", args)
+        # the fallback start (display could not start) is the same `original()`
+        fake_tty = mock.patch.object(entry.sys.stdin, "isatty", return_value=True, create=True), mock.patch.object(entry.sys.stdout, "isatty", return_value=True, create=True)
+        sys.path.insert(0, str(ROOT / "utilities/session-shell"))
+        import pty_owner
+        with fake_tty[0], fake_tty[1], mock.patch.dict(entry.os.environ, window), mock.patch.object(entry.session_shell, "policy", return_value=(True, "enabled")), \
+                mock.patch.object(entry.shutil, "which", return_value="/bin/node"), mock.patch.object(entry.os, "get_terminal_size", return_value=os.terminal_size((100, 30))), \
+                mock.patch.object(pty_owner, "run", side_effect=pty_owner.BeforeStartError("x")), mock.patch.object(entry.os, "execvpe", side_effect=SystemExit(0)) as run:
+            with self.assertRaises(SystemExit):
+                entry.main(["claude", "/bin/true"])
+        self.assertEqual(run.call_args.args[2]["CLAUDE_CODE_PLUGIN_DIRS"], f"{team}:/home/u/plugins")
+        # only the exact folder: a look-alike of the user's, another cache root, another hash length stay
+        other = {"XDG_CACHE_HOME": self.cache.name}
+        for keep in (team, "/elsewhere/hearting/session-shell/mods/emphasis-color-" + "a" * 16, f"{mod}x", f"{mod.parent}/emphasis-color-{'b' * 15}", f"{mod}/sub", "a::b"):
+            env = {**other, "CLAUDE_CODE_PLUGIN_DIRS": keep}
+            self.assertEqual(environment_inheritance.without_window_mod(env)["CLAUDE_CODE_PLUGIN_DIRS"], keep, keep)
+        self.assertNotIn("CLAUDE_CODE_PLUGIN_DIRS", environment_inheritance.without_window_mod({**other, "CLAUDE_CODE_PLUGIN_DIRS": str(mod)}))
+        self.assertEqual(environment_inheritance.without_window_mod({**other, "CLAUDE_CODE_PLUGIN_DIRS": f"a:{mod}:b:c"})["CLAUDE_CODE_PLUGIN_DIRS"], "a:b:c")
+
+    def test_the_started_native_gets_the_folder_and_the_display_process_does_not(self):
+        sys.path.insert(0, str(ROOT / "utilities/session-shell"))
+        import pty_owner
+        user = "/opt/team/session-shell/mods/emphasis-color-team-tools"
+        seen = {}
+        def fake_run(harness, original, wrapped, node, host, environment, directory, native=None):
+            seen.update(environment=environment, native=native)
+            return 0
+        window = {"CLAUDE_CODE_PLUGIN_DIRS": user, "XDG_CACHE_HOME": self.cache.name}
+        with mock.patch.dict(entry.os.environ, window), mock.patch.object(entry.sys.stdin, "isatty", return_value=True, create=True), \
+                mock.patch.object(entry.sys.stdout, "isatty", return_value=True, create=True), mock.patch.object(entry.session_shell, "policy", return_value=(True, "enabled")), \
+                mock.patch.object(entry.shutil, "which", return_value="/bin/node"), mock.patch.object(entry.os, "get_terminal_size", return_value=os.terminal_size((100, 30))), \
+                mock.patch.object(pty_owner, "run", fake_run), mock.patch.dict(entry.os.environ, {"HEARTING_SHELL_SOCKET": ""}):
+            entry.os.environ.pop("HEARTING_SHELL_SOCKET")
+            entry.main(["claude", "/bin/true"])
+        mod = self.staged({"CLAUDE_CODE_PLUGIN_DIRS": seen["native"]["CLAUDE_CODE_PLUGIN_DIRS"]})
+        self.assertEqual(seen["native"], {"CLAUDE_CODE_PLUGIN_DIRS": f"{user}:{mod}"})
+        self.assertEqual(seen["environment"]["CLAUDE_CODE_PLUGIN_DIRS"], user)
+        source = (ROOT / "utilities/session-shell/pty_owner.py").read_text()
+        started = source.split("if mode==b'S':", 1)[1].split("command=wrapped", 1)[0]
+        self.assertIn("env.update(native_environment or {})", started)
+
     def test_no_worker_path_reaches_the_mod(self):
         # A headless/print start, a start without a terminal, and a start inside a window never call it.
         for args in (["-p", "x"], ["--print", "x"], ["--output-format", "json"], ["plugin", "list"]):
@@ -218,17 +364,12 @@ class WindowLoadTest(unittest.TestCase):
 
     def test_a_registered_worker_started_from_a_window_does_not_inherit_the_mod(self):
         staged = self.staged(entry.native_environment("claude", {"CLAUDE_CODE_PLUGIN_DIRS": "/home/u/plugins"}))
-        window = {"CLAUDE_CODE_PLUGIN_DIRS": f"/home/u/plugins:{staged}:/opt/other", "KEEP": "1"}
+        window = {"CLAUDE_CODE_PLUGIN_DIRS": f"/home/u/plugins:{staged}:/opt/other", "KEEP": "1", "XDG_CACHE_HOME": self.cache.name}
         child = environment_inheritance.inherited_environment(window)
         self.assertEqual(child["CLAUDE_CODE_PLUGIN_DIRS"], "/home/u/plugins:/opt/other")
-        self.assertEqual(environment_inheritance.inherited_environment({"CLAUDE_CODE_PLUGIN_DIRS": str(staged)}), {})
+        self.assertEqual(environment_inheritance.inherited_environment({"CLAUDE_CODE_PLUGIN_DIRS": str(staged), "XDG_CACHE_HOME": self.cache.name}), {"XDG_CACHE_HOME": self.cache.name})
         self.assertEqual(environment_inheritance.inherited_environment({"KEEP": "1"}), {"KEEP": "1"})
         self.assertEqual(window["CLAUDE_CODE_PLUGIN_DIRS"], f"/home/u/plugins:{staged}:/opt/other")
-
-    def test_the_pty_owner_hands_the_value_to_the_started_native_only(self):
-        source = (ROOT / "utilities/session-shell/pty_owner.py").read_text()
-        started = source.split("if mode==b'S':", 1)[1].split("command=wrapped", 1)[0]
-        self.assertIn("CLAUDE_CODE_PLUGIN_DIRS", started)
 
 
 if __name__ == "__main__":

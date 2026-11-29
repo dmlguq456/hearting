@@ -5,11 +5,30 @@
 // Any failure falls back to the engine's own drawing, without a notice.
 const RED = { dark: '#F38BA8', light: '#B4233C' }
 const LINK = { dark: 'blueBright', light: 'blue' }
-const ITEM = /^( *)([-*+]|\d{1,9}[.)]) +(\S.*)$/
+// Limits kept far under the official ones (text 100,000 chars, 20,000 elements, Link href 2,048): above them the engine draws.
+const LIMIT = { chars: 20000, marks: 800, items: 500, blocks: 500, url: 2000 }
+const ITEM = /^( *)([-*+]|\d{1,9}[.)]) (\S.*)$/
+const LISTISH = /^ *([-*+]|\d{1,9}[.)])( |$)/
+const BLOCKISH = /^([>#]|[-*+]( |$)|\d{1,9}[.)]( |$)|(`{3,}|~{3,})|([-*_] *){3,}$)/
 const FENCE = /^ {0,3}(`{3,}|~{3,})/
-const isList = (l) => ITEM.test(l)
+const isList = (l) => LISTISH.test(l)
 // A list item at any indent that has the marker kind (bullet character, or ordered delimiter) of line `l`.
-const sameKind = (block, l) => block.some((x) => { const m = ITEM.exec(x); return m && m[2].slice(-1) === ITEM.exec(l)[2].slice(-1) })
+const sameKind = (block, l) => block.some((x) => { const m = LISTISH.exec(x); return m && m[1].slice(-1) === LISTISH.exec(l)[1].slice(-1) })
+
+const many = (text, re) => (text.match(re) || []).length
+const tooBig = (t) => t.length > LIMIT.chars || many(t, /\*\*|`|\[/g) > LIMIT.marks || many(t, /^ *([-*+]|\d{1,9}[.)]) /gm) > LIMIT.items || many(t, /\n\s*\n/g) > LIMIT.blocks
+// Text whose meaning depends on its surroundings (indented code, reference definitions, HTML) is never split.
+function needsContext(text) {
+  let fence = null; let prev = ''
+  for (const l of text.split('\n')) {
+    const f = FENCE.exec(l)
+    if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length) fence = null; continue }
+    if (f) { fence = f[1]; continue }
+    if ((/^( {4}|\t)/.test(l) && !(LISTISH.test(l) && /\S/.test(prev))) || /^ {0,3}\[[^\]]*\]:/.test(l) || /<[A-Za-z/!?]/.test(l.replace(/`[^`]*`/g, ''))) return true
+    prev = l
+  }
+  return false
+}
 
 function blocks(text) {
   const out = []; let cur = []; let fence = null
@@ -36,13 +55,14 @@ function blocks(text) {
 // Inline text -> parts, or null for anything the mod does not draw exactly like the engine.
 function inline(src, inStrong) {
   const parts = []; let plain = ''; let i = 0
+  if (!inStrong && /[\ud800-\udfff]\*|\*[\ud800-\udfff]/.test(src)) return null // a symbol beside a star: the engine's flanking may differ
   const flush = () => { if (plain) { parts.push({ t: plain }); plain = '' } }
   const bad = (s) => /[*~<\\]|!\[|\[|\]|:\/\/|&#?\w+;|(^|\W)_|_(\W|$)/.test(s) || / {2}$/.test(s)
   while (i < src.length) {
     const c = src[i]
     if (c === '`') {
       const j = src.indexOf('`', i + 1); const t = src.slice(i + 1, j)
-      if (j < 0 || !t || t.includes('`') || /^ | $/.test(t) || src[j + 1] === '`' || src[i - 1] === '`') return null
+      if (j < 0 || !t || t.includes('`') || /^ | $|\n/.test(t) || src[j + 1] === '`' || src[i - 1] === '`') return null
       flush(); parts.push({ code: t }); i = j + 1; continue
     }
     if ((c === '*' || c === '[') && inStrong) return null
@@ -62,7 +82,7 @@ function inline(src, inStrong) {
     }
     if (c === '[') {
       const m = /^\[([^\][*`_<\\]+)\]\((https?:\/\/[^\s()<>]+)\)/.exec(src.slice(i))
-      if (!m) return null
+      if (!m || /&#?\w+;|\\/.test(m[1] + m[2]) || m[2].length > LIMIT.url) return null
       flush(); parts.push({ link: m[2], t: m[1] }); i += m[0].length; continue
     }
     let j = i; while (j < src.length && !'`*['.includes(src[j])) j += 1
@@ -75,24 +95,25 @@ function inline(src, inStrong) {
 // A block -> {head?, para?, list?} (inline parts already parsed) when the whole thing is a shape the
 // mod knows exactly; else null. Order: an optional heading, then paragraph lines, then a list.
 function parse(lines) {
+  if (lines.some((l) => l.includes('|'))) return null // any pipe: a table may hide here
   let k = 0; const r = {}
   if (/^#{1,6} +\S/.test(lines[0])) { r.head = lines[0]; k = 1 }
   const para = []
-  while (k < lines.length && !isList(lines[k])) {
-    if (/^(\s|[|>#<])|^([-*_] *){3,}$|^[-=]+ *$|^([*+]|\d{1,9}[.)])$|^\[.*\]:|\t|\\$| {2}$|^ {0,3}(`{3,}|~{3,})/.test(lines[k])) return null
+  while (k < lines.length && !LISTISH.test(lines[k])) {
+    if (/^(\s|[>#<])|^([-*_] *){3,}$|^[-=]+ *$|^\[.*\]:|\t|\\$| {2}$|^ {0,3}(`{3,}|~{3,})/.test(lines[k])) return null
     para.push(lines[k]); k += 1
   }
   if (para.length && !(r.para = inline(para.join('\n')))) return null
   if (k < lines.length) {
-    const items = []; const first = ITEM.exec(lines[k]); let top = null
+    const items = []; const st = []; const first = ITEM.exec(lines[k])
     // A list may interrupt a paragraph only as a bullet list or an ordered list starting at 1.
-    if (para.length && !(first[2].length === 1 || /^1[.)]$/.test(first[2]))) return null
+    if (!first || (para.length && !(first[2].length === 1 || /^1[.)]$/.test(first[2])))) return null
     for (; k < lines.length; k += 1) {
-      const m = ITEM.exec(lines[k]); if (!m || /^\[[ xX]\]/.test(m[3])) return null
-      const depth = m[1].length / 2; const bullet = m[2].length === 1; const parts = inline(m[3])
-      const last = items[items.length - 1]
-      if (!parts || m[1].length % 2 || depth > (last ? last.depth + 1 : 0)) return null
-      if (depth === 0) { if (top && top !== m[2].slice(-1)) return null; top = m[2].slice(-1) } else if (!bullet || !items.some((x) => x.depth === depth - 1 && x.bullet)) return null
+      const m = ITEM.exec(lines[k]); if (!m || BLOCKISH.test(m[3]) || /^\[[ xX]\]/.test(m[3])) return null
+      const depth = m[1].length / 2; const bullet = m[2].length === 1; const kind = m[2].slice(-1); const parts = inline(m[3])
+      // An inner item sits exactly under its bullet parent's content column (two columns in); a sibling keeps the marker.
+      if (!parts || m[1].length % 2 || depth > st.length || (depth > 0 && !bullet) || (depth === st.length ? depth > 0 && !st[depth - 1].bullet : st[depth].kind !== kind)) return null
+      st.length = depth; st[depth] = { bullet, kind }
       items.push({ depth, bullet, num: parseInt(m[2], 10), parts })
     }
     if (items.filter((x) => !x.bullet).length > 9) return null
@@ -106,7 +127,7 @@ export function register(on) {
     const text = e.props && e.props.text
     try {
       // Summary rows, text without strong, and continuation messages keep the engine's drawing.
-      if (e.props.isSummary || !e.props.isFirstOfReply || typeof text !== 'string' || !text.includes('**') || /^ {0,3}\[[^\]]+\]:\s/m.test(text)) return next(e)
+      if (e.props.isSummary || !e.props.isFirstOfReply || typeof text !== 'string' || !text.includes('**') || tooBig(text) || needsContext(text)) return next(e)
       const bs = blocks(text).map((lines) => ({ lines, p: lines.join('\n').includes('**') ? parse(lines) : null }))
       if (!bs.some((b) => b.p)) return next(e)
       const th = ((await $.config.list()).find((r) => r.key === 'theme') || {}).value

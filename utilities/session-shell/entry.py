@@ -19,6 +19,7 @@ try:
 except OSError:
     _CODE_ROOT_FD = None
 sys.path.insert(0, str(ROOT / "utilities"))
+import environment_inheritance
 import session_shell
 
 
@@ -60,29 +61,37 @@ MOD_FILES = (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.j
 
 
 def window_mod():
-    """The red-emphasis mod folder this release ships, as a content-keyed copy under the cache.
+    """The red-emphasis mod folder this release ships, as a verified content-keyed copy under the cache.
 
     Claude writes type files into every plugin folder it loads, so the window never
-    loads the release's own folder. Any failure leaves the window without the mod.
+    loads the release's own folder. A copy that differs from the release's files is
+    prepared again; any failure leaves the window without the mod.
     """
     import hashlib
     source = ROOT / "adapters" / "claude" / "mods" / "emphasis-color"
     try:
         payload = {name: (source / name).read_bytes() for name in MOD_FILES}
         key = hashlib.sha256(b"\0".join(payload[name] for name in MOD_FILES)).hexdigest()[:16]
-        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-        target = cache / "hearting" / "session-shell" / "mods" / f"emphasis-color-{key}"
-        if not (target / MOD_FILES[0]).is_file():
+        target = Path(environment_inheritance.window_mod_root(os.environ)) / f"emphasis-color-{key}"
+        def intact():
+            try:
+                return all((target / name).read_bytes() == data for name, data in payload.items())
+            except OSError:
+                return False
+        if ":" not in str(target) and not intact():
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=target.parent))
-            for name, data in payload.items():
-                (stage / name).parent.mkdir(parents=True, exist_ok=True)
-                (stage / name).write_bytes(data)
             try:
+                for name, data in payload.items():
+                    (stage / name).parent.mkdir(parents=True, exist_ok=True)
+                    (stage / name).write_bytes(data)
+                shutil.rmtree(target, ignore_errors=True)  # only reached when the copy is missing or damaged
                 os.rename(stage, target)  # a window that staged it first wins
             except OSError:
+                pass
+            finally:
                 shutil.rmtree(stage, ignore_errors=True)
-        return target if (target / MOD_FILES[0]).is_file() else None
+        return target if ":" not in str(target) and intact() else None
     except (OSError, KeyError):
         return None
 
@@ -141,7 +150,7 @@ def main(argv=None):
     harness, executable, *native_args = args
     command = [executable, *native_args]
     def original():
-        os.execvpe(executable, command, os.environ)
+        os.execvpe(executable, command, environment_inheritance.without_window_mod(os.environ))
     if (os.environ.get("HEARTING_SHELL_SOCKET") or not sys.stdin.isatty() or not sys.stdout.isatty()
             or not session_shell.policy()[0] or not interactive(harness, native_args)):
         original()
@@ -171,9 +180,12 @@ def main(argv=None):
                    HEARTING_SHELL_TOKEN=os.urandom(32).hex(),
                    HEARTING_SHELL_PYTHON=sys.executable,
                    HEARTING_SHELL_LAYOUT=json.dumps(session_shell.display_policy(), separators=(",", ":")))
+        # The started native gets the mod folder; the display process and anything else does not.
+        native = {key: env[key] for key in ("CLAUDE_CODE_PLUGIN_DIRS",) if harness == "claude" and key in env}
+        env = environment_inheritance.without_window_mod(env)
         try:
             return pty_owner.run(harness, command, wrapped_command(harness, command), node,
-                                 Path(__file__).with_name("host.cjs"), env, directory)
+                                 Path(__file__).with_name("host.cjs"), env, directory, native)
         except pty_owner.BeforeStartError:
             original()
 

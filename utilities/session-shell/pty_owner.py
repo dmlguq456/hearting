@@ -69,7 +69,7 @@ def channels():
                            control=control[0],display_control=control[1],succ=succession[0],succ_host=succession[1])
 
 
-def run(harness,original,wrapped,node,host_path,environment,directory):
+def run(harness,original,wrapped,node,host_path,environment,directory,native_environment=None):
     """The display borrows the master; this owner relays only after it exits.
 
     A display generation can be replaced by a newer one while the native keeps
@@ -111,8 +111,9 @@ def run(harness,original,wrapped,node,host_path,environment,directory):
                            HEARTING_SHELL_TOKEN=environment['HEARTING_SHELL_TOKEN'])
                 # Only the started shell's native child gets the panel-side
                 # native settings; a fallback start keeps the user's own.
-                for key in ('OPENCODE_CLI_CONFIG_CONTENT','CLAUDE_CODE_PLUGIN_DIRS'):
-                    if key in environment:env[key]=environment[key]
+                if 'OPENCODE_CLI_CONFIG_CONTENT' in environment:
+                    env['OPENCODE_CLI_CONFIG_CONTENT']=environment['OPENCODE_CLI_CONFIG_CONTENT']
+                env.update(native_environment or {})
             command=wrapped if mode==b'S' else original
             os.execvpe(command[0],command,env)
         except BaseException as exc:
