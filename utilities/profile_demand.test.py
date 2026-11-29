@@ -855,17 +855,17 @@ QUICK_OWNER_ROWS = (
     ("autopilot-lab", "setup", "balanced"),
     ("autopilot-lab", "eval", "balanced"),
     ("autopilot-refine", "default", "balanced"),
-    ("autopilot-research", "academic", "balanced"),
-    ("autopilot-research", "market", "balanced"),
-    ("autopilot-research", "technology", "balanced"),
+    ("autopilot-research", "academic", "balanced-deep"),
+    ("autopilot-research", "market", "balanced-deep"),
+    ("autopilot-research", "technology", "balanced-deep"),
     ("autopilot-ship", "default", "balanced"),
     ("autopilot-ship", "package", "balanced"),
-    ("autopilot-spec", "api", "balanced"),
-    ("autopilot-spec", "app", "balanced"),
-    ("autopilot-spec", "cli", "balanced"),
-    ("autopilot-spec", "library", "balanced"),
-    ("autopilot-spec", "research", "balanced"),
-    ("autopilot-spec", "update", "balanced"),
+    ("autopilot-spec", "api", "balanced-deep"),
+    ("autopilot-spec", "app", "balanced-deep"),
+    ("autopilot-spec", "cli", "balanced-deep"),
+    ("autopilot-spec", "library", "balanced-deep"),
+    ("autopilot-spec", "research", "balanced-deep"),
+    ("autopilot-spec", "update", "balanced-deep"),
     ("analyze-project", "code", "balanced"),
     ("analyze-project", "doc", "balanced"),
     ("analyze-project", "paper", "balanced"),
@@ -993,12 +993,17 @@ class QuickOwnerDefaultByRecipe(unittest.TestCase):
     def test_a_later_judgment_list_never_refuses_a_route_already_open_under_edition_three(self):
         # The judgment-first list is read only when a NEW route is sealed. Verify, a continuation and a retry
         # read edition 3 as "quick solo", so a pair added to the list after install cannot make them refuse.
-        academic, market = ("autopilot-research", "academic"), ("autopilot-research", "market")
-        opened = {pair: [self.compose(*pair), self.compose(*pair, profile_demands={"__owner__": EASY})]
-                  for pair in (academic, market)}
+        # v4.84.3/4 sealed every research and spec quick route at `balanced`; they stay open under today's list.
+        pairs = [(c, m) for c, m, default in QUICK_OWNER_ROWS
+                 if c in ("autopilot-research", "autopilot-spec")] + [("autopilot-apply", "default")]
+        with mock.patch.object(NODES, "JUDGMENT_FIRST_OWNERS", frozenset()):  # the list as v4.84.3/4 held it
+            opened = {pair: [self.compose(*pair), self.compose(*pair, profile_demands={"__owner__": EASY})]
+                      for pair in pairs}
         for pair, routes in opened.items():
             self.assertEqual([r["profile_selection_contract_version"] for r in routes], [3, 3], pair)
-        grown = NODES.JUDGMENT_FIRST_OWNERS | {academic}
+            self.assertEqual(routes[0]["owner_model_profile"], "balanced", pair)
+        academic = ("autopilot-research", "academic")
+        grown = NODES.JUDGMENT_FIRST_OWNERS | {("autopilot-apply", "default")}
         with mock.patch.object(NODES, "JUDGMENT_FIRST_OWNERS", grown):
             for pair, routes in opened.items():
                 for route in routes:
@@ -1010,9 +1015,10 @@ class QuickOwnerDefaultByRecipe(unittest.TestCase):
                         self.assertEqual(continuation["profile_selection_contract_version"], 3)
                         R.verify_route(continuation, ROOT)
             # a route sealed NOW on a listed pair is a judgment owner: edition 1, the recipe's grade
-            fresh = self.compose(*academic)
-            self.assertEqual((fresh["profile_selection_contract_version"], fresh["owner_model_profile"]),
-                             (1, "balanced-deep"))
+            for pair in (academic, ("autopilot-apply", "default")):
+                fresh = self.compose(*pair)
+                self.assertEqual((fresh["profile_selection_contract_version"], fresh["owner_model_profile"]),
+                                 (1, "balanced-deep"), pair)
         debug = self.compose("autopilot-code", "debug")
         self.assertEqual((debug["profile_selection_contract_version"], debug["owner_model_profile"]),
                          (1, "balanced-deep"))

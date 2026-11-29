@@ -26,10 +26,13 @@ def _code_one_shot_profile(capability, mode, effective, form):
     return (capability, mode, effective, form) == ("autopilot-code", "dev", "quick", "solo")
 
 
-# A quick owner whose own artifact IS the judgment (a verdict, a root cause) keeps the recipe's
-# `balanced-deep` when nothing says the work is easy; every other quick solo owner starts at `balanced`.
+# A quick owner whose own artifact IS the judgment (a verdict, a root cause) or the researched/designed
+# survey and spec itself keeps the recipe's `balanced-deep` when nothing says the work is easy; every other
+# quick solo owner starts at `balanced`.
 JUDGMENT_FIRST_OWNERS = frozenset({("autopilot-code", "debug"), ("autopilot-code", "audit"), ("audit", "default"),
-                                  ("route-frame", "default")})
+                                  ("route-frame", "default"),
+                                  *(("autopilot-research", m) for m in ("academic", "market", "technology")),
+                                  *(("autopilot-spec", m) for m in ("api", "app", "cli", "library", "research", "update"))})
 
 
 def _quick_solo_profile(capability, mode, effective, form):
