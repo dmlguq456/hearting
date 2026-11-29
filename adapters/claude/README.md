@@ -257,6 +257,15 @@ terminals. Updates preserve existing choices and older absent policies. Use
 `hearting session shell disable` to restore native launch behavior, or
 `hearting session shell enable` to enable it again. Existing sessions keep running.
 
+In the shell's Claude window, `**strong**` spans in answers are red (`#F38BA8` on a dark
+theme, `#B4233C` on a `light*` theme; `auto` takes the dark red) for paragraphs, flat or
+inner lists and a heading with text under it. Tables, quotes, code and any block with a
+form the mod does not know stay bold only, as does a window that was already open
+(reopen it). The window loads the mod through `CLAUDE_CODE_PLUGIN_DIRS` (a copy under
+`$XDG_CACHE_HOME/hearting/session-shell/mods/`); no Claude setting is written, and a
+Claude outside the shell and registered workers are unchanged. Only link text changes
+hue. Codex already draws strong red; OpenCode is out of scope.
+
 ## Left arrow stays in the conversation
 
 Claude Code's `←` on an empty prompt sends the conversation to a background

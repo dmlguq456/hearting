@@ -111,8 +111,8 @@ def run(harness,original,wrapped,node,host_path,environment,directory):
                            HEARTING_SHELL_TOKEN=environment['HEARTING_SHELL_TOKEN'])
                 # Only the started shell's native child gets the panel-side
                 # native settings; a fallback start keeps the user's own.
-                if 'OPENCODE_CLI_CONFIG_CONTENT' in environment:
-                    env['OPENCODE_CLI_CONFIG_CONTENT']=environment['OPENCODE_CLI_CONFIG_CONTENT']
+                for key in ('OPENCODE_CLI_CONFIG_CONTENT','CLAUDE_CODE_PLUGIN_DIRS'):
+                    if key in environment:env[key]=environment[key]
             command=wrapped if mode==b'S' else original
             os.execvpe(command[0],command,env)
         except BaseException as exc:

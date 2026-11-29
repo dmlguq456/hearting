@@ -29,8 +29,7 @@ class NativeSidebarTest(unittest.TestCase):
         self.assertEqual(self.content(merged), {"session": {"thinking": "show", "sidebar": "hide"}, "mouse": False})
 
     def test_an_explicit_choice_other_harnesses_and_unreadable_content_are_left_alone(self):
-        for harness in ("claude", "codex"):
-            self.assertEqual(entry.native_environment(harness, {}), {})
+        self.assertEqual(entry.native_environment("codex", {}), {})
         for raw in ('{"session":{"sidebar":"auto"}}', "not json", "[]", '{"session":"odd"}'):
             environment = {"OPENCODE_CLI_CONFIG_CONTENT": raw}
             self.assertIs(entry.native_environment("opencode", environment), environment)

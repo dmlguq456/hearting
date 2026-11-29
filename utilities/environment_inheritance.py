@@ -19,9 +19,17 @@ import os
 from collections.abc import Mapping
 
 NOT_INHERITED_PREFIXES = ("AGENT_DISPATCH_BROKER_", "HEARTING_SHELL_")
+# The Claude window's red-emphasis mod (`CLAUDE_CODE_PLUGIN_DIRS`, set by session-shell/entry.py) stays with that window.
+WINDOW_MOD = "/session-shell/mods/emphasis-color-"
 
 
 def inherited_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """A new dict of `environ` (default `os.environ`) without `NOT_INHERITED_PREFIXES`."""
     environ = os.environ if environ is None else environ
-    return {key: value for key, value in environ.items() if not key.startswith(NOT_INHERITED_PREFIXES)}
+    env = {key: value for key, value in environ.items() if not key.startswith(NOT_INHERITED_PREFIXES)}
+    kept = [d for d in env.get("CLAUDE_CODE_PLUGIN_DIRS", "").split(":") if d and WINDOW_MOD not in d]
+    if "CLAUDE_CODE_PLUGIN_DIRS" in env:
+        env["CLAUDE_CODE_PLUGIN_DIRS"] = ":".join(kept)
+        if not kept:
+            del env["CLAUDE_CODE_PLUGIN_DIRS"]
+    return env

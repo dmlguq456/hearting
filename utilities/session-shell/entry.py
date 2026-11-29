@@ -56,12 +56,53 @@ def wrapped_command(harness, command):
     return list(command)
 
 
+MOD_FILES = (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.js")
+
+
+def window_mod():
+    """The red-emphasis mod folder this release ships, as a content-keyed copy under the cache.
+
+    Claude writes type files into every plugin folder it loads, so the window never
+    loads the release's own folder. Any failure leaves the window without the mod.
+    """
+    import hashlib
+    source = ROOT / "adapters" / "claude" / "mods" / "emphasis-color"
+    try:
+        payload = {name: (source / name).read_bytes() for name in MOD_FILES}
+        key = hashlib.sha256(b"\0".join(payload[name] for name in MOD_FILES)).hexdigest()[:16]
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        target = cache / "hearting" / "session-shell" / "mods" / f"emphasis-color-{key}"
+        if not (target / MOD_FILES[0]).is_file():
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=target.parent))
+            for name, data in payload.items():
+                (stage / name).parent.mkdir(parents=True, exist_ok=True)
+                (stage / name).write_bytes(data)
+            try:
+                os.rename(stage, target)  # a window that staged it first wins
+            except OSError:
+                shutil.rmtree(stage, ignore_errors=True)
+        return target if (target / MOD_FILES[0]).is_file() else None
+    except (OSError, KeyError):
+        return None
+
+
 def native_environment(harness, environment):
     """OpenCode's official CLI-config merge hides its own sidebar in this window.
 
     The HEARTING panel takes that right side, as it does for Claude and Codex;
     OpenCode then shows Context in its footer. An explicit choice wins.
+
+    Claude's window also loads the red-emphasis mod through `CLAUDE_CODE_PLUGIN_DIRS`
+    (environment only; no user setting is written). An existing value is kept and
+    the mod path appended once.
     """
+    if harness == "claude":
+        mod = window_mod()
+        current = environment.get("CLAUDE_CODE_PLUGIN_DIRS", "")
+        if mod is None or str(mod) in current.split(":"):
+            return environment
+        return dict(environment, CLAUDE_CODE_PLUGIN_DIRS=f"{current}:{mod}" if current else str(mod))
     if harness != "opencode":
         return environment
     raw = environment.get("OPENCODE_CLI_CONFIG_CONTENT")
