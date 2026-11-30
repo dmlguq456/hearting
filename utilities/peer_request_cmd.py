@@ -265,7 +265,8 @@ def _send_handed_request(steward, me, recipient, record, reserved, body, label, 
                                        retry=(record["title"], reserved["label"]) if not routes else None, **sender)
     moved = "".join(" route=%s holder=%s" % (route, alias()) for route in routes)
     if not committed:
-        dropped = pr.abort(request_id, reserved["ref"])
+        dropped = (pr._sealed(request_id, reserved) is False if record.get("route", {}).get("assigned_at")
+                   else pr.abort(request_id, reserved["ref"]))
         if assigned:
             # A sealed request still arrives on its own (its ref); only an unsealed one needs sending again.
             note = "undelivered" if dropped or not ref else "queued ref=" + ref
@@ -357,6 +358,18 @@ def _abort_handed_request(request_id, entry):
         pr.cancel(request_id)
 
 
+def _notify_handed_cancel(steward, me, record):
+    request_id, cancel = record["id"], record["cancel"]
+    if cancel["notice_ref"]:
+        return
+    recipient = pr.current_recipient(record)
+    revision = record["revisions"][-1]["n"] if record["revisions"] else 1
+    body = "요청 %s 취소: %s" % (request_id, cancel["reason"] or record["title"])
+    _send(steward, _label(steward, recipient), body, recipient, pr.request_seal(request_id, revision, "cancel"),
+          pr.render_line(record, "cancel"), [pr.ref_for(request_id, revision, "cancel")],
+          lambda ref: pr.set_cancel_notice(request_id, ref), sender=me)
+
+
 def resolve_reservation(steward, jobs, latest, request_id):
     """True when the runner can retire this request's discovery hint."""
     import dispatch_seat_handover as handover
@@ -364,48 +377,90 @@ def resolve_reservation(steward, jobs, latest, request_id):
     import unit_continue as UC
     from work_intent import ui_translator
 
-    with pr.request_lock(request_id):
-        record = pr.load(request_id)
-        if not (route := pr.reserved_route(record)) or not pr._sending(record):
+    record = pr.load(request_id)
+    route = pr.reserved_route(record, include_assigned=True)
+    if not route and record and record["state"] == "cancelled":
+        route = record.get("route")
+    if not isinstance(route, dict) or not route.get("id"):
+        return True
+    routes = _reserved_routes(route)
+    entry = next((item for item in pr._sending(record, "revision") if item["revision"] == 1), None)
+    word, reason = "", route.get("note", "")
+    if not route.get("assigned_at"):
+        if not entry:
             return True
-        routes = _reserved_routes(route)
-        entry = pr._sending(record)[0]
-        word, reason = "route-running", ""
-        if all((turns := UC.chain(latest, rid, UC.OWNER)) and turns[-1][1] == "done" for rid in routes):
-            me, recipient = pr.current_requester(record), pr.current_recipient(record)
+        word = "cancelled" if record["state"] == "cancelled" else "route-running"
+        if word == "route-running" and all((turns := UC.chain(latest, rid, UC.OWNER))
+                                         and turns[-1][1] not in handover.OPEN_ROW_STATUSES for rid in routes):
+            sender, receiver = pr.current_requester(record), pr.current_recipient(record)
+            parties = sender["harness"], sender["session_id"], receiver["harness"], receiver["session_id"]
             try:
-                handover.record_route_assignment(me["harness"], me["session_id"], recipient["harness"],
-                    recipient["session_id"], routes, jobs=jobs, request=request_id, expected=routes)
-            except (OSError, ValueError, TypeError) as exc:
+                handover.check_route_assignment(*parties, routes, jobs, expected=routes)
+                with pr.request_lock(request_id):
+                    record = pr.load(request_id)
+                    if pr.reserved_route(record) != route:
+                        return False
+                    handover.record_route_assignment(*parties, routes, jobs=jobs, request=request_id, expected=routes)
+                    route = record["route"]
+                    route["assigned_at"] = time.time()
+                    pr._store(record)
+            except handover.RouteAssignmentRefused as exc:
                 word, reason = _route_refused(exc, routes, notice=True)
+            except (OSError, ValueError, TypeError):
+                if route.get("assigned_at"):
+                    return False  # The next pass can recover the assign row.
+                word = "route-finishing"
             else:
                 word = ""
-                del record["route"]
-                pr._store(record)  # A committed assignment must never go through the resolver again.
+    if word and word not in {"route-running", "route-finishing"}:
+        bindings = {(handover._jobs_key(jobs), rid, *identity) for rid, identity in routes.items()}
+        if any(row.get("source") == "assign" and row.get("request") == request_id
+               and bindings == {handover._lineage_identity_key(b) for b in row["bindings"]}
+               for rows in handover.lineage_graph().ledger_rows.values() for row in rows):
+            word, reason = "", "note=undelivered"
+        elif word == "cancelled":
+            return True
     kind, holder = "reserved", pr._name(record["recipient"])
     if word in {"route-running", "route-finishing"}:
         if time.time() - route["reserved_at"] < steward._FLUSH_STUCK_HOURS * 3600:
             return False
     elif word:
+        if pr.reserved_route(pr.load(request_id)) != route:
+            return False
         kind = "reserved-refused"
         _abort_handed_request(request_id, entry)
     else:
         kind = "fire"
-        try:
-            holder = steward.peer_message.peer_alias(recipient["harness"], recipient["session_id"])
-            with contextlib.redirect_stdout(output := io.StringIO()):
-                rc = _send_handed_request(steward, me, recipient, record, entry, route["body"] + _route_notes(me, holder, routes),
-                                          entry["label"], routes, assigned=True, sender=me)
-            note = output.getvalue().partition(" note=")[2].strip()
-            reason = ("note=" + note) if note else ("note=delivery-unconfirmed" if rc else "")
-        except Exception:  # noqa: BLE001 - the ownership row is already durable
-            reason = "note=undelivered"
-        if reason:
-            _abort_handed_request(request_id, entry)
+        me, recipient = pr.current_requester(record), pr.current_recipient(record)
+        holder = steward.peer_message.peer_alias(recipient["harness"], recipient["session_id"])
+        if entry and not reason and not record["revisions"] and pr._sealed(request_id, entry) is not True:
+            try:
+                with contextlib.redirect_stdout(output := io.StringIO()):
+                    rc = _send_handed_request(steward, me, recipient, record, entry, route["body"] + _route_notes(me, holder, routes),
+                                              entry["label"], routes, assigned=True, sender=me)
+                note = output.getvalue().partition(" note=")[2].strip()
+                reason = ("note=" + note) if note else ("note=delivery-unconfirmed" if rc else "")
+            except Exception:  # noqa: BLE001 - the ownership row is already durable
+                reason = "note=undelivered"
+        if reason and not route.get("note"):
+            with pr.request_lock(request_id):
+                current = pr._load_for_update(request_id)
+                current["route"].update(assigned_at=route.get("assigned_at") or time.time(), note=reason)
+                pr._store(current)
+        if (current := pr.load_settled(request_id)) and current["state"] == "cancelled":
+            _notify_handed_cancel(steward, me, current)
+            kind = "cancelled-after"
     text = ui_translator()("handover." + kind, route=",".join(routes), holder=holder, request=request_id, reason=reason)
     old = record["requester"]
     session_notice.notify(old["harness"], old["session_id"], key=f"handover:{request_id}:{kind}",
                           subject="Route handover", text=text.strip(), jobs=jobs)
+    if not word:
+        if reason and entry:
+            _abort_handed_request(request_id, entry)
+        with pr.request_lock(request_id):
+            if (current := pr.load(request_id)) and "route" in current:
+                del current["route"]
+                pr._store(current)
     return kind != "reserved"
 
 

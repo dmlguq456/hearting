@@ -3094,6 +3094,8 @@ def check_route_assignment(sender_harness: str, sender_sid: str, receiver_harnes
         doc = route_document(meta)
         if expected is not None and tuple(expected[route]) != route_identity(meta)[1:]:
             raise RouteAssignmentRefused("route-closed", route)
+        if not reserve and expected is not None and status not in OPEN_ROW_STATUSES and status != "done":
+            raise RouteAssignmentRefused("route-closed", route)  # a stopped reservation need not await a closure
         if not reserve and (any(state in OPEN_ROW_STATUSES for state, _m in mine)
                             or (doc and UC.next_turn(jobs, doc, UC.OWNER, latest))):
             raise RouteAssignmentRefused("route-running", route)  # a turn runs or waits to start

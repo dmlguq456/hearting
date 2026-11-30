@@ -224,10 +224,13 @@ def load(request_id):
     return record if _valid_record(record, request_id) else None
 
 
-def reserved_route(record):
-    """The route waiting in an unsealed request; cancelled and legacy records are inert."""
-    route = record.get("route") if record and record["state"] == "preparing" else None
-    return route if isinstance(route, dict) and route.get("id") else None
+def reserved_route(record, *, include_assigned=False):
+    """A waiting route, or an assigned one whose send and notices are still due."""
+    route = record.get("route") if record else None
+    if isinstance(route, dict) and route.get("id") and (
+            record["state"] == "preparing" or (include_assigned and route.get("assigned_at"))):
+        return route
+    return None
 
 
 def _load_for_update(request_id):
@@ -974,7 +977,7 @@ def maintain(now=None):
             if after is not None and len(_sending(after)) < before:
                 settled += 1
             record = after or record
-        if reserved_route(record):
+        if reserved_route(record, include_assigned=True):
             reserved.append(request_id)
     return {"settled": settled, "pruned": len(prune(now)), "reserved": reserved}
 

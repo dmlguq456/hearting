@@ -7802,8 +7802,15 @@ def _runner_maintenance_pass(store):
 
             jobs = root / "jobs.log"
             latest = latest_rows(jobs)
-            settled = {rid for rid in ids if time.monotonic_ns() < deadline_ns
-                       and peer_request_cmd.resolve_reservation(sys.modules[__name__], jobs, latest, rid)}
+            settled = set()
+            for rid in ids:
+                if time.monotonic_ns() >= deadline_ns:
+                    break
+                try:
+                    if peer_request_cmd.resolve_reservation(sys.modules[__name__], jobs, latest, rid):
+                        settled.add(rid)
+                except Exception:  # noqa: BLE001 - keep this hint for a later pass
+                    continue
             if settled:
                 inbox.bump_edge_generation(root, expected_root_identity=identity, edit=lambda state:
                     state.update(reserved_requests=[rid for rid in state.get("reserved_requests", []) if rid not in settled]))

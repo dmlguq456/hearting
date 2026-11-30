@@ -2438,6 +2438,10 @@
    "en": "Stops each time a leg ends; the next leg starts when you say so.",
    "ko": "leg가 하나 끝날 때마다 멈춥니다. 다음 leg는 말씀하시면 시작합니다."
   },
+  "handover.cancelled-after": {
+   "en": "[Handover] Cancellation arrived after the handover (request {request}). Route {route} is with {holder}.",
+   "ko": "[인계] 넘긴 뒤에 취소가 도착했습니다(요청 {request}). route {route}는 {holder} 창에 있습니다."
+  },
   "handover.fire": {
    "en": "[Handover] Route {route} was handed over to {holder} (request {request}). This window will no longer receive its completions or next turns. {reason}",
    "ko": "[인계] route {route}가 {holder} 창으로 넘어갔습니다(요청 {request}). 이 창은 이 route의 완료·다음 차례를 더 받지 않습니다. {reason}"

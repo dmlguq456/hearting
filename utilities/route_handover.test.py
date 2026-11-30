@@ -240,10 +240,10 @@ class Cases:
                               receipt=receipt, receipt_digest=pending._canonical_receipt_digest(receipt),
                               row_revisions={meta["attempt_id"]: "original"})
 
-    def finish(self, attempt):
+    def finish(self, attempt, status="done"):
         """The registry row's own terminal edge, in place (one row per attempt, as the delivery reader needs)."""
         lines = self.jobs.read_text().splitlines()
-        self.jobs.write_text("".join((line.replace("\trunning\t", "\tdone\t", 1)
+        self.jobs.write_text("".join((line.replace("\trunning\t", f"\t{status}\t", 1)
                                       if "attempt_id=%s," % attempt in line else line) + "\n" for line in lines))
 
     def sweep(self, sid):
@@ -330,6 +330,166 @@ class Cases:
         self.assertEqual(pr.load(request_id)["revisions"], [])
         self.row("att-next", "rt-run", doc=doc, status="running")
         self.assertIn("delivery=reserved", self.hand(C, "rt-run")[1])
+
+    def test_reservation_cancel_after_assign_notifies_both_sessions(self):
+        import peer_request_cmd
+
+        request_id, meta, _ = self.reserve_running()
+        self.finish(meta["attempt_id"])
+        send_request = peer_request_cmd._send_handed_request
+        cancelled = []
+
+        def cancel_before_seal(*args, **kwargs):
+            cancelled.append(self.hand(request_id, cancel=True))
+            return send_request(*args, **kwargs)
+
+        with mock.patch.object(peer_request_cmd, "_send_handed_request", cancel_before_seal), \
+                mock.patch.object(peer_request_cmd, "_send", wraps=peer_request_cmd._send) as send:
+            self.maintenance()
+            self.maintenance()
+        self.assertEqual(cancelled, [(0, f"request={request_id} state=cancelled notice=not-needed")])
+        self.assertEqual(self.holder(meta), B)
+        self.assertEqual([row["request"] for row in self.ledger_rows(B) if row["source"] == "assign"], [request_id])
+        cancels = [call.args[3] for call in send.call_args_list if call.args[4]["role"] == "cancel"]
+        self.assertEqual(cancels, [{"harness": self.harness, "session_id": B}])
+        record = pr.load(request_id)
+        self.assertEqual(record["state"], "cancelled")
+        self.assertTrue(record["cancel"]["notice_ref"])
+        self.assertNotIn("route", record)
+        self.assertEqual([(h, sid) for h, sid, _ in self.notices], [(self.harness, A)])
+        self.assertIn("Cancellation arrived after the handover", self.notices[0][2]["text"])
+        self.assertIn("[bb]", self.notices[0][2]["text"])
+        self.assertNotIn("was handed over", self.notices[0][2]["text"])
+
+    def test_reservation_recovers_assign_before_store(self):
+        request_id, meta, _ = self.reserve_running()
+        self.finish(meta["attempt_id"])
+        store, failed = pr._store, []
+
+        def fail_after_assign(record):
+            if record["id"] == request_id and self.ledger_rows(B) and not failed:
+                failed.append(record["id"])
+                raise OSError("fixture: assign recorded but request store failed")
+            return store(record)
+
+        with mock.patch.object(pr, "_store", fail_after_assign), \
+                mock.patch.object(peer_steward, "cmd_prompt", wraps=peer_steward.cmd_prompt) as send:
+            self.maintenance()
+            self.maintenance()
+            self.maintenance()
+        self.assertEqual(failed, [request_id])
+        send.assert_not_called()
+        self.assertEqual(self.holder(meta), B)
+        self.assertEqual([row["request"] for row in self.ledger_rows(B) if row["source"] == "assign"], [request_id])
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("was handed over", self.notices[0][2]["text"])
+        self.assertIn("note=undelivered", self.notices[0][2]["text"])
+        self.assertIsNone(pr.load(request_id))
+
+    def test_reservation_recovers_cancellation_after_failed_store(self):
+        import peer_request_cmd
+
+        request_id, meta, _ = self.reserve_running()
+        self.finish(meta["attempt_id"])
+        with mock.patch.object(pr, "_store", side_effect=OSError("store unavailable")):
+            self.maintenance()
+        self.assertEqual(self.holder(meta), B)
+        self.assertEqual(self.hand(request_id, cancel=True), (0, f"request={request_id} state=cancelled notice=not-needed"))
+        with mock.patch.object(peer_request_cmd, "_send", wraps=peer_request_cmd._send) as send:
+            self.maintenance()
+            self.maintenance()
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[3], {"harness": self.harness, "session_id": B})
+        self.assertEqual(send.call_args.args[4]["role"], "cancel")
+        self.assertEqual([row["request"] for row in self.ledger_rows(B) if row["source"] == "assign"], [request_id])
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("Cancellation arrived after the handover", self.notices[0][2]["text"])
+        self.assertNotIn("route", pr.load(request_id))
+
+    def test_reservation_resumes_sending_after_interrupted_store(self):
+        import peer_request_cmd
+
+        request_id, meta, _ = self.reserve_running()
+        self.finish(meta["attempt_id"])
+        with mock.patch.object(peer_request_cmd, "_send_handed_request", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.maintenance()
+        self.assertEqual(self.holder(meta), B)
+        with mock.patch.object(peer_steward, "cmd_prompt", wraps=peer_steward.cmd_prompt) as send:
+            self.maintenance()
+            self.maintenance()
+        send.assert_called_once()
+        self.assertEqual([row["request"] for row in self.ledger_rows(B) if row["source"] == "assign"], [request_id])
+        record = pr.load(request_id)
+        self.assertEqual(record["state"], "open")
+        self.assertNotIn("route", record)
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("was handed over", self.notices[0][2]["text"])
+
+    def test_reservation_finishes_the_notice_after_sending(self):
+        request_id, meta, _ = self.reserve_running()
+        self.finish(meta["attempt_id"])
+        with mock.patch.object(peer_steward, "cmd_prompt", wraps=peer_steward.cmd_prompt) as send:
+            with mock.patch.object(session_notice, "notify", side_effect=OSError("notice unavailable")):
+                self.maintenance()
+            self.maintenance(history_due=True)
+            self.maintenance()
+        send.assert_called_once()
+        self.assertEqual([row["request"] for row in self.ledger_rows(B) if row["source"] == "assign"], [request_id])
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("was handed over", self.notices[0][2]["text"])
+        self.assertNotIn("route", pr.load(request_id))
+
+    def test_reservation_failure_does_not_skip_the_next_request(self):
+        first, _, _ = self.reserve_running("one")
+        second, meta, _ = self.reserve_running("two", target=C)
+        record = pr.load(first)
+        record["route"]["reserved_at"] -= 2 * 3600
+        pr._store(record)
+        self.finish(meta["attempt_id"])
+        notice = session_notice.notify
+
+        def first_notice_fails(harness, sid, **kwargs):
+            if kwargs["key"].startswith(f"handover:{first}:"):
+                raise ValueError("notice-key-identity-conflict")
+            return notice(harness, sid, **kwargs)
+
+        with mock.patch.object(session_notice, "notify", first_notice_fails):
+            self.maintenance()
+        self.assertEqual(pr.load(first)["state"], "preparing")
+        self.assertEqual(self.holder(meta), C)
+        self.assertEqual([row["request"] for row in self.ledger_rows(C) if row["source"] == "assign"], [second])
+
+    def test_reservation_waits_through_transient_assignment_errors(self):
+        request_id, meta, _ = self.reserve_running()
+        self.finish(meta["attempt_id"])
+        errors = (OSError("lock busy"), handover.RegistryUnreadable("registry read"), TypeError("registry changed"))
+        with mock.patch.object(handover, "record_route_assignment", side_effect=errors):
+            for error in errors:
+                with self.subTest(error=type(error).__name__):
+                    self.maintenance()
+                    self.assertIsNotNone(pr.reserved_route(pr.load(request_id)))
+                    self.assertEqual((self.ledger_rows(B), self.notices), ([], []))
+        self.maintenance()
+        self.assertEqual(self.holder(meta), B)
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("was handed over", self.notices[0][2]["text"])
+
+    def test_reservation_refuses_a_stopped_owner_without_waiting_for_closure(self):
+        for status in ("killed", "cancelled", "failed"):
+            with self.subTest(status=status):
+                request_id, meta, _ = self.reserve_running(status)
+                self.finish(meta["attempt_id"], status)
+                (self.root / "routes" / f"rt-{status}.outcome.json").unlink()
+                self.maintenance()
+                self.maintenance()
+                self.assertEqual(self.holder(meta), A)
+                self.assertIsNone(pr.load(request_id))
+                notices = [data["text"] for _, _, data in self.notices if request_id in data["key"]]
+                self.assertEqual(len(notices), 1)
+                self.assertIn("Could not hand over", notices[0])
+                self.assertIn("cannot take a later request", notices[0])
+        self.assertEqual(self.ledger_rows(B), [])
 
     def test_reservation_found_again_after_an_old_writer_clears_the_hint(self):
         request_id, meta, _ = self.reserve_running(ack=True)
