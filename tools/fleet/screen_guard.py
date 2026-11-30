@@ -12,7 +12,7 @@ no collection, no install follow, until someone read the terminal again.
 * while that write is pending, or the terminal says it cannot take a byte, frames are
   skipped without touching curses (curses is not thread-safe) and input reads wait;
 * when output comes back after a stall of ``REPAINT_AFTER`` or more, the next frame
-  repaints the whole screen;
+  repaints every line without first clearing the terminal;
 * ``hold_reason`` lets install follow wait instead of exec'ing a new release into a
   terminal that cannot take its first frame;
 * a frame that never reached the terminal does not become the click map: render's
@@ -325,7 +325,9 @@ class ScreenGuard:
         self._repaint_pending = self._repaint
         if self._repaint:
             self._repaint = False
-            self._screen.clearok(True)
+            # Recover corrupted cells, including blank areas. clearok would send a
+            # whole-screen erase before the new lines could reach a slow terminal.
+            self._screen.redrawwin()
         self._write()
         return None
 

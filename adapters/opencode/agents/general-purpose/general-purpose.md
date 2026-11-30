@@ -1,7 +1,7 @@
 ---
-description: "General-purpose delegated agent for research, code search, and multi-step tasks on the balanced-deep budget."
+description: "General-purpose delegated agent for research, code search, and multi-step tasks. The default budget is balanced."
 mode: subagent
-model: opencode-go/muse-spark-1.3-contributor
+model: opencode-go/deepseek-v4.1-flash
 ---
 
 You are a delegated general-purpose agent.

@@ -2897,11 +2897,14 @@ def _current_launch_harnesses():
 
 
 def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
+    from dispatch_allocation import allocation_for_profile, attempt_counts, effective_harness_weights
     from dispatch_capacity_evidence import harness_hold, usage_states
     _, route = _route(jobs, source.get('attempt_id'), source)
     from model_profile import sealed_pin_harness
     pin = sealed_pin_harness(route_authority.route_in_force(route), worker_type=source.get('worker_type'))
     harness = source.get('harness') or source.get('owner_harness')
+    profile = source.get('model_profile')
+    allocation = allocation_for_profile(route.get('dispatch_allocation') or {}, profile)
     enabled = _current_launch_harnesses()
     node = next((row for row in route.get('nodes', [])
                  if row.get('id') == source.get('route_node')), None)
@@ -2931,8 +2934,6 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
             policy = node.get('harness_policy') if isinstance(node, dict) else None
             if isinstance(policy, dict):
                 policy = DC._route_module().DEFAULTS.restrict_harness_policy(policy, enabled)
-            allocation = route.get('dispatch_allocation') or {}
-            profile = source.get('model_profile')
             if isinstance(policy, dict):
                 # Rank the same candidates the ordinary frame selector (dispatch-owner) ranks:
                 # the route's sealed evidence, and for `top` the harnesses that declare it.
@@ -2956,8 +2957,8 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
                     capacity = _capacity_reader()
                     report = capacity.capacity_report()
                     scores = report['scores']
-                    from dispatch_allocation import attempt_counts, effective_harness_weights
-                    counts = attempt_counts(jobs, window=allocation.get('window', 30))
+                    counts = attempt_counts(jobs, window=allocation.get('window', 30),
+                                            allocation=allocation, profile=profile)
                     selected, _, _, _ = capacity.select(
                         policy, states, counts, allocation.get('harness_order', []), scores,
                         strategy=allocation['strategy'],
@@ -2979,7 +2980,6 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
         # A sealed pin moves only for a real usage limit (harness_hold above), as at its
         # first launch and on the stage path; the soft allocation gate does not move it.
         return None
-    allocation = route.get('dispatch_allocation') or {}
     if allocation.get('strategy') not in {'balanced', 'capacity-aware'}:
         return None  # legacy routes keep their existing hard-quota contract
     policy = next(
@@ -3000,8 +3000,8 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
             scores, harness, usage_gate_used_percent=gate):
         return None
     states = usage_states(jobs, models={harness: model or source.get('model')}, recheck=True)
-    from dispatch_allocation import attempt_counts, effective_harness_weights
-    counts = attempt_counts(jobs, window=allocation.get('window', 30))
+    counts = attempt_counts(jobs, window=allocation.get('window', 30),
+                            allocation=allocation, profile=profile)
     selected, _, _, _ = capacity.select(
         policy, states, counts, allocation.get('harness_order', []), scores,
         strategy=allocation['strategy'], usage_gate_used_percent=gate,
