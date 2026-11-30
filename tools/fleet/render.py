@@ -6386,9 +6386,6 @@ def _draw(stdscr, sessions, jobs, section, malformed, memory=None, live_order=No
         handoff = (previous_frame if previous_frame is not None
                    and previous_frame.status == "install-handoff"
                    and (previous_frame.rows, previous_frame.cols) == (h, w) else None)
-        if loading and handoff is not None:
-            _draw_explorer_frame(stdscr, handoff, current, stale=True)
-            return
         # Generation zero has no live rows to compose. Paint a persisted VM (or
         # the loading frame) directly; later generations still compose first so
         # their readiness evidence is current before a publication decision.
@@ -6399,7 +6396,7 @@ def _draw(stdscr, sessions, jobs, section, malformed, memory=None, live_order=No
             frame = _explorer_frame_from_model(_EXPLORER_MODEL, state, w, h, beat=1)
             _EXPLORER_SHOWN = True
         elif loading:
-            frame = runtime.loading_frame(w, h)
+            frame = None
         else:
             # Always advance the complete base, even while selected local data is available.
             _explorer_compose(current, w, h, state, _EXPLORER_RESULT, draw_frame=False)
@@ -6424,10 +6421,6 @@ def _draw(stdscr, sessions, jobs, section, malformed, memory=None, live_order=No
                 if runtime.all_new(readiness):
                     runtime.persist_complete_async(_EXPLORER_PUBLISHED_MODEL, readiness,
                                                    _EXPLORER_DETAIL_CONTINUATION)
-            elif handoff is not None:
-                _EXPLORER_MODEL = None
-                _draw_explorer_frame(stdscr, handoff, current, stale=True)
-                return
             elif _EXPLORER_PUBLISHED_MODEL is not None:
                 from .explorer.live import selected_detail, current_claude_usage, current_session_activity
                 base = _EXPLORER_PUBLISHED_MODEL
@@ -6454,7 +6447,12 @@ def _draw(stdscr, sessions, jobs, section, malformed, memory=None, live_order=No
                 _EXPLORER_SHOWN = True
             else:
                 _EXPLORER_MODEL = None
-                frame = runtime.loading_frame(w, h)
+                frame = None
+        if frame is None:
+            if handoff is not None:
+                _draw_explorer_frame(stdscr, handoff, current, stale=True)
+                return
+            frame = runtime.loading_frame(w, h)
         _draw_explorer(stdscr, current, frame=frame)
         return
     stdscr.erase()
