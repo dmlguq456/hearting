@@ -270,9 +270,9 @@ def _atomic_write_json(path: Path, payload, *, root=None,
 # Edge generation
 # ---------------------------------------------------------------------------
 
-def read_edge_generation(dispatch_root) -> int:
+def read_edge_generation(dispatch_root, *, state=None) -> int:
     """Current generation, or 0 when the file is missing or not readable."""
-    payload = _read_json(edge_generation_path(dispatch_root))
+    payload = _read_json(edge_generation_path(dispatch_root)) if state is None else state
     if not isinstance(payload, dict) or payload.get("schema") != EDGE_GENERATION_SCHEMA:
         return 0
     value = payload.get("generation")
@@ -281,13 +281,8 @@ def read_edge_generation(dispatch_root) -> int:
     return value
 
 
-def bump_edge_generation(dispatch_root) -> int:
-    """Increment and return the generation under an exclusive advisory lock.
-
-    Only confirmed lineage-edge writers call this. A missed bump leaves derived
-    inboxes stale, which the runner's periodic full reconciliation repairs; it
-    never grants stale authority because permission is re-read per record.
-    """
+def bump_edge_generation(dispatch_root, *, edit=None, expected_root_identity=None) -> int:
+    """Bump the lineage generation, or edit the runner's reservation index under the same lock."""
     directory = _inbox_directory(dispatch_root)
     _ensure_private_directory(directory)
     lock_path = directory / ("edge-generation" + GENERATION_SUFFIX)
@@ -295,9 +290,15 @@ def bump_edge_generation(dispatch_root) -> int:
     try:
         import fcntl
         fcntl.flock(fd, fcntl.LOCK_EX)
-        value = read_edge_generation(dispatch_root) + 1
-        _atomic_write_json(edge_generation_path(dispatch_root),
-                           {"schema": EDGE_GENERATION_SCHEMA, "generation": value})
+        path = edge_generation_path(dispatch_root)
+        state = _read_json(path)
+        state = state if isinstance(state, dict) else {}
+        value = read_edge_generation(dispatch_root, state=state) + (edit is None)
+        state.update(schema=EDGE_GENERATION_SCHEMA, generation=value)
+        if edit is not None:
+            edit(state)
+        _atomic_write_json(path, state, root=dispatch_root,
+                           expected_root_identity=expected_root_identity)
         return value
     finally:
         with contextlib.suppress(OSError):

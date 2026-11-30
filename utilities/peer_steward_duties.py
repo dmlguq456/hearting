@@ -920,7 +920,7 @@ def _purge_retired_archives(*, now=None):
     return result
 
 
-def _publish_steward_relations(root, *, force=False, expected_root_identity=None):
+def _publish_steward_relations(root, *, force=False, expected_root_identity=None, edge_state=None):
     """Publish the role relation the Stop header may reuse instead of a live walk.
 
     Display-only: the file feeds `fleet.herdr_projection.is_steward` on the Stop
@@ -932,7 +932,7 @@ def _publish_steward_relations(root, *, force=False, expected_root_identity=None
     from dispatch_seat_handover import resolved_steward_relations
 
     state = peer_obligations.read_runner_duty_state(root, "steward-relations")
-    generation = inbox.read_edge_generation(root)
+    generation = inbox.read_edge_generation(root, state=edge_state)
     due = (force or state.get("edge_generation") != generation
            or peer_obligations.runner_duty_due(state, STEWARD_RELATIONS_DUE_SECONDS))
     if not due:
