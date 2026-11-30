@@ -3540,11 +3540,19 @@ Neither environment/pane labels nor a queued/persisted message prove receipt.
 transfers use private sealed refs; transport acceptance and actual receipt are
 separate facts. `peer-steward.py prompt` resolves its address from Hearting's own
 records (`utilities/peer_address.py`): `harness:<session id>` is itself; `[xx]`/`xx`
-is the confirmed Fleet number; a name is the session's registry name, unique among
-live sessions; a window address (`wB:pB3`, tmux `%N@<socket>`) is the pane value a
-live native session process received from its window, on the same terminal server
-only. An address these records cannot resolve gets a named refusal and a retained
-pending row; nothing is guessed.
+is the confirmed Fleet number; a name is the session's registry name, or the name a
+successful `peer-steward start` kept for the native process it observed in that window
+(`tools/fleet/session_registry.py` start records: terminal server, socket, pane, pid and
+kernel start), unique among live windows; a window address (`wB:pB3`, tmux
+`%N@<socket>`) is the pane value a live native session process received from its
+window, on the same terminal server only. An address these records cannot resolve
+gets a named refusal and a retained pending row; nothing is guessed.
+
+A started window whose session id does not exist yet (Codex and OpenCode create it at
+the first input; Claude within a second of starting) answers its name as
+`target-name-pending`, not as a Fleet number. The sender is told "nothing to resend"
+only once the message has an exact receiver; before that it is told the receiving
+session is being confirmed.
 
 | Runtime | Transport and acceptance | Exact native receipt | Wake and limits |
 |---|---|---|---|

@@ -5224,7 +5224,9 @@ class ObservedStartTest(_TmpRootMixin, unittest.TestCase):
                                 ("_export_opencode_tui_scoped", "missing"),
                                 ("_read_screen", None), ("_pane_is_managed", False),
                                 ("_process_session", "observed-sid" if kind == "codex" else None),
-                                ("_current_session_identity", ("parent-sid", "claude"))):
+                                ("_current_session_identity", ("parent-sid", "claude")),
+                                # The start name's process read (the live census); fixed here.
+                                ("_start_native_process", getattr(self, "native_process", None))):
                 stack.enter_context(patch_split(peer_steward, name, return_value=value))
             stack.enter_context(mock.patch.object(peer_steward.subprocess, "run", side_effect=world))
             stack.enter_context(mock.patch.object(peer_steward.time, "monotonic", side_effect=lambda: world.clock))
@@ -5288,6 +5290,39 @@ class ObservedStartTest(_TmpRootMixin, unittest.TestCase):
                     marker = peer_steward.peer_message.read_steward_markers()[("claude", "parent-sid")]
                     entry = marker["targets"]["observed-sid"]
                     self.assertEqual((entry["harness"], entry["pane"], entry["source"]), (kind, "w1:pM", "start"))
+
+    def test_agent_not_ready_settles_like_a_late_start_on_all_harnesses(self):
+        for kind in ("claude", "codex", "opencode"):
+            with self.subTest(kind=kind):
+                world = self.world(kind, error="agent_not_ready")
+                rc, line = self.invoke(kind, world)
+                self.assertEqual(rc, 0)
+                self.assertIn("started=true", line)
+                self.assertIn("start_verify=observed-pane", line)
+                self.assertNotIn("pane_cleanup=", line)
+                self.assertEqual(sum(a[:3] == ["herdr", "agent", "start"] for a in world.calls), 1)
+
+    def test_a_successful_start_keeps_its_name_for_the_started_process(self):
+        from fleet import session_registry
+        pid, start = os.getpid(), peer_steward._proc_start_ticks(os.getpid())
+        self.native_process = (pid, start)
+        for kind in ("claude", "codex", "opencode"):
+            with self.subTest(kind=kind):
+                rc, line = self.invoke(kind, self.world(kind, error="agent_not_ready"))
+                self.assertEqual(rc, 0)
+                kept = session_registry.live_starts("requested")
+                self.assertEqual([(r["harness"], r["pane"], r["pid"], r["start"], r["server"])
+                                  for r in kept], [(kind, "w1:pM", pid, start, "default")])
+        # A refused start keeps nothing; an unobserved process keeps nothing either.
+        for path in Path(session_registry._starts_dir()).glob("*.json"):
+            path.unlink()
+        world = self.world("claude", error="agent_name_taken")
+        world.cwd = "/elsewhere"
+        rc, line = self.invoke("claude", world)
+        self.assertEqual(rc, 1)
+        self.native_process = None
+        self.assertEqual(self.invoke("claude", self.world("claude", error="agent_not_ready"))[0], 0)
+        self.assertEqual(session_registry.live_starts("requested"), [])
 
     def test_a_refused_start_names_why_the_observed_agent_was_not_adopted(self):
         for cwd, miss in (("", "cwd-empty"), ("/elsewhere", "cwd-mismatch")):

@@ -6828,5 +6828,94 @@ class ContinueTest(_TmpRootMixin, unittest.TestCase):
             rc = peer_steward.main(["continue", self.seat_obj.pane, "--request", str(self.path)])
         self.assertEqual((rc, printed[-1]), (1, "continued=failed reason=herdr-not-found"))
 
+
+class StartNameDeliveryTest(_TmpRootMixin, unittest.TestCase):
+    """A name a successful start gave its window reaches that window's session (PEER-NAME 1130).
+
+    Start records name real (short-lived, private) processes so their kernel start is
+    exact; the live census and delivery carriers are the fixture's."""
+
+    def setUp(self):
+        super().setUp()
+        for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "OPENCODE_SESSION_ID"):
+            os.environ.pop(key, None)
+        peer_steward._HERDR_SESSION = None
+        peer_steward._PEER_NAMESPACE = None
+        self.rows = []
+        self.tag_reads = []
+        for target, name, value in (
+                (peer_steward.peer_obligations, "ensure_normal_runner", mock.Mock(return_value=False)),
+                (peer_address, "native_sessions", mock.Mock(side_effect=lambda: list(self.rows))),
+                (peer_address, "_registry_name", mock.Mock(return_value=None)),
+                (peer_address, "_resolve_tag", mock.Mock(
+                    side_effect=lambda tag: (self.tag_reads.append(tag), (None, "fleet-tag-not-found"))[1])),
+                (peer_steward, "_current_session_identity", mock.Mock(return_value=("sender-sid", "claude"))),
+                (peer_steward, "_from_name", mock.Mock(return_value="sender")),
+                (peer_steward, "_current_shell_binding", mock.Mock(return_value=(None, ""))),
+                (peer_steward, "_prompt_codex_native_owner", mock.Mock(return_value=None)),
+                (peer_steward, "_prompt_codex_owner_conflict", mock.Mock(return_value=False)),
+                (peer_steward.peer_message, "deliver_pending_codex",
+                 mock.Mock(return_value={"ok": False, "reason": "codex-queue-fixture"}))):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.socket = peer_address.caller_endpoint()["socket"]
+        self.store = peer_steward.peer_obligations.ObligationStore()
+        from fleet import session_registry
+        self.registry = session_registry
+
+    def process(self):
+        proc = subprocess.Popen(["sleep", "120"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait()))
+        for _ in range(100):
+            start = peer_steward._proc_start_ticks(proc.pid)
+            if start:
+                return proc, start
+            time.sleep(.01)
+        self.fail("no start ticks")
+
+    def start(self, harness, name, pane, *, socket=None, server="default"):
+        proc, start = self.process()
+        self.assertTrue(self.registry.write_start(
+            harness, name, server=server, socket=self.socket if socket is None else socket,
+            pane=pane, pid=proc.pid, start=start))
+        row = {"harness": harness, "sid": "", "pid": proc.pid, "binding": None,
+               "env": {"HERDR_PANE_ID": pane}}
+        self.rows.append(row)
+        return proc, row
+
+    def prompt(self, target, body):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = peer_steward.main(["prompt", target, body])
+        line = out.getvalue().strip().splitlines()[-1]
+        ref = next((part[4:] for part in line.split() if part.startswith("ref=")), None)
+        return rc, line, err.getvalue(), ref
+
+    def resume(self, ref):
+        duty = self.store.get("message-" + ref)
+        peer_steward._resume_message_obligation(duty, self.store)
+        return self.store.get("message-" + ref)
+
+    def test_sid_present_at_send_is_delivered_at_once_and_says_nothing_to_resend(self):
+        _proc, row = self.start("claude", "ready", "w1:pR")
+        row["sid"] = "sid-ready"
+        rc, line, err, ref = self.prompt("ready", "immediate task")
+        self.assertIn("to_harness=claude", line)
+        self.assertIn("prompted=queued", line)
+        self.assertIn("nothing to resend", err)
+        sealed = peer_steward.peer_message._read_pending(ref)
+        self.assertEqual(sealed["to"]["session_id"], "sid-ready")
+
+    def test_two_windows_with_one_name_on_any_socket_are_ambiguous(self):
+        first, _ = self.start("claude", "twin", "w1:p1")
+        second, _ = self.start("codex", "twin", "w1:p1", socket="/tmp/other-herdr.sock", server="other")
+        for row in self.rows:
+            row["sid"] = "sid-%d" % row["pid"]
+        rc, line, _err, ref = self.prompt("twin", "which one")
+        self.assertIn("reason=target-name-ambiguous", line)
+        self.assertIsNone(peer_steward.peer_message._read_pending(ref).get("bound_to"))
+
 if __name__ == "__main__":
     unittest.main()

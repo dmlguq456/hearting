@@ -649,3 +649,120 @@ def name_for_session_id(session_id, harness, *, home=None):
             name = record.get("name")
             return name if isinstance(name, str) and name else None
     return None
+
+
+# --- start names: the name a successful `peer-steward start` gave one native process ---
+#
+# A harness does not take Hearting's start name as its own session name (Codex and
+# OpenCode have no such option; Claude derives its own), so the name a person started a
+# window with is kept here, beside the process it was observed on: the terminal server
+# and its socket, the pane, the native process id and its kernel start. One file per
+# window (a later start in the same window replaces it). A record names a process, never
+# a session: the session id is read live from that same process when an address is
+# resolved (``peer_address``), so a dead or reused process is never a target.
+_START_FIELDS = ("harness", "name", "server", "socket", "pane", "pid", "start", "created")
+
+
+def _starts_dir():
+    return os.path.join(state_root(), "starts")
+
+
+def _start_key(socket, pane):
+    import hashlib
+    return hashlib.sha256(("%s\0%s" % (socket or "", pane or "")).encode("utf-8")).hexdigest()[:32]
+
+
+def start_basis(record):
+    """The window generation a start record names, as the dict a message keeps."""
+    if not isinstance(record, dict):
+        return None
+    basis = {key: record.get(key) for key in ("harness", "server", "socket", "pane", "pid", "start")}
+    if (basis["harness"] not in HARNESSES or type(basis["pid"]) is not int or basis["pid"] <= 0
+            or not isinstance(basis["start"], str) or not basis["start"].isdigit()
+            or not isinstance(basis["pane"], str) or not basis["pane"]
+            or not isinstance(basis["server"], str) or not isinstance(basis["socket"], str)):
+        return None
+    return basis
+
+
+def write_start(harness, name, *, server, socket, pane, pid, start, created=None):
+    """Keep the start name of one observed native process; False when it is not exact."""
+    import time
+    record = {"harness": harness, "name": name, "server": server or "default",
+              "socket": socket or "", "pane": pane, "pid": pid, "start": str(start or ""),
+              "created": created if created is not None else time.time()}
+    if not isinstance(name, str) or not name or start_basis(record) is None:
+        return False
+    directory = _starts_dir()
+    _prepare_directory(directory)
+    path = os.path.join(directory, _start_key(record["socket"], pane) + ".json")
+    descriptor, tmp_path = tempfile.mkstemp(dir=directory, prefix=".start-", suffix=".tmp")
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def start_alive(basis):
+    """``alive`` / ``ended`` / ``unknown`` for the process a start basis names."""
+    basis = start_basis(basis)
+    if basis is None:
+        return "unknown"
+    try:
+        os.stat("/proc/%d" % basis["pid"])
+    except FileNotFoundError:
+        return "ended"
+    except OSError:
+        return "unknown"
+    current = _proc_start(basis["pid"])
+    if current is None:
+        # Present but unreadable, or a zombie: a zombie has ended, unreadable says nothing.
+        try:
+            with open("/proc/%d/stat" % basis["pid"], "rb") as handle:
+                state = handle.read(4096).rsplit(b")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            return "unknown"
+        return "ended" if state in (b"Z", b"X") else "unknown"
+    return "alive" if current == basis["start"] else "ended"
+
+
+def live_starts(name=None):
+    """Start records whose process is still the one observed; raises OSError when unread."""
+    directory = _starts_dir()
+    try:
+        entries = os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    if len(entries) > _MAX_RECORDS:
+        raise OSError("start record folder too large")
+    found = []
+    for entry in entries:
+        if not re.fullmatch(r"[0-9a-f]{32}\.json", entry):
+            continue
+        path = os.path.join(directory, entry)
+        try:
+            metadata = os.lstat(path)
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                    or metadata.st_size > _MAX_BYTES):
+                continue
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            continue
+        if not isinstance(payload, dict) or start_basis(payload) is None:
+            continue
+        if name is not None and payload.get("name") != name:
+            continue
+        if start_alive(payload) == "alive":
+            found.append({key: payload.get(key) for key in _START_FIELDS})
+    return found

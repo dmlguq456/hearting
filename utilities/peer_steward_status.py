@@ -162,6 +162,9 @@ def _peer_status_rows(sid, harness):
                 "state": row.get("state"), "receipt": row.get("receipt"),
                 "age_s": max(0, int(now - (row.get("created") or now))),
                 "steer": False,
+                # No exact receiver yet: the name is resolved again, not just carried.
+                "resolving": (peer_message.pending_delivery_recipient(row) is None
+                              and peer_message._unresolved_target(row.get("to"))),
             }
             if recipient.get("harness") == "codex" and recipient.get("session_id"):
                 entry["steer"] = bool(peer_message._codex_steer_eligible(row))
@@ -191,6 +194,8 @@ def _peer_status_line(entry):
             f"{to.get('name') or to.get('session_id') or '-'} state={entry['state']} "
             f"receipt={entry['receipt'] or '-'} age={entry['age_s']}s "
             f"steer={'yes' if entry['steer'] else 'no'}")
+    if entry.get("resolving"):
+        line += " recipient=confirming"
     codex = entry.get("codex")
     if codex:
         line += (f" queue={codex['queue']} turn={codex['turn'] or '-'} "

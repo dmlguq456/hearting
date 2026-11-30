@@ -1609,6 +1609,49 @@ def _observed_start_agent(args, deadline=None, wait=False):
     return None
 
 
+def _start_native_process(pane, harness, server):
+    """``(pid, start)`` of the one native process the started window runs, else None.
+
+    Read once from the same live census the address resolver uses
+    (``peer_address.pane_rows``): the process that received this window's pane value
+    on this terminal server. herdr answers a start once the agent runs (and a late
+    start was re-observed running), so that read sees its process."""
+    import peer_address
+    endpoint = peer_address.caller_endpoint(server=None if server == "default" else server)
+    try:
+        rows = [row for row in peer_address.pane_rows(pane, endpoint, peer_address.native_sessions())
+                if row.get("harness") == harness]
+    except Exception:
+        return None
+    pids = {row["pid"] for row in rows}
+    if len(pids) != 1:
+        return None
+    pid = next(iter(pids))
+    start = _proc_start_ticks(pid)
+    return (pid, start) if start else None
+
+
+def _keep_start_name(args):
+    """Keep the name this successful start gave its window's native process.
+
+    Independent of the role marker (``_mark_started``): the name is what a later
+    ``prompt <name>`` reads, through ``peer_address``, against the live process. A
+    window whose process was not observed exactly keeps nothing; the start stands."""
+    server = (getattr(args, "start_request", None) or {}).get("server") or _HERDR_SESSION or "default"
+    try:
+        import peer_address
+        found = _start_native_process(args.pane, args.kind, server)
+        if found is None:
+            return False
+        registry = peer_address._start_registry()
+        socket = ("" if terminal_surface.is_tmux_pane(args.pane) else
+                  peer_address.caller_endpoint(server=None if server == "default" else server)["socket"])
+        return registry.write_start(args.kind, args.name, server=server, socket=socket,
+                                    pane=args.pane, pid=found[0], start=found[1])
+    except Exception:
+        return False
+
+
 def _mark_started(args, sid, mode):
     _record(to_harness=args.kind, to_name=args.name, kind="steer",
             summary_text=f"[start] {args.name} kind={args.kind} mode={mode}",
@@ -1999,6 +2042,7 @@ def _start_in_pane(args):
         if existing is not None:
             sid = peer_message.usable_session_id((existing.get("agent_session") or {}).get("value"))
             mode = args.permission_mode or _default_permission_mode()
+            _keep_start_name(args)
             _mark_started(args, sid, mode)
             trust_wait = _native_trust_reason(args.kind, _read_screen(args.pane))
             print(f"started=true agent={args.kind} name={args.name} pane={args.pane} "
@@ -2143,7 +2187,9 @@ def _start_in_pane(args):
     started = proc.returncode == 0 and not payload_error
     start_verify = None
     code = payload_error.get("code") if isinstance(payload_error, dict) else None
-    if not started and code in {"timeout", "agent_pane_busy", "pane_busy"}:
+    # `agent_not_ready`: herdr opened the window and started the agent but gave up
+    # waiting for its ready state; the same bounded re-observation settles it.
+    if not started and code in {"timeout", "agent_pane_busy", "pane_busy", "agent_not_ready"}:
         failure_deadline = time.monotonic() + 5
         observed = _observed_start_agent(args, deadline=failure_deadline, wait=True)
         if observed is not None:
@@ -2184,6 +2230,8 @@ def _start_in_pane(args):
             pass  # Numberless pending does not change a successful start.
     # A successful agent block or this pane's observed matching runtime proves the
     # start. An unresolved refusal or unparsable answer grants no role marker.
+    if started:
+        _keep_start_name(args)
     if started and isinstance(agent_block, dict):
         _mark_started(args, started_sid, mode)
     else:
@@ -5712,8 +5760,10 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             _ensure_sender_delay_notice_if_due(row, store)
             checkpoint(state="unknown", observation={"ref": ref, "reason": "target-namespace-unrecorded"})
             return
+        # A start name answers only a message sent with its window kept (no
+        # retroactive binding of a row sent before that window started).
         current, error = peer_address.resolve(name, server=globals()["_HERDR_SESSION"],
-                                              namespace=namespace)
+                                              namespace=namespace, starts=False)
         if not current or not peer_message.usable_session_id(current.get("session_id")):
             _ensure_sender_delay_notice_if_due(row, store)
             checkpoint(state="unknown", observation={"ref": ref, "reason": error or "target-identity-unverified"})
