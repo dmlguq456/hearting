@@ -215,6 +215,47 @@ const fs=require('node:fs'),net=require('node:net'),path=require('node:path');
 const pty=require('node-pty'),cfg=JSON.parse(fs.readFileSync(process.env.LOOP_CONFIG,'utf8'));
 let raw='',alive=true,ended,child,barrier;
 const sideTerm=['side-columns','side-left','state-border','late-route','startup-state','live-state','border-motion','border-motion-bottom','rule-motion','native-bg'].includes(cfg.scenario)?new (require('@xterm/headless').Terminal)({cols:cfg.columns||180,rows:cfg.rows||40,allowProposedApi:true}):null;
+const PAINT_OPEN='\x1b[?2026h',PAINT_CLOSE='\x1b[?2026l';
+class SynchronizedPaints {
+ constructor(terminal){
+   this.terminal=terminal;
+   this.pending='';
+   this.received=0;
+   this.onPaint=null;
+ }
+ write(text){
+   // The host brackets both full paints and animation beats. A PTY read may
+   // split either delimiter, or put the next paint in the same read.
+   this.pending+=text;
+   let close;
+   while((close=this.pending.indexOf(PAINT_CLOSE))!==-1){
+     const end=close+PAINT_CLOSE.length;
+     const output=this.pending.slice(0,end);
+     this.pending=this.pending.slice(end);
+     const open=output.indexOf(PAINT_OPEN);
+     if(open===-1){this.terminal.write(output);continue;}
+     const number=++this.received;
+     // One xterm write per closing delimiter. Capture inside its parse callback,
+     // before a later queued write can advance the screen.
+     this.terminal.write(output,()=>this.onPaint?.(number,output.slice(open),performance.now()));
+   }
+ }
+ sampleNumber(){
+   // If a paint has started at the sampling instant, its own close is due.
+   return this.received+Number(this.pending.includes(PAINT_OPEN));
+ }
+}
+const paints=['live-state','border-motion','border-motion-bottom'].includes(cfg.scenario)?new SynchronizedPaints(sideTerm):null;
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function observed(read,timeout=6000){
+ const deadline=performance.now()+timeout;
+ do{
+   const value=read();
+   if(value!==undefined)return value;
+   await sleep(2);
+ }while(performance.now()<deadline);
+ return null;
+}
 const listeners=[];
 const exit=new Promise(resolve=>ended=resolve);
 function waitFor(pattern){return new Promise((resolve,reject)=>{
@@ -242,7 +283,7 @@ function existing(file){return new Promise((resolve,reject)=>{
         HEARTING_SHELL_PYTHON:cfg.backend,NODE_PATH:process.env.NODE_PATH,LOOP_NATIVE_EXIT:cfg.exit_fifo,LOOP_UTILITIES:cfg.utilities,LOOP_HOOK_LOG:path.join(cfg.directory,'hooks.log'),NODE_OPTIONS:'--require '+cfg.launcher,
         ...(cfg.inputLatency?{LOOP_INPUT_LATENCY:'1'}:{}),
         ...(cfg.scenario==='herdr'||cfg.peer?{HERDR_ENV:'1',HERDR_PANE_ID:'private:p1',HERDR_BIN_PATH:'/private/herdr',HERDR_SOCKET_PATH:path.join(process.env.XDG_CONFIG_HOME||path.join(process.env.HOME,'.config'),'herdr','herdr.sock')}:{})}});
- child.onData(text=>{if(sideTerm)sideTerm.write(text);raw+=text;if(raw.length>1024*1024)raw=raw.slice(-512*1024);
+ child.onData(text=>{if(paints)paints.write(text);else if(sideTerm)sideTerm.write(text);raw+=text;if(raw.length>1024*1024)raw=raw.slice(-512*1024);
     for(let n=listeners.length-1;n>=0;n--)if(listeners[n].pattern.test(raw))listeners.splice(n,1)[0].resolve();});
  child.onExit(()=>{alive=false;ended();});
  await waitFor(/READY/);
@@ -344,43 +385,67 @@ function existing(file){return new Promise((resolve,reject)=>{
  if(cfg.scenario==='live-state'){
    // Spec 11-12 rule 6: how soon the panel's own state follows the native screen.
    // Times are taken where they happen: a native marker when its bytes reach this
-   // terminal, the panel's state when the painted border first shows it.
+   // terminal, the state when xterm has parsed the first complete paint showing it.
    const word=()=>{for(let y=0;y<sideTerm.rows;y++){const m=(sideTerm.buffer.active.getLine(sideTerm.buffer.active.viewportY+y)?.translateToString()||'').match(/┌ ([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏●◑]) /);if(m)return m[1]==='●'?'idle':m[1]==='◑'?'waiting':'running';}return '';};
-   const now=()=>Number(process.hrtime.bigint())/1e6,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-   const seen={};child.onData(text=>{for(const m of String(text).matchAll(/LIVE_[A-Z]+_\d+/g))if(!(m[0] in seen))seen[m[0]]=now();});
-   const flush=()=>new Promise(resolve=>sideTerm.write('',resolve));
-   const until=async want=>{const began=now();while(now()-began<6000){await flush();if(word()===want)return now();await sleep(1);}return null;};
-   const shown=async name=>{const began=now();while(!(name in seen)){if(now()-began>6000)throw Error('never shown '+name);await sleep(1);}return seen[name];};
+   const now=()=>performance.now(),states=[],markers=[];
+   paints.onPaint=(_number,_paint,at)=>states.push({name:word(),at});
+   let tail='';
+   child.onData(text=>{
+     const input=tail+text,at=now();
+     for(const m of input.matchAll(/LIVE_(?:BUSY|IDLE|FORM|MENU|FOREIGN)_\d/g)){
+       if(m.index+m[0].length>tail.length)markers.push({name:m[0],at});
+     }
+     tail=input.slice(-'LIVE_FOREIGN_0'.length);
+   });
+   const firstAfter=async (events,name,after)=>(await observed(()=>events.find(event=>event.name===name&&event.at>=after)))?.at??null;
+   const until=(name,after)=>firstAfter(states,name,after);
+   const shown=async (name,after)=>{
+     const at=await firstAfter(markers,name,after);
+     if(at===null)throw Error('never shown '+name);
+     return at;
+   };
+   const window=async began=>{
+     const end=began+400;
+     await sleep(Math.max(0,end-now()));
+     const before=states.findLast(frame=>frame.at<began);
+     return [before,...states.filter(frame=>frame.at>=began&&frame.at<end)].filter(Boolean);
+   };
    const send=text=>rpc(cfg.inlet,{batch:Buffer.from(text+'\r').toString('base64')});
-   const since=(a,b)=>a===null?null:Math.round((a-b)*10)/10;
+   const since=(a,b)=>a===null?null:a-b;
    for(const key of ['submit','busy','idle','waiting','approve','approveIdle'])liveState[key]=[];
    liveState.false_running=0;liveState.false_back=[];liveState.false_waiting=0;liveState.foreign_changed=0;
    // One ordinary turn first (in-process events), so every version starts from idle.
-   await send('warm');await waitFor(/DONE_warm/);
-   if(await until('idle')===null)throw Error('never idle before the turns: '+word());
+   const warm=now();await send('warm');await waitFor(/DONE_warm/);
+   if(await until('idle',warm)===null)throw Error('never idle before the turns');
    for(let n=0;n<10;n++){
-     let began=now();await send('live-turn-'+n);
-     const running=await until('running');
-     liveState.submit.push(since(running,began));liveState.busy.push(since(running,await shown('LIVE_BUSY_'+n)));
-     liveState.idle.push(since(await until('idle'),await shown('LIVE_IDLE_'+n)));
-     for(const key of Object.keys(seen))delete seen[key];
-     await send('live-perm-'+n);await shown('LIVE_BUSY_'+n);
-     liveState.waiting.push(since(await until('waiting'),await shown('LIVE_FORM_'+n)));
-     began=now();await send('live-yes-'+n);
-     liveState.approve.push(since(await until('running'),began));
-     liveState.approveIdle.push(since(await until('idle'),await shown('LIVE_IDLE_'+n)));
+     const turn=now();await send('live-turn-'+n);
+     const running=await until('running',turn);
+     liveState.submit.push(since(running,turn));liveState.busy.push(since(running,await shown('LIVE_BUSY_'+n,turn)));
+     liveState.idle.push(since(await until('idle',running??turn),await shown('LIVE_IDLE_'+n,turn)));
+
+     const permission=now();await send('live-perm-'+n);await shown('LIVE_BUSY_'+n,permission);
+     const form=await shown('LIVE_FORM_'+n,permission);
+     liveState.waiting.push(since(await until('waiting',permission),form));
+     if(states.at(-1)?.name!=='waiting')throw Error('no completed waiting border before approval '+n);
+     const approval=now();await send('live-yes-'+n);
+     const approved=await until('running',approval);
+     liveState.approve.push(since(approved,approval));
+     liveState.approveIdle.push(since(await until('idle',approved??approval),await shown('LIVE_IDLE_'+n,approval)));
+
      // An Enter the native does not take as a prompt: the panel must not claim a turn.
-     for(const key of Object.keys(seen))delete seen[key];
-     began=now();await send('live-menu-'+n);await shown('LIVE_MENU_'+n);
-     let wrong=null,waited=false;while(now()-began<400){await flush();if(word()==='waiting'&&!waited){waited=true;liveState.false_waiting++;}
-       if(word()==='running'&&wrong===null){wrong=now();liveState.false_running++;}if(wrong!==null&&word()==='idle'){liveState.false_back.push(Math.round(now()-wrong));break;}await sleep(2);}
-     for(const key of Object.keys(seen))delete seen[key];
+     const menu=now();await send('live-menu-'+n);await shown('LIVE_MENU_'+n,menu);
+     const menuFrames=await window(menu);
+     if(menuFrames.some(frame=>frame.name==='waiting'))liveState.false_waiting++;
+     const wrong=menuFrames.find(frame=>frame.name==='running');
+     if(wrong){
+       liveState.false_running++;
+       const back=menuFrames.find(frame=>frame.at>wrong.at&&frame.name==='idle');
+       if(back)liveState.false_back.push(Math.round(back.at-wrong.at));
+     }
      await sleep(400);
      // A record of another session or process (review R5): the panel keeps its state.
-     await send('live-foreign-'+n);await shown('LIVE_FOREIGN_'+n);began=now();
-     let moved=false;while(now()-began<400){await flush();if(word()!=='idle')moved=true;await sleep(2);}
-     if(moved)liveState.foreign_changed++;
-     for(const key of Object.keys(seen))delete seen[key];
+     const foreign=now();await send('live-foreign-'+n);await shown('LIVE_FOREIGN_'+n,foreign);
+     if((await window(now())).some(frame=>frame.name!=='idle'))liveState.foreign_changed++;
      await sleep(350);
    }
    await sleep(2000);   // the last hooks land 1.5 s late
@@ -605,7 +670,6 @@ function existing(file){return new Promise((resolve,reject)=>{
    // frame on the spinner's beat, and a beat sends only the frame's changed cells; a wait breathes
    // the frame red; idle, nothing is sent. Beside the native area and under it alike.
    const bottom=cfg.scenario==='border-motion-bottom';
-   const flush=()=>new Promise(resolve=>sideTerm.write('',resolve)),sleep=ms=>new Promise(r=>setTimeout(r,ms));
    const lineAt=y=>sideTerm.buffer.active.getLine(sideTerm.buffer.active.viewportY+y);
    // The panel's box: beside the native area its 40 columns at the right edge; under it, from its top border down.
    const box=()=>{if(!bottom)return {top:0,left:sideTerm.cols-40,W:40,H:sideTerm.rows};
@@ -616,41 +680,66 @@ function existing(file){return new Promise((resolve,reject)=>{
    const look=c=>{const ch=c.getChars();if(!ch||!'┌┐└┘─│'.includes(ch))return 't';
      if(c.isFgPalette()){const i=RAMP.indexOf(c.getFgColor());return i>=0?String(i):'p'+c.getFgColor();}return c.isFgDefault()&&c.isDim()?'b':'x';};
    const word=()=>{const m=(lineAt(box()?.top??0)?.translateToString()||'').match(/┌ ([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏●◑]) /);return m?m[1]==='●'?'idle':m[1]==='◑'?'waiting':'running':'';};
-   const read=()=>{const b=box();if(!b)return null;const at=(y,x)=>lineAt(b.top+y).getCell(b.left+x),cells=[];
+   const read=timestamp=>{const b=box();if(!b)return null;const at=(y,x)=>lineAt(b.top+y).getCell(b.left+x),cells=[];
      for(let x=0;x<b.W;x++)cells.push(at(0,x));for(let y=1;y<b.H-1;y++)cells.push(at(y,b.W-1));
      for(let x=b.W-1;x>=0;x--)cells.push(at(b.H-1,x));for(let y=b.H-2;y>0;y--)cells.push(at(y,0));
-     return {at:Date.now(),looks:cells.map(look),top:b.top,left:b.left,W:b.W,H:b.H,word:word(),
+     return {at:timestamp,looks:cells.map(look),top:b.top,left:b.left,W:b.W,H:b.H,word:word(),
        native:Array.from({length:bottom?b.top:sideTerm.rows},(_,y)=>(lineAt(y)?.translateToString()||'').slice(0,bottom?undefined:b.left-2)),
        inside:Array.from({length:b.H-2},(_,y)=>(lineAt(b.top+1+y)?.translateToString()||'').slice(b.left+1,b.left+b.W-1)),
        cursor:[sideTerm.buffer.active.cursorX,sideTerm.buffer.active.cursorY],
        screen:Array.from({length:sideTerm.rows},(_,y)=>lineAt(y)?.translateToString()||'')};};
-   const until=async want=>{const began=Date.now();while(Date.now()-began<6000){await flush();if(word()===want)return true;await sleep(10);}return false;};
-   const watch=async ms=>{const chunks=[];const sub=child.onData(t=>chunks.push(t));await sleep(ms);sub.dispose();await flush();return chunks;};
+   const readings=[];
+   paints.onPaint=(number,paint,at)=>readings.push({number,paint,value:read(at)});
+   const firstState=async (after,want,marker)=>{
+     const result=await observed(()=>readings.find(r=>r.number>after&&r.value?.word===want&&
+       r.value.native.some(row=>row.includes(marker))));
+     if(!result)throw Error('no complete '+want+' border with '+marker);
+     return result;
+   };
+   const sample=async ()=>{
+     const number=paints.sampleNumber();
+     const result=await observed(()=>readings.find(r=>r.number===number));
+     if(!result)throw Error('no complete border paint '+number);
+     return result;
+   };
+   const between=(from,through)=>readings.filter(r=>r.number>from.number&&r.number<=through.number);
    const send=text=>rpc(cfg.inlet,{batch:Buffer.from(text).toString('base64')});
    // The title first, so the panel has its rows before the turn (a row added later changes the frame's size).
    const now=Date.now()/1000;
    fs.writeFileSync(cfg.title,JSON.stringify({title:'BORDER_MOTION_TITLE',title_ts:now,ts:now,source:'test'}));
-   {const began=Date.now();while(Date.now()-began<5000&&!read()?.screen.some(row=>row.includes('BORDER_MOTION_TITLE'))){await flush();await sleep(20);}}
+   await observed(()=>readings.find(r=>r.value?.screen.some(row=>row.includes('BORDER_MOTION_TITLE'))),5000);
    // Running, with a draft standing in the native's input row.
+   const runStart=paints.received;
    await send('turn-open\rDRAFT_TEXT');await waitFor(/DONE_turn-open/);
-   const opened=Date.now();let first=null;
-   while(Date.now()-opened<6000){await flush();const r=read();if(r&&r.looks.some(x=>/^[0-3]$/.test(x))){first=r;break;}await sleep(10);}
-   borderMotion.lit_after_ms=Date.now()-opened;
-   // (The terminal here takes a large paint in pieces: the readings start once that paint is in.)
-   await sleep(60);await flush();first=first&&read();
-   const chunks=[];const sub=child.onData(t=>chunks.push(t));
-   await sleep(950);await flush();const second=read();
-   await sleep(950);await flush();const third=read();sub.dispose();
-   Object.assign(borderMotion,{first,second,third,chunks,window_ms:third&&first?third.at-first.at:0});
+   const opened=performance.now();
+   const first=await firstState(runStart,'running','DRAFT_TEXT');
+   borderMotion.lit_after_ms=Math.max(0,first.value.at-opened);
+   await sleep(950);const second=await sample();
+   await sleep(950);const third=await sample();
+   Object.assign(borderMotion,{first:first.value,second:second.value,third:third.value,
+     paints:between(first,third).map(r=>r.paint),window_ms:third.value.at-first.value.at});
    // Waiting: the whole frame breathes red (256 colors here: a shade every 1.2 s).
    // (The draft goes in as its own line first.)
-   await send('\rturn-wait\r');await waitFor(/DONE_turn-wait/);borderMotion.waiting=await until('waiting');
-   await sleep(100);await flush();const w1=read();const waitChunks=await watch(1300);const w2=read();
-   Object.assign(borderMotion,{w1,w2,wait_chunks:waitChunks});
+   const waitStart=paints.received;
+   await send('\rturn-wait\r');
+   const w1=await firstState(waitStart,'waiting','DONE_turn-wait');
+   // Allow the first breath beat in the same 100 + 1300 ms window. Its cursor
+   // save/restore identifies it even if it paints the wrong shade.
+   await sleep(1400);
+   const waitEnd=await sample();
+   const waitPaints=between(w1,waitEnd);
+   const beat=waitPaints.find(r=>r.paint.startsWith(PAINT_OPEN+'\x1b7')&&r.paint.endsWith('\x1b8'+PAINT_CLOSE));
+   const w2=beat??waitEnd;
+   const waitingLooks=readings.filter(r=>r.number>waitStart&&r.number<=waitEnd.number&&r.value?.word==='waiting')
+     .map(r=>[r.number<w2.number,[...new Set(r.value.looks)]]);
+   Object.assign(borderMotion,{w1:w1.value,w2:w2.value,waiting_looks:waitingLooks,wait_paints:waitPaints.map(r=>r.paint)});
    // Idle: the still neutral frame, nothing sent for it.
-   await send('turn-close\r');await waitFor(/DONE_turn-close/);borderMotion.idle=await until('idle');
-   await sleep(300);await flush();const i1=read();const idleChunks=await watch(600);const i2=read();
-   Object.assign(borderMotion,{i1,i2,idle_chunks:idleChunks});
+   const idleStart=paints.received;
+   await send('turn-close\r');await firstState(idleStart,'idle','DONE_turn-close');
+   await sleep(300);const i1=await sample();
+   await sleep(600);const i2=await sample();
+   Object.assign(borderMotion,{i1:i1.value,i2:i2.value,idle_paints:between(i1,i2).map(r=>r.paint)});
+   paints.onPaint=null;
  }
  const ruleMotion={};
  if(cfg.scenario==='rule-motion'){
@@ -988,9 +1077,9 @@ class SessionShellPTYTest(unittest.TestCase):
             out.append((row,col));col+=2 if unicodedata.east_asian_width(token) in 'WF' else 1
         return out
 
-    def beats(self,chunks):
-        # The beat's own writes (the spinner and the moving frame): each in one synchronized update with the cursor kept.
-        return [c for c in chunks if c.startswith('\x1b[?2026h\x1b7') and c.endswith('\x1b8\x1b[?2026l')]
+    def beats(self,paints):
+        # The beat's own writes (the spinner and the moving frame) keep the cursor.
+        return [paint for paint in paints if paint.startswith('\x1b[?2026h\x1b7') and paint.endswith('\x1b8\x1b[?2026l')]
 
     @staticmethod
     def frame_cells(reading):
@@ -1031,7 +1120,7 @@ class SessionShellPTYTest(unittest.TestCase):
         # The beat: at most ten a second, each only the frame's changed cells and the spinner glyph,
         # never the native area, never the panel's inside, never the whole frame.
         frame=self.frame_cells(first)|self.frame_cells(second)|self.frame_cells(third)
-        beats=self.beats(result['chunks']);seconds=result['window_ms']/1000
+        beats=self.beats(result['paints']);seconds=result['window_ms']/1000
         self.assertTrue(len(beats)>=7*seconds and len(beats)<=10.5*seconds+1,(len(beats),seconds))
         for chunk in beats:
             written=self.written_cells(chunk)
@@ -1041,21 +1130,24 @@ class SessionShellPTYTest(unittest.TestCase):
         return {'beats':len(beats),'seconds':round(seconds,2),'beats_per_second':round(len(beats)/seconds,1),
                 'bytes_per_beat':round(sum(sizes)/len(sizes)),'max_beat_bytes':max(sizes),
                 'cells_per_beat':round(sum(len(self.written_cells(c)) for c in beats)/len(beats),1),
-                'other_writes':len(result['chunks'])-len(beats)}
+                'other_writes':len(result['paints'])-len(beats)}
 
     def check_border_wait_and_idle(self,result):
         w1,w2,i1,i2=result['w1'],result['w2'],result['i1'],result['i2']
-        self.assertTrue(result['waiting'],result);self.assertTrue(result['idle'],result)
+        self.assertEqual([w1['word'],w2['word']],['waiting','waiting'])
+        self.assertEqual([i1['word'],i2['word']],['idle','idle'])
         # Waiting: every line cell of the frame one red at a time, the brightest first, a shade 1.2 s on.
         tones=[{x for x in w['looks'] if x!='t'} for w in (w1,w2)]
         self.assertEqual(tones,[{'p217'},{'p210'}],tones)
+        for before_beat,looks in result['waiting_looks']:
+            self.assertEqual(set(looks)-{'t'},{'p217' if before_beat else 'p210'},looks)
         self.assertEqual(w1['native'],w2['native']);self.assertEqual(w1['cursor'],w2['cursor'])
-        waits=self.beats(result['wait_chunks'])
+        waits=self.beats(result['wait_paints'])
         self.assertTrue(1<=len(waits)<=2,len(waits))
         for chunk in waits:self.assertTrue(set(self.written_cells(chunk))<=self.frame_cells(w1))
         # Idle: the still neutral frame; nothing is sent for it.
         self.assertTrue(set(i1['looks'])<={'b','t'},i1['looks']);self.assertEqual(i1['looks'],i2['looks'])
-        self.assertEqual(self.beats(result['idle_chunks']),[])
+        self.assertEqual(self.beats(result['idle_paints']),[])
         return {'wait_beats':len(waits),'wait_bytes':[len(c.encode()) for c in waits]}
 
     def test_the_outer_frame_turns_on_the_spinner_beat_sending_only_its_changed_cells(self):
@@ -1078,7 +1170,7 @@ class SessionShellPTYTest(unittest.TestCase):
         load.update(self.check_border_wait_and_idle(result))
         print(json.dumps({'event':'session-shell-border-motion-bottom','rows':first['H'],**load}))
         top=min(result[k]['top'] for k in ('first','second','third'))
-        for chunk in self.beats(result['chunks']):
+        for chunk in self.beats(result['paints']):
             self.assertTrue(all(row>top for row,_ in self.written_cells(chunk)),chunk)
 
     def test_the_head_rule_moves_under_a_lit_still_frame_by_default(self):
