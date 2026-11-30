@@ -331,6 +331,19 @@ class FrameCritiqueTest(F.F.FramedBase):
         self.assertEqual({row["state"] for row in results.values()}, {"cancelled"}, results)
         self.assertEqual(C.display(self.route)["reports"], [])
 
+    def test_cancellation_preserves_a_reply_that_already_completed(self):
+        self.make_drafts()
+        self.start()
+
+        def cancel_at_join(**_kwargs):
+            F.R.close_route(self.route, self.path, summary="fixture stop", jobs=self.jobs)
+            return {"state": "interrupted", "stop_reason": "cancelled"}
+
+        with mock.patch.object(C, "join_selected_attempts", side_effect=cancel_at_join):
+            results = self.run_pair(hold="codex")
+        self.assertEqual(results["frame"]["state"], "answered", results)
+        self.assertIn('"reference_only": true', (self.directory / "frame.md").read_text())
+
     def test_choice_can_finish_while_the_critique_is_running(self):
         self.make_drafts()
         first = self.start()

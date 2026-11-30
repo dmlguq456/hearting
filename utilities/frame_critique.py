@@ -17,7 +17,7 @@ from capability_route_markers import completion_dir
 from codex_dispatch_terminal import review_dialogue_report_bytes as report_bytes
 from dispatch_attempt_policy import committed_outcome
 from dispatch_completion_join import JoinContractError, exact_attempt_row, join_selected_attempts, route_completion_evidence
-from dispatch_contract import completion_attempt_readiness, completion_marker_is_current
+from dispatch_contract import attempt_process_quiescence, completion_attempt_readiness, completion_marker_is_current
 from dispatch_lifecycle import DETACHED, run_forwarding_termination, select_launch_lifecycle
 import route_authority
 import route_parent_close
@@ -243,11 +243,19 @@ def _critique(route, jobs, case, directory, root, drafts, bodies, index, stop):
         reason = _launch_failure_reason(launch)
         return {"state": stop() or (reason if reason != "-" else "not-registered"), "attempt": aid}
     meta = row.metadata
-    if (joined["state"] != "ready" or committed_outcome(row.status, meta) != "succeeded"
-            or (meta.get("route_id"), meta.get("route_hash"), meta.get("continues_attempt_id"),
-                meta.get("harness"), meta.get("model")) !=
-                (child["route_id"], child["route_hash"], own["attempt"], harness, model)):
-        return {"state": stop() or committed_outcome(row.status, meta) or "unavailable", "attempt": aid}
+    if ((meta.get("route_id"), meta.get("route_hash"), meta.get("continues_attempt_id"),
+         meta.get("harness"), meta.get("model")) !=
+            (child["route_id"], child["route_hash"], own["attempt"], harness, model)):
+        return {"state": "reply-identity-mismatch", "attempt": aid}
+    outcome = committed_outcome(row.status, meta)
+    interrupted = joined["state"] == "interrupted"
+    # Stop can win the observer's next check even after the exact attempt settled.
+    # Keep that report as a reference without waiting for unfinished attempts.
+    settled = joined["state"] == "ready" or (interrupted and outcome == "succeeded"
+        and attempt_process_quiescence(meta, terminal_receipt=True).state == "quiescent")
+    if not settled or outcome != "succeeded":
+        state = stop() or ("unavailable" if outcome == "succeeded" else outcome)
+        return {"state": state, "attempt": aid}
     artifact, reason = route_completion_evidence(meta, worktree=route["cwd"])
     if not artifact:
         return {"state": reason, "attempt": aid}
@@ -255,7 +263,7 @@ def _critique(route, jobs, case, directory, root, drafts, bodies, index, stop):
     if not body.strip():
         return {"state": "empty-report", "attempt": aid}
     notes = {"author": own, "peer": peer, "reply_attempt": aid, "session": meta.get("session"),
-             "reference_only": bool(stop()) or _gate_status(route, jobs) != "not-raised"}
+             "reference_only": interrupted or bool(stop()) or _gate_status(route, jobs) != "not-raised"}
     target = directory / f"{own['node']}.md"
     _write_once(directory, target, ("# Frame cross-critique\n\n"
                                    "```json\n" + json.dumps(notes, ensure_ascii=False, indent=2)
