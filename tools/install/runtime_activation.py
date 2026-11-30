@@ -3448,9 +3448,18 @@ def _journal_dest_allowed(runtime: str, dest: Path, scope: str) -> bool:
         and relative.parts[2].endswith(".md")
     ):
         return True
-    if runtime == "opencode" and relative.parts == (
-        "plugins", "hearting-guards.js"
-    ):
+    if runtime == "opencode" and relative.parts in {
+        ("plugins", "hearting-guards.js"),
+        ("plugins", "herdr-agent-state.js"),
+        ("plugins", "hearting-tui-identity", "tui.ts"),
+        ("plugins", "hearting-session-shell", "tui.js"),
+        ("herdr-tui-session.js",),
+        ("herdr-opencode", "tui.js"),
+        ("tui", "hearting-tui-identity.ts"),
+        ("tui", "hearting-route-status.tsx"),
+        ("tui", "hearting-owned-tui.json"),
+        ("tui", "hearting-owned-cli.json"),
+    }:
         return True
     if runtime == "opencode" and relative.parts == (
         "plugins", "hearting-guards", "index.ts"
