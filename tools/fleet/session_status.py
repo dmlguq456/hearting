@@ -1013,6 +1013,26 @@ def panel_backlog_items(parsed, own, first=PANEL_ITEMS):
     return items, backlog_total(parsed)
 
 
+def panel_ranked_topics(parsed):
+    """One preview per named topic with a ranked item. Use its best rank and the first item at that rank."""
+    ranks = {}
+    for group in parsed["groups"]:
+        for item in group["items"]:
+            if item.get("topic") and item.get("priority"):
+                key = (group["name"], item["topic"])
+                order = (item["priority"], item["at"])
+                if key not in ranks or order < ranks[key]:
+                    ranks[key] = order
+    chosen = sorted(ranks, key=ranks.get)[:PANEL_ITEMS]
+    rows = []
+    for campaign, topic in chosen:
+        title = topic
+        if campaign and any(other != campaign and name == topic for other, name in chosen):
+            title = f"{topic} · {campaign}"
+        rows.append({"text": transcript.clean(title)[:PANEL_TEXT], "key": "t:" + _digest(campaign, topic)})
+    return rows
+
+
 def _sign(path):
     """A document's identity for the read-again test: its path, modification time (ns), size, inode and change time (ns), as text; None
     where there is none.  (The inode and the change time catch a same-size rewrite within one tick of a coarse clock, on a network
@@ -1055,6 +1075,7 @@ def panel_lists(cwd, view, have=None, now=None):
             out["backlog"] = {"same": True}
         else:
             items, total, has, more, counts = [], 0, False, False, None
+            topic_rows = None
             lines, more = read_backlog(root) if sign is not None else (None, False)
             if lines is not None:
                 has = True
@@ -1064,7 +1085,10 @@ def panel_lists(cwd, view, have=None, now=None):
                 topics = backlog_topics(parsed)
                 if topics:
                     counts["topics"] = len(topics)
+                    topic_rows = panel_ranked_topics(parsed)
             out["backlog"] = {"sign": sign, "has_doc": has, "items": items, "total": total, "more": more is True, "counts": counts}
+            if topic_rows is not None:
+                out["backlog"]["topic_rows"] = topic_rows
         return out
     except Exception:  # noqa: BLE001 -- the panel draws on without its lists
         return None

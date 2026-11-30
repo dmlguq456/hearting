@@ -714,7 +714,8 @@ function statusDoc(){
 // The backlog part stands wherever the status one does (an artifact root): its word dim when the document is not there or cannot be read.
 function backlogDoc(){
   if(!(statusValue&&typeof statusValue.word==='string'))return null;
-  const items=listItems(panelLists.backlog);
+  const source=panelLists.backlog;
+  const items=listItems(source?.counts?.topics>0&&Array.isArray(source.topic_rows)?{items:source.topic_rows}:source);
   return {word:'BACKLOG',has_doc:panelLists.backlog?.has_doc===true,items,total:listTotal(panelLists.backlog,items),more:panelLists.backlog?.more===true,...(listCounts(panelLists.backlog)?{counts:listCounts(panelLists.backlog)}:{})};}
 function askStatus(dirty=false,routes=statusRoutes()){
   if(statusAsking){statusAgain=true;statusAgainDirty=statusAgainDirty||dirty;return;}

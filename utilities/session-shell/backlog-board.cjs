@@ -215,6 +215,19 @@ function prepare(board, bs, t) {
   if (bs.axis === 'topic' && !(board.counts.topics > 0)) { bs.axis = 'kind'; bs.ready = false; t.fold = new Set(); t.items = new Set(); t.sel = ''; }
   if (bs.ready) return;
   bs.ready = true;
+  if (bs.axis === 'topic' && t.sel?.startsWith('t:')) {
+    // The panel names a topic by its campaign and name (session_status._digest), so a reorder still opens the same group.
+    const index = board.topics.findIndex(({ campaign, name }) => {
+      const digest = require('node:crypto').createHash('sha256').update(campaign + '\0' + name).digest('hex').slice(0, 12);
+      return t.sel === 't:' + digest;
+    });
+    if (index >= 0 && board.items.some(r => r.topic === index)) {
+      const group = 'topic:' + index;
+      t.fold.add(group);
+      t.sel = 'g:' + group;
+      return;
+    }
+  }
   const list = ordered(board, bs), at = list.find(e => e.r.key === t.sel) || list[0];
   if (at) { t.fold.add(at.g.id); t.sel = at.r.key; }
 }

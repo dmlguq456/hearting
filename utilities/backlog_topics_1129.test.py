@@ -400,6 +400,24 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
+    def test_clicking_a_ranked_topic_reveals_its_group_after_the_board_order_changes(self):
+        doc = ("## A\n### Shared\n- A job\n  priority: 3\n"
+               "### Left out\n- Unranked\n"
+               "## B\n### Shared\n- Old job\n  priority: 1\n- Another\n  priority: 2\n"
+               "### Third\n- Last job\n  priority: 4\n")
+        self.answer(doc)
+        panel = self.status.panel_lists(self.root, {})["backlog"]
+        self.assertEqual(panel["counts"]["topics"], 4)
+        self.assertEqual([row["text"] for row in panel["topic_rows"]], ["Shared · B", "Shared · A", "Third"])
+        key = panel["topic_rows"][0]["key"]
+        self.node("const t={sel:" + json.dumps(key) + ",fold:new Set(),items:new Set()},bs=board.newState(b);" + r"""
+board.prepare(b,bs,t);
+assert.deepEqual([...t.fold],['topic:3']);
+assert.equal(t.sel,'g:topic:3');
+const rows=screenOf(b,{bs,t}).join('\n');
+assert(rows.includes('Shared · B') && rows.includes('Old job') && rows.includes('Another'));
+""", text=doc.replace("## A\n", "## A\n### Earlier\n- New job\n"))
+
     def test_a_document_with_a_topic_opens_on_topic_with_both_numbers(self):
         self.node(r"""
 const st=fresh(),s=screen(st);

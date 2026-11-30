@@ -277,6 +277,11 @@ for(const name of ['notes','tbd_notes']){const {a}=at({width:44,height:40,backlo
         self.node(r"""
 const d=JSON.parse(process.argv[2]).ranked;
 d.counts.topics=2;
+d.items=[{key:'t:123456789abc',text:'Find the answered question'}];
+const full=lines(draw({width:70,height:40,backlog:d}));
+assert(full.some(row=>/^│ +· Find the answered question +│$/.test(row)),full.join('\n'));
+assert(full.find(row=>row.includes('BACKLOG')).includes('BACKLOG 2 topics'));
+assert(!full.find(row=>row.includes('BACKLOG')).includes('Discuss'));
 for(const layout of [{side:true,width:70,height:40},{side:true,width:80,height:14},{side:false,width:120,height:14}]){
   const render=()=>lines(draw({...layout,status:status(),backlog:d,routes:1})).find(row=>row.includes('BACKLOG'));
   assert(render().includes('BACKLOG 2 topics'),render());

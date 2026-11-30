@@ -2369,7 +2369,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const hidden=Math.max(0,total-backlogShown);
       const label=topicCountWords(doc)||(hidden>0||doc.more===true?countWords(hidden,doc.more===true):'');
       const plus=label?[text(' '+label,'loc_repo')]:[];
-      const talk=doc.counts&&Number.isInteger(doc.counts.discuss)&&doc.counts.discuss>=0?String(Math.min(doc.counts.discuss,99999)):null;
+      const talk=!topicCountWords(doc)&&doc.counts&&Number.isInteger(doc.counts.discuss)&&doc.counts.discuss>=0?String(Math.min(doc.counts.discuss,99999)):null;
       const word=faint?text('BACKLOG','dim'):{...text('BACKLOG','plain'),bold:true};
       const tries=faint?[[]]:[...(talk===null?[]:plus.length?[[...plus,text(' · Discuss '+talk,'loc_repo')],[...plus,text(' Discuss '+talk,'loc_repo')]]:[[text(' Discuss '+talk,'loc_repo')]]),plus,[]];
       return [pad(IND),...narrow(()=>{
@@ -2385,6 +2385,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const thisYear=backlogDoc&&Number.isInteger(backlogDoc.year)?backlogDoc.year:new Date().getFullYear();
     const dayOf=item=>{const date=String(item.date||'');return /^\d{4}-\d{2}-\d{2}$/.test(date)?(date.startsWith(thisYear+'-')?date.slice(5):date.slice(2)):'—';};
     const backlogLine=(item,days=5)=>{
+      if(item.key?.startsWith('t:'))return cut([pad(2),text('· ','dim'),text(clean(item.text).trim(),'loc_repo')],inner);
       const kind=KIND_WORDS[item.kind]||KIND_WORDS.tbd,st=STATE_WORDS[item.state];
       const state=st?{...text(st.word.padEnd(7)+' ',st.key),...(st.bold?{bold:true}:{})}:text('—'.padEnd(7)+' ','dim');
       const area=cut([text(clean(String(item.area||'')).trim()||'—','dim')],8);
