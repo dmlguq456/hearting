@@ -9,9 +9,9 @@ cancelled. A delivery receipt never changes the work state and the work state
 never changes a delivery obligation, with one exception: a revision that was
 superseded or cancelled before it was delivered is not sent (`withdrawn`).
 
-A request is closed only by an explicit final or reject report, or by the
-requester's cancel. Nothing here infers completion from text, a first line or a
-route ending.
+A request is closed by an explicit final or reject report or by cancellation.
+An opted-in discussion cancels at its deadline. Nothing here infers completion
+from text, a first line or a route ending.
 
 Records live beside the peer-message transfers:
 ``<peer-state-root>/peer-messages/requests/<id>.json`` (0600, atomic replace).
@@ -56,6 +56,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 SCHEMA = "peer-request-v1"
 REF_SCHEMA = "peer-request-ref-v1"
 RETENTION_SECONDS = 14 * 86400  # the obligation retention (peer_obligations)
+DISCUSSION_SECONDS = 30 * 60
+_DISCUSSION_DEADLINE = "discussion-deadline"
 _ID = re.compile(r"rq-[0-9a-f]{6}\Z")
 _SAFE = re.compile(r"[A-Za-z0-9._-]{1,160}\Z")
 _HARNESSES = ("claude", "codex", "opencode")
@@ -73,6 +75,7 @@ _RESULT_LIMIT = 120
 _LOCK_WAIT_S = 10.0
 SHOW_COMMAND = 'python3 "$AGENT_HOME/utilities/peer-steward.py" show'
 REPORT_COMMAND = 'python3 "$AGENT_HOME/utilities/peer-steward.py" report'
+REQUEST_COMMAND = 'python3 "$AGENT_HOME/utilities/peer-steward.py" request'
 
 
 def report_commands(request_id, revision):
@@ -448,6 +451,8 @@ def _apply(record, entry, transfer_ref=None):
             for revision in record["revisions"]:
                 if revision.get("state") == "current":
                     revision["state"] = "superseded"
+                    if discussion_revision(record, revision["n"]):
+                        record["state"] = "open"
         applied = _revision(number, entry.get("label", ""), ref, state=state)
         record["revisions"].append(applied)
         record["revisions"].sort(key=lambda r: r["n"])
@@ -460,6 +465,8 @@ def _apply(record, entry, transfer_ref=None):
             return None  # its revision is not applied yet; the next settle does both in order
         if ref not in applied["followups"]:
             applied["followups"].append(ref)
+        if "discussion_digest" in entry:
+            applied["discussion_digest"] = entry["discussion_digest"]
         _event(record, "followup", revision=entry["revision"])
     elif what == "report":
         target = revision_of(record, entry["revision"])
@@ -473,6 +480,8 @@ def _apply(record, entry, transfer_ref=None):
                    "artifact": entry.get("artifact", ""), "transfer_ref": ref,
                    "reporter": entry.get("reporter"), "at": entry["at"],
                    "elapsed": max(0.0, entry["at"] - started), "late": late}
+        if "discussion_digest" in entry:
+            applied["discussion_digest"] = entry["discussion_digest"]
         record["reports"].append(applied)
         record["reports"].sort(key=lambda r: r["n"])
         if not late:
@@ -497,7 +506,7 @@ def _applied(record, entry_ref, transfer_ref):
     return None
 
 
-def _settle_locked(record, *, known=None, transfer_ref=None):
+def _settle_locked(record, *, known=None, transfer_ref=None, now=None):
     """Apply every reservation whose seal exists, oldest first. ``known`` is a
     reservation its own writer just sealed (as ``transfer_ref``)."""
     changed, result = False, None
@@ -520,18 +529,26 @@ def _settle_locked(record, *, known=None, transfer_ref=None):
             record["revisions"].sort(key=lambda r: r["n"])
             record["sending"] = [o for o in _sending(record) if o.get("ref") != lower["ref"]]
             changed = True
+    now = time.time() if now is None else now
+    if _discussion_due(record, now):
+        _cancel_locked(record, _DISCUSSION_DEADLINE, now, deadline=True)
+        changed = True
     return changed, result
 
 
-def settle(request_id):
-    """Finish an interrupted confirmation from its seal; the settled record (or None)."""
+def _needs_settlement(record, now):
+    return _sending(record) or _discussion_due(record, now)
+
+
+def settle(request_id, *, now=None):
+    """Finish interrupted confirmations, then apply the discussion deadline."""
     record = load(request_id)
-    if record is None or not _sending(record):
+    if record is None or not _needs_settlement(record, time.time() if now is None else now):
         return record
     try:
         with request_lock(request_id):
             record = _load_for_update(request_id)
-            changed, _result = _settle_locked(record)
+            changed, _result = _settle_locked(record, now=now)
             if changed:
                 _store(record)
             return record
@@ -590,7 +607,7 @@ def abort(request_id, reserved_ref):
 
 # --- creation and revisions -------------------------------------------------
 
-def open_request(requester, recipient, *, title, address="", label=""):
+def open_request(requester, recipient, *, title, address="", label="", discussion=False, deadline=None):
     """Write a new request with revision 1 reserved: ``(record, reservation)``.
 
     It is listed for both sessions at once (as not confirmed until its seal exists)."""
@@ -605,6 +622,10 @@ def open_request(requester, recipient, *, title, address="", label=""):
                   "requester": _identity(requester), "recipient": _identity(recipient),
                   "address": clean(address, 200), "state": "preparing",
                   "revisions": [], "reports": [], "cancel": None, "events": [], "sending": []}
+        if discussion:
+            record["discussion_deadline"] = now + DISCUSSION_SECONDS
+            if deadline is not None:
+                record["discussion_deadline"] = min(deadline, record["discussion_deadline"])
         entry = _reservation(record, "revision", "request", 1, 1, label=clean(label, 80))
         if _publish_new(directory / (request_id + ".json"), record):
             with contextlib.suppress(OSError, ValueError):
@@ -679,19 +700,85 @@ def revision_of(record, number):
     return None
 
 
-def reserve_message(request_id, *, label=None):
+# Only the opening revision opts in. A new label starts an ordinary revision.
+def discussion_revision(record, number):
+    return number == 1 and type(record.get("discussion_deadline")) in (float, int)
+
+
+def _discussion_due(record, now):
+    return (discussion_revision(record, 1) and now >= record["discussion_deadline"]
+            and record["state"] in _OPEN_STATES + ("preparing",)
+            and (not record["revisions"] or current_revision(record)["n"] == 1))
+
+
+def _discussion_reports(record):
+    return [report for report in record["reports"] + _sending(record, "report")
+            if report["revision"] == 1]
+
+
+def _discussion_followup(record, target):
+    if target and target["followups"]:
+        return {"ref": target["followups"][0], "n": 1,
+                "discussion_digest": target.get("discussion_digest")}
+    return next((entry for entry in _sending(record, "followup") if entry["revision"] == 1), None)
+
+
+def discussion_partial(record):
+    return next((report for report in record["reports"] if report["revision"] == 1
+                 and report["kind"] == "partial" and not report.get("late")), None)
+
+
+def discussion_followup_ready(record, target, received):
+    partial = discussion_partial(record)
+    return (partial is not None and not _discussion_followup(record, target)
+            and all(report["kind"] == "partial" for report in _discussion_reports(record))
+            and received(partial["transfer_ref"]))
+
+
+def discussion_report_kinds(record, target, received):
+    reports = _discussion_reports(record)
+    if not received(target["transfer_ref"]) or any(report["kind"] != "partial" for report in reports):
+        return ()
+    if not reports:
+        return ("partial", "final", "reject")
+    if not reports[0].get("transfer_ref"):
+        return ()
+    followup = _discussion_followup(record, target)
+    if not followup:
+        return ("reject",)
+    return ("final", "reject") if received(followup["ref"]) else ()
+
+
+def discussion_summary(result, remaining, evidence):
+    return "결론: %s\n남은 이견: %s\n근거: %s" % (result or "-", remaining or "-", evidence or "-")
+
+
+def _settled_for_update(request_id):
+    record = _load_for_update(request_id)
+    changed, _ = _settle_locked(record)
+    if changed:
+        _store(record)
+    return record
+
+
+def reserve_message(request_id, *, label=None, digest=None, received=None):
     """Reserve the requester's next message: ``(record, reservation)``.
 
     A label that differs from the newest revision's makes a new revision (number
     fixed here, under the lock); otherwise it is a follow-up of the newest one."""
     with request_lock(request_id):
-        record = _load_for_update(request_id)
-        _settle_locked(record)
+        record = _settled_for_update(request_id)
         if record["state"] == "preparing":
             raise ValueError("request-incomplete")
+        newest, newest_label = _latest_revision(record)
+        target = revision_of(record, newest)
+        discussion = discussion_revision(record, newest) and (label is None or label == newest_label)
+        if discussion:
+            previous = _discussion_followup(record, target)
+            if previous and digest and previous.get("discussion_digest") == digest:
+                return record, dict(previous, reused=True, revision=newest)
         if record["state"] not in _OPEN_STATES:
             raise ValueError("request-closed")
-        newest, newest_label = _latest_revision(record)
         if label is not None and label != newest_label:
             # Every send has its own reservation and ref, the next number above every
             # applied and reserved revision. An earlier reservation without a seal is
@@ -700,8 +787,14 @@ def reserve_message(request_id, *, label=None):
                       + [e["n"] for e in _sending(record, "revision")] + [0])
             entry = _reservation(record, "revision", "request", top + 1, top + 1,
                                  label=clean(label, 80))
+        elif discussion:
+            if previous:
+                raise ValueError("discussion-followup-used")
+            if not received or not discussion_followup_ready(record, target, received):
+                raise ValueError("discussion-partial-unreceived")
+            entry = _reservation(record, "followup", "followup", newest, 1,
+                                 label=newest_label, discussion_digest=digest)
         else:
-            target = revision_of(record, newest)
             serial = (len(target["followups"]) if target else 0) + len(
                 [e for e in _sending(record, "followup") if e.get("revision") == newest]) + 1
             entry = _reservation(record, "followup", "followup", newest, serial,
@@ -711,25 +804,37 @@ def reserve_message(request_id, *, label=None):
 
 
 def reserve_report(request_id, *, kind, revision, result="", remaining="", artifact="",
-                   reporter=None):
+                   reporter=None, digest=None, received=None):
     """Reserve one report: ``(record, reservation)``; its number is fixed here.
 
     The report belongs to the revision it answers. A report for a revision that is
     no longer current, or for a request already closed, is `late`: once applied it
     is kept on that revision and changes neither the request state nor the newest
-    result. A partial report keeps the request open. Running the same report
-    command again reserves another report: it is a new report, not a retry.
+    result. A partial report keeps the request open. A discussion has one partial
+    and one terminal slot, counting both reserved and sealed reports.
     """
     if kind not in ("partial", "final", "reject"):
         raise ValueError("report-kind-invalid")
     with request_lock(request_id):
-        record = _load_for_update(request_id)
-        _settle_locked(record)
+        record = _settled_for_update(request_id)
         if record["state"] == "preparing":
             raise ValueError("request-incomplete")
         target = revision_of(record, revision)
         if target is None:
             raise ValueError("revision-unknown")
+        discussion = discussion_revision(record, revision)
+        if discussion:
+            previous = next((report for report in _discussion_reports(record)
+                             if (report["kind"] == "partial") == (kind == "partial")), None)
+            if previous:
+                if digest and previous.get("discussion_digest") == digest:
+                    return record, dict(previous, reused=True,
+                                        ref=previous.get("transfer_ref") or previous["ref"])
+                raise ValueError("discussion-report-used")
+            if (record.get("cancel") or {}).get("deadline"):
+                raise ValueError("request-closed")
+            if not received or kind not in discussion_report_kinds(record, target, received):
+                raise ValueError("discussion-report-out-of-turn")
         late = target.get("state") != "current" or record["state"] in _CLOSED_STATES
         number = max([r["n"] for r in record["reports"]] + [e["n"] for e in _sending(record, "report")]
                      + [0]) + 1
@@ -738,6 +843,8 @@ def reserve_report(request_id, *, kind, revision, result="", remaining="", artif
                              remaining=clean(remaining, 400), artifact=clean(artifact, 300),
                              reporter=_identity(reporter) if _endpoint(reporter) else None,
                              late=late)
+        if discussion:
+            entry["discussion_digest"] = digest
         _store(record)
         return record, entry
 
@@ -746,18 +853,30 @@ def cancel(request_id, *, reason=""):
     """Cancel the open work. Every non-superseded revision becomes `cancelled`;
     a revision still reserved is cancelled when it is applied."""
     with request_lock(request_id):
-        record = _load_for_update(request_id)
-        _settle_locked(record)
+        record = _settled_for_update(request_id)
         if record["state"] not in _OPEN_STATES + ("preparing",):
             raise ValueError("request-closed")
-        for revision in record["revisions"]:
-            if revision.get("state") == "current":
-                revision["state"] = "cancelled"
-        record["state"] = "cancelled"
-        record["cancel"] = {"at": time.time(), "reason": clean(reason, 200), "notice_ref": None}
-        _event(record, "cancelled")
+        _cancel_locked(record, reason, time.time())
         _store(record)
         return record
+
+
+def _cancel_locked(record, reason, now, *, deadline=False):
+    target = current_revision(record)
+    cancellation = {"at": now, "reason": clean(reason, 200), "notice_ref": None}
+    if deadline:
+        cancellation["deadline"] = True
+    if discussion_revision(record, target["n"] if target else 1):
+        partial = discussion_partial(record) or {}
+        evidence = "%s 판 1 답 %d" % (record["id"], partial["n"]) if partial else ""
+        cancellation["summary"] = discussion_summary(
+            partial.get("result"), partial.get("remaining") or "[%s] 최종 답" % _name(record["recipient"]), evidence)
+    for revision in record["revisions"]:
+        if revision.get("state") == "current":
+            revision["state"] = "cancelled"
+    record["state"] = "cancelled"
+    record["cancel"] = cancellation
+    _event(record, "cancelled")
 
 
 def set_cancel_notice(request_id, notice_ref, *, failed=""):
@@ -822,7 +941,7 @@ def _session_requests(harness, sid, read_context):
         if requester_key not in keys and recipient_key not in keys:
             continue
         record = load(request_id)
-        if record is not None and _sending(record):
+        if record is not None and _needs_settlement(record, time.time()):
             record = load_settled(request_id)
         if record is None:
             continue
@@ -861,6 +980,8 @@ def withdrawn(row):
         if record is None:
             continue
         if record["state"] == "cancelled":
+            return True
+        if discussion_revision(record, parsed["revision"]) and _discussion_due(record, time.time()):
             return True
         revision = revision_of(record, parsed["revision"])
         if revision is not None and revision.get("state") in ("superseded", "cancelled"):
@@ -956,15 +1077,16 @@ def prune(now=None, *, examine=64):
 
 
 def maintain(now=None):
-    """The runner's due pass: settle every interrupted confirmation, then prune.
+    """The runner's due pass: settle confirmations and discussion deadlines, then prune.
     Returns ``{"settled": n, "pruned": n}``."""
+    now = time.time() if now is None else now
     settled = 0
     for request_id in sorted(_record_ids()):
         record = load(request_id)
-        if record is not None and _sending(record):
-            before = len(_sending(record))
-            after = load_settled(request_id)
-            if after is not None and len(_sending(after)) < before:
+        if record is not None and _needs_settlement(record, now):
+            after = settle(request_id, now=now)
+            if after is not None and (len(_sending(after)) < len(_sending(record))
+                                      or after["state"] != record["state"]):
                 settled += 1
     return {"settled": settled, "pruned": len(prune(now))}
 
@@ -1101,6 +1223,8 @@ def describe(record, *, rows=None, now=None):
             elapsed_text(report.get("elapsed") or 0), report.get("result", ""), report.get("remaining", "")))
     if record.get("cancel"):
         lines.append("cancelled reason=%s" % record["cancel"].get("reason", ""))
+        if record["cancel"].get("summary"):
+            lines.extend(record["cancel"]["summary"].splitlines())
     for entry in _sending(record):
         # Reserved, and its sealed message is not there: not confirmed, never dropped.
         what = {"revision": "revision=%d" % entry["n"],
