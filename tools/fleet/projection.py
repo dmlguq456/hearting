@@ -168,6 +168,7 @@ def _record_view(record, route_id, jobs, node_evidence=None, now=None, degradati
     which already resolve marks via `resolve_and_build_views`."""
     from . import route
     jobs = list(jobs)
+    now = time.time() if now is None else now
     scope = _ROUND_SCOPE.get()
     if scope is None:
         marks = route.resolve_gate_marks(
@@ -176,8 +177,7 @@ def _record_view(record, route_id, jobs, node_evidence=None, now=None, degradati
         ).get(route_id)
     else:
         marks = scope.gate_marks_for(record, route_id)
-    view = route._record_view(record, route_id, jobs, node_evidence or {},
-                             time.time() if now is None else now,
+    view = route._record_view(record, route_id, jobs, node_evidence or {}, now,
                              gate_marks_for_route=marks,
                              degradations_for_route=(degradations or {}).get(route_id, ()),
                              round_scope=_ROUND_SCOPE.get())
@@ -195,7 +195,7 @@ def _record_view(record, route_id, jobs, node_evidence=None, now=None, degradati
             node["elapsed_min"] = max(elapsed) if elapsed else None
         node["resource_run_ids"] = [r.run_id for r in children]
     view["progress"]["done"] = sum(n["state"] == "done" for n in view.get("nodes", ()))
-    return route.with_frame_corrections(view, record)
+    return route.with_review_dialogue(route.with_frame_corrections(view, record), record, now, scope)
 
 
 def _working_resources_for_record(record, jobs):

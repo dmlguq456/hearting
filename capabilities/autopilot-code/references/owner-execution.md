@@ -65,6 +65,15 @@ yield to explicit choices (`compose --profile light` needs no demand JSON).
 9. Keep stage and review scopes and independent review intact. Read any named policy section only when a Route step or receipt requests it.
 10. Write the selected report and final handoff; the shared controller closes runtime-v1 routes. Use a printed finish command for inline or legacy work.
 
+When a blocking implementation-review receipt offers a review dialogue, use
+it only with a specific disagreement on the reviewed revision or a failure
+condition repeated from the preceding independent verdict. Send the related
+blockers from one original review report together. If you made the work,
+supply your reproduction and proposed correction scope in the request.
+Otherwise the exact producing worker may
+answer. Use the available replies for the ordinary correction, including when
+the dialogue is skipped, incomplete or cancelled.
+
 ### Rules carried by the owner
 
 - At thorough+, after every selected `plan-check` leg has its completion marker, read all findings and write a merge memo with frontmatter `auxiliary_findings_considered`: exactly one disposition per realized auxiliary leg (for example, adopted or rejected). Run the printed `arbitrate` command. If the resolved arbiter is a route node (`auxiliary-arbiter-is-node:<node>`), that node records the dispositions in its own completion evidence instead. At strong+, read every selected implementation-review verdict, adopt the stricter verdict, union blocking findings, and record the merge before continuing past the existing gate.
