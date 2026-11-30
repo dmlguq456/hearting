@@ -970,7 +970,8 @@ class DispatchOwnerTests(unittest.TestCase):
                                  if line.startswith("adapter=")))
             with self.jobs.open("a", encoding="utf-8") as handle:
                 handle.write(f"2026-08-09T00:00:{index:02d}Z\tdone\t/repo\t/wt\towner\t"
-                             f"attempt_schema_version=2,registered_worker=1,attempt_id=att-r{index},harness={selected[-1]}\n")
+                             f"attempt_schema_version=2,registered_worker=1,attempt_id=att-r{index},"
+                             f"harness={selected[-1]},model_profile=light\n")
         self.assertEqual(selected, ["claude", "codex", "opencode"])
         self.assertIn("allocation_strategy=balanced", result.stdout)
 
