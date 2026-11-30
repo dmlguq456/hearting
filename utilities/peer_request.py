@@ -32,8 +32,8 @@ applies the reservation (`settle`): the seal is the evidence. A reservation
 whose seal does not exist stays in the record, shown as not confirmed, in both
 sessions' lists; it is never removed for that.
 
-Lock order: the per-request lock is the outermost lock. Nothing seals or
-delivers a message while holding it, and code holding a pending or seat lock
+Lock order: the discussion lock precedes the per-request lock and may span delivery.
+Nothing seals or delivers under a per-request lock. A pending or seat lock holder
 only reads request records (they are replaced atomically).
 """
 

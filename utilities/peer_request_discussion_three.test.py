@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import re
+import shlex
 import socketserver
 import threading
 import time
@@ -64,6 +65,21 @@ class ThreeSessionDiscussion(requests.Fixture):
         return [(seal["id"], seal["role"])
                 for path in (pr.requests_dir().parent / "transfers").glob("*.json")
                 if (seal := json.loads(path.read_text()).get("request"))]
+
+    def open_with_failed_seal(self, recipient):
+        send = pc._send
+
+        def fail_one_opening(*args, **kwargs):
+            if args[3]["session_id"] == recipient[1]:
+                return 5, "false", "", "", "fixture-seal-failed"
+            return send(*args, **kwargs)
+
+        with mock.patch.object(pc, "_send", fail_one_opening):
+            rc, out = self.cli(A, "request", "bee", self.question, "--discuss-with", "dee")
+        self.assertEqual(rc, 5, out)
+        self.assertIn("reason=fixture-seal-failed", out)
+        left, right = (field.removeprefix("request=") for field in out.splitlines()[0].split())
+        return left, right, out
 
     def partial(self, rq, recipient, caller=A, *, received=True, result="Keep one retry", remaining="Crash"):
         opening = pr.load(rq)["revisions"][0]["transfer_ref"]
@@ -147,6 +163,21 @@ class ThreeSessionDiscussion(requests.Fixture):
             self.assertNotEqual(self.request(B, rq, "different excerpt")[0], 0)
         self.assertCountEqual([rq for rq, role in self.transfer_roles() if role == "followup"], [left, right])
 
+    def test_rejection_without_a_partial_offers_the_requester_a_stop(self):
+        left, right = self.open_pair()
+        self.partial(left, B, result="Answer before rejection")
+        self.assertTrue(self.ack(pr.load(right)["revisions"][0]["transfer_ref"], C))
+        rc, out = self.report(C, right, rev=1, reject="Out of scope")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.ack(pc._field(out, "ref"), A))
+        self.assertIn("reason=discussion-partial-unreceived", self.request(A, left, "excerpt")[1])
+        for rq in (left, right):
+            with self.subTest(request=rq):
+                rc, out = self.show(A, rq)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual([line for line in out.splitlines() if line.startswith("next=")],
+                                 [f"next={pr.REQUEST_COMMAND} {rq} --cancel"], out)
+
     def test_shared_deadline_uses_thirty_minutes_and_honors_an_earlier_cutoff(self):
         left, right = self.open_pair()
         first, second = pr.load(left), pr.load(right)
@@ -202,6 +233,49 @@ class ThreeSessionDiscussion(requests.Fixture):
             self.assertIn("결론: Answer before stop", self.show(A, rq)[1])
         self.assertEqual(pr.load(left)["reports"][0]["transfer_ref"], ref)
 
+    def test_cancel_when_both_final_refuses_and_prints_new_summary_once(self):
+        left, right = self.open_pair()
+        for rq, recipient in ((left, B), (right, C)):
+            self.partial(rq, recipient)
+        for rq, recipient, result in ((left, B, "Retry"), (right, C, "Log")):
+            self.cross(rq, recipient, "excerpt from the other reply")
+            self.final(rq, recipient, result)
+        self.assertNotIn("summary", pr.load(left)["discussion_pair"])
+        rc, out = self.cli(A, "request", right, "--cancel")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"request={right} delivery=refused reason=request-closed", out.splitlines())
+        summary = pr.load(left)["discussion_pair"]["summary"]
+        self.assertIn("결론: Retry · Log", summary)
+        self.assertIn(summary, out)
+        self.assertEqual(self.cli(A, "request", left, "--cancel"),
+                         (1, f"request={left} delivery=refused reason=request-closed\n"))
+
+    def test_discussion_lock_contention_prints_a_single_refusal(self):
+        left, right = self.open_pair()
+        self.partial(left, B)
+        self.partial(right, C)
+        refusal = (1, f"request={left} delivery=refused reason=request-incomplete\n")
+        with mock.patch.object(pr, "_LOCK_WAIT_S", 0.03), pr.discussion_lock(pr.load(left)):
+            for args in (("excerpt",), ("--cancel",)):
+                with self.subTest(args=args):
+                    self.assertEqual(self.cli(A, "request", left, *args), refusal)
+
+        lock = pr.discussion_lock
+
+        @contextlib.contextmanager
+        def contend_before_revision_send(record):
+            with contextlib.ExitStack() as contender:
+                if pr.unconfirmed(record):
+                    contender.enter_context(lock(record))
+                with lock(record):
+                    yield
+
+        with self.subTest(args=("new question", "--rev", "new")), \
+                mock.patch.object(pr, "_LOCK_WAIT_S", 0.03), \
+                mock.patch.object(pr, "discussion_lock", contend_before_revision_send):
+            self.assertEqual(self.cli(A, "request", left, "new question", "--rev", "new"), refusal)
+            self.assertEqual(pr.unconfirmed(pr.load(left)), [])
+
     def test_resuming_only_publishes_the_remaining_reserved_id(self):
         send = pc._send_handed_request
         remembered = []
@@ -234,6 +308,26 @@ class ThreeSessionDiscussion(requests.Fixture):
         self.assertCountEqual(self.transfer_roles(), [(left, "request"), (right, "request")])
         self.assertIn(self.question, self.show(C, right)[1])
 
+    def test_failed_peer_seal_prints_a_resume_command_that_sends_only_the_peer(self):
+        left, right, out = self.open_with_failed_seal(C)
+        self.assertEqual(self.transfer_roles(), [(left, "request")])
+        hint = f"request={left} delivery=refused next={pr.REQUEST_COMMAND} {left} --discussion"
+        self.assertIn(hint, out.splitlines())
+        argv = shlex.split(hint.partition(" next=")[2])[2:]
+        rc, out = self.cli(A, *argv)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(pr._record_ids(), {left, right})
+        self.assertCountEqual(self.transfer_roles(), [(left, "request"), (right, "request")])
+
+    def test_failed_root_seal_resumes_without_body_and_sends_only_the_root(self):
+        left, right, _ = self.open_with_failed_seal(B)
+        self.assertEqual(pr._record_ids(), {left, right})
+        self.assertEqual(self.transfer_roles(), [(right, "request")])
+        for rq in (left, right):
+            rc, out = self.cli(A, "request", rq, "--discussion")
+            self.assertEqual(rc, 0, out)
+            self.assertCountEqual(self.transfer_roles(), [(left, "request"), (right, "request")])
+
     def test_new_revision_finishes_the_old_bundle_and_continues_as_ordinary(self):
         left, right = self.open_pair()
         self.partial(left, B, result="Old first answer")
@@ -250,6 +344,23 @@ class ThreeSessionDiscussion(requests.Fixture):
         self.assertIn("결론: Old first answer · Keep one retry", self.show(A, right)[1])
         self.ack(pr.current_revision(pr.load(left))["transfer_ref"], B)
         self.assertEqual(self.report(B, left, rev=2, result="ordinary reply")[0], 0)
+
+    def test_pending_excerpt_is_withdrawn_after_a_new_revision_on_the_other_side(self):
+        left, right = self.open_pair()
+        self.partial(left, B)
+        self.partial(right, C)
+        self.hold = True
+        ref = self.cross(left, B, "excerpt from C", received=False)
+        self.hold = False
+        self.assertEqual(pm._read_pending(ref)["state"], "pending")
+        rc, out = self.request(A, right, "Separate question", rev="new")
+        self.assertEqual(rc, 0, out)
+        record = pr.load(left)
+        self.assertIn("summary", record["discussion_pair"])
+        self.assertEqual(record["state"], "partial")
+        self.assertEqual(pr.current_revision(record)["n"], 1)
+        self.assertEqual(pm.deliver_pending_codex(ref),
+                         {"status": "not-required", "reason": "request-withdrawn"})
 
     def test_crossing_raced_by_a_new_revision_never_lands_on_that_revision(self):
         left, right = self.open_pair()
@@ -280,7 +391,7 @@ class ThreeSessionDiscussion(requests.Fixture):
         with mock.patch.object(pr, "_publish_new", interrupted_publish):
             rc, out = self.cli(A, "request", "bee", self.question, "--discuss-with", "dee")
         self.assertNotEqual(rc, 0, out)
-        self.assertIn("interrupted while writing the second record", out)
+        self.assertIn("delivery=refused reason=request-incomplete", out)
         (left,) = pr._record_ids()
         right = pr.load(left)["discussion_pair"]["id"]
         self.assertEqual(self.transfer_roles(), [])
@@ -357,6 +468,23 @@ class ThreeSessionDiscussion(requests.Fixture):
                 rc, out = self.cli(caller, "request", left, self.result, "--synthesis")
                 self.assertEqual(rc, 0, out)
                 self.assertIn(self.result, self.show(caller, right)[1])
+
+    def test_codex_pane_address_reaches_prompt_in_either_opening_position(self):
+        pane = "w1:p7"
+
+        def resolve(target, **kwargs):
+            if target == pane:
+                return {"harness": B[0], "session_id": B[1], "pane": pane}, None
+            return self._resolve(target, **kwargs)
+
+        self.patch(requests.peer_address, "resolve", resolve)
+        for position, addresses in enumerate(((pane, "dee"), ("dee", pane))):
+            with self.subTest(position=position), \
+                    mock.patch.object(steward, "cmd_prompt", wraps=steward.cmd_prompt) as prompt:
+                ids = self.open_pair(first=addresses[0], second=addresses[1])
+                self.assertEqual([call.kwargs["request"]["seal"]["id"] for call in prompt.call_args_list],
+                                 list(ids))
+                self.assertEqual(prompt.call_args_list[position].args[0].target, pane)
 
     def test_resolves_both_exact_distinct_recipients_before_writing(self):
         for other in (B[1], "playback-name", "ay"):
@@ -459,12 +587,24 @@ class RouteReservationRegressions(routes.Cases, unittest.TestCase):
                 self.assertNotIn(rq, pr.maintain()["reserved"])
                 self.assertEqual(len(written), 1)
 
+    def test_r4_unexpected_notice_error_propagates_and_keeps_the_reservation(self):
+        rq, meta, _ = self.reserve_running()
+        self.finish(meta["attempt_id"])
+        latest = routes.handover.latest_rows(self.jobs)
+        reason = "notice-storage-lineage-conflict"
+        with mock.patch.object(session_notice, "notify", side_effect=ValueError(reason)):
+            with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                pc.resolve_reservation(routes.peer_steward, self.jobs, latest, rq)
+        self.assertTrue(pr.load(rq)["route"]["assigned_at"])
+        self.assertIn(rq, self.hint())
+
 
 def load_tests(loader, tests, pattern):
     suite = loader.loadTestsFromTestCase(ThreeSessionDiscussion)
     suite.addTests(RouteReservationRegressions(name) for name in (
         "test_r3_cancel_in_the_notice_window_notifies_the_receiver_once",
         "test_r4_changed_alias_after_failed_clear_keeps_one_notice_and_drains_hint",
+        "test_r4_unexpected_notice_error_propagates_and_keeps_the_reservation",
     ))
     return suite
 

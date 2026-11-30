@@ -282,6 +282,8 @@ def request(args, steward):
 
 
 def _open_pair(steward, me, records, body):
+    import peer_address
+
     root = records[0]
     pair = root["discussion_pair"]
     if "summary" in pair:
@@ -303,8 +305,14 @@ def _open_pair(steward, me, records, body):
         record = pr.load_settled(record["id"])
         if record["state"] == "preparing":
             entry = pr.unconfirmed(record)[0]
+            pane = record.get("address")
+            if record["recipient"]["harness"] != "codex" or not peer_address.is_pane_address(pane):
+                pane = None
             code = _send_handed_request(steward, me, record["recipient"], record, entry, body,
-                                        entry["label"], (), discussion=True) or code
+                                        entry["label"], (), pane=pane, discussion=True) or code
+    if code:
+        print("request=%s delivery=refused next=%s %s --discussion"
+              % (root["id"], pr.REQUEST_COMMAND, root["id"]))
     return code
 
 
@@ -315,11 +323,15 @@ def _paired_request(args, steward, me, record, *, body=None):
     try:
         with pr.discussion_lock(record):
             if getattr(args, "cancel", False):
+                root = pr.load(pr.discussion_parent(record)) or {}
                 records = pr.settle_discussion(record, stop=True)
                 codes = [_cancel(argparse.Namespace(target=item["id"], reason=args.reason), steward, me)
                          for item in records if item["state"] in pr._OPEN_STATES + ("preparing",)
                          and not pr.revision_of(item, 2)]
-                return max(codes, default=0)
+                code = max(codes) if codes else _refuse(head, "request-closed")
+                if "summary" not in root.get("discussion_pair", {}):
+                    print(records[0]["discussion_pair"]["summary"])
+                return code
             body = _read_body(args).rstrip("\n") if body is None else body
             if getattr(args, "synthesis", False):
                 if not body.strip() or len(body.encode()) > 16384:
@@ -331,7 +343,8 @@ def _paired_request(args, steward, me, record, *, body=None):
                 return 0
             return _open_pair(steward, me, pr.settle_discussion(record), body)
     except (OSError, ValueError) as exc:
-        return _refuse(head, str(exc))
+        reason = str(exc) if isinstance(exc, ValueError) else ""
+        return _refuse(head, reason if re.fullmatch(r"[a-z0-9-]+", reason) else "request-incomplete")
 
 
 def _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, *, pane=None, assigned=False,
@@ -559,9 +572,12 @@ def resolve_reservation(steward, jobs, latest, request_id):
             kind = "cancelled-after"
     text = ui_translator()("handover." + kind, route=",".join(routes), holder=holder, request=request_id, reason=reason)
     old = record["requester"]
-    with (contextlib.suppress(ValueError) if kind in {"fire", "cancelled-after"} else contextlib.nullcontext()):
+    try:
         session_notice.notify(old["harness"], old["session_id"], key=f"handover:{request_id}:{kind}",
                               subject="Route handover", text=text.strip(), jobs=jobs)
+    except ValueError as exc:
+        if kind not in {"fire", "cancelled-after"} or str(exc) != "notice-key-identity-conflict":
+            raise
     if not word:
         if reason and entry:
             _abort_handed_request(request_id, entry)
@@ -650,8 +666,8 @@ def _revise(args, steward, me):
             record, reserved = pr.reserve_message(
                 request_id, label=args.rev, digest=hashlib.sha256(body.encode()).hexdigest() if discussion else None,
                 received=_receipts(steward, me) if discussion else None)
-    except ValueError as exc:
-        return _refuse(head, str(exc))
+    except (OSError, ValueError) as exc:
+        return _refuse(head, "request-incomplete" if isinstance(exc, OSError) else str(exc))
     if reserved.get("reused"):
         return _reused(steward, "%s followup=%d" % (head, reserved["n"]), reserved["ref"])
     recipient = pr.current_recipient(record)
@@ -669,7 +685,14 @@ def _revise(args, steward, me):
         pr.confirm(request_id, reserved["ref"], ref)
         state["n"] = number
 
-    with pr.discussion_lock(record) if new_revision else contextlib.nullcontext():
+    with contextlib.ExitStack() as sending:
+        if new_revision:
+            try:
+                sending.enter_context(pr.discussion_lock(record))
+            except OSError:
+                with contextlib.suppress(OSError, ValueError):
+                    pr.abort(request_id, reserved["ref"])
+                return _refuse(head, "request-incomplete")
         rc, outcome, ref, via, why = _send(steward, _label(steward, recipient), body,
                                            recipient, seal, line, refs, commit, ref=reserved["ref"])
         if new_revision and pr.discussion_parent(record):
@@ -908,6 +931,9 @@ def _show_pair(steward, record, me, *, allow_next):
         print(pair["summary"])
     elif allow_next and len(records) == 2 and all(item["state"] in pr._CLOSED_STATES for item in records):
         print('next=%s %s "<결론>" --synthesis' % (pr.REQUEST_COMMAND, record["id"]))
+    elif allow_next and any(item["state"] in pr._CLOSED_STATES and not pr.discussion_partial(item)
+                            for item in records):
+        print("next=%s %s --cancel" % (pr.REQUEST_COMMAND, record["id"]))
     elif allow_next and pr.discussion_cross_ready(record, received := _receipts(steward, me)):
         for item in records:
             if item["state"] in pr._OPEN_STATES and pr.discussion_followup_ready(
