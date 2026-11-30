@@ -1531,6 +1531,22 @@ def _lineage_generation(path: Path, cached: RegistryView):
         if not kept:
             return None
         base = kept[-1].byte_end
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        if (os.fstat(fd).st_nlink <= 0 or registry_key(os.fstat(fd)) != key
+                or registry_key(path.stat()) != key):
+            return None
+        if not _settled_read(fd, started_ns):
+            return None
+        reading = read_anchored_range(fd, info.st_size, prefix, base, anchor)
+        if reading is None:
+            return None
+        raw, boundary_size = reading
+        _METRICS["content_reads"] += 1
+        _METRICS["bytes_read"] += boundary_size + len(raw)
+        if (len(raw) != info.st_size - base or (raw and raw[-1:] != b"\n")
+                or _utf8_status(raw)[0] or _utf8_status(raw)[1]
+                or any(separator in raw for separator in _NON_CANONICAL_LINE_SEPARATORS)):
+            return None
         # Recreate the digest state from already decoded canonical rows.  The
         # stored digest detects any representation mismatch before it is reused.
         hasher = hashlib.sha256()
@@ -1554,22 +1570,9 @@ def _lineage_generation(path: Path, cached: RegistryView):
             return None
         if hasher.digest() != kept[-1].prefix_sha256:
             return None
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
         if (os.fstat(fd).st_nlink <= 0 or registry_key(os.fstat(fd)) != key
-                or registry_key(path.stat()) != key):
-            return None
-        reading = read_anchored_range(fd, info.st_size, prefix, base, anchor)
-        if reading is None:
-            return None
-        raw, boundary_size = reading
-        _METRICS["content_reads"] += 1
-        _METRICS["bytes_read"] += boundary_size + len(raw)
-        if (len(raw) != info.st_size - base or (raw and raw[-1:] != b"\n")
-                or _utf8_status(raw)[0] or _utf8_status(raw)[1]
-                or any(separator in raw for separator in _NON_CANONICAL_LINE_SEPARATORS)
-                or os.fstat(fd).st_nlink <= 0 or registry_key(os.fstat(fd)) != key
                 or registry_key(path.stat()) != key
-                or str(path.resolve(strict=True)) != resolved or not _settled_read(fd, started_ns)):
+                or str(path.resolve(strict=True)) != resolved):
             return None
         discarded = cached._segments[len(kept):]
         hint = {record.fields: record for segment in discarded for record in segment.records} or None

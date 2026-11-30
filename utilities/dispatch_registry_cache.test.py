@@ -1731,6 +1731,24 @@ class RegistryLineageTest(unittest.TestCase):
                     self.assertEqual(view.lines, expected)
         CACHE.clear_cache()
 
+    def test_unsettled_append_skips_cached_row_reconstruction(self):
+        import dispatch_contract_registry as writer
+        rows = [f"t\tdone\t/r\t/w\trow-{n}\tattempt_id=att-{n}" for n in range(300)]
+        self.jobs.write_text("\n".join(rows) + "\n")
+        CACHE.clear_cache()
+        self.addCleanup(CACHE.clear_cache)
+        with mock.patch.object(CACHE, "_PARSE_CHUNK_LINES", 10), \
+             mock.patch.object(CACHE, "_settled_read", return_value=True):
+            with CACHE.registry_read_scope():
+                cached = CACHE.current_registry_view(self.jobs)
+            writer._atomic_registry_replace(self.jobs, rows + ["last"])
+            with mock.patch.object(CACHE, "_settled_read", return_value=False), \
+                 mock.patch.object(type(cached._segments[0]), "lines", new_callable=mock.PropertyMock) as lines:
+                self.assertIsNone(CACHE._lineage_generation(self.jobs, cached))
+                lines.assert_not_called()
+            with CACHE.registry_read_scope():
+                self.assertEqual(CACHE.current_registry_view(self.jobs).lines, tuple(rows + ["last"]))
+
     def test_lineage_boundary_must_match_the_cached_prefix(self):
         rows = [f"t\tdone\t/r\t/w\trow-{n}\tattempt_id=att-{n}" for n in range(300)]
         self.jobs.write_text("\n".join(rows) + "\n")
