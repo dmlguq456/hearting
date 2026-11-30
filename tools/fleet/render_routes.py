@@ -259,17 +259,18 @@ def _usage_header_rows(sessions, layout="wide", now=None, api_disabled=False,
                                  getattr(s, "_usage_error_reason", None))
     # A quota snapshot is account-scoped.  It must remain visible when there is no current
     # process row for that harness (for example immediately after session cleanup).
+    refused = {}   # Codex: the endpoint refused the login (401/403); noted beside the value
     for harness, snapshot in (usage_snapshots or {}).items():
         if harness == "claude":
             continue
         if not isinstance(snapshot, dict):
             continue
+        refused[harness] = harness == "codex" and snapshot.get("login_rejected")
         payload = snapshot.get("payload")
         if not isinstance(payload, dict):
-            if harness == "opencode" and (snapshot.get("providers") or snapshot.get("error_observation")):
+            if refused[harness] or harness == "opencode" and (
+                    snapshot.get("providers") or snapshot.get("error_observation")):
                 payload = {}
-            elif harness == "codex" and (snapshot.get("error_observation") or {}).get("error") == "auth":
-                payload = {}   # a refused login has no quota payload, but the row still says why
             else:
                 continue
         r5 = payload.get("rl_5h")
@@ -281,7 +282,7 @@ def _usage_header_rows(sessions, layout="wide", now=None, api_disabled=False,
         if rwins is None:
             rwins = payload.get("windows")
         providers = snapshot.get("providers") or []
-        if r5 is None and r7 is None and not rms and not rwins and not err and not providers:
+        if not (r5 is not None or r7 is not None or rms or rwins or err or providers or refused[harness]):
             continue
         observed_at = snapshot.get("observed_at")
         rl[harness] = (
@@ -328,14 +329,12 @@ def _usage_header_rows(sessions, layout="wide", now=None, api_disabled=False,
             rows.append((row, None))
             continue
         r5, r7, rms, _mt, rrs, rwins, freshness, err, provider_rows, error_reason = rl[h]
-        if h == "codex":
-            if err == "auth":
-                # The usage endpoint refused the login (401/403); the short form keeps code and action.
-                room = None if term_width is None else term_width - 1 - sum(_dw(t) for t, _k in row)
-                row.append((codex_login_rejected(error_reason, room), "dim"))
-                rows.append((row, None))
-                continue
-        elif (err in {"auth", "subscription-missing", "missing-credential", "unknown"}
+        if refused.get(h) and r5 is None and r7 is None and not rwins:   # no value: the refusal stands alone
+            room = None if term_width is None else term_width - 1 - sum(_dw(t) for t, _k in row)
+            row.append((codex_login_rejected(refused[h]["reason"], room), "dim"))
+            rows.append((row, None))
+            continue
+        if (err in {"auth", "subscription-missing", "missing-credential", "unknown"}
                 or h == "opencode" and err):
             if h == "opencode":
                 reason = error_reason
@@ -441,6 +440,10 @@ def _usage_header_rows(sessions, layout="wide", now=None, api_disabled=False,
         if cells is not None and term_width is not None:
             row = _clip_segs(row, term_width)[0]
         out.append(row)
+        if cells is not None and refused.get("codex") and any(key == "hb_codex" for _text, key in row):
+            # the value row stays as it was; how old it is and why sits beneath it
+            lead = " " * sum(_dw(t) for t, _k in row[:2]) + "%s old · " % fmt_min(max(0, int((now - (rl["codex"][3] or now)) / 60)))
+            out.append([(lead + codex_login_rejected(refused["codex"]["reason"], None if term_width is None else term_width - 1 - len(lead)), "dim")])
     return out
 
 

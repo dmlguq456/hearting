@@ -471,31 +471,27 @@ def draw_chrome(grid: CellGrid, vm, state, beat=1):
         x = 1
         limit = width - 12
         annotations = []
-        # A harness error (Codex login refused) holds its short form's room before other rows.
-        reserved = sum(cell_width(str(item.get("short", ""))) + 3 for item in usage if item.get("status"))
+        later = sum(cell_width(item["notes"][-1]) + 3 for item in usage if item.get("notes"))  # a refused login's room
         for item in usage:
             fragment, annotation = usage_fragment(item)
-            if item.get("status"):
-                reserved -= cell_width(str(item.get("short", ""))) + 3
-                text = str(item.get("text", ""))
-                if cell_width(text) > limit - reserved - x:
-                    text = str(item.get("short") or text)
-                x = grid.put(x, 1, _clip(text, limit - reserved - x), item.get("key", "dim"), limit=limit) + 3
-                continue
-            room = limit - reserved
-            if fragment is None:
+            notes = item.get("notes")
+            own = cell_width(notes[-1]) + 3 if notes else 0
+            later -= own
+            room = limit - later
+            if fragment is None and not notes:
                 if item.get("key") == "hb_claude" or item.get("harness") == "claude" or annotation:
-                    if room - x > 1:
-                        x = grid.put(x, 1, _clip(str(item.get("text", "")), room - x),
-                                     item.get("key", "dim"), limit=room) + 3
+                    status = _clip(str(item.get("text", "")), room - x)
+                    x = grid.put(x, 1, status, item.get("key", "dim"), limit=limit) + 3
                 continue
-            if x + sum(cell_width(text) for text, _key in fragment) >= room:
-                continue
-            for text, key in fragment:
-                x = grid.put(x, 1, text, key, limit=limit)
-            x += 3
-            if annotation:
-                annotations.append(annotation)
+            if fragment is not None and x + sum(cell_width(text) for text, _key in fragment) + own <= room:
+                for text, key in fragment:
+                    x = grid.put(x, 1, text, key, limit=limit)
+                x += 3
+                if annotation:
+                    annotations.append(annotation)
+            if notes:
+                note = next((text for text in notes if x + cell_width(text) <= room), notes[-1])
+                x = grid.put(x, 1, _clip(note, room - x), "dim" if fragment else item["key"], limit=limit) + 3
         if annotations:
             grid.put(x, 1, _clip(" · ".join(annotations), limit - x), "dim", limit=limit)
     else:
@@ -544,6 +540,11 @@ def draw_chrome(grid: CellGrid, vm, state, beat=1):
                 x = grid.put(x, y, "]", "dim", limit=usage_limit)
                 if reset:
                     grid.put(x + 1, y, "↻ " + str(reset), "dim", limit=usage_limit)
+            if item.get("notes") and any(windows):   # a refused login: age and reason, below when the row is last
+                below = index == len(usage[:3]) - 1 and y < 4
+                nx = 14 if below else max(window_end(slot, w) for slot, w in enumerate(windows) if w) + 2
+                note = next((t for t in item["notes"] if nx + cell_width(t) <= usage_limit), item["notes"][-1])
+                grid.put(nx, y + below, _clip(note, usage_limit - nx), "dim", limit=usage_limit)
             if annotation:
                 end = max(window_end(slot, window) for slot, window in enumerate(windows) if window) + 2
                 grid.put(end, y, _clip(annotation, usage_limit - end), "dim", limit=usage_limit)

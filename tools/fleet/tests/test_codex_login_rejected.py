@@ -1,12 +1,13 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
-"""A refused Codex login (usage endpoint 401/403) is named, not papered over.
+"""A refused Codex login (usage endpoint 401/403) is shown beside the cached value, never over it.
 
-Fleet's Codex collector used to answer a 401 with the newest rollout's old rate limits, so the
-USAGE line showed an earlier reading as current and never said why the live read failed.
+The verdict and the cached value stay as they were (a refusal writes no error over the value);
+Fleet's monitor and Explorer say why the value is old and what renews it.
 """
 import json
+import shutil
 import tempfile
 import time
 import unittest
@@ -17,129 +18,36 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from fleet import render
 from fleet.collectors import codex, usage_cache
 
-NOW = 1_000_000.0
+REASON = {"http-401": "authentication-rejected", "http-403": "authentication-forbidden"}
 
 
 def _rollout(home, used=95):
     folder = os.path.join(home, "sessions", "2026", "11", "30")
     os.makedirs(folder)
-    row = {"payload": {"rate_limits": {"primary": {"used_percent": used, "window_minutes": 300,
-                                                   "resets_at": time.time() + 3600}}}}
+    row = {"rate_limits": {"primary": {"used_percent": used, "window_minutes": 300,
+                                       "resets_at": time.time() + 3600}}}
     with open(os.path.join(folder, "rollout-1.jsonl"), "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", **row["payload"]}}) + "\n")
+        fh.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", **row}}) + "\n")
 
 
-def _snapshot(error, reason, payload=None):
-    return {"payload": payload, "freshness": "unknown" if payload is None else "stale",
-            "observed_at": None, "attempted_at": NOW,
-            "error_observation": {"error": error, "reason": reason, "observed_at": NOW}}
-
-
-def _text(rows):
-    return "\n".join(render._snapshot_line(row) for row in rows)
-
-
-class CodexAccountUsageTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        patcher = mock.patch.dict(os.environ, {"CODEX_HOME": self.tmp.name})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        _rollout(self.tmp.name)
-
-    def usage(self, reason):
-        codex._ACCT.update(ts=0.0, data=None)
-        self.addCleanup(codex._ACCT.update, ts=0.0, data=None)
-        with mock.patch.object(codex, "_api_usage_detail", return_value=(None, reason)):
-            return codex.account_usage()
-
-    def test_a_refused_login_is_an_auth_error_and_not_the_session_sample(self):
-        self.assertEqual(self.usage("http-401"), {"error": "auth", "reason": "authentication-rejected"})
-        self.assertEqual(self.usage("http-403"), {"error": "auth", "reason": "authentication-forbidden"})
-
-    def test_other_failures_still_fall_back_to_the_session_sample(self):
-        for reason in ("http-503", "timeout", "network:URLError", "no-auth"):
-            with self.subTest(reason=reason):
-                data = self.usage(reason)
-                self.assertNotIn("error", data)
-                self.assertEqual(data["rl_5h"], 95)
-
-    def test_the_worker_clears_the_old_quota_and_the_error_survives_the_cache(self):
-        with tempfile.TemporaryDirectory() as state, \
-                mock.patch.dict(os.environ, {"FLEET_USAGE_STATE_DIR": state}):
-            usage_cache.record("codex", {"rl_5h": 100, "windows": [["5h", 100, time.time() + 600]]})
-            codex._ACCT.update(ts=0.0, data=None)
-            self.addCleanup(codex._ACCT.update, ts=0.0, data=None)
-            with mock.patch.object(codex, "_api_usage_detail", return_value=(None, "http-401")):
-                usage_cache._worker("codex")
-            snapshot = usage_cache.read("codex", stale_max=usage_cache.STALE_MAX)
-        self.assertIsNone(snapshot["payload"])
-        self.assertEqual((snapshot["error_observation"]["error"], snapshot["error_observation"]["reason"]),
-                         ("auth", "authentication-rejected"))
-
-
-class UsageCacheRecordErrorTest(unittest.TestCase):
-    def test_record_error_replaces_the_reading_and_refuses_unknown_names(self):
-        with tempfile.TemporaryDirectory() as state, \
-                mock.patch.dict(os.environ, {"FLEET_USAGE_STATE_DIR": state}):
-            usage_cache.record("codex", {"windows": [["5h", 100, NOW + 600]]}, now=NOW - 5)
-            self.assertTrue(usage_cache.record_error("codex", "auth", "authentication-forbidden", now=NOW))
-            snapshot = usage_cache.read("codex", now=NOW + 1, stale_max=900)
-            self.assertNotIn("windows", snapshot["payload"] or {})
-            self.assertEqual(snapshot["error_observation"]["reason"], "authentication-forbidden")
-            self.assertFalse(usage_cache.record_error("codex", "not-an-error", now=NOW))
-            self.assertFalse(usage_cache.record_error("claude", "auth", now=NOW))
-
-
-class CodexUsageLineTest(unittest.TestCase):
-    def rows(self, snapshots, width=120):
-        return render._usage_header_rows([], usage_snapshots=snapshots, term_width=width, now=NOW)
-
-    def test_codex_row_says_its_login_was_rejected(self):
-        for reason, code in (("authentication-rejected", "(401)"), ("authentication-forbidden", "(403)")):
-            with self.subTest(reason=reason):
-                text = _text(self.rows({"codex": _snapshot("auth", reason)}))
-                self.assertIn("Codex login rejected " + code + " — run Codex once to renew", text)
-                self.assertNotIn("Go key", text)
-                self.assertNotIn("expired", text)
-                self.assertNotIn("%", text)
-
-    def test_opencode_wording_stays_on_the_opencode_row(self):
-        snapshots = {"codex": _snapshot("auth", "authentication-rejected"),
-                     "opencode": _snapshot("auth", "authentication-rejected")}
-        lines = _text(self.rows(snapshots)).splitlines()
-        codex_line = next(line for line in lines if "Codex" in line)
-        other_line = next(line for line in lines if line.strip().startswith(("OpenCode", "opencode")) or "Go usage" in line)
-        self.assertNotIn("Go", codex_line)
-        self.assertIn("Go key rejected", other_line)
-        self.assertNotIn("Codex login", other_line)
-
-    def test_a_non_auth_codex_error_keeps_the_measured_gauges(self):
-        payload = {"rl_5h": 40, "rl_7d": 10, "rs_5h": NOW + 600, "rs_7d": NOW + 6000}
-        text = _text(self.rows({"codex": {**_snapshot("unknown", "usage-unreadable", payload),
-                                          "observed_at": NOW - 30}}))
-        self.assertIn("40%", text)
-        self.assertNotIn("Go key", text)
-        self.assertNotIn("login rejected", text)
+def _live(pct, now=None):
+    now = time.time() if now is None else now
+    return {"rl_5h": pct, "windows": [["5h", pct, now + 3600]], "window_durations_seconds": [18000]}
 
 
 class _State(unittest.TestCase):
-    """A private usage-state folder and CODEX_HOME holding one older rollout (100%)."""
+    """A private usage-state folder and CODEX_HOME holding one older session sample (95%)."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        state = os.path.join(self.tmp.name, "usage")
-        home = os.path.join(self.tmp.name, "codex")
+        state, home = os.path.join(self.tmp.name, "usage"), os.path.join(self.tmp.name, "codex")
         patcher = mock.patch.dict(os.environ, {"FLEET_USAGE_STATE_DIR": state, "CODEX_HOME": home})
         patcher.start()
         self.addCleanup(patcher.stop)
-        _rollout(home, used=100)
-        rollout = os.path.join(home, "sessions", "2026", "11", "30", "rollout-1.jsonl")
-        os.utime(rollout, (time.time() - 120, time.time() - 120))
-        codex._ACCT.update(ts=0.0, data=None)
-        self.addCleanup(codex._ACCT.update, ts=0.0, data=None)
+        _rollout(home)
+        codex._ACCT.update(ts=0.0, data=None, rejected=None)
+        self.addCleanup(codex._ACCT.update, ts=0.0, data=None, rejected=None)
 
     def fleet(self, reason, payload=None):
         """One Fleet worker pass whose live read answers `reason` (or `payload` on success)."""
@@ -149,76 +57,166 @@ class _State(unittest.TestCase):
         return usage_cache.read("codex", stale_max=usage_cache.STALE_MAX)
 
 
-def _live(pct):
-    return {"rl_5h": pct, "windows": [["5h", pct, time.time() + 3600]],
-            "window_durations_seconds": [18000]}
+class WorkerTest(_State):
+    def test_a_refusal_keeps_main_fallback_and_notes_itself_beside_the_value(self):
+        for reason in ("http-401", "http-403"):
+            with self.subTest(reason=reason):
+                data = self.fleet("live", _live(25))["payload"]
+                self.assertEqual(data["rl_5h"], 25)
+                seen = self.fleet(reason)
+                # main's fallback (the session sample) is what the cache holds; no `auth` error replaces it
+                self.assertEqual(seen["payload"]["rl_5h"], 95)
+                self.assertNotIn("error", seen["payload"])
+                self.assertIsNone(seen["error_observation"])
+                self.assertEqual(seen["login_rejected"]["reason"], REASON[reason])
+
+    def test_without_a_sample_the_last_good_value_stays_untouched(self):
+        self.fleet("live", _live(25))
+        for old in os.listdir(os.path.join(os.environ["CODEX_HOME"], "sessions", "2026", "11", "30")):
+            os.unlink(os.path.join(os.environ["CODEX_HOME"], "sessions", "2026", "11", "30", old))
+        before = usage_cache.read("codex")
+        seen = self.fleet("http-401")
+        self.assertEqual(seen["payload"], before["payload"])
+        self.assertEqual(seen["observed_at"], before["observed_at"])
+        self.assertEqual(seen["login_rejected"]["reason"], "authentication-rejected")
+
+    def test_a_failure_that_is_not_a_refusal_keeps_the_note_and_a_new_value_clears_it(self):
+        self.fleet("live", _live(25))
+        self.fleet("http-401")
+        shutil.rmtree(os.path.join(os.environ["CODEX_HOME"], "sessions"))
+        self.assertIsNotNone(self.fleet("timeout")["login_rejected"])
+        self.assertIsNone(self.fleet("live", _live(30))["login_rejected"])
+        self.assertIsNone(usage_cache.read("codex")["login_rejected"])
+
+    def test_the_note_ages_out_with_the_cache_horizon(self):
+        self.fleet("live", _live(25))
+        self.fleet("http-401")
+        later = time.time() + usage_cache.STALE_MAX + 5
+        self.assertIsNone(usage_cache.read("codex", now=later)["login_rejected"])
 
 
-class ExplorerRefusalTest(_State):
-    """Review 1 🔴4: the Fleet command's Explorer says why, ahead of a session's older windows."""
+def _snapshot(reason, pct=None, age=720):
+    now = time.time()
+    payload = _live(pct, now) if pct is not None else None
+    return {"payload": payload, "freshness": "stale" if pct is not None else "unknown",
+            "observed_at": now - age if pct is not None else None, "attempted_at": now,
+            "error_observation": None,
+            "login_rejected": {"reason": reason, "observed_at": now - 5}}
 
-    def vm(self, sessions=(), claude=None):
+
+def _text(rows):
+    return "\n".join(render._snapshot_line(row) for row in rows)
+
+
+class MonitorTest(unittest.TestCase):
+    def rows(self, snapshots, width=120):
+        return render._usage_header_rows([], usage_snapshots=snapshots, term_width=width, now=time.time())
+
+    def test_a_value_shows_beside_its_age_and_the_refusal(self):
+        for reason, code in (("authentication-rejected", "(401)"), ("authentication-forbidden", "(403)")):
+            with self.subTest(reason=reason):
+                lines = _text(self.rows({"codex": _snapshot(reason, 25)}, 140)).splitlines()
+                self.assertIn("25%", lines[0])
+                self.assertNotIn("rejected", lines[0])
+                self.assertIn("12m old · Codex login rejected " + code + " — run Codex once to renew", lines[1])
+
+    def test_narrow_widths_keep_value_age_and_the_short_refusal(self):
+        for width in (60, 80, 100):
+            with self.subTest(width=width):
+                lines = _text(self.rows({"codex": _snapshot("authentication-rejected", 25)}, width)).splitlines()
+                self.assertTrue(all(len(line) <= width for line in lines), lines)
+                self.assertIn("25%", lines[0])
+                self.assertIn("12m old", lines[1])
+                self.assertIn("401", lines[1])
+                self.assertIn("run Codex", lines[1])
+
+    def test_no_value_says_why_there_is_none(self):
+        for width, phrase in ((60, "Login rejected (401) · run Codex"),
+                              (120, "Codex login rejected (401) — run Codex once to renew")):
+            with self.subTest(width=width):
+                line = _text(self.rows({"codex": _snapshot("authentication-rejected")}, width))
+                self.assertIn(phrase, line)
+                self.assertNotIn("%", line)
+
+    def test_a_snapshot_without_a_refusal_is_drawn_as_before(self):
+        snapshot = _snapshot("authentication-rejected", 25)
+        snapshot["login_rejected"] = None
+        text = _text(self.rows({"codex": snapshot}, 140))
+        self.assertIn("25%", text)
+        self.assertNotIn("rejected", text)
+        self.assertNotIn("old ·", text)
+
+
+class ExplorerTest(_State):
+    def vm(self, claude=None):
         from fleet.explorer.live import build_view_model
         snapshots = {"codex": usage_cache.read("codex"), **({"claude": claude} if claude else {})}
-        return build_view_model({"sessions": list(sessions), "usage_snapshots": snapshots},
-                                cached_config={}, now=time.time())
+        return build_view_model({"sessions": [], "usage_snapshots": snapshots}, cached_config={},
+                                now=time.time())
 
-    def codex_row(self, vm):
-        return next((item for item in vm.usage if item.get("key") == "hb_codex"), None)
-
-    def test_with_and_without_a_session_and_back_to_success(self):
+    def text(self, vm, width, expanded):
         from fleet.explorer.frame import draw
         from fleet.explorer.state import NavState
-        session = {"harness": "codex", "rl_windows": [["5h", 97, time.time() + 600]], "mtime": time.time()}
-        for reason, code in (("http-401", "(401)"), ("http-403", "(403)")):
-            self.fleet(reason)
-            for sessions in ((), (session,)):
-                with self.subTest(reason=reason, session=bool(sessions)):
-                    row = self.codex_row(self.vm(sessions))
-                    self.assertIsNotNone(row)
-                    self.assertEqual(row["text"], "codex Login rejected " + code + " · run Codex")
-                    self.assertFalse(any(row["windows"]))
-                    for width in (60, 80):
-                        for expanded in (False, True):
-                            text = draw(self.vm(sessions), NavState(usage_open=expanded), width, 30,
-                                        beat=1).text_rows()[1]
-                            self.assertIn("Login rejected " + code + " · run Codex", text)
-                            self.assertNotIn("97", text)
-            self.fleet("live", _live(25))
-            row = self.codex_row(self.vm((session,)))
-            self.assertEqual(row["text"], "codex")
-            self.assertTrue(any(row["windows"]))
+        rows = draw(vm, NavState(usage_open=expanded), width, 30, beat=1).text_rows()
+        return "\n".join(rows[1:5] if expanded else rows[1:2])
 
+    def aged(self, reason):
+        """A 12-minute-old 25% value and then a refusal, as the cache keeps them."""
+        self.fleet("live", _live(25))
+        path = usage_cache._path("codex")
+        with open(path, encoding="utf-8") as fh:
+            item = json.load(fh)
+        item["fetched_at"] -= 720
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(item, fh)
+        for name in os.listdir(os.path.join(os.environ["CODEX_HOME"], "sessions", "2026", "11", "30")):
+            os.unlink(os.path.join(os.environ["CODEX_HOME"], "sessions", "2026", "11", "30", name))
+        self.fleet(reason)
 
-    def test_folded_row_keeps_the_codex_code_beside_claude_windows(self):
-        """Review 2 ④: Claude's 5h/7d (and a model window) must not crowd out the refusal."""
-        from fleet.explorer.frame import draw
-        from fleet.explorer.state import NavState
-        now = time.time()
-        claude = {"freshness": "fresh", "observed_at": now - 30, "payload": {
-            "rl_5h": 12, "rl_7d": 66, "rs_5h": now + 7200, "rs_7d": now + 432000,
-            "rl_ms": [["sonnet", 40]]}}
+    def test_value_age_and_reason_show_folded_and_open_and_vanish_after_a_good_read(self):
         for reason, code in (("http-401", "401"), ("http-403", "403")):
+            self.aged(reason)
+            for width in (60, 80, 100):
+                for expanded in (False, True):
+                    with self.subTest(reason=reason, width=width, expanded=expanded):
+                        text = self.text(self.vm(), width, expanded)
+                        self.assertIn("25%", text)
+                        self.assertIn("12m", text)
+                        self.assertIn(code, text)
+                        self.assertIn("run Codex", text)
+            self.fleet("live", _live(30))
+            for width in (60, 100):
+                self.assertNotIn("old ·", self.text(self.vm(), width, False))
+                self.assertNotIn("run Codex", self.text(self.vm(), width, True))
+
+    def test_without_a_value_the_row_names_the_refusal(self):
+        for reason, code in (("http-401", "401"), ("http-403", "403")):
+            for name in os.listdir(os.path.join(os.environ["CODEX_HOME"], "sessions", "2026", "11", "30")):
+                os.unlink(os.path.join(os.environ["CODEX_HOME"], "sessions", "2026", "11", "30", name))
             self.fleet(reason)
             for width in (60, 80):
-                with self.subTest(reason=reason, width=width):
-                    text = draw(self.vm(claude=claude), NavState(usage_open=False), width, 30,
-                                beat=1).text_rows()[1]
-                    self.assertIn(code, text)
-                    self.assertIn("run Codex", text)
-                    self.assertIn("codex", text)
+                for expanded in (False, True):
+                    with self.subTest(reason=reason, width=width, expanded=expanded):
+                        text = self.text(self.vm(), width, expanded)
+                        self.assertIn(code, text)
+                        self.assertIn("run Codex", text)
+                        self.assertNotIn("%", text)
 
-
-class NarrowMonitorTest(unittest.TestCase):
-    def test_sixty_and_eighty_columns_keep_the_code_and_the_action(self):
-        for width, phrase in ((60, "Login rejected (401) · run Codex"),
-                              (80, "Codex login rejected (401) — run Codex once to renew")):
+    def test_folded_row_keeps_claude_value_the_code_and_the_action(self):
+        """3rd review 🔴3: a window that exactly fits its room is drawn (60 and 80 columns)."""
+        now = time.time()
+        claude = {"freshness": "fresh", "observed_at": now - 30, "payload": {
+            "rl_5h": 12, "rl_7d": 66, "rs_5h": now + 7200 - 30, "rs_7d": now + 432000}}
+        one = {"freshness": "fresh", "observed_at": now - 30, "payload": {
+            "rl_5h": 12, "rl_7d": None, "rs_5h": now + 4170, "rs_7d": None}}   # `5h 12%(↻ 1h 9m)`: 23 columns
+        for name in os.listdir(os.path.join(os.environ["CODEX_HOME"], "sessions", "2026", "11", "30")):
+            os.unlink(os.path.join(os.environ["CODEX_HOME"], "sessions", "2026", "11", "30", name))
+        self.fleet("http-401")
+        for width, snapshot, wanted in ((80, claude, ("5h 12%", "7d 66%")), (60, one, ("5h 12%",))):
             with self.subTest(width=width):
-                rows = render._usage_header_rows([], usage_snapshots={
-                    "codex": _snapshot("auth", "authentication-rejected")}, term_width=width, now=NOW)
-                line = _text(rows)
-                self.assertIn(phrase, line)
-                self.assertLessEqual(max(len(text) for text in line.splitlines()), width)
+                text = self.text(self.vm(claude=snapshot), width, False)
+                for piece in wanted + ("401", "run Codex"):
+                    self.assertIn(piece, text)
 
 
 if __name__ == "__main__":

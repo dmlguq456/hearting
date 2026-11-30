@@ -15,7 +15,7 @@ import time
 
 from .view_model import ExplorerViewModel
 from ..config import ui_text
-from ..display import codex_credits, codex_login_code, codex_login_rejected
+from ..display import codex_credits, codex_login_rejected
 from ..model import current_attempt_rank
 from ..palette import ROUTE_FIELDS
 from .. import route_visibility
@@ -2778,16 +2778,8 @@ def _usage_records(snapshot, session_rows, now):
                           (payload["rs_5h"], payload["rs_7d"]), None)
     claude_present = "claude" in snapshots or any(
         _get(session, "harness") == "claude" for session in _records(_get(snapshot, "sessions", default=())))
-    refused = None
     for harness, snap in snapshots.items():
         if harness == "claude":
-            continue
-        seen = snap.get("error_observation") if isinstance(snap, Mapping) else None
-        if harness == "codex" and isinstance(seen, Mapping) and seen.get("error") == "auth":
-            # The account refused the login: say why, ahead of any session's older windows.
-            code = codex_login_code(seen.get("reason")) or "login rejected"
-            refused = (codex_login_rejected(seen.get("reason"), 0), "codex %s · run Codex" % code)
-            best.pop(harness, None)
             continue
         payload = snap.get("payload") if isinstance(snap, Mapping) else None
         if isinstance(payload, Mapping) and harness in HARNESSES and (
@@ -2798,10 +2790,13 @@ def _usage_records(snapshot, session_rows, now):
                              payload.get("rl_windows") or payload.get("windows"))
     usage = []
     for harness in HARNESSES:
+        seen = harness == "codex" and isinstance(snap := snapshots.get(harness), Mapping) and snap.get("login_rejected")
+        why = seen and codex_login_rejected(seen["reason"], 40)    # `Login rejected (401) · run Codex`
+        short = seen and codex_login_rejected(seen["reason"], 0)   # `401 · run Codex`
         if harness not in best:
-            if harness == "codex" and refused:
-                usage.append({"text": "codex " + refused[0], "short": refused[1], "key": "hb_codex",
-                              "windows": [None, None, None], "status": True})
+            if seen:   # no value to show beside it: the refusal and its action stand alone
+                usage.append({"text": "codex " + why, "notes": ["codex " + why, "codex " + short],
+                              "key": "hb_codex", "windows": [None, None, None]})
             if harness == "claude" and claude_present:
                 usage.append(_claude_usage_unavailable(claude_snapshot, now,
                              quota_observed=observed if freshness == "stale" else None))
@@ -2824,6 +2819,9 @@ def _usage_records(snapshot, session_rows, now):
         if any(shown):
             text = harness + (" " + annotation if harness == "claude" and annotation else "")
             item = {"text": text, "key": "hb_" + harness, "windows": shown}
+            if seen and now is not None:   # the value stays; beside it, how old it is and why
+                age = _dur(max(0, (now - _mt) / 60)) or "0m"
+                item["notes"] = [age + " old · " + why, age + " · " + short]
             if harness == "codex":
                 snap = (_get(snapshot, "usage_snapshots", default={}) or {}).get(harness)
                 credit = codex_credits(snap.get("payload") if isinstance(snap, Mapping) else None)

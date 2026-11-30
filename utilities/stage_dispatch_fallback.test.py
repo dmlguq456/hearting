@@ -3235,13 +3235,13 @@ class FallbackTest(unittest.TestCase):
 
  def test_stage_receipt_names_where_each_capacity_reading_came_from(self):
   # The owner receipt prints `capacity_source.<harness>`; the stage receipt used to print the
-  # number alone, so an unknown Codex (refused login) could not say why.
+  # number alone, so a Codex read through a refused login could not say so.
   now=1_800_000_000
   node=self._depth_affinity_node(2)
   route=self._depth_affinity_route(["claude","codex","opencode"],affinity=False)
   cache=SimpleNamespace(read=lambda harness,**_: {
     "payload":{"windows":[["5h",100,now+600]]} if harness=="codex" else {},"observed_at":now-1},
-    record_error=lambda *a,**k: True)
+    record_attempt=lambda *a,**k: True)
   with mock.patch.dict(os.environ,{"HARNESS_CAPACITY_SCORES":"claude:80,opencode:80",
                                   "HARNESS_CAPACITY_BIAS":"","AGENT_DISPATCH_JOBS":""}), \
        mock.patch.object(F,"_usage_states",return_value={h:"ok" for h in F.CAPACITY.HARNESSES}), \
@@ -3254,8 +3254,9 @@ class FallbackTest(unittest.TestCase):
    with contextlib.redirect_stdout(output):
     F.emit_allocation(context)
   lines=output.getvalue().splitlines()
-  self.assertIn("capacity_headroom.codex=unknown",lines)
-  self.assertIn("capacity_source.codex=unknown:http-401",lines)
+  self.assertIn("capacity_headroom.codex=0.0",lines)
+  source=next(line for line in lines if line.startswith("capacity_source.codex="))
+  self.assertRegex(source,r"^capacity_source\.codex=cache:\d+s;live=http-401$")
   self.assertIn("capacity_source.claude=manual",lines)
 
  def test_depth_affinity_leads_at_its_own_depth_and_flips_at_the_other(self):

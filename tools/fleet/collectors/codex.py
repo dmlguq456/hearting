@@ -2636,8 +2636,6 @@ def _rates_from_payload(p, *, window_durations=None):
 
 
 _ACCT = {"ts": 0.0, "data": None}
-# Usage-endpoint refusals of the login itself -> usage_cache `auth` reason (403 is not
-# called an expiry: the same code can mean a blocked account, not only an old token).
 LOGIN_REJECTED_REASONS = {"http-401": "authentication-rejected", "http-403": "authentication-forbidden"}
 
 
@@ -2672,12 +2670,9 @@ def _api_usage():
     bundle: account/usage/read) — read-only GET with the user's own OAuth token from auth.json.
     Rollout samples update only when a session is used, so an active probe is
     the reliable primary source. Return None on any failure
-    (expired token, offline, schema change) — the rollout scan below remains the fallback.
-    A refused login (401/403) is the exception: an older session sample would pass for the
-    account's current usage, so it is named with usage_cache's own `auth` error instead."""
+    (expired token, offline, schema change) — the rollout scan below remains the fallback."""
     payload, reason = _api_usage_detail()
-    if payload is None and reason in LOGIN_REJECTED_REASONS:
-        return {"error": "auth", "reason": LOGIN_REJECTED_REASONS[reason]}
+    _ACCT["rejected"] = LOGIN_REJECTED_REASONS.get(reason)   # shown beside the cached value
     return payload
 
 

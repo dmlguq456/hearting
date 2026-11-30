@@ -329,22 +329,17 @@ def _codex_probe(now: float, stale_after: int) -> tuple[float | None, str]:
     """(headroom, source). Order: live probe → shared cache (≤ stale_after) →
     own rollout samples (≤ stale_after) → unknown with the live probe's reason.
     A transient backend failure at compose time therefore reuses the most recent
-    true reading instead of turning into `unknown` (2026-09-16 10:36).
-    A rejected login (401/403) goes straight to `unknown:<reason>` and marks the cache
-    `auth` (Fleet's shape), which also drops an old 100% window's hard limit."""
+    true reading instead of turning into `unknown` (2026-09-16 10:36)."""
     score = _codex_api_score(now)
     if score is not None:
         return score, "live"
     reason = _LAST_PROBE_REASON.get("codex", "probe-failed")
-    try:  # the collector's one refused-login mapping (`_codex_api_score` put it on the path)
+    try:  # a refused login is noted beside the cached value for Fleet to show; the verdict is unchanged
         from fleet.collectors.codex import LOGIN_REJECTED_REASONS as refused
+        if reason in refused:
+            _usage_cache().record_attempt("codex", now=now, rejected=refused[reason])
     except Exception:
-        refused = {}
-    if reason in refused:
-        cache = _usage_cache()
-        if cache is not None:
-            cache.record_error("codex", "auth", refused[reason], now=now)
-        return None, f"unknown:{reason}"
+        pass
     score, source = _cached_score("codex", now, stale_after)
     if score is not None:
         return score, f"{source};live={reason}"

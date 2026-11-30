@@ -17,7 +17,6 @@ LEASE_MAX = 60.0
 _ERRORS = {"auth", "subscription-missing", "missing-credential", "unknown",
            "rate-limit", "timeout", "network", "response-invalid"}
 _REASONS = {"credential-not-found", "credential-expired", "authentication-rejected",
-            "authentication-forbidden",
             "subscription-missing", "credential-store-unavailable",
             "credential-store-read-failed", "credential-invalid", "credential-changed",
             "usage-rate-limited", "usage-timeout", "usage-unreachable",
@@ -62,9 +61,9 @@ def _fetcher(harness):
     return None
 
 
-def _unknown(attempted_at=None):
+def _unknown(attempted_at=None, rejected=None):
     return {"payload": None, "freshness": "unknown", "observed_at": None,
-            "attempted_at": attempted_at, "error_observation": None}
+            "attempted_at": attempted_at, "error_observation": None, "login_rejected": rejected}
 
 
 def _valid_time(value, now):
@@ -110,6 +109,13 @@ def _error_observation(item, now, stale_max):
     return result
 
 
+def _rejection(item, now, stale_max):   # the 401/403 note beside the value: shown, never judged on
+    seen = item.get("login_rejected")
+    ok = isinstance(seen, dict) and _valid_time(seen.get("observed_at"), now) \
+        and now - seen["observed_at"] <= stale_max
+    return dict(seen) if ok else None
+
+
 def read(harness, now=None, stale_max=None):
     if harness == "claude":
         from . import usage_api
@@ -150,25 +156,26 @@ def _read(harness, now=None, stale_max=None, *, credential=None):
     if harness == "claude" and item.get("_credential_generation") != credential.generation:
         return _credential_unknown(credential, now)
     error_observation = _error_observation(item, now, stale_max)
+    rejected = _rejection(item, now, stale_max)
     fetched = item.get("fetched_at")
     attempted = item.get("attempted_at")
     if not _valid_time(fetched, now) or not _valid_time(attempted, now):
-        unknown = _unknown(attempted)
+        unknown = _unknown(attempted, rejected)
         unknown["error_observation"] = error_observation
         return unknown
     age = now - float(fetched)
     if age < 0 or age > stale_max:
-        unknown = _unknown(attempted)
+        unknown = _unknown(attempted, rejected)
         unknown["error_observation"] = error_observation
         return unknown
     freshness = "fresh" if age <= FRESH_WINDOWS.get(harness, 180.0) else "stale"
     return {"payload": item["payload"], "freshness": freshness,
             "observed_at": fetched, "attempted_at": attempted,
-            "error_observation": error_observation}
+            "error_observation": error_observation, "login_rejected": rejected}
 
 
 def _write(harness, payload, fetched_at, attempted_at, error_observation=None,
-           *, credential_generation=None):
+           *, credential_generation=None, rejected=None):
     directory = state_dir()
     os.makedirs(directory, exist_ok=True)
     providers = {}
@@ -178,6 +185,8 @@ def _write(harness, payload, fetched_at, attempted_at, error_observation=None,
         if (isinstance(existing, dict) and existing.get("schema_version") == SCHEMA_VERSION
                 and existing.get("harness") == harness and isinstance(existing.get("providers"), dict)):
             providers = existing["providers"]
+            if rejected is None and existing.get("fetched_at") == fetched_at:
+                rejected = existing.get("login_rejected")   # the same value keeps its note
     except (OSError, ValueError, TypeError):
         pass
     if error_observation is None and isinstance(payload, dict) and payload.get("error"):
@@ -206,6 +215,8 @@ def _write(harness, payload, fetched_at, attempted_at, error_observation=None,
         item["_credential_generation"] = credential_generation
     if isinstance(error_observation, dict):
         item["error_observation"] = error_observation
+    if isinstance(rejected, dict):
+        item["login_rejected"] = rejected
     fd, temp = tempfile.mkstemp(prefix=".%s." % harness, dir=directory, text=True)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -235,22 +246,7 @@ def record(harness, payload, now=None):
         return False
 
 
-def record_error(harness, error, reason=None, now=None):
-    """Replace the cached reading with a named error (`auth` + `authentication-rejected`
-    for a refused login): the old quota is dropped, so a reader cannot take an earlier
-    window for the account's current one. The Fleet worker writes the same shape."""
-    if harness == "claude" or error not in _ERRORS:
-        return False
-    now = time.time() if now is None else float(now)
-    safe = {"error": error, **({"reason": reason} if reason in _REASONS else {})}
-    try:
-        _write(harness, safe, 0.0, now, error_observation={**safe, "observed_at": now})
-        return True
-    except OSError:
-        return False
-
-
-def record_attempt(harness, now=None):
+def record_attempt(harness, now=None, rejected=None):
     """Note a failed probe without discarding the last-good payload; the file
     mtime moves so stale-driven refreshers back off instead of retrying every tick."""
     if harness == "claude":
@@ -259,7 +255,8 @@ def record_attempt(harness, now=None):
     previous = read(harness, now=now, stale_max=float("inf"))
     try:
         _write(harness, previous.get("payload") or {}, previous.get("observed_at") or 0.0,
-               now, error_observation=previous.get("error_observation"))
+               now, error_observation=previous.get("error_observation"),
+               rejected=rejected and {"reason": rejected, "observed_at": now})
         return True
     except OSError:
         return False
@@ -592,6 +589,10 @@ def _worker(harness):
                    error_observation=previous.get("error_observation"))
         else:
             _write(harness, {}, 0.0, now)
+        if harness == "codex":
+            from . import codex   # a refused login is noted beside whatever was written
+            if codex._ACCT.get("rejected"):
+                record_attempt(harness, now, rejected=codex._ACCT["rejected"])
     except Exception:
         try:
             now = time.time(); previous = read(harness, now=now)
