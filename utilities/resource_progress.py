@@ -2338,11 +2338,9 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                 if previous.get("six_hour_told") and six_hour else observation)
         event_specs = []
         quiet_checkpoint = False
-        seen = dict.fromkeys(key for key in previous.get("event_keys", []) if isinstance(key, str))
+        seen = set(previous.get("event_keys", []))
         outbox = list(previous.get("outbox", []))
-        # A queued notice also blocks the rest it said with the six-hour attention (`also`).
-        known = {key for item in outbox if isinstance(item, dict) for key in (item.get("key"), item.get("also"))}
-        also = None
+        known = {item.get("key") for item in outbox if isinstance(item, dict)}
         if notify_events and final:
             event_specs.append(("final", f"final:{identity}"))
         if (notify_events and said["attention"]
@@ -2350,41 +2348,20 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             # The same attention is the same digest; one that cleared and came back, or
             # whose size grew by the rule's own step, is a different one (an ETA attention
             # carries its episode and size step; the others carry their epoch or episode).
-            # The digest counts what the notice says (`said`): a hidden six-hour attention
-            # whose episode moves does not make the same text a new notice.
-            def digest(items, episode=eta_episode):
-                return hashlib.sha256(json.dumps([attention_identity(item, episode)
-                    for item in items], sort_keys=True, separators=(",", ":"),
-                    ensure_ascii=False).encode()).hexdigest()[:16]
+            # It counts what the notice says (`said`): a hidden six-hour attention whose
+            # episode moves does not make the same text a new notice.
+            identities = [attention_identity(item, eta_episode)
+                          for item in said["attention"]]
+            attention_digest = hashlib.sha256(json.dumps(identities, sort_keys=True,
+                separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()[:16]
             # A new or changed attention is `attention:` whenever it appears; the same
             # attention again at a periodic checkpoint is `attention-checkpoint:`, which
             # waits for the recipient's next input instead of waking it (session_notice).
-            def told(value, keys):
-                return any(key == f"attention:{identity}:{value}"
-                    or (key.startswith(f"attention-checkpoint:{identity}:")
-                        and key.endswith(f":{value}"))
-                    for key in keys if isinstance(key, str))
-            attention_digest = digest(said["attention"])
-            attention_told = told(attention_digest, seen.keys() | known)
-            # A received notice under a key that counted the six-hour attention with the rest
-            # (an earlier release, or this one's first notice) told the rest if its text, whose
-            # first three attentions it lists, carried all of it: mark that kept, in order.
-            before = previous.get("observation") if isinstance(previous.get("observation"), dict) else {}
-            before = before.get("attention")
-            if not (isinstance(before, list) and all(isinstance(item, dict)
-                    and isinstance(item.get("kind"), str) for item in before)):
-                before = []
-            candidates = [(observation["attention"], eta_episode)] if six_hour else []
-            if [item for item in before if item["kind"] not in UNPLANNED_SIX_HOUR_KINDS] == said["attention"] != before:
-                candidates.append((before, previous.get("eta_attention")))
-            for items, episode in candidates if not (attention_told and six_hour_told) else ():
-                if all(item in items[:3] for item in said["attention"]) and told(digest(items, episode), seen):
-                    seen[f"attention:{identity}:{attention_digest}"] = attention_told = True
-                    six_hour_told = six_hour_told or any(
-                        item["kind"] in UNPLANNED_SIX_HOUR_KINDS for item in items[:3])
-            rest = [item for item in said["attention"] if item not in six_hour]
-            if rest and rest != said["attention"] and all(item in said["attention"][:3] for item in rest):
-                also = f"attention:{identity}:{digest(rest)}"
+            attention_told = any(
+                key == f"attention:{identity}:{attention_digest}"
+                or (key.startswith(f"attention-checkpoint:{identity}:")
+                    and key.endswith(f":{attention_digest}"))
+                for key in (seen | known) if isinstance(key, str))
             if observation["checkpoint_due"] and attention_told:
                 slot = int(observation["due_checkpoint_at"])
                 event_specs.append(("attention", f"attention-checkpoint:{identity}:{slot}:{attention_digest}"))
@@ -2410,8 +2387,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             outbox.append({"key": event_key, "kind": event_kind,
                            "recipients": _notice_targets(run),
                            "texts": notice_texts, "text": notice_texts[0],
-                           "quiet": _quiet_event(event_kind, observation, status),
-                           **({"also": also} if also and event_kind == "attention" else {})})
+                           "quiet": _quiet_event(event_kind, observation, status)})
             known.add(event_key)
         previous_observation = previous.get("observation") if isinstance(previous.get("observation"), dict) else {}
         previous_stagnation = previous_observation.get("stagnation") \
@@ -2575,8 +2551,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                             all_received = all_received and state == "acked"
                     delivery.append({"key": event["key"], "recipients": delivered_to})
                     if delivered_to and all_received:
-                        received_events.update(key for key in (event["key"], event.get("also"))
-                                               if isinstance(key, str))
+                        received_events.add(event["key"])
                 if attempted_delivery:
                     next_state["last_delivery_at"] = float(now)
                     _write_observation_state(state_path, next_state)

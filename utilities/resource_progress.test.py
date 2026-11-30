@@ -3229,8 +3229,9 @@ class CatalogNoticeTest(unittest.TestCase):
 
 class HiddenSixHourNoticeKeyTest(unittest.TestCase):
     """A six-hour attention told once and then hidden from the notice text does not make the
-    same text a new notice (a new delivery id wakes the session) when only it moves; what counts
-    as told is an attention the text carried (its first three) and every recipient received.
+    same text a new notice (a new delivery id wakes the session) when only it moves.  Swallowing
+    a notice is worse than one more copy: right after the first notice, or across an install,
+    the same text may go at most once more in a run, and nothing the text did not say is held back.
 
     An unplanned 70-step run whose counter rises at 60, 420, 480, 1021 and 1061 s: the ETA
     over six hours stands at 420 and again, with another episode, around 1040.  The real
@@ -3245,7 +3246,7 @@ class HiddenSixHourNoticeKeyTest(unittest.TestCase):
         self.output = self.root / "run"
         (self.output / "logs").mkdir(parents=True)
         (self.root / "artifact").mkdir()
-        self.registered, self.parts, self.failing = {}, set(), False
+        self.registered, self.parts, self.failing, self.texts = {}, set(), False, {}
         self.now = 0.0
         for patch in (mock.patch.object(progress, "_observation_state_path",
                                         return_value=self.root / "state.json"),
@@ -3258,6 +3259,7 @@ class HiddenSixHourNoticeKeyTest(unittest.TestCase):
             raise OSError("delivery store unavailable")
         event, part = kw["key"].split(":claude:")[0].rsplit(":", 1)
         self.registered.setdefault(event, self.now)
+        self.texts[event] = self.texts.get(event, "") + kw["text"]
         self.parts.add((event, int(part)))
         return {"state": "acked"}  # every notice reaches the session and is acked
 
@@ -3301,6 +3303,12 @@ class HiddenSixHourNoticeKeyTest(unittest.TestCase):
         return "attention:run:" + hashlib.sha256(json.dumps(identities, sort_keys=True, separators=(
             ",", ":"), ensure_ascii=False).encode()).hexdigest()[:16]
 
+    def at_most_once_more(self, first, more=1):
+        """The first notice at `first`, then at most one more id for the same text."""
+        told = self.told()
+        self.assertEqual(told[0], first, self.registered)
+        self.assertLessEqual(len(told), 1 + more, self.registered)
+
     def as_earlier_release(self, state, *, field=True):
         """The state an earlier release leaves: the key that counts the six-hour attention,
         no other mark (and before v4.85.0 no `six_hour_told`)."""
@@ -3335,14 +3343,14 @@ class HiddenSixHourNoticeKeyTest(unittest.TestCase):
                     self.look(run, now)
                     if now == 439 and earlier:
                         self.state(lambda state: self.as_earlier_release(state, field=earlier == "v4.85.0"))
-                    if now == 499:
-                        self.assertEqual(self.told(), [439.0], self.registered)  # the next read
-                # Nor at 1039, where only the hidden six-hour attention moved (main: 499 and 1039).
-                self.assertEqual(self.told(), [439.0], self.registered)
+                # The next read may say the rule alone once more (main: 499 and 1039 again).
+                # From before v4.85.0 (no `six_hour_told`), the six-hour ETA back at 1039 once more too.
+                self.at_most_once_more(439.0, 2 if earlier == "v4.84.7" else 1)
+                told = len(self.told())
                 # A new attention unrelated to the hidden one is told at once, as before.
                 run["rules"].append({"metric": "loss", "op": "gt", "threshold": 1})
                 self.look(run, 1339)
-                self.assertEqual(self.told(), [439.0, 1339.0], self.registered)
+                self.assertEqual(self.told()[told:], [1339.0], self.registered)
 
     def test_the_six_hour_attention_told_before_v4_85_is_not_told_again(self):
         # v4.84.7 told the rule at 19 and the rule with the six-hour ETA at 439, and kept no
@@ -3354,7 +3362,9 @@ class HiddenSixHourNoticeKeyTest(unittest.TestCase):
             if now == 439:
                 self.state(lambda state: state.update(event_keys=[*state["event_keys"][:1], self.old_key(
                     state["observation"]["attention"], state["eta_attention"])]) or state.pop("six_hour_told"))
-        self.assertEqual(self.told(), [19.0, 439.0], self.registered)
+        # The six-hour ETA coming back at 1039 may be told once more (no `six_hour_told` kept).
+        self.assertEqual(self.told()[:2], [19.0, 439.0], self.registered)
+        self.assertLessEqual(len(self.told()), 3, self.registered)
 
     def test_a_rule_told_by_v4_85_while_the_six_hour_attention_was_hidden_is_not_told_again(self):
         # v4.85.0 told rule A under the key that counted the hidden six-hour attention; another
@@ -3370,17 +3380,18 @@ class HiddenSixHourNoticeKeyTest(unittest.TestCase):
             state["observation"]["attention"] = [attention[0], {"kind": "progress-stagnation",
                                                  "episode_id": "e1"}, *attention[1:]]
         self.state(earlier)
-        self.look(run, 7 * 3600 + 120)
-        self.assertEqual(self.told(), [7 * 3600.0], self.registered)
+        for now in range(7 * 3600 + 120, 7 * 3600 + 400, 60):
+            self.look(run, now)
+        self.at_most_once_more(7 * 3600.0)
 
     def test_the_next_read_with_the_six_hour_attention_still_standing_tells_nothing_new(self):
         # Past six hours both stand at the first read; the next read hides the six-hour one.
         self.losses(3.0)
         run = self.run_spec()
         self.RISES = (7 * 3600 - 60, 7 * 3600, 7 * 3600 + 60, 7 * 3600 + 120)  # still rising
-        for now in (7 * 3600, 7 * 3600 + 60, 7 * 3600 + 120):
+        for now in (7 * 3600, 7 * 3600 + 60, 7 * 3600 + 120, 7 * 3600 + 180):
             self.look(run, now)
-        self.assertEqual(self.told(), [7 * 3600.0], self.registered)
+        self.at_most_once_more(7 * 3600.0)
 
     def test_an_attention_the_text_left_out_is_told_when_it_gets_in(self):
         # At 439 the notice's text lists three attentions (non-finite value, worsening, six-hour
@@ -3400,7 +3411,7 @@ class HiddenSixHourNoticeKeyTest(unittest.TestCase):
                 self.assertEqual(self.told(), [439.0, 499.0], self.registered)
                 self.assertEqual(max(part for _, part in self.parts) > 1, long_path, self.parts)
 
-    def test_a_notice_still_queued_blocks_its_copy_only_while_it_is_queued(self):
+    def test_a_rule_held_in_a_notice_that_was_never_received_is_still_told(self):
         self.RISES = tuple(range(7 * 3600 - 60, 7 * 3600 + 400, 60))  # still rising
         for dropped in (False, True):
             with self.subTest(dropped=dropped):
@@ -3410,31 +3421,16 @@ class HiddenSixHourNoticeKeyTest(unittest.TestCase):
                 self.failing = True   # the first notice (six-hour + rule) is not registered
                 self.look(run, 7 * 3600)
                 self.look(run, 7 * 3600 + 60)
-                self.assertEqual(len(self.state()["outbox"]), 1)  # no copy queued behind it
                 if dropped:  # later notices pushed it out of the 32-entry queue, never received
-                    self.state(lambda state: state.update(outbox=[]))
+                    self.state(lambda state: state.update(outbox=state["outbox"][1:]))
                 self.failing = False
                 self.look(run, 7 * 3600 + 120)
                 self.look(run, 7 * 3600 + 180)
-                # Received: the original and nothing after; dropped: the rule it held back is told.
-                self.assertEqual(self.told(), [7 * 3600 + 120.0], self.registered)
-
-    def test_the_mark_that_holds_the_rule_back_is_kept_at_the_key_limit(self):
-        self.losses(3.0)
-        run = self.run_spec()
-        self.RISES = (7 * 3600 - 60, 7 * 3600, 7 * 3600 + 60, 7 * 3600 + 120)  # still rising
-        self.look(run, 7 * 3600)
-        def full(state):  # an earlier release's key among 255 older ones, 256 in all
-            self.as_earlier_release(state)
-            state["event_keys"] = [f"checkpoint:run:{slot}" for slot in range(255)] + state["event_keys"]
-        self.state(full)
-        self.look(run, 7 * 3600 + 60)
-        keys = self.state()["event_keys"]
-        self.assertEqual(len(keys), 256)
-        self.assertNotIn("checkpoint:run:0", keys)   # the oldest goes, the mark just made stays
-        self.assertTrue(keys[-1].startswith("attention:run:") and keys[-1] not in keys[:-1], keys[-3:])
-        self.look(run, 7 * 3600 + 120)
-        self.assertEqual(self.told(), [7 * 3600.0], self.registered)
+                # The rule reaches the session: with the original, at most once more on its own.
+                told = self.told()
+                self.assertTrue(told and told[0] == 7 * 3600 + 120.0, self.registered)
+                self.assertLessEqual(len(told), 2 - dropped, self.registered)
+                self.assertTrue(any("declared-rule" in self.texts[key] for key in self.registered), self.texts)
 
     def test_a_broken_earlier_observation_does_not_stop_a_new_notice(self):
         for broken in (42, [{"kind": []}], "bad", [42, None, {}]):
