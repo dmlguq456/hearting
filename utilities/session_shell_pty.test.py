@@ -40,6 +40,34 @@ tty.setraw(0)
 exit_fd=os.open(os.environ['LOOP_NATIVE_EXIT'],os.O_RDWR|os.O_NONBLOCK)
 began=time.monotonic();event('start');delay=(time.monotonic()-began)*1000
 print('\x1b]2;OWN_NATIVE_TITLE\x07\x1b[?2004hACK_MS='+str(delay)+'\r\nREADY\r\n❯ \r\n──────────────────\r\n',end='',flush=True)
+if os.environ.get('LOOP_INPUT_LATENCY'):
+    # Compare the actual inner PTY stream with the same fixture bytes in each
+    # run. Only the length and equality are drawn; no byte is echoed or saved.
+    expected=b'abcd\x1b[200~p\x1b[201~'+ '한'.encode()+b'xy\x1b[I\x1b[A\rnt'
+    count=0
+    equal=True
+    while True:
+        readable,_,_=select.select([0,exit_fd],[],[])
+        command=None
+        if exit_fd in readable:
+            command=os.read(exit_fd,1)
+            if command==b'P':os.write(1,b'\x1b[1;1HLATENCY_NATIVE_ROW')
+            elif command==b'S':
+                event('select')
+                os.write(1,b'\x1b]2;LATENCY_SELECTED\x07')
+            elif command!=b'Q':break
+        if 0 in readable:
+            data=os.read(0, 65536)
+            if not data:break
+            for byte in data:
+                equal=equal and count<len(expected) and byte==expected[count]
+                count+=1
+                if count==1:os.write(1,b'\x1b]2;LATENCY_FIRST_OUTPUT\x07')
+                if count==len(expected)-1:os.write(1,b'\x1b]2;LATENCY_NO_ROW\x07')
+                if count==len(expected):
+                    os.write(1,b'\x1b[?1049h\x1b[?1049l\x1b[1;1HLATENCY_STREAM_END')
+        if command==b'Q':os.write(1,f'\x1b]2;LATENCY_PARITY_{int(equal)}_{count}!\x07'.encode())
+    raise SystemExit()
 pending=''
 # `live-*` lines act like Claude itself: the REPL writes its own UI state into its
 # session record as it paints (busy, waiting with a dialog, idle), while each hook is
@@ -143,11 +171,40 @@ if(process.argv.includes(cfg.host)){
  if(cfg.fakeFleet){const pty=require('node-pty'),start=pty.spawn;
   pty.spawn=function(file,args,options){return args?.includes('--explorer')?start(cfg.python,[cfg.fakeFleet],options):start(file,args,options);};
  }
+ let advance=0,releaseWrite;
+ if(cfg.inputLatency){
+  const now=performance.now.bind(performance);
+  Object.defineProperty(performance,'now',{value:()=>now()+advance});
+  if(cfg.inputLatency==='off'){
+   const Module=require('node:module'),compile=Module.prototype._compile;
+   Module.prototype._compile=function(source,file,...args){
+    return compile.call(this,file===cfg.host?source+'\nenterLatency=()=>undefined;':source,file,...args);
+   };
+  }
+  if(cfg.inputLatency==='reordered'){
+   const write=fs.write,fd=Number(process.env.HEARTING_SHELL_PTY_FD);
+   let attempts=0;
+   fs.write=function(target,data,offset,callback){
+    if(target!==fd||attempts===2)return write.apply(this,arguments);
+    if(++attempts===1){
+     advance+=16;
+     setImmediate(()=>callback(Object.assign(Error('fixture retry'),{code:'EAGAIN'}),0));
+     return;
+    }
+    return write(target,data,offset,(error,count)=>{releaseWrite=()=>callback(error,count);});
+   };
+  }
+ }
  fs.writeFileSync(cfg.hostPidFile,String(process.pid));
  const inlet=net.createServer(socket=>{let raw='';socket.on('data',data=>{
   raw+=data;if(!raw.includes('\n'))return;
   const input=JSON.parse(raw.split('\n')[0]);
-  process.stdin.emit('data',Buffer.from(input.batch,'base64'));socket.end('{}\n');
+  if(cfg.inputLatency){
+   advance+=input.advance||0;
+   if(input.release){if(!releaseWrite)throw Error('write callback was not captured');releaseWrite();releaseWrite=undefined;}
+   for(const batch of input.batches||[])process.stdin.emit('data',Buffer.from(batch,'base64'));
+  }else process.stdin.emit('data',Buffer.from(input.batch,'base64'));
+  socket.end('{}\n');
  });});
  inlet.listen(cfg.inlet);
 }
@@ -183,6 +240,7 @@ function existing(file){return new Promise((resolve,reject)=>{
  child=pty.spawn(cfg.python,[cfg.entry,'claude',cfg.python,cfg.fake,cfg.sid],
     {cols:cfg.columns||130,rows:cfg.rows||30,cwd:cfg.project,env:{...process.env,TERM:'xterm-256color',HEARTING_SHELL_DIRECTORY:cfg.directory,
         HEARTING_SHELL_PYTHON:cfg.backend,NODE_PATH:process.env.NODE_PATH,LOOP_NATIVE_EXIT:cfg.exit_fifo,LOOP_UTILITIES:cfg.utilities,LOOP_HOOK_LOG:path.join(cfg.directory,'hooks.log'),NODE_OPTIONS:'--require '+cfg.launcher,
+        ...(cfg.inputLatency?{LOOP_INPUT_LATENCY:'1'}:{}),
         ...(cfg.scenario==='herdr'||cfg.peer?{HERDR_ENV:'1',HERDR_PANE_ID:'private:p1',HERDR_BIN_PATH:'/private/herdr',HERDR_SOCKET_PATH:path.join(process.env.XDG_CONFIG_HOME||path.join(process.env.HOME,'.config'),'herdr','herdr.sock')}:{})}});
  child.onData(text=>{if(sideTerm)sideTerm.write(text);raw+=text;if(raw.length>1024*1024)raw=raw.slice(-512*1024);
     for(let n=listeners.length-1;n>=0;n--)if(listeners[n].pattern.test(raw))listeners.splice(n,1)[0].resolve();});
@@ -200,6 +258,79 @@ function existing(file){return new Promise((resolve,reject)=>{
  await existing(file);
  // A published identity is not yet a completed display/readiness observation.
  await waitFor(/project\/|(?:\]|REPO)(?:\x1b\[[0-9;]*m)* +(?:\x1b\[[0-9;]*m)*project/);
+ if(cfg.inputLatency){
+   const assert=require('node:assert/strict'),{execFileSync}=require('node:child_process');
+   const pin=JSON.parse(fs.readFileSync(file,'utf8'));
+   const read=async()=> (await rpc(pin.socket,{...pin,op:'input-latency'})).input_latency;
+   const send=(...batches)=>rpc(cfg.inlet,{batches:batches.map(s=>Buffer.from(s).toString('base64'))});
+   const step=advance=>rpc(cfg.inlet,{advance});
+   const signalNative=value=>{
+     const fd=fs.openSync(cfg.exit_fifo,fs.constants.O_WRONLY|fs.constants.O_NONBLOCK);
+     try{fs.writeSync(fd,value);}finally{fs.closeSync(fd);}
+   };
+   const enabled=cfg.inputLatency!=='off',reordered=cfg.inputLatency==='reordered';
+   const empty=await read();
+   assert.equal(empty.metrics.write_call_ms.n,0);
+   assert.equal(empty.metrics.write_call_ms.p50,null);
+   const stale=await rpc(pin.socket,{...pin,incarnation:'stale',op:'input-latency'});
+   assert.equal(stale.ok,false);assert.equal(stale.input_latency,undefined);
+   child.write('a');
+   await waitFor(/LATENCY_FIRST_OUTPUT/);
+   signalNative('P');
+   await waitFor(/LATENCY_NATIVE_ROW/);
+   if(reordered){
+     assert.equal((await read()).metrics.write_callback_ms.n,0);
+     await rpc(cfg.inlet,{release:true});
+   }
+   const names=fs.readdirSync(cfg.directory).sort();
+   const body='import json,sys;sys.path.insert(0,sys.argv[1]);import session_shell as s;print(json.dumps(s.input_latency("claude",sys.argv[2])))';
+   const sample=JSON.parse(execFileSync(cfg.python,['-B','-c',body,cfg.utilities,cfg.sid],{encoding:'utf8'}));
+   assert.deepEqual(fs.readdirSync(cfg.directory).sort(),names);
+   assert.deepEqual(sample,await read());assert.ok(Buffer.byteLength(JSON.stringify(sample))<=1024);
+   assert.equal(sample.metrics.input_to_frame_ms.n,Number(enabled));
+   assert.equal(sample.counts.multiple_output,Number(enabled));
+   if(reordered){
+     assert.equal(sample.counts.output_before_callback,1);
+     assert.ok(sample.metrics.write_call_ms.p50>=16);
+     assert.equal(sample.metrics.first_output_lower_ms.p95,0.125);
+   }
+   await step(70);
+   await send('b','c','d');
+   await send('\x1b[200~','p','\x1b[201~','한','xy','\x1b[I','\x1b[A','\r');
+   await step(70);
+   child.write('n');
+   await waitFor(/LATENCY_NO_ROW/);
+   const withoutFrame=await read();
+   if(enabled){
+     assert.equal(withoutFrame.counts.candidates,3);
+     assert.equal(withoutFrame.counts.overlap,1);
+     assert.equal(withoutFrame.counts.rate_limited,1);
+     assert.equal(withoutFrame.counts.excluded_input,9);
+     assert.equal(withoutFrame.metrics.first_output_lower_ms.n,2);
+     assert.equal(withoutFrame.metrics.input_to_frame_ms.n,1);
+   }
+   await step(2000);
+   const expired=await read();
+   assert.equal(expired.counts.expired,Number(enabled));
+   assert.equal(expired.counts.frame_missing,Number(enabled));
+   child.write('t');
+   await waitFor(/LATENCY_STREAM_END/);
+   const switched=await read();
+   assert.equal(switched.counts.transition,Number(enabled));
+   assert.equal(switched.metrics.input_to_frame_ms.n,Number(enabled));
+   signalNative('Q');await waitFor(/LATENCY_PARITY_[01]_\d+!/);
+   const [,equality,bytes]=raw.match(/LATENCY_PARITY_([01])_(\d+)!/);
+   signalNative('S');await waitFor(/LATENCY_SELECTED/);
+   assert.equal((await read()).counts.candidates,0);
+   if(enabled){
+     await send('x');
+     assert.equal((await read()).counts.events,1);
+   }
+   await step(60000);
+   assert.deepEqual(await read(),empty);
+   console.log(JSON.stringify({sample,expired,switched,bytes:Number(bytes),equal:equality==='1'}));
+   return;
+ }
  const startup={};
  if(cfg.scenario==='startup-state'){
    // No key, no status request (which would run the readiness observation): the
@@ -621,7 +752,7 @@ class SessionShellPTYTest(unittest.TestCase):
         cls.driver=cls.root/'driver.cjs';cls.driver.write_text(DRIVER)
         cls.project=cls.root/'project';cls.project.mkdir()
 
-    def run_loop(self,scenario,*,blocked_backend=False,peer=None,case=None):
+    def run_loop(self,scenario,*,blocked_backend=False,peer=None,case=None,input_latency=None):
         directory=self.root/('case-'+(case or scenario));directory.mkdir(mode=0o700)
         exit_fifo=directory/'native-exit';os.mkfifo(exit_fifo,0o600)
         sid='00000000-0000-4000-8000-000000000052'
@@ -678,6 +809,8 @@ class SessionShellPTYTest(unittest.TestCase):
                 'project':str(self.project),'backend':str(backend),'barrier':str(barrier) if barrier else None,
                 'registry':str(self.registry),'scenario':scenario,'utilities':str(ROOT/'utilities'),
                 'exit_fifo':str(exit_fifo),'routeCache':str(cache/'projection.json')}
+        if input_latency:
+            config.update(inputLatency=input_latency,columns=180,rows=40)
         if scenario in {'action-display','answer-display'}:config.update(actionGate=str(gate),actionReady=str(ready))
         if scenario=='state-border':config.update(hold=str(hold),holdGate=str(hold_gate))
         if scenario=='late-route':config.update(hold=str(hold),held=str(held),holdGate=str(hold_gate))
@@ -716,7 +849,7 @@ class SessionShellPTYTest(unittest.TestCase):
         # (11-15: the moving frame is the `border` value's; `rule-motion` keeps the default.)
         policy.write_text(json.dumps({'enabled':True,'layout':'side','side_width':40,'side_min_columns':132,
                                       **({'position':'left'} if scenario=='side-left' else {}),
-                                      **({'rule_motion':'border'} if scenario=='border-motion' else {})}) if scenario in {'side-layout','side-columns','side-left','state-border','late-route','startup-state','live-state','border-motion','rule-motion','native-bg'}
+                                      **({'rule_motion':'border'} if scenario=='border-motion' else {})}) if input_latency=='reordered' or scenario in {'side-layout','side-columns','side-left','state-border','late-route','startup-state','live-state','border-motion','rule-motion','native-bg'}
                           else '{"enabled":true,"layout":"bottom","rule_motion":"border"}' if scenario in {'border-motion-bottom'} else '{"enabled":true}')
         self.addCleanup(policy.write_bytes,previous_policy)
         child=subprocess.Popen([self.node,str(self.driver)],env=env,cwd=self.project,
@@ -749,6 +882,15 @@ class SessionShellPTYTest(unittest.TestCase):
     def peer_rows(self,result):
         rows=[row for row in result['peer'] if 'label' in row]
         return {row['label']:row for row in rows},result['peer'][-1]['herdr_calls']
+
+    def test_input_latency_preserves_native_pty_bytes_and_observes_existing_frames(self):
+        runs = {case: self.run_loop('latency-'+case, input_latency=case)
+                for case in ('off', 'on', 'reordered')}
+        for result in runs.values():
+            self.assertTrue(result['equal'])
+            self.assertEqual(result['bytes'], runs['off']['bytes'])
+        self.assertGreater(runs['off']['bytes'], 0)
+        print('private-pty-input-latency', json.dumps(runs['on'], sort_keys=True), flush=True)
 
     def test_peer_prompt_reaches_an_idle_shell_by_session_number_and_window_without_herdr(self):
         for herdr in (False,True):
