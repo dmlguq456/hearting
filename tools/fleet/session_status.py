@@ -738,10 +738,12 @@ def parse_backlog(lines, detail=True):
             # (``detail``: the indented lines as plain text, a line that sets the item's kind left out where it has one)
             shown = [f"{name}: {value}" if name else value for name, value in job["lines"] if not (name == "kind" and job["kind"])]
             items.append(dict(job, text=project_status._plain(job["title"]) or "(empty)",
-                              topic=project_status._plain(job["topic"]) if job.get("topic") else None,
                               detail=[transcript.clean(project_status._plain(text)) for text in shown][:DETAIL_LINES] if detail else []))
-        groups.append({"name": project_status._plain(heading.group(2)) if heading else "",
-                       "topics": [project_status._plain(name) for name in group.get("topics") or []], "items": items})
+        key_campaign = project_status._plain(heading.group(2)) if heading else ""
+        # Topic identity uses the heading as written. Existing item bookmarks use its plain-text spelling.
+        topics = group["topics"]
+        groups.append({"name": group["heading"] if topics else key_campaign, "key_campaign": key_campaign,
+                       "topics": topics, "items": items})
     title = project_status._plain(parsed["title"]) if parsed["title"] else ""
     return {"title": title, "updated": parsed["updated"], "groups": groups}
 
@@ -752,7 +754,7 @@ def _backlog_rows(parsed):
     out, taken = [], {}
     for group in parsed["groups"]:
         for item in group["items"]:
-            digest = _digest(group["name"] + "\n" + item["text"])[:12]
+            digest = _digest(group.get("key_campaign", group["name"]) + "\n" + item["text"])[:12]
             taken[digest] = taken.get(digest, 0) + 1
             out.append((group["name"], item, f"i:{digest}" + (f":{taken[digest]}" if taken[digest] > 1 else "")))
     return out
@@ -1083,9 +1085,8 @@ def panel_lists(cwd, view, have=None, now=None):
                 items, total = panel_backlog_items(parsed, own)
                 counts = backlog_counts(parsed)
                 topics = backlog_topics(parsed)
-                if topics:
-                    counts["topics"] = len(topics)
-                    topic_rows = panel_ranked_topics(parsed)
+                counts["topics"] = len(topics)
+                topic_rows = panel_ranked_topics(parsed) if topics else []
             out["backlog"] = {"sign": sign, "has_doc": has, "items": items, "total": total, "more": more is True, "counts": counts}
             if topic_rows is not None:
                 out["backlog"]["topic_rows"] = topic_rows

@@ -163,10 +163,8 @@ function entries(board, bs, { width = 96, measure = defaultMeasure } = {}) {
   const c = board.counts, shown = visible(board, bs), narrow = narrowed(bs);
   if (board.title) out.push(E(one([S(board.title, 'sect')])));
   out.push(E(one([...(board.old ? [S('! ', 'lvl_y')] : []), S(board.updated, 'dim')])));
-  // (11-29: a document with a topic says both numbers — `3 topics · 5 items` — the items being the `5 total` of an old one)
-  const counts = c.topics > 0
-    ? `${number(c.topics)} topics · ${number(board.total)}${board.cut ? '+' : ''} items · FIX ${number(c.fix)} · TASK ${number(c.task)} · TBD ${number(c.tbd)} · NOTE ${number(c.note)}`
-    : `${number(board.total)}${board.cut ? '+' : ''} total · FIX ${number(c.fix)} · TASK ${number(c.task)} · TBD ${number(c.tbd)} · NOTE ${number(c.note)}`;
+  const partial = board.cut ? '+' : '';
+  const counts = `${number(c.topics)}${partial} topics · ${number(board.total)}${partial} items · FIX ${number(c.fix)} · TASK ${number(c.task)} · TBD ${number(c.tbd)} · NOTE ${number(c.note)}`;
   out.push(E(pieces(counts, 'dim')));
   // (the read limits: the file is longer than is read, or the answer holds the newest of them only)
   if (board.cut) out.push(E(pieces(`read ${number(board.total)} · more in backlog.md (the file is longer than is read)`, 'dim')));

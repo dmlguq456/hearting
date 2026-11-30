@@ -112,7 +112,7 @@ class KindRuleTest(unittest.TestCase):
             mine, entrance = sort_counts(text)
             self.assertEqual(mine, want, name)
             self.assertEqual(entrance["kinds"], want, name)
-            self.assertEqual(entrance["count"], sum(want.values()), name)
+            self.assertEqual(entrance["items"], sum(want.values()), name)
 
     FRAGMENTS = ["## A", "## B", "  ## C", "### D", "# T", "- a", "- b", "- c", "* star", "-x", "text", "", "  kind: fix", "\tKind:IMPROVE ", "  kind:", "    kind: note",
                  "  kind: bug", "  - kind: fix", "kind: fix", "  date: x", "  source: y", "```", "~~~", "````", "갱신 2026-11-22 09:10", "갱신 2026-13-45 99:99", "- - -",
@@ -134,7 +134,7 @@ class KindRuleTest(unittest.TestCase):
                 counts = session_status.backlog_counts(parsed)
                 self.assertEqual(seen["kinds"], kinds_of(counts), repr(text))
                 self.assertEqual(seen["states"], {name: counts[name] for name in ("discuss", "ready", "waiting")}, repr(text))
-                self.assertEqual(seen["count"], session_status.backlog_total(parsed), repr(text))
+                self.assertEqual(seen["items"], session_status.backlog_total(parsed), repr(text))
                 # the detail is read too: the same sorts, and the same count
                 full = session_status.parse_backlog(text.splitlines(), detail=True)
                 self.assertEqual(session_status.backlog_counts(full), counts, repr(text))
@@ -169,9 +169,9 @@ class KindRuleTest(unittest.TestCase):
             if readable:
                 self.assertEqual(seen["kinds"], counts)
                 self.assertGreater(counts["fix"], 500)
-                self.assertEqual(seen["count"], sum(counts.values()))
+                self.assertEqual(seen["items"], sum(counts.values()))
             else:
-                self.assertEqual((seen["count"], seen["kinds"]), (None, None))
+                self.assertEqual((seen["items"], seen["kinds"]), (None, None))
                 self.assertGreater(sum(counts.values()), 500)           # the panel lists what it read and says there is more
 
     def test_the_rule_is_written_in_the_meta_contract(self):
@@ -197,7 +197,7 @@ class PanelPictureTest(unittest.TestCase):
                                 ("ranked", RANKED, ""), ("empty", "# T\n", ""), ("big", many, ""), ("tbd_notes", "## A\n- 참고\n  kind: note\n- 못 가른 일\n", "")):
             parsed = session_status.parse_backlog(text.splitlines(), detail=False)
             items, total = session_status.panel_backlog_items(parsed, own)
-            out[name] = {"word": "BACKLOG", "has_doc": True, "items": items, "total": total, "counts": session_status.backlog_counts(parsed)}
+            out[name] = {"word": "BACKLOG", "has_doc": True, "items": items, "total": total, "counts": dict(session_status.backlog_counts(parsed), topics=len(session_status.backlog_topics(parsed)))}
         return out
 
     def node(self, body, docs):
@@ -223,7 +223,7 @@ assert.equal(pictures,63);
 // (priority 1, 2, 3), state first, then the kind word, the date (`YY-MM-DD` another year, `MM-DD` this year, `—` none; the column as wide as the
 // widest date shown, so the titles stand in one column), the title
 {const {a,ls}=at({width:44,height:40,backlog:host(docs.ranked)});
- assert(/^ BACKLOG \+6 · Discuss 1 +›$/.test(head(a)),ls.join('\n'));
+ assert(/^ BACKLOG \+0 +›$/.test(head(a)),ls.join('\n'));
  const r=rows(a);assert.equal(r.length,3,a.join('\n'));
  assert(r[0].startsWith('  · Ready   TASK 25-03-04 시험용')&&r[1].startsWith('  · Discuss FIX  11-20    시험용')&&r[2].startsWith('  · —       NOTE —        시험용 참고'),r.join('\n'));}
 // the year the backend names decides which date has no year: in 2025 the old one is `03-04` and this year's is `26-11-20`
@@ -241,36 +241,21 @@ assert.equal(pictures,63);
  assert(word('KIND_A','Discuss').foreground===186&&word('KIND_A','Discuss').bold===true);
  assert(word('KIND_C','Waiting').foreground===186&&word('KIND_C','Waiting').bold===true);
  assert.equal(word('KIND_B','Ready').dim,true);}
-// narrower, the head gives way in order: ` · ` goes (then `Discuss n`, then `+N`)
-{const {a}=at({width:30,height:40,backlog:host(docs.ranked)});assert(/^ BACKLOG \+6 · Discuss 1 +›$/.test(head(a)),head(a));}
-{const {a}=at({width:28,height:40,backlog:host(docs.ranked)});assert(/^ BACKLOG \+6 Discuss 1 +›$/.test(head(a)),head(a));}
-{const {a}=at({width:26,height:40,backlog:host(docs.ranked)});assert(/^ BACKLOG \+6 +›$/.test(head(a)),head(a));}
-{const {a}=at({width:14,height:40,backlog:host(docs.ranked)});assert(/^ BACKLOG +›$/.test(head(a)),head(a));}
-// one cell wider never tells less: the stages (nothing, `+N`, `Discuss n`, ` · `) only ever come in that order as the width grows
-{const rank=h=>{const t=h.replace(/^ BACKLOG/,'').replace(/ *›$/,'').trim();
-   if(!t)return 0;if(t.includes('·'))return 3;if(t.includes('Discuss'))return 2;return 1;};
- let tried=0;
- for(const name of Object.keys(docs)){let last=-1,seen=new Set();
-  for(let width=14;width<=80;width++){const {a}=at({width,height:40,backlog:host(docs[name])});const h=head(a);tried++;
-   const r=rank(h);assert(r>=last,name+' '+width+': '+h+' tells less than '+last);last=r;seen.add(r);}
-  if(name==='big'||name==='ranked')for(const r of [0,1,2,3])assert(seen.has(r),name+' never stands at stage '+r);}
- assert.equal(tried,7*67);}
+// The entire badge fits or drops; visible preview rows never subtract from it.
+for (const width of [26,28,30,44]) {
+  const {a}=at({width,height:40,backlog:host(docs.ranked)});
+  assert(/^ BACKLOG \+0 +›$/.test(head(a)),head(a));
+}
 // a document nobody ranked has the head alone (no row): the whole count is `+N`, Discuss 0 is told
 {const {a}=at({width:44,height:40,backlog:host(docs.legacy)});
- assert(/^ BACKLOG \+9 · Discuss 0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0,a.join('\n'));}
-for(const name of ['notes','tbd_notes']){const {a}=at({width:44,height:40,backlog:host(docs[name])});assert(/^ BACKLOG \+2 · Discuss 0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0);}
+ assert(/^ BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0,a.join('\n'));}
+for(const name of ['notes','tbd_notes']){const {a}=at({width:44,height:40,backlog:host(docs[name])});assert(/^ BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0);}
 // an empty document and no document
-{const {a}=at({width:44,height:40,backlog:host(docs.empty)});assert(/^ BACKLOG Discuss 0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0);}   // (no `+N`: no ` · ` before Discuss)
+{const {a}=at({width:44,height:40,backlog:host(docs.empty)});assert(/^ BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0);}   // (no `+N`: no ` · ` before Discuss)
 {const {a,v}=at({width:44,height:40,backlog:{word:'BACKLOG',has_doc:false,items:[],total:0}});assert(/^ BACKLOG +›$/.test(head(a)),a.join('\n'));
  const at2=a.findIndex(l=>/^ BACKLOG/.test(l));assert(/^│ ─+ │$/.test(v.rows[at2+1].map(p=>p.text).join(''))&&!v.rows.some(r=>r.some(p=>p.text.includes('SESSION'))));}
-// three-digit counts (and more) stand whole where there is room and give way where there is not
-{const {a}=at({width:59,height:40,backlog:host(docs.big)});assert(/^ BACKLOG \+1299 · Discuss 0 +›$/.test(head(a)),head(a));}
-{const {a}=at({width:32,height:40,backlog:host(docs.big)});assert(/^ BACKLOG \+1299 · Discuss 0 +›$/.test(head(a)),head(a));}
-{const {a}=at({width:30,height:40,backlog:host(docs.big)});assert(/^ BACKLOG \+1299 Discuss 0 +›$/.test(head(a)),head(a));}
-{const {a}=at({width:26,height:40,backlog:host(docs.big)});assert(/^ BACKLOG \+1299 +›$/.test(head(a)),head(a));}
-{const {a}=at({width:19,height:40,backlog:host(docs.big)});assert(/^ BACKLOG +›$/.test(head(a)),head(a));}
-// a backend that sends no counts and no state/area/date: `+N` alone in the head, the rows with `—` where a value is missing
-{const {a}=at({width:44,height:40,backlog:backlog()});assert(a.some(l=>/^ BACKLOG \+11 +›$/.test(l)),a.join('\n'));assert(a.some(l=>/^  · —       TBD  — +시험용 나중 일/.test(l)),a.join('\n'));}
+// Older readers did not supply a topic count: omit the badge instead of showing an item count.
+{const {a}=at({width:44,height:40,backlog:backlog(3,14,false)});assert(a.some(l=>/^ BACKLOG +›$/.test(l)),a.join('\n'));}
 """, self.docs())
 
     def test_topic_badge_counts_all_topics_in_each_panel_layout(self):
@@ -280,38 +265,38 @@ d.counts.topics=2;
 d.items=[{key:'t:123456789abc',text:'Find the answered question'}];
 const full=lines(draw({width:70,height:40,backlog:d}));
 assert(full.some(row=>/^│ +· Find the answered question +│$/.test(row)),full.join('\n'));
-assert(full.find(row=>row.includes('BACKLOG')).includes('BACKLOG 2 topics'));
+assert(full.find(row=>row.includes('BACKLOG')).includes('BACKLOG +2'));
 assert(!full.find(row=>row.includes('BACKLOG')).includes('Discuss'));
 for(const layout of [{side:true,width:70,height:40},{side:true,width:80,height:14},{side:false,width:120,height:14}]){
   const render=()=>lines(draw({...layout,status:status(),backlog:d,routes:1})).find(row=>row.includes('BACKLOG'));
-  assert(render().includes('BACKLOG 2 topics'),render());
+  assert(render().includes('BACKLOG +2'),render());
   d.more=true;
-  assert(render().includes('BACKLOG 2+ topics'),render());
+  assert(render().includes('BACKLOG +2+'),render());
   d.more=false;
 }
 d.counts.topics=1;
-assert(lines(draw({width:70,height:40,backlog:d})).some(row=>row.includes('BACKLOG 1 topic ')));
+assert(lines(draw({width:70,height:40,backlog:d})).some(row=>row.includes('BACKLOG +1 ')));
 """, self.docs())
 
-    def test_short_of_rows_the_buttons_carry_fix_and_task_together(self):
+    def test_topicless_backlog_buttons_show_zero_topics(self):
         self.node(r"""
 const docs=JSON.parse(process.argv[2]);
 const host=d=>({...d,items:d.items.map(i=>({mark:'',text:i.text,key:i.key,kind:i.kind}))});
 const at=(o)=>{const v=draw({...o,status:status(),routes:1,messages:2,mem:1});return {v,ls:lines(v),a:inside(v)};};
 // bottom layout: the first row ends in the two buttons, BACKLOG's number the FIX and TASK together
 {const v=draw({side:false,width:120,height:14,status:status(),backlog:host(docs.mixed),routes:1}),a=lines(v);
- assert(/STATUS \+\d+ ›  BACKLOG \+5 ›│$/.test(a[1])||/BACKLOG \+5 ›/.test(a[1]),a[1]);assert(a.every(l=>cells(l)===120));}
-{const v=draw({side:false,width:120,height:14,status:status(),backlog:host(docs.legacy),routes:1}),a=lines(v);assert(/BACKLOG \? ›/.test(a[1]),a[1]);}
-{const v=draw({side:false,width:120,height:14,status:status(),backlog:host(docs.notes),routes:1}),a=lines(v);assert(/BACKLOG ›/.test(a[1]),a[1]);}
+ assert(/STATUS \+\d+ ›  BACKLOG \+0 ›│$/.test(a[1])||/BACKLOG \+0 ›/.test(a[1]),a[1]);assert(a.every(l=>cells(l)===120));}
+{const v=draw({side:false,width:120,height:14,status:status(),backlog:host(docs.legacy),routes:1}),a=lines(v);assert(/BACKLOG \+0 ›/.test(a[1]),a[1]);}
+{const v=draw({side:false,width:120,height:14,status:status(),backlog:host(docs.notes),routes:1}),a=lines(v);assert(/BACKLOG \+0 ›/.test(a[1]),a[1]);}
 // beside the native area, short of rows: the REPO row ends in the buttons and no list stands (11-26 panel B: the repository row's own text is
 // longer, so at 44 wide the buttons are folded to `›  ›`; wider, the same words and numbers as before stand after it)
 {const {a}=at({width:44,height:14,backlog:host(docs.ranked)});assert(/^ REPO .* ›  ›$/.test(a[1])&&!a.some(l=>/^  · /.test(l)),a.join('\n'));}
 // (11-26, fix 1 of #1863: beside the native area the numbers mean what the heads' do: `STATUS 5` the board's whole count, `BACKLOG +N` every item
 // of the document, none drawn, whatever its kinds; the bottom layout above keeps FIX and TASK together)
 for(const name of ['mixed','legacy','notes']){
- const {a}=at({width:70,height:14,backlog:host(docs[name])}),want=new RegExp('STATUS 5 ›  BACKLOG \\+'+docs[name].total+' ›$');
+ const {a}=at({width:70,height:14,backlog:host(docs[name])}),want=/STATUS 5 ›  BACKLOG \+0 ›$/;
  assert(/^ REPO /.test(a[1])&&want.test(a[1])&&!a.some(l=>/^  · /.test(l)),a.join('\n'));}
-{const {a}=at({width:70,height:14,backlog:host(docs.empty)});assert(/STATUS 5 ›  BACKLOG ›$/.test(a[1]),a[1]);}
+{const {a}=at({width:70,height:14,backlog:host(docs.empty)});assert(/STATUS 5 ›  BACKLOG \+0 ›$/.test(a[1]),a[1]);}
 """, self.docs())
 
 

@@ -183,7 +183,7 @@ const view=require(path.join(process.argv[1],'panel-view.cjs')),cells=s=>[...s].
 const t=(text,key='dim')=>({text,dim:key==='dim'});
 for(const width of [50,44,30]){
   const v=view.render({width,height:30,side:true,model:{styles:{},colors:256,tag:'[e9]',repo_side:[t('repo')],selected:[t('model')],
-    backlog_doc:{word:'BACKLOG',has_doc:true,items:[{mark:'',text:'Sample one',key:'i:a',kind:'task'},{mark:'',text:'Sample two',key:'i:b',kind:'fix'}],total:9,counts:{fix:4,task:3,note:2,tbd:0}}},
+    backlog_doc:{word:'BACKLOG',has_doc:true,items:[{mark:'',text:'Sample one',key:'i:a',kind:'task'},{mark:'',text:'Sample two',key:'i:b',kind:'fix'}],total:9,counts:{fix:4,task:3,note:2,tbd:0,topics:4}}},
     state:'working',harness:'claude',frame:1000,since:990,sent:()=>[],cellWidth:cells,configuration:{side_width:width,rule_motion:'off',theme:'terminal',position:'right'}});
   const lines=v.rows.map(r=>r.map(p=>p.text).join(''));
   assert(lines.every(l=>cells(l)===width),lines.join('\n'));
@@ -191,7 +191,7 @@ for(const width of [50,44,30]){
   // (11-26, panel B: a row is state first, then the kind's word, the date, the title; the head `+N` the items not shown.)
   assert(lines.some(l=>/· —       TASK —     Sa/.test(l))&&lines.some(l=>/· —       FIX  —     Sa/.test(l)),lines.join('\n'));
   if(width>=44)assert(lines.some(l=>/TASK —     Sample one/.test(l)),lines.join('\n'));
-  assert(lines.some(l=>/^│  BACKLOG \+7 +› │$/.test(l)),lines.join('\n'));
+  assert(lines.some(l=>/^│  BACKLOG \+4 +› │$/.test(l)),lines.join('\n'));
 }
 """
         result = subprocess.run([NODE, "-e", script, str(SHELL)], capture_output=True, text=True, timeout=120)
@@ -239,7 +239,7 @@ class BoardTest(unittest.TestCase):
     def test_the_head_and_the_kind_groups_newest_first(self):
         self.node(r"""
 const st=fresh(),s=screen(st);
-assert.deepEqual([s[0],...s.slice(2,5)],['Sample backlog','8 total · FIX 3 · TASK 3 · TBD 1 · NOTE 1','group [Kind] Area Date Topic · showing 8 · Discuss 2','']);
+assert.deepEqual([s[0],...s.slice(2,5)],['Sample backlog','0 topics · 8 items · FIX 3 · TASK 3 · TBD 1 · NOTE 1','group [Kind] Area Date Topic · showing 8 · Discuss 2','']);
 assert.match(s[1],/^updated (2026-)?11-26 09:30$/);
 // the first group open, the others folded with their counts, in the order FIX, TASK, TBD, NOTE
 assert.deepEqual(s.filter(l=>/[▾▸] (FIX|TASK|TBD|NOTE) \d/.test(l)).map(l=>l.trim().replace(/^▶ /,'')),['▾ FIX 3','▸ TASK 3','▸ TBD 1','▸ NOTE 1']);
@@ -352,7 +352,7 @@ console.log(JSON.stringify({sel:st.t.sel}));
 const st=fresh(),s=screen(st);console.log(JSON.stringify({counts:s[2],limit:s[3],cut:b.cut,total:b.total,sent:b.items.length}));""", long_notes))
         self.assertTrue(out["cut"])
         self.assertTrue(0 < out["total"] < 1000, out)
-        self.assertEqual(out["counts"], "%d+ total · FIX %d · TASK 0 · TBD 0 · NOTE 0" % (out["total"], out["total"]))
+        self.assertEqual(out["counts"], "0+ topics · %d+ items · FIX %d · TASK 0 · TBD 0 · NOTE 0" % (out["total"], out["total"]))
         self.assertEqual(out["limit"], "read %d · more in backlog.md (the file is longer than is read)" % out["total"])
         # 1,000 items with long titles: the answer passes 200 KiB; the newest that fit stand and the board says how many more
         long_titles = "# T\n갱신 2026-11-26 09:30\n## A\n" + "".join(
@@ -362,7 +362,7 @@ const st=fresh(),s=screen(st);console.log(JSON.stringify({counts:s[2],limit:s[3]
         self.assertLessEqual(len(json.dumps({"id": 0, **answer}, ensure_ascii=False).encode()), self.shell.BACKLOG_ANSWER_BYTES)
         out = json.loads(self.node(r"""
 const st=fresh(),s=screen(st);console.log(JSON.stringify({counts:s[2],limit:s[3],sent:b.items.length,total:b.total,dates:b.items.map(r=>r.date)}));""", long_titles))
-        self.assertEqual((out["total"], out["counts"]), (1000, "1,000 total · FIX 0 · TASK 1,000 · TBD 0 · NOTE 0"))
+        self.assertEqual((out["total"], out["counts"]), (1000, "0 topics · 1,000 items · FIX 0 · TASK 1,000 · TBD 0 · NOTE 0"))
         self.assertTrue(0 < out["sent"] < 1000, out["sent"])
         self.assertEqual(out["limit"], "showing the newest %s of 1,000 · %d more in backlog.md" % (format(out["sent"], ","), 1000 - out["sent"]))
         self.assertEqual(out["dates"], sorted(out["dates"], reverse=True))
@@ -402,7 +402,7 @@ class PictureTest(unittest.TestCase):
                 self.assertTrue(rows, name)
                 self.assertTrue(all(self.cells(r) == width for r in rows), (width, name, [self.cells(r) for r in rows]))
             text = {name: "\n".join(rows) for name, rows in shown.items()}
-            self.assertIn("8 total · FIX 3 · TASK 3 · TBD 1 · NOTE 1", text["first screen (grouped by kind)"])
+            self.assertIn("0 topics · 8 items · FIX 3 · TASK 3 · TBD 1 · NOTE 1", text["first screen (grouped by kind)"])
             self.assertIn("▾ panel 2", text["a: grouped by area"])
             self.assertIn("▾ 2026-11-26 3", text["d: grouped by date"])
             self.assertIn("state Discuss", text["t: only Discuss"])

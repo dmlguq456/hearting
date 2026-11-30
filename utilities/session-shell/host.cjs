@@ -704,7 +704,7 @@ function listItems(v){return (Array.isArray(v?.items)?v.items:[]).filter(i=>i&&t
 function listCounts(v){const c=v?.counts;if(!c||typeof c!=='object')return null;const out={};
   for(const name of BACKLOG_KINDS){if(!Number.isInteger(c[name])||c[name]<0)return null;out[name]=c[name];}
   for(const name of BACKLOG_STATES)if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];
-  if(Number.isInteger(c.topics)&&c.topics>0)out.topics=c.topics;
+  if(Number.isInteger(c.topics)&&c.topics>=0)out.topics=c.topics;
   return out;}
 function listTotal(v,items){return Math.max(items.length,Number.isInteger(v?.total)&&v.total>=0?v.total:0);}
 function statusDoc(){
@@ -715,7 +715,7 @@ function statusDoc(){
 function backlogDoc(){
   if(!(statusValue&&typeof statusValue.word==='string'))return null;
   const source=panelLists.backlog;
-  const items=listItems(source?.counts?.topics>0&&Array.isArray(source.topic_rows)?{items:source.topic_rows}:source);
+  const items=listItems(Array.isArray(source?.topic_rows)?{items:source.topic_rows}:source);
   return {word:'BACKLOG',has_doc:panelLists.backlog?.has_doc===true,items,total:listTotal(panelLists.backlog,items),more:panelLists.backlog?.more===true,...(listCounts(panelLists.backlog)?{counts:listCounts(panelLists.backlog)}:{})};}
 function askStatus(dirty=false,routes=statusRoutes()){
   if(statusAsking){statusAgain=true;statusAgainDirty=statusAgainDirty||dirty;return;}
