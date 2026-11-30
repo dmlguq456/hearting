@@ -112,9 +112,9 @@ assert(!rows.some(s=>/[╭╮╰╯├┤│┌└]/.test(s)),rows.join('\n'));
 const col=(s,w)=>[...s.slice(0,s.indexOf(w))].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
 assert.equal(col(rows[5],'↳'),4);assert.equal(col(rows[6],'Edit'),8);assert.equal(col(rows[8],'Bash'),8);
 assert.equal(col(rows[2],'owner'),4);assert.equal(col(rows[3],'Waiting'),4);
-// The NOW is bright while the session works, dim otherwise; the gauge and the worker's stage / tool rows are gone.
+// The NOW is dim, working or not (11-30, the person: "NOW는 조금 어두운 색으로": one step under the body's ink, which stays the title's); the gauge and the worker's stage / tool rows are gone.
 const nowOf=(route,re,o)=>rowParts(render([route],44,60,o),re).find(p=>p.text==='Waiting');   // (a NOW is drawn word by word: its first word wears the NOW's color)
-assert.equal(nowOf(R.staged,/Waiting on/).foreground,253);assert.notEqual(nowOf(R.staged,/Waiting on/).dim,true);
+assert.equal(nowOf(R.staged,/Waiting on/).dim,true);assert.notEqual(nowOf(R.staged,/Waiting on/).foreground,253);
 assert.equal(nowOf({...R.staged,kind:'idle',state:'idle'},/Waiting on/).dim,true);
 assert(!rows.some(s=>/━|─|execute ·|· Edit|· Bash/.test(s)),rows.join('\n'));
 // The kind line carries the route's time. The owner has no time of its own.
@@ -125,27 +125,23 @@ assert.equal(wide[2],tm('  ● owner  claude Opus 5.5 xhigh','40%',60));
 assert.equal(wide[3],'    Waiting on two workers');
 assert.equal(wide[5],tm('    ↳ ⠋ worker claude Sonnet 5.5 high','22%',60));
 assert.equal(wide[6],tm('        Edit panel-view.cjs','12m',60));
-// Short of cells the effort goes first, then the harness, then the model; the NOW is cut with `…` on its second row.
+// Short of cells the effort goes first, then the harness, then the model; the NOW is one row, cut with `…`.
 const ownerRow=(w,o)=>only(R.staged,w,o).find(s=>/● owner/.test(s));   // (the title wraps to a second row at the narrow widths)
 assert.equal(ownerRow(36,NB),'  ● owner  Opus 5.5      40%');
 assert.equal(ownerRow(30,NB),'  ● owner  Opus 5… 40%');
 assert.equal(ownerRow(26,NB),'  ● owner  Op… 40%');
 const long=only({...R.staged,paint:{...R.staged.paint,now:'a very long NOW that cannot fit in the row at all, ever'}},36,NB);
-assert.deepEqual(long.slice(3,5),['    a very long NOW that','    cannot fit in the row a…'],long.join('\n'));
+assert.deepEqual(long.slice(3,4),['    a very long NOW that…'],long.join('\n'));
+assert(!long.some(s=>/in the row/.test(s)),long.join('\n'));
 """)
 
     def test_a_frame_route_hangs_its_two_legs_under_it_and_waits_for_the_direction(self):
         self.node(r"""
-// (11-18: the legs hang under the route as they did, no box, whatever `worker_box` says; each is its who row, its `CTX 18% · 4m` row with its own time, its NOW.)
-const legs=[
- '  ↳ ⠋ frame     claude Opus 5.5 xhigh',
- '      CTX 18% · 4m',
- '      Reading the held messages',
- '  ↳ ⠋ frame-alt codex GPT-5.5 xhigh',      // (a leg with no NOW has no empty row under it)
- '      CTX 11% · 4m',
-];
-for(const o of [{},NB])assert.deepEqual(only(R.frame,50,o),[tm('● frame → ??','4m',50),'  보류된 메시지 조사',...legs],JSON.stringify(o));
-assert.deepEqual(only(R.frame,60).slice(2),legs);
+// (11-18: the legs hang under the route as they did, no box, whatever `worker_box` says; 11-30: each is its who row with its CTX at the right edge, its NOW one row under it with its time.)
+const legs=w=>[tm('  ↳ ⠋ frame     claude Opus 5.5 xhigh','18%',w),tm('      Reading the held messages','4m',w),
+ tm('  ↳ ⠋ frame-alt codex GPT-5.5 xhigh','4m 11%',w)];      // (a leg with no NOW has no empty row under it: its time stands on its who row)
+for(const o of [{},NB])assert.deepEqual(only(R.frame,50,o),[tm('● frame → ??','4m',50),'  보류된 메시지 조사',...legs(50)],JSON.stringify(o));
+assert.deepEqual(only(R.frame,60).slice(2),legs(60));
 // Done, the two legs gone and the answer asked for: the mark `◑`, no legs, the word; it does not blink.
 assert.deepEqual(only(R.wait,50),[tm('◑ frame → ?? · waiting for direction','4m',50),'  보류된 메시지 조사']);
 assert.equal(beats(R.wait).length,0);
@@ -343,9 +339,9 @@ assert.equal(seen,2);
         self.node(r"""
 const none=(o={})=>({id:'n',title:'소유자를 모르는 route',kind:'working',state:'working',elapsed:'23m',shape:'one-shot-owner',stages:[{name:'one-shot',current:true,mark:'●'}],
  kind_word:'code',intensity:'quick',paint:{glyph:P('⠋'),ctx:P('40%')},...o});
-// The context is drawn though no owner is named (its mark leads its `CTX 40%` row, there being no who row; no session shows a time of its own here, the route's time is on its
+// The context is drawn though no owner is named (its mark leads the row it ends at the right edge, there being no who: 11-30, no row of its own; no session shows a time of its own here, the route's time is on its
 // first line, 11-18).
-const a=only(none(),50);assert.deepEqual(a.slice(1),['  소유자를 모르는 route','  ⠋ CTX 40%'],a.join('\n'));assert.equal(a[0],tm('● code(quick)','23m',50));
+const a=only(none(),50);assert.deepEqual(a.slice(1),['  소유자를 모르는 route',tm('  ⠋','40%',50)],a.join('\n'));assert.equal(a[0],tm('● code(quick)','23m',50));
 const b=only(none({paint:{glyph:P('⠋')}}),50);assert.equal(b[0],tm('● code(quick)','23m',50),b.join('\n'));assert(!b.some(s=>/^\s+23m$/.test(s)),b.join('\n'));
 const c=only(none({shape:'map-reduce',stages:[{name:'search',mark:'✓'},{name:'analyze',mark:'●',current:true}],paint:{glyph:P('⠋')}}),50);
 assert(c[0]===tm('● code(quick) · map-reduce 2/2','23m',50)&&c.filter(s=>/^\s+map-reduce 2\/2: analyze$/.test(s)).length===1,c.join('\n'));   // (the name is not on the first line: the stage row stands under the title)

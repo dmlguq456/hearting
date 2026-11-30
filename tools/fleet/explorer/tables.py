@@ -5,7 +5,7 @@ from .live import current_route_counts, route_marker_state, unknown_kind, unknow
 from .grid import CellGrid, cell_width
 from .style import recede_key
 from ..config import ui_text
-from ..palette import ROUTE_FIELDS, harness_spin, kind_intensity_key, kind_word_key, route_field, route_form
+from ..palette import ROUTE_FIELDS, harness_spin, kind_intensity_key, kind_word_key, route_field, route_form, route_word
 
 X = 34
 GAP = 3
@@ -1063,9 +1063,13 @@ def called_age(item):
 def called_kind_parts(item):
     """The called unit's kind cell: its field (`code`, `docs`) and the unit's own name."""
     word = str(item.get("kind") or item.get("field") or "").strip()
-    word = word if word in ROUTE_FIELDS else "unit"
+    field = str(item.get("field") or "").strip()
+    if field in ROUTE_FIELDS and word in (field, route_word(field, item.get("unit"))):
+        word = route_word(field, item.get("unit"))         # (`other` reads as the unit's last word, as the panel's)
+    elif word not in ROUTE_FIELDS:
+        word = "unit"
     parts = [(word, kind_word_key(route_field(item.get("field"), word)) or "grp")]
-    return parts + ([(" · ", "dim"), (str(item["unit"]), "soft")] if item.get("unit") else [])
+    return parts + ([(" · ", "dim"), (str(item["unit"]), "soft")] if item.get("unit") and str(item["unit"]) != word else [])
 
 
 def draw_called_rows(grid, x, use, y, route, c, title_w, hit=None):
@@ -1319,7 +1323,7 @@ def _kind_cell(route, bracket=True, tail=True):
     unit = _is_unit_route(route)
     if unit:
         recorded = str(route.get("field") or "").strip()
-        kind = recorded if recorded in ROUTE_FIELDS else kind
+        kind = route_word(recorded, route.get("worker_unit")) if recorded in ROUTE_FIELDS else kind
         intensity = ""               # 11-20: a unit route shows no intensity (an older one, with no field, no bracket at all: its bare `unit`)
     if route.get("shape") == "direct" and intensity.casefold() in ("", "direct"):
         intensity = ""               # the `direct` zone's own name says it (11-17, route zones)

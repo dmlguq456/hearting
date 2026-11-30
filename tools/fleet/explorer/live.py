@@ -17,7 +17,7 @@ from .view_model import ExplorerViewModel
 from ..config import ui_text
 from ..display import codex_credits
 from ..model import current_attempt_rank
-from ..palette import ROUTE_FIELDS
+from ..palette import ROUTE_FIELDS, route_word
 from .. import route_visibility
 
 HARNESSES = ("claude", "codex", "opencode")
@@ -1302,6 +1302,8 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
         title = _route_subject(rid, record, view, owner, result, chain_nodes)
         worker_stage = _text(worker_node.get("id")) if worker_node else None
         worker_unit = _text(worker_node.get("unit")) if worker_node else None
+        if short == "unit" and short_label in ROUTE_FIELDS:
+            short_label = route_word(short_label, worker_unit)       # (`other` reads as the unit's last word: `explore`)
         # Navigation ancestry never authorizes metrics from the parent session.
         # Each attempt uses the same applied-policy/native gauge as a session.
         owner_gauge = _context_gauge(owner) if owner is not None else (None, None)

@@ -623,20 +623,21 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   continues leading it (`frame ✓ → code(team·standard)`: what is behind dim with `✓`, this one bold;
   `research ✓ → draft ✓ → code(team·standard)`), then its title two cells in on at most two rows
   (the second ending in `…`), then the owner two cells in (the mark, the doer's recorded role as a dim label, then harness,
-  model and effort). In the expanded side panel, the owner's and workers' CTX values end in one column at the right edge of
+  model and effort). In the expanded side panel (11-30: a unit route's worker and a frame leg too, no `CTX` row of its own for any doer), the owner's and workers' CTX values end in one column at the right edge of
   the workers' content, inside the border of a closed box. At 50 panel cells and wider the percent has a five-cell gauge.
   Narrower panels show the percent alone. Short of cells, effort goes first, then the harness, then the model is shortened.
-  Under it the session's NOW stands on at most two rows
+  Under it the session's NOW stands on one row
   four cells in (the value Fleet's session rows carry for that session, handed over by the cache producer from the job it already
-  read: no read of its own; broken between words, a word wider than a row by cells so no row is wider than the box; the second row
-  ends in `…` where it runs over, with no row where the session has no NOW), and, for a route with a stage list, the stage line (`staged 3/7: execute`,
+  read: no read of its own; a word wider than the row is cut by cells so no row is wider than the box; the row
+  ends in `…` where it runs over, with no row where the session has no NOW; 11-30, the person: "라우트나 에이전트들의 NOW는 한줄로만" and
+  "NOW는 조금 어두운 색으로": one row, and drawn `dim`, one step under the body's ink, whether the session works or not), and, for a route with a stage list, the stage line (`staged 3/7: execute`,
   `map-reduce 2/3: analyze`: the route's own shape word, none when the record names none, then the
   position; a failed stage keeps `✕`, a done one `✓`; with no stage running the next stage and
-  what it waits for). A route whose owner is not known keeps its `CTX` row; its time is on the first row.
+  what it waits for). A route whose owner is not known draws its mark and its context at the right edge of one row; its time is on the first row.
   The owner's mark spins while it works alone and is a dim `●` while its workers run. A route its owner
   does alone has no stage line. An owner's live workers (`workers_live`) stand under it, each as a session of its own
-  (its mark, `worker`, harness, model, effort and right-aligned context, then its NOW on up to two rows). The worker's time
-  ends the last NOW row. With no NOW it stands before the context on the first row. With no context the worker's time ends
+  (its mark, `worker`, harness, model, effort and right-aligned context, then its NOW on one row). The worker's time
+  ends the NOW row (the value is cut with `…` before it). With no NOW it stands before the context on the first row. With no context the worker's time ends
   the first row when it fits. The stage line carries the stage name and its color.
   11-18, the person: "worker 부를떄 stage ~ 부분을 블록의 상단에 그려서 그냥 worker는 박스에 넣어도 되겠는데?" / "박스 여부는 내가
   골라가면서 볼 수 있게 그냥 옵션에 좀 넣어줘": the setting `worker box` (`closed`, the default; `open`; `none`, in the settings editor

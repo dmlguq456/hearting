@@ -1471,54 +1471,36 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const room=inner-size(right)-1;
       if(room<1)return cut(C,inner);
       const who=whoOf(lead,p,role,room,true)||cut(lead,room);
+      // A unit's name is the last word to stay (as in `whoOf`): where it has no room beside the reading, the reading goes and the row is the name alone.
+      if(unitLabel&&lead.bare&&!who.map(x=>x.text).join('').includes(unitLabel)&&size(lead)-1<=inner)return lead.slice(0,-1);
       return [...who,pad(inner-size(who)-size(right)),...right];
     }
-    // The CTX row at `gap` cells in: the gauge (the backend's `gauge_row`, at the panel's width), else the five-cell one, else the
-    // number alone; the session's own time after it when it has one.
-    const ctxRowOf=(p,gap,time,lead=null)=>{
-      const C=p.ctx?[p.ctx]:[],at=time?[text(clean(time),'dim')]:[],head=lead||[text(' '.repeat(gap))];
-      if(!C.length&&!at.length)return null;
-      if(!C.length)return lead?[...head,...at]:null;   // (a time alone is no row: a worker's ends its first row)
-      const gauges=[p.gauge_row,p.gauge,p.gauge5].filter((g,i,all)=>Array.isArray(g)&&g.length&&all.indexOf(g)===i).sort((x,y)=>size(y)-size(x));
-      // The gauge gives up its width first (down to the number alone), then the time, then the word `CTX`.
-      const tries=[];
-      for(const withTime of at.length?[true,false]:[false])for(const g of [...gauges,C])tries.push([g,true,withTime]);
-      tries.push([C,false,false]);
-      for(const [g,word,withTime] of tries){
-        const row=[...head,...(word?[text('CTX ','dim')]:[]),...g,...(withTime?[text(' · ','dim'),...at]:[])];
-        if(size(row)<=inner)return row;
-      }
-      return cut([...head,...C],inner);
-    };
-    // The session's NOW at `gap` cells in, on at most `most` rows (the last ending in `…` where the value goes on; a word wider than a
-    // row goes on by cells, so no row is wider than the box), none when the session has none (no empty row). Bright while the session
-    // works or waits, as Fleet's NOW cell.
-    const nowRows=(p,kind,gap,most=2,elapsed='')=>{
+    // The session's NOW at `gap` cells in, on one row (ending in `…` where the value goes on; a word wider than a row goes on by
+    // cells, so no row is wider than the box), none when the session has none (no empty row). One step below the body's ink, as
+    // Fleet's spawned rows' NOW (11-30, the person: "NOW는 조금 어두운 색으로"): `dim`.
+    const nowRows=(p,gap,elapsed='')=>{
       const value=clean(p?.now||'').replace(/\s+/g,' ').trim();
       if(!value)return [];
-      const key=kind==='working'||kind==='blocked'?'loc_repo':'dim',room=Math.max(1,inner-gap),body=[text(value,key)];
+      const room=Math.max(1,inner-gap),body=[text(value,'dim')];
       const stampWidth=measure(elapsed),showTime=stampWidth>0&&room>stampWidth+1;
       const lastRoom=showTime?room-stampWidth-1:room;
       const rows=wrapAll(body,room);
-      // A worker's time ends the last NOW row. The value's rows are always these (as with no time): where the time does not fit
-      // their last one and another row is allowed, it stands alone at the right end of a row of its own; only where no row is
-      // left is the last row cut with `…` before it (11-27, reviews of #1885).
-      if(showTime&&rows.length<most&&size(rows.at(-1))>lastRoom)rows.push([]);
-      const shown=rows.slice(0,most),last=shown.length-1;
-      if(rows.length>most||size(shown[last])>lastRoom)shown[last]=ellipsis(shown[last],lastRoom);
-      if(showTime)shown[last].push(pad(room-size(shown[last])-stampWidth),text(elapsed,'dim'));
-      return shown.map(row=>[text(' '.repeat(gap)),...row]);
+      // A worker's time ends the row: the value is cut with `…` before it where both do not fit.
+      let row=rows[0];
+      if(rows.length>1||size(row)>lastRoom)row=ellipsis(row,lastRoom);
+      if(showTime)row.push(pad(room-size(row)-stampWidth),text(elapsed,'dim'));
+      return [[text(' '.repeat(gap)),...row]];
     };
-    const nowRow=(p,kind,gap)=>nowRows(p,kind,gap,1)[0]||null;
-    // Frame legs and legacy doers can still have a CTX row. The other rows use the same height budget.
-    const sessionOf=({who,one,p,kind,gap,time,lead,called=[]})=>({who,one,called,ctx:ctxRowOf(p,gap,time,who?null:lead),now2:nowRows(p,kind,gap,2),now1:nowRows(p,kind,gap,1)});
-    const sessionRowsOf=u=>[...(keepCtxLine?(u.who?[u.who,...(u.ctx?[u.ctx]:[])]:[u.ctx||u.one]):[u.one||u.who]),...(keepNow?(nowTwo?u.now2:u.now1):[]),...(keepCalled&&u.called?u.called:[])];
-    function alignedSessionOf({lead,p,role,one,kind,gap,called,elapsed='',closed=false}){
-      const now1=nowRows(p,kind,gap,1,elapsed),now2=nowRows(p,kind,gap,2,elapsed);
-      const time=now1.length?'':elapsed,who=alignedWhoRow(lead,p,role,time);
+    const nowRow=(p,gap)=>nowRows(p,gap)[0]||null;
+    // A doer's row without a CTX value: its time, where it has one, ends the first row (`workerBlock`).
+    const sessionOf=({who,one,p,gap,called=[]})=>({who,one,called,now:nowRows(p,gap)});
+    const sessionRowsOf=u=>[...(keepNow?[u.who||u.one]:[u.one||u.who]),...(keepNow?u.now:[]),...(keepCalled&&u.called?u.called:[])];
+    function alignedSessionOf({lead,p,role,one,gap,called,elapsed='',closed=false}){
+      const now=nowRows(p,gap,elapsed);
+      const time=now.length?'':elapsed,who=alignedWhoRow(lead,p,role,time);
       // Reserve the two cells of the workers' right border on the owner's row too.
       const closedWho=closed?narrower(2,()=>alignedWhoRow(lead,p,role,time)):null;
-      return {who,one,closedWho,now1,now2,called,aligned:true};
+      return {who,one,closedWho,now,called,aligned:true};
     }
     function doerRowsOf(session,closed=false){
       if(!session.aligned)return sessionRowsOf(session);
@@ -1562,8 +1544,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const bare=boxed?[glyph,text(' ')]:[text(' '.repeat(base)),text('↳ ','dim'),glyph,text(' ')];
       const lead=withBare([...bare,...roleCell(role)],bare);
       const one=foldRow(lead,p,role,E)||cut(lead,inner),called=calledRows(w.called,gap);
-      if(p.ctx&&role==='worker'&&!unitLabel)
-        return alignedSessionOf({lead,p,role,one,kind:w.kind,gap,elapsed:clean(w.elapsed||''),called});
+      if(p.ctx)
+        return alignedSessionOf({lead,p,role,one,gap,elapsed:clean(w.elapsed||''),called});
       // A model name longer than the line itself is cut with `…` rather than left out.
       let who=whoOf(lead,p,role)||cut(lead,inner);
       if(!unitLabel&&size(who)<=size(lead)&&(p.model_text||p.harness))who=cut([...lead,p.model_text||p.harness],inner);
@@ -1574,14 +1556,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const room=inner-1-measure(stamp),tight=whoOf(lead,p,role,room);
         if(tight&&size(tight)<=room&&size(tight)>size(lead))who=[...tight,pad(inner-size(tight)-measure(stamp)),text(stamp,'dim')];
       }
-      return sessionOf({who,one,p,kind:w.kind,gap,time:w.elapsed,called});
+      return sessionOf({who,one,p,gap,called});
     }
     function ownerSession(r,supervising,closed){
       const lead=ownerLead(r,supervising),p=leadPaint(r),role=leadRole(r),gap=4;
       const one=foldRow(lead,p,role,[]),who=whoOf(lead,p,role),called=calledRows(r.called,gap);
-      if(p.ctx&&(role==='owner'||role==='worker')&&!unitRoute(r))
-        return alignedSessionOf({lead,p,role,one:one||who,kind:r.kind,gap,called,closed});
-      return sessionOf({who,one,p,kind:r.kind,gap,time:'',lead,called});
+      if(p.ctx)
+        return alignedSessionOf({lead,p,role,one:one||who,gap,called,closed});
+      return sessionOf({who,one,p,gap,called});
     }
     // Spec rule 24 (11-12), 36 (b), 11-17: the stage line under the owner: `staged 3/6: execute`, the current stage's name
     // the one thing that blinks (a failed one keeps `✕`, a done one `✓`); with no stage running, the next stage and what it
@@ -1724,7 +1706,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const boxed=!open&&place?boxedWorkers(r,workers.length):null;
         const running=stages.find(stage=>stage.current||stage.mark==='✕');
         const session=side&&!open?ownerSession(r,supervising,!!boxed?.closed):null;
-        routeRows.push({zone:r.zone==='direct'?'direct':'dispatch',parts:folded(r),two:side,bnow:side?null:nowRow(leadPaint(r),r.kind,2),first:side?headRow(r):null,
+        routeRows.push({zone:r.zone==='direct'?'direct':'dispatch',parts:folded(r),two:side,bnow:side?null:nowRow(leadPaint(r),2),first:side?headRow(r):null,
           session,
           // A route with no doer values or kind word keeps its time alone at the right edge.
           time:session&&r.elapsed&&!session.who&&!headRow(r)?[pad(inner-measure(r.elapsed)),text(r.elapsed)]:null,
@@ -1758,11 +1740,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const routeTitle=routeHead.length?routeHead:null,routeTitleAlt=[];
     const routeChecking=!routeRows.length&&label?[{parts:[text(t('checking','Checking'))],action:'popup:ROUTE'}]:[];
     // The route box's own steps short of rows (below): its title's second rows (`keepMulti`), the
-    // context rows (and the workers' box) fold into the first rows, the workers go, the kind rows go,
-    // every route takes one row, then the box shows fewer routes and scrolls in place.
+    // workers' box's end, the NOW rows, the workers, the kind rows go, every route takes one row,
+    // then the box shows fewer routes and scrolls in place.
     let routeLimit=routeRows.length,keepPlace=true;
-    // Short of rows: open the workers' box, drop the second NOW row, fold any separate CTX row, then drop the first NOW row.
-    let keepBoxEnd=true,nowTwo=true,keepCtxLine=true,keepNow=true;
+    // Short of rows: open the workers' box, then drop the NOW row.
+    let keepBoxEnd=true,keepNow=true;
     // Spec rule 48 (c): the workers stay (in their box while the owners keep their context row,
     // else one row each, as their owners) or go (the kind row counts them).
     let keepWorkers=true;
@@ -2249,10 +2231,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const lowest=['MEM','MESSAGES'];
     // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows.
     const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,keepAction,
-      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,nowTwo,keepCtxLine,resHosts,resGpus,keepCalled]);
+      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled]);
     // The give-back's restore: the way back to a state `choices()` recorded.
     const restore=json=>{const v=JSON.parse(json);[keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent]=v;
-      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepAction,keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,21);keepLine.splice(0,keepLine.length,...v[21]);keepRouteRule=v[22];[keepBoxEnd,nowTwo,keepCtxLine,resHosts,resGpus,keepCalled]=v.slice(23,29);};
+      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepAction,keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,21);keepLine.splice(0,keepLine.length,...v[21]);keepRouteRule=v[22];[keepBoxEnd,resHosts,resGpus,keepCalled]=v.slice(23,27);};
     resGpus=resourceGpuTotal();
     give(()=>side&&resHosts>0&&resGpus>0,()=>{resGpus--;},()=>{resGpus++;});
     give(()=>side&&resHosts>0,()=>{resHosts--;},()=>{resHosts++;});
@@ -2279,8 +2261,6 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // The unit rows a worker's calls add are the first of the route's rows to go.
     give(()=>anyCalled&&keepCalled,()=>{keepCalled=false;},()=>{keepCalled=true;},'route');
     give(()=>keepBoxEnd,()=>{keepBoxEnd=false;},()=>{keepBoxEnd=true;},'route');
-    give(()=>nowTwo,()=>{nowTwo=false;},()=>{nowTwo=true;},'route');
-    give(()=>keepCtxLine,()=>{keepCtxLine=false;},()=>{keepCtxLine=true;},'route');
     // The box comes back with its NOW rows only while the workers stand.
     give(()=>keepNow,()=>{keepNow=false;},()=>{if(keepWorkers||!anyWorkers)keepNow=true;},'route');
     give(()=>anyWorkers&&keepWorkers&&!keepNow,()=>{keepWorkers=false;},()=>{keepWorkers=true;},'route');

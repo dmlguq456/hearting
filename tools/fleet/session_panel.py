@@ -348,10 +348,10 @@ def called_rows(items, now, depth=0):
         title = sanitize_title(str(item.get("title") or ""))[:160]
         if title:
             shown["title"] = title
-        from .palette import route_field, ROUTE_FIELDS
+        from .palette import route_field, route_word, ROUTE_FIELDS
         word = sanitize_title(str(item.get("kind") or item.get("field") or ""))[:16]
         if word in ROUTE_FIELDS:
-            shown["kind_word"] = word
+            shown["kind_word"] = route_word(word, unit)
             if route_field(word, word):
                 shown["kind_field"] = route_field(word, word)
         if _number(item.get("since")) is not None:
@@ -386,7 +386,7 @@ def route_row(row, now=None, *, cells=None):
     if kind_word:
         shown["kind_word"] = kind_word
         # 11-18: the field whose hue the kind word and its bracket wear (one of five); none = the body color.
-        from .palette import route_field, ROUTE_FIELDS
+        from .palette import route_field, route_word, ROUTE_FIELDS
         field = route_field(sanitize_title(str(row.get("field") or ""))[:16], kind_word)
         if field:
             shown["kind_field"] = field
@@ -395,12 +395,13 @@ def route_row(row, now=None, *, cells=None):
         # on the worker's line. It is nobody's leg, and its bracket is its form alone (`code(unit)`, 11-20): its intensity is not a choice.
         if kind_word == "unit":
             shown["unit_route"] = True
-            unit = sanitize_title(str(row.get("worker_unit") or "")).rsplit("/", 1)[-1][:48]
+            whole = sanitize_title(str(row.get("worker_unit") or ""))
+            unit = whole.rsplit("/", 1)[-1][:48]
             if unit:
                 shown["unit_word"] = unit
             word = sanitize_title(str(row.get("field") or ""))[:16]
             if word in ROUTE_FIELDS:
-                shown["kind_word"] = word
+                shown["kind_word"] = route_word(word, whole)     # (`other` says nothing: the unit's last word, `explore`)
                 field = route_field(word, word)
                 if field:
                     shown["kind_field"] = field
