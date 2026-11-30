@@ -2263,7 +2263,8 @@ function inputBytes(data) {
     // panel's fold (the keyboard's way to open a folded one), `f` Fleet. Ctrl+] closes it again.
     if(!paste&&!keyTail){
       const names=sections().filter(name=>name!=='QUESTIONS'&&name!=='NOW');
-      openPopup(block.question||!names.length?'QUESTIONS':names[0]);
+      if(block.question)openPopup('QUESTIONS',panelViewNow().answerTarget);
+      else openPopup(names[0]||'QUESTIONS');
     }
     else{const literal=data.subarray(offset,offset+1);observeInput(literal);child.write(literal);}
     data=data.subarray(offset+1);

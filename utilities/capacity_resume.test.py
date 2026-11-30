@@ -648,6 +648,7 @@ class CapacityResumeTest(unittest.TestCase):
         def arm(chain):
             return mock.patch("capacity_auto_resume.arm", side_effect=lambda result, route, jobs: ARM(
                 result, route, jobs, environ={CA.CHAIN_ENV: str(chain)} if chain else {},
+                now=lambda: 1700000000 + chain * 120,
                 spawn=lambda argv, **kw: spawned.append(kw["env"][CA.CHAIN_ENV])))
         with arm(0):
             first = self.start()
@@ -658,28 +659,58 @@ class CapacityResumeTest(unittest.TestCase):
         self.assertEqual((first["live_kind"], first["live_pids"], first["detail"]), ("pid", ["4242"], "host-pid-live"))
         self.assertIn("4242", first["next_step"])
         self.assertNotIn("registered payloads remain bound", first["replacement_attention"][0]["retry_when"])
+        # Two timer firings re-arm; the third reaches the cap, with a fake clock and process.
+        with arm(1):
+            middle1 = self.start()
+        with arm(2):
+            middle2 = self.start()
+        self.assertEqual((middle1["required_action"], middle2["required_action"], spawned),
+                         ("wait-for-auto-resume", "wait-for-auto-resume", ["1", "2", "3"]))
         # (2) past the three automatic resumes it still names what lives and the command to run once it ends
         with arm(CA.MAX_CHAIN):
             last = self.start()
         self.assertEqual((last["reason"], last["required_action"], last["live_pids"], len(spawned)),
-                         ("replacement-process-live", "resume-later", ["4242"], 1))
+                         ("replacement-process-live", "resume-later", ["4242"], 3))
         sent = []
         record = {"route_id": "rt-cap", "retry_at": "2026-10-07T12:03:00Z", "cause": "launch-not-started",
-                  "route_file": str(self.path), "jobs": str(self.jobs), "exit_code": 0}
+                  "route_file": str(self.path), "jobs": str(self.jobs), "exit_code": 0, "chain": CA.MAX_CHAIN}
         with mock.patch("session_identity.identity", return_value=SimpleNamespace(known=True, session_id="s", harness="claude")), \
                 mock.patch("session_notice.notify", side_effect=lambda *a, **kw: sent.append(kw)):
+            CA._notify({**record, "retry_at": "2026-10-07T12:01:00Z", "chain": 1}, middle1)
+            CA._notify({**record, "retry_at": "2026-10-07T12:02:00Z", "chain": 2}, middle2)
             CA._notify(record, last)
-        self.assertIn("pid 4242 is still alive", sent[0]["text"])
-        self.assertIn(f"start --route {self.path}", sent[0]["text"])
-        self.assertEqual(sent[0]["required_action"], "resume-later")
-        self.assertIn("while the owner's process was still alive", sent[0]["text"])
+            CA._notify({**record, "chain": CA.MAX_CHAIN - 1}, last)
+        self.assertEqual((sent[0]["subject"], sent[0]["required_action"]),
+                         ("capacity resume: live process waiting", "read-notice"))
+        self.assertIn("pid 4242 is still alive", sent[2]["text"])
+        self.assertIn(f"start --route {self.path}", sent[2]["text"])
+        self.assertEqual(sent[2]["required_action"], "report-to-user")
+        self.assertEqual(sent[2]["subject"], "capacity resume: report live process")
+        self.assertTrue(sent[2]["text"].startswith("Report this to the user now and end this turn."))
+        self.assertIn("while the owner's process was still alive", sent[2]["text"])
+        self.assertEqual((sent[3]["subject"], sent[3]["required_action"]), ("capacity resume", "resume-later"))
+        import session_notice as notice
+        import codex_turn_carrier as carrier
+        records = [{"receipt": {"schema_version": 1, "kind": "notice", **{k: item[k] for k in
+                   ("key", "subject", "text", "required_action")}}} for item in sent[:3]]
+        self.assertEqual([notice.classify(r["receipt"]) for r in records],
+                         [notice.PROGRESS, notice.PROGRESS, notice.ATTENTION])
+        for harness in ("claude", "codex", "opencode"):
+            self.assertEqual([notice.waits_for_next_delivery(r, harness, "s") for r in records], [True, True, False])
+        self.assertEqual(carrier.owed_items(records), [])
+        with arm(0):
+            early = self.start()
+        self.assertEqual(early["required_action"], "wait-for-auto-resume")
+        self.assertEqual((self.calls, self.claims()), ([], []))
         # (2b) with no kept answer the same live owner keeps main's notice: no command, reported to the person
         unkept = {**last, "required_action": "inspect-preparation"}
         with mock.patch("session_identity.identity", return_value=SimpleNamespace(known=True, session_id="s", harness="claude")), \
                 mock.patch("session_notice.notify", side_effect=lambda *a, **kw: sent.append(kw)):
             CA._notify(record, unkept)
-        self.assertEqual(sent[-1]["required_action"], "report-to-user")
-        self.assertNotIn("when it ends", sent[-1]["text"])
+            CA._notify(record, {**last, "reason": "another-reason"})
+        self.assertEqual(sent[-2]["required_action"], "report-to-user")
+        self.assertEqual(sent[-1]["subject"], "capacity resume")
+        self.assertNotIn("when it ends", sent[-2]["text"])
         # (3) once the process has ended, one start launches the one corrected replacement
         self.quiet["att-owner"] = ("quiescent", "process-absent", None)
         self.assertEqual(self.start()["state"], "running")

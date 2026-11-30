@@ -99,8 +99,8 @@ for(const width of [36,44,50,60,69]){
   assert(top>0&&end>top,rows.join('\n'));return {top,end,above:v.rows.slice(0,top+1),bottom:v.rows[end],below:v.rows.slice(end+1).filter(r=>!/^│ +│$/.test(str(r)))};};
  const x=split(a),y=split(b);
  assert.deepEqual(x.above,y.above,width+' above');assert.deepEqual(x.bottom,y.bottom,width+' bottom line');assert.deepEqual(x.below,y.below,width+' below');
- // The box is one row shorter (no choices row); the rest of it: the sent line as it was, then the wait's row, then the action row.
- assert.equal(x.end-x.top,y.end-y.top-1,width);
+ // The box is two rows shorter (no choices row, and 11-30 no row of its own for the action: it ends the wait's row); the rest of it: the sent line as it was, then the wait's row.
+ assert.equal(x.end-x.top,y.end-y.top-2,width);
  assert.deepEqual(a.rows[x.top+1],b.rows[y.top+1],width+' the sent line as it was');
 }
 """, source)
@@ -121,10 +121,11 @@ const word=labels.waiting.replace(/^◑\s*/u,''),sentWord=labels.sent;
 const r=view.render({width,height:40,side:true,model:{tag:'[e9]',wait:labels.waiting+' 3'},state:'idle',harness:'claude',configuration:{},brief:()=>b.summary(),sent:()=>b.sent()});
 const rows=r.rows.map(x=>x.map(p=>p.text).join('')),all=rows.join('\n'),tag=width+' '+lang+'\n'+all;
 const top=rows.findIndex(s=>/QUESTIONS/.test(s)),end=rows.findIndex((s,i)=>i>top&&/^│ ╰/.test(s)),box=rows.slice(top+1,end);
-// Sent lines first, then the waits (`◑ <word> · …`), then the action row.
+// Sent lines first, then the waits (`◑ <word> · …`), the action at the right end of the first wait's row (11-30), on no row of its own.
 assert(box[0].includes(sentWord+' · 쉬는 때에만')&&box[1].includes(sentWord+' · •••'),tag);
 for(const k of [2,3,4])assert(box[k].includes('◑ '+word+' ·'),tag);
-assert(box[5].includes('↵'),tag);
+// The English wait at 36 cells still shows the short action.
+assert(box.length===5&&!box.some((s,k)=>k!==2&&s.includes('↵'))&&box[2].includes('↵'),tag);
 // The words of each wait follow the word, cut before it; no choice of any wait stands anywhere in the panel.
 assert(box[2].includes('· [서브')&&box[3].includes('· [route')&&box[4].includes('· docs'),tag);
 for(const c of ['unit route로 넘김','이 창에서 직접','나중에','옅은 잿빛','한 단계 밝게','approve','reject'])assert(!all.includes(c),c+'\n'+tag);
@@ -440,7 +441,7 @@ class WaitRowsFix1Test(unittest.TestCase):
     def test_a_display_reference_of_a_request_gone_has_no_row_and_no_count(self):
         # Review 🔴7: five waits, a display reference of a request that has left this session's waits (`retained-display-
         # no-longer-current`) and one wait answered elsewhere (the guide line): no row is the closed one's and the hidden
-        # count is `+2`; the head's count, the popup's `i/N` and Tab's range stay main's (the closed one is in them). With
+        # count is `↓ 2 more` on the box's lower border (11-30); the head's count, the popup's `i/N` and Tab's range stay main's (the closed one is in them). With
         # one wait before it, it has no row either. A question gone with its draft kept changes no row's word.
         waits = [{"id": f"S4:t:w{n}", "revision": str(n) * 64, "answerable": True,
                   "questions": [{"id": f"w{n}", "question": f"대기 {n}번 질문에 글로 답해 주세요."}]} for n in range(1, 6)]
@@ -454,7 +455,7 @@ for(const width of [50,69]){
  assert(/╭─ 6 QUESTIONS/.test(v.rows[v.top]),tag);assert.equal(b.summary().count,6,tag);
  assert(!v.all.includes('ZZ'),tag);assert.equal(b.summary().waits.length,5,tag);
  assert(v.box[0].includes('◑ '+word+' · 대기 1번')&&v.box[1].includes('대기 2번')&&v.box[2].includes('대기 3번'),tag);
- assert(/\+2 │$/.test(v.box[2].trimEnd().replace(/ │ │$/,' │')),tag);
+ assert(/↓ 2 more ─╯/.test(v.rows[v.end])&&!v.box.some(s=>/\+2/.test(s)),tag);
  assert(!v.r.hits.some(h=>h.action==='question:S4:t:gone@'+'9'.repeat(64)),tag);
  // Main's `i/N` and Tab's range: 6 questions, the closed one the sixth.
  b.enter('');let w=b.detail({budget:20,columns:72}).map(r=>r.map(p=>p.text).join('')).join('\n');assert(w.includes('1/6'),w);

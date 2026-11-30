@@ -333,7 +333,7 @@ the clock (`render_cells._blink_phase`; `WAIT_BLINK` 10 spinner frames: the lit 
 second, the other through the odd one; 11-16, the person on v4.40.0: "점멸은 안하는데" — 174 and 131, an
 L* gap of 15, changing every 2.4 seconds on the breath's beat, did not read as a blink) and on the tick
 that turns it, which runs folded too and wakes for nothing while no answer waits. It is the red
-letters of the questions answered here (each waiting row's word `◑ 답 대기` and `↵ answer · Ctrl+]`), the
+letters of the questions answered here (each waiting row's word `◑ 답 대기` and the action's first word `↵ 답하기`), the
 `◑` of one answered elsewhere and the guide line's count (`1 QUESTIONS · answer below`, its count in
 the wait's red), and the folded strip's `◑답 대기 N`; never the head's state glyph, the section head's
 count, the route box, an answer on its way or anything in a popup. A beat writes those cells alone
@@ -547,13 +547,19 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   the rose, its word dim. Only a request answered here has a row (fix 1): a display reference of one that has left this
   session's waits has none and is in no hidden count, and a changed question held with its draft changes no row's word.
   The panel shows no choices: they are the popup's (the backend sends the panel each waiting question's first line that
-  draws, `brief_line`; a line left blank after removing control characters is skipped). Three rows at most; more waiting, the last row shown
-  ends in the hidden count (`+2`, dim; waits answered elsewhere and answers sent are not in it). Short of cells the
-  line is cut (`…`) before the word, which stands whole while it fits. Under them `↵ answer · Ctrl+]` keeps its rose at the right. Inside the box the red
+  draws, `brief_line`; a line left blank after removing control characters is skipped). Three rows at most; more waiting,
+  the hidden count stands on the box's lower border in the route box's form (11-30: `↓ 2 more`, `↓2` where that does not fit; waits
+  answered elsewhere and answers sent are not in it; a press on it opens the question popup; folded back to the plain section there
+  is no border, and the count follows the name, `2 QUESTIONS +2`, dim). Short of cells the line is cut (`…`) before the
+  word, which stands whole while it fits. 11-30 (the person: "그 답 대기에 답하기는 그냥 옆에 뜨게끔 하고 … 두줄로 늘릴건 아닌것 같다.
+  그렇다고 바운더리에 걸치면 어떤 질문에 답하는건지 모르니까. 그냥 같은줄 우측에 짧게 붙여놔. 추가 질문 개수 표시는 바운더리에 하고"): the
+  first shown wait that can be answered here ends in `↵ 답하기` (`↵ answer` on an English screen), in rose. `Ctrl+]` opens that
+  question and Enter sends from the focused popup. Short of cells, the question's words are cut with `…` and the action shortens
+  to `↵` while the question can still be identified. The word `◑ 답 대기` stays to the last. Inside the box the red
   letters stand still while the box's line blinks (11-16, the person: "G1에서 질문 바운더리만 붉게 하고, 내용은 흰색으로
   해": the line carries the red, the words the body color); folded back to the plain section (short of rows) the
-  word and the action row blink as in 11-15. Short of rows the extra rows go first (the third, then the second),
-  then the action row; the first row stays to the last. A press on a sent line opens a read-only view of that question
+  word and the action blink as in 11-15. Short of rows the extra rows go first (the third, then the second);
+  the first row stays to the last. A press on a sent line opens a read-only view of that question
   and answer as they were when pressed (a secret stays `•••`). The view keeps that text when the board changes or
   the line leaves the panel. Esc/Ctrl+] closes the view and a press on another panel row switches to that row.
   ↑/↓, PgUp/PgDn and the wheel scroll long text. Other keys have no effect in the view.
@@ -679,7 +685,10 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   cells the age goes first, then the effort, then the model; then the title is cut with `…`
   (past that the harness goes, then the title); the other session and the status stay. Under
   the native area and in the MESSAGES popup's head a request takes that one-row form (one
-  drawing, `requestForms`). Every open request is listed; a closed one stays 15 minutes after
+  drawing, `requestForms`). MESSAGES lists all requests delivered to the panel. The `request` zone shows three at most, in the
+  same order when scrolled. Received open or partial requests come first, then sent requests answered, refused or withdrawn in
+  the last 15 minutes, then the rest in the backend's order. The rest count as `+N` on the zone rule or the ROUTE lower border
+  when the rule cannot show it. Press the count to open MESSAGES. A closed request stays 15 minutes after
   it closed, sent or received (11-16, the person: "패널에 요청 받은 기록이 안뜨네?": the receiving
   window shows it answered, `✓`, dim); a sent one also until its last answer or cancel notice
   has been seen (at most 7 days), and then only `show` lists it; a request whose message is

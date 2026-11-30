@@ -123,8 +123,8 @@ const red=(v,t)=>{const at=v.motion.at(t);return v.motion.cells.map((c,i)=>c.bli
 for(const state of ['idle','blocked']){
  const v=render({q:here,sent,model,state,since:0,height:30}),rows=v.rows.map(str);
  const blink=v.motion.cells.filter(c=>c.blink),text=blink.map(c=>c.ch).join('');
- // The top line `╭─ … ─╮` (its name and count stand still), a wall pair for each of the three rows inside, the bottom line.
- assert(/^╭─+╮│{6}╰─+╯$/.test(text),state+' '+text);
+ // The top line `╭─ … ─╮` (its name and count stand still), a wall pair for each of the two rows inside (11-30: the action ends the wait's row), the bottom line.
+ assert(/^╭─+╮│{4}╰─+╯$/.test(text),state+' '+text);
  // Each blink cell stands where the row shows its glyph.
  for(const c of blink){let x=0,found=false;for(const part of v.rows[c.row])for(const ch of part.text){if(x===c.col&&ch===c.ch)found=true;x+=cells(ch);}
   assert(found,JSON.stringify(c));}

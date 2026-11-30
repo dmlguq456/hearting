@@ -531,7 +531,28 @@ same `start` records the decision, compiles and starts the first leg only
 route once that start receipt exists; its receipt is the first leg's own.
 With no valid, chosen and approved proposal it records `selected: none` and
 ends with `required_action=compose-route`; the session then picks the route as
-as before. When a route made from a proposal closes, its completion receipt,
+as before.
+
+**Optional cross-critique.** When both independent briefs on the current frame
+identify an unresolved choice with a concrete recovery or reinstall cost, the
+existing collection step can start one read-only reply from each original
+author in parallel. It checks both completed attempts, the exact draft bytes,
+and the resolved models in their execution records. The replies share one
+eight-minute window and use the existing unit session or its same-model
+read-only fallback. Each reply has a separate advisory report alongside the
+frame, with references to the two original drafts.
+
+The existing direction synthesis and choices are available immediately.
+A repeated `start` before the interview is saved can supply already completed,
+current replies in the synthesis receipt. At the start of synthesis, the
+depth-0 session uses those replies as evidence in the ordinary comparison.
+Once synthesis or choice begins, later replies are reference material. A
+reply that cannot run or complete leaves the available drafts and replies for the existing
+flow. Corrections, cancellation and the original question use their existing
+authority. Cross-critique adds no frame completion, approval or model
+selection round.
+
+When a route made from a proposal closes, its completion receipt,
 a replayed `start`, a direct `finish` receipt and route status carry `next_leg`
 (`index`, the leg, a `compose_command` that includes `--start`). The person
 approved every leg in the one interview, so a `start` that reads a finished leg

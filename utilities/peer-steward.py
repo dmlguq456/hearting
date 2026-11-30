@@ -1616,11 +1616,21 @@ def _mark_started(args, sid, mode):
     from_sid, from_harness = _current_session_identity()
     # The pane's server makes the pane id exact (Herdr ids repeat across servers), so a
     # later check can see that this target's own window has closed.
-    server = (getattr(args, "start_request", None) or {}).get("server") or _HERDR_SESSION or "default"
+    import peer_address
+    endpoint = peer_address.caller_endpoint(server=_HERDR_SESSION)
+    server = (getattr(args, "start_request", None) or {}).get("server") or endpoint["server"]
+    target = {"harness": args.kind, "session_id": sid, "name": args.name, "pane": args.pane, "server": server}
+    if args.kind == "codex" and not server.startswith("tmux:"):
+        target["namespace"] = endpoint["socket"]
+    if args.kind == "codex" and not sid and (pane := peer_address.started_pane_address(target, endpoint)):
+        with contextlib.suppress(OSError, ValueError):
+            rows = peer_address.pane_sessions(pane, endpoint)
+            if len(rows) == 1 and (rows[0]["harness"], rows[0]["sid"]) == ("codex", ""):
+                pid = rows[0]["pid"]
+                if start := _proc_start_ticks(pid):
+                    target["start_process"] = [pid, start]
     result = peer_message.grant_steward(
-        from_harness, from_sid,
-        {"harness": args.kind, "session_id": sid, "name": args.name, "pane": args.pane,
-         "server": server},
+        from_harness, from_sid, target,
         "start", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), source="start",
         target_cwd=getattr(args, "cwd", None))
     _print_steward_limited(result)
@@ -1968,6 +1978,7 @@ def _tmux_started(args, surface, agent, start_verify, cwd_note):
         managed = "unknown" if verdict is None else str(verdict).lower()
     print(f"started=true agent={args.kind} name={args.name} pane={args.pane} "
           f"permission_mode={mode} session_id={sid or '-'} managed={managed}"
+          + (" hint=use-pane-address-instead-of-name" if args.kind == "codex" and not sid else "")
           + (f" ready=false reason={trust_wait}" if trust_wait else "")
           + cwd_note + " surface=tmux"
           + (f" start_verify={start_verify}" if start_verify else "")
@@ -2009,6 +2020,7 @@ def _start_in_pane(args):
             print(f"started=true agent={args.kind} name={args.name} pane={args.pane} "
                   f"permission_mode={mode} session_id={sid or '-'} managed=- "
                   "start_verify=observed-pane" + (f" cwd={pane_cwd}" if pane_cwd else "")
+                  + (" hint=use-pane-address-instead-of-name" if args.kind == "codex" and not sid else "")
                   + (f" ready=false reason={trust_wait}" if trust_wait else ""))
             return 0
 
@@ -2217,6 +2229,7 @@ def _start_in_pane(args):
         f"started={str(started).lower()} agent={args.kind} name={args.name} "
         f"pane={args.pane} permission_mode={mode} session_id={started_sid or '-'} "
         f"managed={managed}"
+        + (" hint=use-pane-address-instead-of-name" if started and args.kind == "codex" and not started_sid else "")
         + (f" ready=false reason={trust_wait}" if trust_wait else "")
         + (f" reason={failure_reason} herdr_rc={proc.returncode}" if failure_reason else "")
         + (f" observed={args.observed_miss}" if not started and getattr(args, "observed_miss", None) else "")
@@ -2231,6 +2244,11 @@ def _start_in_pane(args):
     return 0 if started else 1
 
 
+def _peer_pane_env():
+    if _PEER_NAMESPACE:
+        return dict(_herdr_env_for_server(_HERDR_SESSION or "default"), HERDR_SOCKET_PATH=_PEER_NAMESPACE)
+
+
 def _retire_pane_info(pane, timeout=5, *, server=None):
     if terminal_surface.is_tmux_pane(pane):
         tmux = _tmux_surface(pane)
@@ -2242,7 +2260,7 @@ def _retire_pane_info(pane, timeout=5, *, server=None):
                 ["herdr"] + ([] if server == "default" else ["--session", server])
                 + ["pane", "process-info", "--pane", pane])
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                              env=_herdr_env_for_server(server) if server is not None else None)
+                              env=_herdr_env_for_server(server) if server is not None else _peer_pane_env())
         payload = json.loads(proc.stdout or "")
         result = payload.get("result") if isinstance(payload, dict) else None
         info = result.get("process_info") if isinstance(result, dict) else None
@@ -5498,12 +5516,14 @@ def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=Non
     harness = recipient.get("harness")
     identity = {"server": _HERDR_SESSION or "default", "pane": pane or "",
                 "harness": harness or "", "session_id": sid or ""}
-    if peer_message._unresolved_target(recipient):
+    if harness == "codex" or peer_message._unresolved_target(recipient):
         import peer_address
-        if peer_address.is_pane_address(recipient.get("name")):
-            # The window address is re-read later only on the namespace it was sent on.
-            identity["namespace"] = (_PEER_NAMESPACE or peer_address.caller_endpoint(
-                server=_HERDR_SESSION)["socket"])
+        address = row.get("original_target") or recipient.get("name")
+        if peer_address.is_pane_address(address):
+            identity.update(pane=address, server=row.get("server") or identity["server"])
+            if peer_address.is_herdr_pane_address(address):
+                identity["namespace"] = row.get("namespace") or peer_address.caller_endpoint(
+                    server=_HERDR_SESSION, namespace=_PEER_NAMESPACE)["socket"]
     intent = {"ref": row.get("ref"), "body_digest": row.get("body_sha256"),
               "target": target, "from": sender,
               # A row that went on to a background session still names the old id: the duty
@@ -5843,8 +5863,10 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         if hold:
             row = dict(row, held={"reason": hold})
     elif harness == "codex" and (row.get("state") == "pending" or held_codex_restart):
+        pane = (intent.get("identity") or {}).get("pane") or row.get("original_target")
         peer_message.deliver_pending_codex(
-            ref, timeout=0.25, start_interrupted=_codex_shell_start_gate(attachment))
+            ref, timeout=0.25, start_interrupted=_codex_shell_start_gate(attachment),
+            **_codex_submission(sid, attachment, pane))
     elif row.get("state") in {"queued", "unverified"}:
         # Accepted or ambiguous: never resent. The one-hour sender notice still applies.
         _ensure_sender_delay_notice_if_due(row, store)
@@ -8443,6 +8465,38 @@ def _codex_shell_start_gate(binding):
                 and not status.get("focused"))
 
 
+def _codex_submission(sid, binding, pane, native_owner=None):
+    import peer_address
+    from codex_queue_delivery import QueueDeliveryError
+
+    def check_owner():
+        if _prompt_codex_native_owner(sid) != native_owner:
+            raise QueueDeliveryError("target-native-process-changed")
+
+    def check_first():
+        import session_shell
+        from fleet.collectors import codex
+        owner = codex.process_for_thread(sid, fresh=True)
+        info = _retire_pane_info(pane)
+        if not owner or not info or native_owner and owner != native_owner:
+            raise QueueDeliveryError("target-native-process-changed")
+        pid, birth = owner
+        in_pane = (owner == (binding["native_pid"], binding["native_start"])
+                   and session_shell.pane_seat(info, "codex") == binding if binding else
+                   any(isinstance(p, dict) and p.get("pid") == pid for p in info["foreground_processes"]))
+        if not in_pane or not session_shell._codex_current_root(pid, birth, sid):
+            raise QueueDeliveryError("target-native-process-changed")
+        if reason := _screen_ready("codex", _read_screen(pane, seat=binding) or [], first_input=True):
+            raise QueueDeliveryError(reason)
+        if _retire_pane_info(pane, timeout=0.25) != info or _proc_start_ticks(pid) != birth:
+            raise QueueDeliveryError("target-native-process-changed")
+
+    options = {"before_submit": check_owner, "_promote_prior": False} if native_owner else {}
+    if peer_address.is_pane_address(pane):
+        options["before_first_add"] = check_first
+    return options
+
+
 def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
                        expected_recipient=None, on_prepared=None, producer_binding=None, handoff=None,
                        binding=None, pane=None, native_owner=None, sender_row=None, request=None,
@@ -8452,6 +8506,7 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
     Delivery never types into a window: a shell attachment takes it through its host
     (``status`` -> ``inject``), Codex through its exact native queue, and any other
     session keeps the row pending for its next native callback (hook context, plugin)."""
+    import peer_address
     import session_shell
     if expected_recipient is not None and (harness, sid) != expected_recipient:
         print("prompted=false reason=target-identity-changed")
@@ -8471,7 +8526,8 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             defer=True, refs=args.ref, receipt="native-pending", with_trailer=not args.no_trailer,
             reference_evidence=reference_evidence,
             producer_binding=producer_binding, handoff=handoff,
-            original_target=args.target, server=_HERDR_SESSION or "default", prepared=prepared,
+            original_target=args.target, server=_HERDR_SESSION or "default",
+            prepared=prepared,
             namespace=_PEER_NAMESPACE, request=request, display_line=display_line,
             private_body=private_body)
         if on_prepared is not None:
@@ -8485,6 +8541,8 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         row = peer_message._read_pending(ref)
     except (OSError, ValueError):
         row = None
+    if row is None and prepared and prepared[-1]["state"] == "received":
+        row = prepared[-1]  # Retention can prune an already-verified receipt during preparation.
     if row is None:
         return _prompt_sealed_unread(args, prepared[-1] if prepared else None,
                                      producer_binding, f"{harness}:{sid}", ref=ref)
@@ -8507,16 +8565,9 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         elif harness == "codex":
             # Same exact native queue; shell display grants no start permission
             # beyond the host's own idle/empty/unfocused input observation.
-            delivery_options = {}
-            if native_owner is not None:
-                def before_submit():
-                    from codex_queue_delivery import QueueDeliveryError
-                    if _prompt_codex_native_owner(sid) != native_owner:
-                        raise QueueDeliveryError("target-native-process-changed")
-                # Discovery of this new address does not repair historical refs.
-                delivery_options = {"before_submit": before_submit, "_promote_prior": False}
             result = peer_message.deliver_pending_codex(
-                ref, start_interrupted=_codex_shell_start_gate(binding), **delivery_options)
+                ref, start_interrupted=_codex_shell_start_gate(binding),
+                **_codex_submission(sid, binding, pane, native_owner))
         elif binding is not None:
             result = session_shell.deliver_pending(ref, harness, sid)
         else:
@@ -8538,7 +8589,7 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
     surface = "codex-queue" if harness == "codex" else harness + "-native"
     elapsed_ms = int((time.monotonic() - started) * 1000)
     _record(to_harness=harness, to_name=args.target, kind=_prompt_message_kind(body, request),
-            summary_text=text, to_session_id=sid, to_pane=None, ref=args.ref,
+            summary_text=text, to_session_id=sid, to_pane=None, ref=row.get("refs", args.ref),
             status=_PROMPT_LEDGER_STATUS[outcome],
             receipt=(("native-process:" if native_owner is not None else
                       "session-shell:" if binding is not None else
@@ -8572,6 +8623,7 @@ def _prompt_sealed_unread(args, sealed, producer_binding, target, *, ref=None):
 def _prompt_unresolved(args, body, reason, *, from_identity, from_name, from_harness, from_sid,
                        on_prepared=None, producer_binding=None, handoff=None, private_body=False):
     """An address Hearting's records cannot resolve: a named, retained refusal."""
+    import peer_address
     _prompt_failure_ledger(args.target, reason, [], kind=_prompt_message_kind(body), ref=args.ref,
                            from_identity=from_identity, from_name=from_name)
     prepared = []
@@ -8581,7 +8633,8 @@ def _prompt_unresolved(args, body, reason, *, from_identity, from_name, from_har
             {"harness": "unknown", "session_id": None, "name": args.target},
             defer=True, refs=args.ref, receipt=reason, with_trailer=not args.no_trailer,
             producer_binding=producer_binding, handoff=handoff,
-            original_target=args.target, server=_HERDR_SESSION or "default", prepared=prepared,
+            original_target=args.target, server=_HERDR_SESSION or "default",
+            prepared=prepared,
             namespace=_PEER_NAMESPACE, private_body=private_body)
         if on_prepared is not None:
             on_prepared(ref)
@@ -8689,6 +8742,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         if native_owner is None and _prompt_codex_owner_conflict(t_sid):
             return unresolved_reply(args, body, "target-identity-changed", **unresolved)
     return _cmd_prompt_native(args, body, t_harness, t_sid, binding=binding,
+        pane=args.target if peer_address.is_pane_address(args.target) else None,
         native_owner=native_owner, from_identity=from_identity, from_name=from_name,
         expected_recipient=expected_recipient, on_prepared=on_prepared,
         producer_binding=producer_binding, handoff=handoff, sender_row=sender_row,
@@ -8759,7 +8813,8 @@ def _read_screen_reason(target, *, seat=None, seen=None):
         return (_screen_lines(text) if text and text.strip() else None), ""
     try:
         proc = subprocess.run(_herdr_argv("agent", "read", target, "--source", "visible", "--format", "ansi"),
-                              capture_output=True, text=True, errors="replace", timeout=_herdr_get_timeout())
+                              capture_output=True, text=True, errors="replace", timeout=_herdr_get_timeout(),
+                              env=_peer_pane_env())
     except (OSError, subprocess.SubprocessError):
         return None, ""
     if proc.returncode != 0 or not (proc.stdout or "").strip():
