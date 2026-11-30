@@ -2406,6 +2406,10 @@
    "en": "Stops each time a leg ends; the next leg starts when you say so.",
    "ko": "leg가 하나 끝날 때마다 멈춥니다. 다음 leg는 말씀하시면 시작합니다."
   },
+  "handover.fire": {
+   "en": "[Handover] Route {route} was handed over to {holder} (request {request}). This window will no longer receive its completions or next turns. {reason}",
+   "ko": "[인계] route {route}가 {holder} 창으로 넘어갔습니다(요청 {request}). 이 창은 이 route의 완료·다음 차례를 더 받지 않습니다. {reason}"
+  },
   "handover.refused.harness-mismatch": {
    "en": "hand it to a session of the same harness",
    "ko": "같은 하네스의 세션에 넘기세요"
@@ -2437,6 +2441,14 @@
   "handover.refused.route-running": {
    "en": "hand it over after this round ends and you have read its result",
    "ko": "이 차례가 끝나 결과를 읽은 뒤 다시 넘기세요"
+  },
+  "handover.reserved": {
+   "en": "Route {route} is waiting to move to {holder} after this window receives and acknowledges the result. To cancel: request {request} --cancel",
+   "ko": "route {route}는 이 창이 결과를 확인할 때까지 기다렸다가 {holder} 창으로 넘어갑니다. 취소: request {request} --cancel"
+  },
+  "handover.reserved-refused": {
+   "en": "[Handover] Could not hand over route {route} (request {request} closed): {reason}",
+   "ko": "[인계] 못 넘김: route {route} — {reason} (요청 {request}을 닫았습니다.)"
   },
   "install.entrance": {
    "en": "Results land in each project's `.agent_reports/`; open its `README.md` or run `hearting reports`.",

@@ -224,6 +224,12 @@ def load(request_id):
     return record if _valid_record(record, request_id) else None
 
 
+def reserved_route(record):
+    """The route waiting in an unsealed request; cancelled and legacy records are inert."""
+    route = record.get("route") if record and record["state"] == "preparing" else None
+    return route if isinstance(route, dict) and route.get("id") else None
+
+
 def _load_for_update(request_id):
     record = _read_json(_record_path(request_id))
     if not _valid_record(record, request_id):
@@ -957,8 +963,9 @@ def prune(now=None, *, examine=64):
 
 def maintain(now=None):
     """The runner's due pass: settle every interrupted confirmation, then prune.
-    Returns ``{"settled": n, "pruned": n}``."""
+    Also returns waiting route request ids to repair the runner's discovery hints."""
     settled = 0
+    reserved = []
     for request_id in sorted(_record_ids()):
         record = load(request_id)
         if record is not None and _sending(record):
@@ -966,7 +973,10 @@ def maintain(now=None):
             after = load_settled(request_id)
             if after is not None and len(_sending(after)) < before:
                 settled += 1
-    return {"settled": settled, "pruned": len(prune(now))}
+            record = after or record
+        if reserved_route(record):
+            reserved.append(request_id)
+    return {"settled": settled, "pruned": len(prune(now)), "reserved": reserved}
 
 
 def load_any(request_id):

@@ -23,6 +23,7 @@ import contextlib
 import io
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -65,7 +66,7 @@ def _refuse(head, reason, code=1, **extra):
     return code
 
 
-def _send(steward, label, body, recipient, seal, line, refs, on_prepared, ref=None, *, retry=None):
+def _send(steward, label, body, recipient, seal, line, refs, on_prepared, ref=None, *, retry=None, **sender):
     """One sealed send through `cmd_prompt`. Returns ``(rc, outcome, ref, via, reason)``.
 
     ``ref`` is the transfer ref the request record reserved for this message."""
@@ -77,7 +78,7 @@ def _send(steward, label, body, recipient, seal, line, refs, on_prepared, ref=No
         request["ref"] = ref
     with contextlib.redirect_stdout(captured):
         rc = steward.cmd_prompt(ns, resolved_recipient=recipient, on_prepared=on_prepared,
-                                request=request)
+                                request=request, **sender)
     output = captured.getvalue()
     match = None
     for match in _PROMPT_RESULT.finditer(output):
@@ -214,9 +215,9 @@ def request(args, steward):
     routes = list(dict.fromkeys(getattr(args, "route", None) or ()))
     alias = lambda: steward.peer_message.peer_alias(recipient["harness"], sid)  # noqa: E731
     if routes:
-        # Nothing is sent or recorded unless the whole stream can move: checked here,
-        # then again under the writers' locks (record_route_assignment).
-        refused = _route_refusal(me, recipient, routes)
+        # The whole stream is checked here and again under the assignment locks.
+        refused = _route_refusal(me, recipient, routes, reserve=lambda jobs, bindings:
+                                _reserve_route(steward, me, recipient, jobs, bindings, body, args))
         if refused is not None:
             return refused
         body += _route_notes(me, alias(), routes)
@@ -224,6 +225,13 @@ def request(args, steward):
     label = args.rev or ""
     record, reserved = pr.open_request(_endpoint(steward, me), _endpoint(steward, recipient),
                                        title=title, address=args.target, label=label)
+    pane = identity.get("pane") if recipient["harness"] == "codex" else None
+    return _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, pane=pane)
+
+
+def _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, *, pane=None, assigned=False, **sender):
+    sid = recipient["session_id"]
+    alias = lambda: steward.peer_message.peer_alias(recipient["harness"], sid)  # noqa: E731
     request_id = record["id"]
     line = pr.render_line(record, "request", revision=1, label=label,
                           body_lines=len(body.splitlines()))
@@ -242,8 +250,7 @@ def request(args, steward):
         committed.append(confirmed)
 
     refs = [pr.ref_for(request_id, 1, "request")]
-    assigned = False
-    if routes:
+    if routes and not assigned:
         # Order: reserved request -> ownership row (checked again under the locks) -> seal.
         # Nothing is taken back afterwards: a send that fails says so (note=undelivered).
         import dispatch_seat_handover as handover
@@ -253,10 +260,9 @@ def request(args, steward):
         except (OSError, ValueError) as exc:
             pr.abort(request_id, reserved["ref"])
             return _route_refused(exc, routes)
-    pane = identity.get("pane") if recipient["harness"] == "codex" else None
     rc, outcome, ref, via, why = _send(steward, pane or _label(steward, recipient), body, recipient, seal,
                                        line, refs, commit, ref=reserved["ref"],
-                                       retry=(record["title"], reserved["label"]) if not routes else None)
+                                       retry=(record["title"], reserved["label"]) if not routes else None, **sender)
     moved = "".join(" route=%s holder=%s" % (route, alias()) for route in routes)
     if not committed:
         dropped = pr.abort(request_id, reserved["ref"])
@@ -277,17 +283,56 @@ def request(args, steward):
 _ROUTE_NOTE_BYTES = 2048
 
 
-def _route_refusal(me, recipient, routes):
-    """None when the whole stream can move now, else the printed refusal's exit code."""
+def _reserved_routes(route):
+    return {route["id"]: [route["route_hash"], route["node"]], **route.get("others", {})} if route else {}
+
+
+def _route_refusal(me, recipient, routes, *, reserve):
     import dispatch_seat_handover as handover
+    jobs = handover._default_jobs()
+    parties = me["harness"], me["session_id"], recipient["harness"], recipient["session_id"]
     try:
-        handover.check_route_assignment(me["harness"], me["session_id"], recipient["harness"],
-                                        recipient["session_id"], routes, handover._default_jobs())
+        try:
+            handover.check_route_assignment(*parties, routes, jobs)
+        except handover.RouteAssignmentRefused as exc:
+            if exc.args[0] != "route-running":
+                raise
+            bindings, _ = handover.check_route_assignment(*parties, routes, jobs, reserve=True)
+            return reserve(jobs, bindings)
     except (OSError, ValueError, TypeError) as exc:
         return _route_refused(exc, routes)
 
 
-def _route_refused(exc, routes):
+def _reserve_route(steward, me, recipient, jobs, bindings, body, args):
+    import dispatch_recipient_inbox as inbox
+    from work_intent import ui_translator
+
+    routes = {b["route"]: [b["hash"], b["node"]] for b in bindings}
+    for request_id in pr._record_ids():
+        pending = _reserved_routes(pr.reserved_route(pr.load(request_id)))
+        if any(identity[0] == pending.get(route, [None])[0] for route, identity in routes.items()):
+            return _refuse("request=-", "route-reserved", route=",".join(routes))
+    record, _ = pr.open_request(_endpoint(steward, me), _endpoint(steward, recipient),
+                                title=args.title or body.strip().splitlines()[0], address=args.target, label=args.rev or "")
+    request_id = record["id"]
+    with pr.request_lock(request_id):
+        record = pr._load_for_update(request_id)
+        if record["state"] != "preparing":
+            return _refuse("request=" + request_id, "request-closed")
+        inbox.bump_edge_generation(jobs.parent, edit=lambda state: state.setdefault("reserved_requests", []).append(request_id))
+        first, *others = routes
+        record["route"] = dict(id=first, route_hash=routes[first][0], node=routes[first][1],
+                               body=body.encode()[:_ROUTE_NOTE_BYTES].decode("utf-8", "ignore"),
+                               reserved_at=time.time(), others={key: routes[key] for key in others})
+        pr._store(record)
+    holder = steward.peer_message.peer_alias(recipient["harness"], recipient["session_id"])
+    print(f"request={request_id} delivery=reserved to={holder} harness={recipient['harness']}"
+          + "".join(f" route={route} holder={holder}" for route in routes))
+    print(ui_translator()("handover.reserved", route=",".join(routes), holder=holder, request=request_id))
+    return 0
+
+
+def _route_refused(exc, routes, *, notice=False):
     """The refusal line, ending with what to do instead (``hint=``, en/ko catalog) when there is one."""
     import dispatch_seat_handover as handover
     if isinstance(exc, handover.RouteAssignmentRefused):
@@ -300,7 +345,68 @@ def _route_refused(exc, routes):
         hint = {"hint": work_intent.ui_translator()("handover.refused." + word)}
     except Exception:  # noqa: BLE001 - an error word has no entry; the line stands alone
         hint = {}
+    if notice:
+        return word, hint.get("hint", word)
     return _refuse("request=-", word, 1, route=",".join(named or routes), **hint)
+
+
+def _abort_handed_request(request_id, entry):
+    pr.abort(request_id, entry["ref"])
+    record = pr.load_settled(request_id)
+    if record and record["state"] == "preparing":
+        pr.cancel(request_id)
+
+
+def resolve_reservation(steward, jobs, latest, request_id):
+    """True when the runner can retire this request's discovery hint."""
+    import dispatch_seat_handover as handover
+    import session_notice
+    import unit_continue as UC
+    from work_intent import ui_translator
+
+    with pr.request_lock(request_id):
+        record = pr.load(request_id)
+        if not (route := pr.reserved_route(record)) or not pr._sending(record):
+            return True
+        routes = _reserved_routes(route)
+        entry = pr._sending(record)[0]
+        word, reason = "route-running", ""
+        if all((turns := UC.chain(latest, rid, UC.OWNER)) and turns[-1][1] == "done" for rid in routes):
+            me, recipient = pr.current_requester(record), pr.current_recipient(record)
+            try:
+                handover.record_route_assignment(me["harness"], me["session_id"], recipient["harness"],
+                    recipient["session_id"], routes, jobs=jobs, request=request_id, expected=routes)
+            except (OSError, ValueError, TypeError) as exc:
+                word, reason = _route_refused(exc, routes, notice=True)
+            else:
+                word = ""
+                del record["route"]
+                pr._store(record)  # A committed assignment must never go through the resolver again.
+    kind, holder = "reserved", pr._name(record["recipient"])
+    if word in {"route-running", "route-finishing"}:
+        if time.time() - route["reserved_at"] < steward._FLUSH_STUCK_HOURS * 3600:
+            return False
+    elif word:
+        kind = "reserved-refused"
+        _abort_handed_request(request_id, entry)
+    else:
+        kind = "fire"
+        try:
+            holder = steward.peer_message.peer_alias(recipient["harness"], recipient["session_id"])
+            with contextlib.redirect_stdout(output := io.StringIO()):
+                rc = _send_handed_request(steward, me, recipient, record, entry, route["body"] + _route_notes(me, holder, routes),
+                                          entry["label"], routes, assigned=True, sender=me)
+            note = output.getvalue().partition(" note=")[2].strip()
+            reason = ("note=" + note) if note else ("note=delivery-unconfirmed" if rc else "")
+        except Exception:  # noqa: BLE001 - the ownership row is already durable
+            reason = "note=undelivered"
+        if reason:
+            _abort_handed_request(request_id, entry)
+    text = ui_translator()("handover." + kind, route=",".join(routes), holder=holder, request=request_id, reason=reason)
+    old = record["requester"]
+    session_notice.notify(old["harness"], old["session_id"], key=f"handover:{request_id}:{kind}",
+                          subject="Route handover", text=text.strip(), jobs=jobs)
+    return kind != "reserved"
 
 
 def _route_notes(me, holder, routes):
@@ -573,7 +679,8 @@ def show(args, steward):
             for record in listing[side]:
                 if record["state"] in pr._OPEN_STATES + ("preparing",) or args.all:
                     other = record["requester" if side == "in" else "recipient"]
-                    shown = "unconfirmed" if record["state"] == "preparing" else record["state"]
+                    shown = "reserved" if pr.reserved_route(record) else (
+                        "unconfirmed" if record["state"] == "preparing" else record["state"])
                     if record["state"] != "preparing" and pr.unconfirmed(record):
                         shown += ",unconfirmed"
                     print("%s %s %s %s │ %s" % (mark, record["id"], shown,
@@ -596,6 +703,11 @@ def show(args, steward):
     for line in pr.describe(record, rows=rows):
         print(line)
     if record["state"] == "preparing":
+        if route := pr.reserved_route(record):
+            from work_intent import ui_translator
+            print(ui_translator()("handover.reserved", route=",".join(_reserved_routes(route)),
+                                  holder=pr._name(record["recipient"]), request=record["id"]))
+            return 0
         # Its first revision has no seal: shown, kept, and not readable yet.
         print("body=unreadable reason=request-incomplete")
         return 1
