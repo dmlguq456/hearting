@@ -98,10 +98,11 @@ class AliasDisplayTest(unittest.TestCase):
                         "CFG_TIER_OPUS_MODEL": "opus",
                         "CFG_MAIN_SESSION_ONLY_MODELS": "fable"}, {}
 
+        profile = focus.utility("model_profile")
         with tempfile.TemporaryDirectory() as root:
             _write_catalog(root, [_record("claude-opus-5-5", "opus")])
             with self._catalog(root), \
-                    mock.patch.object(focus, "utility", return_value=ModelConfig), \
+                    mock.patch.object(focus, "utility", side_effect=lambda name: profile if name == "model_profile" else ModelConfig), \
                     mock.patch("tools.fleet.explorer.model_catalog.read_catalogs",
                                return_value={}):
                 config = focus.read_model_config()
