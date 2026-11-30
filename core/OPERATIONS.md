@@ -3851,6 +3851,20 @@ deadline. The requester can also use `request <rq-id> --cancel`. An explicit new
 `--rev` label on an open discussion starts an ordinary revision, and earlier reports
 stay with their revision.
 
+For three already-open sessions discussing one issue, the requester uses
+`request <address> "<question>" --discuss-with <other-address>`. Both reserved IDs
+share the same deadline. The requester can resume either ID with
+`request <rq-id> --discussion`; supply the original question if neither request
+was sealed. Each receiver starts with a partial reply. Once both replies have
+exact receipts, the requester opens them with `show` and uses each request's
+follow-up for a shareable excerpt from the other reply. Keep private evidence in
+its original request. After the terminal replies, the requester saves one
+conclusion, remaining disagreement and evidence with
+`request <rq-id> --synthesis --body-file <file>`, readable by the requester using
+either ID. Cancelling either opening revision stops both attached opening
+revisions. A deadline, stop or new revision preserves a synthesis of the replies
+already secured.
+
 A lost native response is reconciled from exact persisted history before continuing
 the same ref. Duplicate or ambiguous matches are left pending without resubmitting
 the body. OpenCode additionally requires the exact selected root SID, native idle

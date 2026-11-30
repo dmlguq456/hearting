@@ -9681,6 +9681,8 @@ def build_parser():
     p_request.add_argument("--cancel", action="store_true")
     p_request.add_argument("--reason", default=None)
     p_request.add_argument("--discussion", action="store_true", help=argparse.SUPPRESS)
+    p_request.add_argument("--discuss-with", help=argparse.SUPPRESS)
+    p_request.add_argument("--synthesis", action="store_true", help=argparse.SUPPRESS)
     p_request.add_argument("--deadline", type=int, default=None, help=argparse.SUPPRESS)
     p_request.add_argument("--route", action="append", default=None, metavar="ROUTE_ID",
                            help="also hand this route you hold to the receiver (repeatable; same harness)")

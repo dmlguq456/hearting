@@ -125,6 +125,8 @@ class Cases:
     def _queue(self, ref, **_kw):
         with peer_message.pending_lock(ref):
             row = peer_message._read_pending(ref)
+            if peer_message._request_withdrawn(row):
+                return {"status": "not-required", "reason": "request-withdrawn"}
             peer_message._save_pending(dict(row, state="queued", receipt="native-queue-accepted"))
         return {"status": "queued", "reason": "native-queue-accepted"}
 
@@ -355,6 +357,7 @@ class Cases:
         record = pr.load(request_id)
         self.assertEqual(record["state"], "cancelled")
         self.assertTrue(record["cancel"]["notice_ref"])
+        self.assertEqual(peer_message._read_pending(record["revisions"][0]["transfer_ref"])["state"], "pending")
         self.assertNotIn("route", record)
         self.assertEqual([(h, sid) for h, sid, _ in self.notices], [(self.harness, A)])
         self.assertIn("Cancellation arrived after the handover", self.notices[0][2]["text"])
