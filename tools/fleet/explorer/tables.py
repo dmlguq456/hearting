@@ -2234,6 +2234,7 @@ def _fit_choice_words(details, room, lit, width):
     """The rows of words within ``room``: the chosen choice's (``lit``) first, then the others from the top, a cut
     one's last row ending in ``…``."""
     out = [[] for _rows in details]
+    from .question_markdown import clip_question_parts
     order = ([lit] if lit is not None and 0 <= lit < len(details) else []) + [
         at for at in range(len(details)) if at != lit]
     for at in order:
@@ -2241,7 +2242,7 @@ def _fit_choice_words(details, room, lit, width):
         if take:
             out[at] = list(details[at][:take])
             if take < len(details[at]):
-                out[at][-1] = _clip_cut(out[at][-1], width)
+                out[at][-1] = clip_question_parts(out[at][-1], width, force=True)
         room -= take
     return out
 
@@ -2264,12 +2265,23 @@ def _question_body(grid, question, private, state, x, right, bottom, y, open_ite
     rows left empty without the choices' words; each row of words drawn moves the bottom on by one."""
     indent = x + 4
     width = max(1, right - indent)
+    from .question_markdown import clip_question_parts, question_label, question_rows
 
     def line(text, key="soft"):
         nonlocal y
         if y < bottom:
             grid.put(indent, y, text, key, limit=right)
             y += 1
+
+    def parts_line(parts):
+        nonlocal y
+        if y < bottom:
+            paint(parts, indent)
+            y += 1
+
+    def paint(parts, cursor):
+        for text, key in parts:
+            cursor = grid.put(cursor, y, text, key, limit=right, combine=True)
 
     note = _question_owner_note(question)
     if private is None:
@@ -2338,10 +2350,8 @@ def _question_body(grid, question, private, state, x, right, bottom, y, open_ite
         rows = _question_choices(spec)
         choices = [(value, label) for value, label, _words in rows]
         # 11-27 (design 가): each choice's words under its name, from its name's first cell, wrapped there.
-        details = [[wrapped for said in words.splitlines() for wrapped in _wrap(said, max(1, right - indent - 5))]
-                   for _value, _label, words in rows]
-        words = [wrapped for text in _question_text(spec, envelope).splitlines() or [""]
-                 for wrapped in _wrap(text, width)]
+        details = [question_rows(words, max(1, width - 5), details=True) for _value, _label, words in rows]
+        words = question_rows(_question_text(spec, envelope), width)
         return (qid, values, choices, words,
                 len(choices) + (1 if question_free_text_available(envelope, qid, values) else 0), details)
 
@@ -2394,12 +2404,12 @@ def _question_body(grid, question, private, state, x, right, bottom, y, open_ite
         shown = max(0, room - gap)
         if len(words) > shown:
             for wrapped in words[:max(0, shown - 1)]:
-                line(wrapped)
+                parts_line(wrapped)
             if shown:
                 line(f"… +{len(words) - max(0, shown - 1)} more lines", "dim")
         else:
             for wrapped in words:
-                line(wrapped)
+                parts_line(wrapped)
         if choices:
             # 11-17: the question's words end, then one empty row and a thin line, then the choices (as the
             # shell's question popup does); short of rows the empty row goes first, never a choice's row.
@@ -2418,16 +2428,20 @@ def _question_body(grid, question, private, state, x, right, bottom, y, open_ite
             cursor = grid.put(indent, y, mark, "hearting" if chosen else "dim", limit=right)
             # The number is the question's rose and bold, as `◑` and the popup's numbers are (11-17).
             cursor = grid.put(cursor + 1, y, f"{number}  ", "lvl_r", limit=right)
-            cursor = grid.put(cursor, y, _clip(str(label), max(1, right - cursor)),
-                              "soft" if selectable or chosen else "dim", limit=right)
-            if spec.get("recommended") == number - 1:
-                grid.put(cursor, y, " (recommended)", "dim", limit=right)
+            recommendation = ui_text("fleet.session_block.recommended") if spec.get("recommended") == number - 1 else ""
+            parts = question_label(label, recommendation, muted=not (selectable or chosen))
+            if recommendation and cell_width(parts[-1][0]) < right - cursor:
+                suffix = parts[-1:]
+                parts = clip_question_parts(parts[:-1], right - cursor - cell_width(suffix[0][0])) + suffix
+            else:
+                parts = clip_question_parts(parts, max(1, right - cursor))
+            paint(parts, cursor)
             if selectable:
                 # The whole line answers: wherever on it the person presses.
                 grid.add_hit(y, x, right, ("question.choice", qid, value))
             y += 1
             for detail in details[number - 1]:
-                grid.put(indent + 5, y, detail, "dim", limit=right)
+                paint(detail, indent + 5)
                 if selectable:
                     grid.add_hit(y, x, right, ("question.choice", qid, value))
                 y += 1

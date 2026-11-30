@@ -1259,13 +1259,10 @@ def styled_parts(parts, *, colors=256, no_color=False) -> list:
     the panel reads one."""
     from fleet.palette import style_components
     from fleet.session_line import fresh_part
-    from fleet.session_block import CHOICE_DETAIL
     # Spec E9 rule 50 (d): Git's `↑N`/`↓N` are marked so the panel can read them as the
-    # rest of the Git words where it shows no hue (mono, eight colors). A choice's words under its
-    # name (11-27) are marked so the editor keeps them dim on the chosen choice's rows.
+    # rest of the Git words where it shows no hue (mono, eight colors).
     return [{"text": text, **style_components(key, colors=colors, no_color=no_color),
-             **({"role": "git-fresh"} if fresh_part(text, key) else
-                {"role": "choice-detail"} if key == CHOICE_DETAIL else {})} for text, key in parts]
+             **({"role": "git-fresh"} if fresh_part(text, key) else {})} for text, key in parts]
 
 
 def block_labels(editor: int) -> dict:

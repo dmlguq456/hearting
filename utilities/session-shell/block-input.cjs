@@ -451,7 +451,12 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   // row of a choice, its words' rows too, picks that choice.
   function highlight(options,at,choosing,canPick){
     let n=-1;
-    const bold=part=>({...part,bold:true}),dim=part=>({...part,...(styles.dim||{dim:true}),bold:false});
+    const quiet=part=>part.role==='choice-detail'||part.role==='choice-recommendation';
+    const bold=part=>({...part,bold:true});
+    const dim=part=>quiet(part)?part:part.role==='question-markdown'?{...part,dim:true}:
+      {...part,...(styles.dim||{dim:true}),bold:false};
+    const light=part=>quiet(part)?part:part.role==='question-markdown'?{...part,bold:true,dim:false}:
+      {...part,...(styles.loc_repo||{}),bold:true,dim:false};
     return options.map(parts=>{
       const lead=String(parts[0]?.text??''),number=/^(\d+)\s+$/.exec(lead);
       if(number)n=Number(number[1])-1;else if(lead.trim())n=-1;
@@ -460,7 +465,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const first=head?[{...head,...pick}]:[],gap={...span('  ',''),...pick};
       if(!choosing||at<0)return [gap,...first,...rest];
       if(n!==at)return [gap,...first,...rest.map(dim)];
-      const words=rest.map(part=>part.role==='choice-detail'?dim(part):{...part,...(styles.loc_repo||{}),bold:true,dim:false});
+      const words=rest.map(light);
       return chosenRow(number?[{...span('▶','harness'),bold:true,role:'choice-mark',...pick},span(' ',''),...first,...words]:[gap,...words]);
     });
   }
@@ -757,7 +762,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     enter,leave,update,input,detail:preview,summary,sent:sentLines,references,
     // Where the terminal's cursor stands in the popup: while writing the caret; else the draft row (`› ` and its
     // text). A choice's words (`choice-detail`) are never the editor, whatever they begin with (review of #1908).
-    editPart(part){return this.typing?part.caret===true:part.role!=='choice-detail'&&String(part.text).startsWith('› ')&&String(part.text).length>2;},
+    editPart(part){return this.typing?part.caret===true:part.role!=='question-markdown'&&part.role!=='choice-detail'&&String(part.text).startsWith('› ')&&String(part.text).length>2;},
     choose(at){const row=current();if(focused&&row){pick(row,at);changed();}},
     write(){const row=current();if(focused&&row&&active(row)&&writable(row)){state(row.item).typing[row.question.id]=true;changed();}},
     // The wheel over the popup reads the question on, a row at a time, as ↑↓ and PgUp/PgDn do.

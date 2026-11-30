@@ -178,6 +178,7 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
     // Spec rule 50 (d): Git's `↑N`/`↓N` keep Fleet's green and red only where the panel shows
     // hue; in mono and eight colors they read as the rest of the Git words, dim.
     if(role==='git-fresh'&&(theme==='mono'||!full)){foreground=null;bold=false;dim=true;}
+    if(theme==='mono'&&part.code===true)part={...part,underline:true};
     if(!full){
       // Eight colors: the light theme leaves the pale default white to the terminal.
       if(theme==='mono')foreground=null;
@@ -1081,7 +1082,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const here=!!summary&&summary.answerable===true;
     const red=part=>({...part,...(styles.g_blocked||{}),role:'accent',dim:false,bold:part.bold===true||model.no_color===true});
     // 11-16 (the person: "G1에서 질문 바운더리만 붉게 하고, 내용은 흰색으로 해"): inside the box the words are in the body color.
-    const body=part=>({...part,...(styles.loc_repo||{}),role:'',dim:false,bold:part.bold===true});
+    const body=part=>part.role==='question-markdown'?part:
+      {...part,...(styles.loc_repo||{}),role:'',dim:false,bold:part.bold===true};
     // `↵ answer · Ctrl+]` at the right; narrow, its first word alone.
     const actionRow=()=>{
       const words=t('answer_action','↵ answer · Ctrl+]'),first=words.split(' · ')[0];
@@ -2653,7 +2655,7 @@ function popupLook(part,F,light,colors=256){
   const ground={background:popupTone(F,'popup',colors),reverse:false};
   if(part.popupLine)return {...part,foreground:popupTone(F,'popupLine',colors),dim:false,...ground};
   const own=part.foreground===null||part.foreground===undefined||part.foreground===-1;
-  if(!own&&level===null)return {...part,dim:false,...ground};
+  if(!own&&level===null)return {...part,dim:part.role==='question-markdown'&&part.dim===true,...ground};
   if(part.popupTitle)return {...part,foreground:popupTone(F,'popupTitle',colors),dim:false,...ground};
   if(own)return {...part,foreground:part.dim?F.popupFloor:F.bright,dim:false,...ground};
   return part.dim||faint(level)?{...part,foreground:F.popupFloor,dim:false,...ground}:{...part,...ground};

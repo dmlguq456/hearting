@@ -715,13 +715,17 @@ class Drawn(Base):
 
 
 class Edges(Base):
-    def test_an_older_record_draws_as_on_main(self):
-        # Main's redirect wrote the words into the text; the hand-written lines are words like any other.
+    def test_an_older_records_hand_written_lines_stay_in_the_body(self):
+        # The older redirect wrote descriptions into the text. Those lines are a body list.
         text = QUESTION + "".join(f"\n- {label.replace(' (권장)', '')}: {words}" for label, words in OPTIONS if words)
         envelope, _ = self.asked(text=text, choices=[label.replace(" (권장)", "") for label, _ in OPTIONS], recommend=1)
-        self.assertEqual(self.text(popup(envelope, cols=64)), CURRENT_POPUP)
+        shown = self.text(popup(envelope, cols=64))
+        content = lambda lines: [line.strip(" │").removeprefix("• ").removeprefix("- ")
+                                 for line in lines.splitlines() if line.strip(" │")]
+        self.assertEqual(content(shown), content(CURRENT_POPUP))
+        self.assertIn("│ • 그림과 이름:", shown)
         rows, *_ = fleet(envelope, cols=100)
-        self.assertIn("│     - 관찰 기록: 잎의 색과 모양을 먼저 적습니다. 같은 종도 어디서", "\n".join(rows))
+        self.assertIn("│     • 관찰 기록: 잎의 색과 모양을 먼저 적습니다. 같은 종도 어디서", "\n".join(rows))
 
     def test_one_choice_double_width_a_long_description_and_a_bare_question(self):
         long = "매우 긴 설명입니다. " * 14
@@ -786,10 +790,10 @@ class Mutations(Base):
         import textwrap
         from tools.fleet.explorer import tables
         source = textwrap.dedent(inspect.getsource(tables._question_body))
-        cut = source.replace('''                grid.put(indent + 5, y, detail, "dim", limit=right)
+        cut = source.replace('''                paint(detail, indent + 5)
                 if selectable:
                     grid.add_hit(y, x, right, ("question.choice", qid, value))
-''', '''                grid.put(indent + 5, y, detail, "dim", limit=right)
+''', '''                paint(detail, indent + 5)
 ''')
         self.assertNotEqual(cut, source)
         space = dict(vars(tables))
@@ -816,7 +820,8 @@ class Mutations(Base):
 
     def test_the_chosen_words_bold(self):
         source = (SHELL / "block-input.cjs").read_text()
-        cut = source.replace("part.role==='choice-detail'?dim(part):", "false?dim(part):")
+        cut = source.replace("part.role==='choice-detail'||part.role==='choice-recommendation'",
+                             "part.role==='choice-recommendation'")
         self.assertNotEqual(cut, source)
         drawn = popup(self.native(), cols=64, keys=[DOWN], source=cut)
         self.assertTrue(any(p["role"] == "choice-detail" and p["bold"] for p in drawn["chosen"]))

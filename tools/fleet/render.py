@@ -69,6 +69,7 @@ from .model import (fmt_min, dash, project_of, exec_child_is_wait,
 from . import gitinfo, titles
 from .config import ui_text
 from .palette import _HUE_OF, _KIND_256, _ZONE_256, harness_spin, hue_colors
+from .explorer.style import normalize_style, question_style_parts
 from .palette import KIND_FIELDS as _KIND_FIELDS
 from .work_titles import readable as _readable_name, resource_name as _resource_name, resource_title_key, subject_command
 from .collectors import compute_hosts as _compute_hosts
@@ -238,6 +239,24 @@ _TINT_PAIR = {}    # (tint_char, hue_char) → curses attr — the (fg, tint_bg)
 
 def _key_attr(key, tint=None):
     """Attr for a color_key, composed with the row's tint background when active (spec §5.3)."""
+    if markdown := question_style_parts(key):
+        base, flags = markdown
+        attr = _key_attr(normalize_style(base)[0], tint)
+        no_color = bool(os.environ.get("NO_COLOR")) or not getattr(curses, "COLORS", 0)
+        if no_color:
+            attr &= ~curses.A_COLOR
+        if "b" in flags:
+            attr |= curses.A_BOLD
+        if "i" in flags:
+            italic = getattr(curses, "A_ITALIC", 0)
+            try:
+                italic = italic if curses.tigetstr("sitm") else 0
+            except curses.error:
+                pass
+            attr |= italic or curses.A_UNDERLINE
+        if "u" in flags or ("c" in flags and no_color):
+            attr |= curses.A_UNDERLINE
+        return attr
     if tint is None or not _TINT_OK:
         return _COLOR.get(key, 0)
     hue, attr = _HUE_OF.get(key, ("d", 0))
@@ -3733,10 +3752,15 @@ def _draw_explorer_frame(stdscr, frame, snapshot, *, stale=False):
     # The composed frame keeps the approved still glyph; working marks turn here, like Fleet's.
     spin = _SPIN[int(time.time() * 10) % len(_SPIN)]
     if frame.cells:
+        from .explorer.grid import cell_width
         dim = getattr(curses, "A_DIM", 0) if stale else 0
         attrs = {}
+        struck = set()
         runs = _explorer_paint_runs(frame, h, w)
         for style in dict.fromkeys(run[3] for run in runs):
+            markdown = question_style_parts(style[0])
+            if markdown and "s" in markdown[1]:
+                struck.add(style)
             try:
                 attrs[style] = _key_attr(*style) | dim
             except Exception:
@@ -3759,6 +3783,10 @@ def _draw_explorer_frame(stdscr, frame, snapshot, *, stale=False):
                 continue
             if not stale and style[0] in _EXPLORER_SPIN_KEYS and "⠏" in text:
                 text = text.replace("⠏", spin)
+            if style in struck:
+                # ncurses has no strike attribute. A combining stroke paints
+                # over the glyph in this cell without advancing the cursor.
+                text = "".join(char + "\u0336" if not char.isspace() and cell_width(char) else char for char in text)
             try:
                 stdscr.addstr(y, x, text, attr)
             except Exception:
