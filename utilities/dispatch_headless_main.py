@@ -659,7 +659,8 @@ def select_model_settings(h, args, *, harness: str, label: str, knob: str,
                 harness, args.model_profile, source_root=h.ROOT
             )
         except h.ModelProfileError as exc:
-            raise h.ModelSelectionError("invalid-dispatch-model-profile", str(exc)) from exc
+            reason = exc.reason if exc.reason == "profile-not-set" else "invalid-dispatch-model-profile"
+            raise h.ModelSelectionError(reason, str(exc)) from exc
         model = args.model or resolved["model"]
         if not top_from_request and resolved["profile"] == top_profile and args.model:
             # No cascade in or out: nothing runs under the `top` label but the

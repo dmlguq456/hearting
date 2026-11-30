@@ -24,9 +24,9 @@ _UNOBSERVED = object()
 class PeerReadContext:
     def __init__(self, *, registry_append_only: bool = False, compact_lineage: bool = False):
         self.registry_append_only = registry_append_only
-        # Opt-in: read the runner-published compact relation rows instead of every
-        # ledger byte. Only the effect path sets this; history readers
-        # (``session_tidy.seat_lineage``) need every row and pass a plain context.
+        # Relation readers can opt into the runner-published rows. Request
+        # display uses a scoped context if it needs them. History readers use
+        # a plain context with every ledger row.
         self.compact_lineage = compact_lineage
         self._registry_views = {}
         self._registry_snapshots = {}
@@ -167,6 +167,11 @@ class PeerReadContext:
         if self._lineage_pin is _UNOBSERVED:
             self._lineage_pin = observe()
         return self._lineage_pin
+
+    def needs_pinned_lineage_graph(self):
+        """Whether the active pinned pass still needs its first graph."""
+        return self._lineage_pin is not None and (
+            self._lineage_pin is _UNOBSERVED or self._lineage_hot is None)
 
     @contextmanager
     def pinned_lineage(self):

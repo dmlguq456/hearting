@@ -164,6 +164,9 @@ def plan_agents(fmt: Format, cfg: Mapping[str, str]) -> list[Agent]:
         dest = fmt.dest_name(name)
         try:
             body, model = fmt.render(name, profile, cfg)
+        except model_profile.ProfileNotSet as exc:
+            agents.append(Agent(name, relpath, dest, "withheld", str(exc)))
+            continue
         except RenderError as exc:
             agents.append(Agent(name, relpath, dest, "skipped", str(exc)))
             continue

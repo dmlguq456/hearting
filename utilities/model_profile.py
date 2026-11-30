@@ -23,6 +23,8 @@ PORTABLE_PROFILES = ("deep", "balanced-deep", "balanced", "light", "mini")
 TOP_PROFILE = "top"
 EXCEPTION_PROFILES = (TOP_PROFILE,)
 KNOWN_PROFILES = PORTABLE_PROFILES + EXCEPTION_PROFILES
+OPENCODE_CLEARABLE_PROFILES = (TOP_PROFILE, "deep", "balanced-deep")
+PROFILE_OFF = "off"
 # The two worker types a route may seal `top` for.
 #
 # `owner` is the original: the one worker a route seals a profile for.
@@ -220,6 +222,12 @@ class ModelProfileError(ValueError):
         self.reason = reason
 
 
+class ProfileNotSet(ModelProfileError):
+    def __init__(self, adapter: str, profile: str):
+        super().__init__(f"{adapter} profile {profile!r} has no model set",
+                         "profile-not-set")
+
+
 def _digest(value: object) -> str:
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True,
                          separators=(",", ":")).encode("utf-8")
@@ -401,11 +409,16 @@ def resolve_profile_values(
         raise ModelProfileError(f"unknown adapter: {adapter!r}")
     profile_key = "CFG_MODEL_PROFILE_" + profile.upper().replace("-", "_")
     spec = config.get(profile_key)
+    if adapter == "opencode" and profile in OPENCODE_CLEARABLE_PROFILES and spec == PROFILE_OFF:
+        raise ProfileNotSet(adapter, profile)
     if adapter == "opencode" and profile == TOP_PROFILE and profile_key not in config:
         # OpenCode ships top collapsed onto balanced-deep.
         # Older whole-file user copies retain that behavior without being rewritten
         # or borrowing a concrete model from the shipped config over their tiers.
-        resolved = resolve_profile_values(adapter, config, "balanced-deep")
+        try:
+            resolved = resolve_profile_values(adapter, config, "balanced-deep")
+        except ProfileNotSet as exc:
+            raise ProfileNotSet(adapter, profile) from exc
         return {**resolved, "profile": TOP_PROFILE,
                 "granularity": "collapsed-top-to-balanced-deep"}
     if profile == TOP_PROFILE and not spec:
