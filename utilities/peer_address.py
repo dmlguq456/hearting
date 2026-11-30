@@ -268,14 +268,25 @@ def _service_hosted(pid):
     return False
 
 
-def _resolve_pane(target, endpoint):
+def started_pane_address(entry, endpoint):
+    """Qualify a recorded start in the same namespace used by pane resolution."""
+    pane, server = entry.get("pane") or "", entry.get("server") or ""
+    if not is_pane_address(pane) or not isinstance(server, str):
+        return None
+    if tmux := _TMUX_PANE.fullmatch(pane):
+        socket = server.removeprefix("tmux:")
+        socket = _tmux_default_socket() if socket == "default" else _real(socket)
+        if server.startswith("tmux:") and socket and (not tmux[2] or _real(tmux[2]) == socket):
+            return f"{tmux[1]}@{socket}"
+    elif server == endpoint["server"] and entry.get("namespace", endpoint["socket"]) == endpoint["socket"]:
+        return pane
+    return None
+
+
+def pane_sessions(target, endpoint):
     tmux = _TMUX_PANE.fullmatch(target)
-    try:
-        sessions = native_sessions()
-    except Exception:
-        return None, "target-observation-unavailable"
     matches = []
-    for row in sessions:
+    for row in native_sessions():
         env = row["env"]
         if tmux:
             socket = _real(str(env.get("TMUX") or "").split(",", 1)[0].strip())
@@ -285,7 +296,14 @@ def _resolve_pane(target, endpoint):
         elif env.get("HERDR_PANE_ID") == target and _same_herdr_server(env, endpoint):
             matches.append(row)
     # A shell attachment is its window's own session; only a census row can be service-hosted.
-    matches = [row for row in matches if row.get("binding") is not None or not _service_hosted(row["pid"])]
+    return [row for row in matches if row.get("binding") is not None or not _service_hosted(row["pid"])]
+
+
+def _resolve_pane(target, endpoint):
+    try:
+        matches = pane_sessions(target, endpoint)
+    except Exception:
+        return None, "target-observation-unavailable"
     seats = {(row["harness"], row["sid"]) for row in matches}
     if len(seats) > 1:
         return None, "target-pane-ambiguous"
