@@ -3836,6 +3836,21 @@ number and transfer ref are fixed in it before the message is sealed, and when a
 stops after the seal, the next list, `show`, `report` or runner pass completes the record
 from that seal; a message with no seal stays listed as not confirmed on both sides.
 
+When the person asks two existing sessions to discuss a point, the requesting model
+opens `request <address> --discussion`. The receiver can `report <rq-id> --rev 1`
+with a final answer, or use `--partial` once. After the partial answer has an exact
+receipt, `show` gives the requester its one `request <rq-id>` follow-up. The receiver
+can then give the final answer after receiving it. The final body includes a conclusion,
+remaining disagreement and evidence. Use `--result`, `--remaining` and `--artifact`
+or include the supporting detail in the report body. Replaying the same text in the
+same slot returns the existing ref. Both parties open the same revision and its replies
+with `show`. The deadline is 30 minutes from opening, capped by any earlier deadline
+passed as a Unix timestamp with `--deadline`. Ordinary settlement applies received
+seals and records cancellation with the partial result and any missing answer at the
+deadline. The requester can also use `request <rq-id> --cancel`. An explicit new
+`--rev` label on an open discussion starts an ordinary revision, and earlier reports
+stay with their revision.
+
 A lost native response is reconciled from exact persisted history before continuing
 the same ref. Duplicate or ambiguous matches are left pending without resubmitting
 the body. OpenCode additionally requires the exact selected root SID, native idle

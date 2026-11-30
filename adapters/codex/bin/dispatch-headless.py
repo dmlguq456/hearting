@@ -1976,6 +1976,7 @@ _ADAPTER = DISPATCH_MAIN.AdapterNamespace(globals())
 
 
 @frame_repository.process_entry
+@launch_receipt.observe_start_calls("wrapper")
 def main(argv: list[str]) -> int:
     args = parser().parse_args(argv[1:])
     rc = DISPATCH_MAIN.bind_entry(_ADAPTER, args, argv)
@@ -2281,7 +2282,7 @@ def main(argv: list[str]) -> int:
         dispatch_env = DISPATCH_MAIN.worker_environment(
             _ADAPTER, args, harness="codex", jobs=jobs, governor_root=governor_root,
             reservation_token=reservation_token,
-            permission_env=commit_policy.runtime_permission_context_env(
+            permission_env=launch_receipt.timed_start_call("runtime-permissions", commit_policy.runtime_permission_context_env,
                 args, adapter="codex",
                 base_sandbox=base_runtime_sandbox(args),
                 network_eligible=bool(args.nested_headless_network_eligible),
@@ -2306,14 +2307,14 @@ def main(argv: list[str]) -> int:
             dispatch_env.pop("AGENT_DISPATCH_SUPERVISOR_LEASE_FILE", None)
         # All types receive a minimal home, including first-level reviews and
         # support callers. The nested owner remains inside its declared scope.
-        args.worker_runtime_env = prepare_worker_home(
+        args.worker_runtime_env = launch_receipt.timed_start_call("worker-home", prepare_worker_home,
             args.agent_home, 'codex', args.worker_type, args.attempt_id,
             env=dispatch_env, destination=args.nested_codex_home, profile=args.profile)
         dispatch_env.update(args.worker_runtime_env)
         if is_unit_leg_launch(args) or unit_continue.owner_predecessor(args):
             DISPATCH_MAIN.carry_session(_ADAPTER, args, dispatch_env["CODEX_HOME"], jobs=jobs, prompt_path=prompt_path,
                                         fresh_prompt=lambda: render_prompt()[0])
-        command = shell_command(args, prompt_path, log_path)
+        command = launch_receipt.timed_start_call("worker-command", shell_command, args, prompt_path, log_path)
         launch_spec = DISPATCH_MAIN.LaunchSpec(
             harness="codex",
             runtime_sandbox=lambda: effective_runtime_sandbox(args),
