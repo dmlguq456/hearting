@@ -278,6 +278,45 @@ class SharedCacheFallbackTests(unittest.TestCase):
         self.assertEqual(score, 0.0)
         self.assertEqual(source, "cache:300s;live=http-503")
 
+    def test_a_rejected_login_is_unknown_and_never_reuses_the_cache_or_rollouts(self):
+        for reason, why in (("http-401", "authentication-rejected"),
+                            ("http-403", "authentication-forbidden")):
+            with self.subTest(reason=reason):
+                cache = self._cache()
+                cache.record("codex", {"windows": [["5h", 100, 5000.0]]}, now=700.0)
+                with mock.patch.object(C, "_codex_api_score", return_value=None), \
+                        mock.patch.object(C, "_cached_score", side_effect=AssertionError("no cache")), \
+                        mock.patch.object(C, "_codex_score", side_effect=AssertionError("no rollout")):
+                    C._LAST_PROBE_REASON["codex"] = reason
+                    self.assertEqual(C._codex_probe(now=1000.0, stale_after=3600),
+                                     (None, f"unknown:{reason}"))
+                # The cache now carries the same error, so the old 100% window is no hard limit.
+                snapshot = cache.read("codex", now=1001.0, stale_max=3600)
+                self.assertNotIn("windows", snapshot["payload"] or {})
+                self.assertEqual((snapshot["error_observation"]["error"],
+                                  snapshot["error_observation"]["reason"]), ("auth", why))
+                self.assertIsNone(C.gauge_limit_epoch("codex", now=1001.0))
+                self.assertIsNone(C.window_release_epoch("codex", usage_gate_used_percent=100, now=1001.0))
+
+    def test_a_transient_failure_still_reuses_the_cache_and_rollouts(self):
+        for reason in ("http-500", "http-503", "timeout", "network:URLError"):
+            with self.subTest(reason=reason):
+                self._cache().record("codex", {"windows": [["7d", 40, None]]}, now=700.0)
+                with mock.patch.object(C, "_codex_api_score", return_value=None):
+                    C._LAST_PROBE_REASON["codex"] = reason
+                    score, source = C._codex_probe(now=1000.0, stale_after=3600)
+                self.assertEqual((score, source), (60.0, f"cache:300s;live={reason}"))
+                self.assertEqual(self._cache().read("codex", now=1000.0, stale_max=3600)["payload"],
+                                 {"windows": [["7d", 40, None]]})
+
+    def test_the_codex_auth_error_is_reported_unknown_in_the_capacity_report(self):
+        self._cache().record("codex", {"windows": [["5h", 100, 5000.0]]}, now=time.time() - 60)
+        with mock.patch.object(C, "_codex_api_score", return_value=None):
+            C._LAST_PROBE_REASON["codex"] = "http-401"
+            report = C.capacity_report(skip={"claude": "x", "opencode": "x"})
+        self.assertIsNone(report["scores"]["codex"])
+        self.assertEqual(report["sources"]["codex"], "unknown:http-401")
+
     def test_gate_release_is_the_last_reset_of_the_windows_at_the_gate(self):
         cache = self._cache()
         cache.record("codex", {"windows": [["5h", 40, 2000.0], ["7d", 90, 5000.0]]}, now=900.0)

@@ -268,6 +268,8 @@ def _usage_header_rows(sessions, layout="wide", now=None, api_disabled=False,
         if not isinstance(payload, dict):
             if harness == "opencode" and (snapshot.get("providers") or snapshot.get("error_observation")):
                 payload = {}
+            elif harness == "codex" and (snapshot.get("error_observation") or {}).get("error") == "auth":
+                payload = {}   # a refused login has no quota payload, but the row still says why
             else:
                 continue
         r5 = payload.get("rl_5h")
@@ -326,7 +328,16 @@ def _usage_header_rows(sessions, layout="wide", now=None, api_disabled=False,
             rows.append((row, None))
             continue
         r5, r7, rms, _mt, rrs, rwins, freshness, err, provider_rows, error_reason = rl[h]
-        if (err in {"auth", "subscription-missing", "missing-credential", "unknown"}
+        if h == "codex":
+            if err == "auth":
+                # The usage endpoint refused the login (401/403). 403 is not called an expiry.
+                code = {"authentication-rejected": " (401)",
+                        "authentication-forbidden": " (403)"}.get(error_reason, "")
+                row.append(("usage api — Codex login rejected" + code
+                            + " — run Codex once to renew", "dim"))
+                rows.append((row, None))
+                continue
+        elif (err in {"auth", "subscription-missing", "missing-credential", "unknown"}
                 or h == "opencode" and err):
             if h == "opencode":
                 reason = error_reason

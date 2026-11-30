@@ -3123,8 +3123,8 @@ class FallbackTest(unittest.TestCase):
                                  "harness_order":["claude","codex","opencode"]}}
   with mock.patch.object(F,"_usage_states",return_value={
       "claude":"ok","codex":"ok","opencode":"ok"}), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value={
-       "claude":60,"codex":80,"opencode":100}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{
+       "claude":60,"codex":80,"opencode":100},"sources":{}}):
    hops,context=F.ordered_fallback_hops(route,node,self.jobs)
   selected=[hop["candidates"][0]["child_harness"] for hop in hops[:3]]
   self.assertEqual(selected,["codex","claude","opencode"])
@@ -3149,8 +3149,8 @@ class FallbackTest(unittest.TestCase):
                                  "harness_order":["claude","codex","opencode"]}}
   with mock.patch.object(F,"_usage_states",return_value={
       "claude":"ok","codex":"ok","opencode":"ok"}), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value={
-       "claude":5,"codex":5,"opencode":80}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{
+       "claude":5,"codex":5,"opencode":80},"sources":{}}):
    hops,context=F.ordered_fallback_hops(route,node,self.jobs)
   # Ungated relief (opencode) leads; the gated primaries are demoted, not
   # dropped -- they stay reachable later in rank as fallback hops.
@@ -3182,8 +3182,8 @@ class FallbackTest(unittest.TestCase):
  def _depth_affinity_rank(self,order,depth,*,affinity=True):
   with mock.patch.object(F,"_usage_states",return_value={
       "claude":"ok","codex":"ok","opencode":"ok"}), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value={
-       "claude":80,"codex":80,"opencode":80}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{
+       "claude":80,"codex":80,"opencode":80},"sources":{}}):
    _hops,context=F.ordered_fallback_hops(
     self._depth_affinity_route(order,affinity=affinity),
     self._depth_affinity_node(depth),self.jobs)
@@ -3200,7 +3200,7 @@ class FallbackTest(unittest.TestCase):
   payloads={"claude":{"rl_7d":50},"codex":{"windows":[["7d",50,now+3600]]}}
   cache=SimpleNamespace(read=lambda harness,**_: {
     "payload":payloads[harness],"observed_at":now-1})
-  capacity_scores=F.CAPACITY.capacity_scores
+  capacity_report=F.CAPACITY.capacity_report
 
   def rank():
    hops,context=F.ordered_fallback_hops(route,node,self.jobs)
@@ -3212,7 +3212,7 @@ class FallbackTest(unittest.TestCase):
        mock.patch.object(F,"_usage_states",return_value={h:"ok" for h in F.CAPACITY.HARNESSES}), \
        mock.patch.object(F.CAPACITY,"_usage_cache",return_value=cache), \
        mock.patch.object(F.CAPACITY,"_codex_api_score",return_value=None), \
-       mock.patch.object(F.CAPACITY,"capacity_scores",side_effect=lambda: capacity_scores(now=now)):
+       mock.patch.object(F.CAPACITY,"capacity_report",side_effect=lambda: capacity_report(now=now)):
    self.assertEqual(rank(),["claude","codex","opencode"])
    payloads["claude"]["rs_7d"]=now+6*86400
    payloads["codex"]["window_durations_seconds"]=[week]
@@ -3231,6 +3231,31 @@ class FallbackTest(unittest.TestCase):
    self.assertIn("capacity_headroom.codex=76.3",lines)
    self.assertEqual([line for line in lines if line.startswith("capacity_raw_headroom.")],
                     ["capacity_raw_headroom.claude=50.0","capacity_raw_headroom.codex=10.0"])
+
+ def test_stage_receipt_names_where_each_capacity_reading_came_from(self):
+  # The owner receipt prints `capacity_source.<harness>`; the stage receipt used to print the
+  # number alone, so an unknown Codex (refused login) could not say why.
+  now=1_800_000_000
+  node=self._depth_affinity_node(2)
+  route=self._depth_affinity_route(["claude","codex","opencode"],affinity=False)
+  cache=SimpleNamespace(read=lambda harness,**_: {
+    "payload":{"windows":[["5h",100,now+600]]} if harness=="codex" else {},"observed_at":now-1},
+    record_error=lambda *a,**k: True)
+  with mock.patch.dict(os.environ,{"HARNESS_CAPACITY_SCORES":"claude:80,opencode:80",
+                                  "HARNESS_CAPACITY_BIAS":"","AGENT_DISPATCH_JOBS":""}), \
+       mock.patch.object(F,"_usage_states",return_value={h:"ok" for h in F.CAPACITY.HARNESSES}), \
+       mock.patch.object(F.CAPACITY,"_usage_cache",return_value=cache), \
+       mock.patch.object(F.CAPACITY,"_codex_api_score",return_value=None):
+   F.CAPACITY._LAST_PROBE_REASON["codex"]="http-401"
+   self.addCleanup(F.CAPACITY._LAST_PROBE_REASON.pop,"codex",None)
+   _hops,context=F.ordered_fallback_hops(route,node,self.jobs)
+   output=io.StringIO()
+   with contextlib.redirect_stdout(output):
+    F.emit_allocation(context)
+  lines=output.getvalue().splitlines()
+  self.assertIn("capacity_headroom.codex=unknown",lines)
+  self.assertIn("capacity_source.codex=unknown:http-401",lines)
+  self.assertIn("capacity_source.claude=manual",lines)
 
  def test_depth_affinity_leads_at_its_own_depth_and_flips_at_the_other(self):
   # Equal headroom and an empty registry, so the neutral order is exactly the
@@ -3263,8 +3288,8 @@ class FallbackTest(unittest.TestCase):
   # depth preference for a gated harness never crosses the class boundary.
   with mock.patch.object(F,"_usage_states",return_value={
       "claude":"ok","codex":"ok","opencode":"ok"}), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value={
-       "claude":80,"codex":5,"opencode":80}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{
+       "claude":80,"codex":5,"opencode":80},"sources":{}}):
    _hops,context=F.ordered_fallback_hops(
     self._depth_affinity_route(["claude","codex","opencode"]),
     self._depth_affinity_node(2),self.jobs)
@@ -3283,8 +3308,8 @@ class FallbackTest(unittest.TestCase):
     route["dispatch_allocation"]["harness_weights"]=weights
    with mock.patch.object(F,"_usage_states",return_value={
        "claude":"ok","codex":"ok","opencode":"ok"}), \
-       mock.patch.object(F.CAPACITY,"capacity_scores",return_value={
-        "claude":80,"codex":80,"opencode":80}):
+       mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{
+        "claude":80,"codex":80,"opencode":80},"sources":{}}):
     _hops,context=F.ordered_fallback_hops(route,node,self.jobs)
    return context["rank"]
   self.assertEqual(rank(None)[0],"opencode")
@@ -3299,7 +3324,7 @@ class FallbackTest(unittest.TestCase):
    route["dispatch_allocation"]["field_weights"]=field_weights
   route.update(route_extra or {})
   with mock.patch.object(F,"_usage_states",return_value=states or {"claude":"ok","codex":"ok","opencode":"ok"}), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value=scores or {"claude":80,"codex":80,"opencode":80}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":scores or {"claude":80,"codex":80,"opencode":80},"sources":{}}):
    hops,context=F.ordered_fallback_hops(route,node,self.jobs)
   return hops,context["rank"]
  def test_field_weights_reach_the_stage_fallback_ranking_and_a_missing_key_is_neutral(self):
@@ -3331,7 +3356,7 @@ class FallbackTest(unittest.TestCase):
   route["dispatch_allocation"]["field_weights"]=row
   with mock.patch.object(F,"_usage_states",return_value={"claude":"ok","codex":"ok","opencode":"ok"}), \
        mock.patch.object(F,"attempt_counts",return_value={"claude":6,"codex":5,"opencode":0}), \
-       mock.patch.object(F.CAPACITY,"capacity_scores",return_value={"claude":80,"codex":80,"opencode":80}):
+       mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{"claude":80,"codex":80,"opencode":80},"sources":{}}):
    _hops,context=F.ordered_fallback_hops(route,node,self.jobs)
   self.assertEqual(context["rank"],["codex","claude"])
   args=SimpleNamespace(action="dry-run",slug="once",jobs=self.jobs)
@@ -3360,7 +3385,7 @@ class FallbackTest(unittest.TestCase):
   route=self._pinned_balanced_route()
   route["dispatch_allocation"]["field_weights"]={"claude":0.05,"codex":1.0,"opencode":1.0}
   with mock.patch.object(F,"_usage_states",return_value={"claude":"ok","codex":"ok","opencode":"ok"}), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value={"claude":80,"codex":80,"opencode":80}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{"claude":80,"codex":80,"opencode":80},"sources":{}}):
    hops,context=F.ordered_fallback_hops(route,node,self.jobs)
   self.assertEqual(context["rank"][0],"claude")
   self.assertEqual(hops[0]["candidates"][0]["child_harness"],"claude")
@@ -3384,8 +3409,8 @@ class FallbackTest(unittest.TestCase):
                                  "harness_order":["claude","codex","opencode"]}}
   with mock.patch.object(F,"_usage_states",return_value={
       "claude":"ok","codex":"ok","opencode":"ok"}), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value={
-       "claude":5,"codex":5,"opencode":80}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{
+       "claude":5,"codex":5,"opencode":80},"sources":{}}):
    hops,context=F.ordered_fallback_hops(route,node,self.jobs)
   # The sealed affinity (claude, gated) is not lifted over the ungated
   # relief, but it is still hoisted to the head of its own gate class.
@@ -3412,8 +3437,8 @@ class FallbackTest(unittest.TestCase):
                                  "harness_order":["claude","opencode"]}}
   with mock.patch.object(F,"_usage_states",return_value={
       "claude":"ok","opencode":"ok"}), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value={
-       "claude":2,"opencode":9}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{
+       "claude":2,"opencode":9},"sources":{}}):
    _hops,context=F.ordered_fallback_hops(route,node,self.jobs)
   self.assertEqual(context["rank"][:2],["opencode","claude"])
  def _pinned_balanced_node(self):
@@ -3449,8 +3474,8 @@ class FallbackTest(unittest.TestCase):
   self.assertFalse(F.unsandboxed_harness("no-such-harness"))
   with mock.patch.object(F,"_usage_states",return_value={
       "claude":"ok","codex":"ok","opencode":"ok"}), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value={
-       "claude":60,"codex":90,"opencode":70}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{
+       "claude":60,"codex":90,"opencode":70},"sources":{}}):
    _hops,plain=F.ordered_fallback_hops(route,node,self.jobs)
    hops,observed=F.ordered_fallback_hops(route,node,self.jobs,handed_over=2)
    _hops,pinned=F.ordered_fallback_hops(self._pinned_balanced_route(pin="codex"),node,self.jobs,
@@ -3485,8 +3510,8 @@ class FallbackTest(unittest.TestCase):
   route=self._pinned_balanced_route(pin=None)
   with mock.patch.object(F,"_usage_states",return_value={
       "claude":"ok","codex":"ok","opencode":"ok"}), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value={
-       "claude":60,"codex":90,"opencode":70}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{
+       "claude":60,"codex":90,"opencode":70},"sources":{}}):
    _hops,plain=F.ordered_fallback_hops(route,node,self.jobs)
    _hops,moved=F.ordered_fallback_hops(route,node,self.jobs,prefer_unsandboxed="repeat-environment-failure")
    _hops,both=F.ordered_fallback_hops(route,node,self.jobs,handed_over=1,
@@ -3581,7 +3606,7 @@ class FallbackTest(unittest.TestCase):
   for scores in ({"claude":60,"codex":90,"opencode":70},{"claude":30,"codex":90,"opencode":95}):
    with self.subTest(scores=scores), \
         mock.patch.object(F,"_usage_states",return_value={"claude":"ok","codex":"ok","opencode":"ok"}), \
-        mock.patch.object(F.CAPACITY,"capacity_scores",return_value=scores):
+        mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":scores,"sources":{}}):
     hops,plain=F.ordered_fallback_hops(route,node,self.jobs,parent_identity=pi)
     self.assertEqual(plain["rank"][0],"codex")
     hops,ctx=F.ordered_fallback_hops(route,node,self.jobs,parent_identity=pi,handed_over=2)
@@ -3592,7 +3617,7 @@ class FallbackTest(unittest.TestCase):
     self.assertEqual(ctx["affinity"],"codex")
   # no unsandboxed quality peer: the protection keeps a peer at the head and no reason is claimed
   with mock.patch.object(F,"_usage_states",return_value={"claude":"ok","codex":"ok","opencode":"ok"}), \
-       mock.patch.object(F.CAPACITY,"capacity_scores",return_value={"claude":60,"codex":90,"opencode":70}), \
+       mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{"claude":60,"codex":90,"opencode":70},"sources":{}}), \
        mock.patch.object(F,"quality_peer_families",return_value={"codex"}):
    hops,ctx=F.ordered_fallback_hops(route,node,self.jobs,parent_identity=pi,handed_over=2)
   self.assertEqual((ctx["rank"][0],ctx["handed_over_affinity"],ctx["affinity_source"],ctx["sole_gate"]),
@@ -3620,8 +3645,8 @@ class FallbackTest(unittest.TestCase):
   node=self._pinned_balanced_node()
   with mock.patch.object(F,"_usage_states",return_value={
       "claude":"ok","codex":"ok","opencode":"ok"}), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value={
-       "claude":5,"codex":5,"opencode":80}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{
+       "claude":5,"codex":5,"opencode":80},"sources":{}}):
    hops,context=F.ordered_fallback_hops(self._pinned_balanced_route(),node,self.jobs)
    self.assertEqual(context["rank"][0],"claude")
    self.assertEqual(hops[0]["candidates"][0]["child_harness"],"claude")
@@ -3642,8 +3667,8 @@ class FallbackTest(unittest.TestCase):
   def states(jobs,profile=None,recheck=False):
    return {"claude":"ok","codex":"ok","opencode":hold if profile else "ok"}
   with mock.patch.object(F,"_usage_states",side_effect=states), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value={
-       "claude":50,"codex":50,"opencode":50}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{
+       "claude":50,"codex":50,"opencode":50},"sources":{}}):
    hops,context=F.ordered_fallback_hops(self._pinned_balanced_route(pin="opencode"),node,self.jobs)
    self.assertEqual(hops[0]["candidates"][0]["child_harness"],"opencode")
    self.assertEqual(context["limited"],[])
@@ -3675,8 +3700,8 @@ class FallbackTest(unittest.TestCase):
   node=self._pinned_balanced_node()
   with mock.patch.object(F,"_usage_states",return_value={
       "claude":"limited","codex":"ok","opencode":"ok"}), \
-      mock.patch.object(F.CAPACITY,"capacity_scores",return_value={
-       "claude":80,"codex":50,"opencode":50}):
+      mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{
+       "claude":80,"codex":50,"opencode":50},"sources":{}}):
    hops,context=F.ordered_fallback_hops(self._pinned_balanced_route(),node,self.jobs)
   self.assertNotIn("claude",context["rank"][:2])
   self.assertEqual(context["limited"],["claude"])
@@ -3709,7 +3734,7 @@ class FallbackTest(unittest.TestCase):
    ]}
   scores={"claude":80,"codex":80,"opencode":5}   # the pinned opencode is gated, the peers are not
   with mock.patch.object(F,"_usage_states",return_value=self._usage_states()), \
-       mock.patch.object(F.CAPACITY,"capacity_scores",return_value=scores):
+       mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":scores,"sources":{}}):
    hops,context=F.ordered_fallback_hops(route,node,self.jobs,parent_identity=parent)
   self.assertEqual(hops[0]["candidates"][0]["child_harness"],"opencode")
   self.assertEqual(context["sole_gate"],"degraded")
@@ -3717,7 +3742,7 @@ class FallbackTest(unittest.TestCase):
   del route["selection_pins"]
   node["harness_affinity"]="diverse"
   with mock.patch.object(F,"_usage_states",return_value=self._usage_states()), \
-       mock.patch.object(F.CAPACITY,"capacity_scores",return_value=scores):
+       mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":scores,"sources":{}}):
    hops,context=F.ordered_fallback_hops(route,node,self.jobs,parent_identity=parent)
   self.assertEqual(hops[0]["candidates"][0]["child_harness"],"claude")
   self.assertEqual(context["sole_gate"],"ok")
@@ -3837,7 +3862,7 @@ class FallbackTest(unittest.TestCase):
   before=json.dumps((route,node),sort_keys=True)
   with mock.patch.object(F,"_usage_states",return_value=self._usage_states(limited)), \
        mock.patch.object(F,"attempt_counts",return_value=self._counts(claude=counts[0],codex=counts[1])), \
-       mock.patch.object(F.CAPACITY,"capacity_scores",return_value={"claude":8.,"codex":float(codex),"opencode":0.}):
+       mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{"claude":8.,"codex":float(codex),"opencode":0.},"sources":{}}):
    hops,context=F.ordered_fallback_hops(route,node,self.jobs,parent_identity=parent)
   self.assertEqual(json.dumps((route,node),sort_keys=True),before)
   return route,node,hops,context
@@ -3950,8 +3975,8 @@ class FallbackTest(unittest.TestCase):
                            "last_resort":["opencode"],"promote_relief_below":0}
    route=self._gate_route()
    route["dispatch_allocation"]["strategy"]="capacity-aware"
-   with mock.patch.object(F.CAPACITY,"capacity_scores",
-                          return_value={"claude":90.0,"codex":90.0,"opencode":90.0}):
+   with mock.patch.object(F.CAPACITY,"capacity_report",
+                          return_value={"scores":{"claude":90.0,"codex":90.0,"opencode":90.0},"sources":{}}):
     context=ranked(node,route,counts=self._counts(claude=9,codex=4,opencode=0),
                    identity=None)
    self.assertEqual(context["rank"],["claude","codex","opencode"])
@@ -4742,7 +4767,7 @@ class FallbackTest(unittest.TestCase):
   return route
  def ordered(self,route,node,parent_identity=None):
   with mock.patch.object(F,"_usage_states",return_value={"claude":"ok","codex":"ok","opencode":"ok"}), \
-       mock.patch.object(F.CAPACITY,"capacity_scores",return_value={"claude":50,"codex":50,"opencode":50}):
+       mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{"claude":50,"codex":50,"opencode":50},"sources":{}}):
    return F.ordered_fallback_hops(route,node,self.jobs,parent_identity=parent_identity)
  @staticmethod
  def launchable(hops):
@@ -4786,7 +4811,7 @@ class FallbackTest(unittest.TestCase):
    code,out,err=self.start(path,patches=(
     mock.patch.object(F,"sealed_pin_harness",side_effect=lambda route,worker_type=None:"claude"),
     mock.patch.object(F,"_usage_states",return_value={"claude":"ok","codex":"ok","opencode":"ok"}),
-    mock.patch.object(F.CAPACITY,"capacity_scores",return_value={"claude":50,"codex":50,"opencode":50}),
+    mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{"claude":50,"codex":50,"opencode":50},"sources":{}}),
     self.wrapper_run(calls,"check=failed\nreason=launch-error\nchild_spawned=0\n",code=73),
    ))
   self.assertEqual(code,79,out+err)
@@ -4807,7 +4832,7 @@ class FallbackTest(unittest.TestCase):
    code,out,err=self.start(path,patches=(
     mock.patch.object(F,"sealed_pin_harness",side_effect=lambda route,worker_type=None:"codex"),
     mock.patch.object(F,"_usage_states",return_value={"claude":"ok","codex":"ok","opencode":"ok"}),
-    mock.patch.object(F.CAPACITY,"capacity_scores",return_value={"claude":50,"codex":50,"opencode":50}),
+    mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{"claude":50,"codex":50,"opencode":50},"sources":{}}),
     self.wrapper_run(calls,"check=failed\nreason=launch-error\nchild_spawned=0\n",code=73),
    ))
   self.assertEqual(code,79,out+err)
@@ -5136,7 +5161,7 @@ class D5FallbackSelectionTest(unittest.TestCase):
    with mock.patch.dict(os.environ,{"DISPATCH_DEFAULTS_CONFIG":str(config)}), \
         mock.patch.object(F,"attempt_counts",return_value={h:0 for h in ("claude","codex","opencode")}), \
         mock.patch.object(F,"_usage_states",return_value={h:"ok" for h in ("claude","codex","opencode")}), \
-        mock.patch.object(F.CAPACITY,"capacity_scores",return_value={"codex":99,"claude":80,"opencode":70}):
+        mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{"codex":99,"claude":80,"opencode":70},"sources":{}}):
     for strategy in (None,"config-order","balanced","capacity-aware","least-recent-attempts"):
      route={} if strategy is None else {"dispatch_allocation":{"strategy":strategy,"window":30,"harness_order":["codex","claude","opencode"]}}
      before=json.dumps((route,node),sort_keys=True)
@@ -5161,7 +5186,7 @@ class D5FallbackSelectionTest(unittest.TestCase):
    with mock.patch.dict(os.environ,{"DISPATCH_DEFAULTS_CONFIG":str(config)}), \
         mock.patch.object(F,"attempt_counts",return_value={"claude":0,"codex":0,"opencode":0}), \
         mock.patch.object(F,"_usage_states",return_value={"claude":"ok","codex":"ok","opencode":"ok"}), \
-        mock.patch.object(F.CAPACITY,"capacity_scores",return_value={"claude":5,"codex":99,"opencode":80}):
+        mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{"claude":5,"codex":99,"opencode":80},"sources":{}}):
     for strategy in ("balanced","capacity-aware","least-recent-attempts"):
      route={"dispatch_allocation":{"strategy":strategy,"window":30,"harness_order":["claude"]},
             "selection_pins":{"contract_version":1,"worker":{"harness":"opencode"}}}

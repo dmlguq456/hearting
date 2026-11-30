@@ -17,6 +17,7 @@ LEASE_MAX = 60.0
 _ERRORS = {"auth", "subscription-missing", "missing-credential", "unknown",
            "rate-limit", "timeout", "network", "response-invalid"}
 _REASONS = {"credential-not-found", "credential-expired", "authentication-rejected",
+            "authentication-forbidden",
             "subscription-missing", "credential-store-unavailable",
             "credential-store-read-failed", "credential-invalid", "credential-changed",
             "usage-rate-limited", "usage-timeout", "usage-unreachable",
@@ -229,6 +230,21 @@ def record(harness, payload, now=None):
     now = time.time() if now is None else float(now)
     try:
         _write(harness, payload, now, now)
+        return True
+    except OSError:
+        return False
+
+
+def record_error(harness, error, reason=None, now=None):
+    """Replace the cached reading with a named error (`auth` + `authentication-rejected`
+    for a refused login): the old quota is dropped, so a reader cannot take an earlier
+    window for the account's current one. The Fleet worker writes the same shape."""
+    if harness == "claude" or error not in _ERRORS:
+        return False
+    now = time.time() if now is None else float(now)
+    safe = {"error": error, **({"reason": reason} if reason in _REASONS else {})}
+    try:
+        _write(harness, safe, 0.0, now, error_observation={**safe, "observed_at": now})
         return True
     except OSError:
         return False

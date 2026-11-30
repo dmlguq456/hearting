@@ -206,6 +206,9 @@ def _claude_score(now: float, stale_after: int) -> float | None:
 # Why the last live probe produced no reading, per harness; `_codex_probe` /
 # `_opencode_probe` turn it into the `unknown:<reason>` source a receipt prints.
 _LAST_PROBE_REASON: dict[str, str] = {}
+# Probe reasons that mean the login itself was refused, not a passing backend failure,
+# with the usage-cache `auth` reason each one is recorded under.
+_CODEX_REJECTED_LOGIN = {"http-401": "authentication-rejected", "http-403": "authentication-forbidden"}
 
 
 def _fleet_collectors():
@@ -329,11 +332,20 @@ def _codex_probe(now: float, stale_after: int) -> tuple[float | None, str]:
     """(headroom, source). Order: live probe → shared cache (≤ stale_after) →
     own rollout samples (≤ stale_after) → unknown with the live probe's reason.
     A transient backend failure at compose time therefore reuses the most recent
-    true reading instead of turning into `unknown` (2026-09-16 10:36)."""
+    true reading instead of turning into `unknown` (2026-09-16 10:36).
+    A rejected login (`http-401`/`http-403`) is not transient: an older reading
+    is not the account's current one, so it goes straight to `unknown:<reason>`
+    and the cache is marked with the same error (Fleet's `auth` shape), which
+    also clears an old 100% window that would otherwise read as a hard limit."""
     score = _codex_api_score(now)
     if score is not None:
         return score, "live"
     reason = _LAST_PROBE_REASON.get("codex", "probe-failed")
+    if reason in _CODEX_REJECTED_LOGIN:
+        cache = _usage_cache()
+        if cache is not None:
+            cache.record_error("codex", "auth", _CODEX_REJECTED_LOGIN[reason], now=now)
+        return None, f"unknown:{reason}"
     score, source = _cached_score("codex", now, stale_after)
     if score is not None:
         return score, f"{source};live={reason}"

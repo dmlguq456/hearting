@@ -752,10 +752,13 @@ def ordered_fallback_hops(
     eligible = [harness for harness in candidates if _usage_eligible(states[harness])]
     limited = [harness for harness in candidates if harness not in eligible]
     scores = None
+    capacity_sources = None
     quality_band = None
     relief_promoted = False
     if allocation["strategy"] in {"capacity-aware", "balanced"} and isinstance(node.get("harness_policy"), dict):
-        scores = CAPACITY.capacity_scores()
+        capacity_read = CAPACITY.capacity_report()
+        scores = capacity_read["scores"]
+        capacity_sources = capacity_read["sources"]
         available = set(candidates)
         policy = {
             **node["harness_policy"],
@@ -891,6 +894,7 @@ def ordered_fallback_hops(
         "states": states,
         "rank": ranked,
         "capacity": scores,
+        "capacity_sources": capacity_sources,
         "quality_band": quality_band,
         "relief_promoted": relief_promoted,
         "parent_cross": parent_cross,
@@ -1002,6 +1006,9 @@ def emit_allocation(context: dict | None) -> None:
                 f"capacity_headroom.{harness}="
                 + ("unknown" if value is None else str(round(value, 1)))
             )
+            source = (context.get("capacity_sources") or {}).get(harness)
+            if source:
+                print(f"capacity_source.{harness}={source}")
         for line in raw_headroom_lines(changed_raw_headroom(context["capacity"])):
             print(line)
         print(f"quality_band={context.get('quality_band') or 'none'}")

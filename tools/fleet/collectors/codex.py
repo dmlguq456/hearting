@@ -2636,6 +2636,9 @@ def _rates_from_payload(p, *, window_durations=None):
 
 
 _ACCT = {"ts": 0.0, "data": None}
+# Usage-endpoint refusals of the login itself -> usage_cache `auth` reason (403 is not
+# called an expiry: the same code can mean a blocked account, not only an old token).
+LOGIN_REJECTED_REASONS = {"http-401": "authentication-rejected", "http-403": "authentication-forbidden"}
 
 
 def _credit_metadata(source):
@@ -2732,8 +2735,13 @@ def account_usage():
     if now - _ACCT["ts"] <= 60.0:
         return _ACCT["data"]
     _ACCT["ts"] = now
-    _ACCT["data"] = _api_usage()
+    _ACCT["data"], reason = _api_usage_detail()
     if _ACCT["data"] is not None:
+        return _ACCT["data"]
+    if reason in LOGIN_REJECTED_REASONS:
+        # A refused login is not an offline gap: an older session sample would pass for the
+        # account's current usage. Name the error (usage_cache's own `auth` shape) instead.
+        _ACCT["data"] = {"error": "auth", "reason": LOGIN_REJECTED_REASONS[reason]}
         return _ACCT["data"]
     files = []
     root = os.path.join(_home(), "sessions")
