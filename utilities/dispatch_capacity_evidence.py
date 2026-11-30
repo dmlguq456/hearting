@@ -422,7 +422,7 @@ def _incremental_snapshot(jobs, now, base, earlier):
     size = key[2]
     start = None
     anchor = None
-    from dispatch_registry_cache import resolve_lineage
+    from dispatch_registry_cache import read_anchored_range, resolve_lineage
     resolved = resolve_lineage(path, base["key"], key)
     if resolved is not None:
         start = min(resolved[0], base["size"])
@@ -442,16 +442,10 @@ def _incremental_snapshot(jobs, now, base, earlier):
         fd = os.open(str(path), os.O_RDONLY)
         if _fd_key(fd) != key or _stat_key(path) != key:
             return None
-        if start > 0:
-            verify_start = max(0, start - 4096)
-            chunk = os.pread(fd, start - verify_start, verify_start)
-            if len(chunk) != start - verify_start or chunk[-1:] != b"\n":
-                return None
-            if hashlib.sha256(chunk).hexdigest() != anchor:
-                return None
-        suffix = os.pread(fd, size - start, start)
-        if len(suffix) != size - start:
+        reading = read_anchored_range(fd, size, start, start, anchor)
+        if reading is None:
             return None
+        suffix, _boundary_size = reading
         head_chunk = os.pread(fd, min(4096, size), 0)
         tail_chunk = os.pread(fd, min(4096, size), max(0, size - 4096))
         if len(head_chunk) != min(4096, size) or len(tail_chunk) != min(4096, size):
