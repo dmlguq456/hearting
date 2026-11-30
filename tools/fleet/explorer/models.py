@@ -926,10 +926,16 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
     model_choice = values.get("ui:model")
     effort_choice = values.get("ui:effort")
     current_model, current_effort = (tuple(current) + (None, None))[:2] if current else (None, None)
-    model_choice = model_choice or current_model or next(iter(choices.get(harness, ())), None)
+    can_clear = harness == "opencode" and profile in data.get("opencode_clearable_profiles", ())
+    clear_choice = can_clear and model_choice == "off"
+    clearing = clear_choice and current is not None
+    if clear_choice:
+        model_choice = None
+    elif not can_clear or current is not None:
+        model_choice = model_choice or current_model or next(iter(choices.get(harness, ())), None)
     effort_choice = effort_choice or current_effort or "high"
-    changed = current is None or not (_same_model(model_choice, current_model)
-                                      and effort_choice == current_effort)
+    changed = clearing or (model_choice is not None and
+                           (not _same_model(model_choice, current_model) or effort_choice != current_effort))
     harness_choices = tuple(choices.get(harness, ()))
     picking = not _chips_fit(harness_choices, shown, right - 2 - (x + 13))
     extra = PICK_ROWS if picking else 0
@@ -943,7 +949,12 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
         command = f"hearting model set {harness} {box['cell']['target']} {draft}"
         command_lines = _command_lines(command, right - command_x)
     else:
-        command = f"hearting model set {harness} profile/{profile} {model_choice}@{effort_choice}"
+        if clearing:
+            command = f"hearting model set {harness} profile/{profile} off"
+        elif can_clear and model_choice is None:
+            command = ui_text("fleet.models.assign_after_clear")
+        else:
+            command = f"hearting model set {harness} profile/{profile} {model_choice}@{effort_choice}"
         command_lines = [command]
     command_y = box_top + extra_rows + 6 + extra
     pool_y = command_y + len(command_lines)
@@ -965,7 +976,16 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
         cursor = grid.put(cursor, box_top, text, key)
     grid.put(cursor, box_top, " ", "branch_s")
     grid.put(box_left + 3, y + 1, "now", "label")
-    now_end = _model_cell(grid, box_left + 12, y + 1, harness, current, shown, effort_keys, 40, limit=right)
+    clear_word = ui_text("fleet.models.clear_preview" if clearing else "fleet.models.clear")
+    clear_width = cell_width(clear_word)
+    clear_x = min(box_left + 42, right - clear_width - 1)
+    clear_visible = can_clear and current is not None and clear_x >= box_left + 17
+    now_end = _model_cell(grid, box_left + 12, y + 1, harness, current, shown, effort_keys, 40,
+                          limit=clear_x - 2 if clear_visible else right)
+    if clear_visible:
+        grid.put(clear_x, y + 1, clear_word, "dim" if clearing else "chip_on", limit=right)
+        if not clearing:
+            grid.add_hit(y + 1, clear_x, clear_x + clear_width, ("ui", "model", "off"))
     catalog = _dict(_dict(data.get("catalog_sources")).get(harness))
     missing_current = (current_model and catalog.get("state") in ("available", "empty")
                        and not any(_same_model(item, current_model) for item in harness_choices))
@@ -973,7 +993,7 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
         grid.put(now_end + 2, y + 1, "→", "line", limit=right)
         _model_cell(grid, now_end + 5, y + 1, harness,
                     (box["cell"]["since"]["from"], box["back_effort"]), shown, effort_keys, 40, limit=right)
-    if changed:
+    if changed and not clearing:
         grid.put(box_left + 56, y + 1, "→", "line", limit=right)
         _model_cell(grid, box_left + 59, y + 1, harness, (model_choice, effort_choice), shown, effort_keys, 40,
                     limit=right)
@@ -1004,7 +1024,7 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
     command_end = command_x + cell_width(command)
     dry_x = min(command_end + 3, right - 25)
     button_y = command_y
-    if draft and dry_x < command_end + 3:
+    if (draft or clearing) and dry_x < command_end + 3:
         # A follow draft has the full row when its buttons move above it.
         dry_x, button_y = command_x, command_y - 1
     command_limit = dry_x - 2 if (changed or draft) and button_y == command_y else right
@@ -1013,6 +1033,9 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
     if draft:
         actions = (("models.apply", harness, "follow", box["cell"]["target"], draft, True),
                    ("models.apply", harness, "follow", box["cell"]["target"], draft, False))
+    elif clearing:
+        actions = (("models.apply", harness, "profile-off", profile, "off", True),
+                   ("models.apply", harness, "profile-off", profile, "off", False))
     else:
         actions = (("models.apply", harness, "profile", profile, model_choice, effort_choice, True),
                    ("models.apply", harness, "profile", profile, model_choice, effort_choice, False))

@@ -218,6 +218,11 @@ def _candidate(adapter: str, values: dict[str, str], target: dict[str, str],
             changed[f"CFG_TIER_{tier}_{suffix}"] = budget
     else:
         profile = target["profile"]
+        key = f"CFG_MODEL_PROFILE_{_key_name(profile)}"
+        if model == model_profile.PROFILE_OFF and budget is None:
+            if adapter != "opencode" or profile not in model_profile.OPENCODE_CLEARABLE_PROFILES:
+                raise ModelSettingsUsageError("off is available for OpenCode top, deep and balanced-deep profiles")
+            return dict(values), {key: model_profile.PROFILE_OFF}
         profile_values = values
         if profile == "balanced" and "CFG_MODEL_PROFILE_BALANCED" not in values:
             profile_values = model_config._derive_balanced_values(adapter, values)
@@ -225,6 +230,8 @@ def _candidate(adapter: str, values: dict[str, str], target: dict[str, str],
             try:
                 fallback = model_profile.resolve_profile_values(
                     adapter, values, "top" if adapter == "opencode" else "deep")
+            except model_profile.ProfileNotSet:
+                fallback = {"budget": "runtime-default"}
             except ValueError as exc:
                 raise ModelSettingsError(f"cannot resolve fallback for top declaration: {exc}") from exc
             selected_budget = budget if budget is not None else fallback["budget"]
@@ -232,10 +239,12 @@ def _candidate(adapter: str, values: dict[str, str], target: dict[str, str],
             return dict(values), changed
         try:
             current = model_profile.resolve_profile_values(adapter, profile_values, profile)
+        except model_profile.ProfileNotSet:
+            current = {"budget": "runtime-default"}
         except ValueError as exc:
             raise ModelSettingsError(f"cannot resolve current {profile} profile: {exc}") from exc
         selected_budget = budget if budget is not None else current["budget"]
-        changed[f"CFG_MODEL_PROFILE_{_key_name(profile)}"] = f"model/{model}:{_profile_budget(adapter, selected_budget)}"
+        changed[key] = f"model/{model}:{_profile_budget(adapter, selected_budget)}"
     return dict(values), changed
 
 
@@ -299,6 +308,8 @@ def _check_candidate(adapter: str, candidate: bytes, source_root) -> dict[str, s
     for declared_profile in declared_profiles:
         try:
             model_profile.resolve_profile_values(adapter, parsed, declared_profile)
+        except model_profile.ProfileNotSet:
+            continue
         except ValueError as exc:
             raise ModelSettingsError(
                 f"candidate profile {declared_profile} is invalid: {exc}") from exc
@@ -319,6 +330,26 @@ def _commit(path: Path, raw: bytes, mode: int, missing: bool, candidate: bytes):
                              allow_leaf_symlink=False, expected=current)
     safe_fs.atomic_write_bytes(auth, candidate, mode, expected=current, create_parents=True)
     return backup
+
+
+def _refresh_opencode_agents(result, runtime_path):
+    """Refresh an installed OpenCode projection after releasing the model-table lock."""
+    import runtime_activation
+
+    for scope in ("global", "project"):
+        if runtime_activation.paths.runtime_home("opencode", scope) != runtime_path:
+            continue
+        if not runtime_activation._state_path("opencode", scope).is_file():
+            continue
+        try:
+            runtime_activation.refresh("opencode", scope)
+        except (OSError, ValueError, runtime_activation.ActivationError) as exc:
+            raise ModelSettingsError(
+                f"models.conf was saved at {result['config_path']}, but OpenCode agent refresh failed: {exc}"
+            ) from exc
+        result["lines"].append("OpenCode native agent definitions refreshed")
+        break
+    return result
 
 
 def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | Path | None = None,
@@ -385,6 +416,8 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
         target = ({"kind": "scalar", "name": "context-window",
                    "key": model_config.CONTEXT_WINDOW_KEY} if context_target else
                   _resolve_target(adapter, target_name, values, source_root=source_root))
+        if requested == model_profile.PROFILE_OFF and target["kind"] != "profile":
+            raise ModelSettingsUsageError("off requires an OpenCode model profile")
         _, changed = _candidate(adapter, values, target, model, explicit_budget)
     candidate = _edit_bytes(raw, changed)
     parsed = _check_candidate(adapter, candidate, source_root)
@@ -393,11 +426,20 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
             model_config.resolve_context_window(parsed)
         except model_config.ModelConfigError as exc:
             raise ModelSettingsError(f"candidate context window is invalid: {exc}") from exc
-    elif target["kind"] == "profile" or agent_target:
-        grade = requested if agent_target else target["profile"]
-        resolved_values = model_config._derive_balanced_values(adapter, parsed) if grade == "balanced" else parsed
+    elif agent_target:
+        resolved_values = model_config._derive_balanced_values(adapter, parsed) if requested == "balanced" else parsed
         try:
-            model_profile.resolve_profile_values(adapter, resolved_values, grade)
+            model_profile.resolve_profile_values(adapter, resolved_values, requested)
+        except ValueError as exc:
+            raise ModelSettingsError(f"candidate profile is invalid: {exc}") from exc
+    elif target["kind"] == "profile":
+        new_profile_values = parsed
+        if target["profile"] == "balanced":
+            new_profile_values = model_config._derive_balanced_values(adapter, parsed)
+        try:
+            new_profile = model_profile.resolve_profile_values(adapter, new_profile_values, target["profile"])
+        except model_profile.ProfileNotSet:
+            new_profile = {"model": None, "budget": None}
         except ValueError as exc:
             raise ModelSettingsError(f"candidate profile is invalid: {exc}") from exc
     else:
@@ -423,22 +465,27 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
         old_profile_values = values
         if target.get("profile") == "balanced" and "CFG_MODEL_PROFILE_BALANCED" not in values:
             old_profile_values = model_config._derive_balanced_values(adapter, values)
-        old_profile = (None if target.get("profile") == "top" and "CFG_MODEL_PROFILE_TOP" not in values else
-                       model_profile.resolve_profile_values(adapter, old_profile_values, target["profile"])
-                       if "profile" in target else None)
+        old_profile = None
+        if "profile" in target and (target["profile"] != "top" or "CFG_MODEL_PROFILE_TOP" in values):
+            try:
+                old_profile = model_profile.resolve_profile_values(adapter, old_profile_values, target["profile"])
+            except model_profile.ProfileNotSet:
+                pass
         old_model = (values.get(f"CFG_TIER_{target['tier']}_MODEL") if "tier" in target else
                      old_profile["model"] if old_profile else None)
         old_budget = (values.get(f"CFG_TIER_{target['tier']}_{'VARIANT' if adapter == 'opencode' else 'EFFORT'}") if "tier" in target else
                       old_profile["budget"] if old_profile else None)
-        new_values = parsed
-        new_model = (new_values.get(f"CFG_TIER_{target['tier']}_MODEL") if "tier" in target else
-                     model_profile.resolve_profile_values(adapter, new_values, target["profile"])["model"])
-        new_budget = (new_values.get(f"CFG_TIER_{target['tier']}_{'VARIANT' if adapter == 'opencode' else 'EFFORT'}") if "tier" in target else
-                      model_profile.resolve_profile_values(adapter, new_values, target["profile"])["budget"])
+        new_model = parsed.get(f"CFG_TIER_{target['tier']}_MODEL") if "tier" in target else new_profile["model"]
+        new_budget = (parsed.get(f"CFG_TIER_{target['tier']}_{'VARIANT' if adapter == 'opencode' else 'EFFORT'}")
+                      if "tier" in target else new_profile["budget"])
         unchanged = old_model == new_model and (explicit_budget is None or old_budget == new_budget)
-        _check_saved_variant(adapter, new_model, new_budget, explicit_budget, variant_observation)
-    display_old = (old_grade or "(not set)") if agent_target else old_model
-    display_new = requested if agent_target else new_model
+        if requested == model_profile.PROFILE_OFF:
+            unchanged = all(values.get(key) == value for key, value in changed.items())
+        else:
+            _check_saved_variant(adapter, new_model, new_budget, explicit_budget, variant_observation)
+    refresh_agents = adapter == "opencode" and target["kind"] != "scalar" and not dry_run
+    display_old = (old_grade or "(not set)") if agent_target else old_model or "(not set)"
+    display_new = requested if agent_target else new_model or "(not set)"
     if unchanged:
         projected = None
         if target["kind"] == "scalar" and not dry_run and adapter in {"claude", "codex"}:
@@ -459,7 +506,7 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
                 raise ModelSettingsError(
                     f"models.conf is unchanged at {path}; native context projection failed: {exc}") from exc
         unchanged_value = f"{display_old} -> {display_new}" if agent_target else f"-> {display_new}"
-        return {"operation": "model-set", "status": "unchanged", "exit": 0,
+        result = {"operation": "model-set", "status": "unchanged", "exit": 0,
                 "runtime": adapter, "config_path": str(path), "target": target,
                 "requested_model": requested, "old_model": old_model, "new_model": new_model,
                 "old_budget": old_budget, "new_budget": new_budget, "changed_keys": [],
@@ -469,13 +516,14 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
                           if target["kind"] == "scalar" else
                           [f"model set: unchanged {adapter} {target['name']} {unchanged_value}"]),
                 **target_fields}
+        return _refresh_opencode_agents(result, runtime_path) if refresh_agents and not _locked else result
     if dry_run:
         if agent_target:
             preview = f"{GENERAL_PURPOSE} {display_old} -> {display_new}"
         elif context_target:
             preview = f"context-window -> {new_context_window} tokens"
         else:
-            preview = f"{target['name']} -> {new_model}"
+            preview = f"{target['name']} -> {display_new}"
         return {"operation": "model-set", "status": "planned", "exit": 0,
                 "runtime": adapter, "config_path": str(path), "target": target,
                 "requested_model": requested, "old_model": old_model, "new_model": new_model,
@@ -488,9 +536,10 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
         # Concurrent cooperating edits therefore compose instead of losing keys.
         path.parent.mkdir(parents=True, exist_ok=True)
         with safe_fs.TargetLock(path):
-            return set_model(adapter, target_name, requested, runtime=runtime_path,
-                             source_root=source_root, dry_run=False,
-                             variant_observation=variant_observation, _locked=True)
+            result = set_model(adapter, target_name, requested, runtime=runtime_path,
+                               source_root=source_root, dry_run=False,
+                               variant_observation=variant_observation, _locked=True)
+        return _refresh_opencode_agents(result, runtime_path) if refresh_agents else result
     backup = _commit(path, raw, mode, missing, candidate)
     projection_lines = []
     if target["kind"] == "scalar" and adapter in {"claude", "codex"}:

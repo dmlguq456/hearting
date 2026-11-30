@@ -68,6 +68,54 @@ class ModelSettingsCliTest(unittest.TestCase):
                                 env=dict(os.environ), text=True, capture_output=True, timeout=10)
         return result.returncode, result.stdout + result.stderr
 
+    def test_opencode_profile_off_excludes_dispatch_and_reenables_the_profile(self):
+        from dispatch_capacity_evidence import model_hold
+
+        runtime = self.user_path("opencode").parent.parent
+        cleared = settings.set_model("opencode", "profile/balanced-deep", "off",
+                                     runtime=runtime, dry_run=True)
+        self.assertEqual(cleared["status"], "planned")
+        self.assertIsNone(cleared["new_model"])
+        self.assertFalse(self.user_path("opencode").exists())
+
+        settings.set_model("opencode", "profile/balanced-deep", "off", runtime=runtime)
+        values = model_config.parse_config(self.user_path("opencode"))
+        self.assertEqual(values["CFG_MODEL_PROFILE_BALANCED_DEEP"], "off")
+        self.assertNotEqual(values["CFG_MODEL_PROFILE_DEEP"], "off")
+        with self.assertRaisesRegex(model_profile.ProfileNotSet, "balanced-deep"):
+            model_profile.resolve_profile_values("opencode", values, "balanced-deep")
+        with mock.patch("opencode_runtime.automatic_candidates") as candidates:
+            self.assertEqual(model_hold("opencode", "balanced-deep", env=self.env),
+                             "limited(profile-not-set)")
+            candidates.assert_not_called()
+
+        before = self.user_path("opencode").read_bytes()
+        with self.assertRaises(settings.ModelSettingsUsageError):
+            settings.set_model("opencode", "profile/light", "off", runtime=runtime)
+        self.assertEqual(self.user_path("opencode").read_bytes(), before)
+
+        restored = settings.set_model("opencode", "profile/balanced-deep",
+                                      "example/next@high", runtime=runtime)
+        self.assertEqual(restored["new_model"], "example/next")
+        self.assertEqual(model_profile.resolve_runtime_profile(
+            "opencode", "balanced-deep", runtime=runtime)[0]["model"], "example/next")
+
+    def test_opencode_model_edit_refreshes_installed_native_agents(self):
+        import runtime_activation
+
+        runtime = self.user_path("opencode").parent.parent
+        runtime_activation.activate("opencode", "linked", str(ROOT))
+        agent = runtime / "agents/general-purpose.md"
+        deep = runtime / "agents/deep.md"
+        self.assertTrue(agent.is_file())
+        self.assertTrue(deep.is_file())
+
+        settings.set_model("opencode", "profile/balanced", "example/next@high", runtime=runtime)
+        self.assertIn("model: example/next", agent.read_text())
+        settings.set_model("opencode", "profile/deep", "off", runtime=runtime)
+        self.assertFalse(deep.exists())
+        self.assertEqual(runtime_activation.status("opencode")["freshness"], "fresh")
+
     def test_general_purpose_changes_only_the_native_agent_profile(self):
         key = "CFG_NATIVE_AGENT_CATALOG"
         for adapter in model_config.ADAPTERS:
