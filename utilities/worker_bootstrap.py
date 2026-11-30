@@ -1391,7 +1391,7 @@ def continuation_followup_text(fields):
     return (result + "\nBefore editing, use the optional review dialogue only for a concrete "
             "counterexample, incompatible requirements, or the same failure condition repeated "
             "from the preceding independent review. Otherwise apply the correction directly. "
-            "If eligible, group the related blockers in a JSON brief with an issues list. Each "
+            "Group related blockers from one original review report in the JSON brief's issues list. Each "
             "item names attempt, finding (verbatim location and failure from the blocking section), "
             "basis (counterexample, incompatible-requirements, or repeated-condition), and evidence "
             "(the concrete disagreement or shared reproduction). For repeated-condition also give "

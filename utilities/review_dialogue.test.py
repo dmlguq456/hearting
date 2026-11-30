@@ -23,6 +23,8 @@ import review_dialogue as dialogue
 from unit_continue import SessionPlan, is_review_reply, review_reply_prompt
 
 BLOCKER = "**x:1** — concurrent replay writes a second result after restore."
+PEER_BLOCKER = "**x:2** — cancellation drops the restore lock."
+PEER_FOLLOWUP = "**x:3** — retry reopens the cancelled result."
 SUGGESTION = "**x:1** — rename this variable for readability."
 
 
@@ -52,6 +54,8 @@ if '--help' in sys.argv:""")
         body = body.replace("with trace.open('a') as handle:", """prompt=sys.stdin.read()
 with trace.open('a') as handle:""")
         body = body.replace("'node':node}", "'node':node,'prompt':prompt}")
+        body = body.replace("node['id']==os.environ.get('FIXTURE_FAIL_NODE')",
+                            "node['id'] in os.environ.get('FIXTURE_FAIL_NODE', '').split(',')")
         body = body.replace("out.parent.mkdir(parents=True,exist_ok=True)", """
 import re
 reopened=re.search(r"Write this run's result to (.+?) instead, beside it", prompt)
@@ -70,7 +74,8 @@ if node['id']=='unit':
                    if 'original maker' in prompt else
                    'Remaining counterexample: cancellation before restore. Closure criteria: one result.\\n')
 elif verdict=='FAIL':
-    out.write_text('## 🔴 Must-fix issues\\n\\n' + {BLOCKER!r} + '\\n\\n## 🟡 Suggestions\\n' + {SUGGESTION!r} + '\\n')
+    findings = [{BLOCKER!r}] if node['id']=='impl-review' else [{PEER_BLOCKER!r}, {PEER_FOLLOWUP!r}]
+    out.write_text('## 🔴 Must-fix issues\\n\\n' + '\\n'.join(findings) + '\\n\\n## 🟡 Suggestions\\n' + {SUGGESTION!r} + '\\n')
 else:
     out.write_text(f'Fixture result: {{verdict}}.\\n')
 """)
@@ -83,7 +88,8 @@ else:
                       "--parent-attempt-id", self.owner, "--timeout", "20", "--interval", "0.1",
                       "--recover-receiptless", "--attempt-id", self.maker])
         self.assertEqual(self.marker("execute")["attempt_id"], self.maker)
-        self.env["FIXTURE_FAIL_NODE"] = "impl-review"
+        self.env["FIXTURE_FAIL_NODE"] = ",".join(node["id"] for node in self.route["nodes"]
+            if node["id"] == "impl-review" or node.get("parallel_anchor") == "impl-review")
         self.request_path = self.base / "dialogue.json"
 
     def exchange(self, brief, *, timeout="95"):
@@ -91,16 +97,38 @@ else:
         out = self.run_cmd([sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"),
                             "--route", str(self.path), "--node", "impl-review", "--jobs", str(self.jobs),
                             "--start", "--review-dialogue", str(self.request_path), "--foreground-timeout", timeout])
-        result = json.loads(out.stdout.splitlines()[-1])["review_dialogue"]
+        receipt = json.loads(out.stdout.splitlines()[-1])
+        self.assertEqual(receipt["next"], "Continue the existing correction.")
+        result = receipt["review_dialogue"]
         return result, json.loads(Path(result["report"]).read_text()) if "report" in result else None
 
-    def test_public_group_first_report_dialogue_and_next_correction(self):
+    def blocking_group(self):
         first = self.launch()
         self.assertEqual(first["newly_started"], 2, first)
         self.settle(first)
-        fail = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
-        peer = next(leg for leg in first["legs"] if leg != fail)
-        aid = fail["attempt_id"]
+        primary = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
+        peer = next(leg for leg in first["legs"] if leg != primary)
+        for leg in (primary, peer):
+            row = exact_attempt_row(self.jobs, leg["attempt_id"])
+            self.assertEqual(row.metadata["note"], "completed-review-blocking")
+        return first, primary, peer
+
+    @staticmethod
+    def issue(leg, finding):
+        return {"attempt": leg["attempt_id"], "basis": "counterexample", "finding": finding,
+                "evidence": "Two concurrent retries on source x produce one result locally."}
+
+    def test_first_reviewer_can_answer_with_another_blocking_reviewer(self):
+        _, primary, _ = self.blocking_group()
+        result, report = self.exchange({"issues": [self.issue(primary, BLOCKER)]})
+        self.assertEqual(result["state"], "answered", (result, report))
+        self.assertEqual(report["participants"]["reviewer"], primary["attempt_id"])
+        answer = exact_attempt_row(self.jobs, report["answers"]["reviewer"]["attempt"])
+        self.assertEqual(answer.metadata["continues_attempt_id"], primary["attempt_id"])
+
+    def test_mixed_reviews_skip_and_second_reviewer_can_answer_before_correction(self):
+        first, primary, peer = self.blocking_group()
+        aid = peer["attempt_id"]
         exact = exact_attempt_row(self.jobs, aid)
         self.assertIn("review_artifact_sha256", exact.metadata)
         worker_inputs = [json.loads(line) for line in self.trace.read_text().splitlines()]
@@ -108,14 +136,20 @@ else:
         self.assertNotIn("Post-verdict review dialogue", first_prompt)
         self.assertNotIn("Cancellation before restore", first_prompt)
 
-        brief = {"issues": [{"attempt": aid, "basis": "counterexample", "finding": BLOCKER,
-                             "evidence": "Two concurrent retries on source x produce one result locally at x:1."}]}
+        brief = {"issues": [self.issue(peer, PEER_BLOCKER), self.issue(peer, PEER_FOLLOWUP)]}
+        mixed = {"issues": [self.issue(primary, BLOCKER), brief["issues"][0]]}
+        before_registry = self.jobs.read_bytes()
+        before_trace = self.trace.read_bytes()
+        self.assertEqual(self.exchange(mixed), ({"state": "skipped", "reason": "dialogue-reviewer-ambiguous"}, None))
+        self.assertEqual(self.jobs.read_bytes(), before_registry)
+        self.assertEqual(self.trace.read_bytes(), before_trace)
+        self.assertFalse((self.output / dialogue.DIRECTORY).exists())
         irrelevant = {"issues": [dict(brief["issues"][0], finding=SUGGESTION)]}
         self.assertEqual(self.exchange(irrelevant)[0]["state"], "skipped")
-        forged = {"issues": [dict(brief["issues"][0], attempt=peer["attempt_id"])]}
+        forged = {"issues": [dict(brief["issues"][0], attempt=primary["attempt_id"])]}
         self.assertEqual(self.exchange(forged)[0]["state"], "skipped")
         before = self.historical_bytes()
-        original_report = self.output / next(n for n in self.route["nodes"] if n["id"] == "impl-review")["outputs"][0]
+        original_report = self.output / next(n for n in self.route["nodes"] if n["id"] == peer["node"])["outputs"][0]
         report_bytes = original_report.read_bytes()
         original_report.write_bytes(report_bytes + b"late replacement\n")
         self.assertEqual(self.exchange(brief)[0]["state"], "skipped")
@@ -124,7 +158,8 @@ else:
         result, report = self.exchange(brief)
         self.assertEqual(result["state"], "answered", (result, report))
         self.assertEqual(report["participants"], {"maker": self.maker, "reviewer": aid})
-        self.assertEqual(report["reviews"][0]["attempt"], aid)
+        self.assertEqual([item["attempt"] for item in report["reviews"]], [aid])
+        self.assertEqual([item["finding"] for item in report["findings"]], [PEER_BLOCKER, PEER_FOLLOWUP])
         self.assertEqual(report["reviews"][0]["sha256"], exact.metadata["review_artifact_sha256"])
         self.assertEqual(report["reviews"][0]["subject"], exact.metadata["review_subject_digest"])
         self.assertLessEqual(report["deadline"] - report["opened_at"], dialogue.SECONDS)
@@ -134,6 +169,11 @@ else:
             row = exact_attempt_row(self.jobs, answer["attempt"])
             self.assertEqual(row.metadata["continues_attempt_id"], report["participants"][role])
             self.assertEqual(row.metadata["worker_type"], "support")
+        answer_id = report["answers"]["reviewer"]["attempt"]
+        reply_inputs = [json.loads(line) for line in self.trace.read_text().splitlines()]
+        reply_prompt = next(item["prompt"] for item in reply_inputs if item["attempt"] == answer_id)
+        self.assertIn(PEER_BLOCKER, reply_prompt)
+        self.assertNotIn(BLOCKER, reply_prompt)
         self.assertEqual(original_report.read_bytes(), report_bytes)
         original = exact_attempt_row(self.jobs, aid)
         self.assertEqual(original.raw, exact.raw)
@@ -158,12 +198,14 @@ else:
             command += ["--attempt-id", leg["attempt_id"]]
         self.run_cmd(command)
         self.assertEqual(original_report.read_bytes(), report_bytes)
-        self.assertNotEqual(self.marker("impl-review")["evidence"]["path"], str(original_report))
-        self.assertEqual(self.marker("impl-review")["review_independence"], "independent")
-        self.assertEqual(self.marker("impl-review")["round_census"]["verdict_rounds"], 1)
+        self.assertNotEqual(self.marker(peer["node"])["evidence"]["path"], str(original_report))
+        for leg in (primary, peer):
+            marker = self.marker(leg["node"])
+            self.assertEqual(marker["review_independence"], "independent")
+            self.assertEqual(marker["round_census"]["verdict_rounds"], 1)
         revised = [json.loads(line) for line in self.trace.read_text().splitlines()]
         revised_prompt = next(item["prompt"] for item in reversed(revised)
-                              if item["node"]["id"] == "impl-review")
+                              if item["node"]["id"] == peer["node"])
         self.assertNotIn("Post-verdict review dialogue", revised_prompt)
         self.assertNotIn("one result.", revised_prompt)
 
@@ -249,7 +291,7 @@ class AdvisoryBoundaryTest(unittest.TestCase):
             root = Path(name)
             route["artifact_root"] = str(root)
             brief = root / "brief.json"
-            brief.write_text("{}")
+            brief.write_text(json.dumps({"issues": [{"attempt": "reviewed"}]}))
             args = SimpleNamespace(action="start", jobs=root / "jobs.log", route=root / "route.json",
                                    parent_attempt_id="owner", review_dialogue=brief, foreground_timeout=480)
             env = {"AGENT_ARTIFACT_OUTPUT_DIR": str(root), "AGENT_ARTIFACT_CYCLE_ID": "cycle"}

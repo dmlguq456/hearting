@@ -156,9 +156,10 @@ A same start on unchanged bound blocking review input returns the original FAIL 
 For a settled independent implementation review, the correction guidance can
 offer an optional dialogue on the exact source it blocked. Use it when the
 maker can cite a concrete counterexample or incompatible requirements, or when
-the same failure condition recurs from the preceding independent review. Batch
-the disputed blockers. The maker gives one reproduction and correction scope,
-then the reviewer gives one remaining counterexample and closure criterion.
+the same failure condition recurs from the preceding independent review. Group
+related blockers from one original review report. The maker gives one
+reproduction and correction scope, then that report's reviewer gives one
+remaining counterexample and closure criterion.
 Both replies share up to eight minutes. Keep the original verdict and sources
 referenced in the separate dialogue report. Continue the ordinary correction
 with the evidence available when a reply is missing, time runs out, or the

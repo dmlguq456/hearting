@@ -158,13 +158,13 @@ def _current_owner(route, route_file, jobs, owner):
     return row
 
 
-def _maker(route, node, jobs, review_rows):
+def _maker(route, node, jobs, reviewer):
     from route_form import one_shot_review_node_ids
 
+    parent = reviewer.metadata.get("parent_attempt_id")
     if node["id"] in one_shot_review_node_ids(route):
-        makers = {row.metadata.get("parent_attempt_id") for row in review_rows}
-        if len(makers) == 1 and None not in makers:
-            maker = exact_attempt_row(jobs, makers.pop())
+        if parent is not None:
+            maker = exact_attempt_row(jobs, parent)
             if (maker.metadata.get("worker_type") == "owner"
                     and maker.raw.split("\t")[3] == route["cwd"]
                     and maker.metadata.get("dispatch_depth") == "1"):
@@ -185,11 +185,10 @@ def _maker(route, node, jobs, review_rows):
                     and completion_marker_is_current(route, producer, marker_path, marker, jobs=jobs)):
                 maker = exact_attempt_row(jobs, marker["attempt_id"])
                 completed = datetime.fromisoformat(marker["completed_at"])
-                review_started = min(datetime.fromisoformat(row.raw.split("\t")[0]) for row in review_rows)
+                review_started = datetime.fromisoformat(reviewer.raw.split("\t")[0])
                 if (completed <= review_started
                         and maker.metadata.get("route_node") == producer["id"]
-                        and maker.metadata.get("parent_attempt_id") in
-                        {row.metadata.get("parent_attempt_id") for row in review_rows}
+                        and maker.metadata.get("parent_attempt_id") == parent
                         and committed_outcome(maker.status, maker.metadata) == "succeeded"
                         and maker.raw.split("\t")[3] == route["cwd"]):
                     return maker, marker["evidence"]
@@ -202,20 +201,33 @@ def _text(value, limit=2400):
     return value.strip()
 
 
-def _collect(route, node, jobs, request, owner, previous_report=None):
-    from worker_bootstrap import _lineage_rows
-
+def _brief_attempt(request):
+    """Identify the one review named by a brief before reserving a dialogue."""
     if not isinstance(request, dict):
         raise Unavailable("dialogue-brief-invalid")
     issues = request.get("issues")
     if not isinstance(issues, list) or not issues:
         raise Unavailable("dialogue-needs-specific-evidence")
+    attempt = None
+    for issue in issues:
+        if not isinstance(issue, dict):
+            raise Unavailable("dialogue-brief-invalid")
+        named = _text(issue.get("attempt"), 128)
+        if attempt is not None and attempt != named:
+            raise Unavailable("dialogue-reviewer-ambiguous")
+        attempt = named
+    return attempt
+
+
+def _collect(route, node, jobs, request, owner, previous_report=None):
+    from worker_bootstrap import _lineage_rows
+
+    attempt = _brief_attempt(request)
     lineage = {item["route_id"]: item for item in verified_route_lineage(route, observe=True)}
     lines = jobs.read_text(encoding="utf-8").splitlines()
     rows = _lineage_rows(route, jobs)
-    group = _group(route, node)
-    current, past = {}, {}
-    for member in group:
+    reviewed_node, previous = None, None
+    for member in _group(route, node):
         relevant = rows.get(member["id"], [])
         if any(status in OPEN_STATES for status, _ in relevant):
             raise Unavailable("independent-review-group-still-running")
@@ -224,28 +236,24 @@ def _collect(route, node, jobs, request, owner, previous_report=None):
         if not verdicts:
             raise Unavailable("independent-review-group-not-settled")
         latest = verdicts[-1]
-        if (latest.get("route_id") == route["route_id"]
+        if (latest.get("attempt_id") == attempt and latest.get("route_id") == route["route_id"]
                 and review_round_cap.open_blocking_verdict(relevant, "review")):
-            aid = latest["attempt_id"]
-            current[aid] = member
+            reviewed_node = member
             if len(verdicts) > 1 and verdicts[-2].get("note") == review_round_cap.REVIEW_BLOCKING_NOTE:
-                past[aid] = verdicts[-2]
-    selected, originals, prior, checked = [], {}, {}, {}
-    for issue in issues:
-        if not isinstance(issue, dict):
-            raise Unavailable("dialogue-brief-invalid")
-        attempt, basis = _text(issue.get("attempt"), 128), _text(issue.get("basis"), 64)
-        if attempt not in current or basis not in BASES:
+                previous = verdicts[-2]
+    if reviewed_node is None:
+        raise Unavailable("dialogue-requires-current-blocking-finding")
+    reviewer, ref, report = _verdict(jobs, route, reviewed_node, attempt, lines, current=True)
+    selected, prior = [], {}
+    for issue in request["issues"]:
+        basis = _text(issue.get("basis"), 64)
+        if basis not in BASES:
             raise Unavailable("dialogue-requires-current-blocking-finding")
-        if attempt not in checked:
-            checked[attempt] = _verdict(jobs, route, current[attempt], attempt, lines, current=True)
-        row, ref, report = checked[attempt]
         quote, evidence = _text(issue.get("finding")), _text(issue.get("evidence"))
         if not _blocking_quote(quote, report):
             raise Unavailable("finding-is-not-in-original-blocking-section")
-        item = {"attempt": row.attempt_id, "finding": quote, "basis": basis, "evidence": evidence}
+        item = {"attempt": reviewer.attempt_id, "finding": quote, "basis": basis, "evidence": evidence}
         if basis == "repeated-condition":
-            previous = past.get(attempt)
             old_generation = lineage.get((previous or {}).get("route_id"))
             if old_generation is None:
                 raise Unavailable("preceding-independent-blocking-review-unavailable")
@@ -256,15 +264,9 @@ def _collect(route, node, jobs, request, owner, previous_report=None):
                 raise Unavailable("preceding-finding-is-not-blocking")
             prior[old_ref["attempt"]] = old_ref
             item.update(previous_attempt=old_ref["attempt"], previous_finding=old_quote)
-        originals[attempt] = ref
         if item not in selected:
             selected.append(item)
-    if len({(ref["subject"], ref["epoch"]) for ref in originals.values()}) != 1:
-        raise Unavailable("different-reviewed-versions")
-    reviewers = [checked[aid][0] for aid in current if aid in checked]
-    reviewer = reviewers[0]
-    checked_node = next(n for n in group if n["id"] == reviewer.metadata["route_node"])
-    maker, maker_evidence = _maker(route, checked_node, jobs, reviewers)
+    maker, maker_evidence = _maker(route, reviewed_node, jobs, reviewer)
     if maker.attempt_id == reviewer.attempt_id:
         raise Unavailable("dialogue-parties-overlap")
     direct = request.get("maker")
@@ -277,7 +279,7 @@ def _collect(route, node, jobs, request, owner, previous_report=None):
                   "correction_scope": _text(direct.get("correction_scope"))}
     elif direct is not None:
         raise Unavailable("reply-must-come-from-the-made-side")
-    return {"findings": selected, "reviews": list(originals.values()), "prior_reviews": list(prior.values()),
+    return {"findings": selected, "reviews": [ref], "prior_reviews": list(prior.values()),
             "maker": maker, "maker_evidence": maker_evidence, "reviewer": reviewer, "direct": direct}
 
 
@@ -420,6 +422,7 @@ def run(args, route, node):
     path = _path(output, anchor(node))
     artifact_producer.require_cycle_output(root, path, route_id=route["route_id"], cycle_id=cycle_id)
     request = _read(args.review_dialogue)
+    _brief_attempt(request)
     request_sha = _sha(json.dumps(request, sort_keys=True, ensure_ascii=False).encode())
     with _lock(path):
         report = _read(path) if path.exists() else None

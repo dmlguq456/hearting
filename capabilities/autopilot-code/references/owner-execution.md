@@ -68,8 +68,9 @@ yield to explicit choices (`compose --profile light` needs no demand JSON).
 When a blocking implementation-review receipt offers a review dialogue, use
 it only with a specific disagreement on the reviewed revision or a failure
 condition repeated from the preceding independent verdict. Send the related
-blockers together. If you made the work, supply your reproduction and proposed
-correction scope in the request. Otherwise the exact producing worker may
+blockers from one original review report together. If you made the work,
+supply your reproduction and proposed correction scope in the request.
+Otherwise the exact producing worker may
 answer. Use the available replies for the ordinary correction, including when
 the dialogue is skipped, incomplete or cancelled.
 
