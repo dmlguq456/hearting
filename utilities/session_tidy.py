@@ -4409,10 +4409,14 @@ def write_session_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: st
 def _hand_caller(args) -> tuple[Optional[tuple[Seat, str, str]], str]:
     """The calling session and the one cwd its seat, card and queue all use.  ``--cwd`` is kept as given;
     without it the session's ledger cwd comes first (a hand call runs in the Bash tool's cwd, which can
-    sit in a scratch folder) when that folder still exists, else the process cwd, as before."""
+    sit in a scratch folder). A blank cwd can use native metadata. The process cwd is the fallback."""
     cwd = args.cwd or os.getcwd()
     caller = resolve_caller(args.harness, args.session_id, cwd)
-    ledger = "" if caller is None or args.cwd else (session_summary(caller[0]).get(caller[1:]) or {}).get("cwd") or ""
+    row = session_summary(caller[0]).get(caller[1:]) if caller and not args.cwd else None
+    ledger = (row or {}).get("cwd") or ""
+    if row and not ledger and session_identity(caller[0]) == caller[1:]:
+        from tidy_transcripts import exact_session_cwd
+        ledger = exact_session_cwd(row["harness"], row["sid"], row["transcript"])
     if ledger and ledger != cwd and os.path.isdir(ledger):
         cwd = ledger
         if caller[0].kind == "project":      # only the project seat's key follows the cwd; harness and id stay
