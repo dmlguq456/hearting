@@ -628,6 +628,10 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
             "id": record["id"], "way": "→" if side == "out" else "←", "glyph": glyph,
             "who": who, "title": title, "status": status, "age": _request_age(now - (record.get("updated") or now)),
             "kind": kind, "state": state, "side": side, "delivery": delivery or "",
+            # 11-30: a sent request that has just brought an answer, a refusal or a withdrawal (the panel folds the long list of
+            # requests and keeps the ones this session must answer, then these, on top).
+            **({"news": True} if side == "out" and state in ("partial", "final", "rejected", "cancelled")
+               and now - (record.get("updated") or 0) < DONE_AFTERGLOW_MIN * 60 else {}),
             **({"status_head": waiting[1]} if waiting and status == waiting[0] else {}),
             "details": details, "body": body_lines[:_REQUEST_BODY_LINES],
             "body_more": len(body_lines) > _REQUEST_BODY_LINES,

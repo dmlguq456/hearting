@@ -1067,46 +1067,47 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const sentRows=sentAt();
     const questionCount=waitCount||(summary?String(summary.count):'');
     const asked=!!(summary||sentRows.length||model.wait||guide);
-    let titles=3,keepGuide=true,keepSent=true,keepAction=true;
+    let titles=3,keepGuide=true,keepSent=true;
     // 11-15 (the person: "빨간 틴트 안에 다시 검은 틴트는 못생겼는데" / "그냥 질문은 글자 자체를 붉은 색으로"): what waits for
     // an answer here reads apart by its letters alone, on no ground of their own. 11-28 (the person: "선지는 미리 보기를
     // 날리고 대기중인 선지는 구분이 좀 되게끔 (앞에 답 대기를 붉은 색으로 쓴다던지해서 답 보냄과 표현 일관성을 맞추되 구분이
     // 되게끔)"): each wait is one row in the sent line's form, `◑ 답 대기 · <its first line>`: the word in the answer
     // wait's red (`accent`), the ` · ` dim, the words in the body color (no weight, never red); its choices are the
-    // popup's alone. Three rows at most; more waiting, the last row ends in the hidden count (`+2`, dim). `↵ answer ·
-    // Ctrl+]` stands in rose at the right under them. Short of rows the extra rows go first (the third, the second),
-    // then the action row; the first row stays to the last. Short of cells the words are cut before the word. Eight
+    // popup's alone. Three rows at most; the hidden count (`↓ 2 more`, `↓2` where that does not fit) stands on the box's
+    // lower border. 11-30 (the person: "그 답 대기에 답하기는 그냥 옆에 뜨게끔 하고 … 두줄로 늘릴건 아닌것 같다. 그렇다고 바운더리에 걸치면 어떤
+    // 질문에 답하는건지 모르니까. 그냥 같은줄 우측에 짧게 붙여놔. 추가 질문 개수 표시는 바운더리에 하고"): the row Enter and `Ctrl+]` answer
+    // (the first of the shown waits that is answered here) ends in the action's first word (`↵ 답하기`, rose), on its own row, no row
+    // of its own for it; no other row repeats it. Short of cells the words are cut before it (`…`), then it goes; the word `◑ 답 대기`
+    // stays. Short of rows the extra rows go first (the third, the second); the first row stays to the last. Eight
     // colors keep the red; mono and NO_COLOR the weight (and the words differ). A wait answered elsewhere and the guide
     // line are never red: what is red is what a press answers now.
     const here=!!summary&&summary.answerable===true;
     const red=part=>({...part,...(styles.g_blocked||{}),role:'accent',dim:false,bold:part.bold===true||model.no_color===true});
     // 11-16 (the person: "G1에서 질문 바운더리만 붉게 하고, 내용은 흰색으로 해"): inside the box the words are in the body color.
     const body=part=>({...part,...(styles.loc_repo||{}),role:'',dim:false,bold:part.bold===true});
-    // `↵ answer · Ctrl+]` at the right; narrow, its first word alone.
-    const actionRow=()=>{
-      const words=t('answer_action','↵ answer · Ctrl+]'),first=words.split(' · ')[0];
-      const shown=measure(words)<=inner?words:first,a=[{...text(shown,'g_blocked'),role:'accent'}];
-      return [pad(inner-size(a)),...a];
-    };
+    // `↵ 답하기` (the action's first word: `↵ answer · Ctrl+]` is the popup's and the keys' own).
+    const answerWord=()=>({...text(t('answer_action','↵ answer · Ctrl+]').split(' · ')[0],'g_blocked'),role:'accent'});
+    const ANSWER_TEXT_MIN=6;
     // 11-15 (the person: "대기 중인건 점멸을 시키자" / "질문만"): the red of what waits for the answer blinks: the word
     // of a question answered here (11-16: inside the box the box carries the blink, the letters stand still), and for
     // one answered elsewhere the guide line's count (in the wait's red). The sent answers' lines never blink.
     // (One not answered here: its `◑` alone in the red, blinking, its word dim, as before.)
-    const waitRow=(w,more)=>{
+    // `asking`: this is the row Enter answers; the action ends it where the words keep six cells beside it (or whole).
+    const waitRow=(w,asking)=>{
       const word=red(text('◑ '+w.word,'g_blocked')),mark=blinking(red(text('◑','g_blocked')));
       const lead=w.answerable?[boxedQuestions()?word:blinking(word)]:[mark,text(' '+w.word,'dim')];
-      const count=more?[text('+'+more,'dim')]:[],joint=[text(' · ','dim')],room=inner-size(lead)-size(joint)-(count.length?size(count)+1:0);
+      const joint=[text(' · ','dim')],all=P(w.line).map(part=>body({...part,text:clean(part.text)})),act=asking?[answerWord()]:[];
+      const room=inner-size(lead)-size(joint),beside=room-size(act)-1;
+      const tail=act.length&&(beside>=ANSWER_TEXT_MIN||size(all)<=beside)?(boxedQuestions()?act:act.map(blinking)):[];
       // (Not a letter of the words left: the word alone.)
-      const words=cut(P(w.line).map(part=>body({...part,text:clean(part.text)})),Math.max(0,room)),some=words.some(part=>part.text!=='…'&&clean(part.text).trim());
-      const row=some?[...lead,...joint,...words]:cut(lead,inner-(count.length&&size(lead)+size(count)+1<=inner?size(count)+1:0));
-      return count.length&&size(row)+size(count)+1<=inner?[...row,pad(inner-size(row)-size(count)),...count]:row;
+      const words=cut(all,Math.max(0,room-(tail.length?size(tail)+1:0))),some=words.some(part=>part.text!=='…'&&clean(part.text).trim());
+      const row=some?[...lead,...joint,...words]:cut(lead,inner);
+      return tail.length&&some?[...row,pad(inner-size(row)-size(tail)),...tail]:row;
     };
+    const hiddenWaits=()=>summary?Math.max(0,(summary.waits||[]).length-Math.min((summary.waits||[]).length,Math.max(1,titles))):0;
     const waitRows=()=>{
-      const waits=summary.waits||[],shown=waits.slice(0,Math.max(1,titles));
-      const out=shown.map((w,i)=>opens(waitRow(w,i===shown.length-1?waits.length-shown.length:0),w.open));
-      // (Folded back to the plain section the action row's rose blinks with the word, as before.)
-      if(keepAction&&here)out.push(boxedQuestions()?actionRow():actionRow().map(blinking));
-      return out;
+      const waits=summary.waits||[],shown=waits.slice(0,Math.max(1,titles)),asking=shown.findIndex(w=>w.answerable);
+      return shown.map((w,i)=>opens(waitRow(w,i===asking),w.open));
     };
     const guideRow=()=>{const m=/^(\d+)(.*)$/su.exec(guide);
       return cut(m?[blinking(red(text(m[1],'g_blocked'))),text(m[2],'dim')]:[text(guide,'dim')],inner);};
@@ -1131,6 +1132,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // Requests this session sent (→) or received (←): lines in the route box after the routes
     // (R27); each opens in place by its own key and reads whole on its own page.
     const requestList=Array.isArray(model.requests)?model.requests.filter(q=>q&&typeof q.id==='string'):[];
+    // 11-30 (the person: "request 기록이 지금 여기서만 봐도 과하게 늘어지고 있어 … 너무 많으면 +로 그냥 접던지"): the request zone shows three
+    // requests at most, in this order: the ones this session has to answer (a received one still open), then the ones that just
+    // brought news (a sent one answered, refused or withdrawn in the last 15 minutes: the backend's `news`), then the rest as the backend
+    // lists them. The others stand in the zone's rule as `+N` (a press on it opens MESSAGES, where all of them read whole).
+    const REQUEST_KEEP=3;
+    const requestOrder=[...requestList.filter(q=>q.kind==='request-in'),...requestList.filter(q=>q.kind!=='request-in'&&q.news===true),
+      ...requestList.filter(q=>q.kind!=='request-in'&&q.news!==true)];
+    const requestShown=requestOrder.slice(0,REQUEST_KEEP),requestHidden=requestOrder.length-requestShown.length;
     // Under the route (`side:false`) a unit a worker called is a row of its own under its caller's, in the same columns: it is a
     // route-shaped row (its title two cells in, its kind, its time) that no count of routes holds. Its cells count in the columns' widths.
     const workersAll=r=>Array.isArray(r.workers_live)?r.workers_live.filter(w=>w&&typeof w==='object').slice(0,8):[];
@@ -1385,6 +1394,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const head=name.length?[L('─ ',key),...name,L(' ',key)]:[];
       return {parts:[L('╭',key),...head,L('─'.repeat(Math.max(0,room-size(head)-size(tail))),key),...tail,L('╮',key)],action};
     };
+    // 11-27 (the eight marks): a hidden count reads `↑ 2 more` / `↓ 22 more`, so it is not read as Git's `↑2 ↓1`
+    // on the REPO row; `boxTop`/`boxBottom` still show it whole or not at all.
+    // (11-27, review of #1905: where `↑ 100 more` does not fit, `↑100` as before.) The QUESTIONS box's hidden waits stand on its lower border in this form too (11-30).
+    const hiddenNote=(arrow,n)=>[text(arrow+' '+n+' more','loc_repo')],hiddenShort=(arrow,n)=>[text(arrow+n,'loc_repo')];
     const boxBottom=(key,note=[],action,short=[])=>{
       const room=Math.max(0,inner-2),shown=note.length&&size(note)+3<=room?note:short;
       const tail=shown.length&&size(shown)+3<=room?[L(' ',key),...shown,L(' ─',key)]:[];
@@ -1736,7 +1749,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
           calledRows:side?null:(calledBottom.get(r)||[]).map(c=>folded(c)),calledCount:flatCalled(r).length,
           ...(tree?{tree,workers,groups,boxed,counted:workers.length?placeRow(r,workers.length):null}:{})});
       }
-      for(const q of requestList){
+      for(const q of requestShown){
         // A request row opens the MESSAGES popup, where the requests read whole (as their MESSAGES rows did).
         // 11-16: beside the native area its rows read as a route's (`requestForms`, the one drawing of them).
         const key='popup:MESSAGES',f=requestForms(q,{text,measure,width:inner,arrow:'zone_request'});
@@ -1842,9 +1855,12 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // the line is the dim line it was. Only the color changes: the same words, cells and rows.
     const zoneHue=model.no_color!==true&&cfg.theme!=='mono'&&(model.colors??256)>=256;
     const zoneLine=(value,zone)=>zoneHue&&styles['zoned_'+zone]?{...text(value,'zoned_'+zone),role:'zone-rule'}:{...text(value,'dim'),role:'messages'};
-    const zoneRow=(zone,key)=>{
+    // 11-30: the request zone's rule ends in the count of the requests folded away (`─ request ───── +9 ─`), where a press opens MESSAGES.
+    const zoneRow=(zone,key,more=0)=>{
       const room=Math.max(0,inner-box),head=[zoneLine('─',zone),{...text(' ','dim'),role:'messages'},{...text(zone,'zone_'+zone),role:'zone'},text(' ')];
-      return boxRow({parts:[...head,zoneLine('─'.repeat(Math.max(0,room-size(head))),zone)]},key);
+      const tail=more>0?[text(' '),text('+'+more,'loc_repo'),text(' '),zoneLine('─',zone)]:[];
+      const end=size(head)+size(tail)+1<=room?tail:[];
+      return boxRow({parts:[...head,zoneLine('─'.repeat(Math.max(0,room-size(head)-size(end))),zone),...end],...(end.length?{action:'popup:MESSAGES'}:{})},key);
     };
     const routeBlockOf=()=>{
       const key=tone.route;
@@ -1859,15 +1875,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const routeStep=routeLimit,routeMax=scrolling?routeRows.length-routeLimit:0;
       const inView=sorted.slice(routeOffset,routeOffset+routeLimit);
       const above=routeOffset,below=routeRows.length-routeOffset-inView.length+unsent;
-      // 11-27 (the eight marks): a hidden count reads `↑ 2 more` / `↓ 22 more`, so it is not read as Git's `↑2 ↓1`
-      // on the REPO row; `boxTop`/`boxBottom` still show it whole or not at all.
-      // (11-27, review of #1905: where `↑ 100 more` does not fit, `↑100` as before.)
-      const hiddenNote=(arrow,n)=>[text(arrow+' '+n+' more','loc_repo')],hiddenShort=(arrow,n)=>[text(arrow+n,'loc_repo')];
       const block=[{...boxTop(routeTitle,key,{action:'popup:ROUTE',note:above?hiddenNote('↑',above):[],short:above?hiddenShort('↑',above):[],
         alt:routeTitleAlt,arrow:true}),groups:['route']}];
       let before=null;
       (routeRows.length?inView:routeChecking).forEach(item=>{
-        if(routeRule()&&item.zone&&(!before||before.zone!==item.zone))block.push(zoneRow(item.zone,key));
+        if(routeRule()&&item.zone&&(!before||before.zone!==item.zone))block.push(zoneRow(item.zone,key,item.zone==='request'?requestHidden:0));
         before=item;
         // A press on any row of a route opens the route popup with it unfolded.
         for(const parts of item.two||item.bnow||item.calledRows&&item.calledRows.length?routeForm(item):[item.parts])block.push(boxRow({parts,action:item.action},key));
@@ -1951,7 +1963,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const memRows=m=>[memLine(m)];
     // The sections in order, each with the most rows it takes and its rows at a given count.
     const SECTIONS=[
-      {name:'QUESTIONS',on:asked,max:3,head:()=>sectionHead(questionCount?[{...text(questionCount,'g_blocked'),role:'accent'}]:[],summary?.label||'QUESTIONS'),
+      {name:'QUESTIONS',on:asked,max:3,head:()=>sectionHead(questionCount?[{...text(questionCount,'g_blocked'),role:'accent'}]:[],summary?.label||'QUESTIONS',
+        // (Without the box there is no lower border: the hidden count stands after the name, as MESSAGES' does.)
+        hiddenWaits()&&!boxedQuestions()?[text('+'+hiddenWaits(),'loc_repo')]:[]),
         rows:()=>questionRows(),action:'question',groups:model.wait?['wait']:[]},
       {name:'ROUTE',on:!!routeTitle,box:true},
       {name:'MESSAGES',on:messageTotal>0,max:MESSAGES_MAX,head:()=>messagesHead(take.MESSAGES),rows:n=>messageRows(n),action:'popup:MESSAGES'},
@@ -2250,11 +2264,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const give=(can,apply,undo,family=null)=>{while(need()>budget&&can()){apply();gave.push({undo,family});}};
     const lowest=['MEM','MESSAGES'];
     // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows.
-    const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,keepAction,
+    const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,
       keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled]);
     // The give-back's restore: the way back to a state `choices()` recorded.
     const restore=json=>{const v=JSON.parse(json);[keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent]=v;
-      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepAction,keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,21);keepLine.splice(0,keepLine.length,...v[21]);keepRouteRule=v[22];[keepBoxEnd,resHosts,resGpus,keepCalled]=v.slice(23,27);};
+      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled]=v.slice(22,26);};
     resGpus=resourceGpuTotal();
     give(()=>side&&resHosts>0&&resGpus>0,()=>{resGpus--;},()=>{resGpus++;});
     give(()=>side&&resHosts>0,()=>{resHosts--;},()=>{resHosts++;});
@@ -2270,9 +2284,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>kept.MESSAGES&&take.MESSAGES>2,()=>{take.MESSAGES--;},()=>{take.MESSAGES++;});
     give(()=>kept.MEM&&take.MEM>1,()=>{take.MEM--;},()=>{take.MEM++;});
     give(()=>kept.MESSAGES&&take.MESSAGES>1,()=>{take.MESSAGES--;},()=>{take.MESSAGES++;});
-    // QUESTIONS (11-28): the extra waits' rows (the third, then the second), the action row, then the guide line.
+    // QUESTIONS (11-28): the extra waits' rows (the third, then the second), then the guide line.
     give(()=>!!summary&&Math.min(titles,(summary.waits||[]).length)>1,()=>{titles=Math.min(titles,summary.waits.length)-1;},()=>{titles++;});
-    give(()=>here&&keepAction,()=>{keepAction=false;},()=>{keepAction=true;});
     give(()=>keepGuide&&!!guide,()=>{keepGuide=false;},()=>{keepGuide=true;});
     give(()=>keepMetaGap,()=>{keepMetaGap=false;},()=>{keepMetaGap=true;});
     // (11-16: the QUESTIONS box's two border rows go after its content rows above, before the structural rows below.)
@@ -2425,7 +2438,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const label=[...(questionCount?[{...text(questionCount,'g_blocked'),role:'accent'},text(' ')]:[]),{...text(summary?.label||'QUESTIONS','dim'),role:'title'}];
         add(boxTop(label,key,{action:'question',arrow:true}).parts,'question',s.groups);
         for(const row of questionRowsIn())add(boxRow({parts:row},key).parts,row.action||'question');
-        add(boxBottom(key).parts,'question');
+        const hidden=hiddenWaits();
+        add(boxBottom(key,hidden?hiddenNote('↓',hidden):[],undefined,hidden?hiddenShort('↓',hidden):[]).parts,'question');
         continue;
       }
       // 11-26 (panel B; the person picked "메시지는 본문과 시각을 한 줄에"): beside the native area a message is one row, `← [d2] Review is ready   09:01`.

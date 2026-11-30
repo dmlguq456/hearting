@@ -257,7 +257,11 @@ for(let h=70;h>=14;h--){
   }
 }
 // Falling, the STATUS items and the heads only go. (The BACKLOG items may stand again where a fold leaves empty rows: the layout without the lists is not monotonic in the height either.)
-for(let i=1;i<seen.length;i++){const a=seen[i-1],b=seen[i];assert(b.s<=a.s&&b.heads<=a.heads,JSON.stringify([a,b]));}
+// (11-30: the window's own layout is not monotonic either: with no row of its own for the answer action the question box's rows moved one height, and where
+// the route box folds the heads stood once more for one height, so they may rise once; never the STATUS items.)
+let rose=0;
+for(let i=1;i<seen.length;i++){const a=seen[i-1],b=seen[i];assert(b.s<=a.s,JSON.stringify([a,b]));if(b.heads>a.heads)rose++;}
+assert(rose<=1,'the heads rose '+rose+' times');
 assert(seen.some(r=>r.heads&&r.b>0&&(r.msg<r.msg0||r.mem<r.mem0)),'the BACKLOG items stand on the rows a fold left');
 // And the three steps all stand in this run, in this order.
 const first=f=>seen.findIndex(f);

@@ -2193,7 +2193,7 @@ const model={tag:'[e9]',repo:[p('hearting/')],git_side:[p('popup-2 ✓')],select
 const brief=()=>({count:2,label:'QUESTIONS',waits:['패널을 접었을 때의 모양을 어느 안으로 구현할까요?','색인을 가나다 순으로 둘까요?'].map(t=>({word:'answer below',line:[p(t)],answerable:false}))});
 const paint=height=>pv.render({width:44,height,side:true,model,native:{},state:'working',sid:'s',harness:'claude',frame:0,brief,sent:()=>[]});
 // (11-16: with room QUESTIONS is a thin rounded box, its name in the top line; short of rows the box's two lines go and the section reads as a head row and its rows.)
-const HEADS=[['QUESTIONS',/^│ ╭─ 3 QUESTIONS ─+ ›─╮ │$|^│ 3 QUESTIONS +› │$/],['ROUTE',/^│ ╭─ 4 ROUTE ─+(?: [↑↓] \d+ more)? ›─╮ │$|^│ ╭─ 4 ROUTE ─+ ›─╮ │$/],
+const HEADS=[['QUESTIONS',/^│ ╭─ 3 QUESTIONS ─+ ›─╮ │$|^│ 3 QUESTIONS(?: \+\d+)? +› │$/],['ROUTE',/^│ ╭─ 4 ROUTE ─+(?: [↑↓] \d+ more)? ›─╮ │$|^│ ╭─ 4 ROUTE ─+ ›─╮ │$/],
  ['MESSAGES',/^│ MESSAGES(?: \+\d+)? +› │$/],['MEM',/^│ MEM +› │$/]];
 // The rows under each head, up to the next head (MEM: its `◆` rows; a box: up to its bottom line).
 const sections=rows=>{const at=HEADS.map(([name,re])=>[name,rows.findIndex(s=>re.test(s))]);
@@ -2292,12 +2292,12 @@ assert(/^│  REPO +hearting\/ \(popup-2 ✓\)/.test(rows[1])&&/^│ 3 QUESTIONS
         # own (no fill, no chips). 11-28 (the person: "선지는 미리 보기를 날리고 … 앞에 답 대기를 붉은 색으로 쓴다던지해서
         # 답 보냄과 표현 일관성을 맞추되 구분이 되게끔"): each wait is one row in the sent line's form, `◑ 답 대기 · <its first
         # line>`: the word in the answer wait's red (`accent`, 174 / 131), the ` · ` dim, the words in the body color (no
-        # weight, never red); no choices row. Three rows at most, the last ending in the hidden count (`+2`, dim);
-        # `↵ 답하기 · Ctrl+]` stands in rose at the right under them. A press on a wait's row opens on it, on a sent line on
+        # weight, never red); no choices row. Three rows at most, the hidden count on the box's lower border (`↓ 2 more`);
+        # 11-30: `↵ 답하기` (the action's first word) ends the one row Enter answers, in rose, on no row of its own. A press on a wait's row opens on it, on a sent line on
         # that answer's question, anywhere else in the box as before. A wait answered elsewhere, the answers on their way
         # and the guide line are never red (but the `◑` of one not answered here). Short of rows the extra rows go first
-        # (the third, the second), then the action row; the first row to the last; short of cells the words before the
-        # word (heights 5-60 × widths 12-60). Eight colors keep the red, mono and NO_COLOR the weight; a panel shade
+        # (the third, the second); the first row to the last; short of cells the words before the action, then the
+        # action, before the word (heights 5-60 × widths 12-60). Eight colors keep the red, mono and NO_COLOR the weight; a panel shade
         # keeps its own ground. 11-16: with room the section is a thin rounded box: its line is the rose
         # (`accent-line`) and blinks where a question is answerable here, the letters inside stand still; short of
         # rows the box's two lines go and the word blinks again as before.
@@ -2326,36 +2326,40 @@ const bodyInk=x=>x.foreground===253&&x.dim!==true&&x.bold!==true&&x.role!=='acce
 const act=(v,i)=>v.hits.filter(h=>h.row===i).map(h=>h.action);
 // (a) 256 colors: the head, the sent line, the wait's row, the action row; no ground anywhere, no choices row.
 {const v=paint({q:choice(),sent,width:48}),rows=v.rows.map(str),head=rows.findIndex(r=>/^│ ╭─ 1 QUESTIONS ─+ ›─╮ │$/.test(r));
- assert(head>0,rows.join('\n'));assert(/^│ │ ✓ 답 보냄 · 표준 출력 +│ │$/.test(rows[head+1])&&/^│ ╰─+╯ │$/.test(rows[head+4]),rows.join('\n'));
+ assert(head>0,rows.join('\n'));assert(/^│ │ ✓ 답 보냄 · 표준 출력 +│ │$/.test(rows[head+1])&&/^│ ╰─+╯ │$/.test(rows[head+3]),rows.join('\n'));
  assert(!grounds(v).some(Boolean),rows.join('\n'));
  // The wait's row: the word red, the joint dim, the words in the body color (11-16: never red inside the box), no weight.
- const w=inside(v.rows[head+2]);assert(str(w).startsWith('◑ 답 대기 · 로그를 어느 쪽에 남길까요?'),str(w));
+ const w=inside(v.rows[head+2]);assert(str(w).startsWith('◑ 답 대기 · 로그를 어느'),str(w));
  assert(w[0].text==='◑ 답 대기'&&red(w[0])&&w[0].role==='accent'&&w[0].bold!==true,JSON.stringify(w[0]));
  assert(w[1].text===' · '&&w[1].dim===true,JSON.stringify(w[1]));
- assert(w.slice(2).filter(x=>x.text.trim()).every(bodyInk),JSON.stringify(w));
+ assert(w.slice(2).filter(x=>x.text.trim()&&x.role!=='accent').every(bodyInk),JSON.stringify(w));
  // No row of the box is a choices row (the popup alone shows the choices).
  assert(!rows.some(r=>/^│ (?:│ )? *1 \S/.test(r)),rows.join('\n'));
- // The action at the right, in rose.
- assert(rows[head+3].endsWith('↵ 답하기 · Ctrl+] │ │'),rows[head+3]);
- assert(inside(v.rows[head+3]).filter(x=>x.text.trim()).every(x=>x.foreground===174),JSON.stringify(v.rows[head+3]));
+ // The action at the right end of the same row, in rose, short (its first word), on no row of its own.
+ assert(rows[head+2].endsWith('↵ 답하기 │ │')&&!rows.some(r=>r.includes('Ctrl+]')),rows[head+2]);
+ const act0=inside(v.rows[head+2]).find(x=>x.text==='↵ 답하기');assert(act0&&act0.foreground===174&&act0.role==='accent'&&act0.blink!==true,JSON.stringify(v.rows[head+2]));
+ assert(rows.filter(r=>r.includes('↵')).length===1&&rows.length===rows.length,rows.join('\n'));
  // The box's line is the rose and blinks (the answer is wanted here); the letters inside stand still.
  const line=v.rows[head].filter(x=>/^[╭─╮ ]+$/.test(x.text)&&x.text.trim());
  assert(line.length&&line.every(x=>x.role==='accent-line'&&x.blink===true),JSON.stringify(line));
- assert(!v.rows.slice(head+1,head+4).flat().some(x=>x.blink===true&&!/^[│╰╯─ ]+$/.test(x.text)),JSON.stringify(v.rows.slice(head+1,head+4)));
- assert(v.rows[head+4].filter(x=>/^[╰─╯]+$/.test(x.text)).every(x=>x.role==='accent-line'&&x.blink===true),JSON.stringify(v.rows[head+4]));
- // A press on the sent line opens that answer's question, on the wait's row that wait; the head, the action row and the bottom line as before.
+ assert(!v.rows.slice(head+1,head+3).flat().some(x=>x.blink===true&&!/^[│╰╯─ ]+$/.test(x.text)),JSON.stringify(v.rows.slice(head+1,head+3)));
+ assert(v.rows[head+3].filter(x=>/^[╰─╯]+$/.test(x.text)).every(x=>x.role==='accent-line'&&x.blink===true),JSON.stringify(v.rows[head+3]));
+ // A press on the sent line opens that answer's question, on the wait's row (its action too) that wait; the head and the bottom line as before.
  assert.deepEqual(act(v,head+1),['question:S4:s@r']);assert.deepEqual(act(v,head+2),['question:S4:w0@r']);
- for(const i of [head,head+3,head+4])assert.deepEqual(act(v,i),['question'],String(i));
+ for(const i of [head,head+3])assert.deepEqual(act(v,i),['question'],String(i));
  // The sent line keeps its own colors, not red: the two rows differ by their word and its color.
  assert(v.rows[head+1].find(x=>x.text==='✓ 답 보냄').foreground===150&&!inside(v.rows[head+1]).some(red));
  // The messages' and memories' rows are not red: the question reads apart from them.
  for(const r of v.rows.filter(r=>/\[73\]|패널 접힘/.test(str(r))))assert(!r.some(red),str(r));}
-// (a2) Five waiting: three rows, the third ending in the hidden count, each row opening its own wait.
+// (a2) Five waiting: three rows (the action on the first alone), the hidden count on the box's lower border (a press on it opens the popup), each row opening its own wait.
 {const v=paint({q:choice(true,5),width:60}),rows=v.rows.map(str),at=rows.findIndex(r=>r.includes('◑ 답 대기 · 로그를'));
- assert(rows[at+1].includes('◑ 답 대기 · 색인을')&&rows[at+2].includes('◑ 답 대기 · 표지 그림을')&&/ \+2 │ │$/.test(rows[at+2])&&rows[at+3].includes('↵'),rows.join('\n'));
+ assert(rows[at].endsWith('↵ 답하기 │ │')&&rows[at+1].includes('◑ 답 대기 · 색인을')&&rows[at+2].includes('◑ 답 대기 · 표지 그림을'),rows.join('\n'));
+ assert(!rows[at+1].includes('↵')&&!rows[at+2].includes('↵')&&!/ \+2/.test(rows.join('\n')),rows.join('\n'));
+ assert(/^│ ╰─+ ↓ 2 more ─╯ │$/.test(rows[at+3]),rows.join('\n'));
  assert(!rows.some(r=>/판권|범례/.test(r)),rows.join('\n'));
- assert(inside(v.rows[at+2]).find(x=>x.text==='+2').dim===true);
- assert.deepEqual([0,1,2].map(k=>act(v,at+k)[0]),['question:S4:w0@r','question:S4:w1@r','question:S4:w2@r']);}
+ assert(inside(v.rows[at+3]).find(x=>x.text==='↓ 2 more'),JSON.stringify(v.rows[at+3]));
+ assert.deepEqual([0,1,2].map(k=>act(v,at+k)[0]),['question:S4:w0@r','question:S4:w1@r','question:S4:w2@r']);
+ assert.deepEqual(act(v,at+3),['question']);}
 // (b) A wait answered elsewhere, the sent line alone, no question: nothing red but the count (and the `◑` of a wait), no action row.
 for(const q of [there,null]){const v=paint({q,sent}),rows=v.rows.map(str);
  assert(!grounds(v).some(Boolean)&&!rows.join('').includes('↵'),JSON.stringify(q));
@@ -2382,8 +2386,8 @@ for(const [cfg,m,word] of [[{theme:'mono'},{},x=>x.bold===true&&x.foreground==nu
  assert(rows.some(r=>/^│ 1 QUESTIONS +› │$/.test(r))&&!rows.some(r=>/╭─ 1 QUESTIONS/.test(r))&&at>0,rows.join('\n'));
  const word=v.rows[at].find(x=>x.text==='◑ 답 대기');assert(red(word)&&word.blink===true,JSON.stringify(v.rows[at]));
  assert(v.rows[at].filter(x=>/로그/.test(x.text)).every(x=>bodyInk(x)&&x.blink!==true),JSON.stringify(v.rows[at]));}
-// (e) Short of rows: the extra rows go first (the third, then the second), then the action row; the first row stays to the last.
-// Short of cells the words are cut (`…`) before the word: from 17 cells the word stands whole in every row it has.
+// (e) Short of rows: the extra rows go first (the third, then the second); the first row stays to the last.
+// Short of cells the words are cut (`…`) before the action, then the action goes, before the word: from 17 cells the word stands whole in every row it has.
 // Every height 5-60 at every width 12-60 keeps its rows within the panel, each as wide.
 const kinds=new Set();
 for(let h=5;h<=60;h++)for(let w=12;w<=60;w++){
@@ -2393,15 +2397,20 @@ for(let h=5;h<=60;h++)for(let w=12;w<=60;w++){
  if(w>=20)assert(at>0,label);
  if(at<0)continue;
  let n=0;while(/◑ 답/.test(rows[at+n]||''))n++;
- const action=(rows[at+n]||'').includes('↵');
- assert(action||n===1,'the action row goes only after the extra rows\n'+label);
+ // The action stands on the first row alone, at its right end, on no row of its own; where it does not fit the words are not cut under six cells for it.
+ const actions=rows.filter(r=>r.includes('↵'));
+ assert(actions.length<=1&&(!actions.length||rows[at]===actions[0]&&/↵ 답하기( │)+$/.test(rows[at])),label);
+ if(actions.length)assert(/◑ 답 대기 · \S/.test(rows[at])&&!/답 대기 · \S{0,1}… *↵/.test(rows[at]),label);
+ if(w>=48&&h>=30)assert(actions.length===1,label);
  if(w>=17)for(let k=0;k<n;k++){const row=rows[at+k];assert(row.includes('◑ 답 대기'),label);
   // The words go before the word: a row whose words were cut ends them in `…`, or shows the word alone.
   const words=TITLES[k];assert(row.includes(words)||row.includes('…')||!row.includes(' · '),label);}
- if(n<3&&w>=30)assert(rows[at+n-1].includes('+'+(3-n)),label);
- kinds.add(n+(action?'+':''));
+ // The hidden waits are counted where the box has a lower border (`↓ 1 more`, `↓1`), else after the section's name (`QUESTIONS +1`).
+ if(n<3&&w>=30)assert(rows.some(r=>new RegExp('↓ ?'+(3-n)+'\\b|QUESTIONS \\+'+(3-n)+'\\b').test(r)),label);
+ if(n===3)assert(!rows.some(r=>/↓ ?\d|QUESTIONS \+\d/.test(r)),label);
+ kinds.add(String(n));
 }
-assert.deepEqual([...kinds].sort(),['1','1+','2+','3+']);
+assert.deepEqual([...kinds].sort(),['1','2','3']);
 // (f) The folded strip: one row, no ground, the wait red; the question's words are not on it.
 {const v=paint({q:choice(),folded:true,width:90,height:1}),r=v.rows[0];
  assert(!grounds(v).some(Boolean)&&r.find(x=>x.text==='◑답 대기 1').foreground===174&&!str(r).includes('로그를'),str(r));
@@ -3165,17 +3174,21 @@ for(const width of [32,38]){
 """)
 
     def test_short_of_rows_the_box_scrolls_and_puts_work_to_answer_first(self):
-        # Restored 11-15 from v4.36.4 (its press now the MESSAGES popup).
+        # Restored 11-15 from v4.36.4 (its press now the MESSAGES popup). 11-30: nine requests are three rows' worth (the received one to answer first) and `+6` on the zone's rule; short of rows the box scrolls and its border counts the rows it hides.
         self.node(r"""
 const many=Array.from({length:9},(_,i)=>q('rq-00000'+i,i===5?'←':'→','[e'+i+']','일 '+i,'전달됨',i===5?'request-in':'request-out'));
-const v=render(37,16,{},{...base,requests:many});
+const full=text(render(37,30,{},{...base,requests:many}));
+assert(full.some(s=>/request ─+ \+6 ─/.test(s)),'six of the nine are folded into the rule\n'+full.join('\n'));
+assert(full.some(s=>s.includes('← [e5]'))&&full.filter(s=>/^│ │ [→←] \[e\d\]/.test(s)).length===3,full.join('\n'));
+const v=render(37,13,{},{...base,requests:many});
 const lines=text(v);
-assert(lines.some(s=>s.includes('↓')||s.includes('↑')),'the border counts the rows it hides');
+assert(lines.some(s=>s.includes('↓')||s.includes('↑')),'the border counts the rows it hides\n'+lines.join('\n'));
 assert(lines.some(s=>s.includes('← [e5]')),'the received work to answer is among the first shown\n'+lines.join('\n'));
 assert(lines.some(s=>s.includes('MSG_KEPT')));
-const wheel=render(37,16,{routeScroll:1},{...base,requests:many});
+const wheel=render(37,13,{routeScroll:1},{...base,requests:many});
 assert.notDeepEqual(text(wheel),lines);
 """)
+
     def test_a_long_status_cuts_the_title_first_and_keeps_the_other_session(self):
         # r3: `← 검토 제목 1c… · partial answer` lost its `[6e]`; the title is what gives way.
         # (11-16: beside the native area a request reads as a route's doer: its head row `← [6e]` with the age at

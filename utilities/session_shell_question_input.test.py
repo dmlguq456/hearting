@@ -404,7 +404,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                 try:
                     waitfor(lambda rows: any('READY' in row for row in rows))
                     for index, (keys, mark, payload) in enumerate(cases):
-                        prompt = f'Synthetic choice {index}'
+                        prompt = f'{index} synthetic choice'
                         q = dict(id='q', question=prompt, free_text=True, recommended=1,
                                  choices=[dict(value=f'v{n}', label=f'Item {n}') for n in (1, 2, 3)])
                         items = [dict(id=f'fixture-{index}', revision=f'{index+1:064x}', answerable=True, questions=[q]),
@@ -412,7 +412,8 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                                       questions=[dict(q, id='q2', question='Other synthetic question')])]
                         qp.write_text(json.dumps({SID: items}))
                         (case/'state').write_text('working' if index % 2 == 0 else 'idle')
-                        waitfor(lambda rows: any(prompt in row for row in rows))
+                        # (11-30: the panel's wait row is cut before the action `↵ answer`; the case's number leads the words, so it is the sign)
+                        waitfor(lambda rows: any(f'to answer · {index} synth' in row for row in rows))
                         send('\x1d')
                         waitfor(lambda rows: any('▶ 2  Item 2' in row for row in rows))
                         for key in keys:

@@ -79,10 +79,11 @@ assert.deepEqual(rows,[
  '  │   route 기록에 갈래 칸을…  12m │',
  '  └────────────────────────────────┘',
  zr('request'),
- '→ [c2]',
- '  보낸 요청의 제목 · open',
+ // (11-30: the request this session has to answer stands first.)
  '← [6c]',
  '  받은 요청의 제목 · partial',
+ '→ [c2]',
+ '  보낸 요청의 제목 · open',
 ]);
 // The session rows are the same under `worker_box: none` apart from the box: the stage row and the `↳` indent come back.
 const none=box(draw([direct,dispatch],requests,44,60,{configuration:{worker_box:'none'}}));
