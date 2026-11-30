@@ -124,7 +124,7 @@ from peer_steward_watch import (  # noqa: F401
 from peer_steward_status import (  # noqa: F401
     _arm_steward_facts, _blocking_screen, _codex_location_menu, _CODEX_LOCATION_TOKENS,
     _EXEC_NEVER_STARTED_ERRNOS, _FORM_TOKENS, _herdr_prompt_payload, _NATIVE_TRUST_TOKENS,
-    _peer_status_codex_observer, _peer_status_line, _PEER_STATUS_MAX_ROWS,
+    _peer_recipient_state, _peer_status_codex_observer, _peer_status_line, _PEER_STATUS_MAX_ROWS,
     _PEER_STATUS_MAX_THREADS, _peer_status_rows, _PEER_STATUS_RPC_BUDGET,
     _PEER_STATUS_RPC_TIMEOUT, _PROMPT_EXIT, _PROMPT_LEDGER_STATUS, _PROMPT_VERIFY_TIMEOUT_MS,
     _read_watch_steward_index, _receipt_watch_entries, _status_entry, _tmux_prompt,
@@ -1713,8 +1713,6 @@ def _retain_start_failure(requester, requested, actual, result):
         command += ["--cwd", requested["cwd"]]
     if requested.get("permission_mode"):
         command += ["--permission-mode", requested["permission_mode"]]
-    if requested.get("agent_args"):
-        command += ["--", *requested["agent_args"]]
     if requested.get("project_workspace") and not pane:
         # Recreate the original project lookup using its existing cwd/pane hint,
         # without turning that hint into physical caller ownership.
@@ -1725,10 +1723,14 @@ def _retain_start_failure(requester, requested, actual, result):
         "If the requested agent already started, adopt that exact observation; otherwise continue the same start. "
         "Keep the requested workspace/tab/pane and do not select another window.\n"
         + "Request: " + json.dumps(requested, sort_keys=True, ensure_ascii=False)
-        + "\nObserved result: " + result.strip() + "\nSame start: " + shlex.join(command))
+        + "\nObserved result: " + result.strip()
+        + (f"\nagent_args=omitted({requested['agent_args_count']}) (not kept: add after -- only what this start still needs)"
+           if requested.get("agent_args_count") else "")
+        + "\nSame start: " + shlex.join(command))
     _text, ref = peer_message.prepare_peer_message(body, sender, sender, defer=True,
                                                   refs=[ref_key], receipt="peer-start-failed")
     retry = dict(requested)
+    retry.pop("agent_args_sha256", None)
     if pane:
         retry.update(pane=pane, beside=None, project_workspace=None)
     with peer_message.pending_lock(ref):
@@ -1744,7 +1746,11 @@ def cmd_start(args, *, retain_failure=True):
     import io
     requester = _current_session_identity()
     requested = {key: getattr(args, key, None) for key in
-                 ("name", "kind", "pane", "beside", "cwd", "permission_mode", "agent_args")}
+                 ("name", "kind", "pane", "beside", "cwd", "permission_mode")}
+    native_args = list(getattr(args, "agent_args", None) or [])
+    if native_args:
+        requested["agent_args_sha256"] = hashlib.sha256(json.dumps(native_args).encode()).hexdigest()
+        requested["agent_args_count"] = len(native_args)
     requested.update(server=_HERDR_SESSION or os.environ.get("HERDR_SESSION") or "default",
                      launch_cwd=os.getcwd())
     if not requested["cwd"]:
@@ -1934,10 +1940,9 @@ def _start_in_tmux(args, surface):
             retry += ["--cwd", pane_cwd]
         if args.permission_mode:
             retry += ["--permission-mode", args.permission_mode]
-        if getattr(args, "agent_args", None):
-            retry += ["--"] + list(args.agent_args)
         reason = "tmux-start-failed" if rc else "tmux-start-unobserved"
-        return refuse(reason, " pane_cleanup=retained reuse_command=" + shlex.quote(shlex.join(retry)))
+        omitted = f" agent_args=omitted({len(args.agent_args)})" if getattr(args, "agent_args", None) else ""
+        return refuse(reason, " pane_cleanup=retained" + omitted + " reuse_command=" + shlex.quote(shlex.join(retry)))
     return _tmux_started(args, surface, agent, None, cwd_note)
 
 
@@ -2029,7 +2034,7 @@ def _start_in_pane(args):
             if args.permission_mode:
                 retry += ["--permission-mode", args.permission_mode]
             if getattr(args, "agent_args", None):
-                retry += ["--"] + list(args.agent_args)
+                note += f" agent_args=omitted({len(args.agent_args)})"
             note += " reuse_command=" + shlex.quote(shlex.join(retry))
         return note
 
@@ -2143,7 +2148,9 @@ def _start_in_pane(args):
     started = proc.returncode == 0 and not payload_error
     start_verify = None
     code = payload_error.get("code") if isinstance(payload_error, dict) else None
-    if not started and code in {"timeout", "agent_pane_busy", "pane_busy"}:
+    # `agent_not_ready`: herdr opened the window and started the agent but gave up
+    # waiting for its ready state; the same bounded re-observation settles it.
+    if not started and code in {"timeout", "agent_pane_busy", "pane_busy", "agent_not_ready"}:
         failure_deadline = time.monotonic() + 5
         observed = _observed_start_agent(args, deadline=failure_deadline, wait=True)
         if observed is not None:
@@ -2160,7 +2167,8 @@ def _start_in_pane(args):
     failure_reason = ""
     if not started:
         code = payload_error.get("code") if isinstance(payload_error, dict) else None
-        stderr_code = _start_stderr_code(proc.stderr)
+        # Native stderr may echo the start prompt or other private arguments.
+        stderr_code = _start_stderr_code(proc.stderr) if not agent_args else ""
         failure_reason = (code if isinstance(code, str)
                           and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", code)
                           else "herdr-start-error" if payload_error

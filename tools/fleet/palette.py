@@ -236,13 +236,26 @@ def hue_colors(colors=256):
 
 def style_components(key, *, colors=256, no_color=False):
     """Shared semantic style as bounded data for a non-curses terminal painter."""
-    from .explorer.style import normalize_style
+    from .explorer.style import CHOICE_DETAIL, RECOMMENDATION, normalize_style, question_style_parts
+    markdown = question_style_parts(key)
+    if markdown:
+        base, flags = markdown
+        key = base
     key, _tint = normalize_style(key)
     hue, attrs = _HUE_OF.get(key, ("d", 0))
-    return {"foreground": None if no_color else hue_colors(colors).get(hue, -1),
-            "bold": bool(attrs & _A_B) and not no_color,
-            "dim": bool(attrs & _A_D) and not no_color,
-            "reverse": bool(attrs & _A_REVERSE) and not no_color}
+    result = {"foreground": None if no_color else hue_colors(colors).get(hue, -1),
+              "bold": bool(attrs & _A_B) and not no_color,
+              "dim": bool(attrs & _A_D) and not no_color,
+              "reverse": bool(attrs & _A_REVERSE) and not no_color}
+    if markdown:
+        role = {CHOICE_DETAIL: "choice-detail", RECOMMENDATION: "choice-recommendation"}
+        result.update(role=role.get(base, "question-markdown"), bold=result["bold"] or "b" in flags,
+                      dim=bool(attrs & _A_D))
+        result.update({name: True for flag, name in (("i", "italic"), ("u", "underline"),
+                                                     ("s", "strike"), ("c", "code")) if flag in flags})
+        if no_color and "c" in flags:
+            result["underline"] = True
+    return result
 
 
 def ansi_segments(parts, *, colors=256, no_color=False):
@@ -251,8 +264,8 @@ def ansi_segments(parts, *, colors=256, no_color=False):
     for text, key in parts:
         style = style_components(key, colors=colors, no_color=no_color)
         codes = [0]
-        for attr, code in (("bold", 1), ("dim", 2), ("reverse", 7)):
-            if style[attr]:
+        for attr, code in (("bold", 1), ("dim", 2), ("italic", 3), ("underline", 4), ("reverse", 7), ("strike", 9)):
+            if style.get(attr):
                 codes.append(code)
         foreground = style["foreground"]
         if foreground is not None and foreground >= 0:

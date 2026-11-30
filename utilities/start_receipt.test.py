@@ -249,6 +249,17 @@ class NextLineTest(unittest.TestCase):
              '(COMPLETE), so no replacement owner can continue it, and running the same start again is refused the '
              "same way. Read the owner's result; to end the route as it is, run close_command; for more work, "
              'compose a new route. close_command=py close --route rt-x'),
+            # A kept answer behind a live owner process: what is alive, then the command (or the armed resume).
+            ({'state': 'needs-attention', 'reason': 'replacement-process-live', 'required_action': 'resume-later',
+              'live_kind': 'pid', 'live_pids': ['4242'], 'resume_command': 'py start --route rt-x',
+              'next_step': "No replacement started: the owner's pid 4242 is still alive. The answer is kept; run "
+                           "resume_command once it has ended."},
+             "next: resume-later (replacement-process-live): No replacement started: the owner's pid 4242 is still "
+             'alive. The answer is kept; run resume_command once it has ended. resume_command=py start --route rt-x'),
+            ({'state': 'waiting-capacity', 'parent_next': 'end-turn', 'live_kind': 'pid', 'live_pids': ['4242'],
+              'auto_resume': {'resume_at': '2026-11-30T00:01:00Z'}},
+             'next: end this turn; nothing to run - the runtime starts this route again at 2026-11-30T00:01:00Z and '
+             "leaves one notice (the owner's pid 4242 is still alive)"),
             ({'state': 'completed', 'required_action': 'advance-completed'},
              'next: the route is complete; report its result'),
             ({'state': 'needs-attention', 'reason': 'frame-launch-not-admitted', 'required_action': 'inspect-preparation',

@@ -153,6 +153,18 @@ Stage-local gates must not become full independent QA loops after every sub-stag
 
 A same start on unchanged bound blocking review input returns the original FAIL and correction guidance without spending another round. After the batched correction, repeat that start for the closure check. A settled execute handoff that ended `BLOCKED` is never continued by the runtime from its wording: the same start returns that result and prints the next step (read the blocker; if it needs the person, raise it to the parent; otherwise write the remaining items and any in-scope choice to a file and rerun the same start with `--prompt-file <file>`, within the existing budget). Preserve its partial commits.
 
+For a settled independent implementation review, the correction guidance can
+offer an optional dialogue on the exact source it blocked. Use it when the
+maker can cite a concrete counterexample or incompatible requirements, or when
+the same failure condition recurs from the preceding independent review. Group
+related blockers from one original review report. The maker gives one
+reproduction and correction scope, then that report's reviewer gives one
+remaining counterexample and closure criterion.
+Both replies share up to eight minutes. Keep the original verdict and sources
+referenced in the separate dialogue report. Continue the ordinary correction
+with the evidence available when a reply is missing, time runs out, or the
+user directs the next step. The dialogue has no stage or review authority.
+
 When continuation would reuse an implementation-review PASS for a different
 source, or reaches a legacy PASS with no source binding, it automatically
 resumes at that review node for the ordinary independent review. It does not
