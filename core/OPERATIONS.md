@@ -3810,9 +3810,11 @@ steward flag and every other route, and the runtime appends each handed route's 
 facts to the body. A route is handed over after a round has ended and its result was read:
 only a one-step route its holder could `correct` now moves (closed on a PASS, nothing
 running, waiting to start or still being delivered), and only to a session proven live on the
-same harness that has not held it. Anything else is refused with nothing sent or recorded,
-and the line ends with `hint=` saying what to do instead (for a running route: after this
-round ends). When the route moved but the request could not be sent, the line ends
+same harness that has not held it. A running route that meets the other requirements returns
+`delivery=reserved`. The handover runs after the round ends on PASS and the old session
+acknowledges the settled result. Use `request <rq-id> --cancel` to withdraw the reservation.
+Refusals end with `hint=` when there is advice to show. When the route moved but the request
+could not be sent, the line ends
 `note=undelivered` (send the text again with a plain `request`) or `note=queued ref=<ref>`
 (the request is still on its way).
 The line that reaches a conversation names the request; the body stays sealed and the model opens
