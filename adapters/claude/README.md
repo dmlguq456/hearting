@@ -271,6 +271,10 @@ claude plugin marketplace add "${XDG_DATA_HOME:-$HOME/.local/share}/hearting/cur
 claude plugin install hearting-emphasis-color@hearting-mods
 ```
 
+If you tried the earlier test build that listed it as `hearting-emphasis-color@hearting`, remove
+that entry first with `claude plugin uninstall hearting-emphasis-color@hearting`; it leaves
+`hearting-claude` in place.
+
 The path is the standard standalone install; if you set `HARNESS_DATA_ROOT`, use that store's
 `current` instead. Use the `current` link, not a numbered release, so an update uses the new
 release's mod with nothing to redo. Reach: every Claude process that reads the same Claude

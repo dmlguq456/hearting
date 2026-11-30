@@ -32,8 +32,8 @@ plugins/
 !adapters/opencode/plugins/**
 !adapters/claude/plugin-marketplace/
 !adapters/claude/plugin-marketplace/**
-!adapters/claude/mods-marketplace/
-!adapters/claude/mods-marketplace/**
+# Only the generated plugins/ folder is re-included; secrets, history and backups stay ignored below it.
+!adapters/claude/mods-marketplace/plugins/
 
 # Python bytecode caches (per-machine, ephemeral)
 __pycache__/
