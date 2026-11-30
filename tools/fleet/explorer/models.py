@@ -944,6 +944,7 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
     box_top, box_left = y, x + 1
     command_x = box_left + 5
     draft = box["requested"] if box else None
+    assign_hint = can_clear and model_choice is None and not clearing and not draft
     if draft:
         changed = False
         command = f"hearting model set {harness} {box['cell']['target']} {draft}"
@@ -951,8 +952,9 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
     else:
         if clearing:
             command = f"hearting model set {harness} profile/{profile} off"
-        elif can_clear and model_choice is None:
+        elif assign_hint:
             command = ui_text("fleet.models.assign_after_clear")
+            command_x = box_left + 3
         else:
             command = f"hearting model set {harness} profile/{profile} {model_choice}@{effort_choice}"
         command_lines = [command]
@@ -1020,7 +1022,8 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
     effort_options += (("runtime-default",) if harness == "opencode" else ())
     _chips(grid, box_left + 12, y + 4 + extra, effort_options, current_effort, values.get("ui:effort"), "effort",
            right - 2)
-    grid.put(box_left + 3, command_y, "$ ", "line")
+    if not assign_hint:
+        grid.put(box_left + 3, command_y, "$ ", "line")
     command_end = command_x + cell_width(command)
     dry_x = min(command_end + 3, right - 25)
     button_y = command_y
