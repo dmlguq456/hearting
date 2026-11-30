@@ -862,16 +862,17 @@ def _run_reporting_registration(command, attempt, on_registered):
                                        b"".join(errors).decode(encoding, errors="replace"))
 
 
-def _start(route, path, jobs, node, harness, run, on_registered=None):
+def _start(route, path, jobs, node, harness, run, on_registered=None, *, reply_turn=None):
     with frame_repository.for_route(route, path) as repository:
-        return _start_bound(route, path, jobs, node, harness, run, on_registered, repository)
+        return _start_bound(route, path, jobs, node, harness, run, on_registered, repository,
+                            reply_turn=reply_turn)
 
 
-def _start_bound(route, path, jobs, node, harness, run, on_registered, repository):
+def _start_bound(route, path, jobs, node, harness, run, on_registered, repository, *, reply_turn=None):
     # A unit route's next turn is a new attempt of the same node; its text and its predecessor ride along.
-    turn = (UC.next_turn(jobs, route, node, _rows(jobs)) if unit_leg(route, node) else
-            UC.next_turn(jobs, route, UC.OWNER, _rows(jobs)) if node == "owner" and follow_up_owner_route(route)
-            else None)
+    turn = reply_turn or (UC.next_turn(jobs, route, node, _rows(jobs)) if unit_leg(route, node) else
+                          UC.next_turn(jobs, route, UC.OWNER, _rows(jobs))
+                          if node == "owner" and follow_up_owner_route(route) else None)
     aid = turn.attempt_id if turn else attempt_id(route, node)
     command = [sys.executable, str(ROOT / "utilities/dispatch-owner.py"), "--start",
                "--route-evidence", str(path), "--jobs", str(jobs),
@@ -937,6 +938,8 @@ def _start_bound(route, path, jobs, node, harness, run, on_registered, repositor
                "receipt": result.stdout, "diagnostic": result.stderr,
                "started_at": round(started, 1), "ended_at": round(time.time(), 1),
                **({"registered_at": round(registered[0], 1)} if registered else {})}
+    if getattr(result, "received_signal", None) and not getattr(result, "timed_out", False):
+        receipt["interrupted"] = True
     if access_diagnostic:
         receipt["execution_access_diagnostic"] = access_diagnostic
     return receipt

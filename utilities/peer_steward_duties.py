@@ -27,7 +27,7 @@ from peer_steward_watch import (
 )
 
 from peer_steward_status import (
-    _blocking_screen,
+    _blocking_screen, _peer_recipient_state,
 )
 
 from peer_steward_native import (
@@ -1060,6 +1060,9 @@ def _prompt_carrier_note(ref, target, outcome):
     same ref; agents still re-sent such messages by hand. Nothing is said when no
     obligation holds the ref. stderr only: stdout keeps the one `prompted=` line its
     readers parse, and in-process callers keep their return codes.
+
+    "Nothing to resend" is said only once the row has an exact receiver. A name the runner
+    looks up again is kept; a row it cannot deliver is said not to be delivered.
     """
     if outcome == "true" or not ref:
         return
@@ -1070,8 +1073,20 @@ def _prompt_carrier_note(ref, target, outcome):
     if not isinstance(duty, dict) or duty.get("state") in {"complete", "cancelled"}:
         return
     try:
-        sys.stderr.write(f"next: nothing to resend - the runtime delivers ref={ref} to {target} "
-                         "once it can take input; the same body sent again keeps this ref\n")
+        row = peer_message._read_pending(ref)
+    except Exception:  # noqa: BLE001 -- an unreadable row adds no line
+        return
+    if not isinstance(row, dict):
+        return
+    state = _peer_recipient_state(row)
+    line = (f"next: nothing to resend - the runtime delivers ref={ref} to {target} "
+            "once it can take input; the same body sent again keeps this ref\n" if state == "bound"
+            else f"next: receiving session not confirmed yet - ref={ref} for {target} is kept "
+            "and retried by the runner\n" if state == "retrying"
+            else f"next: not delivered - ref={ref} for {target} has no session the runner can "
+            "deliver to; send again once the session is found\n")
+    try:
+        sys.stderr.write(line)
         sys.stderr.flush()
     except (OSError, ValueError):
         pass

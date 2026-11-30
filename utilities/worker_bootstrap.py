@@ -1274,6 +1274,11 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
                     pass  # Keep the bound explicit path when the producer cannot be identified.
             start_node = node.get("parallel_anchor") or node["id"]
             command = route_start_command(route_file, start_node, jobs=jobs, reviewed_evidence=explicit_input)
+            dialogue = {}
+            if metadata.get("review_artifact_sha256"):
+                from review_dialogue import eligible_node
+                if eligible_node(route, node):
+                    dialogue = {"dialogue": command + " --review-dialogue <brief.json>"}
             producers = [n for n in _route_nodes(route) if n.get("kind") == "pipeline-stage"
                          and node["id"] in {n2["id"] for n2 in judging_stages(route, n["id"])}]
             source_review = bool(subject and subject.get("family") == "source")
@@ -1286,6 +1291,7 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
                 return {"kind": "review", "attempt": attempt, "artifact": str(artifact), "target": "",
                         "source": True, "command": command, "producer_command": "", "owner_fixes": True,
                         "closure_spent": verdicts >= cap, "corrections": cap - 1,
+                        **dialogue,
                         **({"group": True} if node.get("parallel_group") else {})}
             targets = [reviewed["path"]] if reviewed else []
             if (reviewed and subject and any(item.get("path") == "checklist.md"
@@ -1293,7 +1299,7 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
                 targets.append(str(Path(reviewed["path"]).parent / "checklist.md"))
             return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
                     "target": ", ".join(targets),
-                    "source": source_review, "command": command,
+                    "source": source_review, "command": command, **dialogue,
                     "producer_command": route_start_command(route_file, producers[-1]["id"], jobs=jobs)
                         if source_review and producers else ""}
         cell_test = node["id"] in one_shot_review_node_ids(route)
@@ -1375,6 +1381,26 @@ def one_shot_test_followup(route, route_file, jobs) -> dict:
 
 
 def continuation_followup_text(fields):
+    result = _continuation_followup_text(fields)
+    payloads = fields if isinstance(fields, list) else [fields]
+    if any(item.get("closure_spent") for item in payloads):
+        return result
+    commands = list(dict.fromkeys(item["dialogue"] for item in payloads if item.get("dialogue")))
+    if not commands:
+        return result
+    return (result + "\nBefore editing, use the optional review dialogue only for a concrete "
+            "counterexample, incompatible requirements, or the same failure condition repeated "
+            "from the preceding independent review. Otherwise apply the correction directly. "
+            "Group related blockers from one original review report in the JSON brief's issues list. Each "
+            "item names attempt, finding (verbatim location and failure from the blocking section), "
+            "basis (counterexample, incompatible-requirements, or repeated-condition), and evidence "
+            "(the concrete disagreement or shared reproduction). For repeated-condition also give "
+            "previous_finding (verbatim, with location). If you made the work, include maker with "
+            "reproduction and correction_scope. Run " + " or ".join(commands)
+            + ". Read the returned report and use the replies available for the ordinary correction.")
+
+
+def _continuation_followup_text(fields):
     """Render only facts established by the common continuation projection."""
     def bounded(value, limit=512):
         value = str(value or "")
@@ -1386,7 +1412,7 @@ def continuation_followup_text(fields):
         if not fields:
             return ""
         if len(fields) == 1:
-            return continuation_followup_text(fields[0])
+            return _continuation_followup_text(fields[0])
         if all(item.get("kind") == "review" and item.get("owner_fixes") for item in fields):
             # A review group of the owner's own work: several legs blocked. Name every report, give one command.
             check = "check" if any(item.get("test") for item in fields) else "review"
@@ -1413,7 +1439,7 @@ def continuation_followup_text(fields):
             return ("Review FAIL: batch the findings in " + ", ".join(artifacts) + " into one correction of " + target + "."
                     + (" First use " + "; ".join(producers) + "." if producers else "")
                     + " Then run the same start for the closure check: " + "; ".join(commands))
-        return "\n".join(dict.fromkeys(filter(None, (continuation_followup_text(item) for item in fields))))
+        return "\n".join(dict.fromkeys(filter(None, (_continuation_followup_text(item) for item in fields))))
     if fields.get("kind") == "review" and fields.get("owner_fixes") and fields.get("test"):
         # One sentence for each state of `one_shot_test_next`; a start command only where admission admits one.
         state, report = fields.get("state"), bounded(fields.get("artifact")) if fields.get("artifact") else ""
@@ -2167,6 +2193,10 @@ def prior_round_context(route, node_id, jobs) -> str:
     lines = []
     if findings:
         lines.append("- Findings to close: " + "; ".join(findings))
+        if node.get("completion_gate") == "code-execute" and route.get("capability") == "autopilot-code":
+            from review_dialogue import correction_reports
+            lines.extend(f"- Advisory review dialogue for the existing correction: {path}"
+                         for path in correction_reports(route, node_id, rows))
     if own is not None:
         outcome = attempt_outcome(route, own)
         text = f"- Your previous attempt {own.get('attempt_id', 'unknown')} ended {own.get('note') or own_result or 'settled'}"

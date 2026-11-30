@@ -15,7 +15,7 @@ import time
 
 from .view_model import ExplorerViewModel
 from ..config import ui_text
-from ..display import codex_credits
+from ..display import codex_credits, codex_login_rejected
 from ..model import current_attempt_rank
 from ..palette import ROUTE_FIELDS, route_word
 from .. import route_visibility
@@ -974,6 +974,8 @@ def _node_detail(node, now):
         result["depends_on"] = tuple(deps)
     if node.get("parallel_group") is not None:
         result["parallel_group"] = str(node.get("parallel_group"))
+    if isinstance(node.get("review_dialogue"), Mapping):
+        result["review_dialogue"] = node["review_dialogue"]
     return result
 
 
@@ -2792,7 +2794,13 @@ def _usage_records(snapshot, session_rows, now):
                              payload.get("rl_windows") or payload.get("windows"))
     usage = []
     for harness in HARNESSES:
+        seen = harness == "codex" and isinstance(snap := snapshots.get(harness), Mapping) and snap.get("login_rejected")
+        why = seen and codex_login_rejected(seen["reason"], 40)    # `Login rejected (401) · run Codex`
+        short = seen and codex_login_rejected(seen["reason"], 0)   # `401 · run Codex`
         if harness not in best:
+            if seen:   # no value to show beside it: the refusal and its action stand alone
+                usage.append({"text": "codex " + why, "notes": ["codex " + why, "codex " + short],
+                              "key": "hb_codex", "windows": [None, None, None]})
             if harness == "claude" and claude_present:
                 usage.append(_claude_usage_unavailable(claude_snapshot, now,
                              quota_observed=observed if freshness == "stale" else None))
@@ -2815,6 +2823,9 @@ def _usage_records(snapshot, session_rows, now):
         if any(shown):
             text = harness + (" " + annotation if harness == "claude" and annotation else "")
             item = {"text": text, "key": "hb_" + harness, "windows": shown}
+            if seen and now is not None:   # the value stays; beside it, how old it is and why
+                age = _dur(max(0, (now - _mt) / 60)) or "0m"
+                item["notes"] = [age + " old · " + why, age + " · " + short]
             if harness == "codex":
                 snap = (_get(snapshot, "usage_snapshots", default={}) or {}).get(harness)
                 credit = codex_credits(snap.get("payload") if isinstance(snap, Mapping) else None)
