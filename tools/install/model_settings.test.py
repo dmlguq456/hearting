@@ -28,6 +28,34 @@ import model_profile
 import safe_fs
 
 
+def staggered_opencode_edit(first, journal_ready, second_at_lock):
+    import runtime_activation
+
+    write_journal = runtime_activation._write_journal
+    enter_locks = safe_fs.TargetLocks.__enter__
+
+    def pause_after_journal(path, runtime, status, records):
+        write_journal(path, runtime, status, records)
+        if status == "applying" and not journal_ready.is_set():
+            journal_ready.set()
+            if not second_at_lock.wait(120):
+                raise TimeoutError("second writer did not reach the installation locks")
+
+    def enter_after_journal(locks):
+        second_at_lock.set()
+        return enter_locks(locks)
+
+    if first:
+        with mock.patch.object(runtime_activation, "_write_journal", pause_after_journal):
+            settings.set_model("opencode", "profile/balanced", "example/next@high", source_root=ROOT)
+    else:
+        try:
+            with mock.patch.object(safe_fs.TargetLocks, "__enter__", enter_after_journal):
+                settings.set_model("opencode", "profile/deep", "off", source_root=ROOT)
+        finally:
+            second_at_lock.set()
+
+
 class ModelSettingsCliTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="model-settings-test-")
@@ -117,25 +145,35 @@ class ModelSettingsCliTest(unittest.TestCase):
         self.assertEqual(runtime_activation.status("opencode")["freshness"], "fresh")
 
     def test_concurrent_opencode_edits_keep_installed_agents_fresh(self):
-        from concurrent.futures import ThreadPoolExecutor
+        self.check_staggered_edits("linked")
+
+    def check_staggered_edits(self, mode):
+        import multiprocessing
         import runtime_activation
 
-        runtime_activation.activate("opencode", "linked", str(ROOT))
-        barrier = threading.Barrier(2)
-        def save(target, value):
-            barrier.wait(timeout=20)
-            return subprocess.run(
-                [sys.executable, "-c",
-                 "import sys; sys.path.insert(0,sys.argv[1]); import model_settings; "
-                 "model_settings.set_model('opencode',sys.argv[2],sys.argv[3],source_root=sys.argv[4])",
-                 str(HERE), target, value, str(ROOT)], capture_output=True, text=True, timeout=120)
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = [pool.submit(save, "profile/deep", "off"),
-                       pool.submit(save, "profile/balanced", "example/next@high")]
-            for future in results:
-                result = future.result()
-                self.assertEqual(result.returncode, 0, result.stderr)
+        runtime_activation.activate("opencode", mode, str(ROOT))
+        ctx = multiprocessing.get_context("spawn")
+        journal_ready, second_at_lock = ctx.Event(), ctx.Event()
+        writers = []
+        try:
+            for first in (True, False):
+                writer = ctx.Process(target=staggered_opencode_edit,
+                                     args=(first, journal_ready, second_at_lock))
+                writer.start()
+                writers.append(writer)
+                if first:
+                    self.assertTrue(journal_ready.wait(120), "first writer did not publish its journal")
+            for writer in writers:
+                writer.join(180)
+            self.assertEqual([writer.exitcode for writer in writers], [0, 0])
+        finally:
+            second_at_lock.set()
+            for writer in writers:
+                if writer.is_alive():
+                    writer.terminate()
+                writer.join()
+        transactions = runtime_activation.paths.harness_state_dir("opencode", "global") / "transactions"
+        self.assertFalse(list(transactions.glob("*")))
         agents = self.user_path("opencode").parent.parent / "agents"
         self.assertFalse((agents / "deep.md").exists())
         self.assertIn("model: example/next", (agents / "general-purpose.md").read_text())
