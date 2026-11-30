@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 from collections.abc import Mapping
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 
@@ -1367,6 +1369,35 @@ def review_blocking_handoff(
     )
 
 
+REVIEW_DIALOGUE_REPORT_BYTES = 256 * 1024
+
+
+def review_dialogue_report_bytes(path: Path) -> bytes:
+    """Bounded read of a regular report without following a replaced leaf."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > REVIEW_DIALOGUE_REPORT_BYTES:
+            raise ValueError("review-report-not-a-bounded-file")
+        body = stream.read(REVIEW_DIALOGUE_REPORT_BYTES + 1)
+        if len(body) != info.st_size or os.fstat(stream.fileno()).st_mtime_ns != info.st_mtime_ns:
+            raise ValueError("review-report-changed-during-read")
+        return body
+
+
+def blocking_review_evidence(terminal: Mapping[str, object]) -> dict[str, str]:
+    """Retain the verdict's existing report reference and its advisory byte binding."""
+    encoded = str(terminal.get("artifact_path_b64") or "")
+    if not encoded:
+        return {}
+    evidence = {"review_artifact_b64": encoded}
+    try:
+        path = Path(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode())
+        evidence["review_artifact_sha256"] = hashlib.sha256(review_dialogue_report_bytes(path)).hexdigest()
+    except (OSError, ValueError):
+        pass  # Optional dialogue on this report is unavailable. The verdict still stands.
+    return evidence
+
+
 def carrier_terminal_note(
     path: str | Path | None,
     *,
@@ -1401,9 +1432,7 @@ def carrier_terminal_note(
             extra["reconcile_reason"] = "completed-audit-with-findings"
         elif worker_type == REVIEW_WORKER_TYPE and review_blocking_handoff(view, REVIEW_WORKER_TYPE):
             compat = {**compat, "failure_note": REVIEW_BLOCKING_NOTE}
-            encoded = str(view.get("artifact_path_b64") or "")
-            if encoded:
-                extra["review_artifact_b64"] = encoded
+            extra.update(blocking_review_evidence(view))
     return compat, extra
 
 

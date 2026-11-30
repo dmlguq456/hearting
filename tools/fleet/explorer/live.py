@@ -974,6 +974,8 @@ def _node_detail(node, now):
         result["depends_on"] = tuple(deps)
     if node.get("parallel_group") is not None:
         result["parallel_group"] = str(node.get("parallel_group"))
+    if isinstance(node.get("review_dialogue"), Mapping):
+        result["review_dialogue"] = node["review_dialogue"]
     return result
 
 
