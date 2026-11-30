@@ -1495,6 +1495,18 @@ class StartTest(_TmpRootMixin, unittest.TestCase):
                 if diagnostic.startswith("herdr-stderr-"):
                     self.assertLessEqual(len(diagnostic.removeprefix("herdr-stderr-")), 80)
 
+    def test_start_with_first_text_keeps_herdr_code_but_hides_stderr(self):
+        for error, expected in (({"code": "agent_name_taken"}, "agent_name_taken"),
+                                (None, "herdr-start-failed")):
+            with self.subTest(error=error), mock.patch("builtins.print") as output, \
+                 mock.patch.object(peer_steward.shutil, "which", return_value="/usr/bin/herdr"), \
+                 mock.patch.object(peer_steward.subprocess, "run", return_value=subprocess.CompletedProcess(
+                     [], 1, stdout=json.dumps({"error": error}), stderr="secret-first-message")):
+                self._start(agent_args=["secret-first-message"])
+            line = output.call_args[0][0]
+            self.assertIn("reason=" + expected, line)
+            self.assertNotIn("secret-first-message", line)
+
     def test_agent_args_pass_through_after_prefix_flags(self):
         with mock.patch.object(peer_steward.shutil, "which", return_value="/usr/bin/herdr"), \
              mock.patch.object(peer_steward.subprocess, "run",

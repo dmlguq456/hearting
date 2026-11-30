@@ -3084,6 +3084,7 @@ repository bridge into the current endpoint ledger. Missing or conflicting
 evidence stops expansion. These aliases are outside receipt, wake, ACK, report,
 and peer-message authority.
 
+When the message for a new session is already known, include it at start: `peer-steward start <name> --kind <kind> -- <text>` (OpenCode: `-- --prompt <text>`; its first positional argument is the project path). A start message has no ref, receipt or ACK; send a `prompt` when those are needed.
 Starting a peer honors the requested project in the launched runtime: Codex receives
 `--cd`, interactive OpenCode receives its positional project, and Claude changes the
 idle pane shell's cwd before the agent starts. Any cwd or PATH bootstrap waits for an
