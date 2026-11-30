@@ -25,6 +25,7 @@ import io
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -206,6 +207,8 @@ def request(args, steward):
         return _refuse("request=-", "discussion-needs-new-request")
     if deadline is not None and not discussion:
         return _refuse("request=-", "deadline-needs-discussion")
+    if deadline is not None and deadline <= time.time():
+        return _refuse("request=-", "deadline-past")
     if _ID.fullmatch(args.target or ""):
         if getattr(args, "route", None):
             return _refuse("request=%s" % args.target, "route-needs-new-request")

@@ -99,6 +99,14 @@ class DiscussionTest(fixture.Fixture):
         self.assertEqual(pr.load(rq)["state"], "cancelled")
         self.assertTrue(pm._request_withdrawn({"state": "pending", "refs": [pr.ref_for(rq, 1, "request")]}))
 
+    def test_past_deadline_is_refused_before_a_request_opens(self):
+        before = set(pr._record_ids())
+        for value in ("0", str(int(time.time()) - 60)):
+            rc, out = self.cli(A, "request", "bee", "too late", "--discussion", "--deadline", value)
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn("reason=deadline-past", out)
+        self.assertEqual(set(pr._record_ids()), before)
+
     def test_partial_followup_and_final_are_four_messages_in_one_revision(self):
         rq = self.seed()
         self.partial(rq)
