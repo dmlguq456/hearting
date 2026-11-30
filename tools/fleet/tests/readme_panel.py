@@ -336,8 +336,8 @@ def projection(world, harness, sid, *, columns=40, rows=46, state="working", pop
     patches = [
         mock.patch("time.time", return_value=now),
         mock.patch.object(human_wait_state, "cached_statusline",
-                          lambda h, s: (world.counts(h, s), world.labels.get(h + "\0" + s, ""))),
-        mock.patch.object(human_wait_state, "cached_view", lambda request=False: world.view()),
+                          lambda h, s, **_: (world.counts(h, s), world.labels.get(h + "\0" + s, ""))),
+        mock.patch.object(human_wait_state, "cached_view", lambda **_: world.view()),
         mock.patch.object(session_tidy, "resolve_seat", lambda *a, **k: None),
         mock.patch.object(session_tidy, "prompt_display", lambda seat, h, s, **k: world.display(s)),
         mock.patch.object(session_tidy, "waiting_notice_display",
@@ -352,9 +352,9 @@ def projection(world, harness, sid, *, columns=40, rows=46, state="working", pop
         mock.patch.object(session_shell, "_sent_peer_messages",
                           lambda s, limit=8: ([dict(row) for row in world.sent.get(s, [])], [])),
         mock.patch.object(session_shell, "_request_views",
-                          lambda h, s, n, errors=None: (json.loads(json.dumps(world.requests.get(s, []))), [])),
+                          lambda h, s, n, errors=None, **_: (json.loads(json.dumps(world.requests.get(s, []))), [])),
         mock.patch.object(session_shell, "session_questions",
-                          lambda h, s, view=None, retained=(), elsewhere=None: json.loads(json.dumps(world.questions.get(s, [])))),
+                          lambda h, s, **_: json.loads(json.dumps(world.questions.get(s, [])))),
         mock.patch.dict(os.environ, {"TERM": "xterm-256color"}),
         # The USAGE section reads the usage records Fleet keeps for the other two harnesses.
         mock.patch.object(usage_cache, "read", lambda name: {"payload": dict(DEMO_USAGE.get(name, {}))}),
