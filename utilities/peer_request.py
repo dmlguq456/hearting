@@ -32,8 +32,8 @@ applies the reservation (`settle`): the seal is the evidence. A reservation
 whose seal does not exist stays in the record, shown as not confirmed, in both
 sessions' lists; it is never removed for that.
 
-Lock order: the per-request lock is the outermost lock. Nothing seals or
-delivers a message while holding it, and code holding a pending or seat lock
+Lock order: the discussion lock precedes the per-request lock and may span delivery.
+Nothing seals or delivers under a per-request lock. A pending or seat lock holder
 only reads request records (they are replaced atomically).
 """
 
@@ -481,8 +481,10 @@ def _apply(record, entry, transfer_ref=None):
         target = revision_of(record, entry["revision"])
         if target is None:
             return None
+        anchor = discussion_parent(record) if target["n"] == 1 else None
+        pair = (load(anchor) or {}).get("discussion_pair", {}) if anchor else {}
         late = bool(entry.get("late") or target.get("state") != "current"
-                    or record["state"] in _CLOSED_STATES)
+                    or record["state"] in _CLOSED_STATES or "summary" in pair)
         started = target.get("created") or record["created"]
         applied = {"n": entry["n"], "revision": entry["revision"], "kind": entry["kind"],
                    "result": entry.get("result", ""), "remaining": entry.get("remaining", ""),
@@ -605,6 +607,10 @@ def abort(request_id, reserved_ref):
         mine = [e for e in _sending(record) if e.get("ref") == reserved_ref]
         if not mine or any(_sealed(request_id, e) is not False for e in mine):
             return False  # sealed, or not known to be absent: kept for the next access
+        if record["state"] == "preparing" and discussion_parent(record):
+            mine[0]["ref"] = secrets.token_hex(16)
+            _store(record)
+            return True  # Keep both request IDs even if one opening could not seal.
         record["sending"] = [e for e in _sending(record) if e.get("ref") != reserved_ref]
         if record["state"] == "preparing" and not record["revisions"] and not record["sending"]:
             with contextlib.suppress(OSError):
@@ -616,15 +622,16 @@ def abort(request_id, reserved_ref):
 
 # --- creation and revisions -------------------------------------------------
 
-def open_request(requester, recipient, *, title, address="", label="", discussion=False, deadline=None):
+def open_request(requester, recipient, *, title, address="", label="", discussion=False, deadline=None,
+                 pair=None, parent=None):
     """Write a new request with revision 1 reserved: ``(record, reservation)``.
 
     It is listed for both sessions at once (as not confirmed until its seal exists)."""
     if not (_endpoint(requester) and _endpoint(recipient)):
         raise ValueError("request-endpoint-invalid")
     directory = requests_dir(create=True)
-    for _attempt in range(8):
-        request_id = "rq-" + secrets.token_hex(3)
+    for _attempt in range(1 if parent else 8):
+        request_id = parent["discussion_pair"]["id"] if parent else "rq-" + secrets.token_hex(3)
         now = time.time()
         record = {"schema": SCHEMA, "id": request_id, "title": clean(title, _TITLE_LIMIT),
                   "created": now, "updated": now,
@@ -636,6 +643,14 @@ def open_request(requester, recipient, *, title, address="", label="", discussio
             if deadline is not None:
                 record["discussion_deadline"] = min(deadline, record["discussion_deadline"])
         entry = _reservation(record, "revision", "request", 1, 1, label=clean(label, 80))
+        if pair:
+            peer_id = "rq-" + secrets.token_hex(3)
+            if peer_id == request_id or _record_path(peer_id).exists():
+                continue
+            record["discussion_pair"] = dict(pair, id=peer_id, label=entry["label"])
+        if parent:
+            record["discussion_parent"] = parent["id"]
+            record["discussion_deadline"] = parent["discussion_deadline"]
         if _publish_new(directory / (request_id + ".json"), record):
             with contextlib.suppress(OSError, ValueError):
                 _index_record(record)
@@ -749,7 +764,7 @@ def discussion_report_kinds(record, target, received):
     if not received(target["transfer_ref"]) or any(report["kind"] != "partial" for report in reports):
         return ()
     if not reports:
-        return ("partial", "final", "reject")
+        return ("partial", "reject") if discussion_parent(record) else ("partial", "final", "reject")
     if not reports[0].get("transfer_ref"):
         return ()
     followup = _discussion_followup(record, target)
@@ -760,6 +775,76 @@ def discussion_report_kinds(record, target, received):
 
 def discussion_summary(result, remaining, evidence):
     return "결론: %s\n남은 이견: %s\n근거: %s" % (result or "-", remaining or "-", evidence or "-")
+
+
+def discussion_parent(record):
+    anchor = record.get("discussion_parent") or (record["id"] if record.get("discussion_pair") else None)
+    return anchor if isinstance(anchor, str) and _ID.fullmatch(anchor) else None
+
+
+def discussion_lock(record):
+    anchor = discussion_parent(record)
+    return request_lock("discussion-" + anchor) if anchor else contextlib.nullcontext()
+
+
+def discussion_records(record):
+    root = load(discussion_parent(record))
+    if not root or not (pair := root.get("discussion_pair")):
+        return []
+    peer = load(pair["id"])
+    if (peer and peer.get("discussion_parent") == root["id"] and record["id"] in (root["id"], peer["id"])
+            and peer["requester"] == root["requester"] and peer["recipient"] == pair["recipient"]
+            and peer.get("discussion_deadline") == root["discussion_deadline"]):
+        return [root, peer]
+    return [root] if record["id"] == root["id"] else []
+
+
+def discussion_cross_ready(record, received):
+    records = discussion_records(record)
+    return (len(records) == 2 and "summary" not in records[0]["discussion_pair"]
+            and all(item["state"] != "cancelled"
+                    and not any(e["n"] > 1 for e in _sending(item, "revision") + item["revisions"])
+                    and (partial := discussion_partial(item)) and received(partial["transfer_ref"])
+                    for item in records))
+
+
+def _pair_summary(records):
+    result, remaining, evidence = [], [], []
+    for record in records:
+        replies = [r for r in record["reports"] if r["revision"] == 1 and not r["late"]]
+        answer = next((r for r in reversed(replies) if r["kind"] != "reject"), {})
+        last = replies[-1] if replies else {}
+        result.append(answer.get("result"))
+        if last.get("kind") != "final":
+            missing = last["result"] if last.get("kind") == "reject" else "최종 답"
+            remaining.append("[%s] %s" % (_name(record["recipient"]), missing))
+        remaining.append(answer.get("remaining"))
+        evidence.extend("%s 판 1 답 %d" % (record["id"], r["n"]) for r in replies)
+    if len(records) == 1:
+        remaining.append("[%s] 최종 답" % _name(records[0]["discussion_pair"]["recipient"]))
+    return discussion_summary(*(" · ".join(filter(None, items)) for items in (result, remaining, evidence)))
+
+
+def settle_discussion(record, *, now=None, summary=None, stop=False):
+    """Settle both records and close the shared first revision under discussion_lock."""
+    now = time.time() if now is None else now
+    records = [settle(item["id"], now=now) for item in discussion_records(record)]
+    if not records or not all(records):
+        raise ValueError("discussion-unknown")
+    root = records[0]
+    if "summary" in root["discussion_pair"]:
+        return records
+    if stop or now >= root["discussion_deadline"] or any(_latest_revision(item)[0] > 1 for item in records):
+        summary = _pair_summary(records)
+    elif summary is not None and (len(records) != 2 or any(item["state"] not in _CLOSED_STATES for item in records)):
+        raise ValueError("discussion-incomplete")
+    if summary is not None:
+        with request_lock(root["id"]):
+            root = _load_for_update(root["id"])
+            root["discussion_pair"]["summary"] = summary
+            _store(root)
+            records[0] = root
+    return records
 
 
 def _settled_for_update(request_id):
@@ -781,6 +866,9 @@ def reserve_message(request_id, *, label=None, digest=None, received=None):
             raise ValueError("request-incomplete")
         newest, newest_label = _latest_revision(record)
         target = revision_of(record, newest)
+        if received and discussion_parent(record) and newest > 1:
+            if label is None or label == revision_of(record, 1)["label"]:
+                raise ValueError("discussion-closed")
         discussion = discussion_revision(record, newest) and (label is None or label == newest_label)
         if discussion:
             previous = _discussion_followup(record, target)
@@ -800,6 +888,8 @@ def reserve_message(request_id, *, label=None, digest=None, received=None):
             if previous:
                 raise ValueError("discussion-followup-used")
             if not received or not discussion_followup_ready(record, target, received):
+                raise ValueError("discussion-partial-unreceived")
+            if discussion_parent(record) and not discussion_cross_ready(record, received):
                 raise ValueError("discussion-partial-unreceived")
             entry = _reservation(record, "followup", "followup", newest, 1,
                                  label=newest_label, discussion_digest=digest)
@@ -992,6 +1082,10 @@ def withdrawn(row):
             return True
         if discussion_revision(record, parsed["revision"]) and _discussion_due(record, time.time()):
             return True
+        if parsed["role"] == "followup" and parsed["revision"] == 1 and (anchor := discussion_parent(record)):
+            root = load(anchor)
+            if root and "summary" in root.get("discussion_pair", {}):
+                return True
         revision = revision_of(record, parsed["revision"])
         if revision is not None and revision.get("state") in ("superseded", "cancelled"):
             return True
@@ -1099,6 +1193,9 @@ def maintain(now=None):
                                       or after["state"] != record["state"]):
                 settled += 1
             record = after or record
+        if (pair := (record or {}).get("discussion_pair")) and "summary" not in pair:
+            with contextlib.suppress(OSError, ValueError), discussion_lock(record):
+                settle_discussion(record, now=now)
         if reserved_route(record, include_assigned=True):
             reserved.append(request_id)
     return {"settled": settled, "pruned": len(prune(now)), "reserved": reserved}
