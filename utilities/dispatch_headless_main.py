@@ -270,10 +270,13 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
     if getattr(args, "continues_attempt_id", None):
         import unit_continue
         plan = unit_continue.plan_for_args(args, args.jobs_path, Path(h.__file__).resolve().parents[1].name)
-        if plan is not None and plan.kind == "resumed":
+        if unit_continue.is_review_reply(route, args):
+            task = unit_continue.review_reply_prompt(plan, task)
+        elif plan is not None and plan.kind == "resumed":
             # The woken session holds the brief and the kernel's rules already: only this turn's facts and text.
             return unit_continue.turn_prompt(args, plan, dispatch_metadata_prompt(h, args), task, args.jobs_path)
-        task = unit_continue.turn_prompt(args, plan, "", task, args.jobs_path)
+        else:
+            task = unit_continue.turn_prompt(args, plan, "", task, args.jobs_path)
     persona = wb.unit_persona_body(h.ROOT, args.unit, wb.unit_route_field(args)) or ""
     stance = wb.unit_stance_text(h.ROOT, args.unit)
     unit_text = "\n\n".join(part for part in (stance if stance and stance not in persona else "", persona) if part)

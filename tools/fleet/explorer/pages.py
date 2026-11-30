@@ -789,6 +789,10 @@ def _stage_lines(stage, room):
     lines.append([_lab("unit"), (clip(str(stage.get("unit") or ""), room), "dim")])
     if stage.get("says"):
         lines.append([_lab("says"), (clip(stage["says"], room), "now_sub")])
+    if dialogue := stage.get("review_dialogue"):
+        status = f"{dialogue['state']} · {dialogue['replies']}/2 replies"
+        lines.append([_lab("reply"), (clip(status, room), "now_sub")])
+        lines.append([_lab("report"), (clip(dialogue["reference"], room), "title_dim")])
     return lines
 
 

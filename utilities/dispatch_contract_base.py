@@ -263,6 +263,7 @@ ATTEMPT_TERMINAL_EVIDENCE_KEYS = {
     # FAIL handoff (urlsafe base64, padding stripped), sealed at close time so
     # the owner-closure gate in capability-route.py can re-verify it.
     "review_artifact_b64",
+    "review_artifact_sha256",
     # Owner-closure seal (capability-route.py, OPERATIONS §5.10): written only
     # through `_updated_attempt_metadata(..., terminal=True)` so the operator-
     # chosen evidence path is sanitized like every other terminal value.

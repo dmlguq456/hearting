@@ -2636,6 +2636,7 @@ def _rates_from_payload(p, *, window_durations=None):
 
 
 _ACCT = {"ts": 0.0, "data": None}
+LOGIN_REJECTED_REASONS = {"http-401": "authentication-rejected", "http-403": "authentication-forbidden"}
 
 
 def _credit_metadata(source):
@@ -2670,7 +2671,9 @@ def _api_usage():
     Rollout samples update only when a session is used, so an active probe is
     the reliable primary source. Return None on any failure
     (expired token, offline, schema change) — the rollout scan below remains the fallback."""
-    return _api_usage_detail()[0]
+    payload, reason = _api_usage_detail()
+    _ACCT["rejected"] = LOGIN_REJECTED_REASONS.get(reason)   # shown beside the cached value
+    return payload
 
 
 def _api_usage_detail():
