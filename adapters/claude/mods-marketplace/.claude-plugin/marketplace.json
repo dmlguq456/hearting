@@ -1,0 +1,13 @@
+{
+  "name": "hearting-mods",
+  "owner": {
+    "name": "hearting"
+  },
+  "plugins": [
+    {
+      "name": "hearting-emphasis-color",
+      "source": "./plugins/hearting-emphasis-color",
+      "description": "Draws **strong** spans of Claude answers in red."
+    }
+  ]
+}

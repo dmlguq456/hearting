@@ -53,17 +53,24 @@ Official surfaces: [CLI flags](https://code.claude.com/docs/en/cli-reference),
 
 `~/.claude/*` should point at `claude_setting/*`, not directly at common files.
 
-`adapters/claude/mods/emphasis-color/` is the source of the `hearting-emphasis-color` plugin of the
-Claude marketplace (`adapters/claude/plugin-marketplace/plugins/hearting-emphasis-color/`, a copy
-`sync-native-plugin.py` makes and `--check` compares, listed in the generated `marketplace.json`).
-It is not installed or enabled by Hearting and the session shell does not pass it to Claude: the
-user runs `claude plugin marketplace add "${XDG_DATA_HOME:-$HOME/.local/share}/hearting/current/adapters/claude/plugin-marketplace"`
-and `claude plugin install hearting-emphasis-color@hearting` (the `current` link, so an update
-brings the new release's mod). `claude plugin disable hearting-emphasis-color@hearting` turns it
-off. It draws `**strong**` red through the `ui.render` mod hook and leaves other blocks to the
-engine. It reaches every Claude that uses the user's HOME (shell window, own terminal, `/bg`,
-`claude -p`), not Hearting workers (their own HOME drops enabled plugins). `plugin.json` has no
-`version`. The `hearting-claude` conflict check in `runtime_activation.py` looks at that name only.
+`adapters/claude/mods/emphasis-color/` is the source of the `hearting-emphasis-color` plugin. It
+ships in its own generated marketplace, `hearting-mods` (`adapters/claude/mods-marketplace/`,
+copied by `sync-native-plugin.py`, compared by `--check`, which also rejects a link or an unexpected
+file there). It is a separate marketplace on purpose: `hearting install --runtime claude --plugin`
+registers the `hearting` marketplace (with `hearting-claude`) at a numbered release path, and a
+shared name would let that command re-point the mod's marketplace. Hearting does not install or
+enable the mod and the session shell does not pass it to Claude: the user runs
+`claude plugin marketplace add "${XDG_DATA_HOME:-$HOME/.local/share}/hearting/current/adapters/claude/mods-marketplace"`
+and `claude plugin install hearting-emphasis-color@hearting-mods` (the standard standalone install;
+with `HARNESS_DATA_ROOT`, that store's `current`; the `current` link, so an update brings the new
+release's mod). `claude plugin disable hearting-emphasis-color@hearting-mods` turns it off;
+`uninstall` removes only that registration (Claude's cache and backups stay Claude's), and removing
+the `hearting-mods` marketplace removes every plugin of it, unrelated to `hearting-claude`. It draws
+`**strong**` red through the `ui.render` mod hook and leaves other blocks to the engine. It reaches
+every Claude process that reads the same Claude settings (shell window, own terminal, `/bg`,
+`claude -p`; another `CLAUDE_CONFIG_DIR` is not reached), not Hearting workers (their own HOME
+drops enabled plugins). `plugin.json` has no `version`. The `hearting-claude` conflict check in
+`runtime_activation.py` looks at that name only.
 
 ## Worklog And Agent Notes Realization
 

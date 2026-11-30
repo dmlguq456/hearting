@@ -45,11 +45,18 @@ MARKETPLACE_ROOT = ADAPTER / "plugin-marketplace"
 MARKETPLACE = MARKETPLACE_ROOT / ".claude-plugin" / "marketplace.json"
 PLUGIN_ROOT = MARKETPLACE_ROOT / "plugins" / PLUGIN_NAME
 # The red-emphasis mod: its source stays at `adapters/claude/mods/emphasis-color/` (like
-# `skills/` and `hooks/`); the marketplace folder is generated, so the generator copies the three
-# files and `--check` compares them. The user turns it on in Claude's settings; this never does.
+# `skills/` and `hooks/`); its own marketplace, `hearting-mods`, is generated, so the generator
+# copies the three files and `--check` compares them. It is a separate marketplace from
+# `hearting` so that `hearting install --runtime claude --plugin` (which registers `hearting` at
+# a numbered release path) can never re-point it. The user turns the mod on in Claude's
+# settings; this never does.
 MOD_NAME = "hearting-emphasis-color"
+MOD_MARKET_NAME = "hearting-mods"
 MOD_SOURCE = ADAPTER / "mods" / "emphasis-color"
-MOD_ROOT = MARKETPLACE_ROOT / "plugins" / MOD_NAME
+MOD_MARKET_ROOT = ADAPTER / "mods-marketplace"
+MOD_MARKETPLACE = MOD_MARKET_ROOT / ".claude-plugin" / "marketplace.json"
+MOD_ROOT = MOD_MARKET_ROOT / "plugins" / MOD_NAME
+MOD_DESCRIPTION = "Draws **strong** spans of Claude answers in red."
 MOD_FILES = (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.js")
 SKILLS = ADAPTER / "skills"
 # Stage skills stay in adapters/claude/skills (workers read them by path) but are not
@@ -124,10 +131,21 @@ def marketplace_json() -> dict:
                     "Portable agent harness — skills/agents/hooks projection for Claude Code."
                 ),
             },
+        ],
+    }
+
+
+def mod_marketplace_json() -> dict:
+    return {
+        "name": MOD_MARKET_NAME,
+        "owner": {
+            "name": "hearting",
+        },
+        "plugins": [
             {
                 "name": MOD_NAME,
                 "source": f"./plugins/{MOD_NAME}",
-                "description": "Draws **strong** spans of Claude answers in red.",
+                "description": MOD_DESCRIPTION,
             },
         ],
     }
@@ -205,26 +223,58 @@ def check_portable_bundle(stale: list[str]) -> None:
                     stale.append(str(target.relative_to(ROOT)))
 
 def sync_mod() -> None:
+    """Build the plugin copy beside its final place, swap it in, and list it last, so a failure
+    never leaves a half-empty plugin that the marketplace list advertises."""
     for relative in MOD_FILES:
-        if not (MOD_SOURCE / relative).is_file():
-            raise SystemExit(f"Claude emphasis mod file is missing: {MOD_SOURCE / relative}")
-    if MOD_ROOT.exists():
-        shutil.rmtree(MOD_ROOT)
-    for relative in MOD_FILES:
-        destination = MOD_ROOT / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(MOD_SOURCE / relative, destination)
+        source = MOD_SOURCE / relative
+        if source.is_symlink() or not source.is_file():
+            raise SystemExit(f"Claude emphasis mod file is missing or not a regular file: {source}")
+    plugins = MOD_ROOT.parent
+    plugins.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{MOD_NAME}.new.", dir=plugins))
+    retired: Path | None = None
+    try:
+        staging.chmod(0o755)  # mkdtemp makes it 0700; the folder a Claude install copies should look like any other
+        for relative in MOD_FILES:
+            destination = staging / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(MOD_SOURCE / relative, destination)
+        if MOD_ROOT.exists() or MOD_ROOT.is_symlink():
+            retired = Path(tempfile.mkdtemp(prefix=f".{MOD_NAME}.old.", dir=plugins))
+            os.replace(MOD_ROOT, retired / MOD_NAME)
+        try:
+            os.replace(staging, MOD_ROOT)
+        except BaseException:
+            if retired is not None and not MOD_ROOT.exists():
+                os.replace(retired / MOD_NAME, MOD_ROOT)
+            raise
+    finally:
+        for leftover in (staging, retired):
+            if leftover is not None and (leftover.exists() or leftover.is_symlink()):
+                shutil.rmtree(leftover, ignore_errors=True)
+    write_json(MOD_MARKETPLACE, mod_marketplace_json())
 
 
 def check_mod(stale: list[str]) -> None:
-    expected = {MOD_ROOT / relative for relative in MOD_FILES}
+    """Three regular files and the list, nothing else: a link or an unexpected file is stale
+    (a bytecode cache is not)."""
+    expected = {MOD_ROOT / relative for relative in MOD_FILES} | {MOD_MARKETPLACE}
     for relative in MOD_FILES:
         source, target = MOD_SOURCE / relative, MOD_ROOT / relative
-        if not source.is_file() or not target.is_file() or target.read_bytes() != source.read_bytes():
+        if (source.is_symlink() or not source.is_file() or target.is_symlink() or not target.is_file()
+                or target.read_bytes() != source.read_bytes()):
             stale.append(str(target.relative_to(ROOT)))
-    if MOD_ROOT.exists():
-        for target in MOD_ROOT.rglob("*"):
-            if target.is_file() and target not in expected and not _bytecode_cache(target):
+    check_file(MOD_MARKETPLACE, json.dumps(mod_marketplace_json(), indent=2, ensure_ascii=False) + "\n", stale)
+    if MOD_MARKET_ROOT.is_symlink():
+        stale.append(str(MOD_MARKET_ROOT.relative_to(ROOT)))
+        return
+    for directory, subdirectories, files in os.walk(MOD_MARKET_ROOT):
+        subdirectories[:] = [name for name in subdirectories if name != "__pycache__"]
+        for name in subdirectories + files:
+            target = Path(directory) / name
+            if target.is_symlink():
+                stale.append(str(target.relative_to(ROOT)))
+            elif target.is_file() and target not in expected and not _bytecode_cache(target):
                 stale.append(str(target.relative_to(ROOT)))
 
 
@@ -271,7 +321,7 @@ def sync() -> None:
 
 
 def check_file(path: Path, expected: str, stale: list[str]) -> None:
-    if not path.exists() or path.read_text(encoding="utf-8") != expected:
+    if path.is_symlink() or not path.exists() or path.read_text(encoding="utf-8") != expected:
         stale.append(str(path.relative_to(ROOT)))
         return
     # Git preserves the executable bit for regular files, not group/other

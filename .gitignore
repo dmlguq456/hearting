@@ -32,6 +32,8 @@ plugins/
 !adapters/opencode/plugins/**
 !adapters/claude/plugin-marketplace/
 !adapters/claude/plugin-marketplace/**
+!adapters/claude/mods-marketplace/
+!adapters/claude/mods-marketplace/**
 
 # Python bytecode caches (per-machine, ephemeral)
 __pycache__/

@@ -8,11 +8,6 @@
       "name": "hearting-claude",
       "source": "./plugins/hearting-claude",
       "description": "Portable agent harness — skills/agents/hooks projection for Claude Code."
-    },
-    {
-      "name": "hearting-emphasis-color",
-      "source": "./plugins/hearting-emphasis-color",
-      "description": "Draws **strong** spans of Claude answers in red."
     }
   ]
 }

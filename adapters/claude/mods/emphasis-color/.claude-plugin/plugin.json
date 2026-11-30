@@ -1,6 +1,6 @@
 {
   "name": "hearting-emphasis-color",
-  "description": "Draws **strong** spans of Claude answers in red inside the Hearting session shell window.",
+  "description": "Draws **strong** spans of Claude answers in red.",
   "author": {
     "name": "hearting"
   }

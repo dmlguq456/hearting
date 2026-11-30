@@ -1,9 +1,10 @@
 """Claude's session-shell window draws **strong** red through one mod; nothing else changes.
 
 Covers the block split (which shapes the mod draws and which stay with the engine), the theme
-colour, the fall-back to the engine's own drawing, and that the mod ships as a plugin of Hearting's
-Claude marketplace (the user turns it on; the window start carries nothing). The real window is
-checked in the change's capture report.
+colour, the fall-back to the engine's own drawing, and that the mod ships as the one plugin of its
+own marketplace, `hearting-mods` (the user turns it on; the window start carries nothing; it reaches
+every Claude process that reads the same Claude settings, not only the session shell window). The
+real window is checked in the change's capture report.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -215,25 +216,139 @@ class ReviewFindingsTest(unittest.TestCase):
 
 
 class MarketplaceCopyTest(unittest.TestCase):
-    """The mod ships as a plugin of Hearting's Claude marketplace; the user turns it on in Claude's settings."""
-    MARKET = ROOT / "adapters/claude/plugin-marketplace"
+    """The mod ships as the one plugin of its own marketplace `hearting-mods`; the user turns it on in Claude's settings."""
+    MARKET = ROOT / "adapters/claude/mods-marketplace"
+    FILES = (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.js")
 
-    def test_the_marketplace_lists_the_mod_and_carries_the_three_files_unchanged(self):
-        listed = {p["name"]: p for p in json.loads((self.MARKET / ".claude-plugin/marketplace.json").read_text())["plugins"]}
-        self.assertEqual(listed["hearting-emphasis-color"]["source"], "./plugins/hearting-emphasis-color")
+    def test_the_marketplace_is_named_hearting_mods_and_lists_only_the_mod(self):
+        market = json.loads((self.MARKET / ".claude-plugin/marketplace.json").read_text())
+        self.assertEqual(market["name"], "hearting-mods")
+        self.assertEqual([(p["name"], p["source"]) for p in market["plugins"]],
+                         [("hearting-emphasis-color", "./plugins/hearting-emphasis-color")])
+        self.assertEqual(market["plugins"][0]["description"], json.loads((MOD / ".claude-plugin/plugin.json").read_text())["description"])
+
+    def test_the_copy_carries_the_three_files_unchanged_and_nothing_else(self):
         copy = self.MARKET / "plugins/hearting-emphasis-color"
-        for relative in (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.js"):
+        for relative in self.FILES:
             self.assertEqual((copy / relative).read_bytes(), (MOD / relative).read_bytes(), relative)
+        found = sorted(str(p.relative_to(copy)) for p in copy.rglob("*") if p.is_file() and p.suffix != ".pyc")
+        self.assertEqual(found, sorted(self.FILES))
+
+    def test_the_hearting_claude_marketplace_no_longer_carries_the_mod(self):
+        old = ROOT / "adapters/claude/plugin-marketplace"
+        market = json.loads((old / ".claude-plugin/marketplace.json").read_text())
+        self.assertEqual(market["name"], "hearting")
+        self.assertEqual([p["name"] for p in market["plugins"]], ["hearting-claude"])
+        self.assertFalse((old / "plugins/hearting-emphasis-color").exists())
 
     def test_the_manifest_has_no_version(self):
         manifest = json.loads((MOD / ".claude-plugin/plugin.json").read_text())
         self.assertEqual(manifest["name"], "hearting-emphasis-color")
         self.assertNotIn("version", manifest, "no version: Claude reads the marketplace folder itself, so a new release's mod is used after update")
+        self.assertNotIn("window", manifest["description"], "the mod reaches every Claude process on the same settings, not only the window")
 
     def test_the_window_start_carries_nothing_for_the_mod(self):
         entry = (ROOT / "utilities/session-shell/entry.py").read_text()
         for word in ("plugin-dir", "emphasis", "CLAUDE_CODE_PLUGIN_DIRS"):
             self.assertNotIn(word, entry)
+
+
+class GeneratorTest(unittest.TestCase):
+    """`sync-native-plugin.py` on a scratch copy of the generator: a link or stray file is stale, and a failed copy never leaves a listed half-plugin."""
+    GENERATOR = ROOT / "adapters/claude/bin/sync-native-plugin.py"
+
+    def load(self, base):
+        # load the real generator, then point its folders at a scratch copy of the mod source
+        import importlib.util
+        shutil.copytree(MOD, base / "adapters/claude/mods/emphasis-color")
+        spec = importlib.util.spec_from_file_location("sync_native_plugin_scratch", self.GENERATOR)
+        module = importlib.util.module_from_spec(spec)
+        dont_write, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.dont_write_bytecode = dont_write
+        module.ROOT = base
+        module.MOD_SOURCE = base / "adapters/claude/mods/emphasis-color"
+        module.MOD_MARKET_ROOT = base / "adapters/claude/mods-marketplace"
+        module.MOD_MARKETPLACE = module.MOD_MARKET_ROOT / ".claude-plugin/marketplace.json"
+        module.MOD_ROOT = module.MOD_MARKET_ROOT / "plugins" / module.MOD_NAME
+        return module
+
+    def stale(self, module):
+        stale = []
+        module.check_mod(stale)
+        return stale
+
+    def test_check_rejects_links_and_unexpected_files_but_not_bytecode(self):
+        with tempfile.TemporaryDirectory(prefix="emph-gen-") as td:
+            base = Path(td)
+            module = self.load(base)
+            module.sync_mod()
+            self.assertEqual(self.stale(module), [])
+            plugin = module.MOD_ROOT
+            (plugin / "hooks/__pycache__").mkdir()
+            (plugin / "hooks/__pycache__/x.cpython-312.pyc").write_bytes(b"x")
+            (plugin / "hooks/register.pyc").write_bytes(b"x")
+            self.assertEqual(self.stale(module), [], "a bytecode cache is not stale")
+            # a link in place of one of the three files, even one with the same bytes
+            register = plugin / "hooks/register.js"
+            real = base / "real.js"
+            real.write_bytes(register.read_bytes())
+            register.unlink(); register.symlink_to(real)
+            self.assertTrue(any(item.endswith("hooks/register.js") for item in self.stale(module)))
+            register.unlink(); shutil.copy2(real, register)
+            self.assertEqual(self.stale(module), [])
+            # an unexpected link or file
+            (plugin / "hooks/extra-link").symlink_to(real)
+            self.assertTrue(any(item.endswith("hooks/extra-link") for item in self.stale(module)))
+            (plugin / "hooks/extra-link").unlink()
+            (plugin / "extra.txt").write_text("x")
+            self.assertTrue(any(item.endswith("extra.txt") for item in self.stale(module)))
+            (plugin / "extra.txt").unlink()
+            # a linked folder and a linked list
+            moved = base / "moved"
+            (plugin / "hooks").rename(moved); (plugin / "hooks").symlink_to(moved)
+            self.assertTrue(self.stale(module))
+            (plugin / "hooks").unlink(); moved.rename(plugin / "hooks")
+            self.assertEqual(self.stale(module), [])
+            listing = module.MOD_MARKETPLACE
+            saved = listing.read_bytes()
+            listing.unlink(); listing.symlink_to(base / "list.json"); (base / "list.json").write_bytes(saved)
+            self.assertTrue(any(item.endswith("marketplace.json") for item in self.stale(module)))
+
+    def test_a_failed_copy_leaves_the_old_plugin_and_the_list_alone(self):
+        with tempfile.TemporaryDirectory(prefix="emph-gen-") as td:
+            base = Path(td)
+            module = self.load(base)
+            module.sync_mod()
+            before = {p: p.read_bytes() for p in module.MOD_MARKET_ROOT.rglob("*") if p.is_file()}
+            (module.MOD_SOURCE / "hooks/register.js").write_text("changed\n")
+            real_copy = module.shutil.copy2
+            calls = []
+            def failing(src, dst, *a, **k):
+                calls.append(dst)
+                if len(calls) == 2:
+                    raise OSError("disk full")
+                return real_copy(src, dst, *a, **k)
+            module.shutil.copy2 = failing
+            with self.assertRaises(OSError):
+                module.sync_mod()
+            module.shutil.copy2 = real_copy
+            after = {p: p.read_bytes() for p in module.MOD_MARKET_ROOT.rglob("*") if p.is_file()}
+            self.assertEqual(after, before, "the old plugin and the list stay as they were; no staging folder is left")
+            self.assertEqual(sorted(p.name for p in module.MOD_ROOT.parent.iterdir()), ["hearting-emphasis-color"])
+
+    def test_the_list_is_written_after_the_plugin_is_in_place(self):
+        with tempfile.TemporaryDirectory(prefix="emph-gen-") as td:
+            module = self.load(Path(td))
+            order = []
+            real_write, real_replace = module.write_json, module.os.replace
+            module.write_json = lambda path, payload: (order.append(("list", module.MOD_ROOT.is_dir() and (module.MOD_ROOT / "hooks/register.js").is_file())), real_write(path, payload))
+            module.sync_mod()
+            module.write_json = real_write
+            self.assertEqual(order, [("list", True)], "the list entry is written only once the three files are in place")
+            self.assertEqual(self.stale(module), [])
 
 
 class ReviewRound2Test(unittest.TestCase):
