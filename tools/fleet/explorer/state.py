@@ -22,6 +22,8 @@ class NavState:
     drag: tuple = ()
     # Private, process-local selected question detail. serialize() deliberately omits it.
     question_overlay: object = field(default=None, repr=False, compare=False)
+    owner_note: object = field(default=None, repr=False)
+    owner_receipts: tuple = field(default=(), repr=False)
 
     def fold_map(self):
         return dict(self.folds)
@@ -38,6 +40,8 @@ class NavState:
         names = set(cls.__dataclass_fields__)
         values = {key: value[key] for key in names if key in value}
         values.pop("question_overlay", None)
+        values.pop("owner_note", None)
+        values.pop("owner_receipts", None)
         for key in ("folds", "scroll", "drag"):
             values[key] = tuple(tuple(item) for item in values.get(key, ()))
         values["parents"] = tuple(values.get("parents", ()))
@@ -1136,9 +1140,17 @@ def _reduce(state, event, frame=None):
     if not isinstance(event, Mapping):
         return state, ()
     kind, key = event.get("type", "key"), event.get("key")
+    if state.owner_note is not None:
+        from .owner_note import edit
+        return edit(state, key) if kind == "key" else (state, ())
     if kind in ("click", "action"):
         action = tuple(event.get("action", ()))
         if not action:
+            return state, ()
+        if action[0] == "owner-note.open" and len(action) == 2:
+            from .owner_note import Draft, Target
+            if isinstance(action[1], Target):
+                return replace(state, owner_note=Draft(action[1]), drag=()), ()
             return state, ()
         if action[0] in ("view", "tab") and len(action) > 1:
             view = str(action[1])
@@ -1697,6 +1709,9 @@ def _reduce(state, event, frame=None):
     if key in ("/", "F"):
         return state, (("command", "filter" if key == "/" else "feed"),)
     if key in ("enter", "\n"):
+        note = next((hit for hit in getattr(frame, "hits", ()) if hit.action[:1] == ("owner-note.open",)), None)
+        if note is not None:
+            return reduce(state, {"type": "click", "action": note.action}, frame)
         hit = event.get("hit")
         action = hit.action if hasattr(hit, "action") else hit
         if state.scope == "-" and not action:

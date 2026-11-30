@@ -90,6 +90,13 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def target_identity(metadata):
+    """Bind an input channel to the registry identity shown to its operator."""
+    keys = ("attempt_id", "harness", "owner_route_id", "owner_route_hash",
+            "route_id", "route_hash", "parent_sid", "supervisor_lease_nonce")
+    return _digest({key: metadata.get(key, "") for key in keys})
+
+
 def _target(jobs, attempt):
     row = exact_attempt_row(Path(jobs), attempt)
     meta = row.metadata
@@ -103,9 +110,37 @@ def _target(jobs, attempt):
             error.retry_when = ("A correction reaches a route owner; `capability-route close --route "
                                 "<this attempt id>` stops this attempt alone.")
         raise error
-    keys = ("attempt_id", "harness", "owner_route_id", "owner_route_hash",
-            "route_id", "route_hash", "parent_sid", "supervisor_lease_nonce")
-    return row, _digest({key: meta.get(key, "") for key in keys})
+    return row, target_identity(meta)
+
+
+def _require_live_target(jobs, row, target, expected):
+    """Recheck a displayed owner without resolving its ID to a successor."""
+    from dispatch_registry_cache import registry_view
+    from dispatch_replacement import effective_attempts, source_binding
+
+    meta = row.metadata
+    if target != expected or row.status not in {"open", "running"}:
+        raise InputError("owner-input-target-changed")
+    route_id = meta.get("owner_route_id") or meta.get("route_id")
+    route_hash = meta.get("owner_route_hash") or meta.get("route_hash")
+    route_file = Path(meta.get("owner_route_file") or meta.get("route_file") or "")
+    try:
+        route = json.loads(route_file.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise InputError("owner-input-target-changed") from exc
+    if ((route.get("route_id"), route.get("route_hash")) != (route_id, route_hash)
+            or route.get("owner_attempt_id") not in {None, "", "-", row.attempt_id}
+            or (source_binding(jobs, meta)
+                and effective_attempts(jobs, {row.attempt_id})[0] != {row.attempt_id})):
+        raise InputError("owner-input-target-changed")
+    for candidate in registry_view(Path(jobs)).route_alias_candidates(route_id):
+        if candidate.order <= row.order or candidate.status not in {"open", "running"}:
+            continue
+        other = candidate.completion_metadata()
+        if (other.get("worker_type") == "owner" and other.get("dispatch_depth") == "1"
+                and other.get("launch_started") == "1" and other.get("attempt_id") != row.attempt_id
+                and (other.get("owner_route_id") or other.get("route_id")) == route_id):
+            raise InputError("owner-input-target-changed")
 
 
 def _path(jobs, attempt):
@@ -287,7 +322,8 @@ def inspect(jobs, attempt):
         return result
 
 
-def submit(jobs, attempt, text, request_id=None, unit=None):
+def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_target=None):
+    """Submit a correction, optionally restricted to the displayed live owner."""
     if not text.strip() or len(text.encode()) > 65536:
         raise InputError("correction-text-empty-or-oversized")
     row, target = _target(jobs, attempt)
@@ -295,13 +331,15 @@ def submit(jobs, attempt, text, request_id=None, unit=None):
     request_id = request_id or "input-" + _digest([attempt, digest])[:32]
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id):
         raise InputError("correction-id-invalid")
-    moved = move_parked_consumer(jobs, row, target, request_id)
-    if (row.status in {"open", "running"} and not supervisor_lease_is_held(jobs, row.metadata)
-            and "consumer_release_moved_from" not in moved):
-        # Settlement takes the jobs lock before input admission takes its own
-        # lock. Storage failures leave the same open row available for retry.
-        from dispatch_completion_join import settle_finished_attempt
-        settle_finished_attempt(Path(jobs), row)
+    moved = {}
+    if expected_live_target is None:
+        moved = move_parked_consumer(jobs, row, target, request_id)
+        if (row.status in {"open", "running"} and not supervisor_lease_is_held(jobs, row.metadata)
+                and "consumer_release_moved_from" not in moved):
+            # Settlement takes the jobs lock before input admission takes its own
+            # lock. Storage failures leave the same open row available for retry.
+            from dispatch_completion_join import settle_finished_attempt
+            settle_finished_attempt(Path(jobs), row)
     with _locked(jobs, attempt) as (path, value):
         if value is None:
             raise InputError("owner-input-unsupported")
@@ -310,6 +348,8 @@ def submit(jobs, attempt, text, request_id=None, unit=None):
         row, target = _target(jobs, attempt)
         if value["target"] != target:
             raise InputError("owner-input-target-changed")
+        if expected_live_target is not None:
+            _require_live_target(jobs, row, target, expected_live_target)
         duplicate_item = None
         for item in value["requests"]:
             if item["id"] == request_id:
@@ -318,6 +358,8 @@ def submit(jobs, attempt, text, request_id=None, unit=None):
                 duplicate_item = item
                 break
         live = supervisor_lease_is_held(jobs, row.metadata)
+        if expected_live_target is not None and not live:
+            raise InputError("owner-input-target-changed")
         if duplicate_item is not None:
             result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata),
                       "request_id": request_id, "duplicate": True,

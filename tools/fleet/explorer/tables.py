@@ -2,7 +2,7 @@
 import re
 from collections.abc import Mapping
 from .live import current_route_counts, route_marker_state, unknown_kind, unknown_route_kind
-from .grid import CellGrid, cell_width
+from .grid import CellGrid, cell_width, put_fit
 from .style import recede_key
 from ..config import ui_text
 from ..palette import ROUTE_FIELDS, harness_spin, kind_intensity_key, kind_word_key, route_field, route_form, route_word
@@ -1881,8 +1881,32 @@ def draw_routes(grid, vm, state, x=34, y=3):
             cursor = grid.put(x + cols["title"], y, "└ kind ", "dim", limit=right)
             # The unfolded owner is whole (harness, model, effort, profile), wrapped if need be.
             owner_words = [] if unit_route else [("  owner ", "dim")] + _owner_parts(route)
-            cursor, y = _put_wrapped(grid, cursor, y, kind_parts + owner_words,
+            from . import owner_note
+            note_target = route.get("owner_note_target") if state.view == "ROUTES" else None
+            note_receipt = owner_note.receipt_for(state, ident)
+            if (note_target and note_receipt and note_receipt.target != note_target
+                    and note_receipt.reason != "changed"):
+                note_receipt = None
+            note_button = owner_note.word("action") if note_target else ""
+            note_status = owner_note.status(note_receipt)
+            note_width = (cell_width(note_button) + (2 if note_button else 0)
+                          + sum(2 + cell_width(text) for text, _key in note_status))
+            cursor, y = _put_wrapped(grid, cursor, y, kind_parts + ([] if note_width else owner_words),
                                      right, x + cols["title"] + 2, next_row)
+            if note_width:
+                # The receipt can grow without moving the action to a different row.
+                _tint_row(grid, y, x - 1, right, 236)
+                y += 1
+                grid.fill(x - 1, right, y, " ", tint=236)
+                cursor = put_fit(grid, x + 1, y, [("└ owner ", "dim"), *_owner_parts(route)],
+                                 limit=right - note_width)
+                if note_button and cursor + 2 + cell_width(note_button) <= right:
+                    start = cursor + 2
+                    cursor = grid.put(start, y, note_button, "hearting", limit=right)
+                    grid.add_hit(y, start, cursor, ("owner-note.open", note_target))
+                for word, key in note_status:
+                    cursor = grid.put(cursor + 2, y, _clip(word, right - cursor - 2), key, limit=right)
+                grid.add_hit(y, x, right, action)
             # The folded row shows the live doer's context; the owner's own stays here (on a
             # line of its own when the kind line has no room left for it).
             owner_context = right - cursor - 2 >= _owner_context_width(route)
@@ -1993,7 +2017,6 @@ def draw_routes(grid, vm, state, x=34, y=3):
                 if link and worker_owner_limit < owner_limit:
                     text = _clip(text, max(0, worker_owner_limit - cursor))
                 grid.put(cursor, y, text, style, limit=worker_owner_limit)
-                from .grid import cell_width
                 cursor += sum(cell_width(char) for char in str(text))
             cursor = x + cols["prog"]
             for text, style in (worker[2] if len(worker) > 2 else ()):
@@ -2005,7 +2028,6 @@ def draw_routes(grid, vm, state, x=34, y=3):
                     if worker_running and not getattr(grid, "beat", 1):
                         style = (hue, 0, 1)
                 grid.put(cursor, y, text, style, limit=worker_progress_end)
-                from .grid import cell_width
                 cursor += sum(cell_width(char) for char in str(text))
             _put_route_card(grid, cursor, worker_progress_end, y, route)
             if inline_context:

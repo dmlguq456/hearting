@@ -3308,7 +3308,10 @@ def _explorer_apply_effects(effects, vm, *, snapshot=None):
     for effect in effects:
         if effect and effect[0] == "shell.panel":
             _explorer_open_shell_panel(effect, snapshot, vm)
-    effects = tuple(effect for effect in effects if not effect or effect[0] != "shell.panel")
+        elif effect and effect[0] == "owner-note.submit":
+            _explorer_queue_owner_note(effect)
+    effects = tuple(effect for effect in effects if not effect
+                    or effect[0] not in {"shell.panel", "owner-note.submit"})
     question_effects = tuple(effect for effect in effects
                              if effect and isinstance(effect[0], str)
                              and effect[0].startswith("questions."))
@@ -3404,6 +3407,43 @@ def _explorer_queue_question_effect(effect):
     _EXPLORER_QUESTION_PUMP.request(force=True)
 
 
+def _explorer_queue_owner_note(effect):
+    """Use the existing selected-action pump for a one-off submit or refresh."""
+    available = (_EXPLORER_QUESTION_QUEUE is not None and _EXPLORER_QUESTION_PUMP is not None
+                 and not _EXPLORER_REPLAY_ACTIVE and not os.environ.get("FLEET_DEMO"))
+    if available:
+        with _EXPLORER_QUESTION_QUEUE_LOCK:
+            if len(_EXPLORER_QUESTION_QUEUE) < 16:
+                _EXPLORER_QUESTION_QUEUE.append(effect)
+            else:
+                available = False
+    if available:
+        _EXPLORER_QUESTION_PUMP.request(force=True)
+    elif effect[0] == "owner-note.submit":
+        from dataclasses import replace
+        _explorer_accept_owner_note(replace(effect[1], state="undelivered"))
+
+
+def _explorer_accept_owner_note(receipt):
+    global _EXPLORER_STATE
+    from .explorer.owner_note import receipt_for, set_receipt
+    state = _explorer_state_for(_EXPLORER_STATE, 0)
+    current = receipt_for(state, receipt.target.route)
+    if current is not None and current.request_id == receipt.request_id:
+        _EXPLORER_STATE = set_receipt(state, receipt)
+
+
+def _explorer_refresh_owner_note():
+    from .explorer.owner_note import receipt_for
+    state = _explorer_state_for(_EXPLORER_STATE, 0)
+    if state.view != "ROUTES" or state.scope != "-" or not state.owner_receipts:
+        return
+    receipt = receipt_for(state, state.opened_for("ropen:ROUTES"))
+    if (receipt is not None and receipt.state in {"pending", "unconfirmed"}
+            and _EXPLORER_QUESTION_PUMP is not None and not _EXPLORER_QUESTION_PUMP.running):
+        _explorer_queue_owner_note(("owner-note.inspect", receipt))
+
+
 def _explorer_question_worker():
     if _EXPLORER_QUESTION_QUEUE is None:
         return None
@@ -3411,6 +3451,9 @@ def _explorer_question_worker():
         if not _EXPLORER_QUESTION_QUEUE:
             return None
         effect = _EXPLORER_QUESTION_QUEUE.popleft()
+    if effect[0] in {"owner-note.submit", "owner-note.inspect"}:
+        from .explorer.owner_note import run_action
+        return _explorer_question_finished({"owner_note": run_action(effect, _EXPLORER_MODEL)})
     ref = effect[1] if len(effect) > 1 and isinstance(effect[1], Mapping) else None
     state = _explorer_state_for(_EXPLORER_STATE, 0)
     # A draft is a local save for its original envelope, even after navigation.
@@ -3593,7 +3636,10 @@ def _explorer_question_pump_tick():
                 and not value.get("_queued")):
             finished = [value]
     for value in finished:
-        _explorer_accept_question_result(value)
+        if "owner_note" in value:
+            _explorer_accept_owner_note(value["owner_note"])
+        else:
+            _explorer_accept_question_result(value)
     _explorer_question_loading_expired()
     with _EXPLORER_QUESTION_QUEUE_LOCK:
         pending = bool(_EXPLORER_QUESTION_QUEUE)
@@ -6756,9 +6802,10 @@ def _explorer_question_writable():
 
 
 def _explorer_text_input():
-    """Typed characters are text, not commands: a question is being edited or the MODELS list filtered."""
+    """Whether an explorer input field holds the keyboard."""
     from .explorer.state import models_finding
-    return _explorer_question_writable() or models_finding(_EXPLORER_STATE)
+    return (getattr(_EXPLORER_STATE, "owner_note", None) is not None
+            or _explorer_question_writable() or models_finding(_EXPLORER_STATE))
 
 
 def _explorer_unmoved_tree_release(bstate, state):
@@ -6823,13 +6870,18 @@ def _explorer_handle(ch, mouse_event=None, size=None, snapshot=None):
                         _explorer_gesture_binding(_EXPLORER_MODEL, state.drag[2])))
                 _effects.extend(effects)
             _EXPLORER_STATE = state
+            if state.owner_note is not None:
+                _EXPLORER_TEXT = bytearray()
             _explorer_apply_effects(_effects, _EXPLORER_MODEL, snapshot=snapshot)
         return
     from .explorer.state import models_finding
     writable = state.view == "QUESTIONS" and _explorer_question_writable()
-    editing = (writable and (_explorer_question_editing() or ch not in range(49, 58))) or models_finding(state)
+    note_editing = state.owner_note is not None
+    editing = (note_editing or (writable and (_explorer_question_editing() or ch not in range(49, 58)))
+               or models_finding(state))
     # 11-26: a paste, a line break and the editing keys of a written answer (render_input.answer_key).
-    key = answer_key(ch, mouse_event, writable=writable, editing=_explorer_question_editing(),
+    key = answer_key(ch, mouse_event, writable=writable or note_editing,
+                     editing=note_editing or _explorer_question_editing(),
                      finding=models_finding(state), cr_enter=_EXPLORER_CR_ENTER)
     if key is None:
         key = (_explorer_text_key(ch) if editing and isinstance(ch, int) and (32 <= ch < 127 or 128 <= ch < 256)
@@ -6841,11 +6893,13 @@ def _explorer_handle(ch, mouse_event=None, size=None, snapshot=None):
                  "question_refs": _explorer_question_refs()}
         if key == "e" and state.view == "QUESTIONS":
             _EXPLORER_TEXT = bytearray()
-        if key == "end" and _EXPLORER_MODEL is not None and size is not None:
+        if key == "end" and not note_editing and _EXPLORER_MODEL is not None and size is not None:
             from .explorer.frame import measure_pane_max
             event["max_scroll"] = measure_pane_max(
                 _EXPLORER_MODEL, state, int(size[1]), int(size[0]))
         _EXPLORER_STATE, _effects = reduce(state, event, _EXPLORER_FRAME)
+        if note_editing != (_EXPLORER_STATE.owner_note is not None):
+            _EXPLORER_TEXT = bytearray()
         _explorer_apply_effects(_effects, _EXPLORER_MODEL, snapshot=snapshot)
 
 
@@ -7206,7 +7260,8 @@ def _loop(stdscr, collect_all, hfilter, section, interval):
             stdscr.timeout(timeout_ms)
             if input_reader is not None:
                 # While an answer is written an Alt combination is the answer's (11-26), not Esc then a key.
-                input_reader.alt_keys = bool(_EXPLORER_ENABLED and _explorer_question_editing())
+                input_reader.alt_keys = bool(_EXPLORER_ENABLED and (
+                    _explorer_question_editing() or getattr(_EXPLORER_STATE, "owner_note", None) is not None))
                 ch, mouse_event = input_reader.read(stdscr, timeout_ms=timeout_ms)
             else:
                 ch, mouse_event = stdscr.getch(), None
@@ -7251,6 +7306,8 @@ def _loop(stdscr, collect_all, hfilter, section, interval):
                     next_detail = details.retain_optional_last_good(latest_detail, next_detail)
                 latest_detail = next_detail
             _explorer_question_pump_tick()
+            if _EXPLORER_ENABLED and update is not None:
+                _explorer_refresh_owner_note()
             _EXPLORER_GENERATION = generation
             if update is not None or detail_update is not None:
                 snapshot = details.merge(basic_snapshot, latest_detail)
@@ -7303,7 +7360,8 @@ def _loop(stdscr, collect_all, hfilter, section, interval):
             # Idle input boundary only: never discard a key or an in-flight action.
             if (install_target is not None and ch == curses.ERR
                     and not input_reader.has_buffered_input()
-                    and _PROMPT is None and _PENDING_KILL is None):
+                    and _PROMPT is None and _PENDING_KILL is None
+                    and getattr(_EXPLORER_STATE, "owner_note", None) is None):
                 if _EXPLORER_ENABLED:
                     _explorer_runtime().wait_for_writes(timeout=0.25)
                 follower.restart(install_target, getattr(collect_all, "restart_argv", []),
