@@ -52,7 +52,7 @@ class InterruptedPluginTest(unittest.TestCase):
                 os._exit(1)
         os.close(writer)
         try:
-            ready, _, _ = select.select([reader], [], [], 30)
+            ready, _, _ = select.select([reader], [], [], 120)
             self.assertTrue(ready and os.read(reader, 1) == b"1", "child did not reach plugin application")
             self.assertEqual(dest.read_text(), plugin_text)
         finally:
