@@ -34,6 +34,8 @@ rendered result or, before implementation, the visual approach in a code plan.
 
 ### Rendered-result branch
 
+Inspect the rendered result and never critique code or SVG as text.
+
 In `media` mode, read the verifier's extracted stills from `designs/04_review/verify/stills/`
 under the cycle artifact directory and inspect them directly. Report missing stills as
 unavailable. Skip visual critique for audio-only work.
