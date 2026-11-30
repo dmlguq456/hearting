@@ -60,7 +60,7 @@ function fixture({width=44,height=50,side=true,lang='en',extra=false}={}){
     shownState:()=>'idle',motionSince:()=>0,spinFrame:()=>0,geometry:()=>({side}),
     panelColumns:()=>width,maxHeight:()=>height,process:{cwd:()=>dir},
     resetTableInput(){},heldStop(){},queueDisplay(){},popupShown:()=>block.focused,sections:()=>['QUESTIONS'],
-    observeInput(){},child:{write:buffer=>native.push(buffer.toString())}};
+    observeInput(){},latencyWrite(){},child:{write:buffer=>native.push(buffer.toString())}};
   vm.createContext(ctx);
   vm.runInContext(host,ctx);
   return {block,answers,native,paint:()=>ctx.panelViewNow(),key:keys=>ctx.inputBytes(Buffer.from(keys)),
