@@ -1357,20 +1357,24 @@ def fixture_model_id(harness: str) -> str:
 
 
 def fixture_models_conf(text: str, model: str) -> str:
-    """The shipped ``models.conf`` with every model id its tiers name replaced by ``model``.
+    """Aim the shipped tiers and direct profile references at the fixture model.
 
     Only values change; keys, efforts, variants and comments stay, so the user copy
     is the shipped policy aimed at the loopback provider. The main-session-only list
-    keeps its own ids (no tier names them afterwards)."""
+    keeps its own ids (no tier or profile names them afterwards)."""
     ids = {m.group(1).strip("\"'") for m in
            re.finditer(r"(?m)^CFG_TIER_[A-Z_]+_MODEL=(\S+)", text)}
     ids |= set(re.findall(r"[a-z0-9-]+/[A-Za-z0-9._-]+(?=:)", text))
+    direct_profile = re.compile(r"""^(?P<prefix>\s*['"]?model/)[^:\s'"]+(?=:)""")
     lines = []
     for line in text.splitlines():
         key, sep, value = line.partition("=")
         if sep and not key.lstrip().startswith("#") and key.strip() != "CFG_MAIN_SESSION_ONLY_MODELS":
-            for old in sorted(ids, key=len, reverse=True):
-                value = re.sub(rf"(?<![\w./-]){re.escape(old)}(?![\w./-])", model, value)
+            if key.strip().startswith("CFG_MODEL_PROFILE_") and (direct := direct_profile.match(value)):
+                value = direct["prefix"] + model + value[direct.end():]
+            else:
+                for old in sorted(ids, key=len, reverse=True):
+                    value = re.sub(rf"(?<![\w./-]){re.escape(old)}(?![\w./-])", model, value)
         lines.append(key + sep + value)
     return "\n".join(lines) + "\n"
 

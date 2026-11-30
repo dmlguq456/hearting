@@ -1224,6 +1224,18 @@ class DispatchOwnerTests(unittest.TestCase):
         self.assertIn("adapter=claude", healthy.stdout)
 
     def test_light_uses_its_own_recent_attempts_and_equal_base_shares(self):
+        # Prove only the resume capability that a Claude dry run probes.
+        cli = self.home / "bin" / "claude"
+        cli.parent.mkdir()
+        cli.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if sys.argv[1:] != ['--help']:\n"
+            "    raise SystemExit(2)\n"
+            "print('--resume --session-id ' + 'x' * 20000 + 'update|upgrade')\n",
+            encoding="utf-8",
+        )
+        cli.chmod(0o755)
         config = self._v4_config(weights=(
             "  depth_affinity:\n    owner: claude\n"
             "  depth_affinity_weight: 0.85\n"
@@ -1238,13 +1250,17 @@ class DispatchOwnerTests(unittest.TestCase):
             f"attempt_id=att-{i:012d},model_profile={profile},harness={adapter}\n"
             for i, (profile, adapter) in enumerate(history)
         ), encoding="utf-8")
-        available = {"HARNESS_CAPACITY_SCORES": "claude:90,codex:90,opencode:90"}
+        available = {
+            "PATH": str(cli.parent) + os.pathsep + os.environ.get("PATH", ""),
+            "HARNESS_CAPACITY_SCORES": "claude:90,codex:90,opencode:90",
+        }
         light = self.run_owner(config=config, model_profile="light", env_extra=available)
         self.assertEqual(light.returncode, 0, light.stdout + light.stderr)
         self.assertIn("\nadapter=opencode\n", light.stdout)
         self.assertIn("attempt_count.opencode=0", light.stdout)
         self.assertIn("attempt_count.claude=1", light.stdout)
         low = self.run_owner(config=config, model_profile="light", env_extra={
+            **available,
             "HARNESS_CAPACITY_SCORES": "claude:90,codex:90,opencode:0",
         })
         self.assertEqual(low.returncode, 0, low.stdout + low.stderr)
