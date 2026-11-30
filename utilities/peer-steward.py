@@ -124,7 +124,7 @@ from peer_steward_watch import (  # noqa: F401
 from peer_steward_status import (  # noqa: F401
     _arm_steward_facts, _blocking_screen, _codex_location_menu, _CODEX_LOCATION_TOKENS,
     _EXEC_NEVER_STARTED_ERRNOS, _FORM_TOKENS, _herdr_prompt_payload, _NATIVE_TRUST_TOKENS,
-    _peer_status_codex_observer, _peer_status_line, _PEER_STATUS_MAX_ROWS,
+    _peer_recipient_state, _peer_status_codex_observer, _peer_status_line, _PEER_STATUS_MAX_ROWS,
     _PEER_STATUS_MAX_THREADS, _peer_status_rows, _PEER_STATUS_RPC_BUDGET,
     _PEER_STATUS_RPC_TIMEOUT, _PROMPT_EXIT, _PROMPT_LEDGER_STATUS, _PROMPT_VERIFY_TIMEOUT_MS,
     _read_watch_steward_index, _receipt_watch_entries, _status_entry, _tmux_prompt,
@@ -2143,7 +2143,9 @@ def _start_in_pane(args):
     started = proc.returncode == 0 and not payload_error
     start_verify = None
     code = payload_error.get("code") if isinstance(payload_error, dict) else None
-    if not started and code in {"timeout", "agent_pane_busy", "pane_busy"}:
+    # `agent_not_ready`: herdr opened the window and started the agent but gave up
+    # waiting for its ready state; the same bounded re-observation settles it.
+    if not started and code in {"timeout", "agent_pane_busy", "pane_busy", "agent_not_ready"}:
         failure_deadline = time.monotonic() + 5
         observed = _observed_start_agent(args, deadline=failure_deadline, wait=True)
         if observed is not None:
