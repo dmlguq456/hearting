@@ -662,10 +662,10 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   (`[c2] other-repo`), the one Fleet puts on the session, not drawn for a session of this window's own repository or where it is not
   known; it stays after the harness, model, effort and age have gone, the title going before it), with
   the age at the right edge where a route keeps its time; two cells in, the title (`…` where it
-  goes on) where a route's title stands; then the status, dim, where a route's kind row stands
+  goes on) where a route's title stands, and after it the status, dim, on that same row (11-30, the person: "일부답, 최종답은 정보량도
+  별로 없는데 1줄이나 먹네": the status takes no row of its own; `title · partial answer`, the title the part cut)
   (`open`, `partial answer`, a sent one not yet seen `sent`/`delivered`, or `awaiting delivery` and why while its
-  message has not gone in (11-17, `peer-steward show`'s words), a rejected or cancelled one in the failure color). Short of rows the status joins the title's row when the kind rows
-  go (`title · open`), and the request takes the one-row form when every route does: mark,
+  message has not gone in (11-17, `peer-steward show`'s words), a rejected or cancelled one in the failure color). The request takes the one-row form when every route does: mark,
   number, harness, model, effort, title, ` · ` status, the age at the right edge. Short of
   cells the age goes first, then the effort, then the model; then the title is cut with `…`
   (past that the harness goes, then the title); the other session and the status stay. Under

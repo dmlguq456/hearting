@@ -3178,8 +3178,8 @@ assert.notDeepEqual(text(wheel),lines);
     def test_a_long_status_cuts_the_title_first_and_keeps_the_other_session(self):
         # r3: `← 검토 제목 1c… · partial answer` lost its `[6e]`; the title is what gives way.
         # (11-16: beside the native area a request reads as a route's doer: its head row `← [6e]` with the age at
-        # the right edge, then the title, then the status on a row of its own; short of rows the title and the
-        # status share a row and the title is the part cut: the other session and the status stay in every form.
+        # the right edge, then the title, then the status on a row of its own (11-30: now always on the title's row, the title
+        # the part cut): the other session and the status stay in every form.
         # 11-17: with the zone rules the shortest such panel holds 11 rows, not 9.)
         self.node(r"""
 // (11-17: the route's and the request's named rules take a row each; 11 rows is the shortest panel that still holds the request's head and
@@ -3209,7 +3209,7 @@ const lone=text(render(32,24,{},{...base,routes:[],route_count:0,requests:[
 assert(lone.some(s=>/^│ ╭─ ROUTE ─+ ›─╮ │$/.test(s))&&!lone.some(s=>/REQUEST/.test(s)),lone.join('\n'));
 assert(lone.filter(s=>/^│ │ ─ request ─+ │ │$/.test(s)).length===1&&!lone.some(s=>/─ (dispatch|direct) ─/.test(s))&&!lone.some(s=>s.includes('├')),lone.join('\n'));
 const at=lone.findIndex(s=>s.includes('→ [52]'));
-assert(at>0&&lone[at+1].includes('…')&&lone[at+2].includes('전달됨'),lone.join('\n'));
+assert(at>0&&lone[at+1].includes('…')&&lone[at+1].includes('· 전달됨')&&!lone[at+2].includes('전달됨'),lone.join('\n'));   // (11-30: the status shares the title's row)
 assert(lone.every(s=>[...s].length<=32));
 """)
 

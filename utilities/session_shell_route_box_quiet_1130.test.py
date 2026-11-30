@@ -5,7 +5,10 @@
   route's worker too;
 * a unit route whose field is `other` shows the unit's last word (`explore`), Fleet's same cell too, from one function;
 * the rows the box no longer needs are not taken from the rest of the panel: the same fixture keeps its NOW rows at a lower height,
-  and at every height the panel keeps its rows, its widths and every route's title.
+  and at every height the panel keeps its rows, its widths and every route's title;
+* a request in the box takes two rows, its head and its title with the status after it (`title · partial answer`), never a third
+  row for the status; a rejected or cancelled one keeps its red status and a sent one not yet read keeps its delivery word; the
+  MESSAGES popup's one-row form is the same as before.
 """
 import os
 import sys
@@ -255,6 +258,97 @@ class HeightTest(unittest.TestCase):
             lowest = min(h for h in heights if all(
                 any(text in line for line in box(draw(width, h))) for text in ("Check margins", "Read the diff")))
             self.assertLessEqual(lowest, len(full_rows) + 14, (width, lowest, len(full_rows)))
+
+
+REQUEST_HEAD = r"""
+const assert=require('node:assert/strict'),path=require('node:path');
+const view=require(process.argv[1]);
+const cells=s=>[...s].reduce((n,c)=>n+(/[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦\u{1f300}-\u{1faff}]/u.test(c)?2:1),0);
+const str=r=>r.map(x=>x.text).join('');
+const styles={dim:{dim:true},loc_repo:{foreground:253},lvl_g:{foreground:150},lvl_r:{foreground:217,bold:true},zone_request:{foreground:43},g_spin:{foreground:230}};
+const t=(text,key='dim')=>({text,...(styles[key]||{})});
+const q=(id,glyph,who,title,status,kind,age)=>({id,way:glyph==='←'?'←':'→',glyph,who,title,status,age:age??'3m',kind,
+  paint:{harness:t('claude'),model_text:t('Opus 5.5'),effort:t('xhigh')},details:[['','e9 → e7 · '+id,'dim']],body:['BODY']});
+const open=q('rq-1','→','[6c]','review the popup keys','open','request-out','12m');
+const partial=q('rq-2','←','[a3]','popup colors across the themes','partial answer','request-in');
+const final=q('rq-3','✓','[e1]','finished thing','final answer','request-done','1m');
+const rejected=q('rq-4','✕','[d2]','a request that was refused','rejected','request-rejected','2m');
+const cancelled=q('rq-5','✕','[d3]','a request that was withdrawn','cancelled','request-rejected','4m');
+const unread=q('rq-6','→','[f4]','sent and not yet read by the other session','awaiting delivery','request-out','5m');
+const all=[open,partial,final,rejected,cancelled,unread];
+const model=(requests,o={})=>({styles,colors:256,tag:'[e9]',repo_side:[t('hearting','loc_repo')],selected:[t('Opus 5.5','loc_repo')],session_title:'panel',now:'x',
+  route_count:0,route_total:0,routes:[],requests,messages:[],...o});
+const draw=(requests,width=50,height=60)=>view.render({width,height,side:true,model:model(requests),state:'working',frame:1000,since:990,cellWidth:cells,
+  configuration:{side_width:width},background:''});
+const lines=v=>v.rows.map(str);
+"""
+
+
+class RequestRowTest(unittest.TestCase):
+    def node(self, body):
+        result = subprocess.run(["node", "-e", REQUEST_HEAD + body, str(RENDERER)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_request_takes_two_rows_and_its_status_stands_after_its_title(self):
+        self.node(r"""
+for(const width of [32,36,50,60]){
+ const v=draw(all,width),rows=lines(v);
+ const rule=rows.findIndex(s=>/^│ │ ─ request ─+ │ │$/.test(s)),end=rows.findIndex((s,i)=>i>rule&&/^│ ╰/.test(s));
+ const label=width+'\n'+rows.join('\n');
+ // Two rows each (the head, then the title with its status), no third: six requests, twelve rows.
+ assert.equal(end-rule-1,2*all.length,label);
+ for(const [i,r] of all.entries()){
+  const head=rows[rule+1+2*i],body=rows[rule+2+2*i];
+  assert(/^│ │ [→←✓✕]/.test(head)&&head.includes(r.who),'head '+r.id+' '+label);
+  // The status ends the title's row; the title is the part cut where the row is short.
+  // (where not even three cells of the title fit beside the whole status, the status stands alone on that one row)
+  assert(body.includes(' · '+r.status)||new RegExp('^│ │   '+r.status+' +│ │$').test(body),'status '+r.id+' '+label);
+ }
+ for(const s of rows)assert.equal(cells(s),width,label);
+}
+""")
+
+    def test_a_refused_or_withdrawn_request_stays_red_and_an_unread_one_keeps_its_delivery_word(self):
+        self.node(r"""
+for(const width of [32,50]){
+ const v=draw(all,width),rows=lines(v);
+ for(const word of ['rejected','cancelled']){
+  const at=rows.findIndex(s=>s.includes(word));
+  assert(at>0,word+'\n'+rows.join('\n'));
+  const part=v.rows[at].find(p=>p.text===word);
+  assert.deepEqual([part.foreground,part.bold],[styles.lvl_r.foreground,true],word+JSON.stringify(v.rows[at]));
+ }
+ const unread=rows.findIndex(s=>s.includes('awaiting delivery'));
+ assert(unread>0,rows.join('\n'));
+ assert.equal(v.rows[unread].find(p=>p.text==='awaiting delivery').dim,true);
+ // A closed one keeps its mark's color too.
+ assert.equal(v.rows[rows.findIndex(s=>s.includes('✓'))].find(p=>p.text==='✓').foreground,styles.lvl_g.foreground);
+}
+""")
+
+    def test_the_status_keeps_its_place_where_the_height_is_short(self):
+        self.node(r"""
+let last=null;
+for(let height=60;height>=10;height--){
+ const rows=lines(draw(all,50,height)),end=rows.findIndex(s=>/^│ ╰/.test(s)),start=rows.findIndex(s=>/^│ ╭─/.test(s));
+ assert.equal(rows.length,height);
+ if(start<0||end<0)continue;
+ const inside=rows.slice(start+1,end).filter(s=>!/^│ │ ─ request ─+ │ │$/.test(s));
+ assert(inside.length%2===0||inside.length<2*all.length,height+'\n'+rows.join('\n'));
+ assert(!inside.some(s=>/^│ │   (open|partial answer|final answer|rejected|cancelled|awaiting delivery) +│ │$/.test(s)),height+'\n'+rows.join('\n'));
+ if(last!==null)assert(inside.length<=last,'the box does not grow at a lower height '+height);
+ last=inside.length;
+}
+""")
+
+    def test_the_messages_popup_keeps_its_one_row_form(self):
+        self.node(r"""
+const rows=view.messagesBody({model:model([partial,rejected]),columns:72,cellWidth:cells}).map(r=>Array.isArray(r)?str(r):String(r));
+const head=rows.find(s=>s.includes('[a3]'));
+assert(head&&head.includes('popup colors across the themes · partial answer'),rows.join('\n'));
+const red=rows.find(s=>s.includes('[d2]'));
+assert(red&&red.includes('a request that was refused · rejected'),rows.join('\n'));
+""")
 
 
 if __name__ == "__main__":

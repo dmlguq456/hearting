@@ -1719,7 +1719,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         // A request row opens the MESSAGES popup, where the requests read whole (as their MESSAGES rows did).
         // 11-16: beside the native area its rows read as a route's (`requestForms`, the one drawing of them).
         const key='popup:MESSAGES',f=requestForms(q,{text,measure,width:inner,arrow:'zone_request'});
-        routeRows.push({zone:'request',parts:f.one,two:side,head:f.head,titleRow:f.title,statusRow:f.status,titled:f.titled,
+        routeRows.push({zone:'request',parts:f.one,two:side,head:f.head,titled:f.titled,
           action:key,kind:q.kind||'request-out',request:true});
       }
     });
@@ -1756,7 +1756,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // Under the native area (11-18) the route's NOW stands on the row under its one row (the first to go short of rows).
       if(!(twoRows&&x.two))return [x.parts,...(keepNow&&x.bnow?[x.bnow]:[]),...(keepCalled&&x.calledRows?x.calledRows:[])];
       // A request: who and age / title / status; the kind rows gone, the title and the status share a row.
-      if(x.request)return [x.head,...(keepPlace&&x.statusRow?[x.titleRow,x.statusRow]:[x.titled])];
+      // (11-30, the person: "일부답, 최종답은 정보량도 별로 없는데 1줄이나 먹네": the status stands on the title's row, never on a row of its own.)
+      if(x.request)return [x.head,x.titled];
       return routeRowsOf(x);
     };
     // 11-17 (route row 5): the kind and its intensity / the title / the owner (its `CTX` beside its model) / its NOW / the
@@ -2729,8 +2730,8 @@ function veil(configuration={},{colors=256,noColor=false,background=''}={}){
 // rows, drawn here alone for the route box (beside the native area and under it) and the MESSAGES popup. Its head reads
 // as a route's doer row: the mark (→ sent, ← received, ✓/✕ closed), the other session's Fleet number, then its harness,
 // model and effort in the colors a route's doer takes (the backend's `paint`), and the age at the right edge, where a
-// route keeps its time. Two cells in, the title where a route's title stands, then the status, dim, where a route's kind
-// row stands. `titled` is the title and the status on one row (the kind rows gone), `one` the one-row form. Short of
+// route keeps its time. Two cells in, the title where a route's title stands with the status after it, dim (11-30: on the title's own row,
+// no row of its own), as `titled`; `one` is the one-row form. Short of
 // cells the age goes first, then the effort, then the model; then the title is cut with `…` (past that the harness goes,
 // then the title); the other session and the status stay.
 function requestForms(q,{text,measure,width,arrow='loc_repo'}){
@@ -2768,10 +2769,9 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
     if(row){head=row;break;}
   }
   head=head||cut(lead(who),width);
-  const titleRow=[...indent,...cut(title,width-2)];
-  const statusRow=status.length?[...indent,...cut(status,width-2)]:null;
   const room=width-2-size(joint)-size(status);
-  const titled=!status.length?titleRow:room>=3?[...indent,...cut(title,room),...joint,...status]:[...indent,...cut(status,width-2)];
+  // (Where not even three cells of the title fit beside the whole status, the status stands alone on the row: it is the part that stays.)
+  const titled=!status.length?[...indent,...cut(title,width-2)]:room>=3?[...indent,...cut(title,room),...joint,...status]:[...indent,...cut(status,width-2)];
   // (`→ [c2] other-repo · title`: with no harness or model between them, the repository and the title read as the sketch does.)
   const body=(w,t,bare=false)=>[...lead(w),...(t.length?[bare&&repo.length?joint[0]:text(' '),...t]:[]),...(status.length?[...joint,...status]:[])];
   const one=(()=>{
@@ -2791,7 +2791,7 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
     const left=width-size(body([],[]))-1;
     return left>=3?body([],cut(title,left)):cut([...mark,text(' '),...title],width);
   })();
-  return {head,title:titleRow,status:statusRow,titled,one};
+  return {head,titled,one};
 }
 // A text wrapped at word boundaries into rows of `width` cells, each led by `lead` (a word wider than a row goes on by grapheme); shared by the
 // MESSAGES popup and the MEM popup (11-20), which draw their rows by one rule.

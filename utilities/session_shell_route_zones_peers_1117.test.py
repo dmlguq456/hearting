@@ -80,11 +80,9 @@ assert.deepEqual(rows,[
  '  └────────────────────────────────┘',
  zr('request'),
  '→ [c2]',
- '  보낸 요청의 제목',
- '  open',
+ '  보낸 요청의 제목 · open',
  '← [6c]',
- '  받은 요청의 제목',
- '  partial',
+ '  받은 요청의 제목 · partial',
 ]);
 // The session rows are the same under `worker_box: none` apart from the box: the stage row and the `↳` indent come back.
 const none=box(draw([direct,dispatch],requests,44,60,{configuration:{worker_box:'none'}}));
