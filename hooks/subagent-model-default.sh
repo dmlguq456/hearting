@@ -6,9 +6,9 @@
 # without `--redirect` (the registration of a session opened before it), the
 # native call runs as below: give native Claude subagent spawns the config-declared
 # default model tier instead of silently inheriting the interactive session
-# model (core/ADAPTATION.md §3). An unnamed call uses its general-purpose
-# definition when one supplies an eligible pin. Injection re-emits the FULL
-# tool_input with a `model` field added. Explicit eligible pins take precedence; inherited/fork
+# model (core/ADAPTATION.md §3). The fallback model applies to unnamed calls.
+# Injection re-emits the FULL tool_input with a `model` field added. An explicit
+# eligible model or an eligible pin for a named agent takes precedence. Inherited/fork
 # selection and config-declared main-session-only models are denied because a
 # native worker must never inherit an interactive-only main model. Tier
 # resolution selects the complete user model config when valid and the complete
@@ -153,10 +153,7 @@ def apply_policy(tool_input):
     if subagent_type == "fork":
         return deny("native-subagent-model-inheritance-ineligible")
     # Namespaced plugin types (`plugin:agent`) resolve to the last segment.
-    override = os.environ.get("CLAUDE_NATIVE_SUBAGENT_MODEL", "").strip()
     name = subagent_type.rsplit(":", 1)[-1]
-    if not subagent_type and not override:
-        name = "general-purpose"
     if name:
         definition = agent_definition(name)
         if definition:
@@ -165,6 +162,7 @@ def apply_policy(tool_input):
                 if restricted_model(pinned, restricted):
                     return deny("native-subagent-main-session-only-model")
                 return None
+    override = os.environ.get("CLAUDE_NATIVE_SUBAGENT_MODEL", "").strip()
     if override.lower() == "inherit":
         return deny("native-subagent-model-inheritance-ineligible")
     if override:

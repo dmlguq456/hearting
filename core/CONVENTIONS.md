@@ -303,8 +303,10 @@ else decides the call (`capabilities/unit.md`, A native subagent call). A user's
 definition of the name, another hook or permission rule, or a worker's call runs
 natively.
 
-`general-purpose` defaults to `balanced` in every adapter's catalog. A Claude
-call without a name uses the same default, and `Plan` routes at `balanced-deep`.
+`general-purpose` defaults to `balanced` in every adapter's catalog. A registered
+unit route started by an unnamed Claude call selects `balanced`. A `Plan` route
+selects `balanced-deep`. Claude's native model hook injects the configured tier
+model for unnamed calls and honors eligible model pins on named definitions.
 
 Role binding rules:
 

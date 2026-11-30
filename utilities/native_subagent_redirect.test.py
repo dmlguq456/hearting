@@ -929,7 +929,8 @@ class ClaudeHookTest(Base):
     """`hooks/subagent-model-default.sh`: the model policy decides first; with `--redirect` a call it lets
     through may then be redirected; without it (an older session's line) nothing is redirected."""
 
-    def run_hook(self, args, payload, reason, *, general_model=None, model_override=None):
+    def run_hook(self, args, payload, reason, *, general_model=None, general_effort="high",
+                 project_model=None, model_override=None):
         tree = Path(tempfile.mkdtemp(prefix="nsr-hook-"))
         self.addCleanup(shutil.rmtree, tree, True)
         (tree / "hooks").mkdir()
@@ -938,18 +939,20 @@ class ClaudeHookTest(Base):
         (tree / "config").mkdir()
         (tree / "config/models.conf").write_text("CFG_TIER_LIGHT_MODEL=sonnet\nCFG_NATIVE_SUBAGENT=light\n"
                                                  "CFG_MAIN_SESSION_ONLY_MODELS=\"fable\"\n")
-        config_home = tree / ".claude"
-        if general_model:
-            agents = config_home / "agents"
-            agents.mkdir(parents=True)
-            (agents / "general-purpose.md").write_text(
-                f"---\nname: general-purpose\nmodel: {general_model}\neffort: high\n---\n")
+        project = tree / "project"
+        for home, model in ((tree, general_model), (project, project_model)):
+            if model:
+                agents = home / ".claude" / "agents"
+                agents.mkdir(parents=True)
+                (agents / "general-purpose.md").write_text(
+                    f"---\nname: general-purpose\nmodel: {model}\neffort: {general_effort}\n---\n")
         self.called = tree / "called"
         (tree / "utilities/native_subagent_redirect.py").write_text(
             "def redirect(harness, payload):\n"
             f"    open({str(self.called)!r}, 'w').write('1')\n"
             f"    return {reason!r}\n")
-        env = {"PATH": "/usr/bin:/bin", "HOME": str(tree), "PYTHONDONTWRITEBYTECODE": "1"}
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(tree), "PYTHONDONTWRITEBYTECODE": "1",
+               "CLAUDE_PROJECT_DIR": str(project)}
         if model_override:
             env["CLAUDE_NATIVE_SUBAGENT_MODEL"] = model_override
         done = subprocess.run(["bash", str(tree / "hooks/subagent-model-default.sh"), *args],
@@ -973,13 +976,33 @@ class ClaudeHookTest(Base):
         self.assertEqual(out["updatedInput"]["model"], "sonnet")
         self.assertFalse(self.called.exists())
 
-    def test_an_unnamed_native_call_uses_its_general_purpose_definition(self):
-        self.assertEqual(self.run_hook([], claude(), None, general_model="sonnet"), {})
-        self.assertEqual(self.run_hook([], claude(), None, general_model="opus"), {})
-        self.assertEqual(self.run_hook([], claude(), None, general_model="sonnet",
-                                       model_override="haiku")["updatedInput"]["model"], "haiku")
-        self.assertEqual(self.run_hook([], claude(), None, general_model="fable")[
-            "permissionDecisionReason"], "native-subagent-main-session-only-model")
+    def test_unnamed_native_fallback_keeps_the_configured_tier(self):
+        for args in ([], ["--redirect"]):
+            for model, effort in (("opus", "medium"), ("sonnet", "high")):
+                with self.subTest(args=args, model=model, effort=effort):
+                    payload = claude()
+                    out = self.run_hook(args, payload, None, general_model=model, general_effort=effort)
+                    self.assertEqual(out.get("updatedInput"), {**payload["tool_input"], "model": "sonnet"})
+                    self.assertEqual(self.called.exists(), bool(args))
+
+    def test_registered_route_takes_precedence_over_unnamed_native_fallback(self):
+        reason = "Started as Hearting unit route rt-1 (general/explore, balanced, no record)."
+        out = self.run_hook(["--redirect"], claude(), reason, general_model="opus", general_effort="medium")
+        self.assertEqual(out.get("permissionDecisionReason"), reason)
+        self.assertEqual(out.get("permissionDecision"), "deny")
+        self.assertNotIn("updatedInput", out)
+
+    def test_native_model_precedence_for_unnamed_named_and_explicit_calls(self):
+        named = claude(subagent_type="general-purpose")
+        self.assertEqual(self.run_hook([], named, None, general_model="opus", model_override="haiku"), {})
+        out = self.run_hook([], claude(), None, general_model="opus", model_override="haiku")
+        self.assertEqual(out["updatedInput"]["model"], "haiku")
+        out = self.run_hook([], claude(subagent_type="Plan"), None, general_model="opus")
+        self.assertEqual(out["updatedInput"]["model"], "sonnet")
+        out = self.run_hook([], named, None, general_model="sonnet", project_model="fable")
+        self.assertEqual(out["permissionDecisionReason"], "native-subagent-main-session-only-model")
+        explicit = claude(subagent_type="general-purpose", model="haiku")
+        self.assertEqual(self.run_hook([], explicit, None, project_model="fable"), {})
 
     def test_a_call_the_model_policy_refuses_is_refused_and_starts_nothing(self):
         for payload, reason in ((claude(subagent_type="fork"), "native-subagent-model-inheritance-ineligible"),
