@@ -2062,7 +2062,7 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
             endpoint.parent.mkdir(parents=True, mode=0o700)
             stack.enter_context(mock.patch.dict(os.environ, CODEX_HOME=str(home)))
             os.environ.pop("AGENT_CODEX_MANAGED_CONTROL_SOCKET", None)
-            server = stack.enter_context(socketserver.UnixStreamServer(str(endpoint), Handler))
+            server = stack.enter_context(socketserver.ThreadingUnixStreamServer(str(endpoint), Handler))
             endpoint.chmod(0o600)
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
             thread.start()
@@ -2072,6 +2072,11 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
                                                    return_value=("first-request-sender", "claude")))
             stack.enter_context(mock.patch.object(peer_steward, "_prompt_codex_native_owner", return_value=owner))
             stack.enter_context(mock.patch.object(peer_steward, "_read_screen", side_effect=screen))
+            stack.enter_context(mock.patch.object(peer_steward, "_retire_pane_info", return_value={
+                "foreground_processes": [{"pid": owner[0]}]}))
+            stack.enter_context(mock.patch.object(peer_steward, "_proc_start_ticks", return_value=owner[1]))
+            stack.enter_context(mock.patch("session_shell._codex_current_root",
+                                           side_effect=lambda pid, birth, thread: (pid, birth, thread) == (*owner, sid)))
             stack.enter_context(mock.patch.object(codex, "_tcp_listener_snapshot",
                                                    side_effect=lambda *_: ({"socket-inode"}, {state.root_pid})))
             stack.enter_context(mock.patch.object(codex, "_live_tui_start", return_value=owner[1]))
@@ -2148,7 +2153,8 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
         pane = "w1:pX"
         payload = _agent_json("codex", None, "new-window")
         marker = {"targets": {"new-window": {"harness": "codex", "name": "new-window",
-                                              "source": "start", "pane": pane, "server": "default"}}}
+                                              "source": "start", "pane": pane, "server": "default",
+                                              "start_process": [44101, "123456"]}}}
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(peer_steward, "_HERDR_SESSION", None))
             stack.enter_context(mock.patch.object(peer_steward, "_current_session_identity",
@@ -2157,6 +2163,9 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
                                                    return_value=payload["result"]["agent"]))
             stack.enter_context(mock.patch.object(peer_steward, "_read_screen", return_value=[]))
             stack.enter_context(mock.patch.object(peer_steward, "_mark_started"))
+            stack.enter_context(mock.patch.object(peer_steward, "_proc_start_ticks", return_value="123456"))
+            stack.enter_context(mock.patch.object(peer_address, "native_sessions", return_value=[
+                {"harness": "codex", "sid": "", "pid": 44101, "env": {"HERDR_PANE_ID": pane}}]))
             stack.enter_context(mock.patch.object(peer_steward.peer_message, "_steward_marker", return_value=marker))
             output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             self.assertEqual(peer_steward.main(["start", "new-window", "--kind", "codex", "--pane", pane]), 0)

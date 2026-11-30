@@ -1119,7 +1119,7 @@ def _claude_suggestion(cells):
     return all(cell[1] or not cell[0].strip() for cell in rest[1:])
 
 
-def _draft_state(harness, lines):
+def _draft_state(harness, lines, *, first_input=False):
     """`empty` | `nonempty` | `unknown` for the input box of one harness's visible screen.
 
     Only a layout read for that harness decides `empty`; a box that cannot be located, or text
@@ -1147,6 +1147,10 @@ def _draft_state(harness, lines):
         body, bright = _marker_remainder(lines[idx], "\u203a")
         if bright:
             return "nonempty"
+        # Codex draws a dim placeholder only for an empty textarea. An arrow alone
+        # may precede blank lines of a draft or be the last visible row of a clipped view.
+        if first_input and (not body or idx + 1 == len(lines)):
+            return "unknown"
         below = lines[idx + 1] if idx + 1 < len(lines) else []
         return "empty" if not _plain(below).strip() else "unknown"
     if harness == "opencode":
@@ -1180,12 +1184,12 @@ def _opencode_left_text(body):
     return re.split(r" {6,}", rest, maxsplit=1)[0].strip()
 
 
-def _screen_ready(harness, lines):
+def _screen_ready(harness, lines, *, first_input=False):
     """None when the visible screen shows no selection/permission form and an empty input box,
     else the reason (`form-open`, `draft`, `draft-unknown`)."""
     if _blocking_screen(harness, lines):
         return "form-open"
-    draft = _draft_state(harness, lines)
+    draft = _draft_state(harness, lines, first_input=first_input)
     if draft == "nonempty":
         return "draft"
     if draft != "empty":
