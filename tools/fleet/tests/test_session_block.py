@@ -50,8 +50,8 @@ class SessionBlockTest(unittest.TestCase):
             body = ["".join(part for part, _ in line) for line in item["questions"][0]["display"]["body"]]
             self.assertGreaterEqual(len(body), 5)
             self.assertTrue(body[0].startswith("[결정 필요]"))
-            self.assertTrue(any(line.startswith("- 30일") for line in body))
-            self.assertTrue(any(line.startswith("- 90일") for line in body))
+            self.assertTrue(any(line.startswith("• 30일") for line in body))
+            self.assertTrue(any(line.startswith("• 90일") for line in body))
             self.assertTrue(any(line.startswith("추천:") for line in body))
             options = ["".join(part for part, _ in line) for line in item["questions"][0]["display"]["options"]]
             from tools.fleet.config import ui_text

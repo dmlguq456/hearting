@@ -706,8 +706,8 @@ def _process_error(proof, meta, attempt_id=None):
     """`replacement-process-<state>`; a live one says what is still alive."""
     error = DC.DispatchContractError('replacement-process-'+proof.state, proof.reason)
     error.next_action = 'same-command'
-    error.retry_when = ('The exact owner and unregistered children are observed quiescent; '
-                        'registered payloads remain bound and running.')
+    error.retry_when = ('Once the exact owner and its unregistered children are seen to have exited '
+                        '(registered resource runs may keep running).')
     if proof.state == 'live':
         reason = str(proof.reason)
         kind = ('tagged-descendant' if 'descendant' in reason

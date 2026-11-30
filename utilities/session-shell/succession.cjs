@@ -6,6 +6,21 @@ const crypto=require('node:crypto');
 const SCHEMA='hearting-shell-succession-v1';
 const MOUSE={x10:9,vt200:1000,drag:1002,any:1003};
 
+// The shell's panel and popup parts use the same terminal attributes as its VT rows.
+function paintColor(value,background){
+  const plane=background?48:38;
+  if(Number.isInteger(value)&&value>=0&&value<=255)return `${plane};5;${value}`;
+  const rgb=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(value??''));
+  return rgb?`${plane};2;`+rgb.slice(1).map(x=>parseInt(x,16)).join(';'):background?'49':'39';
+}
+function cellAttr(part){
+  const attrs=[0,paintColor(part.foreground,false),paintColor(part.background,true)];
+  for(const [flag,code] of [['bold',1],['dim',2],['italic',3],['underline',4],['reverse',7],['strike',9]]){
+    if(part[flag]===true)attrs.push(code);
+  }
+  return attrs.join(';');
+}
+
 function color(c,bg) {
   const v=bg?c.getBgColor():c.getFgColor();
   if(bg?c.isBgRGB():c.isFgRGB())return `${bg?48:38};2;${v>>16};${v>>8&255};${v&255}`;
@@ -134,4 +149,4 @@ function validate(seed) {
   return null;
 }
 
-module.exports={SCHEMA,color,serialize,capture,restore,grid,validate};
+module.exports={SCHEMA,cellAttr,color,serialize,capture,restore,grid,validate};
