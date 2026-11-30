@@ -671,7 +671,15 @@ class CapacityResumeTest(unittest.TestCase):
             CA._notify(record, last)
         self.assertIn("pid 4242 is still alive", sent[0]["text"])
         self.assertIn(f"start --route {self.path}", sent[0]["text"])
-        self.assertEqual(sent[0]["required_action"], "run-resume-command")
+        self.assertEqual(sent[0]["required_action"], "resume-later")
+        self.assertIn("while the owner's process was still alive", sent[0]["text"])
+        # (2b) with no kept answer the same live owner keeps main's notice: no command, reported to the person
+        unkept = {**last, "required_action": "inspect-preparation"}
+        with mock.patch("session_identity.identity", return_value=SimpleNamespace(known=True, session_id="s", harness="claude")), \
+                mock.patch("session_notice.notify", side_effect=lambda *a, **kw: sent.append(kw)):
+            CA._notify(record, unkept)
+        self.assertEqual(sent[-1]["required_action"], "report-to-user")
+        self.assertNotIn("when it ends", sent[-1]["text"])
         # (3) once the process has ended, one start launches the one corrected replacement
         self.quiet["att-owner"] = ("quiescent", "process-absent", None)
         self.assertEqual(self.start()["state"], "running")
