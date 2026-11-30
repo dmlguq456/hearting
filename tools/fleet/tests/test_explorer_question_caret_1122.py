@@ -204,7 +204,7 @@ class QuestionCaret(unittest.TestCase):
         state, vm, _ = self.run_keys(self.type_text("abc"))
         legend = draw(vm, state, 140, 40, beat=1).text_rows()[-2]
         self.assertIn("←→·Home/End cursor", legend)
-        self.assertIn("⏎ send · Ctrl+J newline", legend)
+        self.assertIn(r"⏎ send · \⏎ newline", legend)
         self.assertNotIn("←→ focus", legend)
         self.assertNotIn("Home/End·wheel", legend)
         self.assertIn("Tab view", legend)

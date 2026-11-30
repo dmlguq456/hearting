@@ -261,7 +261,7 @@ being typed in for the person, `●` idle, `◑` waiting on a dialog or question
 the session number (`[e9]`), the harness name in its Fleet hue and, for a
 steward, Fleet's `⚑` followed by two cells before the line (a steward's number takes Fleet's steward color, fixed,
 as on Fleet's session row); the state has no word, its glyph and number share the
-state's color (11-18: but a spinning glyph is in the session's harness color, `hb_*`: Claude 173, Codex 147, OpenCode 153; the same for every
+state's color (11-18: but a spinning glyph is in the session's harness color, `hb_*`: Claude 209, Codex 147, OpenCode 153; the same for every
 working spinner on a line that names its harness: a route's owner and worker rows and a frame leg here, Fleet's SESSIONS rows, route rows and
 PEERS cards; a route's first-line `●`, a stopped, waiting or finished mark and a line with no known harness keep the state's color), and the three
 glyph shapes still differ in `mono` and under `NO_COLOR`. Short of cells the steward mark goes first, then the harness, then
@@ -344,7 +344,7 @@ frames, `RULE_REST` 10 frames, the lit frame `BORDER_LIT` 1; the wave `WAVE_COUN
 frames, `WAVE_STEPS` 10, `WAVE_FLOOR` 0.3, `WAVE_MIN` 24; the arc `BORDER_ARC` 1/4, `BORDER_LAP` 60
 frames), the breath and its shade count with the other `BORDER_*`, the colors in `FACES.*.orbit`,
 `scan`, `waveRGB`, `breath`, `breathRGB`, the blink's two reds in `FACES.*.waitBlink`. 11-18: while a session works (every `rule motion`
-kind) those three tone ramps are its harness's own, `FACES.*.ramp.<harness>` (Claude 173, Codex 147, OpenCode 153 and their lit
+kind) those three tone ramps are its harness's own, `FACES.*.ramp.<harness>` (Claude 209, Codex 147, OpenCode 153 and their lit
 tints on the dark face, their deep pairs 166, 25, 31 on the light one): the same number of steps, the same motion and speed; a waiting
 session's reds, a window with no known harness (the vanilla ramp), mono and `NO_COLOR` are unchanged. A route's state stays in
 the route box: a failed current route turns that box's line to the failure
@@ -389,7 +389,7 @@ supervises, in that order from every window; a supervised window shows only its 
 (`[c7] ⚑  ─ [d4]`), a window that is both shows two groups joined by ` · `. Each number wears its session's
 harness color: this window's own the lit color, bold; every other session's the same hue one step back and plain (11-18, "this window's
 number should show at a glance": on the dark and unknown faces the USAGE names' own values, `FACES.*.harnessName`; on the light face
-`FACES.light.peerOther`, the lighter step, Claude 173, Codex 68, OpenCode 66, so it is never this window's deep hue; each drawn as that
+`FACES.light.peerOther`, the lighter step, Claude 209, Codex 68, OpenCode 66, so it is never this window's deep hue; each drawn as that
 face's fixed color, never the terminal's dim; with no color, weight alone, as before); the flag is Fleet's steward pink, the dash and the dot dim; it shows no
 session state. Short of cells the last numbers go from the back and the count of the ones a group lost stands
 inside that group (`[3b] ⚑  ─ +2`), never after another group's; a group keeps its head (`[x] ⚑  ─`) while that fits, else the
@@ -572,7 +572,7 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   itself (its route line has no `(direct)` bracket: `● code  title`), `dispatch` the routes this
   session started (lines as before: owner, stage line, workers), `request` the peer requests it sent
   or received (lines and presses as before). A zone's name and its mark (dot or arrow) have their own
-  color: direct orange (208), dispatch violet, request aqua, none a harness color (the harnesses' own are Claude's softer clay orange 173, 13 apart
+  color: direct orange (208), dispatch violet, request aqua, none a harness color (the harnesses' own are Claude's orange 209, 14 apart
   by CIEDE2000, its light-face pair 166; Codex's lavender 147, light-face pair 25, the Sonnet family's own step on purpose; OpenCode's pale sky 153, light-face pair 31), a status color of the box (working green,
   idle yellow, failure coral, the spinner's vanilla) or the steward pink (an 8-color terminal has none left over: the zones read in
   the default color and the white there). 11-27 (the person: "dispatch랑 request 구분줄에 은은하게 동일 컬러로 해주라"): a
@@ -1003,12 +1003,13 @@ Tab and closing/reopening retain each question's mark, its default/explicit
 provenance, and its draft. Enter's existing next-field behavior stays.
 Its one localized guidance row reads
 `↑↓ choose · type to write · Enter send · Tab next · Esc/Ctrl+] back` before writing,
-and `Enter send · Ctrl+J newline · ↑ choices · Tab next · Esc/Ctrl+] back` while writing
+and `Enter send · \⏎ newline · ↑ choices · Tab next · Esc/Ctrl+] back` while writing
 (without `↑ choices` when no choices exist). The existing key packing shortens narrow
 rows, leaving out `Tab next` first, then `↑ choices`: in a popup narrower than 64 cells the
 closing key reads `Esc/Ctrl+] 뒤로` in Korean, so a 50-cell popup (46 inside) keeps
-`Enter 보내기 · Ctrl+J 줄바꿈 · Esc/Ctrl+] 뒤로` on its one row while writing (11-26: Enter, which
-sends, stays named), and narrower than 50 cells it reads `Esc back` (`Esc 뒤로`), so 46-48-cell
+`Enter 보내기 · \⏎ 줄바꿈 · Esc/Ctrl+] 뒤로` on its one row while writing (11-26: Enter, which
+sends, stays named). Here `\⏎` means type a backslash, then press Enter. In a secret
+answer the editor names Enter to send and ↑ to return to any choices. Narrower than 50 cells it reads `Esc back` (`Esc 뒤로`), so 46-48-cell
 popups keep the line-break key too.
 A written answer takes lines (11-26, the person: "질문 답변에서 줄바꿈이 안되네.. 내가 자유도
 높이라고 했지 않나?"), alike in the shell's question popup and Fleet's question board. Enter
