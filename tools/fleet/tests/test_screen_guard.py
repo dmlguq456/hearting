@@ -41,6 +41,7 @@ def tearDownModule():
 
 CLEAR = b"\x1b[2J"               # xterm-256color erase display
 REPAINT_ROW = b"fleet-static-repaint-sentinel"
+EXPLORER_INPUT_MODES = b"\x1b[?1002h\x1b[?1006h\x1b[?2004h"
 
 
 class FakeScreen:
@@ -682,11 +683,18 @@ class RealTerminalTest(unittest.TestCase):
         self.assertTrue(terminal.read_for(10, lambda: terminal.child.poll() is not None))
         self.assertEqual(terminal.child.returncode, 0)
 
-    def stalled_explorer(self):
+    def stalled_explorer(self, *, wait_for_input_modes=False):
         none = str(self.base / "no-release")
         terminal = self.start("explorer", str(self.base), none, none, none)
-        started = terminal.read_for(45, lambda: self.progress().get("collects", 0) >= 3
-                                    and len(terminal.received) > 512)
+
+        def ready():
+            # render._loop writes these modes after the guarded first paint
+            # returns and immediately before it enters the key-reading loop.
+            painted = (EXPLORER_INPUT_MODES in terminal.received if wait_for_input_modes
+                       else len(terminal.received) > 512)
+            return painted and self.progress().get("collects", 0) >= 3
+
+        started = terminal.read_for(45, ready)
         self.assertTrue(started, self.stderr_log())
         terminal.fill()                    # the terminal stops reading
         first = self.progress()["collects"]
@@ -697,9 +705,13 @@ class RealTerminalTest(unittest.TestCase):
     def test_q_quits_the_explorer_while_its_terminal_is_not_reading(self):
         """RV-1042 S1: mouse reporting goes off after the frame in flight, and the quit
         does not wait for the terminal to read again."""
-        terminal = self.stalled_explorer()
+        terminal = self.stalled_explorer(wait_for_input_modes=True)
+        deadline = time.monotonic() + 15
         os.write(terminal.master, b"q")
-        self.assertTrue(_wait(lambda: terminal.child.poll() is not None, 15), self.stderr_log())
+        try:
+            terminal.child.wait(timeout=deadline - time.monotonic())
+        except subprocess.TimeoutExpired:
+            self.fail("explorer did not exit within 15 seconds of q\n" + self.stderr_log())
         self.assertEqual(terminal.child.returncode, 0)
         terminal.read_for(1.0)
         self.assertIn(b"\x1b[?1006l\x1b[?1002l", bytes(terminal.received).rsplit(b"~", 1)[-1])
