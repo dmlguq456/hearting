@@ -1427,6 +1427,27 @@ class SharedGaugeHoldTests(unittest.TestCase):
         self.assertEqual(limits["codex"]["scope_authority"], "gauge")
         self.assertEqual(limits["codex"]["model_scope"], "all")
 
+    def test_a_refused_login_lifts_an_older_full_window_for_every_reader(self):
+        """Review 1 🔴1: stage/owner/batch/replacement (`usage_states`, `harness_hold`) and the
+        batch, launcher and capacity-report check (`active_limits`) judge the hold before their
+        probe; one live read in the shared judge decides. A recorded hold stays."""
+        from fleet.collectors import codex as fleet_codex
+        reset = self.now + 86400
+        for answer, held in (((None, "http-401"), False), ((None, "http-403"), False),
+                             ((None, "timeout"), True)):
+            with self.subTest(answer=answer[1]):
+                for name in os.listdir(self.usage) if self.usage.exists() else ():
+                    os.unlink(self.usage / name)
+                self.record("codex", {"windows": [["7d", 100, reset]]}, age=600)
+                with mock.patch.object(fleet_codex, "_api_usage_detail", return_value=answer):
+                    states, hold, limits = self.readers()
+                if held:
+                    self.assertEqual(states["codex"], f"limited({Q._iso(reset)})")
+                    self.assertEqual(hold["until_epoch"], reset)
+                    self.assertEqual(limits["codex"]["reset_epoch"], reset)
+                else:
+                    self.assertEqual((states["codex"], hold, limits.get("codex")), ("ok", None, None))
+
     def test_credit_matrix_reaches_usage_hold_and_active_limit_readers(self):
         reset = self.now + 86400
         cases = [({"credits": {"has_credits": True}, "spend_control_reached": None}, True),

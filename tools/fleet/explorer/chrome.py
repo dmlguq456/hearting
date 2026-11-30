@@ -474,7 +474,8 @@ def draw_chrome(grid: CellGrid, vm, state, beat=1):
         for item in usage:
             fragment, annotation = usage_fragment(item)
             if fragment is None:
-                if item.get("key") == "hb_claude" or item.get("harness") == "claude" or annotation:
+                if item.get("key") == "hb_claude" or item.get("harness") == "claude" or annotation \
+                        or item.get("status"):
                     status = _clip(str(item.get("text", "")), limit - x)
                     x = grid.put(x, 1, status, item.get("key", "dim"), limit=limit) + 3
                 continue

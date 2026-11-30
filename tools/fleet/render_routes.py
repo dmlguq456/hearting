@@ -5,7 +5,7 @@ Split out of `render.py`, which re-exports every name defined here.
 import os
 import time
 from collections.abc import Mapping
-from .display import codex_credits
+from .display import codex_credits, codex_login_rejected
 from .model import fmt_min, dash
 
 from .render_cells import (
@@ -330,11 +330,9 @@ def _usage_header_rows(sessions, layout="wide", now=None, api_disabled=False,
         r5, r7, rms, _mt, rrs, rwins, freshness, err, provider_rows, error_reason = rl[h]
         if h == "codex":
             if err == "auth":
-                # The usage endpoint refused the login (401/403). 403 is not called an expiry.
-                code = {"authentication-rejected": " (401)",
-                        "authentication-forbidden": " (403)"}.get(error_reason, "")
-                row.append(("usage api — Codex login rejected" + code
-                            + " — run Codex once to renew", "dim"))
+                # The usage endpoint refused the login (401/403); the short form keeps code and action.
+                room = None if term_width is None else term_width - 1 - sum(_dw(t) for t, _k in row)
+                row.append((codex_login_rejected(error_reason, room), "dim"))
                 rows.append((row, None))
                 continue
         elif (err in {"auth", "subscription-missing", "missing-credential", "unknown"}

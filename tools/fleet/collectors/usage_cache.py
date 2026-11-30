@@ -219,6 +219,39 @@ def _write(harness, payload, fetched_at, attempted_at, error_observation=None,
             pass
 
 
+@contextmanager
+def _write_lock(harness):
+    """Serialize one harness's read-compare-write across Fleet and dispatch processes
+    (the stable-inode flock `_claude_mutex` uses); no HTTP runs under it."""
+    os.makedirs(state_dir(), exist_ok=True)
+    fd = os.open(os.path.join(state_dir(), ".%s.lock" % harness), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _newest(harness):
+    """When the newest trustworthy observation on disk began: a reading's `fetched_at` or a
+    refused login (`auth`). One that began earlier must not replace it, so a late reply or an
+    older session sample cannot undo a newer outcome. Call under `_write_lock`."""
+    try:
+        with open(_path(harness), encoding="utf-8") as fh:
+            item = json.load(fh)
+        seen = item.get("error_observation") or {}
+        times = [item.get("fetched_at")] + ([seen.get("observed_at")] if seen.get("error") == "auth" else [])
+        return max([t for t in times if _valid_retry(t)] or [0.0])
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0
+
+
+def _kept_auth(previous, diagnostic):
+    """A passing failure leaves a recorded login refusal in place until a reading replaces it."""
+    seen = previous.get("error_observation") or {}
+    return seen if seen.get("error") == "auth" else diagnostic
+
+
 def record(harness, payload, now=None):
     """Write-through from any successful ad-hoc probe (dispatch placement, a
     manual `harness-capacity.py --refresh`), so one reading serves every reader.
@@ -229,7 +262,10 @@ def record(harness, payload, now=None):
         return False
     now = time.time() if now is None else float(now)
     try:
-        _write(harness, payload, now, now)
+        with _write_lock(harness):
+            if now < _newest(harness):
+                return False
+            _write(harness, payload, now, now)
         return True
     except OSError:
         return False
@@ -244,7 +280,10 @@ def record_error(harness, error, reason=None, now=None):
     now = time.time() if now is None else float(now)
     safe = {"error": error, **({"reason": reason} if reason in _REASONS else {})}
     try:
-        _write(harness, safe, 0.0, now, error_observation={**safe, "observed_at": now})
+        with _write_lock(harness):
+            if now < _newest(harness):
+                return False
+            _write(harness, safe, 0.0, now, error_observation={**safe, "observed_at": now})
         return True
     except OSError:
         return False
@@ -256,10 +295,11 @@ def record_attempt(harness, now=None):
     if harness == "claude":
         return False
     now = time.time() if now is None else float(now)
-    previous = read(harness, now=now, stale_max=float("inf"))
     try:
-        _write(harness, previous.get("payload") or {}, previous.get("observed_at") or 0.0,
-               now, error_observation=previous.get("error_observation"))
+        with _write_lock(harness):
+            previous = read(harness, now=now, stale_max=float("inf"))
+            _write(harness, previous.get("payload") or {}, previous.get("observed_at") or 0.0,
+                   now, error_observation=previous.get("error_observation"))
         return True
     except OSError:
         return False
@@ -552,10 +592,41 @@ def _worker(harness):
         return
     try:
         fetcher = _fetcher(harness)
+        started = time.time()
         payload = fetcher() if fetcher else None
+        if isinstance(payload, dict) and _valid_retry(payload.get("sampled_at")):
+            # A session sample, not a live read, keeps its own time instead of "observed now".
+            started = min(started, float(payload["sampled_at"]))
+            payload = {key: value for key, value in payload.items() if key != "sampled_at"}
+        _publish(harness, payload, started)
+    except Exception:
+        try:
+            with _write_lock(harness):
+                now = time.time(); previous = read(harness, now=now)
+                _write(harness, previous.get("payload") or {}, previous.get("observed_at") or 0.0,
+                       now, error_observation=_kept_auth(previous, {
+                           "error": "unknown", "reason": "usage-unreadable", "observed_at": now}))
+        except Exception:
+            pass
+    finally:
+        try:
+            os.unlink(_lease_path(harness))
+        except OSError:
+            pass
+        with _LOCK:
+            _THREADS.pop(harness, None)
+
+
+def _publish(harness, payload, started):
+    """Write one fetch's outcome under the harness write lock. A reading or refusal that began
+    before the newest one on disk is dropped; a passing failure keeps the last reading and refusal."""
+    with _write_lock(harness):
         now = time.time()
+        newer = started >= _newest(harness)
         previous = read(harness, now=now)
         if isinstance(payload, dict) and payload.get("error") in ("auth", "subscription-missing"):
+            if not newer:
+                return
             previous = read(harness, now=now, stale_max=float("inf"))
             old_payload = previous.get("payload") or {}
             same_scope = (isinstance(payload.get("account_scope"), str)
@@ -568,22 +639,22 @@ def _worker(harness):
                           ("error", "reason", "account_scope") if payload.get(key) is not None}
             _write(harness, {**quota, **safe_error},
                    previous.get("observed_at") if quota else 0.0, now,
-                   error_observation={**safe_error, "observed_at": now})
+                   error_observation={**safe_error, "observed_at": started})
         elif isinstance(payload, dict) and "error" not in payload:
-            _write(harness, payload, now, now)
+            if newer:
+                _write(harness, payload, started, now)
         elif isinstance(payload, dict):
-            previous = read(harness, now=now)
             if previous.get("payload") is not None:
                 diagnostic = {key: payload.get(key) for key in
                               ("error", "reason", "account_scope")}
                 diagnostic["observed_at"] = now
                 _write(harness, previous["payload"], previous.get("observed_at"), now,
-                       error_observation=diagnostic)
+                       error_observation=_kept_auth(previous, diagnostic))
             else:
                 safe_error = {key: payload.get(key) for key in
                               ("error", "reason", "account_scope") if payload.get(key) is not None}
                 _write(harness, safe_error, 0.0, now,
-                       error_observation={**safe_error, "observed_at": now})
+                       error_observation=_kept_auth(previous, {**safe_error, "observed_at": now}))
         elif previous.get("payload") is not None:
             _write(harness, previous["payload"], previous.get("observed_at"), now,
                    error_observation=previous.get("error_observation"))
@@ -592,21 +663,6 @@ def _worker(harness):
                    error_observation=previous.get("error_observation"))
         else:
             _write(harness, {}, 0.0, now)
-    except Exception:
-        try:
-            now = time.time(); previous = read(harness, now=now)
-            _write(harness, previous.get("payload") or {}, previous.get("observed_at") or 0.0,
-                   now, error_observation={"error": "unknown", "reason": "usage-unreadable",
-                                           "observed_at": now})
-        except Exception:
-            pass
-    finally:
-        try:
-            os.unlink(_lease_path(harness))
-        except OSError:
-            pass
-        with _LOCK:
-            _THREADS.pop(harness, None)
 
 
 def request_refresh(harness, now=None):

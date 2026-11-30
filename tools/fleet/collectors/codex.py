@@ -2765,9 +2765,11 @@ def account_usage():
             durations = []
             p5, p7, windows = _rates_from_payload(payload, window_durations=durations)
             if windows:
+                # `sampled_at`: the cache keeps a session sample's own time, so it neither reads
+                # as observed now nor undoes a newer reading or login refusal.
                 _ACCT["data"] = {"rl_5h": p5, "rl_7d": p7, "rs_5h": None, "rs_7d": None,
                                   "windows": windows, "window_durations_seconds": durations,
-                                  **_credit_metadata(payload["rate_limits"])}
+                                  "sampled_at": _mt, **_credit_metadata(payload["rate_limits"])}
                 break
     return _ACCT["data"]
 

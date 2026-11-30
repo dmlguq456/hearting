@@ -206,9 +206,6 @@ def _claude_score(now: float, stale_after: int) -> float | None:
 # Why the last live probe produced no reading, per harness; `_codex_probe` /
 # `_opencode_probe` turn it into the `unknown:<reason>` source a receipt prints.
 _LAST_PROBE_REASON: dict[str, str] = {}
-# Probe reasons that mean the login itself was refused, not a passing backend failure,
-# with the usage-cache `auth` reason each one is recorded under.
-_CODEX_REJECTED_LOGIN = {"http-401": "authentication-rejected", "http-403": "authentication-forbidden"}
 
 
 def _fleet_collectors():
@@ -261,21 +258,34 @@ def _codex_api_score(now=None) -> float | None:
     any network I/O, which keeps hermetic fixtures (temp `CODEX_HOME`) offline.
     A successful reading is written through to the shared usage cache.
     """
+    payload = _codex_live()
+    return None if payload is None else _fleet_windows_headroom(payload, time.time() if now is None else now)
+
+
+def _codex_live() -> dict | None:
+    """One live read: the payload, or None with `_LAST_PROBE_REASON["codex"]` naming why.
+    The outcome is published under the request's start time, so it cannot replace a newer
+    one; a refused login (the collector's `LOGIN_REJECTED_REASONS`) is published as the cache's
+    `auth` error, which drops the old quota for every later reader."""
     _fleet_collectors()
     try:
         from fleet.collectors import codex as fleet_codex
     except Exception as exc:
         _LAST_PROBE_REASON["codex"] = f"collector-unavailable:{type(exc).__name__}"
         return None
+    started = time.time()
     payload, reason = fleet_codex._api_usage_detail()
+    cache = _usage_cache()
     if payload is None:
         _LAST_PROBE_REASON["codex"] = reason or "probe-failed"
+        refused = fleet_codex.LOGIN_REJECTED_REASONS.get(reason)
+        if refused and cache is not None:
+            cache.record_error("codex", "auth", refused, now=started)
         return None
-    cache = _usage_cache()
     if cache is not None:
-        cache.record("codex", payload)
+        cache.record("codex", payload, now=started)
     _LAST_PROBE_REASON.pop("codex", None)
-    return _fleet_windows_headroom(payload, time.time() if now is None else now)
+    return payload
 
 
 def _cached_score(harness: str, now: float, stale_after: int) -> tuple[float | None, str | None]:
@@ -335,27 +345,36 @@ def _codex_probe(now: float, stale_after: int) -> tuple[float | None, str]:
     true reading instead of turning into `unknown` (2026-09-16 10:36).
     A rejected login (`http-401`/`http-403`) is not transient: an older reading
     is not the account's current one, so it goes straight to `unknown:<reason>`
-    and the cache is marked with the same error (Fleet's `auth` shape), which
-    also clears an old 100% window that would otherwise read as a hard limit."""
+    (`_codex_live` records it), and until a later reading no rollout sample from
+    before that refusal stands in either."""
     score = _codex_api_score(now)
     if score is not None:
         return score, "live"
     reason = _LAST_PROBE_REASON.get("codex", "probe-failed")
-    if reason in _CODEX_REJECTED_LOGIN:
-        cache = _usage_cache()
-        if cache is not None:
-            cache.record_error("codex", "auth", _CODEX_REJECTED_LOGIN[reason], now=now)
+    if _codex_refused():
         return None, f"unknown:{reason}"
     score, source = _cached_score("codex", now, stale_after)
     if score is not None:
         return score, f"{source};live={reason}"
-    score = _codex_score(now, stale_after)
+    cache = _usage_cache()
+    seen = (cache.read("codex", now=now, stale_max=float("inf")).get("error_observation")
+            if cache is not None else None) or {}
+    score = _codex_score(now, stale_after, after=seen.get("observed_at") if seen.get("error") == "auth" else None)
     if score is not None:
         return score, f"rollout;live={reason}"
     return None, f"unknown:{reason}"
 
 
-def _codex_score(now: float, stale_after: int) -> float | None:
+def _codex_refused() -> bool:
+    """Whether the last live read was a refused login, by the collector's one mapping."""
+    try:
+        from fleet.collectors import codex as fleet_codex
+    except Exception:
+        return False
+    return _LAST_PROBE_REASON.get("codex") in fleet_codex.LOGIN_REJECTED_REASONS
+
+
+def _codex_score(now: float, stale_after: int, after: float | None = None) -> float | None:
     _fleet_collectors()
     try:
         from fleet.collectors import codex as fleet_codex
@@ -372,7 +391,7 @@ def _codex_score(now: float, stale_after: int) -> float | None:
         return None
     for path in files[:12]:
         try:
-            if now - path.stat().st_mtime > stale_after:
+            if now - path.stat().st_mtime > stale_after or (after and path.stat().st_mtime <= after):
                 break
             with path.open("rb") as handle:
                 size = handle.seek(0, 2)
@@ -777,11 +796,20 @@ def gauge_limit_epoch(harness, *, now=None, stale_after=3600):
     if cache is None:
         return None
     now = time.time() if now is None else now
-    payload = cache.read(harness, now=now, stale_max=stale_after).get("payload")
+    snapshot = cache.read(harness, now=now, stale_max=stale_after)
+    payload = snapshot.get("payload")
     if harness == "codex":
         from fleet.collectors.codex import credits_usable
-        if credits_usable(payload):
-            return None
+        release = None if credits_usable(payload) else _payload_release_epoch(payload, harness, 100, now)
+        if release is None or now - float(snapshot.get("observed_at") or 0) <= cache.FRESH_WINDOWS["codex"]:
+            return release
+        # Every launch path's hold is judged here, often before its probe: an older reading may
+        # predate a refused login, so one live read decides. A refusal holds nothing even when
+        # the cache cannot be written; a passing failure keeps the cached hold.
+        live = _codex_live()
+        if live is None:
+            return None if _codex_refused() else release
+        return None if credits_usable(live) else _payload_release_epoch(live, harness, 100, now)
     return _payload_release_epoch(payload, harness, 100, now)
 
 
