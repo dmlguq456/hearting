@@ -1060,6 +1060,7 @@ def run_forwarding_termination(
     grace: float = FORWARDED_TERMINATION_GRACE,
     poll_interval: float = 0.05,
     terminate_on_timeout: bool = False,
+    stop_when=None,
 ) -> ForwardedRun:
     """Run a wrapper inside this call and hand any stop request to it.
 
@@ -1135,6 +1136,7 @@ def run_forwarding_termination(
         cleanup_incomplete = False
         timed_out = False
         timeout_expired = False
+        next_observation = 0.0
         try:
             while proc.poll() is None:
                 now = time.monotonic()
@@ -1159,6 +1161,11 @@ def run_forwarding_termination(
                     proc.wait()
                     timeout_expired = True
                     break
+                elif stop_when is not None and now >= next_observation:
+                    next_observation = now + 1
+                    if stop_when():
+                        forward(signal.SIGTERM, None)
+                        continue
 
                 wait_for = max(0.0, poll_interval)
                 deadline = cleanup_deadline[0] if cleanup_deadline else outer_deadline

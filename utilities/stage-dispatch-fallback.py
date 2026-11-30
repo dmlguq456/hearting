@@ -2350,6 +2350,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     p.add_argument("--worker-role")
     p.add_argument("--model-role")
     p.add_argument("--prompt-file", type=Path)
+    p.add_argument("--review-dialogue", type=Path, metavar="BRIEF",
+                   help="optional post-verdict reply before the ordinary correction")
     from review_input import add_arguments, drop_inapplicable, resolve_input
     add_arguments(p)
     p.add_argument("--jobs", type=Path)
@@ -2461,7 +2463,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     if args.broker_root is not None or args.broker_timeout is not None:
         return fail("retired-broker-option", 64, child_spawned="0")
     group = node.get("parallel_group") or node.get("replica_group")
-    if group and args.action == "start":
+    if group and args.action == "start" and args.review_dialogue is None:
         return start_parallel_group(args, str(group))
     if group and args.action == "register":
         return fail(
@@ -2494,6 +2496,17 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     except DispatchContractError as exc:
         reason = exc.reason
         return fail(reason, 73, child_spawned="0")
+
+    if args.review_dialogue is not None:
+        import review_dialogue
+        try:
+            sealed_node = next(item for item in raw_route["nodes"] if item["id"] == node["id"])
+            result = review_dialogue.run(args, raw_route, sealed_node)
+        except Exception as exc:  # Advisory failures leave the existing correction path available.
+            result = {"state": "skipped", "reason": str(exc)[:160]}
+        print(json.dumps({"review_dialogue": result, "next": "Continue the existing correction."},
+                         ensure_ascii=False))
+        return 0
 
     if args.action == "start":
         # A provably dead claimed row is closed first, so neither the round

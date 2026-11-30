@@ -503,6 +503,13 @@ def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
             f"{carried}Request for this turn:\n{text.rstrip()}\n")
 
 
+def review_reply_prompt(plan, brief):
+    """Carry the bounded assignment regardless of whether the original worker can resume."""
+    state = ("This continues the exact party's session." if plan and plan.kind == "resumed"
+             else "The original session is unavailable. Answer from its bound evidence.")
+    return f"{state} The scope below is for this reply only.\n\n{brief.rstrip()}"
+
+
 OWNER_SCOPE = ("This launch applies its own permissions and write scope; nothing the earlier attempt was granted "
                "carries over. Stay within the approved scope of the original assignment.")
 

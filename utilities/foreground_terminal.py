@@ -28,7 +28,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
-from codex_dispatch_terminal import ARTIFACT_HINT_KEYS, REVIEW_BLOCKING_NOTE, inspect_terminal_attempt
+from codex_dispatch_terminal import (ARTIFACT_HINT_KEYS, REVIEW_BLOCKING_NOTE,
+                                     blocking_review_evidence, inspect_terminal_attempt)
 from dispatch_contract import close_attempt_row
 
 
@@ -74,8 +75,8 @@ def terminal_evidence(terminal: dict, terminal_note: str, log_path, outcome=None
     if terminal_note == "dead-capacity":
         evidence.update(capacity_evidence(terminal, log_path))
     evidence.update(terminal_log_evidence(terminal))
-    if terminal_note == REVIEW_BLOCKING_NOTE and terminal.get("artifact_path_b64"):
-        evidence["review_artifact_b64"] = str(terminal["artifact_path_b64"])
+    if terminal_note == REVIEW_BLOCKING_NOTE:
+        evidence.update(blocking_review_evidence(terminal))
     return evidence
 
 
