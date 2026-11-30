@@ -70,7 +70,7 @@ rendered result or, before implementation, the visual approach in a code plan.
 ### Rendered-result branch
 
 Render the target through the adapter visual harness — never critique code or SVG as
-text. Inspect console output first, then the captured images directly; standalone SVG or
+text. In `media` mode, the verifier's extracted stills are the rendered result. Inspect console output first, then the captured images directly; standalone SVG or
 mermaid may be rasterized to PNG instead. Where the runtime supports it, capture
 responsive viewports and interaction states, crop suspicious regions, and cross-check
 contrast and box measurements numerically; on a single-snapshot runtime, state that

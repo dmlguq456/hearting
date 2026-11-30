@@ -869,7 +869,8 @@
       "capability": "autopilot-design",
       "field": "design",
       "modes": [
-        "default"
+        "default",
+        "media"
       ],
       "topology_class": "staged",
       "direct_predicates": [
@@ -1277,7 +1278,10 @@
         ],
         "map_anchor": "01_refs",
         "review_anchor": "04_review",
-        "anchor_mode": "literal"
+        "anchor_mode": "literal",
+        "external_scopes": [
+          "render-output"
+        ]
       }
     },
     {
@@ -4990,6 +4994,54 @@
       },
       "autopilot-design:build": {
         "summary": "Build design tokens, components and previews."
+      },
+      "autopilot-design:render": {
+        "summary": "Media mode: run the project's own render command into its out/ folder and record the scene timetable.",
+        "optional": {
+          "modes": [
+            "media"
+          ],
+          "after": [
+            "build"
+          ],
+          "before": [
+            "visual-verify",
+            "critic-review"
+          ],
+          "node": {
+            "id": "render",
+            "kind": "pipeline-stage",
+            "depends_on": [],
+            "role": "deep maker",
+            "inputs": [
+              "tokens",
+              "components"
+            ],
+            "outputs": [
+              "designs/03_components/render/render-notes.md"
+            ],
+            "write_scope": [
+              "render-output",
+              "designs/03_components/render/**",
+              "spec/design/03_components/render/**"
+            ],
+            "resource_class": "bulk-generation",
+            "completion_gate": "design-build",
+            "dispatch_depth": 2,
+            "fallback_hops": [
+              "same-harness-headless",
+              "cross-harness-headless",
+              "inline"
+            ],
+            "unit": "design/maker",
+            "model_profile": "balanced-deep",
+            "continuation": {
+              "kind": "inline-next"
+            },
+            "advance_class": "runtime-eligible",
+            "commit_expected": false
+          }
+        }
       },
       "autopilot-design:visual-verify": {
         "summary": "Check renders against the token and component contract."

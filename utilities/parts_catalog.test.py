@@ -909,8 +909,9 @@ class StagesTest(unittest.TestCase):
             "autopilot-lab:host-run", "autopilot-lab:smoke", "autopilot-research:retrieval",
             "autopilot-research:synthesis"])
         self.assertEqual(sorted(part for part, node in parts.items() if node["optional"]), [
-            "analyze-project:analysis", "autopilot-lab:diagnose", "autopilot-lab:eval-smoke",
-            "autopilot-lab:eval-spec", "autopilot-lab:host-run", "autopilot-lab:resume-run"])
+            "analyze-project:analysis", "autopilot-design:render", "autopilot-lab:diagnose",
+            "autopilot-lab:eval-smoke", "autopilot-lab:eval-spec", "autopilot-lab:host-run",
+            "autopilot-lab:resume-run"])
         self.assertFalse(parts["autopilot-code:execute"]["shareable"])
         self.assertEqual(parts["autopilot-lab:metrics"]["unit_choices"], ["material/data-script", "qa/ml-debug"])
         self.assertEqual(parts["audit:report"]["unit_choices"],

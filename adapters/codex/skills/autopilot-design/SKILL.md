@@ -29,7 +29,7 @@ contract. It is adapter-owned output, not a legacy compatibility Skill copy.
 
 - Identifier: `autopilot-design`
 - Invocation class: `entry-router`
-- Supported modes: `none`
+- Supported modes: `default, media`
 - Argument shape: `<design task or app path> [--scope ui|webapp|slide|icon|diagram|mixed] [--artifact standalone|project] [--from <phase>] [--intensity direct|quick|standard|strong|thorough|adversarial]`
 - Portable meaning: Visual-design pipeline coordinating references→tokens→components→review→handoff.
 
