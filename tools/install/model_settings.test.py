@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import json
 import unittest
 from unittest import mock
 
@@ -66,6 +67,58 @@ class ModelSettingsCliTest(unittest.TestCase):
         result = subprocess.run([str(launcher), "model", "get", *args, "--json"],
                                 env=dict(os.environ), text=True, capture_output=True, timeout=10)
         return result.returncode, result.stdout + result.stderr
+
+    def test_general_purpose_changes_only_the_native_agent_profile(self):
+        key = "CFG_NATIVE_AGENT_CATALOG"
+        for adapter in model_config.ADAPTERS:
+            with self.subTest(adapter=adapter):
+                path = self.user_path(adapter)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                seed = model_config.shipped_path(adapter).read_text()
+                custom = 'light:light  general-purpose:deep   custom:light'
+                original = settings.edit_text(seed, {key: custom}).replace(
+                    f"{key}=", f"# local catalog\n{key}=").replace("\n", "\r\n").encode()
+                path.write_bytes(original)
+                args = (adapter, "agent/general-purpose", "balanced")
+                rc, output = self.run_cli(*args, "--dry-run", "--json")
+                self.assertEqual(rc, 0, output)
+                plan = json.loads(output)
+                self.assertEqual((plan["old_profile"], plan["new_profile"], plan["changed_keys"]),
+                                 ("deep", "balanced", [key]))
+                self.assertIn("agent/general-purpose deep -> balanced", plan["lines"][0])
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(list(path.parent.glob("*.bak*")), [])
+                rc, output = self.run_cli(*args, "--json")
+                self.assertEqual(rc, 0, output)
+                saved = json.loads(output)
+                self.assertEqual(Path(saved["backup"]).read_bytes(), original)
+                self.assertEqual(path.read_bytes(), original.replace(b"general-purpose:deep", b"general-purpose:balanced"))
+                rc, output = self.run_cli(*args, "--json")
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(json.loads(output)["status"], "unchanged")
+                self.assertEqual(len(list(path.parent.glob("*.bak*"))), 1)
+
+    def test_general_purpose_rejects_model_names_budgets_marks_and_top_before_writing(self):
+        for value in ("top", "not-a-grade", "balanced@high", "keep", "follow"):
+            with self.subTest(value=value):
+                rc, output = self.run_cli("claude", "agent/general-purpose", value)
+                self.assertEqual(rc, installer.EXIT_USAGE, output)
+                self.assertFalse(self.user_path("claude").exists())
+
+    def test_general_purpose_explicitly_adds_a_missing_entry_and_uses_a_missing_files_seed(self):
+        path = self.user_path("codex")
+        rc, output = self.run_cli("codex", "agent/general-purpose", "light", "--dry-run")
+        self.assertEqual(rc, 0, output)
+        self.assertFalse(path.exists())
+        rc, output = self.run_cli("codex", "agent/general-purpose", "light")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("general-purpose:light", model_config.parse_config(path)["CFG_NATIVE_AGENT_CATALOG"].split())
+        path.write_text(settings.edit_text(path.read_text(), {"CFG_NATIVE_AGENT_CATALOG": "custom:deep"}))
+        rc, output = self.run_cli("codex", "agent/general-purpose", "balanced", "--json")
+        self.assertEqual(rc, 0, output)
+        self.assertIsNone(json.loads(output)["old_profile"])
+        self.assertEqual(model_config.parse_config(path)["CFG_NATIVE_AGENT_CATALOG"],
+                         "custom:deep general-purpose:balanced")
 
     def test_context_window_set_get_and_legacy_file_bytes(self):
         import json
