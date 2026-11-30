@@ -157,8 +157,9 @@ class RouteContextTest(unittest.TestCase):
                     self.assertIn("100%", doers[4])
                     self.assertRegex(doers[5], r"7m (?:[━─]+ +)?17% +│")
                     index = rows.index(doers[4])
-                    self.assertNotIn("6m", rows[index + 1])
-                    self.assertRegex(rows[index + 2], r"… +6m +│")
+                    # (11-30: its long NOW is the one row under it, cut before its time)
+                    self.assertRegex(rows[index + 1], r"… +6m +│")
+                    self.assertNotIn("6m", rows[index + 2])
 
 
 
@@ -167,9 +168,9 @@ def time_workers(now):
 
 
 class WorkerTimeTest(unittest.TestCase):
-    """11-27, reviews of #1885: a worker's time ends its last NOW row. The value's rows are the ones it has with no time
-    (`wrapAll` at the row's width, never wrapped again); where the time does not fit their last one and another row is
-    allowed, it stands alone at the right end of a row of its own; only where no row is left is the last row cut."""
+    """11-27, reviews of #1885: a worker's time ends its NOW row. 11-30 (the person: "라우트나 에이전트들의 NOW는 한줄로만"): the
+    NOW is one row, so the time never takes a row of its own; where the value and the time do not fit it, the value is cut
+    with `…` before the time."""
 
     @staticmethod
     def now_rows(panel, now):
@@ -196,104 +197,58 @@ class WorkerTimeTest(unittest.TestCase):
         drawn = render_panels(scenes)
         return [(case, drawn[2 * i], drawn[2 * i + 1]) for i, case in enumerate(cases)]
 
-    def test_the_time_fits_one_row_or_takes_a_row_of_its_own(self):
-        cases = [(44, "Read labels", "12m"), (44, "Check every sample margin", "12m"), (50, "Check every sample margin", "12m")]
-        (_, one, _), (_, two, _), (_, wide, _) = self.panels(cases)
-        self.assertRegex(" / ".join(self.now_rows(one, None)), r"^Read labels +12m$")
-        # The value and the time do not fit one row of the closed box at 44: the value keeps its row, the time takes the next.
-        self.assertEqual(self.now_rows(two, None), ["Check every sample margin", "12m"])
-        self.assertRegex(" / ".join(self.now_rows(wide, None)), r"^Check every sample margin +12m$")
-
-    def test_the_value_keeps_the_rows_it_has_with_no_time(self):
-        # The second and third reviews' inputs: a word as wide as the row (path, URL, Hangul, a wide character on the edge),
-        # what `wrapAll` keeps together (`Atlas 2.5`, `· review`, `Atlas-Preview-XXLarge 2.5`), a long time, and a first row
-        # the full width holds. With the time the value's rows are the no-time rows to the letter: nothing cut, nothing split.
-        room = {36: 22, 44: 28, 50: 34}     # the first worker's NOW cells (36: the open box; 44, 50: the closed one)
-        cases = []
-        for width, n in room.items():
-            cases += [(width, "/lab/" + "abcdefghijklmnopqrstuvwxyz0123456789"[:n - 5], "12m"),
-                      (width, "https://ex.test/" + "abcdefghijklmnopqrstuvwxyz"[:n - 16], "12m"),
-                      (width, "가나다라마바사아자차카타파하거너더러머버서어"[:n // 2], "12m"),
-                      (width, "a" + "가나다라마바사아자차카타파하거너더러"[:(n - 1) // 2], "12m"),
-                      (width, "Compareabcdefghijk Atlas 2.5", "12m"),
-                      (width, "Compareabcdefghijkl · review", "12m"),
-                      (width, "Check every sample margin", "1h 52m"),
-                      (width, "Check every sample margin", "12d 3h"),
-                      (width, "Go /lab/abcdefghijklmnopq up", "12m"),
-                      (width, "Atlas-Preview-XXLarge 2.5 OK", "12m"),
-                      (width, "Check abcdefghijklmnopqr log", "1h 52m")]
-        own_rows, past = 0, set()
+    def test_the_time_ends_the_one_row_and_the_value_is_cut_before_it(self):
+        cases = [(44, "Read labels", "12m"), (44, "Check every sample margin", "12m"), (50, "Check every sample margin", "12m"),
+                 (36, "Check every sample margin and every label", "1h 52m")]
         for (width, now, stamp), timed, plain in self.panels(cases):
             rows, bare = self.now_rows(timed, None), self.now_rows(plain, None)
             with self.subTest(width=width, now=now, time=stamp):
-                self.assertLessEqual(len(rows), 2, rows)
+                self.assertEqual(len(rows), 1, rows)
+                self.assertEqual(len(bare), 1, bare)
                 self.assertEqual(sum(row.count(stamp) for row in rows), 1, rows)
+                self.assertRegex(rows[0], r"(?:…|[a-z]) +" + re.escape(stamp) + "$")
                 self.assertTrue(all(cell_width(line) == width for line in timed))
-                if "…" in bare[-1] or len(bare) == 2 and cell_width(bare[-1]) + 1 + cell_width(stamp) > room[width]:
-                    # (the value fills its two rows, as these do in 36's 22 cells: no row is left for the time, so the
-                    # earlier rows stay the same and the last is cut before the time)
-                    past.add(width)
-                    self.assertEqual(rows[:-1], bare[:-1])
-                    self.assertRegex(rows[-1], r"…  *" + re.escape(stamp) + "$")
-                    continue
-                self.assertFalse(any("…" in row for row in rows), rows)
-                if rows[-1] == stamp:
-                    own_rows += 1
-                    value = rows[:-1]
-                else:
-                    self.assertTrue(rows[-1].endswith(" " + stamp), rows)
-                    value = rows[:-1] + [rows[-1][:-len(stamp)].rstrip()]
-                self.assertEqual(value, bare)
-        self.assertGreater(own_rows, 0)
-        self.assertEqual(past, {36})    # (at 44 and 50 every one of them stands whole)
+        # Where the value and the time both fit the row nothing is cut; where they do not, the value is.
+        (_, one, _), (_, two, _), (_, wide, _), _ = self.panels(cases)
+        self.assertRegex(self.now_rows(one, None)[0], r"^Read labels +12m$")
+        self.assertRegex(self.now_rows(two, None)[0], r"^Check every sample .*… +12m$")
+        self.assertRegex(self.now_rows(wide, None)[0], r"^Check every sample margin +12m$")
 
-    def test_a_value_past_its_rows_is_cut_on_the_last_one_before_the_time(self):
-        now = "Check every sample margin and every label in the sample panel and its rows"
-        for (width, _, stamp), timed, plain in self.panels([(44, now, "12m"), (50, now, "12m")]):
-            rows, bare = self.now_rows(timed, None), self.now_rows(plain, None)
-            with self.subTest(width=width):
-                self.assertEqual(len(rows), 2, rows)
-                self.assertEqual(rows[0], bare[0])
-                self.assertRegex(rows[1], r"…  *12m$")
-                self.assertTrue(bare[1].endswith("…"), bare)
+    def test_a_wide_or_long_word_never_widens_the_row_or_takes_a_second_one(self):
+        # A word as wide as the row (path, URL, Hangul, a wide character on the edge) and a long time: one row, cut, no wider than the box.
+        cases = []
+        for width, n in {36: 22, 44: 28, 50: 34}.items():
+            cases += [(width, "/lab/" + "abcdefghijklmnopqrstuvwxyz0123456789"[:n - 5], "12m"),
+                      (width, "https://ex.test/" + "abcdefghijklmnopqrstuvwxyz"[:n - 16], "12m"),
+                      (width, "가나다라마바사아자차카타파하거너더러머버서어"[:n // 2], "12m"),
+                      (width, "Compareabcdefghijkl · review", "12m"),
+                      (width, "Check every sample margin", "12d 3h"),
+                      (width, "Check abcdefghijklmnopqr log", "1h 52m")]
+        for (width, now, stamp), timed, plain in self.panels(cases):
+            rows = self.now_rows(timed, None)
+            with self.subTest(width=width, now=now, time=stamp):
+                self.assertEqual(len(rows), 1, rows)
+                self.assertEqual(sum(row.count(stamp) for row in rows), 1, rows)
+                self.assertTrue(rows[0].endswith(stamp), rows)
+                self.assertTrue(all(cell_width(line) == width for line in timed))
 
-    def test_the_time_row_folds_with_the_value(self):
-        # Short of rows the time's own row goes with the NOW's second row: the time never stands without its value.
-        scenes = [{"width": 44, "height": h, "model": model_for(44, time_workers("Check every sample margin"))} for h in range(16, 41)]
-        seen = set()
-        for scene, panel in zip(scenes, render_panels(scenes)):
-            rows = self.now_rows(panel, None)
-            with self.subTest(height=scene["height"]):
-                if not rows:
-                    continue
-                self.assertTrue(rows[0].startswith("Check"), rows)
-                if len(rows) == 2:
-                    seen.add("own row")
-                    self.assertEqual(rows, ["Check every sample margin", "12m"])
-                else:
-                    seen.add("one row")
-                    self.assertRegex(rows[0], r" 12m$")
-        self.assertEqual(seen, {"own row", "one row"})
-
-    def test_short_of_rows_the_one_row_is_cut_before_the_time(self):
-        heights, kinds = range(16, 65), set()
+    def test_short_of_rows_the_one_row_goes_with_its_value(self):
+        heights, seen = range(16, 65), set()
         scenes = [{"width": w, "height": h, "model": model_for(w, time_workers("Check every sample margin and its labels"))}
                   for w in (36, 44) for h in heights]
         for scene, panel in zip(scenes, render_panels(scenes)):
             rows = self.now_rows(panel, None)
             with self.subTest(width=scene["width"], height=scene["height"]):
-                if not rows or not rows[0].startswith("Check"):
-                    continue    # (the NOW rows have gone at this height)
-                self.assertRegex(rows[-1], r"(^| )12m$", rows)
-                if len(rows) == 1 and "…" in rows[0]:
-                    kinds.add("cut")
-                    self.assertRegex(rows[0], r"^Check every \S.*… +12m$")
+                self.assertLessEqual(len(rows), 1, rows)
+                if rows:
+                    seen.add("row")
+                    self.assertTrue(rows[0].startswith("Check"), rows)
+                    self.assertRegex(rows[0], r"(^| )12m$", rows)
                 else:
-                    kinds.add("whole" if "labels" in " ".join(rows) else "two-cut")
-                    self.assertLessEqual(len(rows), 2, rows)
+                    seen.add("gone")
                 self.assertTrue(all(cell_width(line) == scene["width"] for line in panel))
-        self.assertIn("cut", kinds)
-        self.assertTrue(kinds & {"whole", "two-cut"}, kinds)
+        self.assertEqual(seen, {"row", "gone"})
+
 
 def session_rows(panel):
     # The SESSION group's rows: from the rule over MODEL to the first box (QUESTIONS or ROUTE).
