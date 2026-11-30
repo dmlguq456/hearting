@@ -2672,8 +2672,13 @@ def _api_usage():
     bundle: account/usage/read) — read-only GET with the user's own OAuth token from auth.json.
     Rollout samples update only when a session is used, so an active probe is
     the reliable primary source. Return None on any failure
-    (expired token, offline, schema change) — the rollout scan below remains the fallback."""
-    return _api_usage_detail()[0]
+    (expired token, offline, schema change) — the rollout scan below remains the fallback.
+    A refused login (401/403) is the exception: an older session sample would pass for the
+    account's current usage, so it is named with usage_cache's own `auth` error instead."""
+    payload, reason = _api_usage_detail()
+    if payload is None and reason in LOGIN_REJECTED_REASONS:
+        return {"error": "auth", "reason": LOGIN_REJECTED_REASONS[reason]}
+    return payload
 
 
 def _api_usage_detail():
@@ -2735,13 +2740,8 @@ def account_usage():
     if now - _ACCT["ts"] <= 60.0:
         return _ACCT["data"]
     _ACCT["ts"] = now
-    _ACCT["data"], reason = _api_usage_detail()
+    _ACCT["data"] = _api_usage()
     if _ACCT["data"] is not None:
-        return _ACCT["data"]
-    if reason in LOGIN_REJECTED_REASONS:
-        # A refused login is not an offline gap: an older session sample would pass for the
-        # account's current usage. Name the error (usage_cache's own `auth` shape) instead.
-        _ACCT["data"] = {"error": "auth", "reason": LOGIN_REJECTED_REASONS[reason]}
         return _ACCT["data"]
     files = []
     root = os.path.join(_home(), "sessions")
