@@ -373,11 +373,11 @@ class AnswerBundleTest(unittest.TestCase):
                 before = self.kept("A")
                 fails = [1]
 
-                def lookup(envelope):
+                def lookup(envelope, **kwargs):
                     if fails[0]:
                         fails[0] -= 1
                         return None, False   # an answer record that exists and could not be read
-                    return real(envelope)
+                    return real(envelope, **kwargs)
 
                 with mock.patch.object(waits, "_selected_lookup", side_effect=lookup):
                     bodies, calls, row = self.carry()

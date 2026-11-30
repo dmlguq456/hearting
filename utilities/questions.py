@@ -151,7 +151,7 @@ def request_revision(envelope):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def describe(item, *, now, detail=True):
+def describe(item, *, now, detail=True, read_selected=None):
     """One board row for a person-facing relay: identity, timing, owner and question."""
     owner = item.get("owner") or {}
     row = {"id": item.get("id"), "source": item.get("source"),
@@ -166,7 +166,8 @@ def describe(item, *, now, detail=True):
            "project": os.path.basename(str(item.get("cwd") or "").rstrip("/")) or None}
     if not detail:
         return row
-    envelope = HWS.read_selected_request(_reference(item)) if row["owner"]["harness"] else None
+    reader = read_selected or HWS.read_selected_request
+    envelope = reader(_reference(item)) if row["owner"]["harness"] else None
     if not isinstance(envelope, dict):
         row.update(questions=[], answerable=False, reason="no exact owner session binding")
         return row
