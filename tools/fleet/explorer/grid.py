@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import unicodedata
 from .output import cell_width as _text_width
 from .style import normalize_style
 
@@ -95,7 +96,7 @@ class CellGrid:
         self.trace = CellGrid.default_trace   # ownership checks in tests; None in production
         self.pane_clip = None                 # (first column, edge): pane text never crosses the edge
 
-    def put(self, x, y, text, key=None, tint=None, limit=None):
+    def put(self, x, y, text, key=None, tint=None, limit=None, *, combine=False):
         x, y = int(x), int(y)
         if y < 0 or y >= self.rows:
             return x
@@ -109,9 +110,13 @@ class CellGrid:
         trace = self.trace
         if trace is not None:
             serial = len(trace)
+        base = None
         for index, char in enumerate(text):
             width = cell_width(char)
             if width <= 0:
+                if combine and base is not None and unicodedata.category(char).startswith("M"):
+                    glyph, color, ground = self.cells[y][base]
+                    self.cells[y][base] = (glyph + char, color, ground)
                 continue
             if x + width > right:
                 if trace is not None:
@@ -121,6 +126,7 @@ class CellGrid:
                 if trace is not None:
                     trace.append(("cell", serial, y, char, x, width))
                 self.cells[y][x] = (char, style[0], style[1])
+                base = x
                 for offset in range(1, width):
                     self.cells[y][x + offset] = ("", style[0], style[1])
             x += width

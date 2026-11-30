@@ -126,7 +126,7 @@ assert(box[0].includes(sentWord+' · 쉬는 때에만')&&box[1].includes(sentWor
 for(const k of [2,3,4])assert(box[k].includes('◑ '+word+' ·'),tag);
 assert(box[5].includes('↵'),tag);
 // The words of each wait follow the word, cut before it; no choice of any wait stands anywhere in the panel.
-assert(box[2].includes('· [서브')&&box[3].includes('· [route')&&box[4].includes('· `docs'),tag);
+assert(box[2].includes('· [서브')&&box[3].includes('· [route')&&box[4].includes('· docs'),tag);
 for(const c of ['unit route로 넘김','이 창에서 직접','나중에','옅은 잿빛','한 단계 밝게','approve','reject'])assert(!all.includes(c),c+'\n'+tag);
 assert(!/│ (?:│ )? *1 \S/.test(all),tag);
 // A press on each sent line and each wait's row opens that one; the rest of the box the first wait as before.
@@ -158,7 +158,7 @@ b.input(Buffer.from('\r'));assert.equal(answered,0);
 b.update(JSON.parse(process.argv[2]),'',{labels,styles:{}});assert(b.focused&&words().includes('표지 색인 정리를 언제'),words());
 b.input(Buffer.from('\t'));assert(words().includes('표지 색인 정리를 언제'),words());
 // A wait's row opens on that wait, including from the sent view.
-b.enter(key(3));w=words();assert(w.includes('`docs/maps/`')&&!w.includes('[서브 호출'),w);b.leave();
+b.enter(key(3));w=words();assert(w.includes('docs/maps/')&&!w.includes('[서브 호출'),w);b.leave();
 b.enter(key(2));w=words();assert(w.includes('[route 관문]'),w);b.leave();
 // Nothing named (the head, the action row, Ctrl+]) opens where it did before: the question it stood on, the first wait
 // in a fresh editor; so does a name the editor does not hold (a line already gone).

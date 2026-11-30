@@ -43,7 +43,7 @@ if (cols < 20 || rows < 8) bypass();
 const nativeDisplay=require('./native-display.cjs');
 const succession=require('./succession.cjs');
 const picking=require('./selection.cjs');
-const {serialize}=succession;
+const {cellAttr,serialize}=succession;
 // A broker that offers hand-over names its channel; without it this host never asks for or takes one.
 const SUCCESSION=process.env.HEARTING_SHELL_SUCCESSION==='1'&&Number(process.env.HEARTING_SHELL_SUCCESSION_FD)>=3;
 const SUCCESSOR=SUCCESSION&&process.env.HEARTING_SHELL_SUCCESSOR==='1';
@@ -550,24 +550,6 @@ let viewGroups=[],paintedGroups=new Set(),viewSpins=[],paintedSpins=new Set(),vi
 let viewMotion=null,paintedMotion=null,viewBlinks=false,panelBlinks=false,panelKey=[],written=[];
 // What the terminal shows at each moving cell (`row,column` on the screen).
 const motionShown=new Map();
-// A part's foreground as SGR: a 256-color index, or `#rrggbb` (24-bit, where the terminal takes it:
-// the moving frame's breath), as the scratch VT writes them back.
-function foregroundSgr(value){
-  if(Number.isInteger(value)&&value>=0&&value<=255)return '38;5;'+value;
-  const m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(value??''));
-  return m?'38;2;'+m.slice(1).map(x=>parseInt(x,16)).join(';'):null;
-}
-// A part's background as SGR: a 256-color index, or `#rrggbb` (24-bit: the popup's ground where the terminal takes it).
-function backgroundSgr(value){
-  if(Number.isInteger(value)&&value>=0&&value<=255)return '48;5;'+value;
-  const m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(value??''));
-  return m?'48;2;'+m.slice(1).map(x=>parseInt(x,16)).join(';'):'49';
-}
-function cellAttr(part){
-  const a=[0,foregroundSgr(part.foreground)||'39',backgroundSgr(part.background)];
-  if(part.bold===true)a.push(1);if(part.dim===true)a.push(2);if(part.reverse===true)a.push(7);
-  return a.join(';');
-}
 const TOKENS=/\x1b\[[0-9;]*m|[\s\S]/gu;
 // The glyph at each cell of a serialized row.
 function rowGlyphs(row){
@@ -1611,13 +1593,7 @@ function displayLines(lines,height,done) {
   const vt=new Terminal({cols:width,rows:height,scrollback:0,allowProposedApi:true,logLevel:'off'});displayVTs.add(vt);
   vt.loadAddon(new Unicode11Addon());vt.unicode.activeVersion='11';
   const safe=s=>String(s).replace(/[\x00-\x1f\x7f]/g,' ');
-  const paint=line=>Array.isArray(line)?line.map(part=>{
-    const attrs=[0];
-    const fg=foregroundSgr(part.foreground);if(fg)attrs.push(fg);
-    if(Number.isInteger(part.background)&&part.background>=0&&part.background<=255)attrs.push(48,5,part.background);
-    if(part.bold===true)attrs.push(1);if(part.dim===true)attrs.push(2);if(part.reverse===true)attrs.push(7);
-    return `\x1b[${attrs.join(';')}m${safe(part.text)}`;
-  }).join(''):safe(line);
+  const paint=line=>Array.isArray(line)?line.map(part=>`\x1b[${cellAttr(part)}m${safe(part.text)}`).join(''):safe(line);
   try{vt.write('\x1b[?7l'+lines.slice(0,height).map((s,i)=>`\x1b[${i+1};1H${paint(s)}`).join(''),()=>{
     try{if(!relay&&!ended)done(Array.from({length:height},(_,y)=>serialize(vt.buffer.active.getLine(y),width)),Array.from({length:height},(_,y)=>block.focused?lineLength(vt.buffer.active.getLine(y)):0),Array.from({length:height},(_,y)=>vt.buffer.active.getLine(y)?.translateToString(true)||''));}
     catch{rawRelay();}
