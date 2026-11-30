@@ -763,8 +763,8 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                 return ContinuationDecision(True, "running", next_action="handback")
             return ContinuationDecision(False, "wait", ("owner-process-" if action == "owner" else
                 "replacement-process-") + process.state,
-                "same-command", "The exact owner and unregistered children are observed quiescent; "
-                "registered payloads remain bound and running.", process.reason)
+                "same-command", "Once the exact owner and its unregistered children have exited "
+                "(registered resource runs may keep running).", process.reason)
     if action in {"replacement", "replacement-budget"}:
         if facts.get("competing_successor"):
             return ContinuationDecision(False, "protected", "automatic-replacement-exhausted", "report")

@@ -78,7 +78,7 @@ LATER_SECONDS = 60
 MAX_FLOOR_DOUBLINGS = (MAX_SLEEP_SECONDS // LATER_SECONDS).bit_length()
 # The usage gate's own probe interval (dispatch_capacity_evidence.PROBE_INTERVAL).
 RECHECK_SECONDS = 600
-LATER_REASONS = ("owner-launch-not-admitted", "owner-launch-not-started")
+LATER_REASONS = ("owner-launch-not-admitted", "owner-launch-not-started", "replacement-process-live")
 LAUNCH_CAPACITY_REASON = "launch-capacity-wait"
 UNIT_CAPACITY_PAUSE = "unit-capacity-wait"
 ANSWER_REASON = "answer-awaiting-parent"
@@ -425,6 +425,7 @@ def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
         if not caller.known or not caller.session_id:
             return
         state = receipt.get("state") or "unknown"
+        live = receipt.get("live_pids") if state in {"needs-attention", "waiting-capacity"} else None
         again = state == "waiting-capacity"
         failed = not again and (record.get("exit_code") not in (None, 0) or not receipt.get("state"))
         why = {"launch-not-started": "started again after a launch that did not start",
@@ -447,13 +448,20 @@ def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
                 + (f", a question is waiting for the person: required action {receipt['required_action']}"
                    if state == "needs-interview" and receipt.get("required_action") else "")
                 + (f"; paused again until {receipt.get('retry_at', 'an unknown time')}" if again else "")
+                + (f"; no replacement started: {receipt.get('live_kind', 'process')} {', '.join(live)} is still alive"
+                   if live else "")
                 + (f"; start exited {record.get('exit_code')}, run it again: "
                    f"{resume_command(record['route_file'], record['jobs'], agent_home=ROOT)}" if failed else ""))
+        if live and record.get("cause") == "launch-not-started":
+            why = "started again while the owner's process was still alive"
+        if live and not again:  # the last notice: what is alive, and the command once it has ended (a notice holds 600 characters)
+            command = f"; when it ends, run: {resume_command(record['route_file'], record['jobs'], agent_home=ROOT)}"
+            text += command if len(text + command) <= 600 else "; when it ends, run this route's start again"
         if state == "completed" and receipt.get("unit_attempt_id") and receipt.get("summary"):
             summary = receipt["summary"]
             report = next((line for line in summary.splitlines() if line.startswith("Artifact: ")), "")
             text = f"{text}. {report} {summary}"
-        action = "report-pause" if again else "run-resume-command" if failed else "report-to-user"
+        action = "report-pause" if again else "run-resume-command" if failed or live else "report-to-user"
         notify(caller.harness, caller.session_id, key=f"capacity-resume:{record['route_id']}:{record['retry_at']}",
                subject="capacity resume", text=text, route_id=record["route_id"], jobs=record["jobs"],
                required_action=action)

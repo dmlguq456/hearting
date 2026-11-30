@@ -107,8 +107,11 @@ def next_line(receipt, parented=None):
     if receipt.get("parent_next") == "end-turn":
         resume_at = (receipt.get("auto_resume") or {}).get("resume_at")
         if resume_at:
+            alive = receipt.get("live_pids")  # a kept answer waits for the owner's process to end
             return (f"next: end this turn; nothing to run - the runtime starts this route again at "
-                    f"{resume_at} and leaves one notice")
+                    f"{resume_at} and leaves one notice"
+                    + (f" (the owner's {receipt.get('live_kind') or 'process'} {', '.join(alive)} is still alive)"
+                       if alive else ""))
         held = (f" · this session now parents {parented} open route{'' if parented == 1 else 's'}"
                 if isinstance(parented, int) and parented > 0 else "")
         return "next: end this turn; the runtime brings the result back to this session" + held
