@@ -281,11 +281,12 @@ the same text. If the marketplace folder or the plugin
 is gone or damaged, Claude still starts and shows bold only.
 
 Turn it off with `claude plugin disable hearting-emphasis-color@hearting-mods`. Remove it with
-`claude plugin uninstall hearting-emphasis-color@hearting-mods`; that deletes only this
-registration. The plugin cache and the backups Claude keeps are Claude's own and stay until Claude
-clears them. `claude plugin marketplace remove hearting-mods` removes that marketplace together
-with every plugin installed from it (here only this one); because the name is `hearting-mods`, it
-has nothing to do with `hearting-claude` or the `hearting` marketplace.
+`claude plugin uninstall hearting-emphasis-color@hearting-mods`; that deletes only the plugin's own
+entry. The `hearting-mods` marketplace entry stays, and so do the plugin cache and the backups
+Claude keeps; those are Claude's own and stay until Claude clears them.
+`claude plugin marketplace remove hearting-mods` removes that marketplace together with every
+plugin installed from it (here only this one). Because the name is `hearting-mods`, none of this
+touches `hearting-claude` or the `hearting` marketplace.
 
 Colours: strong is red; inline code keeps Claude's code colour and a link's text takes a link hue
 (`blueBright` on dark, `blue` on light). Code blocks, tables and quotes are drawn by Claude itself,

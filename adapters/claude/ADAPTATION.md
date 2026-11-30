@@ -64,8 +64,9 @@ enable the mod and the session shell does not pass it to Claude: the user runs
 and `claude plugin install hearting-emphasis-color@hearting-mods` (the standard standalone install;
 with `HARNESS_DATA_ROOT`, that store's `current`; the `current` link, so an update brings the new
 release's mod). `claude plugin disable hearting-emphasis-color@hearting-mods` turns it off;
-`uninstall` removes only that registration (Claude's cache and backups stay Claude's), and removing
-the `hearting-mods` marketplace removes every plugin of it, unrelated to `hearting-claude`. It draws
+`uninstall` removes only the plugin's own entry (the `hearting-mods` marketplace entry, Claude's cache
+and backups stay), and removing the `hearting-mods` marketplace removes every plugin of it,
+unrelated to `hearting-claude`. It draws
 `**strong**` red through the `ui.render` mod hook and leaves other blocks to the engine. It reaches
 every Claude process that reads the same Claude settings (shell window, own terminal, `/bg`,
 `claude -p`; another `CLAUDE_CONFIG_DIR` is not reached), not Hearting workers (their own HOME
