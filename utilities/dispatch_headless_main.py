@@ -272,7 +272,7 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
     if getattr(args, "continues_attempt_id", None):
         import unit_continue
         plan = unit_continue.plan_for_args(args, args.jobs_path, Path(h.__file__).resolve().parents[1].name)
-        if unit_continue.is_review_reply(route, args):
+        if unit_continue.is_review_reply(route, args) or unit_continue.frame_reply_origin(args, route):
             task = unit_continue.review_reply_prompt(plan, task)
         elif plan is not None and plan.kind == "resumed":
             # The woken session holds the brief and the kernel's rules already: only this turn's facts and text.
@@ -569,6 +569,11 @@ def resolve_launch_models(h, args, *, model_error_fields: Mapping[str, str]) -> 
     """Resolve the model settings and the profile selection receipt."""
     try:
         args.resolved_model_settings = h.resolve_model_settings(args)
+        from unit_continue import frame_reply_origin
+        if origin := frame_reply_origin(args):
+            harness = Path(h.__file__).resolve().parents[1].name
+            if (harness, args.resolved_model_settings["model"]) != (origin["harness"], origin["model"]):
+                return h.fail("frame-reply-model-unavailable", 65, child_spawned="0")
         from model_profile import selection_receipt, ModelProfileError
         try:
             args.profile_selection_receipt = selection_receipt(args)

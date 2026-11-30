@@ -520,6 +520,36 @@ def is_review_reply(route, args):
         return False
 
 
+def frame_reply_slug(origin):
+    return "frame-reply-" + _digest([origin["route_id"], origin["route_hash"], origin["attempt_id"]])[:16]
+
+
+def frame_reply_origin(args, route=None):
+    """The exact frame author an advisory scratch unit continues, when bound."""
+    origin_id = getattr(args, "continues_attempt_id", None)
+    if (getattr(args, "capability", None) != "unit" or getattr(args, "unit", None) != "general/explore"
+            or not origin_id or not getattr(args, "route_file", None)):
+        return None
+    from dispatch_attempt_policy import committed_outcome
+    from dispatch_completion_join import JoinContractError, exact_attempt_row
+    from unit_ephemeral import counted_root, is_scratch_root
+    try:
+        route = route if route is not None else json.loads(Path(args.route_file).read_text(encoding="utf-8"))
+        if not route.get("slug", "").startswith("frame-reply-") or not is_scratch_root(route.get("artifact_root")):
+            return None
+        jobs = getattr(args, "jobs_path", None) or getattr(args, "jobs", None)
+        origin = exact_attempt_row(Path(jobs), origin_id)
+        meta = origin.metadata
+        if (meta.get("worker_type") == "frame" and origin.raw.split("\t")[3] == route["cwd"]
+                and committed_outcome(origin.status, meta) == "succeeded"
+                and counted_root(route["artifact_root"]) == Path(meta["artifact_root"])
+                and route["slug"] == frame_reply_slug(meta)):
+            return meta
+    except (JoinContractError, OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
 def review_reply_prompt(plan, brief):
     """Carry the bounded assignment regardless of whether the original worker can resume."""
     state = ("This continues the exact party's session." if plan and plan.kind == "resumed"

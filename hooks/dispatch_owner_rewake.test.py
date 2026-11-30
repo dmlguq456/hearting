@@ -4146,6 +4146,35 @@ class ResourceNoticeWakeTest(unittest.TestCase):
         self.jobs.write_text(self.jobs.read_text() + "\t".join(row) + "\n")
         return rewake.Launch(attempt_id=attempt, jobs=self.jobs, session_id="session-gate")
 
+    def test_capacity_last_notice_wakes_once_without_running_owner_header(self):
+        import session_notice
+        with mock.patch.object(session_notice, "_retain"):
+            session_notice.notify("claude", "session-gate", key="capacity-resume:rt:3",
+                subject="capacity resume: report live process", text="Report this to the user now and end this turn.",
+                required_action="report-to-user", jobs=self.jobs,
+                lineage={"kind": "attempt-parent", "harness": "claude", "session_id": "session-gate",
+                         "attempt_id": "att-gate-owner"})
+        payload = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "session_id": "session-gate",
+                   "tool_input": {"command": "python3 utilities/dispatch-owner.py --start --slug owner"},
+                   "tool_response": {"stdout": "\n".join(("check=ok", "status=start", "dispatch_depth=1",
+                       "worker_type=owner", "parent_completion_delivery=claude-parent-runtime",
+                       "parent_session_id=session-gate", f"job_registry={self.jobs}",
+                       "attempt_id=att-gate-owner", "registered=1", "started=1")), "stderr": ""}}
+        (self.root / "utilities").mkdir()
+        (self.root / "utilities" / "dispatch-attempt-ready.py").write_text("")
+        stderr = io.StringIO()
+        clock = iter(range(1000))
+        with mock.patch.object(rewake.subprocess, "run", return_value=subprocess.CompletedProcess([], 2, stdout="pending")), \
+             mock.patch.object(rewake, "agent_home", return_value=self.root), \
+             mock.patch.object(rewake.time, "sleep"), mock.patch.object(rewake.time, "monotonic", side_effect=lambda: next(clock)), \
+             mock.patch.dict(os.environ, {"AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS": "1", "AGENT_CLAUDE_REWAKE_MAX_SECONDS": "6"}), \
+             mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+             mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rewake.main(), 2)
+        self.assertIn("Report this to the user", stderr.getvalue())
+        self.assertNotIn("still running", stderr.getvalue())
+        self.assertEqual(rewake._gate_notices(self._launch(), attempt_only=True), [])
+
     def test_the_hook_and_the_notice_use_the_same_recipient_directory(self):
         record = self.notice()
         launch = self._launch()

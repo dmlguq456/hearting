@@ -473,11 +473,13 @@ class SessionShellPopupTest(unittest.TestCase):
         self.assertIn('╭─ 2 QUESTIONS ─', panel)
         self.assertNotIn('……', panel)
         # 11-28 (the person: "선지는 미리 보기를 날리고 … 앞에 답 대기를 붉은 색으로"): each waiting question is one row,
-        # `◑ 답 대기 · <its first line>`, no choices row; `↵ 답하기 · Ctrl+]` under them at the right.
-        self.assertIn('│ │ ◑ 답 대기 · 패널을 접었을 때의', panel)
+        # `◑ 답 대기 · <its first line>`, no choices row; 11-30: `↵ 답하기` ends the first row at the right (the words cut before it), no row of its own.
+        self.assertIn('│ │ ◑ 답 대기 · 패널을 접', panel)
         self.assertIn('│ │ ◑ 답 대기 · MESSAGES 구분선의', panel)
         self.assertNotIn('아래 두 줄 (다)', panel)
-        self.assertIn('↵ 답하기 · Ctrl+] │ │', panel)
+        self.assertRegex(panel, r'◑ 답 대기 · 패널을 접…\s+↵ 답하기 │ │')
+        self.assertEqual(panel.count('↵ 답하기'), 1)
+        self.assertNotIn('Ctrl+] │ │', panel)
         self.assertNotIn('╭─ ◑', panel)
         # Drawn in one synchronized frame; the native's output under it leaves it whole; closed,
         # the native as it is now shows where it stood.

@@ -155,12 +155,19 @@ assert.deepEqual([msgRows(full),memRows(full)],[3,3]);   // three messages at mo
 const table=[];
 for(let h=60;h>=14;h--){const v=draw({status:doc(),height:h,question:true});
   const row={h,msg:msgRows(v),mem:memRows(v),route:routeBox(v),q:count(v,/QUESTIONS|시험용 질문\?/)};table.push(row);
-  // Anything but MESSAGES and MEM giving a row (a shorter route box, the question's rows) happens only with both at their floor.
-  // (11-26, panel B: a message is one row now; the rows B's forms leave stand empty, they never unfold a message, so the floor holds as it did.)
-  const another=row.route<routeFull&&h<40;
-  if(another)assert(row.msg<=1&&row.mem<=1,JSON.stringify(row)+'\n'+lines(v).join('\n'));
+  // Once STATUS is a REPO button, folding the main sections frees the same rows as in a panel without STATUS.
+  if(v.hits.some(hit=>hit.row===1&&hit.action==='popup:STATUS')){
+    const bare=draw({height:h,question:true});
+    assert.deepEqual(lines(v).slice(2),lines(bare).slice(2),JSON.stringify(row));
+  }
   assert(row.q>=2,JSON.stringify(row));
 }
+// MESSAGES and MEM surrender rows before the first ROUTE fold. The space released by the fold can show a message again.
+const folded=table.findIndex(r=>r.route<routeFull);
+assert(folded>0,JSON.stringify(table));
+assert.deepEqual([table[folded-1].msg,table[folded-1].mem],[1,1],JSON.stringify(table));
+const compact=table.find(r=>r.h===22);
+assert.deepEqual([compact.route,compact.msg,compact.mem],[4,2,1],JSON.stringify(compact));
 // MESSAGES and MEM stand at one or two rows before that: some height has them at two rows, and the shortest at one.
 assert(table.some(r=>r.msg===2||r.mem===2)&&table.some(r=>r.msg===1&&r.mem===1),JSON.stringify(table));
 // Their one-row forms: a message is its arrow, number and text; a record its mark, age, kind and headline (`…` where it goes on); `+N` counts the rest.
