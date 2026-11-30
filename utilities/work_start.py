@@ -862,13 +862,15 @@ def _run_reporting_registration(command, attempt, on_registered):
                                        b"".join(errors).decode(encoding, errors="replace"))
 
 
-def _start(route, path, jobs, node, harness, run, on_registered=None, *, reply_turn=None):
+def _start(route, path, jobs, node, harness, run, on_registered=None, *,
+           reply_turn=None, reply_timeout=None, reply_parent=None):
     with frame_repository.for_route(route, path) as repository:
         return _start_bound(route, path, jobs, node, harness, run, on_registered, repository,
-                            reply_turn=reply_turn)
+                            reply_turn=reply_turn, reply_timeout=reply_timeout, reply_parent=reply_parent)
 
 
-def _start_bound(route, path, jobs, node, harness, run, on_registered, repository, *, reply_turn=None):
+def _start_bound(route, path, jobs, node, harness, run, on_registered, repository, *, reply_turn=None,
+                 reply_timeout=None, reply_parent=None):
     # A unit route's next turn is a new attempt of the same node; its text and its predecessor ride along.
     turn = reply_turn or (UC.next_turn(jobs, route, node, _rows(jobs)) if unit_leg(route, node) else
                           UC.next_turn(jobs, route, UC.OWNER, _rows(jobs))
@@ -881,6 +883,12 @@ def _start_bound(route, path, jobs, node, harness, run, on_registered, repositor
     if turn:
         command += ["--continues-attempt-id", turn.prev_attempt_id, "--turn", str(turn.turn),
                     "--continuation-text", turn.text]
+    if reply_timeout is not None:
+        from dispatch_lifecycle import FOREGROUND_SCOPED
+        command += ["--launch-lifecycle=" + FOREGROUND_SCOPED, "--foreground-timeout", str(reply_timeout)]
+    if reply_parent is not None:
+        session, parent_harness = reply_parent
+        command += ["--parent-session-id", session, "--parent-harness", parent_harness]
     if node == "owner" or not route.get("artifact_root") or unit_leg(route, node):
         # A route with no artifact root has no runtime home for a prompt file; every sealed route has one.
         # A unit leg gets the brief itself: nothing is added to it here.
@@ -2850,6 +2858,14 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                             "topic, question, option label and means, and why in the person's language. The runtime maps "
                             "each marked option to its proposal when the interview is submitted; add the questions only "
                             "the person can answer beside them. An answer outside the options selects no route."}
+            if step["state"] == "needs-interview" and not (interview or answers) and decision == "proceed":
+                import frame_critique
+                if critique := frame_critique.offer(route, path, jobs, attempts):
+                    step["frame_critique"] = critique
+                    step["next_step"] += (
+                        " When you begin synthesis, use any completed cross-critique reports already in "
+                        "frame_critique.directory as advisory evidence. Continue immediately with the "
+                        "existing choices. Leave later arrivals in the frame's reports.")
             result.update(frame_interview=step, gate="frame-review", task=request["text"])
             if step.get("interview"):
                 import frame_interview as FI
