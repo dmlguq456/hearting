@@ -8540,7 +8540,7 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
     surface = "codex-queue" if harness == "codex" else harness + "-native"
     elapsed_ms = int((time.monotonic() - started) * 1000)
     _record(to_harness=harness, to_name=args.target, kind=_prompt_message_kind(body, request),
-            summary_text=text, to_session_id=sid, to_pane=None, ref=row["refs"],
+            summary_text=text, to_session_id=sid, to_pane=None, ref=row.get("refs", args.ref),
             status=_PROMPT_LEDGER_STATUS[outcome],
             receipt=(("native-process:" if native_owner is not None else
                       "session-shell:" if binding is not None else

@@ -3548,7 +3548,7 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             message=pasted_text(row, strict=True), timeout=timeout, allow_restart=start_interrupted is True,
             retry_ambiguous=False, allow_add=row["state"] == "pending", require_message_match=True,
             before_add=before_add, steer=steer, owned_queue_only_restart=True,
-            before_first_add=(lambda: before_add(first_input=True)) if before_submit else None,
+            **({"before_first_add": lambda: before_add(first_input=True)} if before_submit else {}),
             observe_turn=True, steer_turn_id=steer_turn, before_steer=before_steer)
     except (QueueDeliveryError, OSError, ValueError, RuntimeError) as exc:
         error = exc
