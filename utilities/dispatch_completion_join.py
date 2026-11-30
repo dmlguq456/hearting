@@ -4486,6 +4486,7 @@ def _join_snapshot(
     settlement: Callable[[ChildRow, tuple[object, object] | None], dict[str, object]] | None = None,
     observation_context=None,
     registry_append_only: bool = False,
+    stop_when: Callable[[], str] | None = None,
 ) -> dict[str, object]:
     """Join one immutable exact-attempt snapshot."""
 
@@ -4532,6 +4533,9 @@ def _join_snapshot(
     blocked_notice_published = state["blocked_notice_published"]
     last_blocked_notice_attempt = state["last_blocked_notice_attempt"]
     while True:
+        if stop_when is not None and (reason := stop_when()):
+            return {"schema_version": SCHEMA_VERSION, "state": "interrupted", **identity,
+                    "children": [], "stop_reason": reason}
         try:
             jobs_stat = Path(jobs).stat()
             current_registry_generation = (jobs_stat.st_dev, jobs_stat.st_ino,
@@ -4800,7 +4804,8 @@ def _join_snapshot(
 def join_selected_attempts(*, jobs: Path, expected_attempts: set[str],
                            timeout: float = 0.0, interval: float = 2.0,
                            recover: bool = True, observation_context=None,
-                           registry_append_only: bool = False) -> dict[str, object]:
+                           registry_append_only: bool = False,
+                           stop_when: Callable[[], str] | None = None) -> dict[str, object]:
     """Use the runtime join for an operator's exact selected attempts too.
 
     Selection is done by the caller; subsequent observations keep that fixed
@@ -4822,6 +4827,7 @@ def join_selected_attempts(*, jobs: Path, expected_attempts: set[str],
         settlement=(lambda row, previous=None: settle_finished_attempt(jobs, row, previous)) if recover else None,
         observation_context=observation_context,
         registry_append_only=registry_append_only,
+        stop_when=stop_when,
     )
 
 

@@ -334,6 +334,12 @@ def _codex_probe(now: float, stale_after: int) -> tuple[float | None, str]:
     if score is not None:
         return score, "live"
     reason = _LAST_PROBE_REASON.get("codex", "probe-failed")
+    try:  # a refused login is noted beside the cached value for Fleet to show; the verdict is unchanged
+        from fleet.collectors.codex import LOGIN_REJECTED_REASONS as refused
+        if reason in refused:
+            _usage_cache().record_attempt("codex", now=now, rejected=refused[reason])
+    except Exception:
+        pass
     score, source = _cached_score("codex", now, stale_after)
     if score is not None:
         return score, f"{source};live={reason}"
