@@ -37,7 +37,7 @@ _HUE_OF = {
     # bright pink text: distinct from white/yellow, without a special background.
     "tag_steward": ("p", _A_B),
     # 11-17 (route zones): the ROUTE box's three zone names and their marks, each its own color, none a status color
-    # (green, yellow, red), a harness hue (Claude orange 173, Codex 147, OpenCode 153) or the steward pink: direct orange (208), dispatch violet,
+    # (green, yellow, red), a harness hue (Claude orange 209, Codex 147, OpenCode 153) or the steward pink: direct orange (208), dispatch violet,
     # request aqua. (An 8-color terminal has no color left over: there the zones read in the default color and the white,
     # still apart from every status and harness color; the names say which zone it is.)
     "zone_direct": ("zd", 0), "zone_dispatch": ("zv", 0), "zone_request": ("zq", 0),
@@ -177,6 +177,16 @@ def route_field(field, kind):
         return field if field in KIND_FIELDS else None
     kind = str(kind or "").strip()
     return kind if kind in KIND_FIELDS and kind != "docs" else None
+
+
+def route_word(field, unit=None):
+    """The word a route (or a called unit) shows for its recorded field, the one place that decides it: the panel and Fleet read
+    it. The field itself (``code``, ``docs``), except ``other``, which says nothing about the work: the unit's own last word
+    stands for it (``general/explore`` reads ``explore``). What is recorded, ``ROUTE_FIELDS`` and the field's hue are untouched."""
+    field = str(field or "").strip()
+    if field == "other":
+        return str(unit or "").strip().rsplit("/", 1)[-1] or field
+    return field
 
 
 def kind_word_key(field):

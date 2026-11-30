@@ -73,20 +73,16 @@ assert.deepEqual(rows,[
  '● code(standard) · 3/6        1h 52m',
  '  갈래를 route에 기록',
  '  ● owner  claude Opus 5.5     41%',
- '    검토 지적 둘을 고치고 시험을',
- '    다시 돌리는 중',
+ '    검토 지적 둘을 고치고 시험을…',
  '  ┌ 3/6: execute ──────────────────┐',
  '  │ ⠋ worker claude Sonnet 5.5 22% │',
- '  │   route 기록에 갈래 칸을       │',
- '  │   더하는 중                12m │',
+ '  │   route 기록에 갈래 칸을…  12m │',
  '  └────────────────────────────────┘',
  zr('request'),
  '→ [c2]',
- '  보낸 요청의 제목',
- '  open',
+ '  보낸 요청의 제목 · open',
  '← [6c]',
- '  받은 요청의 제목',
- '  partial',
+ '  받은 요청의 제목 · partial',
 ]);
 // The session rows are the same under `worker_box: none` apart from the box: the stage row and the `↳` indent come back.
 const none=box(draw([direct,dispatch],requests,44,60,{configuration:{worker_box:'none'}}));
@@ -94,12 +90,10 @@ assert.deepEqual(none.slice(none.indexOf(zr('dispatch'))+1,none.indexOf(zr('requ
  '● code(standard)              1h 52m',
  '  갈래를 route에 기록',
  '  ● owner  claude Opus 5.5 xhigh 41%',
- '    검토 지적 둘을 고치고 시험을',
- '    다시 돌리는 중',
+ '    검토 지적 둘을 고치고 시험을…',
  '    3/6: execute',
  '    ↳ ⠋ worker claude Sonnet 5.5 22%',
- '        route 기록에 갈래 칸을',
- '        더하는 중                12m',
+ '        route 기록에 갈래 칸을…  12m',
 ],none.join('\n'));
 // The title counts the routes alone: the requests are a zone, not a tab.
 const top=draw([direct,dispatch],requests,44,60).find(s=>/ROUTE/.test(s));
@@ -314,9 +308,9 @@ assert.equal(lit('light',num('a2')[0]).foreground,view.FACES.light.peerOther.ope
 assert.equal(lit('light',num('a1')[0]).foreground,view.FACES.light.peerOther.claude);
 // 11-18 review: on every face (dark, light, unknown, and each with a shade) this window's number is never the color of another
 // window's of the same harness: the light face's other-window value is its own lighter step, not the deep hue (was the same 166 / 31).
-// (The harness colors are the product's own, 173 / 147 / 153, not this file's older fixture values: the light face derives this window's
+// (The harness colors are the product's own, 209 / 147 / 153, not this file's older fixture values: the light face derives this window's
 // number from them, so only the real ones show the old bug.)
-const REAL={...STYLES,hb_claude:{foreground:173},hb_codex:{foreground:147},hb_opencode:{foreground:153}};
+const REAL={...STYLES,hb_claude:{foreground:209},hb_codex:{foreground:147},hb_opencode:{foreground:153}};
 for(const h of ['claude','codex','opencode']){
   const grp={me:'3b',groups:[{steward:end('3b','hb_'+h,true),members:[end('a1','hb_'+h)]}]};
   const r=render([],[],70,30,{peers:grp,styles:REAL}).rows.find(x=>/^│  PEERS/.test(text(x)));

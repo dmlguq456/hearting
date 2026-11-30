@@ -95,18 +95,16 @@ const FACES={
     // an L* gap of 15 apart; these are 34 apart (L* 79 and 44.5), the darker still readable.
     waitBlink:[217,95],
     // 11-16 (the person: "usage에서 하네스 이름도 어둡게 원래 테마 컬러를 넣어주고"): the harness names of the USAGE rows, each in
-    // its Fleet hue (`hb_*`: claude orange 173, codex lavender 147, opencode sky 153) one step down (L* 48.6, 59.3, 70.0; the lit hues
-    // are L* 63.8, 74.2, 84.4), so a name reads as a label and never louder than its numbers.
-    // 11-18 (the harness colors follow the products' own themes): Claude's name was 66, now 130; Codex's was 133, now 104
-    // (the step under 147); OpenCode's was 104, now 110 (the step under 153). Each pair is 13 or more apart (CIEDE2000).
-    harnessName:{claude:130,codex:104,opencode:110},
+    // its Fleet hue (`hb_*`: Claude orange 209, Codex lavender 147, OpenCode sky 153) one step down, so a name reads
+    // as a label and never louder than its numbers. Claude's 166 is about 15 L* below 209.
+    harnessName:{claude:166,codex:104,opencode:110},
     // 11-18 (the person: "패널 스캐너 동작도"): while a session works, the moving frame and the head rule's light take the
     // session's harness color instead of the vanilla ramp: the same steps (the arc's four, the head rule's five, the wave's two
     // ends), each a step of that harness's hue (`orbit` brightest first: a lit tint of the harness color, the color, two steps
     // toward the still frame's gray; `scan` the head rule's, dimmest first, from the still frame's gray to the lit tint, each step 8 or more L* above the one before and the last as bright as the body text; `waveRGB` the same two
     // ends in 24-bit color: the still frame's gray and the lit tint's own RGB). A waiting frame's reds, the unknown harness's
     // vanilla and mono are as before.
-    ramp:{claude:{orbit:[216,173,137,102],scan:[243,137,209,216,223],waveRGB:[[128,128,128],[255,175,135]]},
+    ramp:{claude:{orbit:[216,209,137,102],scan:[243,137,209,216,223],waveRGB:[[128,128,128],[255,175,135]]},
       codex:{orbit:[189,147,104,245],scan:[243,104,177,183,189],waveRGB:[[128,128,128],[215,215,255]]},
       opencode:{orbit:[195,153,110,246],scan:[243,103,74,117,195],waveRGB:[[128,128,128],[215,255,255]]}}},
   light:{light:255,medium:254,body:237,secondary:241,title:241,frame:243,route:243,messages:245,accent:131,
@@ -116,15 +114,15 @@ const FACES={
     veil:250,bright:232,popup:254,popupLine:137,popupTitle:232,popupFloor:241,chosen:223,waitBlink:[88,167],
     rgb:{popup:'#f1e7dc',popupLine:'#9c8571',popupTitle:'#342a23',chosen:'#fecca4'},
     // (The light face: the deep hues 166, 25, 31 (L* 54.7, 40, 52.3). Codex's name is the step lighter, 68 (L* 56.7); Claude's deep orange
-    // and OpenCode's deep sky are already the lightest that read on white (166, 3.3; 31, 4.1), so their names are the head's own hue.)
+    // and OpenCode's deep sky have more contrast on white than their base hues, so their names are the head's own deep hue.)
     harnessName:{claude:166,codex:68,opencode:31},
     // 11-18 (PEERS: this window's number is its deep hue bold, every other window's one step back, "나머지는 컬러도 조금 어둡게"):
-    // on white the step back is the lighter one. Claude 173 (2.8 on white, 12.4 from 166 by CIEDE2000), Codex 68 (its name's own,
+    // on white the step back is the lighter one. Claude uses base orange 209 here and deep 166 for its own number. Codex 68 (its name's own,
     // 16.8 from 25), OpenCode 66 (4.0 on white, 14.3 from 31, 23.5 from Codex's 68). Only PEERS reads it; the USAGE names keep `harnessName`.
-    peerOther:{claude:173,codex:68,opencode:66},
+    peerOther:{claude:209,codex:68,opencode:66},
     // (The light face's ramps, the deep pairs 166, 25, 31 first, toward the light ground: the harness's own steps; `scan` dimmest first,
     // from the still frame's gray up to the deep color.)
-    ramp:{claude:{orbit:[166,173,216,223],scan:[243,102,137,173,166],waveRGB:[[118,118,118],[215,95,0]]},
+    ramp:{claude:{orbit:[166,209,216,223],scan:[243,102,137,209,166],waveRGB:[[118,118,118],[215,95,0]]},
       codex:{orbit:[25,68,146,189],scan:[243,60,61,26,25],waveRGB:[[118,118,118],[0,95,175]]},
       opencode:{orbit:[31,74,110,152],scan:[243,102,67,32,31],waveRGB:[[118,118,118],[0,135,175]]}}},
 };
@@ -133,13 +131,12 @@ const FACES={
 // instead of the earlier strong substitutes; the dark face changes only the
 // failure red, and only on a shade.
 // 11-18 (OpenCode's sky 153 -> 31, #0087af, 4.1 on white; Codex's 147 shares Sonnet's, so its deep pair is 25: the person chose the same color.)
-// 11-18 (Claude's harness orange 173 -> 166, #d75f00, 3.3 on white: the deep orange nearest its hue (56°; 130 is 64° and is the
-// direct zone's and lab's own deep hue here), 9.4 from that 130 by CIEDE2000: see PR text).
+// Claude's base orange 209 takes deep orange 166 (#d75f00) for text on a light face; direct and lab keep their own deep 130.
 // 11-18: the three zone hues (orange, violet, aqua) and the five field hues (code blue, lab amber, design rose, docs sand,
 // research sky) take their dark counterparts on the light face: the same hue at a contrast of 4.5 or more on white
 // (130 4.7, 55 10, 29 4.5; 26 5.8, 130 4.7, 162 5.0, 94 5.7, 24 7.0), set apart from each other and the state hues
 // (Lab distance 20 or more; lab 130 and docs 94 are the closest pair, as amber and sand are in the dark set).
-const HUES={dark:{217:210},light:{253:237,252:238,150:22,186:58,217:88,116:23,173:166,176:60,147:25,153:31,230:22,219:132,137:94,
+const HUES={dark:{217:210},light:{253:237,252:238,150:22,186:58,217:88,116:23,209:166,176:60,147:25,153:31,230:22,219:132,137:94,
   208:130,99:55,43:29,69:26,214:130,205:162,180:94,38:24}};
 const LINES=new Set(['frame','route','messages']);
 function face(theme,background){return theme==='light'?'light':background==='light'||background==='dark'?background:'';}
@@ -1465,6 +1462,33 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const C=[p.ctx],gauge=p.gauge5;
       const gaugeWidth=width>=50&&Array.isArray(gauge)?size(gauge)-size(C):0;
       const reading=gaugeWidth>0?[...clip(gauge,gaugeWidth).parts,pad(percentWidth-size(C)),...C]:C;
+      // 11-30 (review of #2028): a unit route's row gives up its values in the order its one-row form (`foldRow`) does, whatever the height:
+      // the effort, then the harness (the gauge before each of them, so a width where the gauge appears never costs a word the width before
+      // it showed), then the percent, then the time, then the model; the name is the last to stay, with the percent alone beside it
+      // where that fits before the name stands by itself.
+      if(unitLabel&&lead.bare){
+        const value=x=>x?[x]:[],H=value(p.harness),M=value(p.model_text),F=value(p.effort),keep=M.length?M:H;
+        const forms=[[H,M,F],[H,M],[[],keep,[]]].filter(parts=>parts.some(x=>x.length));
+        const readings=[reading,...(reading!==C?[C]:[])];
+        const fit=head=>{
+          for(const [i,parts] of forms.entries()){
+            const form=[...head,...spaced(parts)],rights=readings.map(r=>elapsed?[text(elapsed,'dim'),text(' '),...r]:r);
+            // (the last form, the model alone, gives its percent up before its time, and its time before the model)
+            if(i===forms.length-1)rights.push(...(elapsed?[[text(elapsed,'dim')]]:[]),[]);
+            for(const right of rights)
+              if(size(form)+(right.length?1+size(right):0)<=inner)return right.length?[...form,pad(inner-size(form)-size(right)),...right]:form;
+          }
+          return null;
+        };
+        const named=fit(lead);
+        if(named)return named;
+        const name=lead.slice(0,-1);
+        if(size(name)+1+size(C)<=inner)return [...name,pad(inner-size(name)-size(C)),...C];
+        if(size(name)<=inner)return name;
+        // 11-30 (second review): a name that has no room goes whole, and the row reads as a nameless one, in the same order (the model before its percent).
+        const nameless=fit(lead.bare);
+        if(nameless)return nameless;
+      }
       const time=elapsed&&size(lead)+measure(elapsed)+size(reading)+2<=inner;
       const right=time?[text(elapsed,'dim'),text(' '),...reading]:reading;
       const room=inner-size(right)-1;
@@ -1472,52 +1496,32 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const who=whoOf(lead,p,role,room,true)||cut(lead,room);
       return [...who,pad(inner-size(who)-size(right)),...right];
     }
-    // The CTX row at `gap` cells in: the gauge (the backend's `gauge_row`, at the panel's width), else the five-cell one, else the
-    // number alone; the session's own time after it when it has one.
-    const ctxRowOf=(p,gap,time,lead=null)=>{
-      const C=p.ctx?[p.ctx]:[],at=time?[text(clean(time),'dim')]:[],head=lead||[text(' '.repeat(gap))];
-      if(!C.length&&!at.length)return null;
-      if(!C.length)return lead?[...head,...at]:null;   // (a time alone is no row: a worker's ends its first row)
-      const gauges=[p.gauge_row,p.gauge,p.gauge5].filter((g,i,all)=>Array.isArray(g)&&g.length&&all.indexOf(g)===i).sort((x,y)=>size(y)-size(x));
-      // The gauge gives up its width first (down to the number alone), then the time, then the word `CTX`.
-      const tries=[];
-      for(const withTime of at.length?[true,false]:[false])for(const g of [...gauges,C])tries.push([g,true,withTime]);
-      tries.push([C,false,false]);
-      for(const [g,word,withTime] of tries){
-        const row=[...head,...(word?[text('CTX ','dim')]:[]),...g,...(withTime?[text(' · ','dim'),...at]:[])];
-        if(size(row)<=inner)return row;
-      }
-      return cut([...head,...C],inner);
-    };
-    // The session's NOW at `gap` cells in, on at most `most` rows (the last ending in `…` where the value goes on; a word wider than a
-    // row goes on by cells, so no row is wider than the box), none when the session has none (no empty row). Bright while the session
-    // works or waits, as Fleet's NOW cell.
-    const nowRows=(p,kind,gap,most=2,elapsed='')=>{
+    // The session's NOW at `gap` cells in, on one row (ending in `…` where the value goes on; a word wider than a row goes on by
+    // cells, so no row is wider than the box), none when the session has none (no empty row). Bright while the session works or
+    // waits, as Fleet's NOW cell (11-30: the person asked for it dimmer, then answered "NOW  어두운것만 빼고 반영": its color is as it was).
+    const nowRows=(p,kind,gap,elapsed='')=>{
       const value=clean(p?.now||'').replace(/\s+/g,' ').trim();
       if(!value)return [];
       const key=kind==='working'||kind==='blocked'?'loc_repo':'dim',room=Math.max(1,inner-gap),body=[text(value,key)];
       const stampWidth=measure(elapsed),showTime=stampWidth>0&&room>stampWidth+1;
       const lastRoom=showTime?room-stampWidth-1:room;
       const rows=wrapAll(body,room);
-      // A worker's time ends the last NOW row. The value's rows are always these (as with no time): where the time does not fit
-      // their last one and another row is allowed, it stands alone at the right end of a row of its own; only where no row is
-      // left is the last row cut with `…` before it (11-27, reviews of #1885).
-      if(showTime&&rows.length<most&&size(rows.at(-1))>lastRoom)rows.push([]);
-      const shown=rows.slice(0,most),last=shown.length-1;
-      if(rows.length>most||size(shown[last])>lastRoom)shown[last]=ellipsis(shown[last],lastRoom);
-      if(showTime)shown[last].push(pad(room-size(shown[last])-stampWidth),text(elapsed,'dim'));
-      return shown.map(row=>[text(' '.repeat(gap)),...row]);
+      // A worker's time ends the row: the value is cut with `…` before it where both do not fit.
+      let row=rows[0];
+      if(rows.length>1||size(row)>lastRoom)row=ellipsis(row,lastRoom);
+      if(showTime)row.push(pad(room-size(row)-stampWidth),text(elapsed,'dim'));
+      return [[text(' '.repeat(gap)),...row]];
     };
-    const nowRow=(p,kind,gap)=>nowRows(p,kind,gap,1)[0]||null;
-    // Frame legs and legacy doers can still have a CTX row. The other rows use the same height budget.
-    const sessionOf=({who,one,p,kind,gap,time,lead,called=[]})=>({who,one,called,ctx:ctxRowOf(p,gap,time,who?null:lead),now2:nowRows(p,kind,gap,2),now1:nowRows(p,kind,gap,1)});
-    const sessionRowsOf=u=>[...(keepCtxLine?(u.who?[u.who,...(u.ctx?[u.ctx]:[])]:[u.ctx||u.one]):[u.one||u.who]),...(keepNow?(nowTwo?u.now2:u.now1):[]),...(keepCalled&&u.called?u.called:[])];
+    const nowRow=(p,kind,gap)=>nowRows(p,kind,gap)[0]||null;
+    // A doer's row without a CTX value: its time, where it has one, ends the first row (`workerBlock`).
+    const sessionOf=({who,one,p,kind,gap,called=[]})=>({who,one,called,now:nowRows(p,kind,gap)});
+    const sessionRowsOf=u=>[...(keepNow?[u.who||u.one]:[u.one||u.who]),...(keepNow?u.now:[]),...(keepCalled&&u.called?u.called:[])];
     function alignedSessionOf({lead,p,role,one,kind,gap,called,elapsed='',closed=false}){
-      const now1=nowRows(p,kind,gap,1,elapsed),now2=nowRows(p,kind,gap,2,elapsed);
-      const time=now1.length?'':elapsed,who=alignedWhoRow(lead,p,role,time);
+      const now=nowRows(p,kind,gap,elapsed);
+      const time=now.length?'':elapsed,who=alignedWhoRow(lead,p,role,time);
       // Reserve the two cells of the workers' right border on the owner's row too.
       const closedWho=closed?narrower(2,()=>alignedWhoRow(lead,p,role,time)):null;
-      return {who,one,closedWho,now1,now2,called,aligned:true};
+      return {who,one,closedWho,now,called,aligned:true};
     }
     function doerRowsOf(session,closed=false){
       if(!session.aligned)return sessionRowsOf(session);
@@ -1544,7 +1548,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // The name stays after the model has gone (the unit's name alone), as in `whoOf`.
       for(const [head,word] of unitLabel&&lead0.bare?[[lead0,role0],[lead0.bare,'']]:[[lead0,role0]]){
         lead=head;role=word;
-        for(const pick of head===lead0&&unitLabel&&lead0.bare?[...drops,[[],[],[],0,0,1]]:drops){
+        for(const pick of head===lead0&&unitLabel&&lead0.bare?[...drops,[[],[],[],1,0,1],[[],[],[],0,0,1]]:drops){
           if(!E.length&&pick[4]&&!pick[3])continue;   // (no time of its own: a row that gave its percent up for a time column would show neither)
           const got=build(...pick);
           if(got.empty)return null;
@@ -1561,7 +1565,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const bare=boxed?[glyph,text(' ')]:[text(' '.repeat(base)),text('↳ ','dim'),glyph,text(' ')];
       const lead=withBare([...bare,...roleCell(role)],bare);
       const one=foldRow(lead,p,role,E)||cut(lead,inner),called=calledRows(w.called,gap);
-      if(p.ctx&&role==='worker'&&!unitLabel)
+      if(p.ctx)
         return alignedSessionOf({lead,p,role,one,kind:w.kind,gap,elapsed:clean(w.elapsed||''),called});
       // A model name longer than the line itself is cut with `…` rather than left out.
       let who=whoOf(lead,p,role)||cut(lead,inner);
@@ -1573,14 +1577,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const room=inner-1-measure(stamp),tight=whoOf(lead,p,role,room);
         if(tight&&size(tight)<=room&&size(tight)>size(lead))who=[...tight,pad(inner-size(tight)-measure(stamp)),text(stamp,'dim')];
       }
-      return sessionOf({who,one,p,kind:w.kind,gap,time:w.elapsed,called});
+      return sessionOf({who,one,p,kind:w.kind,gap,called});
     }
     function ownerSession(r,supervising,closed){
       const lead=ownerLead(r,supervising),p=leadPaint(r),role=leadRole(r),gap=4;
       const one=foldRow(lead,p,role,[]),who=whoOf(lead,p,role),called=calledRows(r.called,gap);
-      if(p.ctx&&(role==='owner'||role==='worker')&&!unitRoute(r))
+      if(p.ctx)
         return alignedSessionOf({lead,p,role,one:one||who,kind:r.kind,gap,called,closed});
-      return sessionOf({who,one,p,kind:r.kind,gap,time:'',lead,called});
+      return sessionOf({who,one,p,kind:r.kind,gap,called});
     }
     // Spec rule 24 (11-12), 36 (b), 11-17: the stage line under the owner: `staged 3/6: execute`, the current stage's name
     // the one thing that blinks (a failed one keeps `✕`, a done one `✓`); with no stage running, the next stage and what it
@@ -1712,7 +1716,19 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       for(const r of listed){
         const key='popup:ROUTE:'+r.id,title=titleOf(r),glyph=[routeGlyph(r),text(' ')];
         // Spec rule 36 (c): the title takes at most two rows, the second ending in `…`.
-        let names=side?wrapAll(title,inner-2):[];
+        // 11-30 (review of #2028): a route that records no kind has no first line of the kind's to end with its time, so the time ends
+        // its title's first row, and the cells it takes are set aside before the title is fitted (no row of its own for it).
+        const stamp=side&&r.elapsed&&!headRow(r)?clean(r.elapsed).trim():'',aside=stamp?measure(stamp)+1:0,boxInner=inner;
+        // (the row's end is read now, inside the box: the row is drawn after the box's width is given back)
+        const stampTail=row=>stamp?[pad(Math.max(1,boxInner-size(glyph)-size(row)-measure(stamp))),text(stamp,'dim')]:[];
+        let names=side?wrapAll(title,inner-2-aside):[];
+        // (11-30, second review: only the first row gives up the time's cells; what the title goes on with is fitted again at the whole row)
+        if(aside&&names.length>1){
+          let skip=[...names[0].map(x=>x.text).join('')].length;
+          const rest=title.flatMap(x=>{const c=[...clean(x.text)],k=Math.min(skip,c.length);skip-=k;const t=c.slice(k).join('');return t?[{...x,text:t}]:[];});
+          if(rest.length)rest[0]={...rest[0],text:rest[0].text.trimStart()};
+          names=[names[0],...wrapAll(rest,inner-2)];
+        }
         if(names.length>2)names=[names[0],ellipsis(names[1],inner-2)];
         setRoles(r);
         const tree=treeOf(r),open=framed(r)&&tree,base=open?2:4,workerList=tree?workersOf(r):[],workers=workerList.map(w=>workerBlock(w,base));
@@ -1725,9 +1741,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const session=side&&!open?ownerSession(r,supervising,!!boxed?.closed):null;
         routeRows.push({zone:r.zone==='direct'?'direct':'dispatch',parts:folded(r),two:side,bnow:side?null:nowRow(leadPaint(r),r.kind,2),first:side?headRow(r):null,
           session,
-          // A route with no doer values or kind word keeps its time alone at the right edge.
-          time:session&&r.elapsed&&!session.who&&!headRow(r)?[pad(inner-measure(r.elapsed)),text(r.elapsed)]:null,
-          names,name:[cut(title,inner-2)],glyph,place,action:key,kind:r.kind,
+          stampTail,
+          names,name:[cut(title,inner-2-aside)],glyph,place,action:key,kind:r.kind,
           // The stage name blinks while the stage line stands and a stage runs; else the first line's dot does.
           stageBlinks:!!place&&live(r)&&running&&running.mark==='●',
           calledRows:side?null:(calledBottom.get(r)||[]).map(c=>folded(c)),calledCount:flatCalled(r).length,
@@ -1737,7 +1752,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         // A request row opens the MESSAGES popup, where the requests read whole (as their MESSAGES rows did).
         // 11-16: beside the native area its rows read as a route's (`requestForms`, the one drawing of them).
         const key='popup:MESSAGES',f=requestForms(q,{text,measure,width:inner,arrow:'zone_request'});
-        routeRows.push({zone:'request',parts:f.one,two:side,head:f.head,titleRow:f.title,statusRow:f.status,titled:f.titled,
+        routeRows.push({zone:'request',parts:f.one,two:side,head:f.head,titled:f.titled,
           action:key,kind:q.kind||'request-out',request:true});
       }
     });
@@ -1757,11 +1772,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const routeTitle=routeHead.length?routeHead:null,routeTitleAlt=[];
     const routeChecking=!routeRows.length&&label?[{parts:[text(t('checking','Checking'))],action:'popup:ROUTE'}]:[];
     // The route box's own steps short of rows (below): its title's second rows (`keepMulti`), the
-    // context rows (and the workers' box) fold into the first rows, the workers go, the kind rows go,
-    // every route takes one row, then the box shows fewer routes and scrolls in place.
+    // workers' box's end, the NOW rows, the workers, the kind rows go, every route takes one row,
+    // then the box shows fewer routes and scrolls in place.
     let routeLimit=routeRows.length,keepPlace=true;
-    // Short of rows: open the workers' box, drop the second NOW row, fold any separate CTX row, then drop the first NOW row.
-    let keepBoxEnd=true,nowTwo=true,keepCtxLine=true,keepNow=true;
+    // Short of rows: open the workers' box, then drop the NOW row.
+    let keepBoxEnd=true,keepNow=true;
     // Spec rule 48 (c): the workers stay (in their box while the owners keep their context row,
     // else one row each, as their owners) or go (the kind row counts them).
     let keepWorkers=true;
@@ -1774,7 +1789,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // Under the native area (11-18) the route's NOW stands on the row under its one row (the first to go short of rows).
       if(!(twoRows&&x.two))return [x.parts,...(keepNow&&x.bnow?[x.bnow]:[]),...(keepCalled&&x.calledRows?x.calledRows:[])];
       // A request: who and age / title / status; the kind rows gone, the title and the status share a row.
-      if(x.request)return [x.head,...(keepPlace&&x.statusRow?[x.titleRow,x.statusRow]:[x.titled])];
+      // (11-30, the person: "일부답, 최종답은 정보량도 별로 없는데 1줄이나 먹네": the status stands on the title's row, never on a row of its own.)
+      if(x.request)return [x.head,x.titled];
       return routeRowsOf(x);
     };
     // 11-17 (route row 5): the kind and its intensity / the title / the owner (its `CTX` beside its model) / its NOW / the
@@ -1799,10 +1815,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         if(headStage&&headStage.name&&showPlace&&!head.named){apart=true;head=x.first(!x.stageBlinks,headStage);}
         out.push(head);out.push(...names.map(row=>[indent,...row]));
       }
-      else out.push([...x.glyph,...names[0]],...names.slice(1).map(row=>[indent,...row]));
+      else out.push([...x.glyph,...names[0],...x.stampTail(names[0])],...names.slice(1).map(row=>[indent,...row]));
       const owner=x.session?doerRowsOf(x.session,!!boxed&&boxed===x.boxed.closed).filter(Boolean):[];
       out.push(...owner);
-      if(keepNow&&x.time)out.push(x.time);
       const standing=[text(owner.length?'    ':'  ')];
       if(boxed)out.push(...boxed.lines());
       else if(apart&&some&&keepWorkers&&x.groups.length>1)for(const g of x.groups){
@@ -2248,10 +2263,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const lowest=['MEM','MESSAGES'];
     // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows.
     const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,keepAction,
-      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,nowTwo,keepCtxLine,resHosts,resGpus,keepCalled]);
+      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled]);
     // The give-back's restore: the way back to a state `choices()` recorded.
     const restore=json=>{const v=JSON.parse(json);[keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent]=v;
-      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepAction,keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,21);keepLine.splice(0,keepLine.length,...v[21]);keepRouteRule=v[22];[keepBoxEnd,nowTwo,keepCtxLine,resHosts,resGpus,keepCalled]=v.slice(23,29);};
+      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepAction,keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,21);keepLine.splice(0,keepLine.length,...v[21]);keepRouteRule=v[22];[keepBoxEnd,resHosts,resGpus,keepCalled]=v.slice(23,27);};
     resGpus=resourceGpuTotal();
     give(()=>side&&resHosts>0&&resGpus>0,()=>{resGpus--;},()=>{resGpus++;});
     give(()=>side&&resHosts>0,()=>{resHosts--;},()=>{resHosts++;});
@@ -2278,8 +2293,6 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // The unit rows a worker's calls add are the first of the route's rows to go.
     give(()=>anyCalled&&keepCalled,()=>{keepCalled=false;},()=>{keepCalled=true;},'route');
     give(()=>keepBoxEnd,()=>{keepBoxEnd=false;},()=>{keepBoxEnd=true;},'route');
-    give(()=>nowTwo,()=>{nowTwo=false;},()=>{nowTwo=true;},'route');
-    give(()=>keepCtxLine,()=>{keepCtxLine=false;},()=>{keepCtxLine=true;},'route');
     // The box comes back with its NOW rows only while the workers stand.
     give(()=>keepNow,()=>{keepNow=false;},()=>{if(keepWorkers||!anyWorkers)keepNow=true;},'route');
     give(()=>anyWorkers&&keepWorkers&&!keepNow,()=>{keepWorkers=false;},()=>{keepWorkers=true;},'route');
@@ -2749,8 +2762,8 @@ function veil(configuration={},{colors=256,noColor=false,background=''}={}){
 // rows, drawn here alone for the route box (beside the native area and under it) and the MESSAGES popup. Its head reads
 // as a route's doer row: the mark (→ sent, ← received, ✓/✕ closed), the other session's Fleet number, then its harness,
 // model and effort in the colors a route's doer takes (the backend's `paint`), and the age at the right edge, where a
-// route keeps its time. Two cells in, the title where a route's title stands, then the status, dim, where a route's kind
-// row stands. `titled` is the title and the status on one row (the kind rows gone), `one` the one-row form. Short of
+// route keeps its time. Two cells in, the title where a route's title stands with the status after it, dim (11-30: on the title's own row,
+// no row of its own), as `titled`; `one` is the one-row form. Short of
 // cells the age goes first, then the effort, then the model; then the title is cut with `…` (past that the harness goes,
 // then the title); the other session and the status stay.
 function requestForms(q,{text,measure,width,arrow='loc_repo'}){
@@ -2774,7 +2787,8 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
   const who=q.who?[text(String(q.who),'dim'),...(repo.length?[text(' '),...repo]:[])]:[];
   const H=piece(paint.harness),M=piece(paint.model_text),F=piece(paint.effort);
   const title=[text(String(q.title||q.id),'loc_repo')];
-  const status=q.status?[text(String(q.status),q.kind==='request-rejected'?'lvl_r':'dim')]:[];
+  // (11-30, the person: "끝난 요청은 ✓만 남긴다": a finished request's `final answer` is not written; its `✓` says it. Other states keep their word.)
+  const status=q.status&&q.kind!=='request-done'?[text(String(q.status),q.kind==='request-rejected'?'lvl_r':'dim')]:[];
   const age=q.age?[text(String(q.age),'dim')]:[];
   const joint=[text(' · ','dim')],indent=[text('  ')];
   const spaced=list=>list.filter(x=>x.length).flatMap((x,i)=>i?[text(' '),...x]:x);
@@ -2788,10 +2802,29 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
     if(row){head=row;break;}
   }
   head=head||cut(lead(who),width);
-  const titleRow=[...indent,...cut(title,width-2)];
-  const statusRow=status.length?[...indent,...cut(status,width-2)]:null;
-  const room=width-2-size(joint)-size(status);
-  const titled=!status.length?titleRow:room>=3?[...indent,...cut(title,room),...joint,...status]:[...indent,...cut(status,width-2)];
+  // 11-30 (review of #2028, twice): the second row says which request it is before it says why. An unread delivery's status is its word and
+  // the reason the other window holds it (`awaiting delivery · text stands in its input · …`). Where the whole title and the whole status
+  // (or the short word) fit the row, they stand there. Else the backend's short `status_head` (`awaiting delivery`, with or without a reason after it) goes to the
+  // head row (`→ [c2] · awaiting delivery`, cut with `…` where even that is short) and the title keeps the whole second row; the reason is
+  // read in MESSAGES (the one-row form below keeps it whole).
+  const headWord=typeof q.status_head==='string'&&q.status_head.trim()?[text(clean(q.status_head).trim(),'dim')]:[];
+  const roomWith=(standing,lead)=>width-size(lead)-size(joint)-size(standing);
+  // (Where not even three cells of the title fit beside the status, the status stands alone on the row: it is the part that stays.)
+  const place=(standing,lead,least)=>{const room=roomWith(standing,lead);return room>=least?[...lead,...cut(title,room),...joint,...standing]:null;};
+  const wholeRow=status.length?place(status,indent,size(title))||(headWord.length?place(headWord,indent,size(title)):null):null;
+  const titled=!status.length?[...indent,...cut(title,width-2)]
+    :wholeRow||(headWord.length?[...indent,...cut(title,width-2)]:place(status,indent,3)||[...indent,...cut(status,width-2)]);
+  if(status.length&&headWord.length&&!wholeRow){
+    const word=(()=>{
+      for(const [h,m,f,e] of [...drops,[[],[],[],[]]]){
+        const left=[...lead(spaced([who,h,m,f])),...joint,...headWord],row=e.length?ended(left,e):size(left)<=width?left:null;
+        if(row)return row;
+      }
+      const room=width-size(lead(who))-size(joint);
+      return room>=4?[...lead(who),...joint,...cut(headWord,room)]:null;
+    })();
+    if(word)head=word;
+  }
   // (`→ [c2] other-repo · title`: with no harness or model between them, the repository and the title read as the sketch does.)
   const body=(w,t,bare=false)=>[...lead(w),...(t.length?[bare&&repo.length?joint[0]:text(' '),...t]:[]),...(status.length?[...joint,...status]:[])];
   const one=(()=>{
@@ -2811,7 +2844,7 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
     const left=width-size(body([],[]))-1;
     return left>=3?body([],cut(title,left)):cut([...mark,text(' '),...title],width);
   })();
-  return {head,title:titleRow,status:statusRow,titled,one};
+  return {head,titled,one};
 }
 // A text wrapped at word boundaries into rows of `width` cells, each led by `lead` (a word wider than a row goes on by grapheme); shared by the
 // MESSAGES popup and the MEM popup (11-20), which draw their rows by one rule.
