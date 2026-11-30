@@ -95,18 +95,16 @@ const FACES={
     // an L* gap of 15 apart; these are 34 apart (L* 79 and 44.5), the darker still readable.
     waitBlink:[217,95],
     // 11-16 (the person: "usage에서 하네스 이름도 어둡게 원래 테마 컬러를 넣어주고"): the harness names of the USAGE rows, each in
-    // its Fleet hue (`hb_*`: claude orange 173, codex lavender 147, opencode sky 153) one step down (L* 48.6, 59.3, 70.0; the lit hues
-    // are L* 63.8, 74.2, 84.4), so a name reads as a label and never louder than its numbers.
-    // 11-18 (the harness colors follow the products' own themes): Claude's name was 66, now 130; Codex's was 133, now 104
-    // (the step under 147); OpenCode's was 104, now 110 (the step under 153). Each pair is 13 or more apart (CIEDE2000).
-    harnessName:{claude:130,codex:104,opencode:110},
+    // its Fleet hue (`hb_*`: Claude orange 209, Codex lavender 147, OpenCode sky 153) one step down, so a name reads
+    // as a label and never louder than its numbers. Claude's 166 is about 15 L* below 209.
+    harnessName:{claude:166,codex:104,opencode:110},
     // 11-18 (the person: "패널 스캐너 동작도"): while a session works, the moving frame and the head rule's light take the
     // session's harness color instead of the vanilla ramp: the same steps (the arc's four, the head rule's five, the wave's two
     // ends), each a step of that harness's hue (`orbit` brightest first: a lit tint of the harness color, the color, two steps
     // toward the still frame's gray; `scan` the head rule's, dimmest first, from the still frame's gray to the lit tint, each step 8 or more L* above the one before and the last as bright as the body text; `waveRGB` the same two
     // ends in 24-bit color: the still frame's gray and the lit tint's own RGB). A waiting frame's reds, the unknown harness's
     // vanilla and mono are as before.
-    ramp:{claude:{orbit:[216,173,137,102],scan:[243,137,209,216,223],waveRGB:[[128,128,128],[255,175,135]]},
+    ramp:{claude:{orbit:[216,209,137,102],scan:[243,137,209,216,223],waveRGB:[[128,128,128],[255,175,135]]},
       codex:{orbit:[189,147,104,245],scan:[243,104,177,183,189],waveRGB:[[128,128,128],[215,215,255]]},
       opencode:{orbit:[195,153,110,246],scan:[243,103,74,117,195],waveRGB:[[128,128,128],[215,255,255]]}}},
   light:{light:255,medium:254,body:237,secondary:241,title:241,frame:243,route:243,messages:245,accent:131,
@@ -116,15 +114,15 @@ const FACES={
     veil:250,bright:232,popup:254,popupLine:137,popupTitle:232,popupFloor:241,chosen:223,waitBlink:[88,167],
     rgb:{popup:'#f1e7dc',popupLine:'#9c8571',popupTitle:'#342a23',chosen:'#fecca4'},
     // (The light face: the deep hues 166, 25, 31 (L* 54.7, 40, 52.3). Codex's name is the step lighter, 68 (L* 56.7); Claude's deep orange
-    // and OpenCode's deep sky are already the lightest that read on white (166, 3.3; 31, 4.1), so their names are the head's own hue.)
+    // and OpenCode's deep sky have more contrast on white than their base hues, so their names are the head's own deep hue.)
     harnessName:{claude:166,codex:68,opencode:31},
     // 11-18 (PEERS: this window's number is its deep hue bold, every other window's one step back, "나머지는 컬러도 조금 어둡게"):
-    // on white the step back is the lighter one. Claude 173 (2.8 on white, 12.4 from 166 by CIEDE2000), Codex 68 (its name's own,
+    // on white the step back is the lighter one. Claude uses base orange 209 here and deep 166 for its own number. Codex 68 (its name's own,
     // 16.8 from 25), OpenCode 66 (4.0 on white, 14.3 from 31, 23.5 from Codex's 68). Only PEERS reads it; the USAGE names keep `harnessName`.
-    peerOther:{claude:173,codex:68,opencode:66},
+    peerOther:{claude:209,codex:68,opencode:66},
     // (The light face's ramps, the deep pairs 166, 25, 31 first, toward the light ground: the harness's own steps; `scan` dimmest first,
     // from the still frame's gray up to the deep color.)
-    ramp:{claude:{orbit:[166,173,216,223],scan:[243,102,137,173,166],waveRGB:[[118,118,118],[215,95,0]]},
+    ramp:{claude:{orbit:[166,209,216,223],scan:[243,102,137,209,166],waveRGB:[[118,118,118],[215,95,0]]},
       codex:{orbit:[25,68,146,189],scan:[243,60,61,26,25],waveRGB:[[118,118,118],[0,95,175]]},
       opencode:{orbit:[31,74,110,152],scan:[243,102,67,32,31],waveRGB:[[118,118,118],[0,135,175]]}}},
 };
@@ -133,13 +131,12 @@ const FACES={
 // instead of the earlier strong substitutes; the dark face changes only the
 // failure red, and only on a shade.
 // 11-18 (OpenCode's sky 153 -> 31, #0087af, 4.1 on white; Codex's 147 shares Sonnet's, so its deep pair is 25: the person chose the same color.)
-// 11-18 (Claude's harness orange 173 -> 166, #d75f00, 3.3 on white: the deep orange nearest its hue (56°; 130 is 64° and is the
-// direct zone's and lab's own deep hue here), 9.4 from that 130 by CIEDE2000: see PR text).
+// Claude's base orange 209 takes deep orange 166 (#d75f00) for text on a light face; direct and lab keep their own deep 130.
 // 11-18: the three zone hues (orange, violet, aqua) and the five field hues (code blue, lab amber, design rose, docs sand,
 // research sky) take their dark counterparts on the light face: the same hue at a contrast of 4.5 or more on white
 // (130 4.7, 55 10, 29 4.5; 26 5.8, 130 4.7, 162 5.0, 94 5.7, 24 7.0), set apart from each other and the state hues
 // (Lab distance 20 or more; lab 130 and docs 94 are the closest pair, as amber and sand are in the dark set).
-const HUES={dark:{217:210},light:{253:237,252:238,150:22,186:58,217:88,116:23,173:166,176:60,147:25,153:31,230:22,219:132,137:94,
+const HUES={dark:{217:210},light:{253:237,252:238,150:22,186:58,217:88,116:23,209:166,176:60,147:25,153:31,230:22,219:132,137:94,
   208:130,99:55,43:29,69:26,214:130,205:162,180:94,38:24}};
 const LINES=new Set(['frame','route','messages']);
 function face(theme,background){return theme==='light'?'light':background==='light'||background==='dark'?background:'';}
