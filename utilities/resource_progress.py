@@ -2348,8 +2348,10 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             # The same attention is the same digest; one that cleared and came back, or
             # whose size grew by the rule's own step, is a different one (an ETA attention
             # carries its episode and size step; the others carry their epoch or episode).
+            # It counts what the notice says (`said`): a hidden six-hour attention whose
+            # episode moves does not make the same text a new notice.
             identities = [attention_identity(item, eta_episode)
-                          for item in observation["attention"]]
+                          for item in said["attention"]]
             attention_digest = hashlib.sha256(json.dumps(identities, sort_keys=True,
                 separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()[:16]
             # A new or changed attention is `attention:` whenever it appears; the same
