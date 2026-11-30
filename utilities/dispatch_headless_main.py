@@ -20,10 +20,12 @@ import signal
 import subprocess
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import dispatch_parent_completion as parent_completion
+from launch_receipt import timed_start_call
 # The inheritance rule lives in its own small module so the summary owner and the
 # capacity probe apply it without loading this one; re-exported for the wrappers.
 from environment_inheritance import NOT_INHERITED_PREFIXES, inherited_environment  # noqa: F401
@@ -822,6 +824,8 @@ def worker_environment(h, args, *, harness: str, jobs: Path, governor_root: Path
     })
     return env
 
+worker_environment = partial(timed_start_call, "worker-environment", worker_environment)
+
 
 def apply_worker_fields(env: dict, args, *, worker_mode: bool = True) -> None:
     """Publish the grant file and the optional role, mode and unit; clear the absent ones."""
@@ -922,7 +926,7 @@ def claim_registered_attempt(h, args, action: str, *, jobs: Path, prompt_path: P
                 return claim
             if action == "start":
                 try:
-                    h.bind_owner_launch(args, jobs)
+                    timed_start_call("artifact-owner-binding", h.bind_owner_launch, args, jobs)
                 except h.ProducerError as exc:
                     h.annotate_attempt_row(jobs, args.attempt_id, {"launch_outcome": "never-launched"})
                     h.cancel_governor_reservation(governor, governor_root, reservation_token)
@@ -963,7 +967,7 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
     """
     governor, governor_root = claim.governor, claim.governor_root
     reservation_token = claim.reservation_token
-    h.launch_parent_completion_sidecar(args, jobs)
+    timed_start_call("completion-sidecar", h.launch_parent_completion_sidecar, args, jobs)
     if args.managed_sidecar_state == "launch-failed":
         h.annotate_attempt_row(
             jobs, args.attempt_id, {"launch_outcome": "never-launched"}
@@ -1052,7 +1056,7 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
         **(spec.metadata_head(env) if spec.metadata_head else {}),
     }
     from dispatch_capacity_evidence import launch_scope
-    launch_metadata.update(launch_scope(spec.harness, env))
+    launch_metadata.update(timed_start_call("runtime-scope", launch_scope, spec.harness, env))
     if spec.metadata_after_scope:
         spec.metadata_after_scope(launch_metadata, env)
     grant_route_id, grant_route_hash = args.route_id, args.route_hash
@@ -1061,10 +1065,10 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
         grant_route_hash = args.owner_route_binding.route_hash
     if grant_route_id and grant_route_hash:
         from verification_runtime import effective_scope
-        local_verification = effective_scope(args, [*default_roots,
+        local_verification = timed_start_call("verification-scope", effective_scope, args, [*default_roots,
             *(args.execution_access_grant.writable_roots if args.execution_access_grant else ())],
             spec.harness, env, **(spec.scope_kwargs() if spec.scope_kwargs else {}))
-        effective_path, effective_sha256 = h.publish_effective_grant(
+        effective_path, effective_sha256 = timed_start_call("execution-grant", h.publish_effective_grant,
             jobs=jobs, attempt_id=args.attempt_id, route_id=grant_route_id,
             route_hash=grant_route_hash,
             runtime=spec.grant_runtime(), sandbox=spec.runtime_sandbox(),

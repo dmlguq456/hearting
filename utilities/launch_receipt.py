@@ -11,11 +11,49 @@ the sidecar fields because each wrapper kept its own copy (audit §4 #8, A21).
 """
 from __future__ import annotations
 
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+import json
 import os
+import time
 from typing import Iterable
 
 from harness_capabilities import CARRIER_ENV
 from parent_next_directive import receipt_lines as parent_next_receipt_lines
+
+
+_start_sample = ContextVar("start_sample", default=None)
+
+
+@contextmanager
+def observe_start_calls(phase):
+    """Append one optional sample to this invocation's existing launch receipt."""
+    sample = {}
+    token = _start_sample.set(sample)
+    try:
+        yield
+    finally:
+        _start_sample.reset(token)
+        if sample:
+            with suppress(OSError, ValueError):
+                print(f"{phase}_start_slowest={json.dumps(sample)}", flush=True)
+
+
+def timed_start_call(target, function, /, *args, **kwargs):
+    sample = _start_sample.get()
+    if sample is None:
+        return function(*args, **kwargs)
+    before = time.monotonic_ns()
+    outcome = "exception"
+    try:
+        result = function(*args, **kwargs)
+        outcome = "return"
+        return result
+    finally:
+        elapsed_ms = (time.monotonic_ns() - before) / 1_000_000
+        if elapsed_ms > sample.get("elapsed_ms", -1):
+            sample.update(call=getattr(function, "__name__", target), target=target, elapsed_ms=elapsed_ms,
+                          ended_at=time.time(), outcome=outcome)
 
 
 def _opencode_pre_carrier_notice(args) -> str | None:

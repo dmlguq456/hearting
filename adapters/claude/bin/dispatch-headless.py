@@ -1156,6 +1156,7 @@ _ADAPTER = DISPATCH_MAIN.AdapterNamespace(globals())
 
 
 @frame_repository.process_entry
+@launch_receipt.observe_start_calls("wrapper")
 def main(argv: list[str]) -> int:
     args = parser().parse_args(argv[1:])
     rc = DISPATCH_MAIN.bind_entry(_ADAPTER, args, argv)
@@ -1379,7 +1380,7 @@ def main(argv: list[str]) -> int:
         env = DISPATCH_MAIN.worker_environment(
             _ADAPTER, args, harness="claude", jobs=jobs, governor_root=governor_root,
             reservation_token=reservation_token,
-            permission_env=commit_policy.runtime_permission_context_env(
+            permission_env=launch_receipt.timed_start_call("runtime-permissions", commit_policy.runtime_permission_context_env,
                 args, adapter="claude",
                 permission_mode_requested=getattr(args, "permission_mode", None) or "config",
                 agent_home=str(args.agent_home),
@@ -1392,7 +1393,8 @@ def main(argv: list[str]) -> int:
         )
         DISPATCH_MAIN.apply_worker_fields(env, args)
         apply_headless_foreground_env(env)
-        args.worker_runtime_env = prepare_worker_home(args.agent_home, 'claude', args.worker_type,
+        args.worker_runtime_env = launch_receipt.timed_start_call("worker-home", prepare_worker_home,
+                                                       args.agent_home, 'claude', args.worker_type,
                                                        args.attempt_id, env=env, profile=args.profile)
         env.update(args.worker_runtime_env)
         if getattr(args, "unit_session_id", "") or unit_continue.owner_predecessor(args):
@@ -1403,7 +1405,7 @@ def main(argv: list[str]) -> int:
         # launch's captured operating budget.
         apply_context_window_environment(env, args.resolved_model_settings)
         instance_dir = Path(env["CLAUDE_CONFIG_DIR"])
-        command = shell_command(args, prompt_path, log_path)
+        command = launch_receipt.timed_start_call("worker-command", shell_command, args, prompt_path, log_path)
         if args.resolved_completion_delivery == "session-resume-supervised":
             env["AGENT_DISPATCH_COMPLETION_STATE_FILE"] = str(
                 completion_state_path(args)

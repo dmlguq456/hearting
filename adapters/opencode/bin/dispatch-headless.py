@@ -1084,6 +1084,7 @@ _ADAPTER = DISPATCH_MAIN.AdapterNamespace(globals())
 
 
 @frame_repository.process_entry
+@launch_receipt.observe_start_calls("wrapper")
 def main(argv: list[str]) -> int:
     args = parser().parse_args(argv[1:])
     rc = DISPATCH_MAIN.bind_entry(_ADAPTER, args, argv)
@@ -1328,7 +1329,8 @@ def main(argv: list[str]) -> int:
                 "OPENCODE_DISPATCH_SLUG": args.slug,
             },
         )
-        args.worker_runtime_env = prepare_worker_home(args.agent_home, 'opencode',
+        args.worker_runtime_env = launch_receipt.timed_start_call("worker-home", prepare_worker_home,
+                                                     args.agent_home, 'opencode',
                                                      args.worker_type, args.attempt_id,
                                                      env=dispatch_env)
         for key, value in args.worker_runtime_env.items():
@@ -1337,7 +1339,7 @@ def main(argv: list[str]) -> int:
             else:
                 dispatch_env[key] = value
         try:
-            context_capture = opencode_context.prepare_launch_context(
+            context_capture = launch_receipt.timed_start_call("opencode-launch-context", opencode_context.prepare_launch_context,
                 model=args.resolved_model_settings["model"],
                 variant=args.resolved_model_settings.get("variant"),
                 context_window=args.resolved_model_settings["context_window"],
@@ -1388,7 +1390,7 @@ def main(argv: list[str]) -> int:
             settings.update({"variant": str(context_capture["variant"]),
                              "variant_fit_from": str(fit_from),
                              "catalog_fit_observer": "launch-snapshot"})
-            command = shell_command(args, prompt_path, log_path)
+            command = launch_receipt.timed_start_call("worker-command", shell_command, args, prompt_path, log_path)
             annotate_attempt_row(jobs, args.attempt_id, {
                 "variant": settings["variant"], **catalog_fit_fields(settings)})
         args.opencode_config_content = str(context_capture["config_content"])
@@ -1437,7 +1439,7 @@ def main(argv: list[str]) -> int:
         })
         # Serialize the supervisor refresh base only after native limits have
         # been verified and, for standalone V2, merged into the original base.
-        dispatch_env.update(commit_policy.runtime_permission_context_env(
+        dispatch_env.update(launch_receipt.timed_start_call("runtime-permissions", commit_policy.runtime_permission_context_env,
             args, adapter="opencode",
             agent_home=str(args.agent_home),
             opencode_config_base=args.opencode_config_base_content,

@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import frame_repository
+from launch_receipt import observe_start_calls, timed_start_call
 from route_plan import is_depth0_leg
 from route_form import serial_attempt_route, starts_depth2_nodes
 from owner_route_binding import OwnerRouteBindingError, validate_owner_route_binding, derive_quick_owner_binding, derive_frame_route_binding
@@ -525,7 +526,7 @@ def _parse(argv):
     )
     if route_gap_filled:
         sealed_flags = _ROUTE_SEALED | ({"--model-profile", "--model-role"} if route_node else set())
-        for flag, sealed in _route_defaults(route_evidence, route_node).items():
+        for flag, sealed in timed_start_call("sealed-route-defaults", _route_defaults, route_evidence, route_node).items():
             if values.get(flag):
                 if flag in sealed_flags and sealed is not None and not _same_value(flag, values[flag], sealed):
                     raise OwnerError(f"route-evidence-arg-mismatch:{flag}")
@@ -875,9 +876,9 @@ def run_owner_wrapper(argv: list[str], env: dict[str, str]) -> int:
     call waits for it to stop the owner and close its row, instead of
     ``subprocess.run`` killing it 0.25s later mid-cleanup.
     """
-    options = frame_repository.child_options(env=env)
+    options = timed_start_call("wrapper-options", frame_repository.child_options, env=env)
     argv = frame_repository.child_argv(argv)
-    if "--start" not in argv or select_launch_lifecycle() != FOREGROUND_SCOPED:
+    if "--start" not in argv or timed_start_call("launch-lifecycle", select_launch_lifecycle) != FOREGROUND_SCOPED:
         return subprocess.run(argv, **options).returncode
     print(FOREGROUND_NOTICE, file=sys.stderr, flush=True)
     run = run_forwarding_termination(argv, **options, capture=False, timeout=None)
@@ -890,6 +891,7 @@ def run_owner_wrapper(argv: list[str], env: dict[str, str]) -> int:
     sys.stdout.flush()
     return 128 + int(run.received_signal)
 
+@observe_start_calls("owner")
 def main(argv):
     try:
         frame_degradation = None
@@ -898,14 +900,14 @@ def main(argv):
         pair_model_profile = None
         pair_model_reason = "not-applicable"
         explicit, values, forwarded, route_evidence, derived = _parse(argv)
-        jobs = _authoritative_jobs(values, os.environ)
+        jobs = timed_start_call("dispatch-registry", _authoritative_jobs, values, os.environ)
         profile = values["--model-profile"]
         sealed_context = (
-            _sealed_owner_context(route_evidence, worker_type=values["--worker-type"],
-                                  route_node=values.get("--route-node"))
+            timed_start_call("sealed-owner-route", _sealed_owner_context, route_evidence,
+                             worker_type=values["--worker-type"], route_node=values.get("--route-node"))
             if route_evidence else None
         )
-        config, defaults_ignored = _load_defaults()
+        config, defaults_ignored = timed_start_call("dispatch-defaults", _load_defaults)
         enabled = _defaults.current_enabled_harnesses(config)
         config_version = config.get("schema_version")
         if sealed_context and isinstance(sealed_context.get("policy"), dict):
@@ -932,7 +934,8 @@ def main(argv):
         # only below, where a limited pin gives the request back to the checks it always had.
         requested, pin_doc, pinned = explicit, None, None
         if route_evidence and (values["--worker-type"] in {"owner", "frame"} or values.get("--route-node")):
-            pin_doc = route_in_force(json.loads(Path(route_evidence).read_text(encoding="utf-8")))
+            route_text = timed_start_call("sealed-route", Path(route_evidence).read_text, encoding="utf-8")
+            pin_doc = timed_start_call("route-pin-overrides", route_in_force, json.loads(route_text))
             pinned = sealed_pin_harness(pin_doc, worker_type=values["--worker-type"])
             if pinned and pinned != explicit and (sealed is None or pinned in sealed):
                 explicit = pinned
@@ -978,7 +981,7 @@ def main(argv):
 
             if profile in OPENCODE_CLEARABLE_PROFILES:
                 try:
-                    resolve_runtime_profile(explicit, profile, source_root=ROOT)
+                    timed_start_call("model-profile", resolve_runtime_profile, explicit, profile, source_root=ROOT)
                 except ProfileNotSet as exc:
                     raise OwnerError(f"{exc.reason}:{exc}") from exc
                 except ModelProfileError:
@@ -986,8 +989,8 @@ def main(argv):
         # A sealed/explicit target stays exact and reports its native provider
         # error. Automatic placement applies provider/model eligibility through
         # the shared usage state before allocation and all fallback bands.
-        states = _usage(jobs, None if explicit or pinned else profile,
-                        recheck="--dry-run" not in forwarded)
+        states = timed_start_call("harness-usage", _usage, jobs, None if explicit or pinned else profile,
+                                  recheck="--dry-run" not in forwarded)
         overridden = None
         pin_chosen = False
         if pin_doc is not None:
@@ -1007,9 +1010,11 @@ def main(argv):
             from dispatch_replacement import (PROVIDER_REFUSAL_NO_ALTERNATIVE, SAME_PROVIDER_REFUSAL,
                                               refused_profile_harness, replacement_source)
             from route_authority import pin_target
-            predecessor = replacement_source(jobs, values["--automatic-retry-of"], values.get("--attempt-id"))
+            predecessor = timed_start_call("retry-registry", replacement_source, jobs,
+                                           values["--automatic-retry-of"], values.get("--attempt-id"))
             pin = ((pin_doc or {}).get("selection_pins") or {}).get(pin_target(values["--worker-type"]))
-            refused_harness = refused_profile_harness(predecessor, profile, pin=pin, source_root=ROOT)
+            refused_harness = timed_start_call("retry-model-profile", refused_profile_harness,
+                                               predecessor, profile, pin=pin, source_root=ROOT)
             if refused_harness:
                 configured = [h for h in configured if h != refused_harness]
                 policy = _defaults.restrict_harness_policy(policy, configured)
@@ -1020,7 +1025,7 @@ def main(argv):
         )
         allocation = _allocation.allocation_for_profile(allocation, profile)
         counts = (
-            _allocation.attempt_counts(
+            timed_start_call("allocation-registry", _allocation.attempt_counts,
                 jobs, window=allocation["window"], allocation=allocation, profile=profile,
             )
             if allocation["strategy"] in {_allocation.STRATEGY, "capacity-aware", "balanced"}
@@ -1038,7 +1043,8 @@ def main(argv):
             )
 
         rejected = [h for h in sorted(states) if not _eligible(states[h])]
-        capacity_report = _capacity.capacity_report(skip=_unread_gauges(states, explicit))
+        capacity_report = timed_start_call("harness-capacity", _capacity.capacity_report,
+                                           skip=_unread_gauges(states, explicit))
         capacity = capacity_report["scores"]
         capacity_sources = capacity_report["sources"]
         capacity_freshness = capacity_report.get("freshness") or {}
@@ -1061,7 +1067,7 @@ def main(argv):
         if explicit and _eligible(states[explicit]):
             selected, source, quality_band = explicit, ("route-pin" if pin_chosen else "explicit"), "explicit"
         if selected is None and config_version in {3, 4}:
-            selected, quality_band, ranks, relief_promoted = _capacity.select(
+            selected, quality_band, ranks, relief_promoted = timed_start_call("harness-allocation", _capacity.select,
                 policy, states, counts, allocation["harness_order"], capacity,
                 strategy=allocation["strategy"],
                 usage_gate_used_percent=allocation.get("usage_gate_used_percent", 90),
@@ -1267,7 +1273,7 @@ def main(argv):
             child_env["AGENT_DISPATCH_CALLER_HARNESS"] = caller_harness
         child_env["AGENT_DISPATCH_OWNER_HARNESS"] = selected
         if route_evidence:
-            route_data = json.loads(Path(route_evidence).read_text(encoding="utf-8"))
+            route_data = json.loads(timed_start_call("route-binding", Path(route_evidence).read_text, encoding="utf-8"))
             leg_launch = bool(values.get("--route-node")) and values["--worker-type"] != "owner"
             if leg_launch or serial_attempt_route(route_data):
                 # A route whose owner makes the work itself (and a unit leg) carries its route by
@@ -1276,7 +1282,7 @@ def main(argv):
                 # `--route-node` selects which node this launch binds to. The
                 # default keeps every existing quick OWNER launch identical.
                 derive = derive_frame_route_binding if leg_launch else derive_quick_owner_binding
-                binding = derive(
+                binding = timed_start_call("route-binding", derive,
                     route_evidence, worktree=values["--worktree"],
                     capability=values["--capability"], capability_mode=values["--capability-mode"],
                     intensity=values["--intensity"], harness=selected,
@@ -1312,7 +1318,7 @@ def main(argv):
                 # owner in the prompt; exporting the env as well killed every
                 # quick owner at launch (regression shipped in v2.109.2).
             else:
-                binding = validate_owner_route_binding(
+                binding = timed_start_call("route-binding", validate_owner_route_binding,
                 route_evidence,
                 worktree=values["--worktree"],
                 capability=values["--capability"],
@@ -1325,7 +1331,7 @@ def main(argv):
                 from artifact_producer import prepare_route_artifact_env, ProducerError
                 try:
                     child_env.pop("AGENT_ARTIFACT_PARENT_OUTPUT_DIR", None)  # SD-163: no stale source
-                    child_env.update(prepare_route_artifact_env(
+                    child_env.update(timed_start_call("artifact-admission", prepare_route_artifact_env,
                         Path(binding.route_file), start="--start" in forwarded, jobs=Path(jobs),
                         # A later request on a closed route begins its own cycle, as a unit turn does.
                         fresh_cycle=(values.get("--attempt-id") if values.get("--continues-attempt-id")
@@ -1336,15 +1342,17 @@ def main(argv):
             forwarded += ["--explicit-adapter", overridden]
         # Selection and launch are separate boundaries: policy may change while
         # binding artifacts or waiting for the first frame leg.
-        launch_enabled = _defaults.current_enabled_harnesses()
+        launch_enabled = timed_start_call("launch-policy", _defaults.current_enabled_harnesses)
         if selected not in launch_enabled:
             if source not in {"explicit", "route-pin"} or not admitted(selected):
                 raise OwnerError("explicit-adapter-disabled-by-user-policy")
             print("policy_note=disabled-since-admission")
         # Reopen the approved physical binding after selector/artifact work,
         # and hold it across the common launcher for all three adapters.
-        with frame_repository.for_route(route_data if route_evidence else {}, route_evidence) as repository:
-            repository.verify(values["--worktree"])
+        source_repository = frame_repository.for_route(route_data if route_evidence else {}, route_evidence)
+        with contextlib.ExitStack() as opened:
+            repository = timed_start_call("source-repository", opened.enter_context, source_repository)
+            timed_start_call("source-repository", repository.verify, values["--worktree"])
             result = run_owner_wrapper([str(wrapper), *forwarded], child_env)
         if result == 0 and frame_degradation and "--start" in forwarded:
             route, first_attempt_id, first_harness, degradation_reason, detail = frame_degradation
