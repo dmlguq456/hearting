@@ -167,7 +167,7 @@ class AnswerMultilineTest(unittest.TestCase):
   if(budget>=12){
    assert(text[1].startsWith('Synthetic'),'the question keeps its first words');
    if(choices.length)assert(text.some(t=>t.includes('1  one'))&&text.some(t=>t.includes('2  two')),'the choices stay');
-   assert(text.at(-1).includes('\\→Enter'),'the key line stays: '+text.at(-1));
+   assert(text.at(-1).includes('\\⏎'),'the key line stays: '+text.at(-1));
    assert(answer.length>1,'the answer has rows');
   }
   // ↑ follows the place up the rows shown, and Ctrl+Home brings the first line in.
@@ -197,23 +197,24 @@ class AnswerMultilineTest(unittest.TestCase):
   b.input(Buffer.from('글'));const last=b.detail({columns:inner,budget:20}).at(-1).map(p=>p.text).join('');
   // 11-26 follow-up, review 1861: while writing the row names Enter (it sends) and the line-break key at every
   // width from 46 cells; the closing key is shortened first (`뒤로`, then Esc alone under 50 cells).
-  assert(cells(last)<=inner,last);assert(last.startsWith('Enter'),lang+' '+popup+': '+last);assert(last.includes('\\→Enter'),lang+' '+popup+': '+last);
+  assert(cells(last)<=inner,last);assert(last.startsWith('Enter'),lang+' '+popup+': '+last);assert(last.includes('\\⏎'),lang+' '+popup+': '+last);
   assert(last.endsWith(lang==='en'?'back':popup<64?'뒤로':'돌아가기'),last);
   assert.equal(last.includes('Esc/Ctrl+]'),popup>=50,last);
   // `↑ choices` is named exactly where the row holding it (without `Tab next`) fits.
   if(choices.length){const back=set.navigate_write.split(' · ').at(-1),up=[...set.writing_choices.split(' · '),back].join(' · ');
    assert.equal(last.includes('↑'),cells(up)<=inner,popup+' '+last);}
   // A 50-cell popup (46 inside): the three keys, `Tab next` (and `↑ choices`) left out first.
-  if(popup===50)assert.equal(last,lang==='en'?'Enter send · \\→Enter newline · Esc/Ctrl+] back':'Enter 전송 · \\→Enter 줄바꿈 · Esc/Ctrl+] 뒤로');
+  if(popup===50)assert.equal(last,lang==='en'?'Enter send · \\⏎ newline · Esc/Ctrl+] back':'Enter 보내기 · \\⏎ 줄바꿈 · Esc/Ctrl+] 뒤로');
   rows.push({lang,popup,choices:choices.length,keys:last});
  }
  // Secret answers are single-line, even when the backend labels are absent.
- for(const secret of [false,true]){
+ for(const secret of [false,true])for(const choices of [[],['one','two']]){
   const b=create({cellWidth:cells,changed(){},action(){},answer(){}});
-  b.update([{id:'x',revision:'r',answerable:true,questions:[{id:'q',question:'Q?',free_text:true,secret}]}],'',{});
+  b.update([{id:'x',revision:'r',answerable:true,questions:[{id:'q',question:'Q?',free_text:true,secret,choices}]}],'',{});
   b.enter();b.input(Buffer.from('sample'));
   const last=b.detail({columns:46,budget:20}).at(-1).map(p=>p.text).join('');
-  assert.equal(last.includes('\\→Enter'),!secret,last);
+  assert.equal(last.includes('\\⏎'),!secret,last);
+  if(secret)assert.equal(last.includes('↑ choices'),choices.length>0,last);
  }
  console.log(JSON.stringify(rows));
 })().catch(e=>{console.error(e);process.exit(1)});
@@ -367,7 +368,7 @@ class PrivateTmuxScenesTest(unittest.TestCase):
                 picture = popup(screen(cursor=True))
                 print("SCENE_KEYS=" + json.dumps(picture, ensure_ascii=False), flush=True)
                 # 11-26 follow-up: a 50-cell popup names Enter while writing, in one row with the break key.
-                hint = "Enter 전송 · \\→Enter 줄바꿈 · Esc/Ctrl+] 뒤로"
+                hint = "Enter 보내기 · \\⏎ 줄바꿈 · Esc/Ctrl+] 뒤로"
                 self.assertTrue(any(hint in row for row in picture), picture)
                 self.assertEqual(answers(), [], "no key sent it")
                 send("\r")

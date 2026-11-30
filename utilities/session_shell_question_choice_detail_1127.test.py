@@ -333,7 +333,7 @@ EDIT_POPUP = """\
 │      원하는 배열을 답에 적습니다.                        │
 │ › 앞에는 이름만 두고                                     │
 │   그림은 뒷장에 모아 주세요.▏                            │
-│ Enter send · \\→Enter newline · Esc/Ctrl+] back           │
+│ Enter send · \\⏎ newline · ↑ choices · Esc/Ctrl+] back    │
 ╰─ NOW · QUESTIONS ────────────────────────────────────────╯"""
 FRAME_MEANS = """\
 ╭─ ▶ ◑ 1 QUESTIONS · 1/1 · answer needed ────────────── ✕ ─╮

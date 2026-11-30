@@ -349,9 +349,10 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const close=String(navigate).split(' · ').at(-1);
       let writeHint=text('choose_write','↑↓ choose · type to write · Enter send');
       if(local.typing[id]){
-        if(row.question.secret)writeHint=text('send','Enter send');
-        else if(choices(row).length)writeHint=text('writing_choices','Enter send · \\→Enter newline · ↑ choices');
-        else writeHint=text('writing','Enter send · \\→Enter newline');
+        if(row.question.secret)writeHint=choices(row).length
+          ?text('secret_writing_choices','Enter send · ↑ choices'):text('send','Enter send');
+        else if(choices(row).length)writeHint=text('writing_choices','Enter send · \\⏎ newline · ↑ choices');
+        else writeHint=text('writing','Enter send · \\⏎ newline');
       }
       // 11-26 (review 1861): a paste stalled: what comes is still its text; the way out is a key pressed, Enter
       // (sends what came) or the closing key, named on the same row. PR 1871: while it still comes in, its Enter and

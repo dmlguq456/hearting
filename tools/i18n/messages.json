@@ -1542,6 +1542,10 @@
    "en": "recommended",
    "ko": "추천"
   },
+  "fleet.session_block.secret_writing_choices": {
+   "en": "Enter send · ↑ choices",
+   "ko": "Enter 보내기 · ↑ 선택지"
+  },
   "fleet.session_block.send": {
    "en": "Enter send",
    "ko": "Enter 보내기"
@@ -1583,12 +1587,12 @@
    "ko": "아직 안 보냄 · 대기 목록 읽는 중 · 다시 Enter 또는 아래 입력창에 답"
   },
   "fleet.session_block.writing": {
-   "en": "Enter send · \\→Enter newline",
-   "ko": "Enter 전송 · \\→Enter 줄바꿈"
+   "en": "Enter send · \\⏎ newline",
+   "ko": "Enter 보내기 · \\⏎ 줄바꿈"
   },
   "fleet.session_block.writing_choices": {
-   "en": "Enter send · \\→Enter newline · ↑ choices",
-   "ko": "Enter 전송 · \\→Enter 줄바꿈 · ↑ 선택지"
+   "en": "Enter send · \\⏎ newline · ↑ choices",
+   "ko": "Enter 보내기 · \\⏎ 줄바꿈 · ↑ 선택지"
   },
   "fleet.session_page.generation": {
    "en": "generation {count}",
