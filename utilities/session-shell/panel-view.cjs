@@ -797,37 +797,36 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // 11-15 (the person: "현황은 REPO 옆에 버튼을 만드는게 나을거 같은데"), 11-20 ("현황은 미리보기 없이 버튼만 만들자"), 11-21 (the person: "버튼을 REPO의 아래에
     // 각각을 두고 +? 숫자 띄우고 백로그랑 현황을 나열하자" / "각각 3줄 정도씩 목록으로 만들고 추가분을 +? 형식으로"): beside the native area the REPO group ends in a STATUS
     // part and a BACKLOG part, each a section head (` STATUS +2        ›`, one cell in, no rule, a press opens that popup) and its first three items (one row each; a press
-    // opens the popup standing on it); `+N` on the head counts the items not shown, as MESSAGES' does. The REPO row has no button. In the bottom
+    // opens the popup standing on it); `+N` on the BACKLOG head counts named topics. The REPO row has no button. In the bottom
     // layout the first row ends in the two buttons `STATUS +N ›  BACKLOG +N ›` (nothing is listed there). `status_doc` and `backlog_doc` are
     // `{word, has_doc, items: [{mark, text, key}], total}` (the host's; no artifact root: neither); a document that is not there is dim, and pressable.
     const docOf=v=>v&&typeof v==='object'&&clean(v.word).trim()?v:null;
     const statusDoc=docOf(model.status_doc),backlogDoc=docOf(model.backlog_doc);
     const topActions=new Map();
     // One bottom-layout button of a document at a stage (0: word, count and `›`; 1: word and `›`; 2: `›`), its pieces.
-    // `+N` and, where the document has more than was read (a very long backlog), a `+` after it: `+2997+` (`+` alone where nothing is hidden by the rows).
-    const countWords=(n,more)=>n>0?'+'+n+(more?'+':''):'+';
     const listTotalOf=doc=>Math.max(0,Math.min(Number.isInteger(doc.total)?doc.total:0,99999));
     // 11-22 (the person: "알파벳 하나가 아니라 그래도 적절히 3~4자로 약어든 단어든 붙이는게 맞지"): a BACKLOG item's sort word and its colour (colours of the table the panel has).
     // 11-26 (scheme A): the kinds are FIX, TASK, NOTE (the earlier `improve` is read as TASK by the backend); only the words changed here.
     const KIND_WORDS={fix:{word:'FIX',key:'lvl_y'},task:{word:'TASK',key:'lvl_g'},note:{word:'NOTE',key:'dim'},tbd:{word:'TBD',key:'dim'}};
-    // 11-22: a BACKLOG that tells its sorts (`counts`) has its button's number the FIX and TASK together (what is to be done), `?` where nothing in the document is sorted yet;
-    // no row of a button is shown, so every one of them is hidden. Any other value is the items' own count.
-    const kindsOf=doc=>{const c=doc&&doc.counts;if(!c||typeof c!=='object')return null;const out={};
-      for(const name of ['fix','task','note','tbd']){if(!Number.isInteger(c[name])||c[name]<0)return null;out[name]=Math.min(c[name],99999);}return out;};
-    const unsortedOnly=k=>k.tbd>0&&!(k.fix||k.task||k.note);
-    const listButton=(doc,stage)=>{const arrow=text('›','dim');if(stage>=2)return [arrow];
-      const k=kindsOf(doc),n=k?k.fix+k.task:listTotalOf(doc),q=!!k&&n===0&&unsortedOnly(k);
-      return [text(clean(doc.word).trim(),doc.has_doc===true?'loc_repo':'dim'),...(stage===0&&(n>0||q||doc.more===true)?[text(' '),text(q?'?':countWords(n,doc.more===true),'loc_repo')]:[]),text(' '),arrow];};
+    // Every panel layout uses the same backlog badge. Ranked previews do not reduce the count.
+    const topicBadge=doc=>{
+      const n=doc.counts?.topics;
+      return Number.isInteger(n)&&n>=0?'+'+n+(doc.more===true?'+':''):'';
+    };
+    const listButton=(doc,stage,beside=false)=>{
+      const arrow=text('›','dim');
+      if(stage>=2)return [arrow];
+      const word=clean(doc.word).trim(),has=doc.has_doc===true;
+      let badge='';
+      if(stage===0&&has){
+        if(word==='BACKLOG')badge=topicBadge(doc);
+        else if(listTotalOf(doc)>0)badge=(beside?'':'+')+listTotalOf(doc);
+      }
+      return [text(word,has?'loc_repo':'dim'),...(badge?[text(' '),text(badge,'loc_repo')]:[]),text(' '),arrow];
+    };
     const buttonDocs=()=>[['STATUS',statusDoc],['BACKLOG',backlogDoc]].filter(([,d])=>d);
-    // 11-26 (fix 1 of #1863): beside the native area a folded button says what its head says: `STATUS 5 ›` (the board's whole count, no `+`; none
-    // for zero) and `BACKLOG +N ›` (the items not drawn: all of them, folded; a `+` after it where the file is longer than is read). The bottom
-    // layout's buttons keep their own numbers (`listButton`).
-    const listButtonB=(doc,stage)=>{const arrow=text('›','dim');if(stage>=2)return [arrow];
-      const n=listTotalOf(doc),word=clean(doc.word).trim(),status=word==='STATUS';
-      const count=stage===0&&doc.has_doc===true&&(n>0||!status&&doc.more===true)?[text(' '),text(status?String(n):countWords(n,doc.more===true),'loc_repo')]:[];
-      return [text(word,doc.has_doc===true?'loc_repo':'dim'),...count,text(' '),arrow];};
     const placeButtons=(docs,stage,b=false)=>{const parts=[],spans=[];let used=0;
-      docs.forEach(([n,d],i)=>{const btn=(b?listButtonB:listButton)(d,stage),gap=i?[text('  ')]:[];parts.push(...gap,...btn);used+=size(gap);spans.push({name:n,left:used});used+=size(btn);});
+      docs.forEach(([n,d],i)=>{const btn=listButton(d,stage,b),gap=i?[text('  ')]:[];parts.push(...gap,...btn);used+=size(gap);spans.push({name:n,left:used});used+=size(btn);});
       return {parts,spans,used};};
     const buildButtons=(lead,made,room,offset)=>{const at=offset+room-made.used;
       return {parts:[...lead,pad(room-size(lead)-made.used),...made.parts],
@@ -890,7 +889,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(sideRepo.length||sideGit.length){
         // Where the two heads under REPO do not stand the row ends in the two buttons, as the bottom layout's first row does (the same order of giving
         // way: the counts, then the words, then `›` alone, the two together; 11-26, fix 1 of #1863: the numbers mean what the heads' do, `STATUS 5 ›`
-        // and `BACKLOG +N ›`, `listButtonB`). At each of the three the value is tried whole (`wt`, then the label column giving way first: steps 1 and
+        // and `BACKLOG +N ›`). At each of the three the value is tried whole (`wt`, then the label column giving way first: steps 1 and
         // 2 above); only beside `›` alone does `repoFit` cut its letters (steps 4 and 5). A press on a button opens its popup, on the rest of the row
         // the status popup.
         const docs=buttonDocs();
@@ -2336,14 +2335,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       topSpare=heldGit+heldItems-backlogShown-(sessionRule?1:0);
     }
     // The heads of the two parts (B): ` STATUS 5        ›` (the board's whole count; the word dim, not titled, where its document is not there) and
-    // ` BACKLOG +136 · Discuss 2 ›` (`+N` the items not shown, `Discuss n` the document's; then ` ` for ` · `, then Discuss goes, then `+N`).
+    // ` BACKLOG +40 ›` for a backlog with 40 named topics, at every number of preview rows.
     const listHeadOf=entry=>{
       const doc=entry.doc,faint=doc.has_doc!==true,total=entry.total;
       if(entry.name==='STATUS')return [pad(IND),...narrow(()=>sectionHead([],'STATUS',!faint&&total>0?[text(String(total),'loc_repo')]:[],[[]],true,faint))];
-      const hidden=Math.max(0,total-backlogShown),plus=hidden>0||doc.more===true?[text(' '+countWords(hidden,doc.more===true),'loc_repo')]:[];
-      const talk=doc.counts&&Number.isInteger(doc.counts.discuss)&&doc.counts.discuss>=0?String(Math.min(doc.counts.discuss,99999)):null;
+      const badge=faint?'':topicBadge(doc);
       const word=faint?text('BACKLOG','dim'):{...text('BACKLOG','plain'),bold:true};
-      const tries=faint?[[]]:[...(talk===null?[]:plus.length?[[...plus,text(' · Discuss '+talk,'loc_repo')],[...plus,text(' Discuss '+talk,'loc_repo')]]:[[text(' Discuss '+talk,'loc_repo')]]),plus,[]];
+      const tries=badge?[[text(' '+badge,'loc_repo')],[]]:[[]];
       return [pad(IND),...narrow(()=>{
         for(const more of tries){const head=[word,...more],rest=inner-size(head)-2;if(rest>=0)return [...head,pad(rest),text(' '),text('›','dim')];}
         return cut([word],inner);})];
@@ -2357,6 +2355,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const thisYear=backlogDoc&&Number.isInteger(backlogDoc.year)?backlogDoc.year:new Date().getFullYear();
     const dayOf=item=>{const date=String(item.date||'');return /^\d{4}-\d{2}-\d{2}$/.test(date)?(date.startsWith(thisYear+'-')?date.slice(5):date.slice(2)):'—';};
     const backlogLine=(item,days=5)=>{
+      if(item.key?.startsWith('t:'))return cut([pad(2),text('· ','dim'),text(clean(item.text).trim(),'loc_repo')],inner);
       const kind=KIND_WORDS[item.kind]||KIND_WORDS.tbd,st=STATE_WORDS[item.state];
       const state=st?{...text(st.word.padEnd(7)+' ',st.key),...(st.bold?{bold:true}:{})}:text('—'.padEnd(7)+' ','dim');
       const area=cut([text(clean(String(item.area||'')).trim()||'—','dim')],8);

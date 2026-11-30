@@ -738,10 +738,12 @@ def parse_backlog(lines, detail=True):
             # (``detail``: the indented lines as plain text, a line that sets the item's kind left out where it has one)
             shown = [f"{name}: {value}" if name else value for name, value in job["lines"] if not (name == "kind" and job["kind"])]
             items.append(dict(job, text=project_status._plain(job["title"]) or "(empty)",
-                              topic=project_status._plain(job["topic"]) if job.get("topic") else None,
                               detail=[transcript.clean(project_status._plain(text)) for text in shown][:DETAIL_LINES] if detail else []))
-        groups.append({"name": project_status._plain(heading.group(2)) if heading else "",
-                       "topics": [project_status._plain(name) for name in group.get("topics") or []], "items": items})
+        key_campaign = project_status._plain(heading.group(2)) if heading else ""
+        # Topic identity uses the heading as written. Existing item bookmarks use its plain-text spelling.
+        topics = group["topics"]
+        groups.append({"name": group["heading"] if topics else key_campaign, "key_campaign": key_campaign,
+                       "topics": topics, "items": items})
     title = project_status._plain(parsed["title"]) if parsed["title"] else ""
     return {"title": title, "updated": parsed["updated"], "groups": groups}
 
@@ -752,7 +754,7 @@ def _backlog_rows(parsed):
     out, taken = [], {}
     for group in parsed["groups"]:
         for item in group["items"]:
-            digest = _digest(group["name"] + "\n" + item["text"])[:12]
+            digest = _digest(group.get("key_campaign", group["name"]) + "\n" + item["text"])[:12]
             taken[digest] = taken.get(digest, 0) + 1
             out.append((group["name"], item, f"i:{digest}" + (f":{taken[digest]}" if taken[digest] > 1 else "")))
     return out
@@ -781,9 +783,10 @@ def backlog_total(parsed):
 
 
 def backlog_topics(parsed):
-    """``[(campaign name, topic name)]`` in the document's order: the topics holding at least one item, the same definition
-    ``utilities/backlog_items.counts()["topics"]`` counts by (the same name under another campaign is another topic)."""
-    return [(group["name"], name) for group in parsed["groups"] for name in group.get("topics") or []]
+    """Named topics with items, in first-seen order, shared by the panel badge and board.
+    Repeated headings in one campaign share a topic. The same name in different campaigns counts separately.
+    """
+    return list(dict.fromkeys((group["name"], name) for group in parsed["groups"] for name in group.get("topics") or []))
 
 
 def _updated_words(parsed, old, now):
@@ -832,8 +835,6 @@ def backlog_board(parsed, old=False, now=None, cut=False, limit=None):
     if any(group.get("topics") for group in parsed["groups"]):
         topics, index = [], {}
         for campaign, name in backlog_topics(parsed):
-            if (campaign, name) in index:
-                continue
             if campaign not in at:
                 at[campaign] = len(campaigns)
                 campaigns.append(campaign)
@@ -1014,6 +1015,26 @@ def panel_backlog_items(parsed, own, first=PANEL_ITEMS):
     return items, backlog_total(parsed)
 
 
+def panel_ranked_topics(parsed):
+    """One preview per named topic with a ranked item. Use its best rank and the first item at that rank."""
+    ranks = {}
+    for group in parsed["groups"]:
+        for item in group["items"]:
+            if item.get("topic") and item.get("priority"):
+                key = (group["name"], item["topic"])
+                order = (item["priority"], item["at"])
+                if key not in ranks or order < ranks[key]:
+                    ranks[key] = order
+    chosen = sorted(ranks, key=ranks.get)[:PANEL_ITEMS]
+    rows = []
+    for campaign, topic in chosen:
+        title = topic
+        if campaign and any(other != campaign and name == topic for other, name in chosen):
+            title = f"{topic} · {campaign}"
+        rows.append({"text": transcript.clean(title)[:PANEL_TEXT], "key": "t:" + _digest(campaign, topic)})
+    return rows
+
+
 def _sign(path):
     """A document's identity for the read-again test: its path, modification time (ns), size, inode and change time (ns), as text; None
     where there is none.  (The inode and the change time catch a same-size rewrite within one tick of a coarse clock, on a network
@@ -1056,13 +1077,19 @@ def panel_lists(cwd, view, have=None, now=None):
             out["backlog"] = {"same": True}
         else:
             items, total, has, more, counts = [], 0, False, False, None
+            topic_rows = None
             lines, more = read_backlog(root) if sign is not None else (None, False)
             if lines is not None:
                 has = True
                 parsed = parse_backlog(lines, detail=False)
                 items, total = panel_backlog_items(parsed, own)
                 counts = backlog_counts(parsed)
+                topics = backlog_topics(parsed)
+                counts["topics"] = len(topics)
+                topic_rows = panel_ranked_topics(parsed) if topics else []
             out["backlog"] = {"sign": sign, "has_doc": has, "items": items, "total": total, "more": more is True, "counts": counts}
+            if topic_rows is not None:
+                out["backlog"]["topic_rows"] = topic_rows
         return out
     except Exception:  # noqa: BLE001 -- the panel draws on without its lists
         return None

@@ -309,10 +309,10 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   `all-spec.*`), **campaigns** (the 3 most recent campaigns with date, title and the
   campaign's one-line summary from `meta.json`, then one "All N campaigns" line, N being
   every campaign, that opens `all-campaigns.*`), **backlog** (one line that opens the
-  root's `backlog.md`, see the next section; its meta is the total, the count of each kind, the
-  count in Discuss and the file's `갱신` date (`6 total · FIX 2 · TASK 1 · NOTE 1 · TBD 2 · Discuss 1`,
+  root's `backlog.md`, see the next section; its meta gives named topics, open items, the count of each kind, the
+  count in Discuss and the file's `갱신` date (`0 topics · 6 items · FIX 2 · TASK 1 · NOTE 1 · TBD 2 · Discuss 1`,
   `TBD n` only where some job has no kind; a document with no kind written on any line says `FIX ? · TASK ? · NOTE ?` and its `TBD`; a document with a
-  topic says its topic count and its job count first instead of the total, `3 topics · 5 items` (`주제 3 · 할 일 5`), and an old one keeps `5 total`); there is no section when that regular file is absent or a link, and
+  topic says its topic count and its job count first instead of the total, `3 topics · 5 items` (`주제 3 · 할 일 5`), and an ungrouped document with five jobs says `0 topics · 5 items`); there is no section when that regular file is absent or a link, and
   `Counts unavailable` instead of the counts when it cannot be read or is over 1 MiB) and **records** (a link to the recent
   route reports page and a link to the ID index `campaigns/INDEX.md`), plus the root
   totals. The line counts are the constants `ENTRANCE_SPEC_LINES` and
@@ -402,7 +402,8 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   `area:`, and one topic may span several areas. The name is read with its ends cut and its runs of
   blanks folded to one; the first spelling written is the name shown. A job written under a campaign
   with no `###` heading above it stands in `No topic`; a campaign may keep that form and gain topics
-  later, and a document with no `###` heading at all reads exactly as it did before topics existed.
+  later. Jobs without a topic stay accessible on the board and in the document.
+- **Backlog count.** In conversation, reports and UI summaries, the backlog count means the number of distinct named topics with open work. Adding or closing one job within a still-open topic keeps that count. A new topic increases it, and closing its last job decreases it. Report a job count separately as items (할 일). A readable file with only ungrouped jobs has zero named topics.
 - **Topic identity.** A topic is its campaign heading and its folded name together: the same name under
   the same campaign is one topic however many times it is written, and the same name under another
   campaign is another topic (the board joins the campaign's name where it shows two of them together).
@@ -499,7 +500,7 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   and count each kind (`FIX`, `TASK`, `NOTE`, `TBD`) and state the same. With a topic in the document
   the board opens grouped by topic (`o`; `k`, `a`, `d` the other groupings), an opened job's lines carry
   its `topic`, and the board's head and the entrance say both numbers (`39 topics · 99 items`,
-  `주제 39 · 할 일 99`); without one they read as before (`99 total`). The entrance reads it by
+  `주제 39 · 할 일 99`); without one they say `0 topics · 99 items`. The entrance reads it by
   name, never through a link, at most 1 MiB, the panel's own limit. No command, setting or step is
   added.
 
