@@ -53,14 +53,14 @@ def _at(text, needle):
 class FleetQuestionSplit(unittest.TestCase):
     def test_words_then_one_empty_row_then_a_line_then_the_choices(self):
         frame, text = _rows(LABELS)
-        last = _at(text, "- 나: 조금 바꿈")
+        last = _at(text, "• 나: 조금 바꿈")
         first = _at(text, "1  진행")
         self.assertEqual(first, last + 3, "\n".join(text))
         self.assertEqual(_pane(text, last + 1), "", "one empty row")
         line = _pane(text, last + 2)
         self.assertTrue(line and set(line) == {"─"}, text[last + 2])
         # The line starts where the question's words start; the empty row is empty to its edge.
-        self.assertEqual(text[last + 2].index("─"), text[last].index("-"))
+        self.assertEqual(text[last + 2].index("─"), text[last].index("•"))
         self.assertEqual([_at(text, f"{n}  ") for n in (1, 2, 3)], [first, first + 1, first + 2])
 
     def test_each_number_is_the_questions_rose_and_bold_and_the_line_is_dim(self):
@@ -79,7 +79,7 @@ class FleetQuestionSplit(unittest.TestCase):
 
     def test_a_question_answered_in_words_has_neither(self):
         frame, text = _rows(())
-        last = _at(text, "- 나: 조금 바꿈")
+        last = _at(text, "• 나: 조금 바꿈")
         # The row under its words is the next thing, not an empty row and not a line.
         self.assertIn("answer in its window", text[last + 1], "\n".join(text))
         self.assertNotIn("1  ", "\n".join(text[last:last + 3]))
