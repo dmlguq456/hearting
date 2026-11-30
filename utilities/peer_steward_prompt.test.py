@@ -6898,6 +6898,41 @@ class StartNameDeliveryTest(_TmpRootMixin, unittest.TestCase):
         peer_steward._resume_message_obligation(duty, self.store)
         return self.store.get("message-" + ref)
 
+    def test_name_waits_for_the_started_sid_then_the_same_ref_is_received_on_every_harness(self):
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                self.rows.clear()
+                name, sid = "fresh-" + harness, "sid-" + harness
+                _proc, row = self.start(harness, name, "w1:p" + harness)
+                rc, line, err, ref = self.prompt(name, "first task for " + harness)
+                self.assertEqual(rc, 5)
+                self.assertIn("prompted=unverified reason=target-name-pending ref=", line)
+                self.assertIn("next: confirming the receiving session", err)
+                self.assertNotIn("nothing to resend", err)
+                kept = peer_steward.peer_message._read_pending(ref)
+                self.assertEqual(kept["start_basis"]["pid"], row["pid"])
+                self.assertIsNone(kept.get("bound_to"))
+                # Still no SID: the runner keeps waiting on the same window.
+                self.assertEqual(self.resume(ref)["observation"]["reason"], "target-name-pending")
+                row["sid"] = sid
+                duty = self.resume(ref)
+                bound = peer_steward.peer_message._read_pending(ref)
+                self.assertEqual((bound["bound_to"]["harness"], bound["bound_to"]["session_id"]),
+                                 (harness, sid))
+                self.assertEqual(bound["to"]["harness"], "unknown")
+                recipient = {"harness": harness, "session_id": sid}
+                # The recipient index lists the bound row for its receiver.
+                self.assertIn(ref, [item["ref"] for item in
+                                    peer_steward.peer_message.pending_messages(recipient)])
+                self.assertNotIn(duty["state"], {"complete", "cancelled"})
+                self.assertEqual(peer_steward.peer_message.receive_peer_message(
+                    bound["text"], recipient), 0)
+                settled = self.store.get("message-" + ref)
+                self.assertEqual((settled["state"], settled["result"], settled["delivery"]),
+                                 ("complete", "received", "acknowledged"))
+                self.assertEqual(settled["observation"]["receiver_receipt"]["recipient"]["session_id"], sid)
+        self.assertEqual(self.tag_reads, [])
+
     def test_sid_present_at_send_is_delivered_at_once_and_says_nothing_to_resend(self):
         _proc, row = self.start("claude", "ready", "w1:pR")
         row["sid"] = "sid-ready"
@@ -6916,6 +6951,110 @@ class StartNameDeliveryTest(_TmpRootMixin, unittest.TestCase):
         rc, line, _err, ref = self.prompt("twin", "which one")
         self.assertIn("reason=target-name-ambiguous", line)
         self.assertIsNone(peer_steward.peer_message._read_pending(ref).get("bound_to"))
+
+    def test_reused_pane_never_answers_for_the_ended_window_and_fails_once(self):
+        proc, row = self.start("opencode", "reuse", "w1:pU")
+        rc, line, _err, ref = self.prompt("reuse", "for the first window")
+        self.assertIn("target-name-pending", line)
+        proc.kill(); proc.wait()
+        self.rows.remove(row)
+        # A new process in the same window, not started with this name.
+        other, _ = self.process()
+        self.rows.append({"harness": "opencode", "sid": "sid-new", "pid": other.pid, "binding": None,
+                          "env": {"HERDR_PANE_ID": "w1:pU"}})
+        self.assertEqual(self.prompt("reuse", "another body")[1].split()[1], "reason=target-name-not-found")
+        duty = self.resume(ref)
+        self.assertEqual((duty["state"], duty["observation"]["reason"]),
+                         ("cancelled", "recipient-unconfirmed"))
+        closed = peer_steward.peer_message._read_pending(ref)
+        self.assertEqual(closed["closed_unconfirmed"], "start-ended")
+        self.assertIsNone(closed.get("bound_to"))
+        self.assertTrue(closed["text"])
+        notice = self.store.get("delay-" + ref)
+        self.assertTrue(notice["intent"]["final"])
+        self.assertIn(f"ref {ref} to reuse was not delivered", notice["intent"]["body"])
+        self.assertIsNone(peer_steward.peer_message.bind_unresolved_pending_recipient(
+            ref, {"harness": "opencode", "session_id": "sid-new"}))
+        # The closed original does not settle its final notice; it is still delivered.
+        notice_ref = notice["observation"]["transfer_ref"]
+        self.assertEqual(self.resume(notice_ref)["observation"].get("reason") != "delay-original-settled", True)
+        peer_steward._resume_message_obligation(self.store.get("delay-" + ref), self.store)
+        self.assertNotEqual(self.store.get("delay-" + ref)["observation"].get("reason"),
+                            "delay-original-settled")
+        revision = self.store.get("delay-" + ref)["revision"]
+        peer_steward._resume_message_obligation(self.store.get("message-" + ref), self.store)
+        self.assertEqual(len([d for d in self.store.list() if d["id"].startswith("delay-")]), 1)
+        self.assertGreaterEqual(self.store.get("delay-" + ref)["revision"], revision)
+
+    def test_same_body_retry_keeps_its_ref_only_for_the_same_window_generation(self):
+        proc, row = self.start("claude", "again", "w1:pA")
+        _rc, _line, _err, ref = self.prompt("again", "same body")
+        self.assertEqual(self.prompt("again", "same body")[3], ref)
+        proc.kill(); proc.wait()
+        self.rows.remove(row)
+        _new, new_row = self.start("claude", "again", "w1:pA")
+        new_row["sid"] = "sid-again-2"
+        _rc, line, _err, retry = self.prompt("again", "same body")
+        self.assertNotEqual(retry, ref)
+        self.assertIn("to_harness=claude", line)
+        self.assertIsNone(peer_steward.peer_message._read_pending(ref).get("bound_to"))
+        self.assertEqual(peer_steward.peer_message._read_pending(retry)["to"]["session_id"], "sid-again-2")
+
+    def test_an_old_unresolved_ref_without_a_start_is_not_bound_retroactively(self):
+        peer = peer_steward.peer_message
+        sender = {"harness": "claude", "session_id": "sender-sid", "name": "sender"}
+        _text, ref = peer.prepare_peer_message(
+            "old body", sender, {"harness": "unknown", "session_id": None, "name": "late"},
+            defer=True, receipt="target-name-not-found", original_target="late", server="default")
+        peer_steward._schedule_message_obligation(peer._read_pending(ref), "late")
+        _proc, row = self.start("codex", "late", "w1:pL")
+        row["sid"] = "sid-late"
+        self.assertEqual(self.resume(ref)["observation"]["reason"], "target-name-not-found")
+        self.assertIsNone(peer._read_pending(ref).get("bound_to"))
+        _rc, line, _err, fresh = self.prompt("late", "old body")
+        self.assertNotEqual(fresh, ref)
+        self.assertIsNone(peer._read_pending(ref).get("bound_to"))
+
+    def test_unconfirmed_name_closes_once_at_the_hour_and_unreadable_observation_keeps_watching(self):
+        peer = peer_steward.peer_message
+        _rc, _line, _err, ref = self.prompt("nobody", "lost body")
+        with peer.pending_lock(ref):
+            row = peer._read_pending(ref)
+            peer._save_pending(dict(row, created=time.time() - 2 * 3600))
+        with mock.patch.object(peer_address, "native_sessions", side_effect=OSError("proc")):
+            duty = self.resume(ref)
+        self.assertEqual(duty["state"], "unknown")
+        notice = self.store.get("delay-" + ref)
+        self.assertIn("could not be confirmed (target-observation-unavailable)", notice["intent"]["body"])
+        self.assertNotIn("final", notice["intent"])
+        _rc, _line, _err, other = self.prompt("nobody-else", "second lost body")
+        with peer.pending_lock(other):
+            row = peer._read_pending(other)
+            peer._save_pending(dict(row, created=time.time() - 2 * 3600))
+        duty = self.resume(other)
+        self.assertEqual(duty["state"], "cancelled")
+        self.assertEqual(peer._read_pending(other)["closed_unconfirmed"], "deadline")
+        self.assertIn("was not delivered", self.store.get("delay-" + other)["intent"]["body"])
+        before = len(self.store.list())
+        peer_steward._resume_message_obligation(self.store.get("message-" + other), self.store)
+        self.assertEqual(len(self.store.list()), before)
+
+    def test_a_receipt_just_before_closing_wins_and_a_bind_after_closing_is_refused(self):
+        peer = peer_steward.peer_message
+        _proc, row = self.start("claude", "race", "w1:pC")
+        _rc, _line, _err, ref = self.prompt("race", "racing body")
+        with peer.pending_lock(ref):
+            peer._save_pending(dict(peer._read_pending(ref), created=time.time() - 2 * 3600))
+        pending = peer._read_pending(ref)
+        recipient = {"harness": "claude", "session_id": "sid-race"}
+        basis = pending["start_basis"]
+        self.assertIsNotNone(peer.bind_unresolved_pending_recipient(ref, recipient, start_basis=basis))
+        self.assertEqual(peer.receive_peer_message(peer._read_pending(ref)["text"], recipient), 0)
+        duty = self.store.get("message-" + ref)
+        self.assertFalse(peer_steward._close_unconfirmed(
+            pending, duty, self.store, duty["intent"], "deadline", "target-name-pending"))
+        self.assertEqual(self.store.get("message-" + ref)["state"], "complete")
+        self.assertIsNone(self.store.get("delay-" + ref))
 
 if __name__ == "__main__":
     unittest.main()

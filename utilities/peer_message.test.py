@@ -3254,6 +3254,36 @@ class SealedHandoffCommandTest(_TmpRootMixin, unittest.TestCase):
         self.assertIsNone(peer_message.bind_unresolved_pending_recipient(ref, recipient))
 
 
+    def test_a_late_bound_name_receipt_settles_its_duty_through_the_same_binding(self):
+        # PEER-NAME 1130 (D): the recipient a name request is bound to later is the one
+        # its index, delivery and duty receipt use; the original `unknown` stays as sent.
+        import peer_obligations
+        sender = {"harness": "claude", "session_id": "sender-session", "name": "sender"}
+        original = {"harness": "unknown", "session_id": None, "name": "late peer"}
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                text, ref = peer_message.prepare_peer_message(
+                    "late bound body " + harness, sender, original, defer=True)
+                store = peer_obligations.ObligationStore()
+                duty = store.create("message-" + ref, "message",
+                    {"server": "default", "pane": "", "harness": "", "session_id": ""},
+                    {"ref": ref, "body_digest": peer_message._read_pending(ref)["body_sha256"],
+                     "from": sender, "to": original})
+                recipient = {"harness": harness, "session_id": "late-" + harness}
+                row = peer_message.bind_unresolved_pending_recipient(ref, recipient)
+                self.assertEqual(row["to"], original)
+                self.assertIn(ref, [item["ref"] for item in peer_message.pending_messages(recipient)])
+                self.assertEqual(peer_message.receive_peer_message(text, recipient), 0)
+                settled = store.get(duty["id"])
+                self.assertEqual((settled["state"], settled["result"], settled["delivery"]),
+                                 ("complete", "received", "acknowledged"))
+                self.assertEqual(settled["observation"]["receiver_receipt"]["recipient"]["session_id"],
+                                 "late-" + harness)
+                # Another session presenting the same text is not this request's receiver.
+                other = {"harness": harness, "session_id": "other-" + harness}
+                self.assertNotEqual(peer_message.pending_delivery_recipient(
+                    peer_message._read_pending(ref) or row)["session_id"], other["session_id"])
+
     def test_unresolved_retry_binds_and_reuses_the_original_ref_even_after_submission(self):
         sender = {"harness": "claude", "session_id": "old"}
         original = {"harness": "unknown", "session_id": None, "name": "recovering peer"}

@@ -164,8 +164,11 @@ def _peer_status_rows(sid, harness):
                 "steer": False,
                 # No exact receiver yet: the name is resolved again, not just carried.
                 "resolving": (peer_message.pending_delivery_recipient(row) is None
-                              and peer_message._unresolved_target(row.get("to"))),
+                              and peer_message._unresolved_target(row.get("to"))
+                              and not row.get("closed_unconfirmed")),
             }
+            if row.get("closed_unconfirmed"):
+                entry["receipt"] = "not-delivered:recipient-unconfirmed"
             if recipient.get("harness") == "codex" and recipient.get("session_id"):
                 entry["steer"] = bool(peer_message._codex_steer_eligible(row))
                 queued, turn, reason = observe(recipient["session_id"])

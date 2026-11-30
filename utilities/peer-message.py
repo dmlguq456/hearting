@@ -1635,8 +1635,22 @@ def _first_input_process_is_current(proof, session_id):
         return False
 
 
-def bind_unresolved_pending_recipient(ref, recipient):
-    """The normal resolver fixes an unsent address once; immutable original stays intact."""
+def _start_basis_allows(row, start_basis, start_only):
+    """Whether a resolution may fix this unsent unresolved row (one window generation).
+
+    A row sent to a started window keeps that window's generation (``start_basis``):
+    only the same process answers for it. A row without one (sent before its window
+    was started, or before start names were kept) is never bound by a start name alone."""
+    kept = row.get("start_basis") if isinstance(row, dict) else None
+    if kept is not None:
+        return start_basis is not None and kept == start_basis
+    return not start_only
+
+
+def bind_unresolved_pending_recipient(ref, recipient, *, start_basis=None, start_only=False):
+    """The normal resolver fixes an unsent address once; immutable original stays intact.
+
+    The binding, delivery, recipient index and duty ACK all read this one ``bound_to``."""
     if not _valid_transfer_endpoint(recipient):
         return None
     with pending_lock(ref):
@@ -1648,6 +1662,8 @@ def bind_unresolved_pending_recipient(ref, recipient):
         bound = row.get("bound_to")
         if bound is not None:
             return row if _same_transfer_session(bound, recipient) else None
+        if row.get("closed_unconfirmed") or not _start_basis_allows(row, start_basis, start_only):
+            return None
         row = dict(row, schema_version=2, bound_to=dict(recipient), state="pending")
         _save_pending(row)
         return row
@@ -2798,8 +2814,13 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                          with_trailer=True, reference_evidence=None, first_input_process=None,
                          producer_binding=None, handoff=None, original_target=None, server=None,
                          prepared=None, namespace=None, request=None, display_line=None,
-                         private_body=False):
+                         private_body=False, start_basis=None, start_only=False):
     """A retry reuses a pending intent; ordinary sends need no preparation lock.
+
+    ``start_basis`` is the started window generation (``session_registry.start_basis``)
+    a name resolved to, or is getting its session id on; ``start_only`` says only that
+    start name, not a registry name, found it. An unsent unresolved row is this call's
+    retry only for the same generation (``_start_basis_allows``).
 
     A display form (see the block above ``_transfer_path``) is sealed only for a recipient
     session that has shown its code reads it: a peer message always, a runtime message when
@@ -2925,6 +2946,12 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
         for row in _pending_rows(strict=True):
             if same_intent(row):
                 if _unresolved_target(row.get("to")) and not row.get("bound_to"):
+                    if row.get("closed_unconfirmed"):
+                        continue  # Closed undelivered (sender told); a new send is a new ref.
+                    if not _start_basis_allows(
+                            row, start_basis,
+                            start_only or (start_basis is not None and _unresolved_target(recipient))):
+                        continue  # Another window generation: never this request's retry.
                     # Reuse still-unresolved or submitted intents without acquiring
                     # a send/binding claim. Only a known unsent exact recovery binds.
                     if (_valid_transfer_endpoint(recipient)
@@ -2932,7 +2959,8 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                             and not row.get("rpc_claim") and not row.get("actual_message_id")
                             and row.get("receipt") != "target-identity-changed"
                             and "ambiguous" not in row.get("receipt", "")):
-                        row = bind_unresolved_pending_recipient(row["ref"], recipient)
+                        row = bind_unresolved_pending_recipient(
+                            row["ref"], recipient, start_basis=start_basis, start_only=start_only)
                         if row is None:
                             raise ValueError("peer-pending-binding-changed")
                 bound = row.get("bound_to") or row["to"]
@@ -3015,6 +3043,8 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
             pending["server"] = server
         if original_target is not None:
             pending["original_target"] = original_target
+        if start_basis is not None and _unresolved_target(recipient):
+            pending["start_basis"] = dict(start_basis)
         if address_namespace is not None:
             pending["namespace"] = address_namespace
         if handoff is not None:
@@ -4344,6 +4374,11 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                     return "inflight"
             watch_refs = [item for item in current.get("refs") or ()
                           if isinstance(item, str) and item.startswith("peer-watch:")]
+            if evidence.get("kind") == "recipient-unconfirmed":
+                return _close_unconfirmed_locked(current, duty_id=duty_id,
+                                                 expected_revision=expected_revision,
+                                                 identity=identity, evidence=evidence,
+                                                 watched=bool(watch_refs))
             recipient_binding = pending_delivery_binding(current, include_acked=True)
             if (recipient_binding is None and not watch_refs
                     and _valid_pane_bound_endpoint(current.get("to") or {})):
@@ -4414,6 +4449,45 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
             return "changed"
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         return "unknown"
+
+
+def _close_unconfirmed_locked(current, *, duty_id, expected_revision, identity, evidence, watched):
+    """Close an unsent name request whose receiver was never confirmed (row lock held).
+
+    Decided under the same lock the binding takes (``bind_unresolved_pending_recipient``):
+    a row bound, claimed or submitted meanwhile is ``changed`` and its delivery goes on.
+    The row and its text stay; ``closed_unconfirmed`` keeps any later bind or retry off it."""
+    if (watched or not _unresolved_target(current.get("to")) or current.get("bound_to")
+            or current.get("state") not in {"pending", "unverified"}
+            or current.get("rpc_claim") or current.get("actual_message_id")):
+        return "changed"
+    reason = evidence.get("reason")
+    if reason == "start-ended":
+        kept = current.get("start_basis")
+        if kept is None or evidence.get("start_basis") != kept:
+            return "changed"
+        try:
+            import peer_address
+            if peer_address._start_registry().start_alive(kept) != "ended":
+                return "unknown"
+        except Exception:
+            return "unknown"
+    elif reason == "deadline":
+        deadline = evidence.get("deadline_s")
+        if (type(deadline) not in (int, float) or deadline <= 0
+                or time.time() - float(current.get("created") or time.time()) < deadline):
+            return "changed"
+    else:
+        return "unknown"
+    from peer_obligations import ObligationStore
+    result = ObligationStore().cancel_message_delivery(
+        duty_id, expected_revision=expected_revision, ref=current["ref"],
+        body_digest=current.get("body_sha256"), identity=identity,
+        message=current, evidence=evidence)
+    if not result or result.get("state") != "cancelled":
+        return "changed"
+    _save_pending(dict(current, closed_unconfirmed=reason))
+    return "cancelled"
 
 
 def _ordinary_receiver_guidance():

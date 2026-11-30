@@ -3550,9 +3550,19 @@ gets a named refusal and a retained pending row; nothing is guessed.
 
 A started window whose session id does not exist yet (Codex and OpenCode create it at
 the first input; Claude within a second of starting) answers its name as
-`target-name-pending`, not as a Fleet number. The sender is told "nothing to resend"
-only once the message has an exact receiver; before that it is told the receiving
-session is being confirmed.
+`target-name-pending`, not as a Fleet number. The message keeps that window
+generation, and the existing message runner resolves it again with the same lookup:
+only that process can bind it, once, under the row lock, and the binding is the one
+recipient its delivery, recipient index and duty receipt use. A same-body resend keeps
+the ref only for the same generation. A pending row without a kept start (sent before
+its window was started) stays on registry names; a later start does not bind it. The sender is told
+"nothing to resend" only once the message has an exact receiver; before that it is
+told the receiving session is being confirmed. If the kept window ends, or the name
+is still unconfirmed at the existing one-hour point with nothing submitted, the
+attempt is closed (its text kept) and the sender receives one notice with the same
+ref that it was not delivered; this final notice is delivered after the duty closed.
+An unreadable observation at that point is reported as unconfirmed and the original
+window keeps being observed.
 
 | Runtime | Transport and acceptance | Exact native receipt | Wake and limits |
 |---|---|---|---|
