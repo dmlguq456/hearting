@@ -8526,7 +8526,7 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             defer=True, refs=args.ref, receipt="native-pending", with_trailer=not args.no_trailer,
             reference_evidence=reference_evidence,
             producer_binding=producer_binding, handoff=handoff,
-            original_target=args.target, server=peer_address.caller_endpoint(server=_HERDR_SESSION)["server"],
+            original_target=args.target, server=_HERDR_SESSION or "default",
             prepared=prepared,
             namespace=_PEER_NAMESPACE, request=request, display_line=display_line,
             private_body=private_body)
@@ -8633,7 +8633,7 @@ def _prompt_unresolved(args, body, reason, *, from_identity, from_name, from_har
             {"harness": "unknown", "session_id": None, "name": args.target},
             defer=True, refs=args.ref, receipt=reason, with_trailer=not args.no_trailer,
             producer_binding=producer_binding, handoff=handoff,
-            original_target=args.target, server=peer_address.caller_endpoint(server=_HERDR_SESSION)["server"],
+            original_target=args.target, server=_HERDR_SESSION or "default",
             prepared=prepared,
             namespace=_PEER_NAMESPACE, private_body=private_body)
         if on_prepared is not None:
