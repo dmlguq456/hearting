@@ -1206,7 +1206,8 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
     selected_recipe = (compose_subgraph_recipe(registry, base, graph_spec, find_input,
                                                 preserve_base_dependencies=execution_scope == "report",
                                                 extra_stages=extra_stages, group_intensity=requested,
-                                                complete_group_consumers=True)
+                                                complete_group_consumers=True,
+                                                capability_mode=capability_mode)
                        if graph_spec is not None else base)
     if selection_only:
         if shape == "direct":

@@ -133,7 +133,10 @@
   "autopilot-design": {
    "group": "entry",
    "family": "design",
-   "modes": [],
+   "modes": [
+    "default",
+    "media"
+   ],
    "summary": "Visual-design pipeline coordinating references→tokens→components→review→handoff.",
    "invocation": {
     "class": "entry-router",

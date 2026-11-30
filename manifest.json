@@ -3,9 +3,9 @@
   "canonical_manifest": "harness-manifest.json",
   "topology_registry": {
     "source": "capabilities/topologies.json",
-    "digest": "sha256:c1e060339862c0ae7d1cc9b524e2f1e836cd054d1b0e0b063993083007821549",
+    "digest": "sha256:8ced4f3eef5e0dd6affc7beda30984216070fa41deb76e0728cc815960157713",
     "capabilities": 14,
-    "recipes": 30
+    "recipes": 31
   },
   "manifest_version": "2.0.0",
   "skills": [
@@ -85,7 +85,10 @@
       "name": "autopilot-design",
       "group": "entry",
       "fam": "design",
-      "modes": [],
+      "modes": [
+        "default",
+        "media"
+      ],
       "blurb": "Visual-design pipeline coordinating references→tokens→components→review→handoff.",
       "invocation_class": "entry-router",
       "use_when": "Use when a visual product surface needs references, design tokens, components or mockups, review, and development handoff. Owns design; default preset.",

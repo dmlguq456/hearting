@@ -328,7 +328,8 @@ def _kept_dependencies(order, declared, kept):
 
 
 def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, *, preserve_base_dependencies=False,
-                            extra_stages=None, group_intensity=None, complete_group_consumers=False):
+                            extra_stages=None, group_intensity=None, complete_group_consumers=False,
+                            capability_mode=None):
     """Cut the caller's stage subgraph out of the capability's own recipe.
 
     The nodes keep their unit, kind, gate, write scope, profile and permissions;
@@ -350,10 +351,13 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
     if complete_group_consumers and group_intensity is not None and ORDER[group_intensity] >= ORDER["strong"]:
         return _complete_compose_group_consumers(registry, base_recipe, graph_spec, find_input,
             preserve_base_dependencies=preserve_base_dependencies,
-            extra_stages=extra_stages, group_intensity=group_intensity)
+            extra_stages=extra_stages, group_intensity=group_intensity, capability_mode=capability_mode)
     host = base_recipe["capability"]
     base_nodes = {node["id"]: node for node in base_recipe["standard_plus"]["nodes"]}
-    optional = dict(TOPO.recipe_optional_parts(registry, base_recipe))
+    # An optional part is offered only in the modes it names (a recipe shared by two modes, such as
+    # design's `default` and `media`, offers `render` to `media` alone); no mode means no filter.
+    optional = {stage: row for stage, row in TOPO.recipe_optional_parts(registry, base_recipe)
+                if capability_mode is None or capability_mode in row["optional"]["modes"]}
     # `view` is what a key may resolve to locally; `order` carries the
     # precedence edges used only by the caller-order check (sealed `depends_on`
     # is always rewritten in the caller's order below).

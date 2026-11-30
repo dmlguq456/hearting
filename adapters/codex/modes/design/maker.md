@@ -49,7 +49,7 @@ tools:
   - roles/units/design/_design-rules.md
   - "<agent-home>/scaffolds/ (deck_stage, tweaks_panel, device_frames, design_canvas, image_slot)"
   - "adapter image-generation surface (raster illustrations, logos, thumbnails)"
-branches: [visual-loop, figure-layout-guide]
+branches: [visual-loop, figure-layout-guide, media]
 aliases: {}
 ---
 
@@ -99,6 +99,26 @@ blocks; those belong to the implementation role.
    hierarchy, color-role confusion, clipping.
 8. Request critic review for quality and independent verifier review for breakage
    before handoff — as sibling review nodes, never self-review.
+
+### Branch: media
+
+Only when the capability mode is `media` (video, audio, or an image set). The same
+tokens/components work holds, read for a screen that moves:
+
+- **build**: palette, type, caption style and banner size as the screen spec; scene
+  frames, the lower caption bar and per-scene still mockups as the storyboard (`콘티`).
+- **render** (a separate stage; run it only when the route has it): use the project's own
+  render command from the working folder. If the tool is absent, say so and stop.
+  Before running the command, identify all outputs, caches and side files it can write,
+  including files in reused directories. Use `realpath` to resolve the project root and
+  every destination, following symlinks and resolving existing parents of new paths. In a
+  Git project, check both configured and resolved project-relative paths with
+  `git ls-files -- <path>`. Stop and report any destination outside the project or tracked
+  by Git, or any destination you cannot determine.
+  Use the project's existing output directory (`out/` or `build/`) and reuse its cache in place.
+  Write `designs/03_components/render/render-notes.md`: the output path, the scene
+  timetable (start and end second of each scene), the audio length, and the command run.
+  Never claim a result you did not produce or see.
 
 ### Environment contract
 

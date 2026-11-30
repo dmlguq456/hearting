@@ -290,6 +290,7 @@ class QuestionAnswerLine(unittest.TestCase):
                 self.assert_pointer(signal, window, ref, body, secret=secret.split("\n")[0])
 
     def test_a_payload_that_cannot_be_written_sends_nothing_then_the_pointer(self):
+        import dispatch_pending_delivery as pending
         import peer_steward_base
         failing = mock.patch.object(peer_steward_base.peer_message, "_write_body_payload",
                                     side_effect=OSError("fixture: payload directory unavailable"))
@@ -300,10 +301,17 @@ class QuestionAnswerLine(unittest.TestCase):
         self.f.hold_projection_lock()
         signal, envelope = self.f.ask("claude", "payload-fails", text="질문", secret=True)
         self.f.submit(envelope, "SECRET-SENTINEL-VALUE")
-        with failing:
+        with failing as write_payload:
             calls, ref, _row = self.f.courier(signal)
+        write_payload.assert_called_once()
         self.assertEqual(calls, [])       # nothing reaches the window in full
-        calls, ref, _row = self.f.courier(signal)
+        delivery = self.f.record(signal)
+        self.assertEqual(delivery["state"], "pending")
+        path = pending.record_path(self.f.root, signal["session_id"], delivery["delivery_id"])
+        retry = json.loads(pending.courier_retry_path(path).read_text(encoding="utf-8"))["retry"]
+        # Exercise the second pass when the released claim's retry is due.
+        with mock.patch.object(pending.time, "time_ns", return_value=retry["next_attempt_at_ns"]):
+            calls, ref, _row = self.f.courier(signal)
         self.assertEqual(len(calls), 1)
         self.assert_pointer(signal, calls[0], ref, self.f.bodies[-1])
 

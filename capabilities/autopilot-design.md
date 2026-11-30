@@ -9,7 +9,7 @@ This is the portable capability contract for `autopilot-design`. It defines runt
 |---|---|
 | Identifier | `autopilot-design` |
 | Group | `entry` |
-| Supported modes | `none` |
+| Supported modes | `default, media` |
 | Portable meaning | Visual-design pipeline coordinating references→tokens→components→review→handoff. |
 | Argument shape | `<design task or app path> [--scope ui\|webapp\|slide\|icon\|diagram\|mixed] [--artifact standalone\|project] [--from <phase>] [--intensity direct\|quick\|standard\|strong\|thorough\|adversarial]` |
 | Execution topology | `staged`; registry `capabilities/topologies.json` |
@@ -74,6 +74,13 @@ decision. Leave the `handoff` stage out of such a route
 accepts); the development handoff is packaged after the choice. A route that is
 meant to hand over straight away keeps `handoff`. Neither form adds a gate or a
 required input.
+
+The `media` mode (video, audio, image sets: `--capability-mode media --shape team
+--graph build,render,visual-verify,critic-review`) ends the same way: the opening
+session shows the final file and the review verdicts, then asks the one registered
+question (`core/WORKFLOW.md` "Screen first": as-is / segment to fix / hold). A fix answer
+reopens the same campaign and folder from `render`. `render` is an optional stage that
+only this mode offers; it renders into the project's own `out/` or `build/` in place.
 
 ## Artifact Ownership
 

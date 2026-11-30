@@ -299,7 +299,7 @@ def classify_scope(value: str) -> str:
         return "source"
     if value.startswith("tests/"):
         return "source"
-    if value == "target-artifact":
+    if value in ("target-artifact", "render-output"):
         return "target"
     return "artifact"
 
