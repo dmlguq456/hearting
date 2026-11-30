@@ -537,7 +537,7 @@ def _describe(record, view, outcome, owner=None):
     for item in verification["worker_records"]:
         if item.get("path"):
             links.append({"label": item["kind"], "path": item["path"]})
-    for node in (view or {}).get("nodes", ()):
+    for node in view.get("nodes", ()) if isinstance(view, dict) else ():
         dialogue = node.get("review_dialogue") if isinstance(node, dict) else None
         if isinstance(dialogue, dict) and isinstance(dialogue.get("report"), str):
             links.append({"label": "review dialogue", "path": _text(dialogue["report"], 400)})

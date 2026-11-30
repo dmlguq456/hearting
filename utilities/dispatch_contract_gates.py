@@ -1613,7 +1613,7 @@ def reopened_output_path(route, node, jobs, output_dir) -> str | None:
     A node run again because its result became historical (`completion_superseded`), or run on a
     continuation of a route that completed it, whose sealed output is one exact file that still holds
     an earlier result of that node, gets the output's next revision path (`<stem>.r<N><suffix>`, N one
-    past the node's highest completion sequence along the route's verified lineage). The path is
+    past the node's highest recorded revision along the route's verified lineage). The path is
     derived from the node's own sealed output, so it is inside the approved scope (`artifact_context`),
     and the earlier result stays readable. Any other node, or a current result, gets None.
     """
@@ -1651,9 +1651,38 @@ def reopened_output_path(route, node, jobs, output_dir) -> str | None:
                 highest = max(highest, int(middle))
                 evidence = json.loads(path.read_text(encoding="utf-8")).get("evidence") or {}
                 recorded.add(Path(str(evidence.get("path") or "")).resolve(strict=False))
+        blocking_reports = set()
+        if route.get("capability") == "autopilot-code" and jobs:
+            from review_source_subject import is_implementation_review
+            if is_implementation_review(route, node):
+                # A blocking judgment records its report on the settled
+                # attempt. It has no successful completion marker.
+                generations = {item["route_id"]: item["route_hash"] for item in lineage}
+                try:
+                    lines = Path(jobs).read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    lines = []
+                for fields, meta in module.review_round_records(lines, generations, node_id, jobs=jobs):
+                    encoded = meta.get("review_artifact_b64")
+                    if (encoded and meta.get("review_artifact_sha256")
+                            and generations.get(meta.get("route_id")) == meta.get("route_hash")
+                            and committed_outcome(fields[1], meta) == "review-blocked"):
+                        try:
+                            report = Path(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode())
+                        except ValueError:
+                            continue
+                        if report.is_absolute() and report.parent == held.parent:
+                            blocking_reports.add(report)
+                recorded.update(blocking_reports)
         if held.resolve(strict=False) not in recorded:
             return None
         sequence = max(module._next_marker_sequence(own, node_id), highest + 1)
+        if blocking_reports:
+            sequence = max(sequence, 2)
+            pattern = re.compile(re.escape(held.stem) + r"\.r([1-9][0-9]*)" + re.escape(held.suffix))
+            for report in recorded:
+                if report.parent == held.parent and (version := pattern.fullmatch(report.name)):
+                    sequence = max(sequence, int(version[1]) + 1)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, DispatchContractError):
         return None
     from artifact_context import revision_output

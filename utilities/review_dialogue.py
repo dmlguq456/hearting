@@ -350,42 +350,38 @@ def _reply(route, args, path, report, role, party, verify, stop_reason):
         start = _start(child, child_path, args.jobs, leg["id"], meta["harness"], run,
                        reply_turn=Turn(aid, party.attempt_id, 2, brief, ""))
         if start.get("interrupted"):
-            _stop(args.jobs, aid, args.parent_attempt_id)
             raise Unavailable(stop_reason() or "cancelled")
     elif any(reservation.get(key) != value for key, value in expected.items()):
         raise Unavailable("dialogue-party-changed")
 
     aid = reservation["attempt"]
     try:
-        try:
-            row = exact_attempt_row(args.jobs, aid)
-        except JoinContractError:
-            failure = _launch_failure_reason(start) if start else "-"
-            raise Unavailable(failure if failure != "-" else f"{role}-reply-did-not-register") from None
-        if not _validate_reply_row(row, reservation):
-            raise Unavailable("dialogue-reply-party-mismatch")
-        receipt = join_selected_attempts(jobs=args.jobs, expected_attempts={aid}, timeout=remaining(),
-                                         stop_when=stop_reason)
-        if receipt["state"] != "ready":
-            raise Unavailable(receipt.get("stop_reason") or "deadline")
         row = exact_attempt_row(args.jobs, aid)
-        if (not _validate_reply_row(row, reservation)
-                or committed_outcome(row.status, row.metadata) != "succeeded"
-                or attempt_process_quiescence(row.metadata, terminal_receipt=True).state != "quiescent"):
-            raise Unavailable("cancelled" if row.status in {"killed", "cancelled"} else f"{role}-no-answer")
-        artifact, _ = route_completion_evidence(row.metadata, worktree=route["cwd"])
-        if not artifact:
-            raise Unavailable(f"{role}-answer-missing")
-        raw = review_dialogue_report_bytes(Path(artifact))
-        if remaining() <= 0:
-            raise Unavailable("deadline")
-        verify()
-        text = _text(raw.decode(), 6000)
-        return {"origin": party.attempt_id, "attempt": aid, "session": row.metadata.get("session"),
-                "report": artifact, "sha256": _sha(raw), "text": text,
-                "status": "partial" if "Status: partial" in text else "answered", "at": time.time()}
-    finally:
-        _stop(args.jobs, aid, args.parent_attempt_id)
+    except JoinContractError:
+        failure = _launch_failure_reason(start) if start else "-"
+        raise Unavailable(failure if failure != "-" else f"{role}-reply-did-not-register") from None
+    if not _validate_reply_row(row, reservation):
+        raise Unavailable("dialogue-reply-party-mismatch")
+    receipt = join_selected_attempts(jobs=args.jobs, expected_attempts={aid}, timeout=remaining(),
+                                     stop_when=stop_reason)
+    if receipt["state"] != "ready":
+        raise Unavailable(receipt.get("stop_reason") or "deadline")
+    row = exact_attempt_row(args.jobs, aid)
+    if (not _validate_reply_row(row, reservation)
+            or committed_outcome(row.status, row.metadata) != "succeeded"
+            or attempt_process_quiescence(row.metadata, terminal_receipt=True).state != "quiescent"):
+        raise Unavailable("cancelled" if row.status in {"killed", "cancelled"} else f"{role}-no-answer")
+    artifact, _ = route_completion_evidence(row.metadata, worktree=route["cwd"])
+    if not artifact:
+        raise Unavailable(f"{role}-answer-missing")
+    raw = review_dialogue_report_bytes(Path(artifact))
+    if remaining() <= 0:
+        raise Unavailable("deadline")
+    verify()
+    text = _text(raw.decode(), 6000)
+    return {"origin": party.attempt_id, "attempt": aid, "session": row.metadata.get("session"),
+            "report": artifact, "sha256": _sha(raw), "text": text,
+            "status": "partial" if "Status: partial" in text else "answered", "at": time.time()}
 
 
 def reply_prompt(report, role, original_role=None):
@@ -424,10 +420,13 @@ def run(args, route, node):
     path = _path(output, anchor(node))
     artifact_producer.require_cycle_output(root, path, route_id=route["route_id"], cycle_id=cycle_id)
     request = _read(args.review_dialogue)
+    request_sha = _sha(json.dumps(request, sort_keys=True, ensure_ascii=False).encode())
     with _lock(path):
         report = _read(path) if path.exists() else None
         if report and report["state"] != "running":
             return {"state": report["state"], "reason": report["reason"], "report": str(path)}
+        if report and report.get("request_sha256") != request_sha:
+            raise Unavailable("another-dialogue-was-already-reserved")
         began = time.time()
         try:
             proof = _collect(route, node, jobs, request, owner, report)
@@ -451,7 +450,7 @@ def run(args, route, node):
             budget = args.foreground_timeout
             seconds = min(SECONDS, budget) if math.isfinite(budget) and budget > 0 else SECONDS
             report = {**identity, **data, "opened_at": began, "deadline": began + seconds,
-                      "state": "running", "turns": {}, "answers": {}}
+                      "state": "running", "request_sha256": request_sha, "turns": {}, "answers": {}}
             if proof["direct"] is not None:
                 report["answers"]["maker"] = {"origin": owner.attempt_id, "status": "answered",
                                                "at": began, **proof["direct"]}
@@ -461,7 +460,7 @@ def run(args, route, node):
             try:
                 if route_parent_close.intent(route, jobs) or route_parent_close.row_requested(owner.metadata, jobs):
                     return "cancelled"
-                if correction_after(jobs, args.parent_attempt_id, began):
+                if correction_after(jobs, args.parent_attempt_id, report["opened_at"]):
                     return "owner-correction-received"
             except (OSError, ValueError, KeyError, RuntimeError):
                 return "owner-state-unavailable"
@@ -487,7 +486,7 @@ def run(args, route, node):
                 _save(path, report)
             partial = any(item["status"] == "partial" for item in report["answers"].values())
             report.update(state="partial" if partial else "answered", reason="partial-reply" if partial else "both-replied")
-        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        except Exception as exc:  # Finalize advisory results on any failure, including launch refusal.
             reason = str(exc)[:160]
             report.update(state="partial" if report["answers"] else "interrupted", reason=reason)
         finally:
@@ -534,7 +533,7 @@ def correction_reports(route, producer, rows):
         return [str(path) for group, (path, report) in reports(route, blocked).items()
                 if report.get("answers") and report.get("state") in {"answered", "partial"}
                 and {ref["attempt"] for ref in report["reviews"]} <= blocked[group]]
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, artifact_producer.ProducerError):
         return []
 
 

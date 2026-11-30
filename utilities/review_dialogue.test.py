@@ -52,6 +52,12 @@ if '--help' in sys.argv:""")
         body = body.replace("with trace.open('a') as handle:", """prompt=sys.stdin.read()
 with trace.open('a') as handle:""")
         body = body.replace("'node':node}", "'node':node,'prompt':prompt}")
+        body = body.replace("out.parent.mkdir(parents=True,exist_ok=True)", """
+import re
+reopened=re.search(r"Write this run's result to (.+?) instead, beside it", prompt)
+if reopened and node['kind']=='review-worker':
+    out=pathlib.Path(reopened.group(1))
+out.parent.mkdir(parents=True,exist_ok=True)""")
         body = body.replace("out.write_text(f'Fixture independent review: {verdict}.\\n')", f"""
 if node['id']=='execute':
     import subprocess
@@ -146,7 +152,13 @@ else:
         (self.repo / "x").write_text("replay now has one result\n")
         closure = self.launch()
         self.assertEqual(closure["newly_started"], 2, closure)
-        self.settle(closure)
+        command = [sys.executable, str(ROOT / "utilities/dispatch_completion_join.py"), "--jobs", str(self.jobs),
+                   "--parent-attempt-id", self.owner, "--timeout", "30", "--interval", "0.1", "--recover-receiptless"]
+        for leg in closure["legs"]:
+            command += ["--attempt-id", leg["attempt_id"]]
+        self.run_cmd(command)
+        self.assertEqual(original_report.read_bytes(), report_bytes)
+        self.assertNotEqual(self.marker("impl-review")["evidence"]["path"], str(original_report))
         self.assertEqual(self.marker("impl-review")["review_independence"], "independent")
         self.assertEqual(self.marker("impl-review")["round_census"]["verdict_rounds"], 1)
         revised = [json.loads(line) for line in self.trace.read_text().splitlines()]
