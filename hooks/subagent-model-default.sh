@@ -6,8 +6,9 @@
 # without `--redirect` (the registration of a session opened before it), the
 # native call runs as below: give native Claude subagent spawns the config-declared
 # default model tier instead of silently inheriting the interactive session
-# model (core/ADAPTATION.md §3). Injection re-emits the FULL tool_input with a
-# `model` field added. Explicit eligible pins remain untouched; inherited/fork
+# model (core/ADAPTATION.md §3). The fallback model applies to unnamed calls.
+# Injection re-emits the FULL tool_input with a `model` field added. An explicit
+# eligible model or an eligible pin for a named agent takes precedence. Inherited/fork
 # selection and config-declared main-session-only models are denied because a
 # native worker must never inherit an interactive-only main model. Tier
 # resolution selects the complete user model config when valid and the complete

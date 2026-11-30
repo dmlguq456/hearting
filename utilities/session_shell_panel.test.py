@@ -1256,7 +1256,7 @@ for(const rows of [60,22]){
     // (11-30: the row ends in its CTX, as the owners' and workers' do. At 50 cells the doers' five-cell gauge comes in: it gives way to the
     // bare number before any word does, so the comparison covers the step from 49 to 50 too (review of #2028). The one word a wider row may
     // lack is the percent, and then only where it shows the model in its place: the model outlasts the percent, as in the one-row form.)
-    if(wider)for(const w of got)assert(wider.includes(w)||/%$/.test(w)&&wider.includes('Opus'),'width '+width+'x'+rows+' shows `'+w+'` that '+(width+1)+' lacks: '+JSON.stringify(got)+' / '+JSON.stringify(wider));
+    if(wider)for(const w of got)assert(wider.includes(w)||/%$/.test(w)&&wider.includes('Opus')&&!got.includes('Opus'),'width '+width+'x'+rows+' shows `'+w+'` that '+(width+1)+' lacks: '+JSON.stringify(got)+' / '+JSON.stringify(wider));
     wider=got;
   }
 }

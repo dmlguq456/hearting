@@ -2564,6 +2564,27 @@ class DispatchBatchTest(unittest.TestCase):
                 route, route["nodes"], allow_degraded=False, jobs=self.jobs
             )
 
+    def test_mixed_light_leg_uses_the_light_window_and_shares(self):
+        route = self._depth_affinity_route("balanced", same_band=True, affinity=False)
+        route["dispatch_allocation"].update(
+            split_light_history=True, harness_weights={"codex": 0.5, "opencode": 0.2},
+        )
+        normal, light = route["nodes"][:2]
+        normal["model_profile"], light["model_profile"] = "balanced", "light"
+        history = [("", "opencode")] * 30 + [("light", "claude"), ("light", "codex")]
+        self.jobs.write_text("".join(
+            f"t\tdone\t/r\t/w\tx{i}\tattempt_schema_version=2,registered_worker=1,"
+            f"attempt_id=att-{i:012d},model_profile={profile},harness={harness}\n"
+            for i, (profile, harness) in enumerate(history)
+        ), encoding="utf-8")
+        rows, _, diagnostics = self._assign(route, dict.fromkeys(("claude", "codex", "opencode"), 90))
+        picked = {node["id"]: adapter for node, adapter, *_ in rows}
+        self.assertEqual(picked, {normal["id"]: "claude", light["id"]: "opencode"})
+        selection = diagnostics["allocation_by_node"]
+        self.assertEqual(selection[normal["id"]]["counts"], {"claude": 0, "codex": 0, "opencode": 30})
+        self.assertEqual(selection[light["id"]]["counts"], {"claude": 1, "codex": 1, "opencode": 0})
+        self.assertNotIn("harness_weights", selection[light["id"]]["policy"])
+
     def test_depth_affinity_allows_same_harness_but_never_beats_usage_gate(self):
         # A healthy preferred family may host both independent personas.
         # Once it crosses the usage gate, neither leg may be placed there.

@@ -12,6 +12,7 @@ no window, process or model is used.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+from collections import Counter
 import json
 import subprocess
 import time
@@ -165,6 +166,103 @@ class AnswerRowWithoutObservationTest(unittest.TestCase):
         sent = shell._block_answer(binding, request)
         self.assertTrue(sent["ok"], sent)
         self.assertEqual(sent["state"], "submitted")
+
+    def test_a_panel_reads_each_question_file_once_and_shares_request_lineage(self):
+        import dispatch_seat_handover as handover
+        import peer_obligations
+        import peer_request
+        import session_tidy
+
+        other, _ = self.f.ask(sid=SID, text="a second question", choices=CHOICES)
+        self.assertTrue(waits._refresh_cache())
+        mine = {"harness": "claude", "session_id": SID}
+        theirs = {"harness": "codex", "session_id": "fixture-recipient"}
+        request_ids = []
+        for n in range(2):
+            request_id = peer_request.reserve(mine, theirs, title=f"Fixture request {n}")
+            peer_request.commit_open(request_id, str(n) * 32)
+            request_ids.append(request_id)
+
+        question_file = waits._questions_path("claude", SID)
+        target_files = {waits._cache_path(), question_file}
+        opened = Counter()
+        real_open = Path.open
+
+        def count_open(path, *args, **kwargs):
+            if path in target_files:
+                opened[path] += 1
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", count_open), \
+             mock.patch.object(handover, "_readable_lineage_signature",
+                               wraps=handover._readable_lineage_signature) as lineage, \
+             mock.patch.object(peer_obligations, "ObligationStore", wraps=peer_obligations.ObligationStore) as store, \
+             mock.patch.object(peer_obligations, "peer_state_root", side_effect=AssertionError("reloaded peer module")):
+            projected = self.project()
+            self.assertEqual(set(row["id"] for row in projected["questions"]), {self.signal["id"], other["id"]})
+            self.assertEqual(set(row["id"] for row in projected["panel"]["requests"]), set(request_ids))
+            self.assertEqual(opened, Counter({path: 1 for path in target_files}))
+            lineage.assert_called_once_with(session_tidy.state_root() / "sessions")
+            store.assert_called_once_with(self.f.root)
+
+        # An unreadable new generation cannot retain a question's old ownership.
+        ledgers = session_tidy.state_root() / "sessions"
+        ledgers.mkdir(parents=True, exist_ok=True)
+        broken = ledgers / "fixture.jsonl"
+        broken.mkdir()
+        self.assertEqual(self.project()["questions"], [])
+        broken.rmdir()
+        self.assertEqual(len(self.project()["questions"]), 2)
+        broken.write_text(json.dumps({"event": "succession", "source": "tidy-clear",
+                                      "harness": "claude", "from": SID, "sid": "fixture-successor",
+                                      "ts": time.time()}) + "\n")
+        broken.chmod(0o600)
+        successor = self.project()
+        self.assertEqual(successor["questions"], [])
+        self.assertEqual(successor["panel"]["requests"], [])
+
+    def test_next_panel_reads_new_answers_and_recovers_missing_or_partial_files(self):
+        first = self.project()["questions"]
+        self.assert_answerable_with_choices(first)
+        ref = {"id": self.signal["id"], "harness": "claude", "session_id": SID}
+        sent = self.f.submit(waits.read_selected_request(ref), text=CHOICES[1])
+        self.assertEqual(sent["state"], "submitted", sent)
+        receipt = self.project()["questions"][0]
+        self.assertEqual((receipt["answerable"], receipt["request_state"], receipt["sent"]),
+                         (False, "submitted", [CHOICES[1]]))
+
+        projection = waits._cache_path()
+        question_file = waits._questions_path("claude", SID)
+        current_projection = json.loads(projection.read_text())
+        current_questions = json.loads(question_file.read_text())
+        projection.unlink()
+        self.assertEqual(self.project()["questions"], [])
+        waits._write(projection, current_projection)
+        question_file.write_text('{"schema_version":1,')
+        self.assertEqual(self.project()["questions"], [])
+        waits._write(question_file, current_questions)
+        self.assertEqual(self.project()["questions"][0]["request_state"], "submitted")
+
+    def test_submission_during_a_panel_read_checks_a_question_closed_since_that_read(self):
+        question_id = self.signal["id"]
+        retained = self.project()["questions"][0]
+        request = {"question_id": question_id, "revision": retained["revision"],
+                   "answers": {"message-response": [CHOICES[0]]}}
+        read = waits.PanelQuestionReads.read
+        refused = []
+
+        def close_after_read(reader, loader, path):
+            value = read(reader, loader, path)
+            if path == waits._questions_path("claude", SID) and not refused:
+                waits.close_message("claude", SID, self.f.seat("claude", SID).key, question_id)
+                refused.append(shell._block_answer({"harness": "claude", "sid": SID}, request))
+            return value
+
+        with mock.patch.object(waits.PanelQuestionReads, "read", close_after_read):
+            self.assert_answerable_with_choices(self.project()["questions"])
+        self.assertEqual([result["ok"] for result in refused], [False])
+        self.assertIsNone(self.f.record(self.signal))
+        self.assertEqual(self.project()["questions"], [])
 
 
 if __name__ == "__main__":

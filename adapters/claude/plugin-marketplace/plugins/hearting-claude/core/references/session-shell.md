@@ -678,10 +678,10 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   a finished request writes no status word, its `✓` says it, while the other states keep theirs)
   (`open`, `partial answer`, a sent one not yet seen `sent`/`delivered`, or `awaiting delivery` and why while its
   message has not gone in (11-17, `peer-steward show`'s words), a rejected or cancelled one in the failure color). 11-30 (review of
-  #2028): the row says which request it is before it says why: where the whole reason (`awaiting delivery · text stands in its input · …`)
-  would leave the title under twelve cells (or the whole title where it is shorter) the backend's short `status_head` (`awaiting delivery`)
-  stands in its place, and where that leaves the title under six cells the row gives up its indent; the whole reason is read in
-  the MESSAGES popup. The request takes the one-row form when every route does: mark,
+  #2028): the row says which request it is before it says why: where the whole title and the whole reason (`awaiting delivery · text stands in
+  its input · …`) do not fit the row, the backend's short `status_head` (`awaiting delivery`, with or without a reason after it) goes to the
+  head row (`→ [c2] · awaiting delivery`, cut with `…` where even that is short) and the title keeps the whole row under it; the whole
+  reason is read in the MESSAGES popup. The request takes the one-row form when every route does: mark,
   number, harness, model, effort, title, ` · ` status, the age at the right edge. Short of
   cells the age goes first, then the effort, then the model; then the title is cut with `…`
   (past that the harness goes, then the title); the other session and the status stay. Under

@@ -344,6 +344,19 @@ class ModelProfileTest(unittest.TestCase):
                 self.assertEqual(resolved["profile"], "balanced-deep")
                 self.assertNotEqual(resolved["model"], "inherit")
 
+    def test_claude_light_uses_haiku_and_the_higher_profiles_keep_their_models(self):
+        path = ROOT / "adapters" / "claude" / "config" / "models.conf"
+        for profile, point in {
+            "light": ("haiku", "medium"),
+            "balanced": ("sonnet", "high"),
+            "balanced-deep": ("opus", "medium"),
+            "deep": ("opus", "xhigh"),
+            "top": ("fable", "max"),
+        }.items():
+            with self.subTest(profile=profile):
+                resolved = PROFILE.resolve_profile("claude", path, profile)
+                self.assertEqual((resolved["model"], resolved["budget"]), point)
+
     def test_runtime_profile_prefers_complete_user_config(self):
         adapter = "codex"
         shipped = (ROOT / "adapters" / adapter / "config" / "models.conf").read_text()

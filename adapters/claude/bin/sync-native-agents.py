@@ -78,7 +78,7 @@ Report completed steps, verification and remaining gaps.
 """,
     },
     "general-purpose": {
-        "description": _BUILTIN_GP_DESCRIPTION + _UNIT_ROUTE.format(depth="balanced-deep"),
+        "description": _BUILTIN_GP_DESCRIPTION + _UNIT_ROUTE.format(depth="balanced"),
         "body": _BUILTIN_GP_PROMPT,
     },
     "light": {

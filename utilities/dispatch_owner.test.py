@@ -970,7 +970,8 @@ class DispatchOwnerTests(unittest.TestCase):
                                  if line.startswith("adapter=")))
             with self.jobs.open("a", encoding="utf-8") as handle:
                 handle.write(f"2026-08-09T00:00:{index:02d}Z\tdone\t/repo\t/wt\towner\t"
-                             f"attempt_schema_version=2,registered_worker=1,attempt_id=att-r{index},harness={selected[-1]}\n")
+                             f"attempt_schema_version=2,registered_worker=1,attempt_id=att-r{index},"
+                             f"harness={selected[-1]},model_profile=light\n")
         self.assertEqual(selected, ["claude", "codex", "opencode"])
         self.assertIn("allocation_strategy=balanced", result.stdout)
 
@@ -1222,15 +1223,68 @@ class DispatchOwnerTests(unittest.TestCase):
         healthy = self.run_owner(config=self._v4_config(), model_profile="light")
         self.assertIn("adapter=claude", healthy.stdout)
 
+    def test_light_uses_its_own_recent_attempts_and_equal_base_shares(self):
+        # Prove only the resume capability that a Claude dry run probes.
+        cli = self.home / "bin" / "claude"
+        cli.parent.mkdir()
+        cli.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if sys.argv[1:] != ['--help']:\n"
+            "    raise SystemExit(2)\n"
+            "print('--resume --session-id ' + 'x' * 20000 + 'update|upgrade')\n",
+            encoding="utf-8",
+        )
+        cli.chmod(0o755)
+        config = self._v4_config(weights=(
+            "  depth_affinity:\n    owner: claude\n"
+            "  depth_affinity_weight: 0.85\n"
+            "  harness_weights:\n    codex: 0.5\n    opencode: 0.2\n"
+        ))
+        history = [("balanced", "opencode")] * 30 + [
+            ("light", "claude"), ("light", "codex"),
+        ]
+        self.jobs.write_text("".join(
+            f"2026-11-30T00:00:00Z\tdone\t/r\t/w\tx{i}\t"
+            "attempt_schema_version=2,registered_worker=1,"
+            f"attempt_id=att-{i:012d},model_profile={profile},harness={adapter}\n"
+            for i, (profile, adapter) in enumerate(history)
+        ), encoding="utf-8")
+        available = {
+            "PATH": str(cli.parent) + os.pathsep + os.environ.get("PATH", ""),
+            "HARNESS_CAPACITY_SCORES": "claude:90,codex:90,opencode:90",
+        }
+        light = self.run_owner(config=config, model_profile="light", env_extra=available)
+        self.assertEqual(light.returncode, 0, light.stdout + light.stderr)
+        self.assertIn("\nadapter=opencode\n", light.stdout)
+        self.assertIn("attempt_count.opencode=0", light.stdout)
+        self.assertIn("attempt_count.claude=1", light.stdout)
+        low = self.run_owner(config=config, model_profile="light", env_extra={
+            **available,
+            "HARNESS_CAPACITY_SCORES": "claude:90,codex:90,opencode:0",
+        })
+        self.assertEqual(low.returncode, 0, low.stdout + low.stderr)
+        self.assertIn("\nadapter=claude\n", low.stdout)
+        explicit = self.run_owner(config=config, model_profile="light",
+                                  env_extra=available, extra=("--adapter", "codex"))
+        self.assertEqual(explicit.returncode, 0, explicit.stdout + explicit.stderr)
+        self.assertIn("selection_source=explicit", explicit.stdout)
+        self.assertIn("\nadapter=codex\n", explicit.stdout)
+        normal = self.run_owner(config=config, model_profile="balanced", env_extra=available)
+        self.assertEqual(normal.returncode, 0, normal.stdout + normal.stderr)
+        self.assertIn("\nadapter=claude\n", normal.stdout)
+        self.assertIn("attempt_count.opencode=30", normal.stdout)
+        self.assertIn("attempt_count.claude=0", normal.stdout)
+
     def test_harness_weights_reach_the_live_owner_selection(self):
         # opencode is declared first so equal headroom would pick it; the
         # configured low weight moves it behind the peers.
         order = "opencode, claude, codex"
         weighted = self.run_owner(
             config=self._v4_config(enabled=order, weights="  harness_weights:\n    opencode: 0.3\n"),
-            model_profile="light")
+            model_profile="balanced")
         self.assertIn("adapter=claude", weighted.stdout)
-        unweighted = self.run_owner(config=self._v4_config(enabled=order), model_profile="light")
+        unweighted = self.run_owner(config=self._v4_config(enabled=order), model_profile="balanced")
         self.assertIn("adapter=opencode", unweighted.stdout)
 
     def test_explicit_adapter_outside_the_profile_bands_is_followed_when_enabled(self):

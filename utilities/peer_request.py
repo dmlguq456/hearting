@@ -349,15 +349,16 @@ def _same(left, right):
     return (left.get("harness"), left.get("session_id")) == (right.get("harness"), right.get("session_id"))
 
 
-def _predecessors(harness, sid):
+def _predecessors(harness, sid, *, read_context=None):
     """Sessions whose confirmed successor is ``sid`` (reverse lineage, verified forward)."""
     try:
         import dispatch_seat_handover as handover
         from peer_read_context import PeerReadContext
         # The runner-published compact rows stand in for unchanged ledgers; a
         # missing or unusable file falls back to the full read.
-        context = PeerReadContext(compact_lineage=True)
-        graph = handover.lineage_graph(read_context=context)
+        context = read_context or PeerReadContext(compact_lineage=True)
+        graph = (handover._pass_lineage_graph(context) if read_context is not None
+                 else handover.lineage_graph(read_context=context))
         reverse = {}
         for edge_harness, origin, target in graph.edges:
             if edge_harness == harness:
@@ -782,14 +783,16 @@ def unconfirmed(record):
 
 # --- reads -----------------------------------------------------------------
 
-def session_requests(harness, sid):
+def session_requests(harness, sid, *, read_context=None):
     """``{"out": [...], "in": [...]}`` for a session, including its confirmed
     predecessors' requests, read from the records (the index only narrows which).
 
     Every request of the session is in it, however many there are; an interrupted
     confirmation is finished here first (:func:`settle`). A request whose first
-    revision has no seal stays listed (state `preparing`, not confirmed)."""
-    keys = {"%s:%s" % (harness, sid)} | {"%s:%s" % (harness, old) for old in _predecessors(harness, sid)}
+    revision has no seal stays listed (state `preparing`, not confirmed).
+    The panel can share its lineage observation for the display filters here."""
+    predecessors = _predecessors(harness, sid, read_context=read_context)
+    keys = {"%s:%s" % (harness, sid)} | {"%s:%s" % (harness, old) for old in predecessors}
     me = {"harness": harness, "session_id": sid}
     out, received = [], []
     for request_id, (requester_key, recipient_key) in sorted(_index().items()):
@@ -809,9 +812,9 @@ def session_requests(harness, sid):
                     parties = _index_load()
                     parties[request_id] = actual
                     _index_store(parties)
-        if requester_key in keys and _same(current_requester(record), me):
+        if requester_key in keys and _same(follow(record["requester"], read_context=read_context), me):
             out.append(record)
-        if recipient_key in keys and _same(current_recipient(record), me):
+        if recipient_key in keys and _same(follow(record["recipient"], read_context=read_context), me):
             received.append(record)
     key = lambda record: (record["state"] not in _OPEN_STATES + ("preparing",),  # noqa: E731
                           -record.get("updated", 0))
