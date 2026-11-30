@@ -277,7 +277,7 @@ class QueueDeliveryTest(unittest.TestCase):
         with mock.patch.object(QUEUE.time, "monotonic", side_effect=lambda: now[0]), \
              mock.patch.object(QUEUE, "resolve_endpoint", return_value=SOCKET), \
              mock.patch.object(QUEUE.Path, "lstat", return_value=SimpleNamespace(
-                 st_mode=0, st_uid=QUEUE.os.geteuid())), \
+                 st_mode=0, st_uid=QUEUE.os.geteuid(), st_dev=1, st_ino=2)), \
              mock.patch.object(QUEUE.stat, "S_ISSOCK", return_value=True), \
              mock.patch.object(QUEUE.socket, "socket", return_value=fake_socket), \
              mock.patch.object(QUEUE.secrets, "token_bytes", return_value=b"x" * 16):
