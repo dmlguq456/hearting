@@ -124,7 +124,7 @@ from peer_steward_watch import (  # noqa: F401
 from peer_steward_status import (  # noqa: F401
     _arm_steward_facts, _blocking_screen, _codex_location_menu, _CODEX_LOCATION_TOKENS,
     _EXEC_NEVER_STARTED_ERRNOS, _FORM_TOKENS, _herdr_prompt_payload, _NATIVE_TRUST_TOKENS,
-    _peer_status_codex_observer, _peer_status_line, _PEER_STATUS_MAX_ROWS,
+    _peer_recipient_state, _peer_status_codex_observer, _peer_status_line, _PEER_STATUS_MAX_ROWS,
     _PEER_STATUS_MAX_THREADS, _peer_status_rows, _PEER_STATUS_RPC_BUDGET,
     _PEER_STATUS_RPC_TIMEOUT, _PROMPT_EXIT, _PROMPT_LEDGER_STATUS, _PROMPT_VERIFY_TIMEOUT_MS,
     _read_watch_steward_index, _receipt_watch_entries, _status_entry, _tmux_prompt,
@@ -1609,49 +1609,6 @@ def _observed_start_agent(args, deadline=None, wait=False):
     return None
 
 
-def _start_native_process(pane, harness, server):
-    """``(pid, start)`` of the one native process the started window runs, else None.
-
-    Read once from the same live census the address resolver uses
-    (``peer_address.pane_rows``): the process that received this window's pane value
-    on this terminal server. herdr answers a start once the agent runs (and a late
-    start was re-observed running), so that read sees its process."""
-    import peer_address
-    endpoint = peer_address.caller_endpoint(server=None if server == "default" else server)
-    try:
-        rows = [row for row in peer_address.pane_rows(pane, endpoint, peer_address.native_sessions())
-                if row.get("harness") == harness]
-    except Exception:
-        return None
-    pids = {row["pid"] for row in rows}
-    if len(pids) != 1:
-        return None
-    pid = next(iter(pids))
-    start = _proc_start_ticks(pid)
-    return (pid, start) if start else None
-
-
-def _keep_start_name(args):
-    """Keep the name this successful start gave its window's native process.
-
-    Independent of the role marker (``_mark_started``): the name is what a later
-    ``prompt <name>`` reads, through ``peer_address``, against the live process. A
-    window whose process was not observed exactly keeps nothing; the start stands."""
-    server = (getattr(args, "start_request", None) or {}).get("server") or _HERDR_SESSION or "default"
-    try:
-        import peer_address
-        found = _start_native_process(args.pane, args.kind, server)
-        if found is None:
-            return False
-        registry = peer_address._start_registry()
-        socket = ("" if terminal_surface.is_tmux_pane(args.pane) else
-                  peer_address.caller_endpoint(server=None if server == "default" else server)["socket"])
-        return registry.write_start(args.kind, args.name, server=server, socket=socket,
-                                    pane=args.pane, pid=found[0], start=found[1])
-    except Exception:
-        return False
-
-
 def _mark_started(args, sid, mode):
     _record(to_harness=args.kind, to_name=args.name, kind="steer",
             summary_text=f"[start] {args.name} kind={args.kind} mode={mode}",
@@ -2042,7 +1999,6 @@ def _start_in_pane(args):
         if existing is not None:
             sid = peer_message.usable_session_id((existing.get("agent_session") or {}).get("value"))
             mode = args.permission_mode or _default_permission_mode()
-            _keep_start_name(args)
             _mark_started(args, sid, mode)
             trust_wait = _native_trust_reason(args.kind, _read_screen(args.pane))
             print(f"started=true agent={args.kind} name={args.name} pane={args.pane} "
@@ -2230,8 +2186,6 @@ def _start_in_pane(args):
             pass  # Numberless pending does not change a successful start.
     # A successful agent block or this pane's observed matching runtime proves the
     # start. An unresolved refusal or unparsable answer grants no role marker.
-    if started:
-        _keep_start_name(args)
     if started and isinstance(agent_block, dict):
         _mark_started(args, started_sid, mode)
     else:
@@ -5529,8 +5483,7 @@ def _watch_publish_ready_receipt(target, native_state, arm, expected, server,
     return _WATCH_RECEIPT_PENDING if readiness_pending else False
 
 
-def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=None, handoff_acceptance=False,
-                                 final=False):
+def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=None, handoff_acceptance=False):
     """Persist exact transport ownership without copying the sealed message body."""
     sender = row.get("from") or {}
     binding = peer_message.pending_delivery_binding(row)
@@ -5556,8 +5509,6 @@ def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=Non
         intent["producer_binding"] = dict(row["producer_binding"])
     if handoff_acceptance:
         intent["handoff_acceptance"] = True
-    if final and delay_notice_for:
-        intent["final"] = True
     try:
         duty = peer_obligations.ObligationStore().create(
             _message_obligation_id(row["ref"] + ("-accept" if handoff_acceptance else "")), "message", identity, intent)
@@ -5567,7 +5518,7 @@ def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=Non
         return None
 
 
-def _ensure_sender_delay_notice(row, store=None, *, undelivered=None, unconfirmed=None):
+def _ensure_sender_delay_notice(row, store=None):
     """Persist and enqueue one normal peer message for an overdue original ref.
 
     ``store`` is the runner's own store, inside its read pass. Only the branch that
@@ -5604,31 +5555,17 @@ def _ensure_sender_delay_notice(row, store=None, *, undelivered=None, unconfirme
         created = float(row.get("created") or time.time())
         sent_at = datetime.datetime.fromtimestamp(
             created, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        target_name = recipient.get("name") or row.get("original_target") or "-"
-        if undelivered:
-            # The one final notice: delivered even though the original duty is closed.
-            body = (f"[notice] Your peer message ref {original_ref} to {target_name} was not "
-                    f"delivered: the receiving session could not be confirmed ({undelivered}). "
-                    f"It was sent at {sent_at}; its text is kept. Nothing will retry it.")
-        elif unconfirmed:
-            body = (f"[notice] Your peer message ref {original_ref} to {target_name} is not "
-                    f"delivered yet: the receiving session could not be confirmed ({unconfirmed}); "
-                    f"its window is still observed. It was sent at {sent_at}.")
-        else:
-            body = (f"[notice] Your peer message ref {original_ref} is still pending "
-                    f"delivery; it was sent at {sent_at}.")
+        body = (f"[notice] Your peer message ref {original_ref} is still pending "
+                f"delivery; it was sent at {sent_at}.")
         import peer_request
         held = peer_request.hold_words(row)
-        if held and not undelivered:
+        if held:
             body += f" {held}."
-        notice_intent = {"delay_notice_for": original_ref,
-                         "target": sender.get("name") or sender.get("session_id"),
-                         "body_digest": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-                         "body": body, "from": recipient, "to": sender}
-        if undelivered:
-            notice_intent["final"] = True
         duty = peer_obligations.ObligationStore().create(
-            notice_id, "message", identity, notice_intent)
+            notice_id, "message", identity,
+            {"delay_notice_for": original_ref, "target": sender.get("name") or sender.get("session_id"),
+             "body_digest": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+             "body": body, "from": recipient, "to": sender})
         text, notice_ref = peer_message.prepare_peer_message(
             body, recipient, sender, defer=True,
             refs=["delay-notice:" + original_ref, original_ref],
@@ -5639,7 +5576,7 @@ def _ensure_sender_delay_notice(row, store=None, *, undelivered=None, unconfirme
         if pending:
             _schedule_message_obligation(
                 pending, sender.get("name") or sender.get("session_id"),
-                delay_notice_for=original_ref, final=bool(undelivered))
+                delay_notice_for=original_ref)
         peer_obligations.ensure_normal_runner()
         return duty
     except (OSError, ValueError, OverflowError, peer_obligations.ObligationError):
@@ -5655,47 +5592,6 @@ def _ensure_sender_delay_notice_if_due(row, store=None):
     if age >= _FLUSH_STUCK_HOURS * 3600:
         return _ensure_sender_delay_notice(row, store)
     return None
-
-
-def _close_unconfirmed(row, duty, store, intent, reason, observed):
-    """End an unsent name request whose receiver was never confirmed, and tell its sender.
-
-    One decision under the row lock the binding takes (``cancel_message_obligation``);
-    a request bound, claimed or received meanwhile goes on. The sender's notice is the
-    one final notice for this ref and is delivered after this duty is closed."""
-    evidence = {"kind": "recipient-unconfirmed", "reason": reason,
-                "server": (intent.get("identity") or {}).get("server") or "default"}
-    if reason == "start-ended":
-        evidence["start_basis"] = row.get("start_basis")
-    else:
-        evidence["deadline_s"] = _FLUSH_STUCK_HOURS * 3600
-    status = peer_message.cancel_message_obligation(
-        row["ref"], duty_id=duty["id"], expected_revision=duty.get("revision"),
-        identity=intent.get("identity") or {}, message=row, evidence=evidence)
-    if status != "cancelled":
-        return False
-    _ensure_sender_delay_notice(row, store, undelivered=observed)
-    return True
-
-
-def _close_unconfirmed_if_due(row, duty, store, intent, observed):
-    """At the existing one-hour point, a name request still without a receiver ends.
-
-    An unreadable observation does not end it: the sender hears that the receiver could
-    not be confirmed (the one notice) and the original window keeps being observed."""
-    import peer_address
-    if peer_address.is_pane_address((row.get("to") or {}).get("name")):
-        return False  # A window address keeps its own first-input rules.
-    try:
-        age = max(0.0, time.time() - float(row.get("created") or time.time()))
-    except (TypeError, ValueError):
-        return False
-    if age < _FLUSH_STUCK_HOURS * 3600:
-        return False
-    if observed == "target-observation-unavailable":
-        _ensure_sender_delay_notice(row, store, unconfirmed=observed)
-        return False
-    return _close_unconfirmed(row, duty, store, intent, "deadline", observed)
 
 
 def _resume_message_obligation(duty, store, *, read_context=None):
@@ -5734,11 +5630,10 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
     # notice ref as "ref"; reading it keeps one notice per overdue message.
     ref = intent.get("ref") or observation.get("transfer_ref") or observation.get("ref")
     delay_for = intent.get("delay_notice_for") or ""
-    if delay_for and not intent.get("final"):
+    if delay_for:
         # An additional notice follows its original duty: once that duty is
         # settled (complete or cancelled) nothing more is owed. An open,
-        # unreadable, or missing original settles nothing. The final undelivered
-        # notice is the result of that settlement and is still delivered.
+        # unreadable, or missing original settles nothing.
         original = store.get(_message_obligation_id(delay_for))
         if original and original.get("state") in {"complete", "cancelled"}:
             checkpoint(state="complete", delivery="not-required", cleanup="complete",
@@ -5807,9 +5702,6 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
     if peer_message._unresolved_target(row.get("to")) and not row.get("bound_to"):
         if row.get("receipt") == "target-identity-changed" or "ambiguous" in row.get("receipt", ""):
             # Delivery stays refused; the sender's one-hour notice is still owed.
-            if row.get("receipt") != "target-identity-changed" and _close_unconfirmed_if_due(
-                    row, duty, store, intent, row["receipt"]):
-                return
             _ensure_sender_delay_notice_if_due(row, store)
             checkpoint(state="unknown", observation={"ref": ref, "reason": row["receipt"]})
             return
@@ -5822,27 +5714,14 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             _ensure_sender_delay_notice_if_due(row, store)
             checkpoint(state="unknown", observation={"ref": ref, "reason": "target-namespace-unrecorded"})
             return
-        # The same lookup as the first send. A row that kept its started window answers
-        # only through that process; a row that never had one is not bound by a start
-        # name later (no retroactive binding).
-        kept = row.get("start_basis")
         current, error = peer_address.resolve(name, server=globals()["_HERDR_SESSION"],
-                                              namespace=namespace, start_basis=kept,
-                                              starts=kept is not None)
+                                              namespace=namespace)
         if not current or not peer_message.usable_session_id(current.get("session_id")):
-            error = error or "target-identity-unverified"
-            if error == "target-start-ended":
-                # The window this request was sent to has ended: it fails now, once.
-                if _close_unconfirmed(row, duty, store, intent, "start-ended", error):
-                    return
-            elif _close_unconfirmed_if_due(row, duty, store, intent, error):
-                return
             _ensure_sender_delay_notice_if_due(row, store)
-            checkpoint(state="unknown", observation={"ref": ref, "reason": error})
+            checkpoint(state="unknown", observation={"ref": ref, "reason": error or "target-identity-unverified"})
             return
         row = peer_message.bind_unresolved_pending_recipient(ref, {
-            "harness": current["harness"], "session_id": current["session_id"]},
-            start_basis=current.get("start"), start_only=bool(current.get("by_start")))
+            "harness": current["harness"], "session_id": current["session_id"]})
         if row is None:
             checkpoint(state="unknown", observation={"ref": ref, "reason": "target-binding-changed"})
             return
@@ -8561,7 +8440,7 @@ def _codex_shell_start_gate(binding):
 def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
                        expected_recipient=None, on_prepared=None, producer_binding=None, handoff=None,
                        binding=None, pane=None, native_owner=None, sender_row=None, request=None,
-                       display_line=None, private_body=False, start_basis=None, start_only=False):
+                       display_line=None, private_body=False):
     """Native-session address using the existing sealed message and carrier.
 
     Delivery never types into a window: a shell attachment takes it through its host
@@ -8588,7 +8467,7 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             producer_binding=producer_binding, handoff=handoff,
             original_target=args.target, server=_HERDR_SESSION or "default", prepared=prepared,
             namespace=_PEER_NAMESPACE, request=request, display_line=display_line,
-            private_body=private_body, start_basis=start_basis, start_only=start_only)
+            private_body=private_body)
         if on_prepared is not None:
             on_prepared(ref)
     except (OSError, ValueError):
@@ -8685,8 +8564,7 @@ def _prompt_sealed_unread(args, sealed, producer_binding, target, *, ref=None):
 
 
 def _prompt_unresolved(args, body, reason, *, from_identity, from_name, from_harness, from_sid,
-                       on_prepared=None, producer_binding=None, handoff=None, private_body=False,
-                       start_basis=None):
+                       on_prepared=None, producer_binding=None, handoff=None, private_body=False):
     """An address Hearting's records cannot resolve: a named, retained refusal."""
     _prompt_failure_ledger(args.target, reason, [], kind=_prompt_message_kind(body), ref=args.ref,
                            from_identity=from_identity, from_name=from_name)
@@ -8698,7 +8576,7 @@ def _prompt_unresolved(args, body, reason, *, from_identity, from_name, from_har
             defer=True, refs=args.ref, receipt=reason, with_trailer=not args.no_trailer,
             producer_binding=producer_binding, handoff=handoff,
             original_target=args.target, server=_HERDR_SESSION or "default", prepared=prepared,
-            namespace=_PEER_NAMESPACE, private_body=private_body, start_basis=start_basis)
+            namespace=_PEER_NAMESPACE, private_body=private_body)
         if on_prepared is not None:
             on_prepared(ref)
         row = peer_message._read_pending(ref)
@@ -8770,8 +8648,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         sender_row["pane_id"] = relay_pane
     unresolved = dict(from_identity=from_identity, from_name=from_name, from_harness=from_harness,
                       from_sid=from_sid, on_prepared=on_prepared,
-                      producer_binding=producer_binding, handoff=handoff, private_body=private_body,
-                      start_basis=None)
+                      producer_binding=producer_binding, handoff=handoff, private_body=private_body)
     unresolved_reply = _prompt_unresolved
     if request is not None:
         # A request is bound to one exact session; an unresolved address is
@@ -8786,11 +8663,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         reason = None if identity["harness"] in _PROMPT_HARNESSES and identity["session_id"] else (
             "target-session-unresolved")
     else:
-        resolved = {}
-        identity, reason = peer_address.resolve(args.target, server=_HERDR_SESSION, detail=resolved)
-        # A started window answers for the name (or is getting its session id): the
-        # message keeps that window generation, so its retry binds only that process.
-        unresolved["start_basis"] = resolved.get("start")
+        identity, reason = peer_address.resolve(args.target, server=_HERDR_SESSION)
     if identity is None or reason:
         return unresolved_reply(args, body, reason or "target-observation-unavailable",
                                   **unresolved)
@@ -8813,8 +8686,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         native_owner=native_owner, from_identity=from_identity, from_name=from_name,
         expected_recipient=expected_recipient, on_prepared=on_prepared,
         producer_binding=producer_binding, handoff=handoff, sender_row=sender_row,
-        request=request, display_line=display_line, private_body=private_body,
-        start_basis=identity.get("start"), start_only=bool(identity.get("by_start")))
+        request=request, display_line=display_line, private_body=private_body)
 
 
 def cmd_request(args):

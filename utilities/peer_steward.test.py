@@ -321,7 +321,7 @@ class CompletionConsumerCorrectionTest(_TmpRootMixin, unittest.TestCase):
             calls.append(("resolve", target, server, peer_steward._HERDR_SESSION))
             return {"harness": "claude", "session_id": "sid-peer"}, None
 
-        def bind(ref, bound, **_kw):
+        def bind(ref, bound):
             calls.append(("bind", bound))
             return dict(row, bound_to=dict(bound))
 

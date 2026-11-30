@@ -3585,25 +3585,9 @@ class ObligationStore:
                                     for item in message.get("refs", []))
                             and all((binding.get("recipient") or {}).get(key) == recipient.get(key)
                                     for key in ("harness", "session_id")))
-                # A name request sent before its receiver was known: the one recipient it was
-                # later bound to (``bound_to``, fixed once under the row lock) is its receiver.
-                bound = message.get("bound_to") if isinstance(message.get("bound_to"), dict) else {}
-                late_bound = (not watch_ids
-                              and original.get("harness") in (None, "unknown")
-                              and original.get("session_id") is None
-                              and original.get("pane_id") is None
-                              and isinstance(original.get("name"), str) and bool(original["name"])
-                              and isinstance(recipient.get("session_id"), str)
-                              and bool(recipient.get("session_id"))
-                              and all(bound.get(key) == recipient.get(key)
-                                      for key in ("harness", "session_id"))
-                              and all((binding.get("recipient") or {}).get(key) == recipient.get(key)
-                                      for key in ("harness", "session_id")))
                 if not watch_ids and followed:
                     pass
                 elif not watch_ids and parked_follow:
-                    pass
-                elif late_bound:
                     pass
                 elif not watch_ids:
                     if original.get("harness") != recipient.get("harness"):
@@ -3774,8 +3758,7 @@ class ObligationStore:
                 if evidence.get("server") != (identity.get("server") or "default"):
                     return record
                 if evidence.get("kind") not in {"recipient-session-absent", "recipient-session-ended",
-                                                   "first-input-process-dead", "request-withdrawn",
-                                                   "recipient-unconfirmed"}:
+                                                   "first-input-process-dead", "request-withdrawn"}:
                     return record
                 endpoint = identity.get("server") or "default"
                 recipient_binding = evidence.get("recipient_binding")
@@ -3826,13 +3809,6 @@ class ObligationStore:
                     # delivered (peer-message re-read the request under the row lock).
                     # This ends the delivery attempt; it proves no receipt.
                     pass
-                elif evidence.get("kind") == "recipient-unconfirmed":
-                    # A name request never bound to a receiver (peer-message checked the
-                    # unsent, unbound row and its reason under the row lock).
-                    if ((message or {}).get("bound_to") is not None
-                            or effective.get("session_id") is not None
-                            or evidence.get("reason") not in {"start-ended", "deadline"}):
-                        return record
                 else:
                     proof = (message or {}).get("first_input_process")
                     if (evidence.get("process_disposition") != "dead"

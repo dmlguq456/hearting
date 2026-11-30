@@ -6,10 +6,7 @@ from what Hearting already holds, never from a Herdr or tmux answer:
 - ``harness:session_id`` is itself;
 - ``[xx]`` / ``xx`` is the confirmed Fleet number (``fleet.session_tags``);
 - a name is the session's registry name (Claude's session registry, the
-  Hearting ``session_registry`` for Codex/OpenCode) or the name a successful
-  ``peer-steward start`` gave the live native process (``session_registry.live_starts``:
-  its window, pid and kernel start), unique among live windows. A started window
-  whose session id is not there yet is ``target-name-pending``, never a number;
+  Hearting ``session_registry`` for Codex/OpenCode), unique among live sessions;
 - a number or a name that finds the viewer of a conversation sent to the background reaches
   the background session holding it (``_follow_parked``; both Claude facts must agree);
 - a window address (``wB:pB3``, tmux ``%N@socket``) is the pane value a live
@@ -271,9 +268,12 @@ def _service_hosted(pid):
     return False
 
 
-def pane_rows(target, endpoint, sessions):
-    """The live native rows a window address names on ``endpoint`` (service-hosted excluded)."""
+def _resolve_pane(target, endpoint):
     tmux = _TMUX_PANE.fullmatch(target)
+    try:
+        sessions = native_sessions()
+    except Exception:
+        return None, "target-observation-unavailable"
     matches = []
     for row in sessions:
         env = row["env"]
@@ -285,15 +285,7 @@ def pane_rows(target, endpoint, sessions):
         elif env.get("HERDR_PANE_ID") == target and _same_herdr_server(env, endpoint):
             matches.append(row)
     # A shell attachment is its window's own session; only a census row can be service-hosted.
-    return [row for row in matches if row.get("binding") is not None or not _service_hosted(row["pid"])]
-
-
-def _resolve_pane(target, endpoint):
-    try:
-        sessions = native_sessions()
-    except Exception:
-        return None, "target-observation-unavailable"
-    matches = pane_rows(target, endpoint, sessions)
+    matches = [row for row in matches if row.get("binding") is not None or not _service_hosted(row["pid"])]
     seats = {(row["harness"], row["sid"]) for row in matches}
     if len(seats) > 1:
         return None, "target-pane-ambiguous"
@@ -305,103 +297,20 @@ def _resolve_pane(target, endpoint):
     return _identity(harness, sid, pane=target), None
 
 
-def _start_registry():
-    _tools_path()
-    from fleet import session_registry
-    return session_registry
-
-
-def _start_row(record, sessions):
-    """The live census rows of the process a start record names (same pid, harness, window)."""
-    rows = []
-    for row in sessions:
-        if row.get("pid") != record["pid"] or row.get("harness") != record["harness"]:
-            continue
-        env = row.get("env") or {}
-        tmux = _TMUX_PANE.fullmatch(record["pane"])
-        if tmux:
-            if env.get("TMUX_PANE") != tmux.group(1):
-                continue
-        elif env.get("HERDR_PANE_ID") != record["pane"]:
-            continue
-        rows.append(row)
-    return rows
-
-
-def _resolve_start(basis, sessions):
-    """``(identity, reason)`` for the one window generation a message already fixed."""
-    registry = _start_registry()
-    alive = registry.start_alive(basis)
-    if alive == "ended":
-        return None, "target-start-ended"
-    if alive != "alive":
-        return None, "target-observation-unavailable"
-    sids = {row["sid"] for row in _start_row(basis, sessions) if row.get("sid")}
-    if len(sids) > 1:
-        return None, "target-name-ambiguous"
-    if not sids:
-        return None, "target-name-pending"
-    return _identity(basis["harness"], next(iter(sids)), start=dict(basis)), None
-
-
-def _resolve_name(target, *, start_basis=None, starts=True, detail=None):
-    """A name: registry names and live start names, one lookup for first send and retry.
-
-    ``start_basis`` is the window generation a retained message fixed when it was first
-    sent: only that process answers for it. ``starts=False`` keeps a message that never
-    had one (sent before its window was started, or before start names were kept) on
-    registry names only, so a later start never binds it retroactively. ``detail``
-    receives ``{"start": basis}`` when a started window answers (or is getting its id)."""
+def _resolve_name(target):
     try:
         sessions = native_sessions()
     except Exception:
         return None, "target-observation-unavailable"
-    if start_basis is not None:
-        try:
-            found, reason = _resolve_start(start_basis, sessions)
-        except Exception:
-            return None, "target-observation-unavailable"
-        if detail is not None:
-            detail["start"] = dict(start_basis)
-        return found, reason
     seats = set()
     for row in sessions:
         if row["sid"] and _registry_name(row["harness"], row["sid"]) == target:
             seats.add((row["harness"], row["sid"]))
-    started, pending = {}, []
-    if starts:
-        try:
-            registry = _start_registry()
-            records = registry.live_starts(target)
-        except Exception:
-            records = None
-        if records is None:
-            if not seats:
-                return None, "target-observation-unavailable"
-            records = []
-        for record in records:
-            basis = registry.start_basis(record)
-            sids = {row["sid"] for row in _start_row(record, sessions) if row.get("sid")}
-            if len(sids) == 1:
-                started[(record["harness"], next(iter(sids)))] = basis
-            else:
-                pending.append(basis)
-    windows = len(seats | set(started)) + len(pending)
-    if windows > 1:
+    if len(seats) > 1:
         return None, "target-name-ambiguous"
-    if pending:
-        if detail is not None:
-            detail["start"] = dict(pending[0])
-        return None, "target-name-pending"
-    if not seats and not started:
+    if not seats:
         return None, "target-name-not-found"
-    seat = next(iter(seats | set(started)))
-    if seat in started:
-        if detail is not None:
-            detail["start"] = dict(started[seat])
-        # A start name names the window's own process: it is not followed elsewhere.
-        return _identity(*seat, start=dict(started[seat]), by_start=seat not in seats), None
-    return _follow_parked(_identity(*seat)), None
+    return _follow_parked(_identity(*next(iter(seats)))), None
 
 
 def is_pane_address(target):
@@ -416,12 +325,10 @@ def is_herdr_pane_address(target):
     return is_pane_address(target) and _TMUX_PANE.fullmatch(target) is None
 
 
-def resolve(target, *, server=None, environ=None, namespace=None, start_basis=None,
-            starts=True, detail=None):
+def resolve(target, *, server=None, environ=None, namespace=None):
     """``(identity, reason)``: identity is ``{harness, session_id[, pane]}`` or None.
 
-    ``namespace`` is a retained message's recorded Herdr socket (``caller_endpoint``).
-    ``start_basis``/``starts``/``detail`` are the name lookup's (``_resolve_name``)."""
+    ``namespace`` is a retained message's recorded Herdr socket (``caller_endpoint``)."""
     if not isinstance(target, str) or not target:
         return None, "target-not-found"
     if ":" in target and target.split(":", 1)[0] in HARNESSES:
@@ -434,8 +341,7 @@ def resolve(target, *, server=None, environ=None, namespace=None, start_basis=No
         return _resolve_tag(tag.group(1))
     if is_pane_address(target):
         return _resolve_pane(target, caller_endpoint(environ, server=server, namespace=namespace))
-    found, reason = _resolve_name(target, start_basis=start_basis, starts=starts, detail=detail)
-    if (found is None and reason == "target-name-not-found" and start_basis is None
-            and _BARE_TAG.fullmatch(target)):
+    found, reason = _resolve_name(target)
+    if found is None and reason == "target-name-not-found" and _BARE_TAG.fullmatch(target):
         return _resolve_tag(target)
     return found, reason

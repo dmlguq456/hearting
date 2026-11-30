@@ -138,6 +138,20 @@ def _peer_status_codex_observer():
     return observe, close
 
 
+def _peer_recipient_state(row):
+    """`bound` (an exact receiver), `retrying` (a registered name the runner looks up again), else `unresolved`.
+
+    The runner looks a name-only row up again on every pass; a window-bound row with no
+    session, or one already refused (`target-identity-changed`, ambiguous), is not delivered."""
+    if peer_message.pending_delivery_recipient(row) is not None:
+        return "bound"
+    receipt = row.get("receipt") or ""
+    if (peer_message._unresolved_target(row.get("to")) and not row.get("bound_to")
+            and receipt != "target-identity-changed" and "ambiguous" not in receipt):
+        return "retrying"
+    return "unresolved"
+
+
 def _peer_status_rows(sid, harness):
     """The caller's own unreceived peer messages, newest 20, with read-only Codex facts."""
     if not sid or not harness:
@@ -162,13 +176,8 @@ def _peer_status_rows(sid, harness):
                 "state": row.get("state"), "receipt": row.get("receipt"),
                 "age_s": max(0, int(now - (row.get("created") or now))),
                 "steer": False,
-                # No exact receiver yet: the name is resolved again, not just carried.
-                "resolving": (peer_message.pending_delivery_recipient(row) is None
-                              and peer_message._unresolved_target(row.get("to"))
-                              and not row.get("closed_unconfirmed")),
+                "confirming": _peer_recipient_state(row) == "retrying",
             }
-            if row.get("closed_unconfirmed"):
-                entry["receipt"] = "not-delivered:recipient-unconfirmed"
             if recipient.get("harness") == "codex" and recipient.get("session_id"):
                 entry["steer"] = bool(peer_message._codex_steer_eligible(row))
                 queued, turn, reason = observe(recipient["session_id"])
@@ -197,7 +206,7 @@ def _peer_status_line(entry):
             f"{to.get('name') or to.get('session_id') or '-'} state={entry['state']} "
             f"receipt={entry['receipt'] or '-'} age={entry['age_s']}s "
             f"steer={'yes' if entry['steer'] else 'no'}")
-    if entry.get("resolving"):
+    if entry.get("confirming"):
         line += " recipient=confirming"
     codex = entry.get("codex")
     if codex:
