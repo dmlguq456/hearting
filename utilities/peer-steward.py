@@ -1724,7 +1724,8 @@ def _retain_start_failure(requester, requested, actual, result):
         "Keep the requested workspace/tab/pane and do not select another window.\n"
         + "Request: " + json.dumps(requested, sort_keys=True, ensure_ascii=False)
         + "\nObserved result: " + result.strip()
-        + (f"\nagent_args=omitted({requested['agent_args_count']})" if requested.get("agent_args_count") else "")
+        + (f"\nagent_args=omitted({requested['agent_args_count']}) (not kept: add after -- only what this start still needs)"
+           if requested.get("agent_args_count") else "")
         + "\nSame start: " + shlex.join(command))
     _text, ref = peer_message.prepare_peer_message(body, sender, sender, defer=True,
                                                   refs=[ref_key], receipt="peer-start-failed")
@@ -1748,7 +1749,7 @@ def cmd_start(args, *, retain_failure=True):
                  ("name", "kind", "pane", "beside", "cwd", "permission_mode")}
     native_args = list(getattr(args, "agent_args", None) or [])
     if native_args:
-        requested["agent_args_sha256"] = hashlib.sha256(json.dumps(native_args, ensure_ascii=False).encode()).hexdigest()
+        requested["agent_args_sha256"] = hashlib.sha256(json.dumps(native_args).encode()).hexdigest()
         requested["agent_args_count"] = len(native_args)
     requested.update(server=_HERDR_SESSION or os.environ.get("HERDR_SESSION") or "default",
                      launch_cwd=os.getcwd())

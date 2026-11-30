@@ -435,6 +435,28 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
         self.assertNotIn("private-first", json.dumps(rows))
         self.assertNotIn("private-second", json.dumps(rows))
 
+    def test_a_start_arg_that_is_not_utf8_still_starts_and_keeps_only_its_digest(self):
+        # A non-UTF-8 byte arrives as a surrogate (`\udcff`); the digest must not stop the start (main tried it).
+        peer = peer_steward.peer_message
+        with mock.patch.object(peer_steward, "_current_session_identity", return_value=("controller", "codex")), \
+             mock.patch.object(peer_steward, "_start_request", return_value=1), \
+             mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(peer_steward.main(["start", "bytes", "--kind", "codex", "--", "first\udcff"]), 1)
+        rows = [row for row in peer._pending_rows() if row.get("start_request", {}).get("name") == "bytes"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["start_request"]["agent_args_count"], 1)
+        self.assertEqual(len(rows[0]["start_request"]["agent_args_sha256"]), 64)
+
+    def test_a_start_with_no_args_keeps_the_key_main_wrote(self):
+        # Rows main retained before the upgrade are found again: no args keys exactly as main keyed it.
+        sender = {"harness": "codex", "session_id": "controller"}
+        requested = {"server": "default", "name": "plain", "kind": "codex", "pane": None, "beside": None,
+                     "cwd": "/w", "permission_mode": None, "project_workspace": None}
+        main_identity = {**requested, "agent_args": None}
+        expected = hashlib.sha256(json.dumps([sender, main_identity], sort_keys=True).encode()).hexdigest()
+        self.assertEqual(peer_steward._start_request_key(sender, requested), expected)
+
     def test_layout_failure_returns_once_to_the_exact_native_controller_then_same_start_continues(self):
         peer = peer_steward.peer_message
         opened = [terminal_surface.PaneResult("herdr", None, "none", ["layout-unavailable"]),

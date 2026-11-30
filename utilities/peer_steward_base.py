@@ -595,9 +595,10 @@ def _retire_predecessor(duty):
 
 
 def _start_request_key(sender, requested):
-    fields = ("server", "name", "kind", "pane", "beside", "cwd", "permission_mode", "agent_args_sha256",
-              "project_workspace")
+    fields = ("server", "name", "kind", "pane", "beside", "cwd", "permission_mode", "project_workspace")
     identity = {key: requested.get(key) for key in fields}
+    # The native args' digest stands in the field main keyed on the args themselves: a start with none keeps its key.
+    identity["agent_args"] = requested.get("agent_args_sha256")
     if identity["project_workspace"]:
         identity.update(launch_cwd=requested.get("launch_cwd"), project_hint=requested.get("project_hint"))
     return hashlib.sha256(json.dumps([sender, identity], sort_keys=True).encode()).hexdigest()
