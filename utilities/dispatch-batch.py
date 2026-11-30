@@ -69,7 +69,8 @@ from dispatch_quality_peer import quality_peer_families  # noqa: E402
 from stage_session_contract import StageSessionError, validate_subdivision_or_fallback  # noqa: E402
 from dispatch_allocation import (  # noqa: E402
     STRATEGY as ALLOCATION_STRATEGY,
-    attempt_counts,
+    allocation_for_profile,
+    attempt_counts_for_profiles,
     effective_harness_weights,
 )
 import subdivision_batch_admission as SUBDIVISION_ADMISSION  # noqa: E402
@@ -856,7 +857,6 @@ def _persist_leg_allocations(
     landed on. Same realization gate as `_persist_launched_degradation`: only a
     started leg leaves evidence, and a ledger failure never changes the batch.
     """
-    selection = diagnostics.get("allocation") or {}
     units = {
         str(node.get("id")): node.get("unit")
         for node in route.get("nodes", [])
@@ -866,6 +866,9 @@ def _persist_leg_allocations(
     for leg in results:
         if leg.get("launch_state") != "started":
             continue
+        selection = (diagnostics.get("allocation_by_node") or {}).get(str(leg.get("node")))
+        if selection is None:
+            selection = diagnostics.get("allocation") or {}
         receipt = record_allocation_receipt(
             route_id=route.get("route_id"), route_node=leg.get("node"),
             route_hash=route.get("route_hash"), dispatch_depth=2,
@@ -1192,14 +1195,15 @@ def assign_harnesses(
                     degradation_cause = "single-usable-family"
 
     allocation = route.get("dispatch_allocation")
-    counts = {harness: 0 for harness in SUPPORTED_BATCH_HARNESSES}
+    profiles = [node.get("model_profile") for node in nodes]
+    counts = dict.fromkeys(profiles, dict.fromkeys(SUPPORTED_BATCH_HARNESSES, 0))
     declared_order = list(SUPPORTED_BATCH_HARNESSES)
     if (
         jobs is not None
         and isinstance(allocation, dict)
         and allocation.get("strategy") in {ALLOCATION_STRATEGY, "capacity-aware", "balanced"}
     ):
-        counts = attempt_counts(jobs, window=int(allocation["window"]))
+        counts = attempt_counts_for_profiles(jobs, allocation, profiles)
         declared_order = allocation.get("harness_order") or declared_order
     order = {harness: index for index, harness in enumerate(declared_order)}
     capacity = (
@@ -1241,10 +1245,22 @@ def assign_harnesses(
     # in-class reorder; it asks the same shared margin oracle whether the
     # preferred family is close enough to the best gauge to be preferred at all,
     # and then prefers combinations that include it.
-    depth_preferred = (
-        CAPACITY.preferred_for_depth(allocation, 2)
-        if isinstance(allocation, dict) else None
-    )
+    selection_by_profile = {}
+    deficits = {}
+    for profile, profile_counts in counts.items():
+        applied = allocation_for_profile(allocation, profile)
+        preferred = CAPACITY.preferred_for_depth(applied, 2) if isinstance(applied, dict) else None
+        selection_by_profile[profile] = {
+            "policy": applied, "preferred": preferred, "counts": profile_counts,
+        }
+        if isinstance(applied, dict) and applied.get("strategy") == "balanced":
+            deficits[profile] = CAPACITY.allocation_deficit(
+                capacity, profile_counts, usable, preferred=preferred,
+                affinity_weight=applied.get("depth_affinity_weight", 0.5),
+                headroom_exponent=applied.get("usage_headroom_exponent", 1),
+                harness_weights=effective_harness_weights(applied),
+            )
+    depth_preferred = selection_by_profile[profiles[0]]["preferred"]
     depth_affinity_active = (
         isinstance(allocation, dict)
         and allocation.get("strategy") not in {None, "balanced"}
@@ -1255,6 +1271,7 @@ def assign_harnesses(
     )
 
     def score(rows: tuple[tuple[str, str, int], ...]) -> tuple:
+        recent = sum(counts[profile].get(row[0], 0) for profile, row in zip(profiles, rows))
         affinity_misses = sum(
             1
             for node, row in zip(nodes, rows)
@@ -1285,36 +1302,21 @@ def assign_harnesses(
                     -sum(float(CAPACITY.raw_headroom(capacity, row[0])) for row in rows),
                 )
                 allocation_order = (
-                    float(sum(counts.get(row[0], 0) for row in rows)),
+                    float(recent),
                     0.0,
                 )
             else:
-                # Same soft headroom/round-robin blend rank_band's balanced
-                # branch uses (utilities/harness-capacity.py), so owner
-                # selection, single-stage fallback, and parallel group
-                # placement cannot drift apart (2026-08-20). min-sort, so
-                # `-sum(deficit)` minimizes to the placement that maximizes
-                # total deficit — i.e. the family furthest behind its target
-                # share. Candidate pool is `usable` (the whole family pool),
-                # not the legs in this one group, because a target share is
-                # only defined over the full candidate set.
-                deficit = CAPACITY.allocation_deficit(
-                    capacity, counts, usable,
-                    preferred=CAPACITY.preferred_for_depth(allocation, 2),
-                    affinity_weight=allocation.get("depth_affinity_weight", 0.5),
-                    headroom_exponent=allocation.get("usage_headroom_exponent", 1),
-                    harness_weights=effective_harness_weights(allocation),
-                )
+                # Maximize total deficit over the whole usable family pool,
+                # using each leg's own profile and window.
+                deficit = sum(deficits[profile].get(row[0], 0.0)
+                              for profile, row in zip(profiles, rows))
                 gate_order = (gated_legs, 0.0)
-                allocation_order = (
-                    0.0,
-                    round(-sum(deficit.get(row[0], 0.0) for row in rows), 9),
-                )
+                allocation_order = (0.0, round(-deficit, 9))
         else:
             gate_order = (0, 0.0)
             allocation_order = (
                 -sum(CAPACITY.ordering_score(capacity, row[0]) for row in rows),
-                sum(counts.get(row[0], 0) for row in rows),
+                recent,
             )
         # A soft depth preference stays inside usage and quality gates and
         # never overrides an explicit per-stage affinity. Harness diversity
@@ -1368,12 +1370,12 @@ def assign_harnesses(
         # Sealed policy + the inputs the placement score actually saw, so the
         # per-leg allocation receipt (2026-08-29) can say which family the
         # config preferred beside the family each leg landed on.
-        "allocation": {
-            "policy": allocation if isinstance(allocation, dict) else None,
-            "preferred": depth_preferred,
-            "counts": {h: int(counts.get(h, 0)) for h in SUPPORTED_BATCH_HARNESSES},
-        },
+        "allocation": selection_by_profile[profiles[0]],
     }
+    if isinstance(allocation, dict) and allocation.get("split_light_history") and "light" in counts and len(counts) > 1:
+        diagnostics["allocation_by_node"] = {
+            str(node["id"]): selection_by_profile[profile] for node, profile in zip(nodes, profiles)
+        }
     if degradation_cause:
         detail = f"usable={','.join(usable) or '-'}"
         codes = _exclusion_codes(exclusions, exclude=set(usable))
