@@ -5851,7 +5851,7 @@ class QuickOwnerBindingIntegrationTest(ProducerTestBase):
             self.assertLess(claim, source.index("DISPATCH_MAIN.launch_claimed_attempt(", claim))
         # The wrappers share the claim and the launch (utilities/dispatch_headless_main.py).
         shared = (root / "utilities" / "dispatch_headless_main.py").read_text()
-        call = shared.index("h.bind_owner_launch(args, jobs)")
+        call = shared.index("h.bind_owner_launch")
         self.assertLess(shared.index("Path(h.frame_repository.execution_path(prompt_path)).write_text(prompt_text"), call)
         self.assertLess(call, shared.index("h.spawn_claimed_attempt(", call))
 
