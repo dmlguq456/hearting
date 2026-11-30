@@ -2624,14 +2624,15 @@ def draw_questions(grid, vm, state, x=34, y=3, words_room=None):
         prompt = ""
         markdown_title = False
         if private is not None and hasattr(detail, "get") and detail.get("state") != "unknown":
-            from .state import question_items
+            from .state import _question_is_approval, question_items
             specs = question_items(detail)
             prompt = (_question_text(specs[0], detail) if specs else
                       detail.get("detail") if isinstance(detail.get("detail"), str) else None)
             if isinstance(detail.get("detail"), Mapping) and not specs:
                 prompt = detail["detail"].get("operation") or detail["detail"].get("question")
             prompt = str(prompt or "")
-            markdown_title = bool(prompt.strip()) and (bool(specs) or detail.get("kind") == "question")
+            markdown_title = (bool(prompt.strip()) and not _question_is_approval(detail)
+                              and (bool(specs) or detail.get("kind") == "question"))
         limit = max(text_x, wait_x - 2)
         if markdown_title:
             parts = question_preview(prompt)

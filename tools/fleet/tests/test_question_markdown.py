@@ -133,17 +133,18 @@ BOARD_PROMPT = ("**Café 정비 계획\n다음 줄**을 확인해요.\n\n"
                 "~~지난 계획~~, ~~*이전 기준*~~, **~~Café 한글 X~~** 다음.")
 
 
-def _question_board(columns, rows=32, *, prompt=BOARD_PROMPT, selected=True, match=True, sent=False):
+def _question_board(columns, rows=32, *, prompt=BOARD_PROMPT, selected=True, match=True, sent=False,
+                    kind="question"):
     from tools.fleet.explorer.frame import draw
     from tools.fleet.explorer.state import NavState
     from tools.fleet.explorer.view_model import ExplorerViewModel
 
     ref = {"id": "wait", "harness": "claude", "session_id": "synthetic", "request_id": "request", "question_id": "trail"}
-    record = {**ref, "tag": "wait", "ref": ref, "h": "claude", "kind": "question",
+    record = {**ref, "tag": "wait", "ref": ref, "h": "claude", "kind": kind,
               "session_tag": "aa", "wait": "1m", "sent": sent}
     spec = {"id": "trail", "question": prompt, "choices": [
         {"value": "east-id", "label": "동문", "description": "~~이전 안내~~를 거둬요."}, "연못"]}
-    envelope = {**ref, "kind": "question", "state": "open", "support": {"supported": True},
+    envelope = {**ref, "kind": kind, "state": "open", "support": {"supported": True},
                 "detail": {"questions": [spec]}, "native_ref": {"transport": "fixture", "epoch": 1}}
     overlay = {"ref": ref if match else {**ref, "request_id": "other"}, "detail": envelope, "state": "open"}
     state = NavState(view="QUESTIONS", title="QUESTIONS", question_overlay=overlay,
@@ -228,6 +229,10 @@ class FleetQuestionPainting(unittest.TestCase):
             row, _ = self.title(_question_board(108, **variant))
             self.assertNotIn("Cafe", row)
             self.assertIn("question", row)
+
+    def test_approval_title_keeps_its_literal_operation_text(self):
+        row, _ = self.title(_question_board(108, prompt="Run **a literal glob**?", kind="approval"))
+        self.assertIn("Run **a literal glob**?", row)
 
     def test_incomplete_title_clips_in_cells_and_keeps_the_age(self):
         row, cells = self.title(_question_board(84, prompt="**Café 한글 " + "넓은글자" * 20))
