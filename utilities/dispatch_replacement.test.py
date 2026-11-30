@@ -6675,6 +6675,42 @@ class ClosedNativeFrameCapacityRecoveryTest(unittest.TestCase):
             self.assertIsNotNone(R._capacity_hold(self.jobs,self.meta,allow_frame_peer=True))
         self.assertEqual(self.jobs.read_bytes(),before)
 
+    def test_light_frame_retry_uses_the_light_history_to_find_the_peer(self):
+        route = json.loads(self.path.read_text())
+        route["dispatch_evidence"] = {"tuples": [
+            {"status": "supported", "child_harness": harness}
+            for harness in ("claude", "codex", "opencode")
+        ]}
+        route["dispatch_allocation"].update(
+            split_light_history=True, harness_weights={"codex": 0.2},
+        )
+        for node in route["nodes"]:
+            node["harness_policy"] = {
+                "primary": ["claude", "codex", "opencode"], "relief": [],
+                "last_resort": [], "promote_relief_below": 0,
+            }
+        history = [("balanced", "codex")] * 30 + [("light", "opencode")]
+        with self.jobs.open("a", encoding="utf-8") as stream:
+            for i, (profile, harness) in enumerate(history):
+                stream.write(f"t\tdone\t/r\t/w\tx{i}\tattempt_schema_version=2,registered_worker=1,"
+                             f"attempt_id=att-{i:012d},model_profile={profile},harness={harness}\n")
+        capacity = R._capacity_reader()
+        with mock.patch.object(R, "_route", return_value=(None, route)), \
+             mock.patch.object(R, "_same_role_successful_frame_peer_harness", return_value="codex"), \
+             mock.patch("dispatch_capacity_evidence.harness_hold", return_value={"label": "limited"}), \
+             mock.patch("dispatch_capacity_evidence.usage_states", return_value={
+                 "claude": "ok", "codex": "ok", "opencode": "ok"}), \
+             mock.patch("model_config.resolve_config", return_value=({}, "fixture")), \
+             mock.patch("model_profile.resolve_profile_values",
+                        side_effect=lambda h, _c, p: {"model": f"{h}-{p}"}), \
+             mock.patch.object(R, "_capacity_reader", return_value=capacity), \
+             mock.patch.object(capacity, "capacity_report", return_value={
+                 "scores": {"claude": 0, "codex": 90, "opencode": 90}, "sources": {}}):
+            source = {**self.meta, "model_profile": "light"}
+            self.assertIsNone(R._capacity_hold(self.jobs, source, allow_frame_peer=True))
+            route["dispatch_allocation"].pop("split_light_history")
+            self.assertIsNotNone(R._capacity_hold(self.jobs, source, allow_frame_peer=True))
+
     def test_wrong_raw_identity_auth_runtime_and_non_capacity_results_are_refused(self):
         self.assertIsNone(self.kind(reconcile_reason="terminal-invalid:claude-result-auth"))
         self.assertIsNone(self.kind(note="dead-worker-fail", failure_class="fail"))

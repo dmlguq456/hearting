@@ -3,6 +3,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import importlib.util
+from collections import Counter
 from pathlib import Path
 import tempfile
 import unittest
@@ -18,6 +19,11 @@ class DispatchAllocationTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("dispatch_allocation", MODULE)
         cls.allocation = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.allocation)
+        capacity_spec = importlib.util.spec_from_file_location(
+            "harness_capacity_for_allocation", MODULE.with_name("harness-capacity.py"),
+        )
+        cls.capacity = importlib.util.module_from_spec(capacity_spec)
+        capacity_spec.loader.exec_module(cls.capacity)
 
     def test_recent_exact_attempt_counts_and_least_used_ranking(self):
         with tempfile.TemporaryDirectory() as td:
@@ -133,6 +139,61 @@ class DispatchAllocationTest(unittest.TestCase):
         self.assertIsNone(effective({"field_weights": {}}))
         self.assertIsNone(effective(None))
         self.assertEqual(effective({"harness_weights": weights, "field_weights": {}}), weights)
+
+    def test_light_and_other_work_keep_their_shares_in_a_mixed_registry(self):
+        adapters = self.allocation.HARNESSES
+        base = {
+            "strategy": "balanced", "window": 30,
+            "harness_weights": {"codex": 0.5, "opencode": 0.2},
+            "field_weights": {"claude": 0.95, "codex": 0.85, "opencode": 1.0},
+            "depth_affinity": {"owner": "claude"}, "depth_affinity_weight": 0.6,
+        }
+        allocation = self.allocation.with_light_history(base)
+        states = dict.fromkeys(adapters, "ok")
+
+        def replay(profiles, scores, allocation):
+            results = {profile: [] for profile in set(profiles)}
+            with tempfile.TemporaryDirectory() as td:
+                jobs = Path(td) / "jobs.log"
+                for i, profile in enumerate(profiles):
+                    policy = {"primary": list(adapters if profile != "deep" else adapters[:2])}
+                    applied = self.allocation.allocation_for_profile(allocation, profile)
+                    counts = self.allocation.attempt_counts(
+                        jobs, window=applied["window"], allocation=applied, profile=profile,
+                    )
+                    selected = self.capacity.select(
+                        policy, states, counts, adapters, scores, strategy=applied["strategy"],
+                        preferred=self.capacity.preferred_for_depth(applied, 1),
+                        affinity_weight=applied["depth_affinity_weight"],
+                        harness_weights=self.allocation.effective_harness_weights(applied),
+                    )[0]
+                    results[profile].append(selected)
+                    with jobs.open("a", encoding="utf-8") as stream:
+                        stream.write(f"t\tdone\t/r\t/w\ttest\tattempt_id=att-{i:012d},"
+                                     f"registered_worker=1,attempt_schema_version=2,"
+                                     f"model_profile={profile},harness={selected}\n")
+            return results
+
+        scores = dict.fromkeys(adapters, 90)
+        light = replay(["light"] * 60, scores, allocation)["light"]
+        self.assertEqual(set(light), set(adapters))
+        self.assertTrue(all(19 <= count <= 21 for count in Counter(light).values()), Counter(light))
+        self.assertNotEqual(replay(["light"] * 60, scores, base)["light"], light)
+        for empty in adapters:
+            with self.subTest(empty=empty):
+                result = replay(["light"] * 60, {**scores, empty: 0}, allocation)["light"]
+                self.assertEqual(set(result), set(adapters) - {empty})
+                self.assertTrue(all(29 <= count <= 31 for count in Counter(result).values()), Counter(result))
+
+        higher = replay(["balanced", "balanced", "deep"] * 60, scores, base)
+        mixed = replay(["balanced", "balanced", "deep", "light"] * 60, scores, allocation)
+        self.assertEqual(mixed, {**higher, "light": light})
+        normal = replay(["balanced"] * 60, scores, base)["balanced"]
+        alternating = replay(["light", "balanced"] * 60, scores, allocation)
+        self.assertEqual(alternating, {"light": light, "balanced": normal})
+        self.assertLessEqual(2 * normal.count("codex"), normal.count("claude"))
+        self.assertLess(normal.count("opencode"), normal.count("codex"))
+        self.assertNotIn("opencode", mixed["deep"])
 
     def test_every_caller_that_hands_weights_to_the_selector_goes_through_the_one_product(self):
         # The product lives in one place; a caller that passes `harness_weights` straight from the
