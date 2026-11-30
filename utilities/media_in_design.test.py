@@ -43,6 +43,7 @@ import worker_bootstrap as W  # noqa: E402
 from fleet import session_panel  # noqa: E402
 
 GRAPH = "build,render,visual-verify,critic-review"
+INTENSITIES = ("standard", "strong", "thorough", "adversarial")
 FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
 
 
@@ -112,12 +113,38 @@ class MediaRouteTest(unittest.TestCase):
         self.assertFalse(artifact_context.scope_matches("render-output", ["render-output"]))
 
     def test_only_the_media_mode_offers_render(self):
-        self.assertIn("render", [n["id"] for n in self.compose(capability_mode="media")["nodes"]])
-        with self.assertRaisesRegex(ValueError, "compose-graph-unknown-node:render"):
-            self.compose(capability_mode="default")
+        for intensity in INTENSITIES:
+            with self.subTest(mode="default", intensity=intensity):
+                with self.assertRaisesRegex(ValueError, r"^compose-graph-unknown-node:render\b"):
+                    self.compose(capability_mode="default", intensity=intensity)
+            with self.subTest(mode="media", intensity=intensity):
+                route = self.compose(capability_mode="media", intensity=intensity)
+                self.assertIn("render", [n["id"] for n in route["nodes"]])
+                R.verify_route(route, self.project)
         route = self.compose(capability_mode="default", graph="build,visual-verify,critic-review")
         self.assertEqual([n["id"] for n in route["nodes"]], ["build", "visual-verify", "critic-review"])
         self.assertNotEqual(route["capability_mode"], "media")
+
+    def test_other_modes_keep_their_optional_parts(self):
+        registry = R.TOPO.load_registry()
+        cases = (
+            ("autopilot-lab", "setup", "scaffold,resume-run,run-verify,host-run,handoff"),
+            ("autopilot-lab", "eval", "eval-spec,eval-smoke,eval-run,metrics,diagnose,host-run,report"),
+            *(("analyze-project", mode, "analysis,qa") for mode in ("code", "doc", "paper")),
+        )
+        for capability, mode, graph in cases:
+            base = R.TOPO.resolve_recipe(registry, capability, mode)
+            selected = graph.split(",")
+            for intensity in INTENSITIES:
+                with self.subTest(capability=capability, mode=mode, intensity=intensity):
+                    recipe = R.compose_subgraph_recipe(
+                        registry, base, [(node, None) for node in selected],
+                        group_intensity=intensity, complete_group_consumers=True, capability_mode=mode,
+                    )
+                    self.assertEqual(
+                        [node["id"] for node in recipe["standard_plus"]["nodes"] if node["id"] in selected],
+                        selected,
+                    )
 
     def test_render_is_optional_even_in_media_mode(self):
         route = self.compose(graph="build,visual-verify,critic-review")
@@ -167,6 +194,23 @@ class MediaUnitsTest(unittest.TestCase):
         self.assertIn("unavailable", branch)
         self.assertIn("미확인", branch)
         self.assertIn("never `done`", branch)
+
+    def test_media_render_checks_all_write_targets_before_execution(self):
+        media = _flat(_unit_text("maker").partition("### Branch: media")[2])
+        self.assertRegex(
+            media, r"Before running the command, .*outputs, caches and side files.*`realpath`"
+                   r".*`git ls-files -- <path>`.*Stop and report.*outside the project or tracked",
+        )
+
+    def test_media_critic_reads_the_verifiers_saved_stills(self):
+        path = "`designs/04_review/verify/stills/`"
+        self.assertIn(path, _unit_text("verifier"))
+        self.assertIn(f"read the verifier's extracted stills from {path}", _flat(_unit_text("critic")))
+
+    def test_media_sound_requires_listening_as_well_as_measurements(self):
+        verifier = _flat(_unit_text("verifier"))
+        self.assertIn("If you cannot listen, record `audio check: unavailable`", verifier)
+        self.assertIn("measurements alone never qualify as `done`", verifier)
 
     def test_the_capability_and_workflow_name_the_mode_and_the_choice(self):
         capability = _flat((ROOT / "capabilities" / "autopilot-design.md").read_text(encoding="utf-8"))

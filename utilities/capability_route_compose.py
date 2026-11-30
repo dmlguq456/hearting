@@ -351,7 +351,7 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
     if complete_group_consumers and group_intensity is not None and ORDER[group_intensity] >= ORDER["strong"]:
         return _complete_compose_group_consumers(registry, base_recipe, graph_spec, find_input,
             preserve_base_dependencies=preserve_base_dependencies,
-            extra_stages=extra_stages, group_intensity=group_intensity)
+            extra_stages=extra_stages, group_intensity=group_intensity, capability_mode=capability_mode)
     host = base_recipe["capability"]
     base_nodes = {node["id"]: node for node in base_recipe["standard_plus"]["nodes"]}
     # An optional part is offered only in the modes it names (a recipe shared by two modes, such as

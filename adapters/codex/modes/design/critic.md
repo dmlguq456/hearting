@@ -69,13 +69,18 @@ rendered result or, before implementation, the visual approach in a code plan.
 
 ### Rendered-result branch
 
-Render the target through the adapter visual harness — never critique code or SVG as
-text. In `media` mode, the verifier's extracted stills are the rendered result. Inspect console output first, then the captured images directly; standalone SVG or
-mermaid may be rasterized to PNG instead. Where the runtime supports it, capture
-responsive viewports and interaction states, crop suspicious regions, and cross-check
+In `media` mode, read the verifier's extracted stills from `designs/04_review/verify/stills/`
+under the cycle artifact directory and inspect them directly. Report missing stills as
+unavailable. Skip visual critique for audio-only work.
+
+For other modes, render the target through the adapter visual harness. Inspect console output
+first, then the captured images directly. Standalone SVG or mermaid may be rasterized to PNG.
+Where the runtime supports it, capture responsive viewports and interaction states, crop
+suspicious regions, and cross-check
 contrast and box measurements numerically; on a single-snapshot runtime, state that
-limit honestly and critique only what was seen. Evaluate all six axes from observed
-evidence and triage findings by severity.
+limit honestly and critique only what was seen.
+
+Evaluate all six axes from observed evidence and triage findings by severity.
 
 ### Plan-review branch (pre-render, autopilot-code plan stage, ui/visual tasks)
 

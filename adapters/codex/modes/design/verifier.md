@@ -88,18 +88,22 @@ maker's HTML.
 
 - **Stills**: extract frames from the final file (for example `ffmpeg -ss <t> -i <file>
   -frames:v 1`) at scene start and end, just before and after a transition, and wherever a
-  caption and a banner overlap. Read the times from the scene timetable; inspect the
-  images in this context only.
+  caption and a banner overlap. Read the times from the scene timetable and inspect the
+  images directly. Save them in `stills/` beside this node's declared `verdict.yaml` under the
+  cycle artifact directory (`designs/04_review/verify/stills/` for the primary verifier).
 - **Length**: compare total, per-scene, and audio length with the timetable
   (`ffprobe`); a mismatch is a failure.
 - **Layer 1 read for media**: `console.errors_zero` → decode or render errors
   (`ffmpeg -xerror -v error -i <file> -f null -`); `layout.no_overflow` → right-edge
   clipping; `layout.no_overlap` → a caption or banner hiding content; `layout.no_zero_box` →
   a black frame or a silent stretch; `components.token_contract` → screen spec.
-- An image set is read the same way, each image as a still (order, clipping). Audio-only
-  work skips stills and checks decode, length and silent stretches.
-- A file you cannot open, or sound you cannot measure, is `unavailable` with the reason
-  "미확인" under "Rendering unavailable" below — never `done`. A person's viewing happens
+- For an image set, check order and clipping and save each image as a still in the same directory.
+  Audio-only work skips stills.
+- **Audio**: listen to the rendered sound as well as checking decode, length and silent stretches.
+  If you cannot listen, record `audio check: unavailable` with the reason "미확인".
+  Length, decode and silence measurements alone never qualify as `done`.
+- If you cannot open a file or measure its sound, mark the affected check `unavailable` with the
+  reason "미확인" under "Rendering unavailable" below, never `done`. A person's viewing happens
   later in the capability's "Ending in a Choice" step.
 
 ### Layer 1 — deterministic breakage (zero tolerance)
