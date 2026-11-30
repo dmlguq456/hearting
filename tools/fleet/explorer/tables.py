@@ -2538,6 +2538,7 @@ def draw_questions(grid, vm, state, x=34, y=3, words_room=None):
     use = max(0, grid.cols - x - 2)
     right, bottom = x + use + 1, grid.rows - 5
     from .grid import put_fit
+    from .question_markdown import clip_question_parts, question_preview
     from .state import older_waits_shown
     all_questions = tuple(vm.questions or ())
     current_questions = tuple(item for item in all_questions if not item.get("older"))
@@ -2615,18 +2616,22 @@ def draw_questions(grid, vm, state, x=34, y=3, words_room=None):
                         for key in ("harness", "session_id", "request_id", "turn_id",
                                     "route_id", "question_id"))):
             private = overlay
-        first = None
+        prompt = ""
+        markdown_title = False
         if private is not None and hasattr(detail, "get") and detail.get("state") != "unknown":
             from .state import question_items
             specs = question_items(detail)
-            first = (_question_text(specs[0], detail) if specs else
-                     detail.get("detail") if isinstance(detail.get("detail"), str) else None)
+            prompt = (_question_text(specs[0], detail) if specs else
+                      detail.get("detail") if isinstance(detail.get("detail"), str) else None)
             if isinstance(detail.get("detail"), Mapping) and not specs:
-                first = detail["detail"].get("operation") or detail["detail"].get("question")
-            first = str(first).strip().splitlines()[0] if first and str(first).strip() else None
+                prompt = detail["detail"].get("operation") or detail["detail"].get("question")
+            prompt = str(prompt or "")
+            markdown_title = bool(prompt.strip()) and (bool(specs) or detail.get("kind") == "question")
         limit = max(text_x, wait_x - 2)
-        if first:
-            parts = [(first, "soft")]
+        if markdown_title:
+            parts = question_preview(prompt)
+        elif prompt.strip():
+            parts = [(prompt.strip().splitlines()[0], "soft")]
         elif "session_tag" not in question and question.get("title") is not None:
             parts = [(str(question["title"]), "hb_" + str(question.get("h") or "·"))]
         else:
@@ -2637,7 +2642,12 @@ def draw_questions(grid, vm, state, x=34, y=3, words_room=None):
             line = sent_answer_line(wait=question.get("answer_wait") or "", mark=False)
             parts = [*[(text, "dim") for text, _key in line], (" · ", "dim"),
                      *[(text, "dim") for text, _key in parts]]
-        put_fit(grid, text_x, y, parts, limit=limit)
+        if markdown_title:
+            cursor = text_x
+            for text, key in clip_question_parts(parts, limit - text_x):
+                cursor = grid.put(cursor, y, text, key, limit=limit, combine=True)
+        else:
+            put_fit(grid, text_x, y, parts, limit=limit)
         if is_open:
             _tint_row(grid, y, x - 1, right, 236)
         y += 1

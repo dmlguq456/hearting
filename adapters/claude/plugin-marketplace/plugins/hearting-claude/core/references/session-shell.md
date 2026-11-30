@@ -945,15 +945,19 @@ keeping wide characters and combining marks whole. Nothing new is stored.
 A press on a route, request or message row opens its popup (above) and nothing
 in place; while no popup stands focus, `empty` and the native input frontier stay
 as they were.
-The question popup, Fleet's unfolded question, and the panel's one-line preview use the same question
-Markdown presentation. The first prose question ending in `?` stands in bold with a blank row after it.
+The question popup, Fleet's unfolded question and matching private question title, and the panel's
+one-line preview use the same question Markdown presentation. The first prose question ending in
+`?` stands in bold with a blank row after it.
 The renderer keeps authored line breaks and paragraph gaps and draws headings, quotes, rules,
 numbered and nested lists with hanging indents, bold, italics, strike, inline and block code, links,
 and paths. Unmatched markers and literal code stay readable. Links show their destination as text.
+The shell uses native terminal strike. Fleet's curses painter uses a combining stroke on one-cell
+glyphs and dims wider glyphs with their original text and other emphasis intact.
 Tables use box rules, highlighted headers, right-aligned numbers with their units, and cells that
 wrap at spaces or terminal-cell boundaries. When the minimum column widths exceed the available
 space, the trailing columns continue below each row in order with that row's identifier and the
-column header. The panel takes the first rendered line and offers the full question in the popup.
+column header. Fleet's private question title and the panel preview take the first rendered line.
+The full question appears in Fleet's unfolded row and the shell popup.
 Choice labels use the same inline styles, and recommendations and descriptions stay dim beneath
 the choice styling. The question text, choice values and order, and answer record keep their originals.
 Question prose wraps as the MESSAGES popup's does: at spaces first, keeping leading indent and inner

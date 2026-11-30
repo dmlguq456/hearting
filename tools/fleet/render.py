@@ -3691,6 +3691,11 @@ _EXPLORER_DRAW_CACHE = None
 _EXPLORER_PAINT_ROW_MAX_BYTES = 40 * 1024
 
 
+def _is_question_strike(key):
+    markdown = question_style_parts(key)
+    return markdown is not None and "s" in markdown[1]
+
+
 def _explorer_paint_runs(frame, height, width):
     """Compile one immutable cell frame; animation and attributes stay live."""
     from itertools import groupby
@@ -3727,9 +3732,11 @@ def _explorer_paint_runs(frame, height, width):
             lead = 0
             while glyphs[lead] == "":
                 lead += 1
-            if (len(text) == len(glyphs) - lead and text.isascii() and text.isprintable()) or (
-                    all(run_safe(char) for char in text)
-                    and sum(cell_width(char) for char in text) == len(glyphs) - lead):
+            # Strike needs each cell's width and any attached combining marks.
+            if not _is_question_strike(style[0]) and (
+                    (len(text) == len(glyphs) - lead and text.isascii() and text.isprintable())
+                    or (all(run_safe(char) for char in text)
+                        and sum(cell_width(char) for char in text) == len(glyphs) - lead)):
                 runs.append((y, start + lead, text, style))
             else:
                 runs.extend((y, start + offset, glyph, style)
@@ -3757,8 +3764,7 @@ def _draw_explorer_frame(stdscr, frame, snapshot, *, stale=False):
         struck = set()
         runs = _explorer_paint_runs(frame, h, w)
         for style in dict.fromkeys(run[3] for run in runs):
-            markdown = question_style_parts(style[0])
-            if markdown and "s" in markdown[1]:
+            if _is_question_strike(style[0]):
                 struck.add(style)
             try:
                 attrs[style] = _key_attr(*style) | dim
@@ -3783,9 +3789,13 @@ def _draw_explorer_frame(stdscr, frame, snapshot, *, stale=False):
             if not stale and style[0] in _EXPLORER_SPIN_KEYS and "⠏" in text:
                 text = text.replace("⠏", spin)
             if style in struck:
-                # ncurses has no strike attribute. A combining stroke paints
-                # over the glyph in this cell without advancing the cursor.
-                text = "".join(char + "\u0336" if not char.isspace() and cell_width(char) else char for char in text)
+                # A combining stroke can split wide glyphs during shaping.
+                # Keep the glyph and its marks intact and dim it in that case.
+                width = cell_width(text[0])
+                if width > 1:
+                    attr |= curses.A_DIM
+                elif width == 1 and not text[0].isspace():
+                    text += "\u0336"
             try:
                 stdscr.addstr(y, x, text, attr)
             except Exception:

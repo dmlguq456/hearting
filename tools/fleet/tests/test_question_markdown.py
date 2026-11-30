@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -126,6 +127,127 @@ class Markdown(unittest.TestCase):
         self.assertEqual([hit.action for hit in grid.hits if hit.action[:1] == ("question.choice",)],
                          [("question.choice", "trail", "east-id"), ("question.choice", "trail", "연못")])
         self.assertEqual(spec["choices"][0], {"label": "~~옛 길~~", "value": "east-id"})
+
+
+BOARD_PROMPT = ("**Café 정비 계획\n다음 줄**을 확인해요.\n\n"
+                "~~지난 계획~~, ~~*이전 기준*~~, **~~Café 한글 X~~** 다음.")
+
+
+def _question_board(columns, rows=32, *, prompt=BOARD_PROMPT, selected=True, match=True, sent=False):
+    from tools.fleet.explorer.frame import draw
+    from tools.fleet.explorer.state import NavState
+    from tools.fleet.explorer.view_model import ExplorerViewModel
+
+    ref = {"id": "wait", "harness": "claude", "session_id": "synthetic", "request_id": "request", "question_id": "trail"}
+    record = {**ref, "tag": "wait", "ref": ref, "h": "claude", "kind": "question",
+              "session_tag": "aa", "wait": "1m", "sent": sent}
+    spec = {"id": "trail", "question": prompt, "choices": [
+        {"value": "east-id", "label": "동문", "description": "~~이전 안내~~를 거둬요."}, "연못"]}
+    envelope = {**ref, "kind": "question", "state": "open", "support": {"supported": True},
+                "detail": {"questions": [spec]}, "native_ref": {"transport": "fixture", "epoch": 1}}
+    overlay = {"ref": ref if match else {**ref, "request_id": "other"}, "detail": envelope, "state": "open"}
+    state = NavState(view="QUESTIONS", title="QUESTIONS", question_overlay=overlay,
+                     folds=(("qsel:QUESTIONS", "wait"),) if selected else ())
+    return draw(ExplorerViewModel(questions=(record,)), state, columns, rows, beat=1)
+
+
+def _paint_question_board(screen):
+    from tools.fleet import render
+
+    rows, columns = screen.getmaxyx()
+    render._init_colors()
+    render._draw_explorer_frame(screen, _question_board(columns, rows), {})
+
+
+def _question_terminal_output(columns, *, no_color):
+    import errno
+    import fcntl
+    import pty
+    import select
+    import struct
+    import termios
+    import time
+
+    paint = ("import curses, sys; sys.path.insert(0, sys.argv[1]); "
+             "from tools.fleet.tests.test_question_markdown import _paint_question_board; "
+             "curses.wrapper(_paint_question_board)")
+    env = dict(os.environ, TERM="xterm-256color", LC_ALL="C.UTF-8", NO_COLOR="1" if no_color else "")
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, columns, 0, 0))
+        with subprocess.Popen([sys.executable, "-I", "-B", "-c", paint, str(ROOT)], env=env,
+                              stdin=slave, stdout=slave, stderr=slave, start_new_session=True) as child:
+            os.close(slave)
+            slave = None
+            output = bytearray()
+            deadline = time.monotonic() + 10
+            try:
+                while select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                    try:
+                        data = os.read(master, 65536)
+                    except OSError as error:
+                        if error.errno != errno.EIO:
+                            raise
+                        break
+                    if not data:
+                        break
+                    output.extend(data)
+                if child.wait(timeout=1):
+                    raise AssertionError(output.decode(errors="replace"))
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        return output.decode("utf-8")
+    finally:
+        os.close(master)
+        if slave is not None:
+            os.close(slave)
+
+
+class FleetQuestionPainting(unittest.TestCase):
+    @staticmethod
+    def title(frame):
+        hit = next(hit for hit in frame.hits if hit.action[:2] == ("question.open", "wait"))
+        return frame.text_rows()[hit.y], frame.cells[hit.y]
+
+    def test_private_title_uses_the_whole_source_to_paint_one_line(self):
+        row, cells = self.title(_question_board(108))
+        self.assertIn("Café 정비 계획", row)
+        self.assertNotIn("**", row)
+        self.assertNotIn("다음 줄", row)
+        accent = next((key, tint) for glyph, key, tint in cells if glyph == "é")
+        self.assertTrue(style_components(accent[0])["bold"])
+        self.assertEqual(accent[1], 236)
+
+        row, cells = self.title(_question_board(108, sent=True))
+        self.assertIn("Café 정비 계획", row)
+        self.assertIn("✓", row)
+        self.assertEqual(next(key for glyph, key, _ in cells if glyph == "é"), "dim")
+
+        for variant in ({"selected": False}, {"match": False}):
+            row, _ = self.title(_question_board(108, **variant))
+            self.assertNotIn("Cafe", row)
+            self.assertIn("question", row)
+
+    def test_incomplete_title_clips_in_cells_and_keeps_the_age(self):
+        row, cells = self.title(_question_board(84, prompt="**Café 한글 " + "넓은글자" * 20))
+        self.assertIn("**Café 한글", row)
+        self.assertIn("…", row)
+        self.assertIn("1m", row)
+        self.assertEqual(len(cells), cell_width(row))
+
+    def test_real_curses_keeps_wide_strike_readable_and_paints_the_title(self):
+        for no_color in (False, True):
+            with self.subTest(no_color=no_color):
+                output = _question_terminal_output(108, no_color=no_color)
+                # Inspect the UTF-8 that curses sent to the PTY, including its combining marks.
+                plain = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\([AB])", "", output)
+                self.assertIn("Café 정비 계획", plain)
+                self.assertNotIn("**Cafe", plain)
+                for words in ("지난 계획", "이전 기준", "이전 안내"):
+                    self.assertIn(words, plain)
+                self.assertIn("C\u0336a\u0336f\u0336e\u0301\u0336 한글 X\u0336 다음", plain)
+                self.assertNotRegex(plain, r"[가-힣]\u0336")
 
 
 JS = r"""
