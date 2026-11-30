@@ -712,7 +712,6 @@ class RealTerminalTest(unittest.TestCase):
             terminal.child.wait(timeout=deadline - time.monotonic())
         except subprocess.TimeoutExpired:
             self.fail("explorer did not exit within 15 seconds of q\n" + self.stderr_log())
-        self.assertLessEqual(time.monotonic(), deadline, "explorer exited more than 15 seconds after q")
         self.assertEqual(terminal.child.returncode, 0)
         terminal.read_for(1.0)
         self.assertIn(b"\x1b[?1006l\x1b[?1002l", bytes(terminal.received).rsplit(b"~", 1)[-1])
