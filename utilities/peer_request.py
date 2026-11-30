@@ -349,15 +349,33 @@ def _same(left, right):
     return (left.get("harness"), left.get("session_id")) == (right.get("harness"), right.get("session_id"))
 
 
+@contextlib.contextmanager
+def _request_lineage(read_context):
+    """Use compact rows only in a request-local pass if the display has no graph."""
+    needs_graph = getattr(read_context, "needs_pinned_lineage_graph", None)
+    if needs_graph is None or getattr(read_context, "compact_lineage", False) or not needs_graph():
+        yield read_context
+        return
+    from peer_read_context import PeerReadContext
+
+    relations = PeerReadContext(compact_lineage=True)
+    with relations.pinned_lineage():
+        yield relations
+
+
 def _predecessors(harness, sid, *, read_context=None):
     """Sessions whose confirmed successor is ``sid`` (reverse lineage, verified forward)."""
+    with _request_lineage(read_context) as context:
+        return _find_predecessors(harness, sid, context)
+
+
+def _find_predecessors(harness, sid, read_context):
     try:
         import dispatch_seat_handover as handover
         from peer_read_context import PeerReadContext
-        # The runner-published compact rows stand in for unchanged ledgers; a
-        # missing or unusable file falls back to the full read.
         context = read_context or PeerReadContext(compact_lineage=True)
-        graph = (handover._pass_lineage_graph(context) if read_context is not None
+        graph = (handover._pass_lineage_graph(context, reuse_compact=getattr(context, "compact_lineage", False))
+                 if read_context is not None
                  else handover.lineage_graph(read_context=context))
         reverse = {}
         for edge_harness, origin, target in graph.edges:
@@ -791,7 +809,12 @@ def session_requests(harness, sid, *, read_context=None):
     confirmation is finished here first (:func:`settle`). A request whose first
     revision has no seal stays listed (state `preparing`, not confirmed).
     The panel can share its lineage observation for the display filters here."""
-    predecessors = _predecessors(harness, sid, read_context=read_context)
+    with _request_lineage(read_context) as context:
+        return _session_requests(harness, sid, context)
+
+
+def _session_requests(harness, sid, read_context):
+    predecessors = _find_predecessors(harness, sid, read_context)
     keys = {"%s:%s" % (harness, sid)} | {"%s:%s" % (harness, old) for old in predecessors}
     me = {"harness": harness, "session_id": sid}
     out, received = [], []

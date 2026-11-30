@@ -1234,6 +1234,18 @@
    "en": "projects {projects} · memory database {state}",
    "ko": "프로젝트 {projects} · 메모리 DB {state}"
   },
+  "fleet.models.assign_after_clear": {
+   "en": "Choose a model and apply it to make this profile available.",
+   "ko": "모델을 골라 적용하면 이 등급에 배정할 수 있습니다."
+  },
+  "fleet.models.clear": {
+   "en": "[ clear ]",
+   "ko": "[ 비우기 ]"
+  },
+  "fleet.models.clear_preview": {
+   "en": "→ not set · no dispatch",
+   "ko": "→ 모델 없음 · 배정 안 함"
+  },
   "fleet.models.tidy_shared": {
    "en": "applies to all three harnesses · change it with Apply",
    "ko": "세 하네스 공통 · 설정은 Apply로 변경"

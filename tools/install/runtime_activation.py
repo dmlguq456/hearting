@@ -4133,7 +4133,6 @@ def capture_runtime_state(
         raise ActivationError(f"unsupported runtime: {runtime}")
     _validate_scope(runtime, scope)
     _validate_state_dir(runtime, scope)
-    _recover_transactions(runtime, scope)
     full_copy_paths = _activation_owned_paths(runtime, source, scope)
     candidate_paths = list(full_copy_paths)
     locks = safe_fs.TargetLocks(candidate_paths)
@@ -4141,6 +4140,13 @@ def capture_runtime_state(
         locks.__enter__()
     except safe_fs.SafetyError as exc:
         raise ActivationError(str(exc)) from exc
+    try:
+        # A journal seen only under the invocation locks belongs to no live activation.
+        _recover_transactions(runtime, scope)
+        full_copy_paths = _activation_owned_paths(runtime, source, scope)
+    except BaseException:
+        locks.__exit__(None, None, None)
+        raise
     snapshot_root = Path(tempfile.mkdtemp(prefix=f"harness-{runtime}-rollback-"))
     backup_root = snapshot_root / "backup"
     records: List[dict] = []
