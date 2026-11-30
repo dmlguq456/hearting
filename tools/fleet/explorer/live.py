@@ -1408,6 +1408,11 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
             "worker_contexts": worker_contexts, "subworker": None,
             "current": current,
         }
+        if owner_open:
+            from .owner_note import target_for
+            target = target_for(_get(runner, "_registry_path"), _get(runner, "_registry_metadata"), record)
+            if target is not None:
+                route["owner_note_target"] = target
         if worker_context_index is not None:
             route["worker_context_index"] = worker_context_index
         doer_job = (selected_worker if worker_context_index is not None

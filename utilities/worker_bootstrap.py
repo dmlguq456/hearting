@@ -858,6 +858,10 @@ def node_scope_prompt(scope: "NodeScope") -> str:
         lines.append("Cycle-wide artifact scope covers only the approved task's deliverables, not other work or cycles.")
     if source_scope:
         lines.append(f"worktree_source_scope={json.dumps(source_scope, ensure_ascii=False)}")
+    if "render-output" in scope.write_scope:
+        lines.append(f"render_root={scope.worktree_dir or 'unresolved'}. Render into the project's own output folder "
+                     "(out/ or build/ as the task names it) and reuse its cache; do not copy the folder. "
+                     "Tracked source stays read-only; keep notes and stills in the cycle records.")
     if "target-artifact" in scope.write_scope:
         lines.append(f"project_document_root={scope.worktree_dir or 'unresolved'}. "
                      "Keep the document at the user's stated project path from the first draft; "

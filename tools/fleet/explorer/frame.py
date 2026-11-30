@@ -406,6 +406,10 @@ def draw(view_model, nav_state=None, cols=140, rows=45, beat=1):
     pane_layout = (pane_x, content_top, int(cols), scroll_end, effective, pane_max,
                    max(1, scroll_end - content_top) if scroll_end < body_end else viewport_rows,
                    bool(overflow))
+    if state.owner_note is not None:
+        from .owner_note import draw_popup
+        draw_popup(grid, state.owner_note)
+        grid.hits.clear()
     return CellFrame(grid.snapshot(), tuple(grid.hits), int(cols), int(rows),
                      _scope_title(vm, state), state.status, pane_layout, tree_layout,
                      tuple(getattr(page, "answer_layout", ()) or ()))
