@@ -1286,6 +1286,38 @@
    "en": "could not read · {reason}",
    "ko": "읽지 못함 · {reason}"
   },
+  "fleet.owner_note.action": {
+   "en": "Note",
+   "ko": "한마디"
+  },
+  "fleet.owner_note.active_turn": {
+   "en": "Current turn if active, otherwise next turn",
+   "ko": "지금 차례 · 없으면 다음 차례"
+  },
+  "fleet.owner_note.changed": {
+   "en": " — changed",
+   "ko": " — 대상 바뀜"
+  },
+  "fleet.owner_note.next_turn": {
+   "en": "Next turn",
+   "ko": "다음 차례"
+  },
+  "fleet.owner_note.pending": {
+   "en": "Pending",
+   "ko": "대기"
+  },
+  "fleet.owner_note.received": {
+   "en": "Received {time}",
+   "ko": "받음 확인 {time}"
+  },
+  "fleet.owner_note.undelivered": {
+   "en": "Undelivered",
+   "ko": "미전달"
+  },
+  "fleet.owner_note.unknown": {
+   "en": "Unconfirmed",
+   "ko": "확인 못 함"
+  },
   "fleet.peers.connected": {
    "en": "{count} sessions",
    "ko": "{count} 세션"
