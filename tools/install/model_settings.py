@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "utilities"))
 import model_config
 import model_follow_mark
 import model_profile
+import native_agents
 import opencode_runtime
 import safe_fs
 
@@ -28,6 +29,8 @@ class ModelSettingsUsageError(ModelSettingsError):
 # `keep` and `follow` stand where a model goes: they mark the cell (a line-end record)
 # and leave its value alone. Bare words only; a model of that name cannot be set.
 MARKS = ("keep", "follow")
+GENERAL_PURPOSE = "agent/general-purpose"
+_AGENT_CATALOG = "CFG_NATIVE_AGENT_CATALOG"
 
 
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
@@ -183,6 +186,24 @@ def _edit_bytes(raw: bytes, changed: dict[str, str],
     return "".join(lines).encode("utf-8")
 
 
+def _general_purpose_edit(values: dict[str, str], profile: str) -> tuple[str | None, dict[str, str]]:
+    """Change the first effective general-purpose entry, preserving all other catalog tokens."""
+    entries, problems = native_agents.catalog_tokens(values)
+    if problems:
+        raise ModelSettingsError(problems[0])
+    old = next((grade for name, grade in entries if name == "general-purpose"), None)
+    if old == profile:
+        return old, {}
+    catalog = values.get(_AGENT_CATALOG, "")
+    token = f"general-purpose:{profile}"
+    if old is None:
+        catalog = f"{catalog} {token}".strip()
+    else:
+        pattern = r"(?<!\S)" + re.escape(f"general-purpose:{old}") + r"(?!\S)"
+        catalog = re.sub(pattern, token, catalog, count=1)
+    return old, {_AGENT_CATALOG: catalog}
+
+
 def _candidate(adapter: str, values: dict[str, str], target: dict[str, str],
                model: str, budget: str | None) -> tuple[dict[str, str], dict[str, str]]:
     changed: dict[str, str] = {}
@@ -307,7 +328,13 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
     if adapter not in model_config.ADAPTERS:
         raise ModelSettingsError(f"unknown harness: {adapter!r}")
     context_target = _norm(target_name) == "context-window" and "/" not in target_name
-    if context_target:
+    agent_target = target_name == GENERAL_PURPOSE
+    if agent_target:
+        if requested not in model_profile.PORTABLE_PROFILES:
+            raise ModelSettingsUsageError(
+                f"{GENERAL_PURPOSE} takes a native helper profile: " + ", ".join(model_profile.PORTABLE_PROFILES))
+        model, explicit_budget = requested, None
+    elif context_target:
         try:
             model = model_config.parse_context_window(requested)
         except model_config.ModelConfigError as exc:
@@ -351,10 +378,14 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
         except model_config.ModelConfigError as exc:
             raise ModelSettingsError(f"existing user config is malformed: {exc}") from exc
         reason = receipt.reason
-    target = ({"kind": "scalar", "name": "context-window",
-               "key": model_config.CONTEXT_WINDOW_KEY} if context_target else
-              _resolve_target(adapter, target_name, values, source_root=source_root))
-    updated, changed = _candidate(adapter, values, target, model, explicit_budget)
+    if agent_target:
+        target = {"kind": "agent", "name": GENERAL_PURPOSE}
+        old_grade, changed = _general_purpose_edit(values, requested)
+    else:
+        target = ({"kind": "scalar", "name": "context-window",
+                   "key": model_config.CONTEXT_WINDOW_KEY} if context_target else
+                  _resolve_target(adapter, target_name, values, source_root=source_root))
+        _, changed = _candidate(adapter, values, target, model, explicit_budget)
     candidate = _edit_bytes(raw, changed)
     parsed = _check_candidate(adapter, candidate, source_root)
     if target["kind"] == "scalar":
@@ -362,26 +393,32 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
             model_config.resolve_context_window(parsed)
         except model_config.ModelConfigError as exc:
             raise ModelSettingsError(f"candidate context window is invalid: {exc}") from exc
-    elif target["kind"] == "profile":
+    elif target["kind"] == "profile" or agent_target:
+        grade = requested if agent_target else target["profile"]
+        resolved_values = model_config._derive_balanced_values(adapter, parsed) if grade == "balanced" else parsed
         try:
-            model_profile.resolve_profile_values(adapter, parsed, target["profile"])
+            model_profile.resolve_profile_values(adapter, resolved_values, grade)
         except ValueError as exc:
             raise ModelSettingsError(f"candidate profile is invalid: {exc}") from exc
     else:
         tier = target["tier"]
         if not parsed.get(f"CFG_TIER_{tier}_MODEL"):
             raise ModelSettingsError(f"candidate does not declare tier {tier}")
-    context_fields: dict[str, object] = {}
+    target_fields: dict[str, object] = {}
     if target["kind"] == "scalar":
         old_context_window = model_config.resolve_context_window(values)[0]
         new_context_window = model_config.resolve_context_window(parsed)[0]
         old_model = old_budget = new_model = new_budget = None
         unchanged = (target["key"] in values and old_context_window == new_context_window)
-        context_fields = {
+        target_fields = {
             "requested_context_window": new_context_window,
             "old_context_window": old_context_window,
             "new_context_window": new_context_window,
         }
+    elif agent_target:
+        old_model = new_model = old_budget = new_budget = None
+        unchanged = old_grade == requested
+        target_fields = {"old_profile": old_grade, "new_profile": requested}
     else:
         old_profile_values = values
         if target.get("profile") == "balanced" and "CFG_MODEL_PROFILE_BALANCED" not in values:
@@ -399,8 +436,9 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
         new_budget = (new_values.get(f"CFG_TIER_{target['tier']}_{'VARIANT' if adapter == 'opencode' else 'EFFORT'}") if "tier" in target else
                       model_profile.resolve_profile_values(adapter, new_values, target["profile"])["budget"])
         unchanged = old_model == new_model and (explicit_budget is None or old_budget == new_budget)
-    if target["kind"] != "scalar":
         _check_saved_variant(adapter, new_model, new_budget, explicit_budget, variant_observation)
+    display_old = (old_grade or "(not set)") if agent_target else old_model
+    display_new = requested if agent_target else new_model
     if unchanged:
         projected = None
         if target["kind"] == "scalar" and not dry_run and adapter in {"claude", "codex"}:
@@ -420,6 +458,7 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
             except Exception as exc:
                 raise ModelSettingsError(
                     f"models.conf is unchanged at {path}; native context projection failed: {exc}") from exc
+        unchanged_value = f"{display_old} -> {display_new}" if agent_target else f"-> {display_new}"
         return {"operation": "model-set", "status": "unchanged", "exit": 0,
                 "runtime": adapter, "config_path": str(path), "target": target,
                 "requested_model": requested, "old_model": old_model, "new_model": new_model,
@@ -428,18 +467,22 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
                 "lines": ([f"model set: unchanged {adapter} context-window -> {new_context_window} tokens",
                            *(projected or {}).get("report_lines", [])]
                           if target["kind"] == "scalar" else
-                          [f"model set: unchanged {adapter} {target['name']} -> {old_model}"]),
-                **context_fields}
+                          [f"model set: unchanged {adapter} {target['name']} {unchanged_value}"]),
+                **target_fields}
     if dry_run:
+        if agent_target:
+            preview = f"{GENERAL_PURPOSE} {display_old} -> {display_new}"
+        elif context_target:
+            preview = f"context-window -> {new_context_window} tokens"
+        else:
+            preview = f"{target['name']} -> {new_model}"
         return {"operation": "model-set", "status": "planned", "exit": 0,
                 "runtime": adapter, "config_path": str(path), "target": target,
                 "requested_model": requested, "old_model": old_model, "new_model": new_model,
                 "old_budget": old_budget, "new_budget": new_budget, "changed_keys": sorted(changed),
                 "backup": None, "source_reason": reason,
-                "lines": ([f"model set: would update {adapter} context-window -> {new_context_window} tokens"]
-                          if target["kind"] == "scalar" else
-                          [f"model set: would update {adapter} {target['name']} -> {new_model}"]),
-                **context_fields}
+                "lines": [f"model set: would update {adapter} {preview}"],
+                **target_fields}
     if not _locked:
         # Do all authoritative reads again after acquiring the stable canonical lock.
         # Concurrent cooperating edits therefore compose instead of losing keys.
@@ -477,7 +520,7 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
                  f"config: {path}", f"backup: {backup or 'none (new user config)'}"]
         lines.extend(projection_lines)
     else:
-        lines = [f"model set: {adapter} {target['name']} {old_model} -> {new_model}",
+        lines = [f"model set: {adapter} {target['name']} {display_old} -> {display_new}",
                  f"config: {path}", f"backup: {backup or 'none (new user config)'}"]
     if target.get("shared"):
         lines.insert(1, f"shared tier: {target['tier']} (all consumers of this tier follow the change)")
@@ -486,7 +529,7 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
             "requested_model": requested, "old_model": old_model, "new_model": new_model,
             "old_budget": old_budget, "new_budget": new_budget, "changed_keys": sorted(changed),
             "backup": str(backup) if backup else None, "source_reason": reason,
-            "lines": lines, **context_fields}
+            "lines": lines, **target_fields}
 
 
 def parse_text(text: str) -> dict[str, str]:
