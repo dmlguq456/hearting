@@ -223,11 +223,11 @@ class NameTableTest(Base):
     def test_each_name_of_the_table_picks_its_depth(self):
         table = {"light": "light", "Explore": "light", "explorer": "light", "explore": "light", "memory-scout": "light",
                  "balanced": "balanced", "worker": "balanced", "default": "balanced",
-                 "general-purpose": "balanced-deep", "Plan": "balanced-deep", "deep": "deep"}
+                 "general-purpose": "balanced", "Plan": "balanced-deep", "deep": "deep"}
         for name, depth in table.items():
             self.assertEqual(self.depth("claude", claude(subagent_type=name)), depth, name)
             self.assertEqual(self.depth("codex", codex(agent_type=name)), depth, name)
-        self.assertEqual(self.depth("claude", claude()), "balanced-deep")
+        self.assertEqual(self.depth("claude", claude()), "balanced")
         self.assertEqual(self.depth("codex", codex(fork_context=False)), "balanced")
 
     def test_forms_the_brief_cannot_carry_are_left_alone(self):
@@ -929,7 +929,7 @@ class ClaudeHookTest(Base):
     """`hooks/subagent-model-default.sh`: the model policy decides first; with `--redirect` a call it lets
     through may then be redirected; without it (an older session's line) nothing is redirected."""
 
-    def run_hook(self, args, payload, reason):
+    def run_hook(self, args, payload, reason, *, general_model=None, model_override=None):
         tree = Path(tempfile.mkdtemp(prefix="nsr-hook-"))
         self.addCleanup(shutil.rmtree, tree, True)
         (tree / "hooks").mkdir()
@@ -938,14 +938,23 @@ class ClaudeHookTest(Base):
         (tree / "config").mkdir()
         (tree / "config/models.conf").write_text("CFG_TIER_LIGHT_MODEL=sonnet\nCFG_NATIVE_SUBAGENT=light\n"
                                                  "CFG_MAIN_SESSION_ONLY_MODELS=\"fable\"\n")
+        config_home = tree / ".claude"
+        if general_model:
+            agents = config_home / "agents"
+            agents.mkdir(parents=True)
+            (agents / "general-purpose.md").write_text(
+                f"---\nname: general-purpose\nmodel: {general_model}\neffort: high\n---\n")
         self.called = tree / "called"
         (tree / "utilities/native_subagent_redirect.py").write_text(
             "def redirect(harness, payload):\n"
             f"    open({str(self.called)!r}, 'w').write('1')\n"
             f"    return {reason!r}\n")
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(tree), "PYTHONDONTWRITEBYTECODE": "1"}
+        if model_override:
+            env["CLAUDE_NATIVE_SUBAGENT_MODEL"] = model_override
         done = subprocess.run(["bash", str(tree / "hooks/subagent-model-default.sh"), *args],
                               input=json.dumps(payload), text=True, capture_output=True, timeout=60,
-                              env={"PATH": "/usr/bin:/bin", "HOME": str(tree), "PYTHONDONTWRITEBYTECODE": "1"})
+                              env=env)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)["hookSpecificOutput"] if done.stdout.strip() else {}
 
@@ -963,6 +972,14 @@ class ClaudeHookTest(Base):
         out = self.run_hook([], claude(subagent_type="Explore"), "Started as Hearting unit route rt-1")
         self.assertEqual(out["updatedInput"]["model"], "sonnet")
         self.assertFalse(self.called.exists())
+
+    def test_an_unnamed_native_call_uses_its_general_purpose_definition(self):
+        self.assertEqual(self.run_hook([], claude(), None, general_model="sonnet"), {})
+        self.assertEqual(self.run_hook([], claude(), None, general_model="opus"), {})
+        self.assertEqual(self.run_hook([], claude(), None, general_model="sonnet",
+                                       model_override="haiku")["updatedInput"]["model"], "haiku")
+        self.assertEqual(self.run_hook([], claude(), None, general_model="fable")[
+            "permissionDecisionReason"], "native-subagent-main-session-only-model")
 
     def test_a_call_the_model_policy_refuses_is_refused_and_starts_nothing(self):
         for payload, reason in ((claude(subagent_type="fork"), "native-subagent-model-inheritance-ineligible"),
@@ -1182,7 +1199,7 @@ class WorkerTest(Homes):
         self.assertEqual(self.records(), [])
         hop["candidates"] = []
         self.write(self.route, json.dumps(route))
-        self.assertIn("(general/explore, balanced-deep, no record)", redirect.redirect("claude", lookup))
+        self.assertIn("(general/explore, balanced, no record)", redirect.redirect("claude", lookup))
 
     def test_a_start_that_holds_nothing_runs_natively_once(self):
         # A leg stopped at a usage limit right after its registration, and the governor's own refusal: compose

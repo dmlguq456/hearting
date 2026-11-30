@@ -3409,14 +3409,20 @@ class NativeAgentRenderTest(unittest.TestCase):
     def user_models(self, runtime, deep="fixture-user-deep", light="fixture-user-light"):
         edits = {key: deep for key in self.DEEP_KEYS[runtime]}
         edits["CFG_TIER_LIGHT_MODEL"] = light
+        if runtime == "claude":
+            edits["CFG_MODEL_PROFILE_LIGHT"] = f"model/{light}:medium"
         return edits
 
-    def shipped_models(self, runtime, tiers=None):
+    def shipped_models(self, runtime, tiers=None, *, profiles=None):
         sys.path.insert(0, str(REPO_ROOT / "utilities"))
         import model_profile
         cfg = model_profile.load_config(REPO_ROOT / "adapters" / runtime / "config" / "models.conf")
-        keys = tiers or self.DEEP_KEYS[runtime] + ("CFG_TIER_LIGHT_MODEL",)
-        return sorted({cfg[key] for key in keys})
+        if tiers is not None:
+            return sorted({cfg[key] for key in tiers})
+        if profiles is None:
+            profiles = [token.split(":", 1)[1] for token in cfg["CFG_NATIVE_AGENT_CATALOG"].split()]
+        return sorted({model_profile.resolve_profile_values(runtime, cfg, profile)["model"]
+                       for profile in profiles})
 
     def installed_agents(self, runtime):
         directory = self.home(runtime) / "agents"
@@ -3484,6 +3490,7 @@ class NativeAgentRenderTest(unittest.TestCase):
                 self.assertEqual(models["deep"], "fixture-user-deep")
                 self.assertEqual(models["light"], "fixture-user-light")
                 self.assertEqual(models["balanced"], "fixture-user-light")
+                self.assertEqual(models["general-purpose"], "fixture-user-light")
                 self.assertEqual(sorted(self.installed_agents(runtime)),
                                  sorted(f"{name}{self.EXT[runtime]}" for name in self.CATALOG))
         self.assertEqual(self.shipped_snapshot(), before)
@@ -3494,6 +3501,10 @@ class NativeAgentRenderTest(unittest.TestCase):
             with self.subTest(runtime):
                 report = activation.activate(runtime, "linked", str(REPO_ROOT))
                 self.assertEqual(report["model_config_source"], "user")
+                general = self.agent(runtime, "general-purpose")
+                self.assertEqual(self.model_of(general), self.model_of(self.agent(runtime, "balanced")))
+                if runtime == "claude":
+                    self.assertRegex(general.read_text(encoding="utf-8"), r"(?m)^effort: high$")
                 desired = activation._desired_entries(runtime, "linked", REPO_ROOT, REPO_ROOT, "x", "global")
                 # No agent is rendered; OpenCode's V2 server and TUI plugin entries always are.
                 # Codex agents are files with the shipped bytes: Codex refuses a linked role file.
@@ -3517,6 +3528,20 @@ class NativeAgentRenderTest(unittest.TestCase):
                 if runtime == "claude":
                     self.assertEqual(report["projection_digest"],
                                      activation._digest_paths(Path(e["source"]) for e in desired))
+
+    def test_refresh_preserves_an_existing_general_purpose_catalog(self):
+        for runtime in ("claude", "codex", "opencode"):
+            with self.subTest(runtime):
+                self.write_conf(runtime, {"CFG_NATIVE_AGENT_CATALOG":
+                    "general-purpose:balanced-deep light:light deep:deep balanced:balanced"})
+                config = self.home(runtime) / "agent-config" / "models.conf"
+                prior = config.read_bytes()
+                activation.activate(runtime, "linked", str(REPO_ROOT))
+                report = activation.refresh(runtime)
+                self.assertEqual(config.read_bytes(), prior)
+                self.assertEqual(report["model_config_source"], "user")
+                self.assertEqual(self.model_of(self.agent(runtime, "general-purpose")),
+                                 self.shipped_models(runtime, profiles=("balanced-deep",))[0])
 
     def test_legacy_user_copy_keeps_balanced_on_activate_and_refresh(self):
         for runtime in ("claude", "codex", "opencode"):
@@ -3602,7 +3627,7 @@ class NativeAgentRenderTest(unittest.TestCase):
             before = {path.name: path.read_bytes() for path in directory.iterdir()}
             record = activation._state_path(runtime).read_bytes()
             self.assertIn(f"deep{self.EXT[runtime]}", before)
-            light = " ".join(self.shipped_models(runtime, ("CFG_TIER_LIGHT_MODEL",)))
+            light = " ".join(self.shipped_models(runtime, profiles=("light",)))
             for edits in ({"CFG_NATIVE_AGENT_CATALOG": " "}, {"CFG_NATIVE_AGENT_CATALOG": "broken-token"},
                           {"CFG_NATIVE_AGENT_CATALOG": "light:light broken-token",
                            "CFG_MAIN_SESSION_ONLY_MODELS": light}):
@@ -3768,11 +3793,9 @@ class NativeAgentRenderTest(unittest.TestCase):
         theirs.symlink_to(outside)
         self.write_conf("codex", {**edits, "CFG_MAIN_SESSION_ONLY_MODELS": withheld})
         report = activation.refresh("codex")
-        for name in ("deep", "general-purpose"):  # both use the deep tier
-            path = self.agent("codex", name)
-            self.assertFalse(path.exists() or path.is_symlink(), path)
+        self.assertFalse(deep.exists() or deep.is_symlink(), deep)
         self.assertIn("native agent deep withheld", self.lines(report))
-        for name in ("light", "balanced"):
+        for name in ("light", "balanced", "general-purpose"):
             self.assertTrue(self.agent("codex", name).exists(), name)
         self.assertEqual(mine.read_text(encoding="utf-8"), 'name = "mine"\n')
         self.assertTrue(theirs.is_symlink() and Path(os.readlink(theirs)) == outside)
@@ -3798,7 +3821,7 @@ class NativeAgentRenderTest(unittest.TestCase):
         report = activation.refresh("codex")
         self.assertEqual(deep.read_bytes(), edited)
         self.assertIn("deep.toml was edited after it was rendered", self.lines(report))
-        self.assertFalse(self.agent("codex", "general-purpose").exists())  # unedited: collected
+        self.assertEqual(self.model_of(self.agent("codex", "general-purpose")), "fixture-user-light")
 
     def test_a_user_edited_rendered_file_is_never_overwritten_by_the_shipped_render(self):
         deep, edited = self.edited_render_scenario()

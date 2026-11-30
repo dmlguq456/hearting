@@ -57,9 +57,12 @@ When every worker slot is taken the line begins `Queued as Hearting unit route â
 | Name in the call | Depth |
 |---|---|
 | `light`, `Explore`, `explorer`, `explore`, `memory-scout` | `light` |
-| `balanced`, `worker`, `default`; no name on Codex | `balanced` |
-| `general-purpose`, `Plan`; no name on Claude | `balanced-deep` |
+| `balanced`, `worker`, `default`, `general-purpose`; no name on Claude or Codex | `balanced` |
+| `Plan` | `balanced-deep` |
 | `deep` | `deep` |
+
+The shipped native catalogs also use `balanced` for `general-purpose`.
+Activation renders native definitions from the runtime home's selected catalog.
 
 Hearting takes the call only when all of this holds; otherwise the hook prints nothing, registers nothing, and the native call runs as before (with the default model of `core/HOOKS.md`):
 - The definition the harness picks for the name is Hearting's shipped one, the same text apart from the model lines activation renders, or the harness's built-in (Claude `Explore`, `Plan`, `general-purpose`; Codex `default`, `worker`, `explorer`). `memory-scout`, which Hearting no longer ships, counts as built in while nothing defines it: a Claude call from that habit still becomes a route (measured on Claude 2.1.332). On Codex 0.171.0 a `spawn_agent` call naming it came back as `unsupported call: multi_agent_v1::spawn_agent`, with no route and no native run (measured; what in Codex answered so was not established). A `memory-scout` definition the user kept, in any YAML form, runs natively. An added field, a comment or any other change, a project or managed definition, a user's own definition that could carry the name in any YAML form, a Codex `[agents.<name>]` role or a `config_file` one names, or a definition that cannot be read leaves the call alone, as does a name the table does not list (`web-fetch`, `statusline-setup`, `claude-code-guide`, `claude`, a plugin agent).

@@ -303,6 +303,9 @@ else decides the call (`capabilities/unit.md`, A native subagent call). A user's
 definition of the name, another hook or permission rule, or a worker's call runs
 natively.
 
+`general-purpose` defaults to `balanced` in every adapter's catalog. A Claude
+call without a name uses the same default, and `Plan` routes at `balanced-deep`.
+
 Role binding rules:
 
 - Every topology node references a catalog unit; the node's `role` must equal the unit's
