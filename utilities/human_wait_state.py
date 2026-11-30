@@ -288,6 +288,24 @@ def _question_row_ok(item_id, row, owner):
                 and (row.get("harness"), row.get("session_id")) == owner)
 
 
+class PanelQuestionReads:
+    """Share observations within one panel draw. Callers treat loaded values as read-only."""
+
+    def __init__(self, lineage):
+        self.lineage = lineage
+        self._files = {}
+
+    def read(self, loader, path):
+        key = (loader, path)
+        if key not in self._files:
+            self._files[key] = loader(path)
+        return self._files[key]
+
+
+def _display_read(loader, path, display_reads):
+    return loader(path) if display_reads is None else display_reads.read(loader, path)
+
+
 def _read_questions_file(path):
     """The file's questions by id: ``{}`` when it is absent, ``None`` when it is present but
     cannot be read whole (its questions are then unknown, never "none"), including a file whose
@@ -409,7 +427,7 @@ def _seat_signal_paths(seat_key, signal_id=None):
     return result
 
 
-def _signal_path(value, *, write=False):
+def _signal_path(value, *, write=False, display_reads=None):
     """Where ``value``'s S4 record is read: a message question (a record, binding or envelope
     naming its id) by that id (``_QuestionPath``) unless an earlier release's slot holds that
     very id; a body-display marker or a bare seat at its slot (``_slot_path``)."""
@@ -417,16 +435,16 @@ def _signal_path(value, *, write=False):
         value.get("id") if value.get("mode") == "message" else None)
     if (write or not isinstance(item_id, str) or not item_id.startswith("S4:")
             or not value.get("harness") or not value.get("session_id")):
-        return _slot_path(value, write=write)
+        return _slot_path(value, write=write, display_reads=display_reads)
     path = _questions_path(value["harness"], value["session_id"], item_id)
-    rows = _read_questions_file(path)
+    rows = _display_read(_read_questions_file, path, display_reads)
     if rows is None or item_id in rows or not value.get("seat_key"):
         return path
-    slot = _slot_path(value)
-    return slot if slot is not None and (_read(slot) or {}).get("id") == item_id else path
+    slot = _slot_path(value, display_reads=display_reads)
+    return slot if slot is not None and (_read(slot, display_reads=display_reads) or {}).get("id") == item_id else path
 
 
-def _slot_path(value, *, write=False):
+def _slot_path(value, *, write=False, display_reads=None):
     """Same private store and public address; the source slot belongs to a SID.
 
     A new exact-session slot supersedes its legacy seat-only copy. Reads never
@@ -437,7 +455,7 @@ def _slot_path(value, *, write=False):
         if write or os.path.lexists(scoped):
             return scoped
         legacy = _path(value["seat_key"])
-        old = _read(legacy)
+        old = _read(legacy, display_reads=display_reads)
         if old and all(old.get(key) == value.get(key)
                        for key in ("harness", "session_id", "seat_key")):
             return legacy
@@ -504,8 +522,11 @@ def _cache_write_lock():
         os.close(fd)
 
 
-def _read_cache_file():
-    path = _cache_path()
+def _read_cache_file(*, display_reads=None):
+    return _display_read(_read_projection_file, _cache_path(), display_reads)
+
+
+def _read_projection_file(path):
     try:
         parent = os.lstat(path.parent)
         if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid()
@@ -553,18 +574,19 @@ def record_closed_question(item_id, status="closed", *, at=None):
         return False
 
 
-def _find_message(item_id, harness=None, session_id=None):
+def _find_message(item_id, harness=None, session_id=None, *, display_reads=None):
     """The message question with this id in any session (sessions' files first), or None."""
     if harness and session_id:
-        row = (_read_questions_file(_questions_path(harness, session_id)) or {}).get(item_id)
+        path = _questions_path(harness, session_id)
+        row = (_display_read(_read_questions_file, path, display_reads) or {}).get(item_id)
         if row:
             return row
     for path in _question_files():
-        row = (_read_questions_file(path) or {}).get(item_id)
+        row = (_display_read(_read_questions_file, path, display_reads) or {}).get(item_id)
         if row:
             return row
     for path in state_root().glob("*.json"):
-        signal = _read(path) if re.fullmatch(r"[0-9a-f]{64}", path.stem) else None
+        signal = _read(path, display_reads=display_reads) if re.fullmatch(r"[0-9a-f]{64}", path.stem) else None
         if signal and signal.get("mode") == "message" and signal.get("id") == item_id:
             return signal
     return None
@@ -945,11 +967,12 @@ def close_message(harness, session_id, seat_key, item_id):
     return {"id": item_id, "state": "cancelled"}
 
 
-def _message_source(envelope):
+def _message_source(envelope, *, display_reads=None):
     native = envelope.get("native_ref") or {}
     if native.get("transport") != "hearting-message-answer" or not native.get("seat_key"):
         return None
-    signal = _read(_signal_path({**envelope, "seat_key": native["seat_key"]}))
+    path = _signal_path({**envelope, "seat_key": native["seat_key"]}, display_reads=display_reads)
+    signal = _read(path, display_reads=display_reads)
     if (not signal or signal.get("mode") != "message"
             or _message_ref(signal) != native
             or _selected_identity(_message_envelope(signal)) != _selected_identity(envelope)):
@@ -957,7 +980,7 @@ def _message_source(envelope):
     return signal
 
 
-def _message_incarnation_current(signal):
+def _message_incarnation_current(signal, *, read_context=None):
     """Whether the asking session still holds its seat.
 
     The question belongs to its session id: the same session in a new process (a native
@@ -967,7 +990,8 @@ def _message_incarnation_current(signal):
     recorded process stays part of the question's identity, not of its currency.
     """
     from dispatch_seat_handover import resolve_recipient
-    resolved = resolve_recipient("provenance", session=signal["session_id"], harness=signal["harness"])
+    resolved = resolve_recipient("provenance", session=signal["session_id"], harness=signal["harness"],
+                                 read_context=read_context)
     return not (resolved.state == "unreadable" or resolved.session_id != signal["session_id"]
                 or resolved.harness != signal["harness"])
 
@@ -1448,10 +1472,14 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
         return False
 
 
-def _read(path: Path):
+def _read(path: Path, *, display_reads=None):
     if getattr(path, "question_id", None) is not None:
-        row = (_read_questions_file(path) or {}).get(path.question_id)
+        row = (_display_read(_read_questions_file, path, display_reads) or {}).get(path.question_id)
         return dict(row) if row else None
+    return _display_read(_read_signal_file, path, display_reads)
+
+
+def _read_signal_file(path):
     try:
         meta = os.lstat(path)
         if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
@@ -1467,7 +1495,7 @@ def _read(path: Path):
         return None
 
 
-def read_signals(*, now: float | None = None, health: list | None = None) -> list[dict]:
+def read_signals(*, now: float | None = None, health: list | None = None, display_reads=None) -> list[dict]:
     """Read valid private signals. This function never creates or changes state.
 
     Every open message question of a session's file is one signal; a file that cannot be read
@@ -1483,23 +1511,21 @@ def read_signals(*, now: float | None = None, health: list | None = None) -> lis
         if path.suffix != ".json" or path.is_symlink():
             continue
         if path.name.endswith(_QUESTIONS_SUFFIX):
-            rows = _read_questions_file(path)
+            rows = _display_read(_read_questions_file, path, display_reads)
             if rows is None and health is not None:
                 health.append({"source": "S4", "state": "unknown", "reason": "question-file-unreadable"})
             for value in (rows or {}).values():
                 if value.get("lifecycle") == "open":
-                    value["stale"] = wait_fold(value["since"], instant) is not None
-                    out.append(value)
+                    out.append(dict(value, stale=wait_fold(value["since"], instant) is not None))
             continue
-        value = _read(path)
+        value = _read(path, display_reads=display_reads)
         if value is None or not isinstance(value.get("since"), (int, float)):
             continue
-        if path != _signal_path(value):
+        if path != _signal_path(value, display_reads=display_reads):
             continue
         if value.get("mode") == "message" and value.get("lifecycle") != "open":
             continue
-        value["stale"] = wait_fold(value["since"], instant) is not None
-        out.append(value)
+        out.append(dict(value, stale=wait_fold(value["since"], instant) is not None))
     return sorted(out, key=lambda item: (item.get("since", 0), item["id"]))
 
 
@@ -1921,8 +1947,8 @@ def publish_cache(result: dict) -> bool:
         return False
 
 
-def _read_cache(*, now=None, max_age=_DISPLAY_TTL):
-    value = _read_cache_file()
+def _read_cache(*, now=None, max_age=_DISPLAY_TTL, display_reads=None):
+    value = _read_cache_file(display_reads=display_reads)
     current = time.time() if now is None else float(now)
     if (not isinstance(value, dict) or value.get("schema_version") != 3
             or not isinstance(value.get("observed_at"), (int, float))
@@ -1991,8 +2017,8 @@ def cached_fleet_view(*, now=None, request=True):
     return value
 
 
-def cached_view(*, now=None, request=True, max_age=_DISPLAY_TTL):
-    value = _read_cache(now=now, max_age=max_age)
+def cached_view(*, now=None, request=True, max_age=_DISPLAY_TTL, display_reads=None):
+    value = _read_cache(now=now, max_age=max_age, display_reads=display_reads)
     if request:
         observed = value.get("observed_at") if value else None
         if observed is None or (time.time() if now is None else float(now)) - float(observed) > _REQUEST_TTL:
@@ -2111,13 +2137,13 @@ def _valid_selected_overlay(value):
     return True
 
 
-def _selected_lookup(envelope):
+def _selected_lookup(envelope, *, display_reads=None):
     """(entry or None, known). ``known`` is False when a claim record may exist
     but could not be read; only an absent or readable record confirms "none"."""
     identity = _selected_identity(envelope)
     if identity is None:
         return None, True
-    projection = _read_cache_file()
+    projection = _read_cache_file(display_reads=display_reads)
     if projection is None:
         try:
             os.lstat(_cache_path())
@@ -2135,8 +2161,8 @@ def _selected_lookup(envelope):
     return dict(entry), True
 
 
-def _selected_entry(envelope):
-    return _selected_lookup(envelope)[0]
+def _selected_entry(envelope, *, display_reads=None):
+    return _selected_lookup(envelope, display_reads=display_reads)[0]
 
 
 def _projection_or_new():
@@ -3506,7 +3532,7 @@ def _workflow_owner_receipt(base, entry):
                 type(exc).__name__}
 
 
-def _stored_workflow_action(ref):
+def _stored_workflow_action(ref, *, display_reads=None):
     """Recover a selected workflow receipt after its source wait leaves the projection."""
     if not isinstance(ref, dict):
         return None
@@ -3514,7 +3540,7 @@ def _stored_workflow_action(ref):
     if (not isinstance(native_ref, dict)
             or native_ref.get("transport") not in {"hearting-owner-input", "hearting-human-gate"}):
         return None
-    entry = _selected_entry(ref)
+    entry = _selected_entry(ref, display_reads=display_reads)
     if not entry or not entry.get("action_id"):
         return None
     identity = _selected_identity(ref)
@@ -3823,8 +3849,8 @@ def _workflow_gate_receipt(base, entry):
                 type(exc).__name__}
 
 
-def _selected_base(ref):
-    cache = _read_cache()
+def _selected_base(ref, *, display_reads=None):
+    cache = _read_cache(display_reads=display_reads)
     if isinstance(ref, str):
         values = {"id": ref}
     elif isinstance(ref, dict):
@@ -3838,7 +3864,7 @@ def _selected_base(ref):
         return None, "selected-wait-reference-invalid"
     # Message authority is its durable private source, not display-cache TTL.
     # The producer and collector remain read-only observers of that source.
-    signal = _find_message(item_id, values.get("harness"), values.get("session_id")) \
+    signal = _find_message(item_id, values.get("harness"), values.get("session_id"), display_reads=display_reads) \
         if item_id.startswith("S4:") else None
     if signal:
         base = _message_envelope(signal)
@@ -3851,14 +3877,14 @@ def _selected_base(ref):
             return None, "selected-message-binding-changed"
         return base, None
     if cache is None:
-        stored = _stored_workflow_action(ref)
+        stored = _stored_workflow_action(ref, display_reads=display_reads)
         if stored is not None:
             return stored, None
         _request_producer()
         return None, "selected-wait-cache-unknown"
     item = next((row for row in cache["items"] if row.get("id") == item_id), None)
     if not isinstance(item, dict):
-        stored = _stored_workflow_action(ref)
+        stored = _stored_workflow_action(ref, display_reads=display_reads)
         if stored is not None:
             return stored, None
         return None, "selected-item-not-current"
@@ -3897,7 +3923,7 @@ def _selected_base(ref):
                 "native_ref": ref.get("native_ref") if isinstance(ref, dict) else None}, None
 
     if source == "S4":
-        signal = next((value for value in read_signals()
+        signal = next((value for value in read_signals(display_reads=display_reads)
                        if value.get("id") == item_id), None)
         if (signal is None or signal.get("harness") != harness
                 or signal.get("session_id") != session_id):
@@ -3931,7 +3957,7 @@ def _selected_base(ref):
                      if _safe_native_ref(item.get("attempt_id")) else None})
         match, error = _workflow_current_item(item_id, source)
         if match is None:
-            stored = _stored_workflow_action(ref)
+            stored = _stored_workflow_action(ref, display_reads=display_reads)
             if stored is not None:
                 return stored, None
             return None, error
@@ -3959,7 +3985,7 @@ def _selected_base(ref):
                      "question_id": "owner-correction", "item_id": attempt_id})
         snapshot, error = _workflow_owner_snapshot(base)
         if snapshot is None:
-            stored = _stored_workflow_action(ref)
+            stored = _stored_workflow_action(ref, display_reads=display_reads)
             if stored is not None:
                 return stored, None
             return None, error
@@ -3973,7 +3999,7 @@ def _selected_base(ref):
     return base, None
 
 
-def _selected_fallback(base, reason, *, state="unknown"):
+def _selected_fallback(base, reason, *, state="unknown", display_reads=None):
     if base is None:
         base = {"harness": "unknown", "session_id": "", "kind": "question"}
     kind = "approval" if base.get("kind") in {"approval", "permission"} else "question"
@@ -3991,7 +4017,7 @@ def _selected_fallback(base, reason, *, state="unknown"):
         value.update(identity)
     if base.get("id") or base.get("selected_id"):
         value["selected_id"] = base.get("id") or base["selected_id"]
-    entry = _selected_entry(value)
+    entry = _selected_entry(value, display_reads=display_reads)
     if entry:
         value["draft"] = entry.get("draft", "")
         if entry.get("action_id"):
@@ -4031,9 +4057,9 @@ def _selected_actions(kind, detail, native_ref):
     return ["approve", "reject", "defer"]
 
 
-def _selected_envelope(base, resolved):
+def _selected_envelope(base, resolved, *, display_reads=None):
     if not isinstance(resolved, dict):
-        return _selected_fallback(base, "native-request-unavailable")
+        return _selected_fallback(base, "native-request-unavailable", display_reads=display_reads)
     request_id = _safe_request_id(resolved.get("request_id"))
     if request_id is None:
         request_id = base.get("request_id")
@@ -4041,7 +4067,7 @@ def _selected_envelope(base, resolved):
     route_id = base.get("route_id")
     native_route = _safe_native_ref(resolved.get("route_id"))
     if route_id is not None and native_route is not None and route_id != native_route:
-        return _selected_fallback(base, "native-route-binding-changed")
+        return _selected_fallback(base, "native-route-binding-changed", display_reads=display_reads)
     kind = resolved.get("kind") if resolved.get("kind") in {"question", "approval"} else (
         "approval" if base.get("kind") in {"approval", "permission"} else "question")
     envelope = {"v": 1, "harness": base["harness"], "session_id": base["session_id"],
@@ -4076,7 +4102,7 @@ def _selected_envelope(base, resolved):
     if isinstance(reason, str):
         envelope["support"]["reason"] = reason
         envelope["reason"] = reason
-    entry = _selected_entry(envelope)
+    entry = _selected_entry(envelope, display_reads=display_reads)
     if entry:
         envelope["draft"] = entry.get("draft", "")
         if entry.get("result") is not None and "result" not in envelope:
@@ -4096,10 +4122,10 @@ def _selected_envelope(base, resolved):
     return envelope
 
 
-def _selected_transport(base, requested_id=None):
+def _selected_transport(base, requested_id=None, *, display_reads=None):
     try:
         if base.get("source") in {"S2", "S3", "S4"}:
-            return _workflow_selected_transport(base)
+            return _workflow_selected_transport(base, display_reads=display_reads)
         if base["harness"] == "codex":
             return _codex_current_selected(base, requested_id=requested_id)
         if base["harness"] == "opencode":
@@ -4109,15 +4135,15 @@ def _selected_transport(base, requested_id=None):
         return {"state": "unknown", "reason": "native-request-observation-failed"}
 
 
-def _workflow_selected_transport(base):
+def _workflow_selected_transport(base, *, display_reads=None):
     source = base.get("source")
     if (base.get("native_ref") or {}).get("transport") == "hearting-message-answer":
-        signal = _message_source(base)
+        signal = _message_source(base, display_reads=display_reads)
         if signal is None:
             return {"state": "unknown", "reason": "message-question-no-longer-current"}
-        current = _message_incarnation_current(signal)
+        current = _message_incarnation_current(signal, read_context=display_reads.lineage if display_reads else None)
         state = {"open": "open", "cancelled": "cancelled"}.get(signal.get("lifecycle"), "applied")
-        entry = _selected_entry(base)
+        entry = _selected_entry(base, display_reads=display_reads)
         if signal.get("completion") and entry and entry.get("action_id"):
             state = entry["state"]
         return {"state": state if current or state != "open" else "unknown", "kind": "question",
@@ -4127,7 +4153,7 @@ def _workflow_selected_transport(base):
                 "reason": None if current else "message-session-incarnation-changed",
                 "native_ref": _message_ref(signal)}
     if source == "S4":
-        signal = next((value for value in read_signals()
+        signal = next((value for value in read_signals(display_reads=display_reads)
                        if value.get("id") == base.get("id")), None)
         if (signal is None or signal.get("harness") != base.get("harness")
                 or signal.get("session_id") != base.get("session_id")):
@@ -4143,7 +4169,7 @@ def _workflow_selected_transport(base):
                 "reason": "marker-has-no-bound-native-response-surface",
                 "native_ref": native_ref}
 
-    entry = _selected_entry(base)
+    entry = _selected_entry(base, display_reads=display_reads)
     if source == "S3" and entry and entry.get("action_id"):
         receipt = _workflow_owner_receipt(base, entry)
         return {"state": receipt["state"], "kind": "question",
@@ -4204,17 +4230,17 @@ def _workflow_selected_transport(base):
             "native_ref": snapshot["native_ref"]}
 
 
-def read_selected_request(ref):
+def read_selected_request(ref, *, display_reads=None):
     """Read one selected current native request; details never enter shared projections."""
-    base, reason = _selected_base(ref)
+    base, reason = _selected_base(ref, display_reads=display_reads)
     if base is None:
         # An expired/temporarily missing projection cannot authorize a reply,
         # but the caller's exact selected identity can still recover its draft.
-        return _selected_fallback(ref if _selected_identity(ref) is not None else None, reason)
+        return _selected_fallback(ref if _selected_identity(ref) is not None else None, reason, display_reads=display_reads)
     requested_id = base.get("request_id")
-    resolved = _selected_transport(base, requested_id=requested_id)
+    resolved = _selected_transport(base, requested_id=requested_id, display_reads=display_reads)
     if not isinstance(resolved, dict):
-        return _selected_fallback(base, "native-request-unavailable")
+        return _selected_fallback(base, "native-request-unavailable", display_reads=display_reads)
     resolved_id = _safe_request_id(resolved.get("request_id"))
     resolved_turn = _safe_native_ref(resolved.get("turn_id"))
     resolved_base = dict(base)
@@ -4224,26 +4250,29 @@ def read_selected_request(ref):
         resolved_base["turn_id"] = resolved_turn
     if (base.get("request_id") is not None and resolved_id is not None
             and base["request_id"] != resolved_id):
-        return _selected_fallback(resolved_base, "native-request-binding-changed")
+        return _selected_fallback(resolved_base, "native-request-binding-changed", display_reads=display_reads)
     if (base.get("turn_id") is not None and resolved_turn is not None
             and base["turn_id"] != resolved_turn):
-        return _selected_fallback(resolved_base, "native-turn-binding-changed")
+        return _selected_fallback(resolved_base, "native-turn-binding-changed", display_reads=display_reads)
     old_native_ref = base.get("native_ref")
     new_native_ref = resolved.get("native_ref")
     if old_native_ref is not None and old_native_ref != new_native_ref:
-        return _selected_fallback(resolved_base, "native-transport-incarnation-changed")
+        return _selected_fallback(resolved_base, "native-transport-incarnation-changed", display_reads=display_reads)
     if (base.get("route_id") is not None and resolved.get("route_id") is not None
             and base["route_id"] != resolved.get("route_id")):
-        return _selected_fallback(resolved_base, "native-route-binding-changed")
-    envelope = _selected_envelope(resolved_base, resolved)
+        return _selected_fallback(resolved_base, "native-route-binding-changed", display_reads=display_reads)
+    envelope = _selected_envelope(resolved_base, resolved, display_reads=display_reads)
     if envelope["state"] in {"submitted", "received", "applied", "cancelled", "expired"}:
         identity = _selected_identity(envelope)
-        previous = _selected_entry(envelope) if identity is not None else None
+        previous = _selected_entry(envelope, display_reads=display_reads) if identity is not None else None
         if previous is None and (envelope.get("native_ref") or {}).get("transport") == "hearting-message-answer":
             identity = None   # a message question's end is its source's: reading it makes no answer slot
         if identity is not None:
             previous = previous or {"draft": "", "state": "open"}
             if previous.get("state") != envelope["state"]:
+                if display_reads is not None:
+                    # Receipt reconciliation rechecks the current source and overlay before any write.
+                    return read_selected_request(ref)
                 previous["state"] = envelope["state"]
                 if envelope["state"] == "applied":
                     previous["draft"] = ""
@@ -5099,7 +5128,7 @@ def cached_count(harness: str, session_id: str, *, now: float | None = None,
 _SIGNAL_NAME = re.compile(r"[0-9a-f]{64}\.json")
 
 
-def _own_open_signal(harness, session_id):
+def _own_open_signal(harness, session_id, *, display_reads=None):
     """Whether this exact session has a question source of its own in the private store that
     the producer would count: ``read_signals`` lists it (a message question only while open)
     and it is not older than ``OLDER_AFTER`` (``wait_fold``), as a complete observation says.
@@ -5110,8 +5139,9 @@ def _own_open_signal(harness, session_id):
     except OSError:
         return False
     now = time.time()
+    path = _questions_path(harness, session_id)
     if any(row.get("lifecycle") == "open" and wait_fold(row["since"], now) is None for row in
-           (_read_questions_file(_questions_path(harness, session_id)) or {}).values()):
+           (_display_read(_read_questions_file, path, display_reads) or {}).values()):
         return True
     needle = json.dumps(session_id, ensure_ascii=False).encode("utf-8")   # as `_write` stores it
     for entry in entries:
@@ -5129,23 +5159,23 @@ def _own_open_signal(harness, session_id):
         except OSError:
             continue
         path = Path(entry.path)
-        value = _read(path)
+        value = _read(path, display_reads=display_reads)
         if (value is None or value.get("harness") != harness or value.get("session_id") != session_id
                 or value.get("mode") == "message" and value.get("lifecycle") != "open"
                 or not isinstance(value.get("since"), (int, float))
                 or wait_fold(value["since"], now) is not None):
             continue
-        if path == _signal_path(value):
+        if path == _signal_path(value, display_reads=display_reads):
             return True
     return False
 
 
-def cached_statusline(harness, session_id):
+def cached_statusline(harness, session_id, *, display_reads=None):
     """One cache read for both badges; never imports the collection pipeline.
 
     The count is this session's listed waits, or one when an incomplete observation lists none
     and the session's own open question source is there (``_own_open_signal``)."""
-    value = _read_cache()
+    value = _read_cache(display_reads=display_reads)
     key = str(harness) + "\0" + str(session_id)
     sessions = value.get("route_sessions", {}) if value else {}
     if isinstance(sessions, dict):
@@ -5160,7 +5190,7 @@ def cached_statusline(harness, session_id):
         return None, ""
     total = int(value.get("total", 0)) if value.get("complete") else -1
     count = len(value["by_session"].get(key, ()))
-    if total < 0 and not count and _own_open_signal(harness, session_id):
+    if total < 0 and not count and _own_open_signal(harness, session_id, display_reads=display_reads):
         # An incomplete observation may have missed this session's own open question: it still
         # may wait (one, unknown in all: `?`). A session with none keeps no badge.
         count = 1

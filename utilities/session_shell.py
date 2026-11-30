@@ -7,6 +7,7 @@ control call checks current process births and the connected peer again.
 from __future__ import annotations
 
 import fnmatch
+from functools import partial
 import hashlib
 import contextlib
 import json
@@ -910,7 +911,7 @@ def _codex_footer_plan(values, sid, pid, status_rows, painted_rows, *, padding="
 _RECEIPT_STATES = frozenset({"submitted", "received", "applied"})
 
 
-def session_questions(harness, sid, *, view=None, retained=(), elsewhere=None):
+def session_questions(harness, sid, *, view=None, retained=(), elsewhere=None, display_reads=None):
     """The exact session's canonical board; retained IDs read receipts only.
 
     Only what the person can answer here now is a question in this panel (11-14): the
@@ -926,6 +927,10 @@ def session_questions(harness, sid, *, view=None, retained=(), elsewhere=None):
     import time
     import human_wait_state
     import questions
+    describe = questions.describe
+    if display_reads is not None:
+        describe = partial(describe, read_selected=partial(human_wait_state.read_selected_request,
+                                                           display_reads=display_reads))
     view = view if isinstance(view, dict) else human_wait_state.cached_view(request=False) or {}
     observed = view.get("complete") is True
     ids = set(view.get("by_session", {}).get((harness, sid), ()))
@@ -935,7 +940,7 @@ def session_questions(harness, sid, *, view=None, retained=(), elsewhere=None):
         if ((item.get("id") in ids or item.get("answer") == "sent" and item.get("source") != "S3") and not item.get("stale")
                 and owner.get("harness") == harness and owner.get("session_id") == sid):
             current.add(item.get("id"))
-            described = questions.describe(item, now=time.time())
+            described = describe(item, now=time.time())
             if described.get("answerable") is True:
                 answerable.append(described)
             elif described.get("request_state") in _RECEIPT_STATES:
@@ -955,7 +960,7 @@ def session_questions(harness, sid, *, view=None, retained=(), elsewhere=None):
             continue
         item = {"id": old["id"], "source": old["id"][:2],
                 "owner": {"harness": harness, "session_id": sid}}
-        described = questions.describe(item, now=time.time())
+        described = describe(item, now=time.time())
         if described.get("revision") == old.get("revision"):
             if (described.get("answerable") is True and not observed and old["id"] not in listed
                     and (described.get("request_state") or "open") == "open"):
@@ -1035,7 +1040,7 @@ def _request_body(peer, ref):
     return text
 
 
-def _request_views(harness, sid, now, errors=None):
+def _request_views(harness, sid, now, errors=None, *, read_context=None):
     """``(views, watched)``: what this session sent and received as requests, read from the
     request records (the index only narrows which; never the recent-message tail), with the
     delivery rows of their messages. The files read are watched so a change repaints the panel.
@@ -1044,7 +1049,7 @@ def _request_views(harness, sid, now, errors=None):
     ``errors`` (the panel keeps it beside its content, never on screen)."""
     try:
         import peer_request
-        listing = peer_request.session_requests(harness, sid)
+        listing = peer_request.session_requests(harness, sid, read_context=read_context)
     except Exception as exc:  # noqa: BLE001 - a display read never stops the panel
         if errors is not None:
             errors.append("%s: %s" % (type(exc).__name__, str(exc)[:96]))
@@ -1055,6 +1060,7 @@ def _request_views(harness, sid, now, errors=None):
     if not listing["out"] and not listing["in"]:
         return [], watched
     peer = _peer_message()
+    obligations = None
     for side in ("in", "out"):
         # Open work is never cut for its count; only closed requests are, and only
         # the first views read a body (the panel opens one at a time).
@@ -1088,8 +1094,10 @@ def _request_views(harness, sid, now, errors=None):
             gone = False
             if side == "out" and not closed and current.get("transfer_ref"):
                 try:
-                    from peer_obligations import ObligationStore
-                    duty = ObligationStore().get("message-" + current["transfer_ref"]) or {}
+                    if obligations is None:
+                        from peer_obligations import ObligationStore
+                        obligations = ObligationStore(peer.peer_state_root())
+                    duty = obligations.get("message-" + current["transfer_ref"]) or {}
                     gone = (duty.get("state") == "cancelled"
                             and (duty.get("observation") or {}).get("reason") == "recipient-session-ended")
                 except Exception:
@@ -1298,7 +1306,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     registry_root()
     import human_wait_state
     import session_tidy
-    import questions
+    from peer_read_context import PeerReadContext
     from fleet.prompt_line import last_input
     from fleet.session_tags import assigned_tag
     from fleet.session_line import line_segments
@@ -1311,8 +1319,15 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     from fleet.session_panel import MEMORY_ITEMS, presentation, request_rows, resource_rows, usage_rows
     from fleet.session_line import peer_message_rows
     read_sid, read_pid, read_start, parked = _panel_read_target(harness, sid, native_pid, native_start)
-    counts, route = human_wait_state.cached_statusline(harness, read_sid)
-    view = human_wait_state.cached_view(request=False) or {}
+    display_reads = human_wait_state.PanelQuestionReads(PeerReadContext())
+    elsewhere, request_errors = [], []
+    with display_reads.lineage.pinned_lineage():
+        counts, route = human_wait_state.cached_statusline(harness, read_sid, display_reads=display_reads)
+        view = human_wait_state.cached_view(request=False, display_reads=display_reads) or {}
+        board = session_questions(harness, sid, view=view, retained=retained_questions, elsewhere=elsewhere,
+                                  display_reads=display_reads)
+        request_views, request_paths = _request_views(harness, read_sid, time.time(), request_errors,
+                                                      read_context=display_reads.lineage)
     if side and expanded:
         human_wait_state.note_resources_wanted()
     seat = session_tidy.resolve_seat(harness, env={}, sid=sid)
@@ -1345,8 +1360,6 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
         values["steward"] = bool(steward_role.role_flag(harness, read_sid, cwd=values.get("cwd")))
     except Exception:
         values["steward"] = False
-    elsewhere = []
-    board = session_questions(harness, sid, view=view, retained=retained_questions, elsewhere=elsewhere)
     # The answer wait this panel counts is every wait of this session a person must answer
     # (11-14), wherever it is answered: the questions its block answers, and the ones answered
     # in another place (a Claude native request, a marker question), which stand as one line
@@ -1508,8 +1521,6 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     panel["messages_new"] = messages_since_input(panel["messages"], display)
     # Requests sent and received: the open work, read from the request records (not from the
     # recent-message tail, so a request does not leave when newer messages push it out).
-    request_errors = []
-    request_views, request_paths = _request_views(harness, read_sid, time.time(), request_errors)
     watched.extend(request_paths)
     # 11-16: the other session's model and effort as far as the values Fleet's shared producer already read
     # for the session displays (``session_doers`` in the cache this projection reads above) know them.
