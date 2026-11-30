@@ -1662,6 +1662,97 @@ class RegistryLineageTest(unittest.TestCase):
         self.assertEqual(CACHE.resolve_lineage(self.jobs, first, third), (2, "a" * 64))
         self.assertEqual(CACHE.resolve_lineage(self.jobs, second, third), (4, "b" * 64))
 
+    def test_scoped_read_uses_proven_suffix_and_falls_back_on_missing_evidence(self):
+        import dispatch_contract_registry as writer
+        rows = [f"t\tdone\t/r\t/w\trow-{n}\tattempt_id=att-{n}" for n in range(300)]
+        self.jobs.write_text("\n".join(rows) + "\n")
+        CACHE.clear_cache()
+        with mock.patch.object(CACHE, "_PARSE_CHUNK_LINES", 10), \
+             mock.patch.object(CACHE, "_settled_read", return_value=True):
+            with CACHE.registry_read_scope():
+                original = CACHE.current_registry_view(self.jobs)
+            writer._atomic_registry_replace(self.jobs, rows[:-1] + ["changed"])
+            before = CACHE.metrics_snapshot()["bytes_read"]
+            with mock.patch.object(CACHE, "_stable_read", wraps=CACHE._stable_read) as full:
+                with CACHE.registry_read_scope():
+                    changed = CACHE.current_registry_view(self.jobs)
+                full.assert_not_called()
+            self.assertLess(CACHE.metrics_snapshot()["bytes_read"] - before, self.jobs.stat().st_size)
+            self.assertEqual(changed.lines, tuple(rows[:-1] + ["changed"]))
+            self.assertIs(original._segments[0], changed._segments[0])
+            writer._append_registry_rows(self.jobs, ["appended"])
+            with mock.patch.object(CACHE, "_stable_read", wraps=CACHE._stable_read) as full:
+                with CACHE.registry_read_scope():
+                    appended = CACHE.current_registry_view(self.jobs)
+                full.assert_not_called()
+            self.assertEqual(appended.lines, tuple(rows[:-1] + ["changed", "appended"]))
+            self.jobs.write_text("\n".join(rows) + "\n")  # no lineage
+            with mock.patch.object(CACHE, "_stable_read", wraps=CACHE._stable_read) as full:
+                with CACHE.registry_read_scope():
+                    fallback = CACHE.current_registry_view(self.jobs)
+                full.assert_called_once()
+            self.assertEqual(fallback.lines, tuple(rows))
+        CACHE.clear_cache()
+
+    def test_incomplete_suffix_and_racing_replacement_use_full_read(self):
+        import dispatch_contract_registry as writer
+        rows = [f"t\tdone\t/r\t/w\trow-{n}\tattempt_id=att-{n}" for n in range(300)]
+        for mode in ("partial", "race"):
+            with self.subTest(mode=mode):
+                self.jobs.write_text("\n".join(rows) + "\n")
+                CACHE.clear_cache()
+                with mock.patch.object(CACHE, "_PARSE_CHUNK_LINES", 10), \
+                     mock.patch.object(CACHE, "_settled_read", return_value=True):
+                    with CACHE.registry_read_scope():
+                        CACHE.current_registry_view(self.jobs)
+                    writer._atomic_registry_replace(self.jobs, rows + ["last"])
+                    if mode == "partial":
+                        # Append a partial tail, with lineage proving the old prefix.
+                        old = CACHE.registry_key(self.jobs.stat())
+                        data = self.jobs.read_bytes()
+                        with self.jobs.open("ab") as out:
+                            out.write(b"partial")
+                        CACHE.record_lineage(self.jobs, old, CACHE.registry_key(self.jobs.stat()),
+                                             len(data), __import__("hashlib").sha256(data[-4096:]).hexdigest())
+                        expected = tuple(rows + ["last", "partial"])
+                        pread = CACHE.os.pread
+                    else:
+                        expected = tuple(rows + ["raced"])
+                        real = CACHE.os.pread
+                        def pread(fd, length, offset):
+                            result = real(fd, length, offset)
+                            writer._atomic_registry_replace(self.jobs, rows + ["raced"])
+                            return result
+                    with mock.patch.object(CACHE.os, "pread", side_effect=pread), \
+                         mock.patch.object(CACHE, "_stable_read", wraps=CACHE._stable_read) as full:
+                        with CACHE.registry_read_scope():
+                            view = CACHE.current_registry_view(self.jobs)
+                        full.assert_called_once()
+                    self.assertEqual(view.lines, expected)
+        CACHE.clear_cache()
+
+    def test_lineage_boundary_must_match_the_cached_prefix(self):
+        rows = [f"t\tdone\t/r\t/w\trow-{n}\tattempt_id=att-{n}" for n in range(300)]
+        self.jobs.write_text("\n".join(rows) + "\n")
+        CACHE.clear_cache()
+        with mock.patch.object(CACHE, "_PARSE_CHUNK_LINES", 10), \
+             mock.patch.object(CACHE, "_settled_read", return_value=True):
+            with CACHE.registry_read_scope():
+                CACHE.current_registry_view(self.jobs)
+            old = CACHE.registry_key(self.jobs.stat())
+            altered = rows.copy()
+            altered[-1] = altered[-1].replace("row-299", "row-xxx")
+            data = ("\n".join(altered) + "\n").encode()
+            self.jobs.write_bytes(data)
+            CACHE.record_lineage(self.jobs, old, CACHE.registry_key(self.jobs.stat()), len(data),
+                                 __import__("hashlib").sha256(data[-4096:]).hexdigest())
+            with mock.patch.object(CACHE, "_stable_read", wraps=CACHE._stable_read) as full:
+                with CACHE.registry_read_scope():
+                    view = CACHE.current_registry_view(self.jobs)
+                full.assert_called_once()
+            self.assertEqual(view.lines, tuple(altered))
+        CACHE.clear_cache()
+
     def test_complete_chain_shorter_than_a_later_entry_wins(self):
         first, second, third = self._key(ino=1), self._key(ino=2), self._key(ino=3)
         CACHE.record_lineage(self.jobs, first, third, 8, "c" * 64)

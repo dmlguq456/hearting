@@ -731,7 +731,8 @@ class RegistryView:
 
     def __init__(self, path_identity: str, resolved_path: str, signature: tuple,
                  raw: bytes, *, previous: "RegistryView | None" = None, fd: int = -1,
-                 asserted_suffix: bool = False, settled: bool = False, reuse=None):
+                 asserted_suffix: bool = False, settled: bool = False, reuse=None,
+                 raw_base: int = 0):
         self.path_identity = path_identity
         self.resolved_path = resolved_path
         self.signature = signature
@@ -752,7 +753,7 @@ class RegistryView:
             kept, base, hasher, hint = reuse[:4] if reuse is not None else ((), 0, None, None)
             # ``data`` is what this view parses; the first ``base`` bytes are the
             # already proven prefix whose segments are ``kept``.
-            data = raw[base:] if base else raw
+            data = raw[base - raw_base:] if base else raw
             invalid_utf8, incomplete_utf8 = _utf8_status(data)
             self._invalid_utf8_prefix = invalid_utf8
             self.has_invalid_utf8 = invalid_utf8 or incomplete_utf8
@@ -1483,6 +1484,105 @@ def _pinned_generation(scope: dict, jobs: Path) -> list:
     return held
 
 
+def read_anchored_range(fd: int, size: int, prefix: int, start: int, anchor: str):
+    """Read a suffix only after the recorded line boundary still matches."""
+    if not 0 <= prefix <= size or not 0 <= start <= prefix:
+        return None
+    boundary_start = max(0, prefix - 4096)
+    boundary = b""
+    if prefix:
+        if not anchor:
+            return None
+        boundary = os.pread(fd, prefix - boundary_start, boundary_start)
+        if (len(boundary) != prefix - boundary_start or boundary[-1:] != b"\n"
+                or hashlib.sha256(boundary).hexdigest() != anchor):
+            return None
+    suffix = os.pread(fd, size - start, start)
+    if len(suffix) != size - start:
+        return None
+    return suffix, len(boundary)
+
+
+def _lineage_generation(path: Path, cached: RegistryView):
+    """Read a proven changed suffix, or return None for the ordinary full read."""
+    if (cached._fd < 0 or not cached._settled or cached._asserted_suffix
+            or not cached._prefix_reuse_eligible or cached.has_invalid_utf8
+            or cached.has_partial_tail):
+        return None
+    fd = None
+    try:
+        started_ns = time.time_ns()
+        resolved = str(path.resolve(strict=True))
+        info = path.stat()
+        key = registry_key(info)
+        old_mode = os.fstat(cached._fd).st_mode
+        old_key = [*cached.signature[:4], old_mode, cached.signature[4]]
+        lineage = resolve_lineage(path, old_key, key)
+        if resolved != cached.resolved_path or lineage is None:
+            return None
+        prefix, anchor = lineage
+        if not 0 < prefix <= min(cached.signature[2], info.st_size):
+            return None
+        kept = []
+        for segment in cached._segments:
+            if segment.byte_end is None or segment.byte_end > prefix:
+                break
+            kept.append(segment)
+        if not kept:
+            return None
+        base = kept[-1].byte_end
+        # Recreate the digest state from already decoded canonical rows.  The
+        # stored digest detects any representation mismatch before it is reused.
+        hasher = hashlib.sha256()
+        boundary = b""
+        offset = 0
+        for segment in cached._segments:
+            for line in segment.lines:
+                row = line.encode("utf-8") + b"\n"
+                end = offset + len(row)
+                if end <= base:
+                    hasher.update(row)
+                if offset < prefix:
+                    boundary = (boundary + row[:prefix - offset])[-4096:]
+                offset = end
+                if offset >= prefix:
+                    break
+            if offset >= prefix:
+                break
+        if (offset != prefix or not boundary.endswith(b"\n")
+                or hashlib.sha256(boundary).hexdigest() != anchor):
+            return None
+        if hasher.digest() != kept[-1].prefix_sha256:
+            return None
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        if (os.fstat(fd).st_nlink <= 0 or registry_key(os.fstat(fd)) != key
+                or registry_key(path.stat()) != key):
+            return None
+        reading = read_anchored_range(fd, info.st_size, prefix, base, anchor)
+        if reading is None:
+            return None
+        raw, boundary_size = reading
+        _METRICS["content_reads"] += 1
+        _METRICS["bytes_read"] += boundary_size + len(raw)
+        if (len(raw) != info.st_size - base or (raw and raw[-1:] != b"\n")
+                or _utf8_status(raw)[0] or _utf8_status(raw)[1]
+                or any(separator in raw for separator in _NON_CANONICAL_LINE_SEPARATORS)
+                or os.fstat(fd).st_nlink <= 0 or registry_key(os.fstat(fd)) != key
+                or registry_key(path.stat()) != key
+                or str(path.resolve(strict=True)) != resolved or not _settled_read(fd, started_ns)):
+            return None
+        discarded = cached._segments[len(kept):]
+        hint = {record.fields: record for segment in discarded for record in segment.records} or None
+        reuse = (kept, base, hasher, hint, not discarded, discarded)
+        owned, fd = fd, None
+        return resolved, _stat_signature(info), raw, owned, reuse, base
+    except (OSError, RuntimeError, UnicodeError, ValueError):
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def _observe_generation(path: Path) -> list:
     """Observe one stable generation as ``[view, lines]``.
 
@@ -1490,9 +1590,9 @@ def _observe_generation(path: Path) -> list:
     ``read_text(errors="replace").splitlines()`` of the same bytes (LF-only
     registry, valid UTF-8 prefix); otherwise it is those plain text lines, which
     the LF-segmented view does not promise for other line separators.
-    A cached generation that the path and its retained descriptor still name is
-    returned without reading; any other generation is read in full and its
-    prefix digest decides how much of the cached parse it may reuse.
+    An unchanged settled generation is returned without reading. A recorded,
+    verified lineage can reuse its cached prefix and read the changed suffix;
+    all other generations use the ordinary stable full read.
     """
     identity = str(path.absolute())
     with _LOCK:
@@ -1503,7 +1603,13 @@ def _observe_generation(path: Path) -> list:
         try:
             path.resolve(strict=True)  # a missing path fails at once, as in registry_view
             started_ns = time.time_ns()
-            resolved, signature, raw, fd = _stable_read(path, identity)
+            cached = _CACHE.get(identity)
+            delta = _lineage_generation(path, cached) if cached is not None else None
+            if delta is None:
+                resolved, signature, raw, fd = _stable_read(path, identity)
+                delta_reuse, raw_base = None, 0
+            else:
+                resolved, signature, raw, fd, delta_reuse, raw_base = delta
         except OSError:
             if _drop(identity) is not None:
                 _METRICS["invalidations"] += 1
@@ -1514,7 +1620,7 @@ def _observe_generation(path: Path) -> list:
             raise OSError(f"could not resolve registry path: {identity}") from exc
         settled = _settled_read(fd, started_ns)
         cached = _CACHE.get(identity)
-        if (cached is not None and cached.resolved_path == resolved
+        if (delta_reuse is None and cached is not None and cached.resolved_path == resolved
                 and cached.signature == signature
                 and hashlib.sha256(raw).digest() == cached._raw_digest.digest()):
             os.close(fd)
@@ -1526,12 +1632,12 @@ def _observe_generation(path: Path) -> list:
             cached._settled = cached._settled or settled
             view = cached
         else:
-            reuse = _reusable_prefix(cached, raw, resolved)
+            reuse = delta_reuse if delta_reuse is not None else _reusable_prefix(cached, raw, resolved)
             _drop(identity, keep_parse=bool(reuse and reuse[0]))
             _METRICS["invalidations"] += 1
             cached = None  # the old generation is not held while the new one parses
             view = RegistryView(identity, resolved, signature, raw, fd=fd,
-                                settled=settled, reuse=reuse)
+                                settled=settled, reuse=reuse, raw_base=raw_base)
             fd = None
             _count_generation(view, reuse)
             _remember(identity, view)
