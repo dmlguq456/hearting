@@ -179,6 +179,16 @@ def route_field(field, kind):
     return kind if kind in KIND_FIELDS and kind != "docs" else None
 
 
+def route_word(field, unit=None):
+    """The word a route (or a called unit) shows for its recorded field, the one place that decides it: the panel and Fleet read
+    it. The field itself (``code``, ``docs``), except ``other``, which says nothing about the work: the unit's own last word
+    stands for it (``general/explore`` reads ``explore``). What is recorded, ``ROUTE_FIELDS`` and the field's hue are untouched."""
+    field = str(field or "").strip()
+    if field == "other":
+        return str(unit or "").strip().rsplit("/", 1)[-1] or field
+    return field
+
+
 def kind_word_key(field):
     return "kind_" + field if field in KIND_FIELDS else None
 
