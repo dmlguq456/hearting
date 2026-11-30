@@ -143,9 +143,10 @@ class PublicStartTimingTest(unittest.TestCase):
 
         self.patch(mock.patch.object(module, name, delayed))
 
-    def route(self, harness):
+    def route(self, harness, *, unit=None):
         route = ROUTE.compose_route(
-            capability="autopilot-code", capability_mode="dev", shape="solo", graph=None,
+            capability=None if unit else "autopilot-code",
+            capability_mode=None if unit else "dev", shape=None if unit else "solo", graph=None, unit=unit,
             slug="synthetic-publish-" + uuid.uuid4().hex[:10], cwd=self.project, artifact_root=self.artifacts,
             registered_headless_evidence={"candidates": [
                 {"harness": harness, "transport": "headless", "surface": "registered-headless",
@@ -155,13 +156,16 @@ class PublicStartTimingTest(unittest.TestCase):
         )
         return Path(artifact_lifecycle.admit_runtime_route(self.artifacts, route).route_file)
 
-    def start(self, harness="codex"):
-        path = self.route(harness)
+    def start(self, harness="codex", *, unit=None):
+        path = self.route(harness, unit=unit)
         run_start = work_start.start_work
 
         def run_selector(command, **kwargs):
             self.events.append("selector")
             self.assertEqual(Path(command[1]).name, "dispatch-owner.py")
+            if unit:
+                node = command.index("--route-node")
+                self.assertEqual(command[node + 1], "unit")
             with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                 rc = self.owner.main(command[2:])
             return subprocess.CompletedProcess(command, rc, out.getvalue(), err.getvalue())
@@ -244,7 +248,7 @@ class PublicStartTimingTest(unittest.TestCase):
         self.assertEqual(json.loads(matches[0][len(prefix):]), wanted)
         return wanted
 
-    def test_pre_wrapper_admission_timeout_keeps_original_refusal_and_arms_existing_resume(self):
+    def refuse_admission_at_deadline(self):
         tries = []
 
         def busy(root, **kwargs):
@@ -258,26 +262,63 @@ class PublicStartTimingTest(unittest.TestCase):
         self.patch(mock.patch.object(producer, "time", self.clock))
         self.patch(mock.patch.object(producer, "reconcile_root", return_value={"status": "unchanged"}))
         self.patch(mock.patch.object(producer, "begin", side_effect=busy))
-        wrapper = self.patch(mock.patch.object(self.owner, "run_owner_wrapper",
-                                               side_effect=AssertionError("owner spawned a wrapper")))
-        saved, launch = self.start("claude")
-        self.assertEqual((saved["state"], saved["reason"], saved["launch_reason"], saved["owner_started"]),
-                         ("waiting-capacity", "owner-launch-not-admitted", "admission-busy", False))
-        self.assertEqual(saved["auto_resume"]["cause"], "launch-not-started")
-        self.resume_spawn.assert_called_once()
+        self.patch(mock.patch.object(self.owner, "run_owner_wrapper",
+                                     side_effect=AssertionError("owner spawned a wrapper")))
+        return tries
+
+    def assert_admission_refusal(self, launch, tries):
         self.assertEqual(launch["exit_code"], 65)
-        self.assertIn("status=eligible\nadapter=claude\nselection_source=explicit", launch["receipt"])
+        self.assertIn("status=unavailable\nadapter=-", launch["receipt"])
         self.assertIn("check=failed\nreason=admission-busy:admission lock held past 120s; "
                       "nothing started; run start again later\nchild_spawned=0", launch["receipt"])
         self.assertEqual(self.jobs.read_text(), "")
         self.assertEqual(len(tries), 2)
         self.assertNotIn("wrapper_start_slowest=", launch["receipt"])
         self.assertNotIn(DETAIL, launch["receipt"])
-        wrapper.assert_not_called()
+        self.owner.run_owner_wrapper.assert_not_called()
         self.assertEqual(self.events, ["selector"])
+
+    def test_pre_wrapper_admission_timeout_keeps_original_refusal_and_arms_existing_resume(self):
+        tries = self.refuse_admission_at_deadline()
+        saved, launch = self.start("claude")
+        self.assertEqual((saved["state"], saved["reason"], saved["launch_reason"], saved["owner_started"]),
+                         ("waiting-capacity", "owner-launch-not-admitted", "admission-busy", False))
+        self.assertEqual(saved["auto_resume"]["cause"], "launch-not-started")
+        self.resume_spawn.assert_called_once()
+        self.assertIn("status=eligible\nadapter=claude\nselection_source=explicit", launch["receipt"])
+        self.assert_admission_refusal(launch, tries)
         winner = self.sample(launch, "owner", "prepare_route_artifact_env", "artifact-admission",
                              120_001, 120_028, "exception")
         print("admission-timeout", json.dumps(winner, sort_keys=True))
+
+    def test_unit_admission_timeout_keeps_the_retry_and_records_the_refusal(self):
+        tries = self.refuse_admission_at_deadline()
+        saved, launch = self.start("claude", unit="general/explore")
+        self.assertEqual((saved["state"], saved["reason"], saved["required_action"]),
+                         ("needs-attention", "unit-launch-not-admitted", "resume-later"))
+        self.assertEqual(saved["launch_reason"], "admission-busy:admission lock held past 120s; "
+                         "nothing started; run start again later")
+        self.assertEqual(saved["unit_attempt_id"], launch["attempt_id"])
+        self.assertTrue(saved["resume_command"])
+        self.assertFalse(saved["owner_started"])
+        self.assertNotIn("auto_resume", saved)
+        self.resume_spawn.assert_not_called()
+        self.assert_admission_refusal(launch, tries)
+        self.sample(launch, "owner", "prepare_route_artifact_env", "artifact-admission",
+                    120_001, 120_028, "exception")
+
+    def test_unit_successful_admission_can_win_independently_of_the_wrapper(self):
+        self.usage_ms = 27
+        self.delay(producer, "prepare_route_artifact_env", 118)
+        self.wrapper(spawn_ms=16)
+        saved, launch = self.start(unit="general/explore")
+        self.assertEqual((saved["state"], launch["exit_code"]), ("running", 0), launch["receipt"])
+        self.assertEqual(saved["unit_attempt_id"], launch["attempt_id"])
+        self.assertEqual(self.events, ["selector", "wrapper", "spawn"])
+        self.assertIn("child_spawned=1", launch["receipt"])
+        self.assertIn("route_node=unit", self.jobs.read_text())
+        self.sample(launch, "owner", "prepare_route_artifact_env", "artifact-admission", 118, 145)
+        self.sample(launch, "wrapper", "spawn_worker", "worker-spawn", 16, 161)
 
     def test_usage_and_worker_home_each_win_their_own_receipt(self):
         self.usage_ms = 151_000

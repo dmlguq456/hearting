@@ -1303,7 +1303,7 @@ def main(argv):
                         # looked the root over for, in this start or an earlier start of the route:
                         # it is not walked again; later hand changes go to the next begin or listing.
                         with _first_node_of_a_new_route():
-                            child_env.update(prepare_route_artifact_env(
+                            child_env.update(timed_start_call("artifact-admission", prepare_route_artifact_env,
                                 Path(binding.route_file), start="--start" in forwarded, jobs=Path(jobs),
                                 sibling_looked=bool(first) and first.get("_status") in {"open", "running"},
                                 # A new request begins its own cycle. A capacity retry finishes the open turn.
