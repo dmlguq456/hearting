@@ -400,12 +400,13 @@ assert(red&&red.includes('a request that was refused · rejected'),rows.join('\n
 # ---------------------------------------------------------------------------------------------------------------------------------------
 # 11-30 (fix 1 of #2028, the independent review's four reds): each is the review's own reproduction.
 
-def unread_requests(titles, tag="c2"):
-    """The rows Fleet's `request_rows` makes for requests to one session that has not taken them in (the real `draft` hold reason)."""
+def unread_requests(titles, tag="c2", reason="draft"):
+    """The rows Fleet's `request_rows` makes for requests to one session that has not taken them in (by default the real `draft` hold
+    reason; `reason=None` is a delivery still `pending` with no reason recorded)."""
     views = []
     for i, title in enumerate(titles):
         ref = "tr-%d" % i
-        views.append({"side": "out", "rows": {ref: {"state": "pending", "held": {"reason": "draft"}}}, "body": "",
+        views.append({"side": "out", "rows": {ref: {"state": "pending", **({"held": {"reason": reason}} if reason else {})}}, "body": "",
                       "record": {"id": "rq-%d" % i, "state": "open", "title": title, "updated": NOW - 180, "reports": [],
                                  "revisions": [{"n": 1, "state": "current", "label": "", "transfer_ref": ref}],
                                  "requester": {"name": "me"}, "recipient": {"harness": "claude", "session_id": "sid-" + tag, "name": "other"}}})
@@ -437,9 +438,9 @@ for(const width of [32,36,50]){
  const at=out.findIndex(rule),bodies=[out[at+2],out[at+4]];
  const label=width+'\n'+out.join('\n');
  rows.forEach((r,i)=>{
-  // the delivery word and the first cells of its own title stand together on the title's row
-  assert(bodies[i].includes(r.status_head),'word '+r.id+' '+label);
-  assert(bodies[i].includes(r.title.slice(0,3)),'title '+r.id+' '+label);
+  // (11-30, fix 2) the delivery word stands on the head row, the title keeps the row under it; at 32 cells the word is cut with `…`
+  assert(out[at+1+2*i].includes(r.status_head.slice(0,12)),'word '+r.id+' '+label);
+  assert(bodies[i].includes(r.title.slice(0,12)),'title '+r.id+' '+label);
  });
  assert.notEqual(bodies[0],bodies[1],label);
  for(const s of out)assert.equal(cells(s),width,label);
@@ -464,6 +465,42 @@ assert(/  Hi · /.test(out[at]),out.join('\n'));
 const plain={...rows[0],status:'partial answer',status_head:undefined,title:'Review the whole cursor module carefully'},o2=lines(draw([plain],36,40));
 assert(o2.some(s=>/Review .* · partial answer/.test(s)),o2.join('\n'));
 """)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# 11-30 (fix 2 of #2028, the second review's four reds): each is the review's own input, put in before the fix.
+
+class UnreadTitlesAtTheSecondReviewsInputsTest(unittest.TestCase):
+    """The two titles of one recipient's unread requests tell apart; the title row is cut as `main` cut it (the whole row less the indent)."""
+
+    def drawn(self, titles, reason, width, height=40):
+        rows = unread_requests(titles, reason=reason)
+        script = r"""
+const rows=JSON.parse(process.argv[2]).map(r=>({...r,paint:{harness:t(r.harness),model_text:t(r.model_text||'Opus 5.5'),effort:t(r.effort||'xhigh')}}));
+const width=%d,v=draw(rows,width,%d),out=lines(v),at=out.findIndex(s=>/^│ │ ─ request ─+ │ │$/.test(s));
+const label=width+'\n'+out.join('\n');
+for(const s of out)assert.equal(cells(s),width,label);
+const inner=s=>s.replace(/^│ │ ?/,'').replace(/ *│ │$/,'');
+const heads=[out[at+1],out[at+3]].map(inner),bodies=[out[at+2],out[at+4]].map(inner);
+assert.notEqual(bodies[0],bodies[1],'bodies differ\n'+label);
+rows.forEach((r,i)=>{
+  // as much of the title as the row less its two-cell indent holds (`main` drew it so), cut with `…`
+  const room=width-8-2,want=r.title.length<=room?r.title:r.title.slice(0,room-1)+'…';
+  assert(bodies[i].startsWith(want)||bodies[i].includes(want),'title '+r.id+' wants '+want+'\n'+label);
+  assert(heads[i].includes(r.status_head.split(' ')[0])||bodies[i].includes(r.status_head),'word '+r.id+'\n'+label);
+});
+""" % (width, height)
+        result = subprocess.run(["node", "-e", REQUEST_HEAD + script, str(RENDERER), json.dumps(rows)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_two_unread_requests_with_no_reason_at_32_cells(self):
+        self.drawn(("Check route hit bounds", "Summarize popup widths"), None, 32)
+
+    def test_two_unread_requests_with_a_draft_reason_at_32_cells_with_one_lead(self):
+        self.drawn(("Compare red footer", "Compare blue footer"), "draft", 32)
+
+    def test_two_unread_requests_with_a_draft_reason_at_50_cells_with_one_lead(self):
+        self.drawn(("Review the navigation red footer", "Review the navigation blue footer"), "draft", 50)
 
 
 def thaw(value):
@@ -655,6 +692,33 @@ class LegacyRouteKeepsItsTimeTest(unittest.TestCase):
             rows = box(draw(36, 40, [route]))
             self.assertEqual(sum("23m" in line for line in rows), 1, rows)
             self.assertRegex(next(line for line in rows if "23m" in line), r"Legacy route")
+
+
+class SecondReviewsUnitAndLegacyRowsTest(unittest.TestCase):
+    """The second review's other two reds, each its own input."""
+
+    def test_a_unit_whose_name_does_not_fit_keeps_its_model_when_the_height_brings_its_now_back(self):
+        # 32 cells, `qa/compare-the-session-panel-layouts` + `deepseek-v4.1-flash` + 55% + a NOW: the model stays at 14 and at 18 cells high.
+        name, model = "qa/compare-the-session-panel-layouts", "deepseek-v4.1-flash"
+        for height in (14, 18):
+            panel = draw(32, height, [unit_route(name=name, pct=55, model=model)])
+            self.assertIn(model, "\n".join(box(panel)), "\n".join(panel))
+            self.assertTrue(all(cell_width(line) == 32 for line in panel))
+        # and in the same panel at every height from 12 to 60, the model that shows at one height shows at the next taller one
+        seen = [model in "\n".join(box(draw(32, h, [unit_route(name=name, pct=55, model=model)])) or [""]) for h in range(14, 61)]
+        self.assertTrue(all(seen), seen)
+
+    def test_the_time_of_a_long_legacy_title_takes_its_cells_on_the_first_row_only(self):
+        legacy = {**LegacyRouteKeepsItsTimeTest.LEGACY, "title": "Review route rows at all panel widths"}
+        panel = draw(32, 40, [legacy])
+        rows = box(panel)
+        text = "\n".join(panel)
+        first = next(i for i, line in enumerate(rows) if "Review route" in line)
+        self.assertRegex(rows[first], r"23m$", text)
+        self.assertIn("all panel widths", rows[first + 1], text)
+        self.assertIn("40%", text)
+        self.assertEqual(sum("23m" in line for line in rows), 1, rows)
+        self.assertTrue(all(cell_width(line) == 32 for line in panel))
 
 
 class MixedHeightTest(unittest.TestCase):

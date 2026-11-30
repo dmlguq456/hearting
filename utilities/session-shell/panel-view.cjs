@@ -1473,16 +1473,24 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const value=x=>x?[x]:[],H=value(p.harness),M=value(p.model_text),F=value(p.effort),keep=M.length?M:H;
         const forms=[[H,M,F],[H,M],[[],keep,[]]].filter(parts=>parts.some(x=>x.length));
         const readings=[reading,...(reading!==C?[C]:[])];
-        for(const [i,parts] of forms.entries()){
-          const form=[...lead,...spaced(parts)],rights=readings.map(r=>elapsed?[text(elapsed,'dim'),text(' '),...r]:r);
-          // (the last form, the model alone, gives its percent up before its time, and its time before the model)
-          if(i===forms.length-1)rights.push(...(elapsed?[[text(elapsed,'dim')]]:[]),[]);
-          for(const right of rights)
-            if(size(form)+(right.length?1+size(right):0)<=inner)return right.length?[...form,pad(inner-size(form)-size(right)),...right]:form;
-        }
+        const fit=head=>{
+          for(const [i,parts] of forms.entries()){
+            const form=[...head,...spaced(parts)],rights=readings.map(r=>elapsed?[text(elapsed,'dim'),text(' '),...r]:r);
+            // (the last form, the model alone, gives its percent up before its time, and its time before the model)
+            if(i===forms.length-1)rights.push(...(elapsed?[[text(elapsed,'dim')]]:[]),[]);
+            for(const right of rights)
+              if(size(form)+(right.length?1+size(right):0)<=inner)return right.length?[...form,pad(inner-size(form)-size(right)),...right]:form;
+          }
+          return null;
+        };
+        const named=fit(lead);
+        if(named)return named;
         const name=lead.slice(0,-1);
         if(size(name)+1+size(C)<=inner)return [...name,pad(inner-size(name)-size(C)),...C];
         if(size(name)<=inner)return name;
+        // 11-30 (second review): a name that has no room goes whole, and the row reads as a nameless one, in the same order (the model before its percent).
+        const nameless=fit(lead.bare);
+        if(nameless)return nameless;
       }
       const time=elapsed&&size(lead)+measure(elapsed)+size(reading)+2<=inner;
       const right=time?[text(elapsed,'dim'),text(' '),...reading]:reading;
@@ -1717,7 +1725,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         // (the row's end is read now, inside the box: the row is drawn after the box's width is given back)
         const stampTail=row=>stamp?[pad(Math.max(1,boxInner-size(glyph)-size(row)-measure(stamp))),text(stamp,'dim')]:[];
         let names=side?wrapAll(title,inner-2-aside):[];
-        if(names.length>2)names=[names[0],ellipsis(names[1],inner-2-aside)];
+        // (11-30, second review: only the first row gives up the time's cells; what the title goes on with is fitted again at the whole row)
+        if(aside&&names.length>1){
+          let skip=[...names[0].map(x=>x.text).join('')].length;
+          const rest=title.flatMap(x=>{const c=[...clean(x.text)],k=Math.min(skip,c.length);skip-=k;const t=c.slice(k).join('');return t?[{...x,text:t}]:[];});
+          if(rest.length)rest[0]={...rest[0],text:rest[0].text.trimStart()};
+          names=[names[0],...wrapAll(rest,inner-2)];
+        }
+        if(names.length>2)names=[names[0],ellipsis(names[1],inner-2)];
         setRoles(r);
         const tree=treeOf(r),open=framed(r)&&tree,base=open?2:4,workerList=tree?workersOf(r):[],workers=workerList.map(w=>workerBlock(w,base));
         // The `none` form: each stage's own stage row, its workers under it.
@@ -2790,20 +2805,29 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
     if(row){head=row;break;}
   }
   head=head||cut(lead(who),width);
-  // 11-30 (review of #2028): the second row says which request it is before it says why. An unread delivery's status is its word and the
-  // reason the other window holds it (`awaiting delivery · text stands in its input · …`). The whole stands where the title keeps a
-  // fragment that tells it from its neighbour (12 cells, or the whole title when it is shorter); else the backend's short `status_head`
-  // (`awaiting delivery`) stands in for it and the reason is read in MESSAGES (the one-row form below keeps it whole); where even that
-  // leaves the title under 6 cells the row gives up its two cells' indent for it; only then the word stands alone.
-  const headWord=typeof q.status_head==='string'&&q.status_head.trim()&&q.status.length>q.status_head.length?[text(clean(q.status_head).trim(),'dim')]:[];
+  // 11-30 (review of #2028, twice): the second row says which request it is before it says why. An unread delivery's status is its word and
+  // the reason the other window holds it (`awaiting delivery · text stands in its input · …`). Where the whole title and the whole status
+  // (or the short word) fit the row, they stand there. Else the backend's short `status_head` (`awaiting delivery`, with or without a reason after it) goes to the
+  // head row (`→ [c2] · awaiting delivery`, cut with `…` where even that is short) and the title keeps the whole second row; the reason is
+  // read in MESSAGES (the one-row form below keeps it whole).
+  const headWord=typeof q.status_head==='string'&&q.status_head.trim()?[text(clean(q.status_head).trim(),'dim')]:[];
   const roomWith=(standing,lead)=>width-size(lead)-size(joint)-size(standing);
-  const titled=(()=>{
-    if(!status.length)return [...indent,...cut(title,width-2)];
-    // (Where not even three cells of the title fit beside the status, the status stands alone on the row: it is the part that stays.)
-    const place=(standing,lead,least)=>{const room=roomWith(standing,lead);return room>=least?[...lead,...cut(title,room),...joint,...standing]:null;};
-    return (headWord.length?place(status,indent,Math.min(size(title),12))||place(headWord,indent,Math.min(size(title),6))||place(headWord,[],3):null)
-      ||place(status,indent,3)||[...indent,...cut(headWord.length?headWord:status,width-2)];
-  })();
+  // (Where not even three cells of the title fit beside the status, the status stands alone on the row: it is the part that stays.)
+  const place=(standing,lead,least)=>{const room=roomWith(standing,lead);return room>=least?[...lead,...cut(title,room),...joint,...standing]:null;};
+  const wholeRow=status.length?place(status,indent,size(title))||(headWord.length?place(headWord,indent,size(title)):null):null;
+  const titled=!status.length?[...indent,...cut(title,width-2)]
+    :wholeRow||(headWord.length?[...indent,...cut(title,width-2)]:place(status,indent,3)||[...indent,...cut(status,width-2)]);
+  if(status.length&&headWord.length&&!wholeRow){
+    const word=(()=>{
+      for(const [h,m,f,e] of [...drops,[[],[],[],[]]]){
+        const left=[...lead(spaced([who,h,m,f])),...joint,...headWord],row=e.length?ended(left,e):size(left)<=width?left:null;
+        if(row)return row;
+      }
+      const room=width-size(lead(who))-size(joint);
+      return room>=4?[...lead(who),...joint,...cut(headWord,room)]:null;
+    })();
+    if(word)head=word;
+  }
   // (`→ [c2] other-repo · title`: with no harness or model between them, the repository and the title read as the sketch does.)
   const body=(w,t,bare=false)=>[...lead(w),...(t.length?[bare&&repo.length?joint[0]:text(' '),...t]:[]),...(status.length?[...joint,...status]:[])];
   const one=(()=>{
