@@ -1,0 +1,7 @@
+{
+  "name": "hearting-emphasis-color",
+  "description": "Draws **strong** spans of Claude answers in red.",
+  "author": {
+    "name": "hearting"
+  }
+}

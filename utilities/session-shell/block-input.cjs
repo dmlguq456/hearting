@@ -347,7 +347,13 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const editing=active(row)&&writable(row);
       const navigate=text(editing?'navigate_write':'navigate','Tab next · Esc/Ctrl+] back');
       const close=String(navigate).split(' · ').at(-1);
-      const writeHint=local.typing[id]?(choices(row).length?text('writing_choices','Enter send · Ctrl+J newline · ↑ choices'):text('writing','Enter send · Ctrl+J newline')):text('choose_write','↑↓ choose · type to write · Enter send');
+      let writeHint=text('choose_write','↑↓ choose · type to write · Enter send');
+      if(local.typing[id]){
+        if(row.question.secret)writeHint=choices(row).length
+          ?text('secret_writing_choices','Enter send · ↑ choices'):text('send','Enter send');
+        else if(choices(row).length)writeHint=text('writing_choices','Enter send · \\⏎ newline · ↑ choices');
+        else writeHint=text('writing','Enter send · \\⏎ newline');
+      }
       // 11-26 (review 1861): a paste stalled: what comes is still its text; the way out is a key pressed, Enter
       // (sends what came) or the closing key, named on the same row. PR 1871: while it still comes in, its Enter and
       // Esc are its own bytes, so the row says it is under way and that Enter sends once it stops (a frame late too).
