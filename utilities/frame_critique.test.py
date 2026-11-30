@@ -236,12 +236,57 @@ class FrameCritiqueTest(F.F.FramedBase):
 
     def test_open_code_can_return_partial_and_another_author_can_be_refused(self):
         self.make_drafts(parties=PARTIES[1:])
-        self.assertEqual(self.start()["state"], "needs-interview")
+        first = self.start()
+        self.assertEqual(first["state"], "needs-interview")
+        self.assertEqual(first["frame_critique"]["reports"], [])
         results = self.run_pair(barrier=threading.Barrier(2), partial="opencode", refused="codex")
         self.assertEqual(results["frame"]["state"], "fixture-refused", results)
         self.assertEqual(results["frame-alternative"]["state"], "partial", results)
         references = C.display(self.route)["reports"]
         self.assertEqual([Path(path).name for path in references], ["frame-alternative.md"])
+        before = self.jobs.read_bytes()
+        for _ in range(2):
+            reopened = self.start()
+            self.assertEqual(reopened["state"], "needs-interview")
+            self.assertEqual(reopened["frame_critique"], {"reports": references})
+            self.assertIn("read the reports in frame_critique.reports", reopened["next_step"])
+            self.assertEqual(reopened["interview_template"], first["interview_template"])
+        self.assertEqual(len(self.launches), 1)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.jobs.read_bytes(), before)
+        self.assertEqual(C._gate_status(self.route, self.jobs), "not-raised")
+
+    def test_fleet_references_are_not_synthesis_inputs_when_late_or_bound_to_another_draft(self):
+        self.make_drafts()
+        first = self.start()
+        self.run_pair()
+        ready = self.start()
+        self.assertEqual(len(ready["frame_critique"]["reports"]), 2)
+        wrong_draft = self.directory / "frame-alternative.md"
+        late = self.directory / "frame.md"
+        wrong_draft.write_bytes(wrong_draft.read_bytes().replace(b'"sha256": "', b'"sha256": "old-'))
+        self.assertEqual(self.start()["frame_critique"]["reports"], [str(late)])
+        late.write_bytes(late.read_bytes().replace(b'"reference_only": false', b'"reference_only": true'))
+        reopened = self.start()
+        self.assertNotIn("frame_critique", reopened)
+        self.assertEqual(reopened["interview_template"], first["interview_template"])
+        self.assertEqual(C.display(self.route)["reports"], [str(late), str(wrong_draft)])
+        self.assertEqual(len(self.launches), 1)
+
+    def test_saved_interview_blocks_new_synthesis_evidence_before_gate_registration(self):
+        self.make_drafts()
+        self.start()
+        self.run_pair(hold="codex")
+        self.assertTrue(self.start()["frame_critique"]["reports"])
+        saved = self.output / "shards/frame/round-1/interview.json"
+        saved.parent.mkdir()
+        saved.write_text('{"round": 1}\n')
+        reopened = self.start()
+        self.assertEqual(reopened["state"], "needs-interview")
+        self.assertNotIn("frame_critique", reopened)
+        self.assertEqual(saved.read_text(), '{"round": 1}\n')
+        self.assertEqual(C._gate_status(self.route, self.jobs), "not-raised")
+        self.assertEqual(len(self.launches), 1)
 
     def test_old_briefs_without_a_candidate_use_the_same_choices(self):
         self.make_drafts(choices=(CHOICE, ""))

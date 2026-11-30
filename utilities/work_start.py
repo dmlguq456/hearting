@@ -2862,10 +2862,11 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                 import frame_critique
                 if critique := frame_critique.offer(route, path, jobs, attempts):
                     step["frame_critique"] = critique
-                    step["next_step"] += (
-                        " When you begin synthesis, use reports already in frame_critique.directory "
-                        "whose reference_only is false as advisory evidence. Continue immediately with the "
-                        "existing choices. Leave later arrivals in the frame's reports.")
+                    if critique["reports"]:
+                        step["next_step"] += (
+                            " If synthesis has not begun, read the reports in frame_critique.reports "
+                            "and use their available evidence in the ordinary comparison. Continue immediately "
+                            "with the existing choices. Keep later arrivals as references.")
             result.update(frame_interview=step, gate="frame-review", task=request["text"])
             if step.get("interview"):
                 import frame_interview as FI

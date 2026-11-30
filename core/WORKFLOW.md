@@ -542,11 +542,12 @@ eight-minute window and use the existing unit session or its same-model
 read-only fallback. Each reply has a separate advisory report alongside the
 frame, with references to the two original drafts.
 
-The existing direction synthesis and choices are available immediately. At
-the start of synthesis, the depth-0 session can read the replies already
-available and use their evidence in the ordinary comparison. Once synthesis
-or choice begins, later replies are reference material. A reply that cannot
-run or complete leaves the available drafts and replies for the existing
+The existing direction synthesis and choices are available immediately.
+A repeated `start` before the interview is saved can supply already completed,
+current replies in the synthesis receipt. At the start of synthesis, the
+depth-0 session uses those replies as evidence in the ordinary comparison.
+Once synthesis or choice begins, later replies are reference material. A
+reply that cannot run or complete leaves the available drafts and replies for the existing
 flow. Corrections, cancellation and the original question use their existing
 authority. Cross-critique adds no frame completion, approval or model
 selection round.

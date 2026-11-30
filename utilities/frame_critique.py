@@ -15,13 +15,13 @@ import artifact_producer
 from artifact_receipt import _write_once
 from capability_route_markers import completion_dir
 from codex_dispatch_terminal import review_dialogue_report_bytes as report_bytes
-from dispatch_attempt_policy import committed_outcome
+from dispatch_attempt_policy import OPEN_STATES, committed_outcome
 from dispatch_completion_join import JoinContractError, exact_attempt_row, join_selected_attempts, route_completion_evidence
 from dispatch_contract import attempt_process_quiescence, completion_attempt_readiness, completion_marker_is_current
 from dispatch_lifecycle import DETACHED, run_forwarding_termination, select_launch_lifecycle
 import route_authority
 import route_parent_close
-from route_plan import FRAME_PAIR, frame_legs
+from route_plan import FRAME_PAIR, RECORD_RELATIVE, frame_legs
 import unit_continue
 import work_intent
 import workflow_state
@@ -31,6 +31,8 @@ DIRECTORY = "_internal/frame-cross-critique"
 CANDIDATE = re.compile(r"^Cross-critique: (state-schema|approval-recovery|shared-harness) \| (\S[^\r\n]{0,399})$",
                        re.MULTILINE)
 NATIVE_PROVIDERS = {"claude": "anthropic", "codex": "openai"}
+REPORT_HEADER = b"# Frame cross-critique\n\n```json\n"
+REPORT_BODY = b"\n```\n\n"
 
 
 def _read(path):
@@ -129,6 +131,45 @@ def _references(directory):
             "reports": [str(path) for path in reports if path.is_file() and not path.is_symlink()]}
 
 
+def _synthesis_open(route, jobs, output):
+    # The interview is saved before the gate is raised. A restart in that gap
+    # must not introduce new evidence into its already drafted choices.
+    return (_gate_status(route, jobs) == "not-raised"
+            and not any((output / "shards/frame").glob("*/interview.json"))
+            and not (output / RECORD_RELATIVE).exists()
+            and not work_intent.frame_correction_view(route)["total"]
+            and not route_parent_close.intent(route, jobs))
+
+
+def _synthesis_reports(route, jobs, directory, drafts):
+    reports = []
+    for own, peer in (drafts, drafts[::-1]):
+        path = directory / f"{own['node']}.md"
+        try:
+            raw = report_bytes(path)
+            if not raw.startswith(REPORT_HEADER):
+                continue
+            header, separator, body = raw[len(REPORT_HEADER):].partition(REPORT_BODY)
+            if not separator or not body.strip():
+                continue
+            notes = json.loads(header)
+            if (notes["reference_only"] is not False or notes["author"] != own or notes["peer"] != peer):
+                continue
+            row = exact_attempt_row(jobs, notes["reply_attempt"])
+            meta = row.metadata
+            if (committed_outcome(row.status, meta) != "succeeded"
+                    or (meta.get("worker_type"), meta.get("capability"), meta.get("unit"),
+                        meta.get("continues_attempt_id"), meta.get("harness"), meta.get("model")) !=
+                    ("support", "unit", "general/explore", own["attempt"], own["harness"], own["model"])):
+                continue
+            artifact, _ = route_completion_evidence(meta, worktree=route["cwd"])
+            if artifact and report_bytes(Path(artifact)) == body:
+                reports.append(str(path))
+        except (artifact_producer.ProducerError, JoinContractError, OSError, ValueError, KeyError, TypeError):
+            continue  # An unusable reply does not affect the other author.
+    return reports
+
+
 def offer(route, route_file, jobs, attempts):
     """Leave the ordinary interview ready now. A lost or repeated launch cannot spend the round again."""
     if (frame_legs(route) != FRAME_PAIR or len(attempts) != 2
@@ -137,18 +178,24 @@ def offer(route, route_file, jobs, attempts):
     try:
         from work_start import _current_parent_session_id, end_with_test
 
-        if _gate_status(route, jobs) != "not-raised" or work_intent.frame_correction_view(route)["total"]:
-            return None
         cycle, output, directory = _location(route)
-        if cycle["state"] != "open" or (directory / "round.json").exists():
-            # An earlier receipt already offered this round to synthesis.
+        if cycle["state"] != "open" or not _synthesis_open(route, jobs, output):
             return None
-        if select_launch_lifecycle() != DETACHED:
+        reserved = (directory / "round.json").exists()
+        if reserved and not _references(directory)["reports"]:
+            return None
+        if not reserved and select_launch_lifecycle() != DETACHED:
             return None  # A transient caller can only run the ordinary frame flow here.
         parent = _current_parent_session_id()
         drafts, _ = _drafts(route, jobs, output, parent)
         if {draft["attempt"] for draft in drafts} != set(attempts):
             return None
+        if reserved:
+            case = _record(route, directory)
+            if case["cycle"] != cycle["cycle_id"] or case["drafts"] != drafts:
+                return None
+            reports = _synthesis_reports(route, jobs, directory, drafts)
+            return {"reports": reports} if reports and _synthesis_open(route, jobs, output) else None
         directory.mkdir(parents=True, exist_ok=True)
         if not _save(directory / "round.json", {"route_id": route["route_id"], "route_hash": route["route_hash"],
                                                 "cycle": cycle["cycle_id"], "drafts": drafts,
@@ -165,7 +212,8 @@ def offer(route, route_file, jobs, attempts):
             _save(directory / "results.json", {name: {"state": "not-launched"} for name in FRAME_PAIR})
             return None
         end_with_test(child)
-        return _references(directory)
+        reports = _synthesis_reports(route, jobs, directory, drafts)
+        return {"reports": reports} if _synthesis_open(route, jobs, output) else None
     except Exception:  # Advisory evidence or launch trouble must never delay the original choices.
         return None
 
@@ -178,11 +226,11 @@ def display(route):
         _cycle, _, directory = _location(route)
         _record(route, directory)
         return _references(directory)
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+    except (artifact_producer.ProducerError, OSError, ValueError, KeyError, TypeError, RuntimeError):
         return None
 
 
-def _critique(route, jobs, case, directory, root, drafts, bodies, index, stop):
+def _critique(route, jobs, case, output, directory, root, drafts, bodies, index, stop):
     from capability_route_worktree import publish_composed_route
     from dispatch_capacity_evidence import harness_hold
     from work_start import _launch_failure_reason, _route_module, _start, attempt_id, unit_leg
@@ -247,6 +295,14 @@ def _critique(route, jobs, case, directory, root, drafts, bodies, index, stop):
          meta.get("harness"), meta.get("model")) !=
             (child["route_id"], child["route_hash"], own["attempt"], harness, model)):
         return {"state": "reply-identity-mismatch", "attempt": aid}
+    if joined["state"] != "ready" and row.status in OPEN_STATES:
+        # A stop can reach the wrapper before its foreground waiter takes over.
+        # Settle the exact registered reply through the usual attempt stop.
+        stopped = route_parent_close.stop_attempt(aid, jobs=jobs)
+        if stopped and stopped["state"] == "termination-pending":
+            return {"state": "termination-pending", "attempt": aid}
+        row = exact_attempt_row(jobs, aid)
+        meta = row.metadata
     outcome = committed_outcome(row.status, meta)
     interrupted = joined["state"] == "interrupted"
     # Stop can win the observer's next check even after the exact attempt settled.
@@ -263,11 +319,10 @@ def _critique(route, jobs, case, directory, root, drafts, bodies, index, stop):
     if not body.strip():
         return {"state": "empty-report", "attempt": aid}
     notes = {"author": own, "peer": peer, "reply_attempt": aid, "session": meta.get("session"),
-             "reference_only": interrupted or bool(stop()) or _gate_status(route, jobs) != "not-raised"}
+             "reference_only": interrupted or bool(stop()) or not _synthesis_open(route, jobs, output)}
     target = directory / f"{own['node']}.md"
-    _write_once(directory, target, ("# Frame cross-critique\n\n"
-                                   "```json\n" + json.dumps(notes, ensure_ascii=False, indent=2)
-                                   + "\n```\n\n").encode() + body)
+    _write_once(directory, target, REPORT_HEADER + json.dumps(notes, ensure_ascii=False, indent=2).encode()
+                + REPORT_BODY + body)
     return {"state": "partial" if b"Status: partial" in body else "answered", "attempt": aid}
 
 
@@ -305,7 +360,7 @@ def _run(route_file, jobs):
 
     def reply(index):
         try:
-            return _critique(route, jobs, case, directory, root, drafts, bodies, index, stop)
+            return _critique(route, jobs, case, output, directory, root, drafts, bodies, index, stop)
         except Exception as exc:
             return {"state": "unavailable", "reason": str(exc)[:200]}
 
