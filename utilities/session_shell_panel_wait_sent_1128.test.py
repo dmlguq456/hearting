@@ -124,8 +124,8 @@ const top=rows.findIndex(s=>/QUESTIONS/.test(s)),end=rows.findIndex((s,i)=>i>top
 // Sent lines first, then the waits (`◑ <word> · …`), the action at the right end of the first wait's row (11-30), on no row of its own.
 assert(box[0].includes(sentWord+' · 쉬는 때에만')&&box[1].includes(sentWord+' · •••'),tag);
 for(const k of [2,3,4])assert(box[k].includes('◑ '+word+' ·'),tag);
-// (Where the words would keep under six cells beside it the action goes: the English wait word at 36 cells.)
-assert(box.length===5&&!box.some((s,k)=>k!==2&&s.includes('↵'))&&(box[2].includes('↵')||(width===36&&lang==='en')),tag);
+// The English wait at 36 cells still shows the short action.
+assert(box.length===5&&!box.some((s,k)=>k!==2&&s.includes('↵'))&&box[2].includes('↵'),tag);
 // The words of each wait follow the word, cut before it; no choice of any wait stands anywhere in the panel.
 assert(box[2].includes('· [서브')&&box[3].includes('· [route')&&box[4].includes('· `docs'),tag);
 for(const c of ['unit route로 넘김','이 창에서 직접','나중에','옅은 잿빛','한 단계 밝게','approve','reject'])assert(!all.includes(c),c+'\n'+tag);

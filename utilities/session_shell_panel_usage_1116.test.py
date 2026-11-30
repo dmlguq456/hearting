@@ -239,7 +239,8 @@ for(let width=30;width<=60;width++)for(const height of [60,46,30]){
   for(let y=a+1;y<b;y++)assert(/^│ │ .* │ │$/.test(L[y])||/^│ │.*│ │$/.test(L[y]),`${width}x${height}: ${L[y]}`);   // every inside row ends before the right side
   // Each wait's row keeps its word whole and ends its words in `…` once, never `……` (11-28: no choices row).
   assert(!L.join('\n').includes('……'),`${width}x${height}`);
-  for(const y of [a+1,a+2])assert(/^│ │ ◑ 답 대기 · \S.*…(?: +↵ answer)? +│ │$/.test(L[y])||/^│ │ ◑ 답 대기 · \S.*… │ │$/.test(L[y]),`${width}x${height} wait: ${L[y]}`);
+  assert(/^│ │ ◑ 답 대기 · \S.*… +↵(?: answer)? │ │$/.test(L[a+1]),`${width}x${height} wait: ${L[a+1]}`);
+  assert(/^│ │ ◑ 답 대기 · \S.*… +│ │$/.test(L[a+2]),`${width}x${height} wait: ${L[a+2]}`);
 }
 """)
 

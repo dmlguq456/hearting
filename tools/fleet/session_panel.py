@@ -540,10 +540,14 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
         current = next((r for r in reversed(revisions) if r.get("state") == "current"),
                        revisions[-1] if revisions else {})
         closed = state in ("final", "rejected", "cancelled")
+        event_at = None
+        if state == "cancelled":
+            event_at = (record.get("cancel") or {}).get("at")
+        elif closed or state == "partial":
+            event_at = max((r["at"] for r in reports if not r.get("late")
+                            and type(r.get("at")) in (int, float)), default=None)
         if closed:
-            closed_at = ((record.get("cancel") or {}).get("at") if state == "cancelled"
-                         else max((r.get("at") or 0 for r in reports if not r.get("late")), default=0)) \
-                or record.get("updated") or 0
+            closed_at = event_at or record.get("updated") or 0
             last_ref = ((record.get("cancel") or {}).get("notice_ref") if state == "cancelled"
                         else next((r.get("transfer_ref") for r in reversed(reports) if not r.get("late")), None))
             # (Only a sent one waits for this session to see its answer; a received one's answer is this session's own.)
@@ -630,8 +634,8 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
             "kind": kind, "state": state, "side": side, "delivery": delivery or "",
             # 11-30: a sent request that has just brought an answer, a refusal or a withdrawal (the panel folds the long list of
             # requests and keeps the ones this session must answer, then these, on top).
-            **({"news": True} if side == "out" and state in ("partial", "final", "rejected", "cancelled")
-               and now - (record.get("updated") or 0) < DONE_AFTERGLOW_MIN * 60 else {}),
+            **({"news": True} if side == "out" and event_at is not None
+               and 0 <= now - event_at < DONE_AFTERGLOW_MIN * 60 else {}),
             **({"status_head": waiting[1]} if waiting and status == waiting[0] else {}),
             "details": details, "body": body_lines[:_REQUEST_BODY_LINES],
             "body_more": len(body_lines) > _REQUEST_BODY_LINES,

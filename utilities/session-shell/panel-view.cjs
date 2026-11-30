@@ -333,7 +333,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
   const measure=cellWidth|| (s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
   function clip(parts,limit){let out=[],used=0;for(const part of parts){let s='';for(const c of clean(part.text)){const w=measure(c);if(used+w>limit)break;s+=c;used+=w;}if(s)out.push({...part,text:s});if(used>=limit)break;}return {parts:out,used};}
-  let inner=width-4,routeArea=null;const content=[],hits=[],edge=[];
+  let inner=width-4,routeArea=null,answerTarget='';const content=[],hits=[],edge=[];
   // 11-15: what waits for the person's answer blinks between two reds on Fleet's one-second beat (11-16; spec
   // rule 47's tick; not with `rule motion` off, mono, NO_COLOR, fewer than 256 colors or the settings).
   const waitBlinks=!settings&&cfg.rule_motion!=='off'&&model.no_color!==true&&cfg.theme!=='mono'&&(model.colors??256)>=256;
@@ -1075,10 +1075,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // wait's red (`accent`), the ` · ` dim, the words in the body color (no weight, never red); its choices are the
     // popup's alone. Three rows at most; the hidden count (`↓ 2 more`, `↓2` where that does not fit) stands on the box's
     // lower border. 11-30 (the person: "그 답 대기에 답하기는 그냥 옆에 뜨게끔 하고 … 두줄로 늘릴건 아닌것 같다. 그렇다고 바운더리에 걸치면 어떤
-    // 질문에 답하는건지 모르니까. 그냥 같은줄 우측에 짧게 붙여놔. 추가 질문 개수 표시는 바운더리에 하고"): the row Enter and `Ctrl+]` answer
-    // (the first of the shown waits that is answered here) ends in the action's first word (`↵ 답하기`, rose), on its own row, no row
-    // of its own for it; no other row repeats it. Short of cells the words are cut before it (`…`), then it goes; the word `◑ 답 대기`
-    // stays. Short of rows the extra rows go first (the third, the second); the first row stays to the last. Eight
+    // 질문에 답하는건지 모르니까. 그냥 같은줄 우측에 짧게 붙여놔. 추가 질문 개수 표시는 바운더리에 하고"): the first shown wait that can be answered here
+    // ends in `↵ 답하기` (rose), and `Ctrl+]` opens that question. Short of cells the words are cut (`…`) and the action shortens to `↵`.
+    // The word `◑ 답 대기` stays. Short of rows the extra rows go first (the third, the second); the first row stays to the last. Eight
     // colors keep the red; mono and NO_COLOR the weight (and the words differ). A wait answered elsewhere and the guide
     // line are never red: what is red is what a press answers now.
     const here=!!summary&&summary.answerable===true;
@@ -1092,17 +1091,20 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // of a question answered here (11-16: inside the box the box carries the blink, the letters stand still), and for
     // one answered elsewhere the guide line's count (in the wait's red). The sent answers' lines never blink.
     // (One not answered here: its `◑` alone in the red, blinking, its word dim, as before.)
-    // `asking`: this is the row Enter answers; the action ends it where the words keep six cells beside it (or whole).
     const waitRow=(w,asking)=>{
       const word=red(text('◑ '+w.word,'g_blocked')),mark=blinking(red(text('◑','g_blocked')));
-      const lead=w.answerable?[boxedQuestions()?word:blinking(word)]:[mark,text(' '+w.word,'dim')];
+      const boxed=boxedQuestions(),lead=w.answerable?[boxed?word:blinking(word)]:[mark,text(' '+w.word,'dim')];
       const joint=[text(' · ','dim')],all=P(w.line).map(part=>body({...part,text:clean(part.text)})),act=asking?[answerWord()]:[];
       const room=inner-size(lead)-size(joint),beside=room-size(act)-1;
-      const tail=act.length&&(beside>=ANSWER_TEXT_MIN||size(all)<=beside)?(boxedQuestions()?act:act.map(blinking)):[];
-      // (Not a letter of the words left: the word alone.)
-      const words=cut(all,Math.max(0,room-(tail.length?size(tail)+1:0))),some=words.some(part=>part.text!=='…'&&clean(part.text).trim());
-      const row=some?[...lead,...joint,...words]:cut(lead,inner);
-      return tail.length&&some?[...row,pad(inner-size(row)-size(tail)),...tail]:row;
+      if(asking&&beside<ANSWER_TEXT_MIN&&size(all)>beside)act[0].text='↵';
+      const hasTitle=parts=>parts.some(part=>part.text!=='…'&&clean(part.text).trim());
+      const titleWithAction=asking?cut(all,Math.max(0,room-size(act)-1)):[];
+      if(hasTitle(titleWithAction)){
+        const row=[...lead,...joint,...titleWithAction],tail=boxed?act:act.map(blinking);
+        return Object.assign([...row,pad(inner-size(row)-size(tail)),...tail],{answerTarget:w.open});
+      }
+      const words=cut(all,Math.max(0,room));
+      return hasTitle(words)?[...lead,...joint,...words]:cut(lead,inner);
     };
     const hiddenWaits=()=>summary?Math.max(0,(summary.waits||[]).length-Math.min((summary.waits||[]).length,Math.max(1,titles))):0;
     const waitRows=()=>{
@@ -1135,10 +1137,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // 11-30 (the person: "request 기록이 지금 여기서만 봐도 과하게 늘어지고 있어 … 너무 많으면 +로 그냥 접던지"): the request zone shows three
     // requests at most, in this order: the ones this session has to answer (a received one still open), then the ones that just
     // brought news (a sent one answered, refused or withdrawn in the last 15 minutes: the backend's `news`), then the rest as the backend
-    // lists them. The others stand in the zone's rule as `+N` (a press on it opens MESSAGES, where all of them read whole).
+    // lists them. The others count as `+N` on the zone's rule or lower border, a press opens MESSAGES.
     const REQUEST_KEEP=3;
-    const requestOrder=[...requestList.filter(q=>q.kind==='request-in'),...requestList.filter(q=>q.kind!=='request-in'&&q.news===true),
-      ...requestList.filter(q=>q.kind!=='request-in'&&q.news!==true)];
+    const requestPriority=q=>q.side==='in'&&(q.state==='open'||q.state==='partial')?0:q.side==='out'&&q.news===true?1:2;
+    const requestOrder=[...requestList].sort((a,b)=>requestPriority(a)-requestPriority(b));
     const requestShown=requestOrder.slice(0,REQUEST_KEEP),requestHidden=requestOrder.length-requestShown.length;
     // Under the route (`side:false`) a unit a worker called is a row of its own under its caller's, in the same columns: it is a
     // route-shaped row (its title two cells in, its kind, its time) that no count of routes holds. Its cells count in the columns' widths.
@@ -1849,9 +1851,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // Rows short, the box shows a window of the routes in the order below and scrolls in place. It takes
     // the rows of its tallest window, so wheeling it moves nothing else (11-15: v4.36.4 measured the
     // first routes in their own order, and a taller window took a head row's place).
-    const rank={working:0,'request-in':0,blocked:1,'request-rejected':1,idle:2,'request-out':2,dead:3,done:4,'request-done':4,stale:4};
-    // (Short of rows the window keeps the zones in their order, and within a zone the most important first.)
-    const routeOrder=()=>routeLimit<routeRows.length?routeRows.map((x,i)=>[x,i]).sort((a,b)=>(zoneIndex(a[0])-zoneIndex(b[0]))||((rank[a[0].kind]??2)-(rank[b[0].kind]??2))||a[1]-b[1]).map(([x])=>x):routeRows;
+    const rank={working:0,blocked:1,idle:2,dead:3,done:4,stale:4};
+    // Rank routes within their zone when scrolling. Requests already have their own order.
+    const routeOrder=()=>routeLimit<routeRows.length?[...routeRows].sort((a,b)=>
+      zoneIndex(a)-zoneIndex(b)||(a.zone==='request'?0:(rank[a.kind]??2)-(rank[b.kind]??2))):routeRows;
     // (A window's rows count the named rule of each zone it shows a row of: `routeRule` below.)
     const routeWindows=()=>{const list=routeOrder(),n=Math.max(1,list.length-routeLimit+1);
       return Math.max(...Array.from({length:n},(_,at)=>{const view=list.slice(at,at+routeLimit);
@@ -1882,9 +1885,6 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // Spec rule 23: rows short, the box shows a window of the routes and scrolls
       // in place (the wheel over it). A working route comes first, then an answer
       // wait, a stopped one, a finished one; the borders count what is hidden.
-      // A request waiting for this session's answer and a rejected or cancelled one stand with
-      // the working and stopped routes; a sent one with the idle; a closed one with the finished
-      // (`rank` above).
       const scrolling=routeLimit<routeRows.length,sorted=routeOrder();
       const routeOffset=scrolling?Math.max(0,Math.min(routeRows.length-routeLimit,Math.trunc(Number(routeScroll)||0))):0;
       const routeStep=routeLimit,routeMax=scrolling?routeRows.length-routeLimit:0;
@@ -1892,14 +1892,23 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const above=routeOffset,below=routeRows.length-routeOffset-inView.length+unsent;
       const block=[{...boxTop(routeTitle,key,{action:'popup:ROUTE',note:above?hiddenNote('↑',above):[],short:above?hiddenShort('↑',above):[],
         alt:routeTitleAlt,arrow:true}),groups:['route']}];
-      let before=null;
+      let before=null,requestsCounted=false;
       (routeRows.length?inView:routeChecking).forEach(item=>{
-        if(routeRule()&&item.zone&&(!before||before.zone!==item.zone))block.push(zoneRow(item.zone,key,item.zone==='request'?requestHidden:0));
+        if(routeRule()&&item.zone&&(!before||before.zone!==item.zone)){
+          const rule=zoneRow(item.zone,key,item.zone==='request'?requestHidden:0);
+          block.push(rule);
+          requestsCounted||=!!rule.action;
+        }
         before=item;
         // A press on any row of a route opens the route popup with it unfolded.
         for(const parts of item.two||item.bnow||item.calledRows&&item.calledRows.length?routeForm(item):[item.parts])block.push(boxRow({parts,action:item.action},key));
       });
-      block.push(boxBottom(key,below?hiddenNote('↓',below):[],undefined,below?hiddenShort('↓',below):[]));
+      // Give the folded requests a MESSAGES hit on the bottom edge when the zone rule cannot carry it.
+      const count=[text('+'+requestHidden,'loc_repo')];
+      const overflow=!requestsCounted&&requestHidden&&size(count)+3<=inner-2?count:[];
+      const withCount=(note,gap)=>[...note,...(note.length&&overflow.length?[text(gap)]:[]),...overflow];
+      const note=withCount(below?hiddenNote('↓',below):[],' · '),short=withCount(below?hiddenShort('↓',below):[],' ');
+      block.push(boxBottom(key,note,overflow.length?'popup:MESSAGES':undefined,size(short)+3<=inner-2?short:overflow));
       return {block,area:{offset:routeOffset,max:routeMax,step:routeStep}};
     };
     // MESSAGES (spec rules 31, 45 (b), 58; 11-16, restored from v4.36.4, the person: "메시지 형식은 퇴행했네?
@@ -2299,6 +2308,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>kept.MESSAGES&&take.MESSAGES>2,()=>{take.MESSAGES--;},()=>{take.MESSAGES++;});
     give(()=>kept.MEM&&take.MEM>1,()=>{take.MEM--;},()=>{take.MEM++;});
     give(()=>kept.MESSAGES&&take.MESSAGES>1,()=>{take.MESSAGES--;},()=>{take.MESSAGES++;});
+    // Once the main sections need to fold, REPO keeps its buttons. Rows freed by folding a box can go back to MESSAGES or MEM.
+    if(lists.length&&need()>budget)keepLists=false;
     // QUESTIONS (11-28): the extra waits' rows (the third, then the second), then the guide line.
     give(()=>!!summary&&Math.min(titles,(summary.waits||[]).length)>1,()=>{titles=Math.min(titles,summary.waits.length)-1;},()=>{titles++;});
     give(()=>keepGuide&&!!guide,()=>{keepGuide=false;},()=>{keepGuide=true;});
@@ -2343,7 +2354,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // in a window without them (the layout above); the lists take the empty rows and, short of those, rows MESSAGES and MEM fold (both keep their head and one row), in this order:
     // the empty rows, the BACKLOG items (3, 2, 1, none: only the empty rows are theirs), MESSAGES and MEM folding, the STATUS items (they may stand on what was folded), then the two heads
     // together (a fold that frees several rows at once and leaves empty ones is no reason to leave the BACKLOG items short: they stand on those again), where the REPO row ends in the two buttons and everything else is the window's own (what was folded unfolds).
-    if(lists.length>0){
+    if(lists.length>0&&keepLists){
       listsOn=true;
       const own=[keepSpacers,messageOne,take.MEM,take.MESSAGES];
       const steps=[[()=>keepSpacers,()=>{keepSpacers=false;}],
@@ -2452,7 +2463,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const key={key:here?'lvl_y':'dim',role:here?'accent-line':'messages',blink:here&&waitBlinks};
         const label=[...(questionCount?[{...text(questionCount,'g_blocked'),role:'accent'},text(' ')]:[]),{...text(summary?.label||'QUESTIONS','dim'),role:'title'}];
         add(boxTop(label,key,{action:'question',arrow:true}).parts,'question',s.groups);
-        for(const row of questionRowsIn())add(boxRow({parts:row},key).parts,row.action||'question');
+        for(const row of questionRowsIn()){
+          if(row.answerTarget)answerTarget=row.answerTarget;
+          add(boxRow({parts:row},key).parts,row.action||'question');
+        }
         const hidden=hiddenWaits();
         add(boxBottom(key,hidden?hiddenNote('↓',hidden):[],undefined,hidden?hiddenShort('↓',hidden):[]).parts,'question');
         continue;
@@ -2466,7 +2480,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       }
       const into=['MESSAGES','MEM'].includes(s.name)?(parts,action,groups)=>lower.push({parts,action,groups}):add;
       into(s.head(),s.action,s.groups);
-      sectionRows(s).forEach((row,i)=>into(row,row.action||(s.rowAction?s.rowAction(i):s.action)));
+      sectionRows(s).forEach((row,i)=>{
+        if(row.answerTarget)answerTarget=row.answerTarget;
+        into(row,row.action||(s.rowAction?s.rowAction(i):s.action));
+      });
     }
     // 11-16: the USAGE rows stand last in the lower block (the last harness's row, where it fits, on the last row below).
     // 11-26 (panel B; the person: "RESOURCES이나 USAGE에 구분선도 없어" / "패널네서 RESOURCES랑 USAGES 글자는 원래 위치로 두지?"): one still rule without
@@ -2617,7 +2634,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // The statusline groups this paint actually shows (cut rows count; dropped ones do not).
   const groups=[...new Set(contentGroups.slice(0,Math.max(0,count-2)).flat())];
   if(routeArea&&routeArea.bottom>count-2)routeArea=null;
-  return {rows:painted,hits:hits.filter(h=>h.row<count),color,routeArea,groups,animated:animated&&!settings,blinks:blinks&&!settings,spins,motion};
+  if(answerTarget&&!hits.some(h=>h.action==='question:'+answerTarget))answerTarget='';
+  return {rows:painted,hits:hits.filter(h=>h.row<count),color,routeArea,answerTarget,groups,animated:animated&&!settings,blinks:blinks&&!settings,spins,motion};
 }
 // 11-15 (small fixes): key words packed into rows of `inner` cells, broken only between their pieces
 // (` · ` stands between them); a piece wider than a row breaks at its spaces, a word wider than a

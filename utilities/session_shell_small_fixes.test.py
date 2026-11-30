@@ -158,13 +158,15 @@ for(const first of firsts)for(const n of [1,2,5]){
   // (11-16: with room the section is a thin box, its rows between the box's two walls; short of rows the plain rows.)
   const line=lines[at],boxed=/^│ │ /.test(line),text=boxed?line.slice(4,-4):line.slice(2,-2),room=w-(boxed?8:4);
   if(room>=9)assert(text.startsWith('◑ 답 대기'),'the word whole while it fits\n'+tag);
-  if(text.includes(' · '))assert(text.includes(first)||/…(?: +\+\d+)?(?: +↵ 답하기)? *$/.test(text),'the words whole or cut with … before the word\n'+tag);
+  const words=text.replace(/ +↵(?: 답하기)? *$/,'').trimEnd();
+  if(words.includes(' · '))assert(words.includes(first)||words.endsWith('…'),'the words whole or cut with … before the action\n'+tag);
+  assert(lines.filter(r=>/\+\d+/.test(r)).every(r=>/QUESTIONS \+\d+/.test(r)),'hidden waits belong on the border or the plain head\n'+tag);
   assert(!lines.some(r=>/^│ (?:│ )?  1 /.test(r)),'no choices row\n'+tag);
   const row=v.rows[at];
   assert(row.every(x=>x.background===undefined),'no ground of its own\n'+tag);
   const word=row.find(x=>x.text==='◑ 답 대기');if(word)assert(word.role==='accent'&&word.dim!==true,'the word in the answer wait\'s red\n'+tag);
   const joint=row.findIndex(x=>x.text===' · ');
-  if(joint>=0)assert(row.slice(joint+1).filter(x=>/[^\s│]/.test(x.text)&&!/^\+\d+$/.test(x.text)).every(x=>x.text==='↵ 답하기'&&x.role==='accent'||x.foreground===253&&x.role!=='accent'),'the words in the body color\n'+tag);
+  if(joint>=0)assert(row.slice(joint+1).filter(x=>/[^\s│]/.test(x.text)).every(x=>/^↵(?: 답하기)?$/.test(x.text)&&x.role==='accent'||x.foreground===253&&x.role!=='accent'),'the words in the body color\n'+tag);
   rows++;
  }
 }
@@ -177,7 +179,7 @@ for(const first of firsts)for(const n of [1,2,4])for(let w=44;w<=120;w++){
 }
 // The review's narrow case (inner width 26 in a panel 34 wide): the word whole, the words cut (the action after them), the hidden count on the lower border.
 {const lines=paint({q:wait('ＡＢＣＤＥＦ (추천)',4),width:34}).rows.map(str);
- assert(lines.some(r=>/^│ │ ◑ 답 대기 · ＡＢ.*…(?: +↵ 답하기)? +│ │$/.test(r))&&lines.some(r=>/^│ │ ◑ 답 대기 · 둘 3 +│ │$/.test(r))&&lines.some(r=>/^│ ╰─+ ↓ 1 more ─╯ │$/.test(r)),lines.join('\n'));}
+ assert(lines.some(r=>/^│ │ ◑ 답 대기 · ＡＢ.*… +↵(?: 답하기)? │ │$/.test(r))&&lines.some(r=>/^│ │ ◑ 답 대기 · 둘 3 +│ │$/.test(r))&&lines.some(r=>/^│ ╰─+ ↓ 1 more ─╯ │$/.test(r)),lines.join('\n'));}
 """)
 
     def test_veil_row_turns_colon_form_sgr_gray_too(self):

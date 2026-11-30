@@ -2338,7 +2338,8 @@ const act=(v,i)=>v.hits.filter(h=>h.row===i).map(h=>h.action);
  // The action at the right end of the same row, in rose, short (its first word), on no row of its own.
  assert(rows[head+2].endsWith('↵ 답하기 │ │')&&!rows.some(r=>r.includes('Ctrl+]')),rows[head+2]);
  const act0=inside(v.rows[head+2]).find(x=>x.text==='↵ 답하기');assert(act0&&act0.foreground===174&&act0.role==='accent'&&act0.blink!==true,JSON.stringify(v.rows[head+2]));
- assert(rows.filter(r=>r.includes('↵')).length===1&&rows.length===rows.length,rows.join('\n'));
+ assert.equal(rows.length,30,rows.join('\n'));
+ assert.equal(rows.filter(r=>r.includes('↵')).length,1,rows.join('\n'));
  // The box's line is the rose and blinks (the answer is wanted here); the letters inside stand still.
  const line=v.rows[head].filter(x=>/^[╭─╮ ]+$/.test(x.text)&&x.text.trim());
  assert(line.length&&line.every(x=>x.role==='accent-line'&&x.blink===true),JSON.stringify(line));
@@ -2387,7 +2388,7 @@ for(const [cfg,m,word] of [[{theme:'mono'},{},x=>x.bold===true&&x.foreground==nu
  const word=v.rows[at].find(x=>x.text==='◑ 답 대기');assert(red(word)&&word.blink===true,JSON.stringify(v.rows[at]));
  assert(v.rows[at].filter(x=>/로그/.test(x.text)).every(x=>bodyInk(x)&&x.blink!==true),JSON.stringify(v.rows[at]));}
 // (e) Short of rows: the extra rows go first (the third, then the second); the first row stays to the last.
-// Short of cells the words are cut (`…`) before the action, then the action goes, before the word: from 17 cells the word stands whole in every row it has.
+// Short of cells the words are cut (`…`) and the action can shorten to `↵`. From 17 cells the status stands whole.
 // Every height 5-60 at every width 12-60 keeps its rows within the panel, each as wide.
 const kinds=new Set();
 for(let h=5;h<=60;h++)for(let w=12;w<=60;w++){
@@ -2397,10 +2398,10 @@ for(let h=5;h<=60;h++)for(let w=12;w<=60;w++){
  if(w>=20)assert(at>0,label);
  if(at<0)continue;
  let n=0;while(/◑ 답/.test(rows[at+n]||''))n++;
- // The action stands on the first row alone, at its right end, on no row of its own; where it does not fit the words are not cut under six cells for it.
+ // The first row alone carries the action, at its right end, beside recognizable question text.
  const actions=rows.filter(r=>r.includes('↵'));
- assert(actions.length<=1&&(!actions.length||rows[at]===actions[0]&&/↵ 답하기( │)+$/.test(rows[at])),label);
- if(actions.length)assert(/◑ 답 대기 · \S/.test(rows[at])&&!/답 대기 · \S{0,1}… *↵/.test(rows[at]),label);
+ assert(actions.length<=1&&(!actions.length||rows[at]===actions[0]&&/↵(?: 답하기)?( │)+$/.test(rows[at])),label);
+ if(actions.length)assert(/◑ 답 대기 · [^\s…]/.test(rows[at]),label);
  if(w>=48&&h>=30)assert(actions.length===1,label);
  if(w>=17)for(let k=0;k<n;k++){const row=rows[at+k];assert(row.includes('◑ 답 대기'),label);
   // The words go before the word: a row whose words were cut ends them in `…`, or shows the word alone.
@@ -3114,6 +3115,7 @@ class RequestPanelTest(unittest.TestCase):
     HEAD = r"""
 const assert=require('node:assert/strict'),view=require(process.argv[1]);
 const q=(id,glyph,who,title,status,kind,age='3m')=>({id,way:glyph==='←'?'←':'→',glyph,who,title,status,age,kind,
+ side:glyph==='←'?'in':'out',state:kind==='request-done'?'final':'open',
  details:[['','e9 → e7 · '+id,'dim'],['판','2 head d2d92ec · 1 대체됨','loc_repo'],['전달','전달됨','dim'],['일','열림','loc_repo'],
   ['변화','3m','dim'],['보고','1 일부 · 1(대체됨) · '+'긴결과 '.repeat(6),'dim']],
  body:['BODY_NONCE 첫 줄','둘째 줄','https://example.com/'+'x'.repeat(60)],body_label:'본문'});

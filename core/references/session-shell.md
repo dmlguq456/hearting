@@ -553,10 +553,9 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   is no border, and the count follows the name, `2 QUESTIONS +2`, dim). Short of cells the line is cut (`…`) before the
   word, which stands whole while it fits. 11-30 (the person: "그 답 대기에 답하기는 그냥 옆에 뜨게끔 하고 … 두줄로 늘릴건 아닌것 같다.
   그렇다고 바운더리에 걸치면 어떤 질문에 답하는건지 모르니까. 그냥 같은줄 우측에 짧게 붙여놔. 추가 질문 개수 표시는 바운더리에 하고"): the
-  action is no row of its own: the first shown wait that is answered here (the one Enter and `Ctrl+]` answer) ends in the action's first
-  word, `↵ 답하기` (the first of `fleet.session_panel.answer_action`'s words; `↵ answer` on an English screen), in the same rose, at the
-  right end of that row, none on the others; the keys are the popup's own. Short of cells the question's words are cut first
-  (`…`), the action stays while six cells of them stand beside it, else it goes; the word `◑ 답 대기` stays to the last. Inside the box the red
+  first shown wait that can be answered here ends in `↵ 답하기` (`↵ answer` on an English screen), in rose. `Ctrl+]` opens that
+  question and Enter sends from the focused popup. Short of cells, the question's words are cut with `…` and the action shortens
+  to `↵` while the question can still be identified. The word `◑ 답 대기` stays to the last. Inside the box the red
   letters stand still while the box's line blinks (11-16, the person: "G1에서 질문 바운더리만 붉게 하고, 내용은 흰색으로
   해": the line carries the red, the words the body color); folded back to the plain section (short of rows) the
   word and the action blink as in 11-15. Short of rows the extra rows go first (the third, then the second);
@@ -686,10 +685,10 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   cells the age goes first, then the effort, then the model; then the title is cut with `…`
   (past that the harness goes, then the title); the other session and the status stay. Under
   the native area and in the MESSAGES popup's head a request takes that one-row form (one
-  drawing, `requestForms`). Every open request is listed (11-30: in the popup; the route box's `request` zone shows three at most, the
-  rest as `+N` at the right end of the zone's rule, where a press opens MESSAGES: first a received request still open, which this
-  session has to answer, then a sent one that just brought news (the backend's `news`: answered, refused or withdrawn in the last 15 minutes),
-  then the rest in the backend's order); a closed one stays 15 minutes after
+  drawing, `requestForms`). MESSAGES lists all requests delivered to the panel. The `request` zone shows three at most, in the
+  same order when scrolled. Received open or partial requests come first, then sent requests answered, refused or withdrawn in
+  the last 15 minutes, then the rest in the backend's order. The rest count as `+N` on the zone rule or the ROUTE lower border
+  when the rule cannot show it. Press the count to open MESSAGES. A closed request stays 15 minutes after
   it closed, sent or received (11-16, the person: "패널에 요청 받은 기록이 안뜨네?": the receiving
   window shows it answered, `✓`, dim); a sent one also until its last answer or cancel notice
   has been seen (at most 7 days), and then only `show` lists it; a request whose message is

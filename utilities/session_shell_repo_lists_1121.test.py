@@ -57,9 +57,7 @@ function model(o={}){
     ...(o.status!==undefined?{status_doc:o.status}:{}),...(o.backlog!==undefined?{backlog_doc:o.backlog}:{}),
     ...(o.peers===false?{}:{peers:{groups:[{steward:{tag:'e9',key:'hb_claude',me:true},members:[{tag:'d4',key:'hb_codex'}]}]}})};
 }
-// (11-28: each waiting question one row, `◑ 답 대기 · <its first line>`; no choices row. Two waits keep the box as tall as the
-// question and its choices' row were: with a one-row box the lists' heads stand again one row lower (27 → 26 rows), as on main
-// with a question without choices; this file reads the lists' order, not that step.)
+// Two waits in the question box, one row each.
 const brief=()=>({count:2,answerable:true,label:'QUESTIONS',waits:['시험용 질문?','시험용 둘째 질문?'].map((x,i)=>({word:'답 대기',answerable:true,open:'S4:t'+i+'@r',line:[t(x,'loc_repo')]}))});
 const draw=(o={})=>view.render({width:o.width??59,height:o.height??40,side:o.side??true,model:model(o),state:'working',harness:'claude',frame:1000,since:990,
   brief:o.question?brief:undefined,sent:()=>[],cellWidth:cells,configuration:{side_width:o.width??59,rule_motion:'off',theme:'terminal',position:'right'}});
@@ -256,12 +254,11 @@ for(let h=70;h>=14;h--){
     assert.deepEqual([r.b,r.s,r.msg,r.mem],[0,0,r.msg0,r.mem0],w);
   }
 }
-// Falling, the STATUS items and the heads only go. (The BACKLOG items may stand again where a fold leaves empty rows: the layout without the lists is not monotonic in the height either.)
-// (11-30: the window's own layout is not monotonic either: with no row of its own for the answer action the question box's rows moved one height, and where
-// the route box folds the heads stood once more for one height, so they may rise once; never the STATUS items.)
-let rose=0;
-for(let i=1;i<seen.length;i++){const a=seen[i-1],b=seen[i];assert(b.s<=a.s,JSON.stringify([a,b]));if(b.heads>a.heads)rose++;}
-assert(rose<=1,'the heads rose '+rose+' times');
+// Falling, the STATUS items and the heads only go. A fold can free rows for BACKLOG items.
+for(let i=1;i<seen.length;i++){
+  const a=seen[i-1],b=seen[i];
+  assert(b.s<=a.s&&b.heads<=a.heads,JSON.stringify([a,b]));
+}
 assert(seen.some(r=>r.heads&&r.b>0&&(r.msg<r.msg0||r.mem<r.mem0)),'the BACKLOG items stand on the rows a fold left');
 // And the three steps all stand in this run, in this order.
 const first=f=>seen.findIndex(f);
@@ -269,6 +266,27 @@ const at=[first(r=>r.heads&&(r.msg<r.msg0||r.mem<r.mem0)),first(r=>r.heads&&r.b<
 assert(at.every(x=>x>0)&&at[0]<at[1]&&at[1]<at[2],JSON.stringify({at,seen:seen.slice(0,3)}));
 // The full panel stands whole and the same at a height with room to spare.
 assert.deepEqual([seen[0].b,seen[0].s,seen[0].heads],[3,0,2]);
+""")
+
+    def test_repo_buttons_and_message_count_at_the_question_box_transition(self):
+        self.node(self.SORT + r"""
+const o={width:44,question:true,routes:3,messages:7,mem:5,peers:true};
+const result=[];
+for(const height of [27,26,25]){
+  const v=drawN({...o,height,status:status(),backlog:backlog()}),p=sort(v);
+  const buttons=v.hits.filter(h=>/^popup:(STATUS|BACKLOG)$/.test(h.action));
+  const messageHead=inside(v).find(l=>/^MESSAGES\b/.test(l));
+  result.push({height,rows:buttons.map(h=>h.row),actions:buttons.map(h=>h.action),
+    apart:buttons.length===2&&buttons[0].right<buttons[1].left,
+    messages:mmRows(p,'MESSAGES'),count:Number(/\+(\d+)/.exec(messageHead||'')?.[1])});
+}
+for(const {rows,actions,apart,messages,count} of result){
+  assert.deepEqual(rows,[1,1],JSON.stringify(result));
+  assert.deepEqual(actions,['popup:STATUS','popup:BACKLOG'],JSON.stringify(result));
+  assert(apart,JSON.stringify(result));
+  assert.equal(count,7-messages,JSON.stringify(result));
+}
+assert.deepEqual([result[1].messages,result[1].count],[2,5],JSON.stringify(result));
 """)
 
     def test_the_repo_row_ends_in_the_two_buttons_where_the_heads_go_and_gives_way_as_the_bottom_row_does(self):

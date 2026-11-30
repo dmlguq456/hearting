@@ -4,8 +4,8 @@ The person (11-30, watching the panel): "그 답 대기에 답하기는 그냥 �
 두줄로 늘릴건 아닌것 같다. 그렇다고 바운더리에 걸치면 어떤 질문에 답하는건지 모르니까. 그냥 같은줄 우측에 짧게 붙여놔. 추가 질문 개수 표시는
 바운더리에 하고. 그리고 request 기록이 지금 여기서만 봐도 과하게 늘어지고 있어. … 너무 많으면 +로 그냥 접던지.. 해야지."
 
-* the row Enter and `Ctrl+]` answer (the first shown wait answered here) ends in the action's first word (`↵ 답하기`), on no row of its own; no
-  other row repeats it; short of cells the question's words are cut first (`…`), then the action goes, never the word `◑ 답 대기`;
+* the first shown wait answered here ends in `↵ 답하기` and is the one `Ctrl+]` opens; short of cells the question's words are cut
+  with `…` and the action shortens to `↵` while some question text can still stand next to `◑ 답 대기`;
 * the hidden waits are counted on the question box's lower border in the route box's form (`↓ 2 more`, `↓2` where that does not fit), and a
   press on it opens the question popup;
 * the route box's `request` zone shows three requests at most: the ones this session has to answer first, then the ones that just brought
@@ -93,7 +93,7 @@ const there=draw({brief:brief(2,false),width:50}),r2=lines(there);
 assert(!r2.some(r=>r.includes('↵')),r2.join('\n'));
 """)
 
-    def test_short_of_cells_the_words_go_first_then_the_action_never_the_word(self):
+    def test_short_of_cells_the_action_has_full_short_and_no_room_forms(self):
         self.node(r"""
 // 36 cells: the question's words are cut with `…` and the action stays where six cells stand for them beside it.
 let seen=new Set();
@@ -109,12 +109,12 @@ for(let width=20;width<=60;width++){
   assert(cells(words)>=5,label);
   assert(width<44||words.endsWith('…')||TITLES[0].startsWith(words),label);
  }
- seen.add(withAction);
+ seen.add(withAction?'full':r.includes('↵')?'short':'none');
  if(width>=36)assert(withAction,label);
  if(width>=36&&width<60)assert(/…/.test(r),label);
- if(!withAction)assert(!r.includes('↵'),label);
+ if(!withAction&&r.includes('↵'))assert(/· \S.*↵ │ │$/.test(r),label);
 }
-assert.deepEqual([...seen].sort(),[false,true]);
+assert.deepEqual([...seen].sort(),['full','none','short']);
 // 36 cells, the picture the person looks at: words cut, action kept, word whole.
 {const rows=lines(draw({width:36,brief:brief(1)})),r=rows.find(x=>x.includes('◑ 답 대기'));
  assert(/^│ │ ◑ 답 대기 · 로그를… +↵ 답하기 │ │$/.test(r),r);}
@@ -164,6 +164,7 @@ for(const width of [50,36])for(let h=8;h<=60;h++){
 
 REQUESTS = r"""
 const q=(id,glyph,who,title,status,kind,age,extra={})=>({id,way:glyph==='←'?'←':'→',glyph,who,title,status,age:age??'3m',kind,
+  side:glyph==='←'?'in':'out',state:status==='partial answer'?'partial':status,
   paint:{harness:t('claude'),model_text:t('Opus 5.5'),effort:t('xhigh')},details:[['','e9 → e7 · '+id,'dim']],body:['BODY'],...extra});
 // Twelve open requests, a long title among them: three to answer (received, still open), one that just brought news, the rest sent and waiting.
 const twelve=[
@@ -266,7 +267,12 @@ class RequestNewsTest(unittest.TestCase):
                       "requester": {"harness": "claude", "session_id": "me", "name": "me"},
                       "recipient": {"harness": "codex", "session_id": "you", "name": "you"},
                       "revisions": [{"n": 1, "state": "current", "label": "", "transfer_ref": "t1"}],
-                      "reports": [{"n": 1, "kind": "partial", "at": self.NOW - ago, "transfer_ref": "t2"}] if state != "open" else []}
+                      "reports": []}
+            if state == "cancelled":
+                record["cancel"] = {"at": self.NOW - ago, "notice_ref": "t2"}
+            elif state != "open":
+                record["reports"] = [{"n": 1, "kind": "reject" if state == "rejected" else state,
+                                      "at": self.NOW - ago, "transfer_ref": "t2"}]
             views.append({"record": record, "side": side, "rows": {"t2": {"state": "received"}}, "gone": False})
         return {r["id"]: r for r in session_panel.request_rows(views, self.NOW, lambda *_: "[ab]")}
 
