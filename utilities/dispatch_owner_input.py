@@ -892,6 +892,19 @@ def unresolved(jobs, attempt):
     return bool(unresolved_revision(jobs, attempt))
 
 
+def correction_after(jobs, attempt, began):
+    """Observe a new correction without reading its text into a worker prompt."""
+    path = _path(jobs, attempt)
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    if value.get("attempt_id") != attempt:
+        raise InputError("owner-input-state-invalid")
+    return any(item.get("events") and item["events"][0]["time"] >= began
+               for item in value["requests"])
+
+
 def completion_corrections(jobs, attempt):
     """Count exact input receipts at completion; transport acceptance is not application."""
     try:
