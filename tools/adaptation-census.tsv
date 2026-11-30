@@ -142,6 +142,7 @@ shared-utility-deferred	frame_repository.py
 shared-utility-deferred	work_intent.py
 shared-utility-deferred	unit_continue.py
 shared-utility-deferred	review_dialogue.py
+shared-utility-deferred	frame_critique.py
 shared-utility-deferred	unit_ephemeral.py
 shared-utility-deferred	start_receipt.py
 shared-utility-deferred	recipient_lifetime.py

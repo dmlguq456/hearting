@@ -186,9 +186,8 @@ assert(/5h 12%/.test(s),s);
 const v=draw(),L=inside(v),a=L.findIndex(l=>/^╭─ 1 QUESTIONS ─+ ›─╮$/.test(l));
 assert(a>=0,lines(v).join('\n'));
 const b=L.findIndex((l,i)=>i>a&&/^╰─+╯$/.test(l));
-assert.equal(b,a+3,L.slice(a,b+1).join('\n'));               // the wait's row and the action row inside (11-28: no choices row)
-assert.match(L[a+1],/^│ ◑ 답 대기 · MESSAGES 몇 건까지 보일까요\? +│$/);
-assert.match(L[a+2],/^│ +↵ answer · Ctrl\+\] │$/);
+assert.equal(b,a+2,L.slice(a,b+1).join('\n'));               // the wait's row alone inside (11-28: no choices row; 11-30: the action ends the wait's row, no row of its own)
+assert.match(L[a+1],/^│ ◑ 답 대기 · MESSAGES 몇 건까지 .*… +↵ answer │$/);
 for(const l of L.slice(a,b+1))assert.equal(cells(l),46,l);
 // The line is the rose where a question is answered here; every cell of it (corners, rules, sides).
 const rows=v.rows.slice(a,b+1);
@@ -240,7 +239,8 @@ for(let width=30;width<=60;width++)for(const height of [60,46,30]){
   for(let y=a+1;y<b;y++)assert(/^│ │ .* │ │$/.test(L[y])||/^│ │.*│ │$/.test(L[y]),`${width}x${height}: ${L[y]}`);   // every inside row ends before the right side
   // Each wait's row keeps its word whole and ends its words in `…` once, never `……` (11-28: no choices row).
   assert(!L.join('\n').includes('……'),`${width}x${height}`);
-  for(const y of [a+1,a+2])assert(/^│ │ ◑ 답 대기 · \S.*… +│ │$/.test(L[y]),`${width}x${height} wait: ${L[y]}`);
+  assert(/^│ │ ◑ 답 대기 · \S.*… +↵(?: answer)? │ │$/.test(L[a+1]),`${width}x${height} wait: ${L[a+1]}`);
+  assert(/^│ │ ◑ 답 대기 · \S.*… +│ │$/.test(L[a+2]),`${width}x${height} wait: ${L[a+2]}`);
 }
 """)
 
@@ -453,8 +453,9 @@ for(const [opt,body,rose] of [[{},F.dark.body===253?253:253,F.dark.accent],[{lig
   assert(words.length>=1);
   for(const p of words)assert.equal(painted(p).foreground,body,JSON.stringify(p));
   assert.equal(painted(pick(a+1).find(p=>p.text==='◑ 답 대기')).foreground,rose,JSON.stringify(pick(a+1)));
-  // No choices row: the row after the wait's is `↵ answer · Ctrl+]`, the rose left on it (as it was) and on the count in the label.
-  assert(pick(a+2).every(p=>p.role==='accent')&&pick(a+2).some(p=>p.text.includes('↵')),JSON.stringify(pick(a+2)));
+  // No choices row; 11-30: the action (`↵ answer`) ends the wait's row, the rose left on it (as it was) and on the count in the label.
+  const act=pick(a+1).find(p=>p.text==='↵ answer');assert(act&&act.role==='accent'&&painted(act).foreground===rose,JSON.stringify(pick(a+1)));
+  assert(painted(pick(a+1).find(p=>p.text==='◑ 답 대기')).foreground===rose);
 }
 // Folded back to the plain section the word is red (and blinks), the words the body color; the folded strip's `◑답 대기 N` is rose and blinks as before.
 const plain=draw({height:17}),L=inside(plain),i=L.findIndex(l=>/^◑ 답 대기 · MESSAGES/.test(l));   // (17 rows; 18 before 11-27 took the CTX row into MODEL's)

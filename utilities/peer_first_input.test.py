@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""First-input regressions over private peer records and a fake Codex app server."""
+import os
+import sys
+
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
+    runner = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py")
+    os.execv(sys.executable, [sys.executable, runner, "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
+import contextlib
+import errno
+import importlib.util
+import io
+from pathlib import Path
+import re
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+SPEC = importlib.util.spec_from_file_location(
+    "peer_steward_test_fixture", Path(__file__).with_name("peer_steward.test.py"))
+fixture = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = fixture
+SPEC.loader.exec_module(fixture)
+steward = fixture.peer_steward
+sys.modules.setdefault(steward.__name__, steward)
+pm = steward.peer_message
+
+import codex_queue_delivery as queue
+import peer_address
+import peer_request as pr
+import session_shell
+from fleet.collectors import codex
+
+# The same scenes run against the review's main snapshot with its observed outcomes.
+COMPARE_MAIN = False
+PANE, OTHER_PANE = "w1:pX", "w1:pY"
+SID, OTHER_SID = "01000013-0000-7000-8000-000000000030", "01000013-0000-7000-8000-000000000031"
+SENDER = "review-fixture-sender"
+OWNER = (44101, "123456")
+REF = re.compile(r"(?<!\S)ref=([0-9a-f]{32})")
+REQUEST = re.compile(r"^request=(rq-[0-9a-f]{6})\b")
+
+
+class Fixture(fixture._TmpRootMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.stack = self.enterContext(contextlib.ExitStack())
+        self.sid = SID
+        self.pane = PANE
+        self.owner = OWNER
+        self.caller = (SENDER, "claude")
+        self.screen = fixture.CODEX_EMPTY
+        self.records = []
+        self.rpc_calls = []
+        self.adds = []
+        self.connections = []
+        self.turns = {}
+        self.materialized = set()
+        self.history = False
+        self.refusal = "thread/turns/list is unavailable before first user message"
+        self.lose_reply = False
+        self.server = "A"
+        self.connect_error = False
+        self.selected = True
+        self.screen_effect = None
+        self.endpoint = self.tmp_root / "fake-control.sock"
+        self.endpoint.touch()
+        self.patch(peer_address, "native_sessions", side_effect=self.native_sessions)
+        self.patch(peer_address, "_registry_name", side_effect=lambda h, s: "worker" if (h, s) == ("codex", self.sid) else None)
+        self.patch(steward, "_current_session_identity", side_effect=lambda: self.caller)
+        self.patch(steward, "_from_name", return_value="sender")
+        self.patch(steward, "_record", side_effect=lambda **row: self.records.append(row))
+        self.patch(steward, "_prompt_codex_native_owner",
+                   side_effect=lambda sid: self.owner if sid == self.sid else None)
+        self.patch(steward, "_prompt_codex_owner_conflict", return_value=False)
+        self.patch(steward, "_read_screen", side_effect=self.read_screen)
+        self.patch(steward, "_retire_pane_info", side_effect=self.pane_info)
+        self.patch(steward, "_proc_start_ticks", side_effect=lambda pid: self.owner[1] if pid == self.owner[0] else None)
+        self.patch(session_shell, "exact_binding", return_value=(None, "attachment-unavailable"))
+        self.patch(session_shell, "_codex_current_root",
+                   side_effect=lambda pid, birth, sid: self.selected and (pid, birth, sid) == (*self.owner, self.sid))
+        self.patch(codex, "process_for_thread", side_effect=self.process_for_thread)
+        self.patch(queue, "_connect", side_effect=self.connect)
+        self.patch(queue, "_observe_peer_message", side_effect=self.observe)
+        self.stack.enter_context(mock.patch("codex_queue_dispatch.resolve_queue_socket", return_value=self.endpoint))
+        self.stack.enter_context(mock.patch("peer_steward_native.native_lifetime", return_value="live"))
+
+    def patch(self, module, attribute, **options):
+        return self.stack.enter_context(mock.patch.object(module, attribute, **options))
+
+    def native_sessions(self):
+        return [{"harness": "codex", "sid": self.sid or "", "pid": self.owner[0], "binding": None,
+                 "env": {**os.environ, "HERDR_PANE_ID": self.pane}}]
+
+    def pane_info(self, pane, **_kwargs):
+        if pane != self.pane:
+            return None
+        return {"pane_id": pane, "shell_pid": 501, "foreground_process_group_id": self.owner[0],
+                "foreground_processes": [{"pid": self.owner[0], "argv": ["codex"]}]}
+
+    def process_for_thread(self, sid, **_kwargs):
+        try:
+            client = self.connect(self.endpoint, 0.25)
+            data = client.request("thread/read", {"threadId": sid, "includeTurns": False})
+        except queue.QueueDeliveryError:
+            return None
+        return self.owner if data.get("thread", {}).get("id") == self.sid else None
+
+    def read_screen(self, pane, **_kwargs):
+        self.assertEqual(pane, self.pane)
+        self.rpc_calls.append((self.server, None, "screen"))
+        if self.screen_effect:
+            self.screen_effect()
+        return steward._screen_lines(self.screen)
+
+    def connect(self, _path, _timeout, **_kwargs):
+        if self.connect_error:
+            raise queue.QueueDeliveryError("queue-endpoint-unavailable")
+        server, conn_id = self.server, len(self.connections)
+        self.connections.append(server)
+        self.rpc_calls.append((server, conn_id, "initialize"))
+        client = mock.Mock()
+        info = self.endpoint.lstat()
+        client.endpoint_stamp = (self.endpoint, info.st_dev, info.st_ino)
+        client.request.side_effect = lambda method, params, **kw: self.rpc(server, conn_id, method, params)
+        return client
+
+    def rpc(self, server, conn, method, params):
+        self.rpc_calls.append((server, conn, method))
+        sid = params["threadId"]
+        if method == "thread/read":
+            self.assertIs(params["includeTurns"], False)
+            if server == "B":
+                raise queue.QueueDeliveryError("queue-rpc-refused:thread/read:-32600:read failed")
+            return {"thread": {"id": sid, "threadSource": "user"}}
+        if method == "thread/turns/list":
+            if sid not in self.materialized:
+                raise queue.QueueDeliveryError(
+                    f"queue-rpc-refused:thread/turns/list:-32600:thread {sid} is not materialized yet; {self.refusal}")
+            return {"data": [self.turns.get(sid, {"id": "human-turn", "status": "completed", "items": []})]}
+        if method == "thread/queue/list":
+            return {"data": []}
+        self.assertEqual(method, "thread/queue/add")
+        self.adds.append((server, sid, params["clientUserMessageId"]))
+        self.materialized.add(sid)
+        self.turns[sid] = {"id": "peer-turn", "status": "completed", "items": [
+            {"type": "userMessage", "clientId": params["clientUserMessageId"], "content": params["input"]}]}
+        if self.lose_reply:
+            raise queue.QueueDeliveryError("queue-websocket-disconnected", ambiguous=True)
+        return {"queuedSubmission": {"id": "first-item"}}
+
+    def observe(self, _path, thread, client_id, **_kwargs):
+        turn = self.turns.get(thread) if self.history else None
+        if turn and turn["items"][0]["clientId"] == client_id:
+            return queue._PeerObservation("matched", turn)
+        return queue._PeerObservation("unknown")
+
+    def command(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            status = steward.main(list(args))
+        return status, out.getvalue().strip()
+
+    def request(self, body, *options, target=PANE):
+        status, output = self.command("request", target, body, *options)
+        match = REQUEST.match(output)
+        self.assertIsNotNone(match, (status, output))
+        self.last_request_line = output
+        request_id = match[1]
+        return request_id, pr.load(request_id)["revisions"][0]["transfer_ref"]
+
+    def prompt(self, body, target=PANE):
+        status, output = self.command("prompt", target, body)
+        match = REF.search(output)
+        self.assertEqual(status, 0, output)
+        self.assertIsNotNone(match, output)
+        return match[1]
+
+    def mark_first(self, ref, *, received=False):
+        # Use a retained row shaped like the previous version's first-input record,
+        # including when the main snapshot cannot create one through its own sender.
+        row = dict(pm._read_pending(ref), codex_first_input=True)
+        if received:
+            row.update(state="received", received_at=1, receipt="exact-native-history", text="")
+        pm._save_pending(row)
+
+    def retry_duty(self, ref):
+        store = steward.peer_obligations.ObligationStore()
+        duty = store.get("message-" + ref)
+        self.assertIsNotNone(duty)
+        steward._resume_message_obligation(duty, store)
+
+    def assert_adds(self, *refs):
+        self.assertEqual([message for _, _, message in self.adds], ["delivery-peer-" + ref for ref in refs])
+
+
+class RetainedIntentTest(Fixture):
+    def test_06_cancelled_request_can_be_sent_again_in_a_new_ref(self):
+        self.refusal = "transient unrelated turns refusal"
+        original, old_ref = self.request("same body after cancel")
+        self.assertEqual(pm._read_pending(old_ref)["state"], "pending")
+        self.assertEqual(self.command("request", original, "--cancel")[0], 0)
+        self.materialized.add(SID)
+        fresh, fresh_ref = self.request("same body after cancel")
+        self.assertNotEqual(fresh, original)
+        self.assert_adds(fresh_ref)
+
+    def test_06_ordinary_pending_and_different_titles_or_revisions_are_distinct(self):
+        self.refusal = "transient unrelated turns refusal"
+        with self.subTest(case="ordinary pending"):
+            ordinary, _ = self.request("ordinary pending body")
+            another, _ = self.request("ordinary pending body")
+            self.assertNotEqual(ordinary, another)
+        for body, title, rev, later_title, later_rev in (
+                ("new title body", "One", "one", "Two", "one"),
+                ("new revision body", "One", "one", "One", "two"),
+                ("new title and revision body", "One", "one", "Two", "two")):
+            with self.subTest(title=later_title, rev=later_rev):
+                original, ref = self.request(body, "--title", title, "--rev", rev)
+                self.mark_first(ref)
+                fresh, _ = self.request(body, "--title", later_title, "--rev", later_rev)
+                self.assertNotEqual(fresh, original)
+                record = pr.load(fresh)
+                self.assertEqual((record["title"], record["revisions"][0]["label"]), (later_title, later_rev))
+        with self.subTest(case="explicit follow-up"):
+            original, ref = self.request("follow-up with the same body")
+            self.mark_first(ref)
+            self.assertEqual(self.command("request", original, "follow-up with the same body")[0], 0)
+            followups = pr.load(original)["revisions"][0]["followups"]
+            self.assertEqual(len(followups), 1)
+            self.assertNotEqual(followups[0], ref)
+
+    def test_06_superseded_or_closed_first_request_cannot_hide_a_new_request(self):
+        self.refusal = "transient unrelated turns refusal"
+        for state in ("superseded", "final", "rejected", "cancelled"):
+            with self.subTest(state=state):
+                body = "send after " + state
+                original, ref = self.request(body)
+                self.mark_first(ref, received=state != "superseded")
+                record = pr.load(original)
+                if state == "superseded":
+                    self.assertEqual(self.command("request", original, "new revision", "--rev", "two")[0], 0)
+                else:
+                    pr._store(dict(record, state=state))
+                fresh, fresh_ref = self.request(body)
+                self.assertNotEqual((fresh, fresh_ref), (original, ref))
+
+    def test_07_same_pane_new_recipient_has_a_new_ref(self):
+        ref = self.prompt("same prompt at the same address")
+        self.mark_first(ref, received=True)
+        before = len(self.adds)
+        self.sid = OTHER_SID
+        self.materialized.add(OTHER_SID)
+        ref2 = self.prompt("same prompt at the same address")
+        self.assertNotEqual(ref2, ref)
+        self.assertEqual(self.adds[before:], [("A", OTHER_SID, "delivery-peer-" + ref2)])
+
+    def test_07_same_recipient_at_another_address_and_same_address_on_another_server(self):
+        ref = self.prompt("same prompt after a window move")
+        self.mark_first(ref, received=True)
+        before = len(self.adds)
+        self.pane = OTHER_PANE
+        self.materialized.add(SID)
+        ref2 = self.prompt("same prompt after a window move", OTHER_PANE)
+        self.assertEqual(ref2 == ref, not COMPARE_MAIN)
+        self.assertEqual(len(self.adds) - before, int(COMPARE_MAIN))
+        self.sid = OTHER_SID
+        self.pane = PANE
+        self.materialized.add(OTHER_SID)
+        with mock.patch.dict(os.environ, HERDR_SOCKET_PATH=str(self.tmp_root / "other-herdr.sock")):
+            ref3 = self.prompt("same prompt after a window move")
+        self.assertNotIn(ref3, (ref, ref2))
+        self.assertEqual(self.adds[-1][1:], (OTHER_SID, "delivery-peer-" + ref3))
+
+    def test_08_unreadable_origin_blocks_only_the_matching_first_input_retry(self):
+        ref = self.prompt("first prompt with an unreadable receipt")
+        self.mark_first(ref, received=True)
+        original = pm._read_transfer_record
+
+        def read(candidate, **kwargs):
+            if candidate == ref:
+                raise PermissionError(errno.EACCES, "unreadable transfer fixture")
+            return original(candidate, **kwargs)
+
+        with mock.patch.object(pm, "_read_transfer_record", side_effect=read):
+            for target in ("claude:someone-else", "opencode:another-session", f"codex:{OTHER_SID}", PANE):
+                with self.subTest(target=target):
+                    self.assertNotEqual(self.prompt("unrelated body", target), ref)
+            with self.subTest(sender="another sender"):
+                self.caller = ("unrelated-fixture-sender", "claude")
+                self.assertNotEqual(self.prompt("first prompt with an unreadable receipt"), ref)
+            self.caller = (SENDER, "claude")
+            before = len(self.adds)
+            status, output = self.command("prompt", PANE, "first prompt with an unreadable receipt")
+            if COMPARE_MAIN:
+                self.assertEqual(status, 0, output)
+                self.assertNotEqual(REF.search(output)[1], ref)
+            else:
+                self.assertEqual(status, 5, output)
+                self.assertIn("peer-pending-unavailable", output)
+            self.assertEqual(len(self.adds), before)
+
+    def test_09_two_retries_use_the_verified_request_after_retention_prunes_the_row(self):
+        body = "retry while the received row is pruned"
+        request_id, ref = self.request(body)
+        self.mark_first(ref, received=True)
+        prepare = pm.prepare_peer_message
+        second = []
+        calls = []
+
+        def after_selection(*args, **kwargs):
+            result = prepare(*args, **kwargs)
+            calls.append(result[1])
+            if len(calls) == 1:
+                second.append(self.request(body))
+            else:
+                self.assertEqual(steward._prune_received_peer_history()["removed"], 1)
+            return result
+
+        before = len(self.adds)
+        with mock.patch.object(pm, "prepare_peer_message", side_effect=after_selection):
+            first = self.request(body)
+        if COMPARE_MAIN:
+            self.assertNotIn(request_id, (first[0], second[0][0]))
+            self.assertNotEqual(first, second[0])
+        else:
+            self.assertEqual(first, (request_id, ref))
+            self.assertEqual(second, [(request_id, ref)])
+            self.assertIn("delivery=delivered", self.last_request_line)
+            self.assertEqual(len(self.adds), before)
+        self.assertIsNone(pm._read_pending(ref))
+        self.assertTrue(all(pr.load(path.stem)["state"] != "preparing"
+                            for path in pr.requests_dir().glob("rq-*.json")))
+
+
+class StartHintTest(Fixture):
+    def advise(self, entries, expected=None):
+        marker = {"targets": {str(i): {"source": "start", "harness": "codex", "name": "missing-name", **entry}
+                              for i, entry in enumerate(entries)}}
+        with mock.patch.object(pm, "_steward_marker", return_value=marker):
+            status, text = self.command("request", "missing-name", "body")
+        self.assertEqual(status, 5, text)
+        suffix = (f" pane={expected} hint=use-pane-address-instead-of-name"
+                  if expected and not COMPARE_MAIN else "")
+        self.assertEqual(text, "request=- delivery=refused reason=target-name-not-found" + suffix)
+
+    def test_10_replaced_pane_and_same_server_name_on_another_socket_are_not_suggested(self):
+        with mock.patch.dict(os.environ, HERDR_SOCKET_PATH=str(self.tmp_root / "A.sock")):
+            for sid, socket, expected in ((OTHER_SID, "A.sock", None), (SID, "B.sock", None),
+                                          (SID, "A.sock", PANE)):
+                with self.subTest(sid=sid, socket=socket):
+                    self.advise([{"pane": PANE, "server": "default", "session_id": sid,
+                                  "namespace": str(self.tmp_root / socket)}], expected)
+
+    def test_10_named_environment_server_and_tmux_socket_are_resolved(self):
+        with self.subTest(server="herdr"), mock.patch.dict(os.environ, HERDR_SESSION="sandbox"):
+            self.advise([{"pane": PANE, "server": "sandbox", "session_id": SID}], PANE)
+        socket_path = str(self.tmp_root / "tmux.sock")
+        with self.subTest(server="tmux"), mock.patch.dict(os.environ, TMUX=f"{socket_path},1,0", TMUX_PANE="%12"):
+            self.advise([{"pane": f"%12@{socket_path}", "server": f"tmux:{socket_path}",
+                          "session_id": SID}], f"%12@{socket_path}")
+
+    def test_10_only_one_current_start_with_the_name_gets_a_hint(self):
+        records = [{"pane": PANE, "server": "default", "session_id": SID},
+                   {"pane": OTHER_PANE, "server": "default", "session_id": OTHER_SID}]
+        self.advise(records, PANE)
+        rows = self.native_sessions()
+        rows.append({"harness": "codex", "sid": OTHER_SID, "pid": 44102, "binding": None,
+                     "env": {"HERDR_PANE_ID": OTHER_PANE}})
+        with mock.patch.object(peer_address, "native_sessions", return_value=rows):
+            self.advise(records)
+
+    def test_10_sidless_hint_requires_the_original_process_birth(self):
+        self.sid = None
+        target = {}
+
+        def capture(_harness, _sid, entry, *_args, **_kwargs):
+            target.update(entry)
+            return {"status": "granted", "written": True}
+
+        with mock.patch.object(pm, "grant_steward", side_effect=capture):
+            steward._mark_started(SimpleNamespace(kind="codex", name="missing-name", pane=PANE), None, "bypass")
+        self.advise([target], PANE)
+        self.owner = (OWNER[0], "987654")
+        self.advise([target])
+
+
+class FirstInputRunnerTest(Fixture):
+    def test_01_runner_submits_original_request_when_form_closes(self):
+        self.screen = fixture.CODEX_FORM
+        request_id, ref = self.request("send after approval")
+        self.retry_duty(ref)
+        self.assert_adds()
+        self.screen = fixture.CODEX_EMPTY
+        self.retry_duty(ref)
+        self.retry_duty(ref)
+        self.assert_adds(*(() if COMPARE_MAIN else (ref,)))
+        self.assertEqual(pr.load(request_id)["revisions"][0]["transfer_ref"], ref)
+
+    def test_01_runner_binds_and_submits_the_ref_when_the_sid_appears(self):
+        self.sid = None
+        status, output = self.command("prompt", PANE, "send when the native session has an ID")
+        self.assertEqual(status, 5, output)
+        ref = REF.search(output)[1]
+        self.assertIsNone(pm.pending_delivery_recipient(pm._read_pending(ref)))
+        self.sid = SID
+        self.retry_duty(ref)
+        self.retry_duty(ref)
+        self.assertEqual(pm.pending_delivery_recipient(pm._read_pending(ref))["session_id"], SID)
+        self.assert_adds(*(() if COMPARE_MAIN else (ref,)))
+
+    def test_01_route_assignment_keeps_pane_evidence_for_the_original_duty(self):
+        import dispatch_seat_handover as handover
+        self.caller = (SENDER, "codex")
+        self.screen = fixture.CODEX_FORM
+        with mock.patch.object(handover, "check_route_assignment", return_value=([], 0)), \
+             mock.patch.object(handover, "record_route_assignment", return_value={"assigned": True}) as assign:
+            request_id, ref = self.request("resume the transferred route", "--route", "rt-fixture")
+            self.assert_adds()
+            self.screen = fixture.CODEX_EMPTY
+            self.retry_duty(ref)
+            self.retry_duty(ref)
+        assign.assert_called_once()
+        self.assertEqual(assign.call_args.kwargs["request"], request_id)
+        self.assert_adds(*(() if COMPARE_MAIN else (ref,)))
+
+    def test_01_sender_and_runner_contending_for_the_claim_add_once(self):
+        body = "sender retries while the runner checks the pane"
+        self.screen = fixture.CODEX_FORM
+        request_id, ref = self.request(body)
+        self.screen = fixture.CODEX_EMPTY
+        other = []
+
+        def competing_sender():
+            self.screen_effect = None
+            other.append(self.request(body))
+
+        self.screen_effect = competing_sender
+        self.retry_duty(ref)
+        self.retry_duty(ref)
+        self.assert_adds(*(() if COMPARE_MAIN else (ref,)))
+        self.assertEqual(other, [] if COMPARE_MAIN else [(request_id, ref)])
+
+    def test_06_cancellation_at_the_first_add_boundary_withdraws_the_claim(self):
+        body = "cancel the reserved first submission"
+        self.screen = fixture.CODEX_FORM
+        request_id, ref = self.request(body)
+        self.mark_first(ref)
+        self.screen = fixture.CODEX_EMPTY
+
+        def cancel():
+            self.screen_effect = None
+            self.assertEqual(self.command("request", request_id, "--cancel")[0], 0)
+
+        self.screen_effect = cancel
+        self.retry_duty(ref)
+        self.assert_adds()
+        self.assertEqual(pr.load(request_id)["state"], "open" if COMPARE_MAIN else "cancelled")
+        self.assertEqual(pm._read_pending(ref)["state"], "pending")
+
+
+class ComposerAndConnectionTest(Fixture):
+    def test_03_blank_lines_in_a_draft_and_clipped_composer_are_held(self):
+        for n, screen in enumerate(("›\n\n  third draft line\n\n  repo footer", "›\n", fixture.CODEX_FORM)):
+            with self.subTest(screen=n):
+                self.sid = f"01000013-0000-7000-8000-00000000004{n}"
+                self.screen = screen
+                ref = self.prompt(f"wait while the composer is unready, case {n}")
+                self.assertEqual(pm._read_pending(ref)["state"], "pending")
+                self.assert_adds()
+
+    def test_03_empty_composer_admits_first_add_and_ordinary_layout_judgment_is_unchanged(self):
+        lines = steward._screen_lines
+        self.assertEqual(steward._draft_state("codex", lines("›\n")), "empty")
+        self.assertEqual(steward._screen_ready("codex", lines(fixture.CODEX_DRAFT)), "draft")
+        self.assertEqual(steward._screen_ready("codex", lines(fixture.CODEX_FORM)), "form-open")
+        ref = self.prompt("normal empty composer")
+        self.assert_adds(*(() if COMPARE_MAIN else (ref,)))
+
+    def test_04_connection_failure_before_add_keeps_the_ref_retryable(self):
+        def disconnect():
+            self.endpoint.unlink()
+            self.connect_error = True
+            self.screen_effect = None
+
+        self.screen_effect = disconnect
+        ref = self.prompt("retry after a connection failure")
+        row = pm._read_pending(ref)
+        self.assertEqual((row["state"], row["receipt"]), ("pending", "native-pending"))
+        self.assertIsNone(row["rpc_claim"])
+        self.assert_adds()
+        self.endpoint.touch()
+        self.connect_error = False
+        self.retry_duty(ref)
+        self.retry_duty(ref)
+        self.assert_adds(*(() if COMPARE_MAIN else (ref,)))
+
+    def test_04_reply_lost_after_add_is_held_for_exact_receipt(self):
+        self.lose_reply = True
+        body = "the server receives an add but its reply is lost"
+        request_id, ref = self.request(body)
+        self.retry_duty(ref)
+        self.retry_duty(ref)
+        self.assert_adds(*(() if COMPARE_MAIN else (ref,)))
+        row = pm._read_pending(ref)
+        self.assertEqual((row["state"], row["receipt"]),
+                         ("pending", "native-pending") if COMPARE_MAIN else ("unverified", "native-queue-inflight"))
+        if not COMPARE_MAIN:
+            self.assertEqual(self.request(body), (request_id, ref))
+            self.history = True
+            self.assertEqual(pm.deliver_pending_codex(ref)["status"], "received")
+            self.assertEqual(pm._read_pending(ref)["actual_message_id"], "delivery-peer-" + ref)
+            self.assert_adds(ref)
+
+
+class SubmissionBindingTest(Fixture):
+    def test_02_replaced_app_server_gets_no_add_after_the_final_screen_read(self):
+        def replace_server():
+            self.endpoint.rename(self.endpoint.with_suffix(".old"))
+            self.endpoint.touch()
+            self.server = "B"
+
+        self.screen_effect = replace_server
+        self.prompt("the server changes after the screen was read")
+        self.assert_adds()
+
+    def test_02_two_roots_in_one_pid_require_the_current_selection(self):
+        binding = {"sid": SID, "native_pid": OWNER[0], "native_start": OWNER[1]}
+        with mock.patch.object(session_shell, "exact_binding", return_value=(binding, "")), \
+             mock.patch.object(session_shell, "pane_seat", return_value=binding), \
+             mock.patch.object(session_shell, "control", return_value={"ok": False}):
+            self.selected = False  # Both daemon roots name this PID, but the shell has no current-root proof.
+            self.prompt("never send to an unselected root")
+        self.assert_adds()
+
+    def test_02_pane_replacement_during_the_screen_read_gets_no_add(self):
+        def replace_pane():
+            self.owner = (44102, "222222")
+
+        self.screen_effect = replace_pane
+        self.prompt("the pane changes during the screen read")
+        self.assert_adds()
+
+    def test_02_turns_read_thread_read_and_add_share_the_connection(self):
+        ref = self.prompt("verify the connection used for the first add")
+        self.assert_adds(*(() if COMPARE_MAIN else (ref,)))
+        if not COMPARE_MAIN:
+            server, connection, _ = next(c for c in self.rpc_calls if c[2] == "thread/queue/add")
+            self.assertIn((server, connection, "thread/turns/list"), self.rpc_calls)
+            self.assertIn((server, connection, "thread/read"), self.rpc_calls)
+            screen = next(i for i, c in enumerate(self.rpc_calls) if c[2] == "screen")
+            self.assertNotIn("initialize", [c[2] for c in self.rpc_calls[screen + 1:]])
+
+
+class RequestAddressTest(Fixture):
+    def test_05_name_retry_after_lost_reply_and_runner_contention_uses_the_original_ref(self):
+        self.lose_reply = True
+        body = "one request even after the window gets a name"
+        request_id, ref = self.request(body)
+        self.retry_duty(ref)
+        self.retry_duty(ref)
+        same_pane = self.request(body)
+        if COMPARE_MAIN:
+            self.assert_adds()
+            self.materialized.add(SID)  # A human opens the conversation on main.
+        else:
+            self.assertEqual(same_pane, (request_id, ref))
+        prepare = pm.prepare_peer_message
+
+        def with_runner(*args, **kwargs):
+            result = prepare(*args, **kwargs)
+            if not COMPARE_MAIN:
+                self.retry_duty(ref)
+            return result
+
+        with mock.patch.object(pm, "prepare_peer_message", side_effect=with_runner):
+            name_retry, name_ref = self.request(body, target="worker")
+        if COMPARE_MAIN:
+            self.assertNotEqual(name_retry, request_id)
+            self.assert_adds(name_ref)
+        else:
+            self.assertEqual((name_retry, name_ref), (request_id, ref))
+            self.assert_adds(ref)
+            self.history = True
+            self.assertEqual(pm.deliver_pending_codex(ref)["status"], "received")
+            self.assertEqual(pm._read_pending(ref)["actual_message_id"], "delivery-peer-" + ref)
+            self.assertEqual(self.request(body, target="worker"), (request_id, ref))
+
+    def test_05_legacy_pending_alias_is_matched_from_the_original_request_address(self):
+        body = "legacy pending request stored its alias"
+        self.refusal = "transient unrelated turns refusal"
+        original, ref = self.request(body)
+        pending = pm._read_pending(ref)
+        pm._save_pending(dict(pending, original_target="[ab]"))
+        self.refusal = "thread/turns/list is unavailable before first user message"
+        new_request, new_ref = self.request(body)
+        self.retry_duty(ref)
+        if COMPARE_MAIN:
+            self.assertNotEqual((new_request, new_ref), (original, ref))
+            self.assert_adds()
+        else:
+            self.assertEqual((new_request, new_ref), (original, ref))
+            self.assert_adds(ref)
+
+    def test_05_first_wait_survives_human_turn_before_a_lost_normal_add_reply(self):
+        self.screen = fixture.CODEX_DRAFT
+        body = "wait for the human's draft to become a turn"
+        original, ref = self.request(body)
+        self.assert_adds()
+        self.materialized.add(SID)
+        self.lose_reply = True
+        self.retry_duty(ref)
+        new_request, new_ref = self.request(body)
+        if COMPARE_MAIN:
+            self.assertNotEqual(new_request, original)
+            self.assert_adds(ref, new_ref)
+        else:
+            self.assertEqual((new_request, new_ref), (original, ref))
+            self.assert_adds(ref)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

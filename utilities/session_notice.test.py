@@ -21,6 +21,26 @@ import session_notice as N  # noqa: E402
 
 
 class SessionNoticeTest(unittest.TestCase):
+    def test_capacity_live_notices_have_narrow_delivery_policy(self):
+        receipt = {"schema_version": 1, "kind": "notice", "key": "capacity-resume:rt:time",
+                   "subject": "capacity resume: report live process", "text": "live",
+                   "required_action": "report-to-user"}
+        self.assertEqual(N.classify(receipt), N.ATTENTION)
+        for change in ({"key": "other"}, {"subject": "capacity resume"}, {"required_action": "read-notice"}):
+            self.assertNotEqual(N.classify({**receipt, **change}), N.ATTENTION)
+        middle = {**receipt, "subject": "capacity resume: live process waiting", "required_action": "read-notice"}
+        for harness in ("claude", "codex", "opencode"):
+            self.assertTrue(N.waits_for_next_delivery({"receipt": middle}, harness, "sid"))
+            sid = "sid-" + harness
+            with mock.patch("peer_obligations.ensure_normal_runner", return_value=False), \
+                 mock.patch("peer_obligations.request_dispatch_reconciliation", return_value=False):
+                item = N.notify(harness, sid, key=receipt["key"], subject=receipt["subject"],
+                                text=receipt["text"], required_action=receipt["required_action"], jobs=self.jobs)
+            claimed, _ = sweep.sweep_deliver(self.jobs.parent, item["recipient_kind"], sid)
+            self.assertEqual([r["delivery_id"] for r in claimed], [item["delivery_id"]])
+            self.assertIn("capacity resume: report live process", sweep.delivery_context([(self.jobs.parent, claimed)]))
+            self.assertEqual(sweep.ack_delivered(self.jobs.parent, sid, claimed, acked_by="test"), 1)
+            self.assertEqual(sweep.sweep_deliver(self.jobs.parent, item["recipient_kind"], sid)[0], [])
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)

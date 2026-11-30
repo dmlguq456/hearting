@@ -89,6 +89,7 @@ class _WebSocket:
         if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise QueueDeliveryError("queue-endpoint-permissions-unsafe")
         self.path = path
+        self.endpoint_stamp = (path, info.st_dev, info.st_ino)
         self.timeout = timeout
         self.deadline = deadline
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1138,7 +1139,7 @@ def send_at_least_once(
     # exact RPC sequence.
     steer: bool = False, owned_queue_only_restart: bool = False,
     observe_turn: bool = False, steer_turn_id: str | None = None,
-    before_steer=None,
+    before_steer=None, before_first_add=None,
 ) -> dict[str, Any]:
     """Inspect exact history and pending input before every at-least-once send."""
     if not thread_id or not client_message_id.startswith("delivery-"):
@@ -1148,6 +1149,7 @@ def send_at_least_once(
     if steer and not require_message_match:
         raise QueueDeliveryError("queue-steer-requires-exact-message")
     peer_turn = steer or observe_turn
+    first_connection = None
 
     def done(result):
         if peer_turn:
@@ -1244,8 +1246,24 @@ def send_at_least_once(
             raise QueueDeliveryError("queue-add-previously-unconfirmed", ambiguous=True)
         extra = {}
         if peer_turn:
-            latest_status, latest_id = _turn_fields(
-                _peer_latest_turn(path, thread_id, timeout=timeout, session=session))
+            try:
+                latest = _peer_latest_turn(path, thread_id, timeout=timeout, session=session)
+            except QueueDeliveryError as exc:
+                if before_first_add is None or session is None or session.client is None or lost or queued or exc.reason != (
+                        f"queue-rpc-refused:thread/turns/list:-32600:thread {thread_id} is not "
+                        "materialized yet; thread/turns/list is unavailable before first user message"):
+                    raise
+                from fleet.collectors.codex import _thread_source
+                first_connection = session.client
+                try:
+                    thread = _rpc(path, "thread/read", {"threadId": thread_id, "includeTurns": False},
+                                  timeout=timeout, session=session).get("thread")
+                except QueueDeliveryError as exc:
+                    raise QueueDeliveryError(exc.reason) from exc  # No add was attempted.
+                if _thread_source(thread) != "user" or thread.get("id") != thread_id:
+                    raise QueueDeliveryError("target-native-process-changed")
+                latest, before_add, retry_ambiguous = None, before_first_add, False
+            latest_status, latest_id = _turn_fields(latest)
             if steer and not lost and latest_status == "inProgress" and latest_id:
                 if before_steer is not None:
                     before_steer(latest_id)
@@ -1275,6 +1293,12 @@ def send_at_least_once(
         try:
             if before_add is not None:
                 before_add()
+            if first_connection is not None:
+                endpoint = resolve_endpoint(path)
+                info = endpoint.lstat()
+                stamp = (endpoint, info.st_dev, info.st_ino)
+                if session.client is not first_connection or stamp != first_connection.endpoint_stamp:
+                    raise QueueDeliveryError("queue-session-endpoint-changed")
             result = _rpc(path, "thread/queue/add", {
                 "threadId": thread_id, "clientUserMessageId": client_message_id,
                 "input": [{"type": "text", "text": message}],

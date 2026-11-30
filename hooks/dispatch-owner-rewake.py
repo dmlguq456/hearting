@@ -2082,6 +2082,7 @@ def _announce_gate(launch: Launch, claim: ArmClaim, observation: dict[str, Any])
     """Spend this process's one wake on the gate this owner raised; ``None``
     when another carrier beat us to every gate record."""
 
+    import session_notice
     announced: list[str] = []
     supervision_claims: list[tuple[Path, str, str, str]] = []
     announced_records: list[dict] = []
@@ -2107,7 +2108,9 @@ def _announce_gate(launch: Launch, claim: ArmClaim, observation: dict[str, Any])
             launch, notices, human_gate=any(is_human_gate_record(record)
                                           for record in announced_records),
             resource_notice=any(record.get("receipt", {}).get("kind") == "notice"
-                                for record in announced_records)), block=False)
+                                for record in announced_records) and not all(
+                session_notice.capacity_live_notice(record.get("receipt"), "capacity resume: report live process", "report-to-user")
+                for record in announced_records)), block=False)
         settle_arm(claim, "gate-wake-sent", gate_delivery_id=announced[0])
     # The native wake immediately runs UserPromptSubmit. Keeping
     # this exited carrier's 30s lease prevents that synchronous
