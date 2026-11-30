@@ -73,6 +73,7 @@ OPEN_ROW_STATUSES = frozenset({"open", "running"})
 LINE_MAX_BYTES = 520
 KEEP_ROWS = 40
 LINEAGE_WRITE_KEY = "lineage-write"
+# One graph per observation kind. A compact graph carries relation rows only.
 _LINEAGE_GRAPH_CACHE = {}
 
 
@@ -194,6 +195,21 @@ _READABLE_LEDGERS: dict[str, dict[str, tuple]] = {}
 _READABLE_LEDGERS_LOCK = threading.Lock()
 
 
+def _readable_ledger(directory, filename, generation, prior):
+    """Reuse bytes and digest only for the same observed file generation."""
+    if prior is not None and prior[0] == generation:
+        return prior
+    raw = _observed_ledger_bytes(directory / filename, generation)
+    return generation, raw, hashlib.sha256(raw).hexdigest()
+
+
+def _remember_readable_ledgers(location, current):
+    with _READABLE_LEDGERS_LOCK:
+        _READABLE_LEDGERS[location] = current
+        while len(_READABLE_LEDGERS) > 4:
+            _READABLE_LEDGERS.pop(next(iter(_READABLE_LEDGERS)))
+
+
 def _readable_lineage_signature(directory: Path):
     """Observe current readable bytes once and retain them for the parser.
 
@@ -209,25 +225,15 @@ def _readable_lineage_signature(directory: Path):
     current = {}
     for filename, *file_generation in files:
         file_generation = tuple(file_generation)
-        prior = held.get(filename)
-        if prior is not None and prior[0] == file_generation:
-            # The same inode, size, mtime and ctime as the bytes read before:
-            # an unchanged ledger is not read and hashed again on every pass.
-            raw, digest = prior[1], prior[2]
-        else:
-            raw = _observed_ledger_bytes(directory / filename, file_generation)
-            digest = hashlib.sha256(raw).hexdigest()
-        current[filename] = (file_generation, raw, digest)
+        entry = _readable_ledger(directory, filename, file_generation, held.get(filename))
+        current[filename] = entry
+        _, raw, digest = entry
         observed.append((filename, *file_generation, digest))
         contents[filename] = raw
     if generation is not None and _lineage_generation(directory.stat()) != generation:
         raise OSError("lineage-directory-changed")
-    if not trusted:
-        return (location, tuple(observed), generation), contents
-    with _READABLE_LEDGERS_LOCK:
-        _READABLE_LEDGERS[location] = current
-        while len(_READABLE_LEDGERS) > 4:
-            _READABLE_LEDGERS.pop(next(iter(_READABLE_LEDGERS)))
+    if trusted:
+        _remember_readable_ledgers(location, current)
     return (location, tuple(observed), generation), contents
 
 
@@ -240,11 +246,14 @@ def _replace_pass_graph(read_context, signature, graph):
         read_context.lineage_graph(signature, lambda: graph)
 
 
-def _build_lineage_graph(read_context=None, *, prefer_compact=False) -> LineageGraph:
+def _build_lineage_graph(read_context=None, *, reuse_compact=False) -> LineageGraph:
     directory = _st().state_root() / "sessions"
     try:
-        if prefer_compact or getattr(read_context, "compact_lineage", False):
-            compact = _build_compact_lineage_graph(directory, read_context)
+        if getattr(read_context, "compact_lineage", False):
+            if reuse_compact and trusting_unchanged_ledgers():
+                compact = _build_compact_lineage_graph(directory, read_context, reuse_generations=True)
+            else:
+                compact = _build_compact_lineage_graph(directory, read_context)
             if compact is not None:
                 return compact
         # Snapshots are not a second lineage reader; their unreadable schema
@@ -252,18 +261,17 @@ def _build_lineage_graph(read_context=None, *, prefer_compact=False) -> LineageG
         _all_snapshots()
         signature, contents = _readable_lineage_signature(directory)
         metadata = (signature[0], tuple(item[:-1] for item in signature[1]), signature[2])
-        cached = _LINEAGE_GRAPH_CACHE.get(signature)
+        cached = _LINEAGE_GRAPH_CACHE.get("full")
 
         def load():
-            if cached is not None:
-                return cached
+            if cached is not None and cached[0] == signature:
+                return cached[1]
             graph = _build_lineage_graph_uncached(signature, contents)
             # A replacement while the parser was reading must not publish a
             # graph under the earlier observation's identity.
             if not _observation_holds(metadata, _lineage_signature(directory)):
                 raise OSError("lineage-observation-changed")
-            _LINEAGE_GRAPH_CACHE.clear()
-            _LINEAGE_GRAPH_CACHE[signature] = graph
+            _LINEAGE_GRAPH_CACHE["full"] = (signature, graph)
             return graph
 
         graph = load()
@@ -279,7 +287,15 @@ def _build_lineage_graph(read_context=None, *, prefer_compact=False) -> LineageG
         raise
 
 
-def _build_compact_lineage_graph(directory: Path, read_context=None):
+def _compact_publication_generation(path: Path):
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    return _lineage_generation(info) if stat.S_ISREG(info.st_mode) else None
+
+
+def _build_compact_lineage_graph(directory: Path, read_context=None, *, reuse_generations=False):
     """Reuse published compact rows for every unchanged ledger, stat only.
 
     The effect path re-observes current lineage per claim group. An unchanged
@@ -288,33 +304,66 @@ def _build_compact_lineage_graph(directory: Path, read_context=None):
     delivery (approved notice 3 in the plan). A changed or unlisted ledger keeps
     the normal no-follow read and still fails closed. Returns ``None`` when the
     derived file is missing or unusable so the caller runs the full read.
+
+    The trusted request display can reuse a graph while the publication,
+    ledgers and handover snapshots all keep the same generations.
     """
     import dispatch_recipient_inbox as inbox
 
+    root = inbox.dispatch_inbox_root()
+    signature = snapshots = cache_key = None
+    if reuse_generations:
+        publication = inbox.lineage_rows_path(root)
+        published = _compact_publication_generation(publication)
+        if published is None:
+            return None
+        signature = _lineage_signature(directory)
+        try:
+            snapshots = _snapshot_signature()
+        except OSError:
+            return None
+        cache_key = (publication, published, signature, snapshots)
+        cached = _LINEAGE_GRAPH_CACHE.get("compact")
+        if cached is not None and cached[0] == cache_key:
+            if read_context is not None:
+                _replace_pass_graph(read_context, signature, cached[1])
+            return cached[1]
     try:
-        payload = inbox.read_lineage_rows(inbox.dispatch_inbox_root())
+        payload = inbox.read_lineage_rows(root)
+        if payload is None:
+            return None
+        if snapshots is None:
+            snapshots = _snapshot_signature()
     except (OSError, ValueError, TypeError):
         return None
-    if payload is None:
-        return None
-    try:
-        current_snapshots = [list(item) for item in _snapshot_signature()]
-    except OSError:
-        return None
-    if payload.get("snapshots") != current_snapshots:
+    if payload.get("snapshots") != [list(item) for item in snapshots]:
         # Changed or unpublished snapshots keep the full fail-closed read.
         _all_snapshots()
-    location, files, generation = _lineage_signature(directory)
+    if signature is None:
+        signature = _lineage_signature(directory)
+    location, files, _generation = signature
     if payload.get("directory") != location:
         return None
     ledgers = payload.get("ledgers") if isinstance(payload.get("ledgers"), dict) else {}
-    contents, compact_rows = {}, {}
+    compact_rows = {}
+    current = {}
+    with _READABLE_LEDGERS_LOCK:
+        held = dict(_READABLE_LEDGERS.get(location, {})) if reuse_generations else {}
     for filename, *file_generation in files:
+        file_generation = tuple(file_generation)
+        prior = held.get(filename)
         reusable = _compact_rows_from_record(ledgers.get(Path(filename).stem), file_generation)
         if reusable is not None:
             compact_rows[filename] = reusable
+            if prior is not None and prior[0] == file_generation:
+                current[filename] = prior
             continue
-        raw = _observed_ledger_bytes(directory / filename, file_generation)
+        if reuse_generations:
+            entry = _readable_ledger(directory, filename, file_generation, prior)
+            current[filename] = entry
+            raw = entry[1]
+        else:
+            raw = _observed_ledger_bytes(directory / filename, file_generation)
         rows = _st()._read_ledger_lines(_st().Seat("pane", Path(filename).stem), raw=raw)
         if not getattr(rows, "usable", True):
             raise OSError("lineage-ledger-unavailable")
@@ -322,12 +371,17 @@ def _build_compact_lineage_graph(directory: Path, read_context=None):
         # need not flow through the relation graph's repeated normalization.
         compact_rows[filename] = [(index, rows[index])
                                   for index in sorted(_compact_row_indexes(rows))]
-    if not _observation_holds((location, files, generation), _lineage_signature(directory)):
+    if not _observation_holds(signature, _lineage_signature(directory)):
         raise OSError("lineage-observation-changed")
-    graph = _build_lineage_graph_uncached((location, files, generation), contents,
-                                          compact_rows=compact_rows)
+    graph = _build_lineage_graph_uncached(signature, {}, compact_rows=compact_rows)
+    if reuse_generations:
+        _remember_readable_ledgers(location, current)
+    if cache_key is not None and _compact_publication_generation(publication) == published:
+        with contextlib.suppress(OSError):
+            if _snapshot_signature() == snapshots:
+                _LINEAGE_GRAPH_CACHE["compact"] = (cache_key, graph)
     if read_context is not None:
-        _replace_pass_graph(read_context, (location, files, generation), graph)
+        _replace_pass_graph(read_context, signature, graph)
     return graph
 
 
@@ -427,7 +481,7 @@ def publish_lineage_rows(dispatch_root=None, *, expected_root_identity=None) -> 
             "rows": sum(len(entry["rows"]) for entry in payload["ledgers"].values())}
 
 
-def _pass_lineage_graph(read_context=None, *, compact_if_unobserved=False) -> LineageGraph:
+def _pass_lineage_graph(read_context=None, *, reuse_compact=False) -> LineageGraph:
     """Resolve read-only records from this pass; effects observe without it.
 
     Detect writer changes during a pass, but do not reopen every ledger for
@@ -436,8 +490,10 @@ def _pass_lineage_graph(read_context=None, *, compact_if_unobserved=False) -> Li
     """
     if read_context is None:
         return lineage_graph()
-    if compact_if_unobserved and read_context.needs_pinned_lineage_graph():
-        return _build_lineage_graph(read_context, prefer_compact=True)
+    if reuse_compact:
+        needs_graph = getattr(read_context, "needs_pinned_lineage_graph", None)
+        if needs_graph is not None and needs_graph():
+            return _build_lineage_graph(read_context, reuse_compact=True)
     try:
         signature = read_context.lineage_signature(
             lambda: _lineage_signature(_st().state_root() / "sessions"))

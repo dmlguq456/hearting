@@ -33,6 +33,7 @@ shell = importlib.util.module_from_spec(spec)
 sys.modules["session_shell_idle_1117"] = shell
 spec.loader.exec_module(shell)
 
+import dispatch_recipient_inbox as inbox  # noqa: E402
 import dispatch_seat_handover as handover  # noqa: E402
 import human_wait_state as waits  # noqa: E402
 import peer_request  # noqa: E402
@@ -226,6 +227,13 @@ class CompactPredecessors(Isolated):
     def predecessors(self, harness, sid):
         return sorted(peer_request._predecessors(harness, sid))
 
+    def request_from_predecessor(self):
+        requester = {"harness": "claude", "session_id": "claude-a"}
+        recipient = {"harness": "codex", "session_id": "fixture-peer"}
+        request_id = peer_request.reserve(requester, recipient, title="Earlier session request")
+        peer_request.commit_open(request_id, "a" * 32)
+        return request_id
+
     def test_an_empty_panel_observes_published_lineage_once_without_reading_ledgers(self):
         self.lineage_fixture()
         published = handover.publish_lineage_rows(self.dispatch_root)
@@ -246,6 +254,86 @@ class CompactPredecessors(Isolated):
         compact.assert_called_once()
         full_read.assert_not_called()
         ledger_read.assert_not_called()
+
+    def test_trusted_empty_panel_reuses_compact_graph_and_reads_each_new_append_once(self):
+        self.lineage_fixture()
+        handover.publish_lineage_rows(self.dispatch_root)
+        self.trust()
+        with mock.patch.object(waits, "_request_producer"), \
+             mock.patch.object(session_tidy, "prompt_display", return_value={"received": []}), \
+             mock.patch.object(inbox, "read_lineage_rows", wraps=inbox.read_lineage_rows) as publication, \
+             mock.patch.object(handover, "_build_lineage_graph_uncached",
+                               wraps=handover._build_lineage_graph_uncached) as build, \
+             mock.patch.object(handover, "_observed_ledger_bytes",
+                               wraps=handover._observed_ledger_bytes) as read:
+            panel = shell.panel_projection("claude", "claude-c")
+            self.assertEqual(panel["questions"], [])
+            self.assertEqual(panel["panel"]["requests"], [])
+            publication.assert_called_once()
+            build.assert_called_once()
+            read.assert_not_called()
+
+            publication.reset_mock()
+            build.reset_mock()
+            shell.panel_projection("claude", "claude-c")
+            publication.assert_not_called()
+            build.assert_not_called()
+            read.assert_not_called()
+
+            for number in (3, 4):
+                key = f"seat-{number:03d}"
+                self.append(key, {"ts": 9, "harness": "claude", "sid": f"s-{number}", "event": "prompt"})
+                shell.panel_projection("claude", "claude-c")
+                publication.assert_called_once()
+                build.assert_called_once()
+                read.assert_called_once()
+                self.assertEqual(read.call_args.args[0], self.sessions / (key + ".jsonl"))
+                publication.reset_mock()
+                build.reset_mock()
+                read.reset_mock()
+
+    def test_requests_from_predecessors_keep_working_when_compact_becomes_unusable(self):
+        self.lineage_fixture()
+        request_id = self.request_from_predecessor()
+        self.trust()
+        path = inbox.lineage_rows_path(self.dispatch_root)
+        with mock.patch.object(waits, "_request_producer"), \
+             mock.patch.object(session_tidy, "prompt_display", return_value={"received": []}), \
+             mock.patch.object(handover, "_readable_lineage_signature",
+                               wraps=handover._readable_lineage_signature) as full_read:
+            for corrupt in (False, True):
+                with self.subTest(corrupt=corrupt):
+                    handover.publish_lineage_rows(self.dispatch_root)
+                    full_read.reset_mock()
+                    panel = shell.panel_projection("claude", "claude-c")
+                    self.assertEqual([row["id"] for row in panel["panel"]["requests"]], [request_id])
+                    full_read.assert_not_called()
+                    if corrupt:
+                        path.write_bytes(b"{not json")
+                    else:
+                        path.unlink()
+                    panel = shell.panel_projection("claude", "claude-c")
+                    self.assertEqual([row["id"] for row in panel["panel"]["requests"]], [request_id])
+                    full_read.assert_called_once_with(self.sessions)
+
+    def test_request_graph_stays_out_of_shared_history_and_legacy_contexts_work(self):
+        self.lineage_fixture()
+        request_id = self.request_from_predecessor()
+        handover.publish_lineage_rows(self.dispatch_root)
+        self.trust()
+        context = PeerReadContext()
+        with context.pinned_lineage():
+            listing = peer_request.session_requests("claude", "claude-c", read_context=context)
+            self.assertEqual([row["id"] for row in listing["out"]], [request_id])
+            self.assertTrue(context.needs_pinned_lineage_graph())
+            graph = handover._pass_lineage_graph(context)
+        self.assertEqual(len(graph.ledger_rows["seat-003"]), 2)
+
+        legacy = SimpleNamespace(lineage_signature=context.lineage_signature,
+                                 lineage_graph=context.lineage_graph,
+                                 invalidate_lineage_graph=context.invalidate_lineage_graph)
+        found = peer_request._predecessors("claude", "claude-c", read_context=legacy)
+        self.assertEqual(sorted(found), ["claude-a", "claude-b"])
 
     def test_predecessors_use_published_rows_and_match_the_full_read(self):
         self.lineage_fixture()
