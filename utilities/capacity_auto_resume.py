@@ -429,6 +429,10 @@ def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
                 and receipt.get("required_action") in {"resume-later", "wait-for-auto-resume"} else None)
         again = state == "waiting-capacity"
         failed = not again and (record.get("exit_code") not in (None, 0) or not receipt.get("state"))
+        kept_live = (not failed and receipt.get("reason") == "replacement-process-live" and live
+                     and ((again and receipt.get("required_action") == "wait-for-auto-resume")
+                          or (state == "needs-attention" and receipt.get("required_action") == "resume-later"
+                              and record.get("chain", 0) >= MAX_CHAIN)))
         why = {"launch-not-started": "started again after a launch that did not start",
                "launch-capacity": "started again after the worker start budget freed",
                "answer": "continued with the answer another session sent"}.get(record.get("cause"))
@@ -455,6 +459,8 @@ def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
                    if live else "")
                 + (f"; start exited {record.get('exit_code')}, run it again: "
                    f"{resume_command(record['route_file'], record['jobs'], agent_home=ROOT)}" if failed else ""))
+        if kept_live and not again:
+            text = "Report this to the user now and end this turn. " + text
         if live and not again:  # the last notice: what is alive, and the command once it has ended (a notice holds 600 characters)
             command = f"; when it ends, run: {resume_command(record['route_file'], record['jobs'], agent_home=ROOT)}"
             text += command if len(text + command) <= 600 else "; when it ends, run this route's start again"
@@ -464,8 +470,12 @@ def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
             text = f"{text}. {report} {summary}"
         action = ("report-pause" if again else "run-resume-command" if failed
                   else "resume-later" if live else "report-to-user")
+        subject = "capacity resume"
+        if kept_live:
+            subject = "capacity resume: live process waiting" if again else "capacity resume: report live process"
+            action = "read-notice" if again else "report-to-user"
         notify(caller.harness, caller.session_id, key=f"capacity-resume:{record['route_id']}:{record['retry_at']}",
-               subject="capacity resume", text=text, route_id=record["route_id"], jobs=record["jobs"],
+               subject=subject, text=text, route_id=record["route_id"], jobs=record["jobs"],
                required_action=action)
     except Exception:  # noqa: BLE001 -- the resume itself already happened and is recorded
         return

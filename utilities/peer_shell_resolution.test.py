@@ -225,7 +225,9 @@ class WrappedPaneResolutionTest(unittest.TestCase):
                                return_value={"status": "queued"}) as queue, \
              mock.patch.object(peer.peer_message, "prepare_peer_message") as prepare:
             peer._resume_message_obligation(duty, store)
-        queue.assert_called_once_with(original["ref"], timeout=0.25, start_interrupted=False)
+        queue.assert_called_once_with(original["ref"], timeout=0.25, start_interrupted=False,
+                                      before_first_add=mock.ANY)
+        self.assertTrue(callable(queue.call_args.kwargs["before_first_add"]))
         prepare.assert_not_called()
         current = peer.peer_message._read_pending(original["ref"])
         self.assertEqual(current["to"], original["to"])

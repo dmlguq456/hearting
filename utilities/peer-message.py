@@ -2579,7 +2579,7 @@ def _scan_markers(recipient, sender):
 _SCAN_MARKER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 
 
-def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=False,
+def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=False, received_match=None,
                   deadline=None, ref=None):
     """Retained rows for ``recipient``/``sender`` (every row when neither is given),
     or only the rows whose ``refs`` carry ``ref`` (a ``peer-watch:<id>`` settle).
@@ -2668,7 +2668,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
         path = pending / name
         raw_row, raw = _raw_pending_row(path)
         if isinstance(raw_row, dict):
-            if raw_row.get("state") == "received":
+            if raw_row.get("state") == "received" and not (received_match and received_match(raw_row)):
                 continue
             if markers is not None and not any(marker in raw for marker in markers):
                 continue
@@ -2696,7 +2696,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
                 ref = path.stem if re.fullmatch(r"[0-9a-f]{32}", path.stem) else "invalid-ref"
                 print(f"peer-pending-invalid ref={ref}", file=sys.stderr)
             continue
-        if not row or row["state"] == "received":
+        if not row or (row["state"] == "received" and not (received_match and received_match(row))):
             continue
         if wanted_ref is not None and wanted_ref not in (row.get("refs") or ()):
             continue
@@ -2836,6 +2836,35 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
         if peer_address.is_herdr_pane_address(original_target):
             address_namespace = namespace or peer_address.caller_endpoint(
                 server=None if server in (None, "default") else server)["socket"]
+    request_retry = (request.get("retry") if request_seal and request_seal.get("role") == "request"
+                     and recipient.get("harness") == "codex" else None)
+
+    def first_input_candidate(row):
+        seal = row.get("request")
+        return (row.get("codex_first_input") is True and recipient.get("harness") == "codex"
+                and _same_transfer_session(row.get("from"), sender)
+                and _same_transfer_session(row.get("bound_to") or row.get("to"), recipient)
+                and row.get("source_sha256") == body_hash
+                and (seal == request_seal or (request_retry and isinstance(seal, dict)
+                                              and seal.get("role") == "request")))
+
+    def same_request(row):
+        seal = row.get("request")
+        if not (request_retry and seal and seal["role"] == "request"
+                and _same_transfer_session(row.get("bound_to") or row["to"], recipient)):
+            return False
+        import peer_request
+        record = peer_request.load(seal["id"])
+        revision = peer_request.revision_of(record, seal["revision"]) if record else None
+        return (record and record["state"] in {"open", "partial"} and revision
+                and revision["state"] == "current" and revision["transfer_ref"] == row["ref"]
+                and (record["title"], revision["label"]) == request_retry
+                and _same_transfer_session(record["requester"], sender)
+                and _same_transfer_session(record["recipient"], recipient)
+                and (row.get("codex_first_input") is True or (
+                    row["state"] == "pending" and record["address"] == original_target
+                    and row.get("original_target") and not peer_address.is_pane_address(row["original_target"])
+                    and peer_address.is_pane_address(original_target) and same_namespace(row))))
 
     def same_namespace(row):
         if address_namespace is None:
@@ -2914,15 +2943,14 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                          or row["to"].get("name") == recipient.get("name"))
                     and (sender.get("session_id") is not None or row["from"].get("name") == sender.get("name"))
                     and row.get("source_sha256") == body_hash
-                    and row.get("refs", []) == list(refs)
                     and bool(row.get("no_trailer", False)) == (not with_trailer)
                     and row.get("producer_binding") == producer_binding
                     and row.get("handoff") == handoff
-                    and row.get("request") == request_seal
-                    and matches_target(row))
+                    and (same_request(row) or (row.get("refs", []) == list(refs)
+                                              and row.get("request") == request_seal and matches_target(row))))
 
     def existing():
-        for row in _pending_rows(strict=True):
+        for row in _pending_rows(strict=True, received_match=first_input_candidate):
             if same_intent(row):
                 if _unresolved_target(row.get("to")) and not row.get("bound_to"):
                     # Reuse still-unresolved or submitted intents without acquiring
@@ -2936,7 +2964,8 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                         if row is None:
                             raise ValueError("peer-pending-binding-changed")
                 bound = row.get("bound_to") or row["to"]
-                if (original_target and server is not None
+                if (row["state"] != "received" and original_target and server is not None
+                        and row.get("server") in (None, server)
                         and _valid_transfer_endpoint(bound)
                         and _same_transfer_session(bound, recipient)
                         and original_target not in address_evidence(row)[0]):
@@ -2980,7 +3009,7 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
         key = json.dumps(parts, ensure_ascii=False, sort_keys=producer_binding is not None)
         if handoff is not None:
             key += json.dumps(handoff, sort_keys=True)
-        if request_seal is not None:
+        if request_seal is not None and not request_retry:
             key += json.dumps(request_seal, sort_keys=True)
         return "prepare-" + hashlib.sha256(key.encode()).hexdigest()
 
@@ -3427,7 +3456,7 @@ def _promote_prior_codex_rows(ref, *, timeout, start_interrupted):
 
 
 def deliver_pending_codex(ref, *, timeout=1.0, start_interrupted=False, _promote_prior=True,
-                          before_submit=None):
+                          before_submit=None, before_first_add=None):
     """Deliver one pending Codex peer row, older same-sender rows first.
 
     ``start_interrupted`` is the sender-side screen evidence for an interrupted
@@ -3438,15 +3467,16 @@ def deliver_pending_codex(ref, *, timeout=1.0, start_interrupted=False, _promote
     """
     promoted = _promote_prior_codex_rows(
         ref, timeout=timeout, start_interrupted=start_interrupted) if _promote_prior else []
-    outcome = _deliver_pending_codex_row(ref, timeout=timeout, start_interrupted=start_interrupted,
-                                        **({"before_submit": before_submit} if before_submit else {}))
+    options = {key: fn for key, fn in (("before_submit", before_submit), ("before_first_add", before_first_add)) if fn}
+    outcome = _deliver_pending_codex_row(ref, timeout=timeout, start_interrupted=start_interrupted, **options)
     if promoted:
         outcome["promoted"] = promoted
     return outcome
 
 
-def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit=None):
+def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit=None, before_first_add=None):
     """Claim/publish briefly; all external RPC runs outside metadata locks."""
+    import codex_queue_delivery
     from codex_queue_delivery import send_at_least_once, QueueDeliveryError
     from codex_queue_dispatch import resolve_queue_socket
     from dispatch_contract import process_start_ticks, process_identity_disposition
@@ -3491,14 +3521,22 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
         claim = {"token": token, "pid": os.getpid(), "start": process_start_ticks(os.getpid())}
         _save_pending(dict(row, rpc_claim=claim))
         steer = _codex_steer_eligible(row)
+        if row.get("codex_first_input"):
+            steer = start_interrupted = False
         steer_turn = row.get("steer_turn_id")
         if (row.get("receipt") not in {"native-steer-accepted", "native-steer-inflight"}
                 or not isinstance(steer_turn, str) or not steer_turn):
             steer_turn = None
 
-    def before_add():
+    first_attempt = False
+
+    def before_add(*, first_input=False):
+        nonlocal first_attempt
         from peer_obligations import message_answer_submission_current
-        if before_submit is not None:
+        if first_input:
+            first_attempt = True
+            before_first_add()
+        elif before_submit is not None:
             before_submit()
         if not message_answer_submission_current(row):
             raise QueueDeliveryError("question-current-session-unverified")
@@ -3513,6 +3551,8 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             if not _registered_submission_current(current):
                 raise QueueDeliveryError("peer-dispatch-recipient-changed-before-add")
             current = {key: value for key, value in current.items() if key != "steer_turn_id"}
+            if first_input:
+                current["codex_first_input"] = True
             _save_pending(dict(current, state="unverified", receipt="native-queue-inflight"))
 
     def before_steer(turn_id):
@@ -3534,12 +3574,16 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
 
     error = None
     try:
-        result = send_at_least_once(resolve_queue_socket(),
-            thread_id=recipient["session_id"], client_message_id="delivery-peer-" + ref,
-            message=pasted_text(row, strict=True), timeout=timeout, allow_restart=start_interrupted is True,
-            retry_ambiguous=False, allow_add=row["state"] == "pending", require_message_match=True,
-            before_add=before_add, steer=steer, owned_queue_only_restart=True,
-            observe_turn=True, steer_turn_id=steer_turn, before_steer=before_steer)
+        path = resolve_queue_socket()
+        with (codex_queue_delivery.DeliverySession(path, timeout=timeout) if before_first_add
+              else contextlib.nullcontext()) as session:
+            result = send_at_least_once(path,
+                thread_id=recipient["session_id"], client_message_id="delivery-peer-" + ref,
+                message=pasted_text(row, strict=True), timeout=timeout, allow_restart=start_interrupted is True,
+                retry_ambiguous=False, allow_add=row["state"] == "pending", require_message_match=True,
+                before_add=before_add, steer=steer, owned_queue_only_restart=True,
+                **({"before_first_add": lambda: before_add(first_input=True), "session": session} if session else {}),
+                observe_turn=True, steer_turn_id=steer_turn, before_steer=before_steer)
     except (QueueDeliveryError, OSError, ValueError, RuntimeError) as exc:
         error = exc
 
@@ -3553,6 +3597,11 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
         if (current.get("rpc_claim") or {}).get("token") != token:
             return {"status": "unverified", "reason": "peer-claim-changed-after-rpc"}
         if error is not None:
+            if first_attempt:
+                current["codex_first_input"] = True
+                if isinstance(error, OSError) or getattr(error, "reason", None) in {
+                        "queue-endpoint-unavailable", "queue-session-endpoint-changed"}:
+                    current.update(state="pending", receipt=row["receipt"])
             state = "unverified" if getattr(error, "ambiguous", False) else current["state"]
             _save_pending(dict(current, state=state, rpc_claim=None))
             return {"status": "unverified", "reason": str(error)}
@@ -5823,6 +5872,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             # an entry without one stays on the check (steward_check._window_closed_target).
             if isinstance(to.get("server"), str) and to["server"]:
                 targets[key]["server"] = to["server"]
+            targets[key].update({field: to[field] for field in ("namespace", "start_process") if field in to})
         if len(targets) > _STEWARD_TARGETS_MAX:
             oldest = sorted(targets, key=lambda k: targets[k].get("ts") or "")
             for k in oldest[: len(targets) - _STEWARD_TARGETS_MAX]:

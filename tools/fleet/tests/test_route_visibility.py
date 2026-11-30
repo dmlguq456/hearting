@@ -143,6 +143,26 @@ class RouteVisibilityTests(unittest.TestCase):
         self.assertIn("frame 2-way", rv.summary_text(desc))
         self.assertNotIn("no reviewer", rv.summary_text(desc))
 
+    def test_missing_critique_cycle_parent_leaves_the_frame_detail_readable(self):
+        from utilities.route_identity import route_hash
+
+        nodes = [{"id": name, "worker_type": "frame", "unit": "plan/frame", "dispatch_depth": 1,
+                  "launch_authority": "depth-0", "completion_gate": "route-frame"}
+                 for name in ("frame", "frame-alternative")]
+        nodes.append({"id": "route-decision", "kind": "runtime-terminal", "completion_gate": "route-decision",
+                      "depends_on": ["frame", "frame-alternative"], "terminal": True})
+        record = _record(self.root, "rt-0123456789abcdef", "framed", nodes, intensity="standard",
+                         human_gates=["frame-review"], topology="staged",
+                         continuation_contract_version=1, source_route_id="rt-fedcba9876543210")
+        record["route_hash"] = route_hash(record)
+        view = {"nodes": [{"id": "frame", "state": "done", "gate_passed": True},
+                          {"id": "frame-alternative", "state": "done", "gate_passed": True}]}
+        desc = rv.describe(record, view)
+        self.assertEqual([stage["id"] for stage in desc["stages"]], ["frame", "frame-alternative", "route-decision"])
+        self.assertEqual(desc["next"]["text"], "answer · frame-review")
+        self.assertEqual([gate["node"] for gate in desc["verification"]["completion_gates"]], ["route-decision"])
+        self.assertEqual([link["label"] for link in desc["links"]], ["route"])
+
     def test_staged_route_from_frame_proposal_lists_reviewers_and_explicit_basis(self):
         nodes = [{"id": "execute", "unit": "dev/backend", "completion_gate": "code-execute"},
                  {"id": "impl-review", "unit": "qa/code-review", "kind": "review-worker",

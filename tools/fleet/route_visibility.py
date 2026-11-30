@@ -531,6 +531,18 @@ def _describe(record, view, outcome, owner=None):
         links.append({"label": "route", "path": str(route_file)})
     if outcome and outcome.get("_path"):
         links.append({"label": "outcome", "path": outcome["_path"]})
+    if sum(stage["role"] == "frame" for stage in stages) == 2:
+        try:
+            utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+            if utilities not in sys.path:
+                sys.path.insert(0, utilities)
+            from frame_critique import display
+            if critique := display(record):
+                for report in critique["reports"]:
+                    links.append({"label": "critique", "path": _text(report, 400),
+                                  "reference": Path(report).name})
+        except ImportError:  # Fleet's optional data stays independent of route visibility.
+            pass
     for nid, tg in sorted(terminal.items()):
         if isinstance(tg, dict) and isinstance(tg.get("evidence"), str):
             links.append({"label": "evidence " + _text(nid, 32), "path": _text(tg["evidence"], 400)})
@@ -746,7 +758,10 @@ def detail_lines(desc):
     if verification.get("result"):
         lines.append(("result", verification["result"], "info"))
     for link in desc.get("links") or ():
-        lines.append(("path", "%s %s" % (link["label"], link["path"]), "dim"))
+        if reference := link.get("reference"):
+            lines.append((link["label"], reference, "dim"))
+        else:
+            lines.append(("path", "%s %s" % (link["label"], link["path"]), "dim"))
     nxt = desc.get("next") or {}
     lines.append(("next", nxt.get("text") or "·",
                   "good" if nxt.get("kind") == "closed" else

@@ -877,7 +877,8 @@ def run_owner_wrapper(argv: list[str], env: dict[str, str]) -> int:
     """
     options = frame_repository.child_options(env=env)
     argv = frame_repository.child_argv(argv)
-    if "--start" not in argv or select_launch_lifecycle() != FOREGROUND_SCOPED:
+    explicit_foreground = "--launch-lifecycle=" + FOREGROUND_SCOPED in argv
+    if "--start" not in argv or (not explicit_foreground and select_launch_lifecycle() != FOREGROUND_SCOPED):
         return subprocess.run(argv, **options).returncode
     print(FOREGROUND_NOTICE, file=sys.stderr, flush=True)
     run = run_forwarding_termination(argv, **options, capture=False, timeout=None)
