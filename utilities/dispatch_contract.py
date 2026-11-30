@@ -32,7 +32,7 @@ before the split.
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import contextvars
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -73,6 +73,7 @@ from dispatch_attempt_policy import (decide_attempt, SUBSESSION_NOTE, SUCCESS_NO
                                      DEFERRED_COMPLETION_NOTE, DEFERRED_COMPLETION_SOURCE,
                                      terminal_conflict_identity, terminal_conflicts, terminal_conflict_pending)
 from dispatch_receipt_identity import receipt_digest as shared_receipt_digest, unseal_receipt
+from launch_receipt import timed_start_call
 
 
 # Sub-session standing is a route authority judgment; the name stays for its readers.
@@ -489,12 +490,13 @@ def spawn_claimed_attempt(
     if not attempt_id:
         raise DispatchContractError("attempt-id-required")
     ensure_global_registry_writable(jobs)
-    with _launch_serialization_lock(jobs, attempt_id):
-        initial = _prepare_attempt_launch(jobs, attempt_id, parent_binding=parent_binding,
-                                          respawn_of=respawn_of, preclaim=preclaim)
+    with ExitStack() as locked:
+        timed_start_call("attempt-launch-lock", locked.enter_context, _launch_serialization_lock(jobs, attempt_id))
+        initial = timed_start_call("attempt-registry", _prepare_attempt_launch, jobs, attempt_id,
+                                   parent_binding=parent_binding, respawn_of=respawn_of, preclaim=preclaim)
         gate_read, gate_write = os.pipe()
         try:
-            proc = spawn(gate_read)
+            proc = timed_start_call("worker-spawn", spawn, gate_read)
         except BaseException:
             os.close(gate_write)
             raise
