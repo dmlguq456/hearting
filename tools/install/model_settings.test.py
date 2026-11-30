@@ -116,6 +116,33 @@ class ModelSettingsCliTest(unittest.TestCase):
         self.assertFalse(deep.exists())
         self.assertEqual(runtime_activation.status("opencode")["freshness"], "fresh")
 
+    def test_concurrent_opencode_edits_keep_installed_agents_fresh(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import runtime_activation
+
+        runtime_activation.activate("opencode", "linked", str(ROOT))
+        barrier = threading.Barrier(2)
+        def save(target, value):
+            barrier.wait(timeout=20)
+            return subprocess.run(
+                [sys.executable, "-c",
+                 "import sys; sys.path.insert(0,sys.argv[1]); import model_settings; "
+                 "model_settings.set_model('opencode',sys.argv[2],sys.argv[3],source_root=sys.argv[4])",
+                 str(HERE), target, value, str(ROOT)], capture_output=True, text=True, timeout=120)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(save, "profile/deep", "off"),
+                       pool.submit(save, "profile/balanced", "example/next@high")]
+            for future in results:
+                result = future.result()
+                self.assertEqual(result.returncode, 0, result.stderr)
+        agents = self.user_path("opencode").parent.parent / "agents"
+        self.assertFalse((agents / "deep.md").exists())
+        self.assertIn("model: example/next", (agents / "general-purpose.md").read_text())
+        self.assertEqual(runtime_activation.status("opencode")["freshness"], "fresh")
+        runtime_activation.refresh("opencode")
+        self.assertEqual(runtime_activation.status("opencode")["freshness"], "fresh")
+
     def test_general_purpose_changes_only_the_native_agent_profile(self):
         key = "CFG_NATIVE_AGENT_CATALOG"
         for adapter in model_config.ADAPTERS:

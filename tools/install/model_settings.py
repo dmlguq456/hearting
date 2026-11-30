@@ -341,12 +341,24 @@ def _refresh_opencode_agents(result, runtime_path):
             continue
         if not runtime_activation._state_path("opencode", scope).is_file():
             continue
+        snapshot = None
         try:
-            runtime_activation.refresh("opencode", scope)
-        except (OSError, ValueError, runtime_activation.ActivationError) as exc:
-            raise ModelSettingsError(
-                f"models.conf was saved at {result['config_path']}, but OpenCode agent refresh failed: {exc}"
-            ) from exc
+            snapshot = runtime_activation.capture_runtime_state("opencode", None, scope)
+            runtime_activation.refresh("opencode", scope, transaction_snapshot=snapshot)
+            runtime_activation.seal_runtime_state(snapshot)
+        except Exception as exc:
+            message = f"models.conf was saved at {result['config_path']}, but OpenCode agent refresh failed: {exc}"
+            if snapshot is not None:
+                try:
+                    if not snapshot.get("_sealed"):
+                        runtime_activation.seal_runtime_state(snapshot)
+                    runtime_activation.restore_runtime_state(snapshot)
+                except Exception as rollback_error:
+                    message += f" (rollback failed: {rollback_error})"
+            raise ModelSettingsError(message) from exc
+        finally:
+            if snapshot is not None:
+                runtime_activation.discard_runtime_state(snapshot)
         result["lines"].append("OpenCode native agent definitions refreshed")
         break
     return result
