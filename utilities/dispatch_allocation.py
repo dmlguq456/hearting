@@ -40,6 +40,29 @@ _DEGRADED_UNDER = {
 }
 
 
+def with_light_history(allocation):
+    """Stamp new balanced dispatch allocations. Older route seals omit the key."""
+    if allocation["strategy"] != BALANCED_STRATEGY:
+        return allocation
+    return {**allocation, "split_light_history": True}
+
+
+def _history_partition(allocation, profile):
+    if profile and isinstance(allocation, dict) and allocation.get("split_light_history") is True:
+        return "light" if profile == "light" else "other"
+    return None
+
+
+def allocation_for_profile(allocation, profile):
+    """Use headroom and recent light attempts to size each light peer's share."""
+    if _history_partition(allocation, profile) != "light":
+        return allocation
+    return {
+        key: value for key, value in allocation.items()
+        if key not in {"harness_weights", "field_weights", "depth_affinity"}
+    }
+
+
 def effective_harness_weights(allocation):
     """The one product of the user's `harness_weights` and the route's sealed
     `field_weights` (the applied per-field row), per harness.
@@ -97,16 +120,15 @@ def _metadata(value: str) -> dict[str, str]:
     }
 
 
-def attempt_counts(jobs: str | Path, *, window: int) -> dict[str, int]:
+def _attempt_counts_by_partition(jobs, *, window, partitions):
     if not isinstance(window, int) or window <= 0:
         raise ValueError("allocation window must be a positive integer")
-    counts = {harness: 0 for harness in HARNESSES}
+    recent = {partition: deque(maxlen=window) for partition in partitions}
     path = Path(jobs)
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return counts
-    recent: deque[str] = deque(maxlen=window)
+        lines = []
     for line in lines:
         fields = line.split("\t")
         if len(fields) != 6:
@@ -114,16 +136,35 @@ def attempt_counts(jobs: str | Path, *, window: int) -> dict[str, int]:
         metadata = _metadata(fields[5])
         harness = metadata.get("harness", "")
         if (
-            harness not in counts
+            harness not in HARNESSES
             or not metadata.get("attempt_id")
             or metadata.get("attempt_schema_version") != "2"
             or metadata.get("registered_worker") not in {"1", "true"}
         ):
             continue
-        recent.append(harness)
-    for harness in recent:
-        counts[harness] += 1
-    return counts
+        if None in recent:
+            recent[None].append(harness)
+        partition = "light" if metadata.get("model_profile") == "light" else "other"
+        if partition in recent:
+            recent[partition].append(harness)
+    return {
+        partition: {harness: rows.count(harness) for harness in HARNESSES}
+        for partition, rows in recent.items()
+    }
+
+
+def attempt_counts(jobs: str | Path, *, window: int, allocation=None, profile=None) -> dict[str, int]:
+    partition = _history_partition(allocation, profile)
+    return _attempt_counts_by_partition(jobs, window=window, partitions=(partition,))[partition]
+
+
+def attempt_counts_for_profiles(jobs: str | Path, allocation, profiles):
+    """Count every leg's window against the same registry snapshot."""
+    partitions = {profile: _history_partition(allocation, profile) for profile in profiles}
+    counts = _attempt_counts_by_partition(
+        jobs, window=allocation["window"], partitions=set(partitions.values()),
+    )
+    return {profile: counts[partition] for profile, partition in partitions.items()}
 
 
 def rank_harnesses(

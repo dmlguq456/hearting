@@ -207,6 +207,12 @@ target share of default placements in the `balanced` strategy (the shipped defau
 gives the slower OpenCode `0.3`) and does not override explicit selection, a pin or
 hard eligibility. A field name inside that block (`design: {codex: 1.0}` or `docs: 1.0`) overrides that field's row of the registry's default `field_harness_weights` (core/OPERATIONS.md §5.10).
 
+New routes using the `balanced` allocation strategy count registered `light`
+attempts in their own rolling window. Light peers are sized by remaining
+headroom, with equal base shares. Other profiles count the remaining attempts,
+including older rows with no profile, and keep their configured harness, field,
+and depth weights. Existing seals retain their shared window and weights.
+
 `utilities/dispatch-route.sh` is read-only and emits stable key/value trace, rejected, fallback, and unknown records. It does not register, launch, or mutate caches or worktrees. Without an adapter probe, OpenCode remains `unknown` rather than guessed.
 
 For a `team` route with a fixed owner harness, readiness checks that owner as
@@ -296,6 +302,11 @@ definition the harness picks is Hearting's shipped one or a built-in, and nothin
 else decides the call (`capabilities/unit.md`, A native subagent call). A user's own
 definition of the name, another hook or permission rule, or a worker's call runs
 natively.
+
+`general-purpose` defaults to `balanced` in every adapter's catalog. A registered
+unit route started by an unnamed Claude call selects `balanced`. A `Plan` route
+selects `balanced-deep`. Claude's native model hook injects the configured tier
+model for unnamed calls and honors eligible model pins on named definitions.
 
 Role binding rules:
 

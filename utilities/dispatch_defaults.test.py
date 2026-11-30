@@ -1302,6 +1302,15 @@ class ShippedBaselineMergeTests(unittest.TestCase):
 
 
 class TopExceptionPolicyTest(DispatchDefaultsV3Tests):
+    def test_shipped_deep_and_top_do_not_place_work_on_opencode(self):
+        config = D.load_and_validate(D.SHIPPED_CONFIG_PATH, D.default_topology_path())
+        for profile in ("deep", "top"):
+            with self.subTest(profile=profile):
+                policy = D.query_profile_policy(config, profile)
+                self.assertEqual(policy["primary"], ["claude", "codex"])
+                self.assertEqual(policy["relief"], [])
+                self.assertEqual(policy["last_resort"], [])
+
     def test_top_borrows_the_deep_bands_and_never_has_its_own_section(self):
         config = self.config()
         self.assertEqual(D.query_profile_policy(config, "top"), D.query_profile_policy(config, "deep"))

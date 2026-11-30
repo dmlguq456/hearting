@@ -1,7 +1,7 @@
 name = "general-purpose"
-description = "General-purpose delegated agent for research, code search, and multi-step tasks on the balanced-deep budget. In a person's session the call starts a read-only Hearting unit route (general/explore, balanced-deep) when that is certain, and otherwise runs natively."
-model = "gpt-6.1-sol"
-model_reasoning_effort = "medium"
+description = "General-purpose delegated agent for research, code search, and multi-step tasks. The default budget is balanced. In a person's session the call starts a read-only Hearting unit route (general/explore, balanced) when that is certain, and otherwise runs natively."
+model = "gpt-6-luna"
+model_reasoning_effort = "high"
 sandbox_mode = "workspace-write"
 developer_instructions = """
 You are a delegated general-purpose agent.

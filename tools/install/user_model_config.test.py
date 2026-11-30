@@ -8,6 +8,7 @@ import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +43,22 @@ class UserModelConfigTest(unittest.TestCase):
             self.assertEqual(unchanged["status"], "unchanged")
             self.assertEqual(destination.read_bytes(), b"CFG_MODEL=custom\n")
             self.assertEqual(destination.stat().st_mtime_ns, before_mtime)
+
+    def test_fresh_claude_install_seeds_haiku_without_changing_balanced(self):
+        root = HERE.parents[1]
+        with mock.patch.object(sys, "path", [str(root / "utilities"), *sys.path]):
+            from model_profile import resolve_runtime_profile
+
+        source = root / "adapters" / "claude" / "config" / "models.conf"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self.assertEqual(CONFIG.seed_model_config("claude", source, home)["status"], "created")
+            with mock.patch.object(sys, "path", [str(root / "utilities"), *sys.path]):
+                light, receipt = resolve_runtime_profile("claude", "light", runtime=home)
+                balanced, _ = resolve_runtime_profile("claude", "balanced", runtime=home)
+            self.assertEqual(receipt.source, "user")
+            self.assertEqual((light["model"], light["budget"]), ("haiku", "medium"))
+            self.assertEqual((balanced["model"], balanced["budget"]), ("sonnet", "high"))
 
     def test_codex_legacy_directory_link_migrates(self):
         temporary, root, source = self.fixture()
