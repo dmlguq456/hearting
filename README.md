@@ -58,10 +58,10 @@ box of three zones (`direct`, `dispatch`, `request`; a route's first line reads 
 of the window, the rest gray behind it; `MEM` opens its records the same way, `RESOURCES` shows one row a server until you press its name, and `USAGE` opens nothing. A question you can answer here stands
 in a rose-bordered box. **Ctrl+]** always opens a popup, that question first:
 answer with **Tab**, **1–9**, and **Enter**, and the popup closes with
-`✓ answer sent`. Under the REPO row (the repository with its branch and `↑N`/`↓N` in parentheses) the **STATUS** head is a
-button (`STATUS 5 ›`) and the **BACKLOG** head (`BACKLOG +136 · Discuss 2 ›`) lists up to three items in the order you gave
-(their `priority:` lines), each state first; they open the project's status document and backlog, and that board opens grouped by the result
-you want (its topics: `39 topics · 99 items`), with **k**/**a**/**d**/**o** changing the grouping. In a popup **←/→** move between sections, **f** opens
+`✓ answer sent`. Under the REPO row, **STATUS** opens the project's status document.
+**BACKLOG +40** means there are 40 named topics with open work. The panel lists up to three topic names in the order of their highest-priority items.
+Press a topic to see its jobs, or press **BACKLOG** to open the whole board. The board shows both counts (for example, `40 topics · 106 items`).
+Use **k**/**a**/**d**/**o** to group by kind, area, date or topic. In a popup **←/→** move between sections, **f** opens
 Fleet in the same window, **p** folds the panel into a strip under the agent's
 screen, and **Esc** or **Ctrl+]** closes it. `hearting session shell disable`
 turns the panel off for new terminals. Keys, settings, the narrow-window
