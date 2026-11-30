@@ -696,14 +696,17 @@ def _opencode_model_state(profile, env):
     """
     if not profile:
         return None
+    from model_profile import ProfileNotSet, resolve_runtime_profile
+
     try:
-        from model_profile import resolve_runtime_profile
         import opencode_runtime
         selected, _receipt = resolve_runtime_profile(
             "opencode", profile, environ=env,
             source_root=Path(__file__).resolve().parents[1])
         candidates = opencode_runtime.automatic_candidates(
             selected["model"], selected["budget"], environ=env)
+    except ProfileNotSet:
+        return "limited(profile-not-set)"
     except Exception:
         return None
     if not candidates or any(opencode_runtime.automatic_eligible(row.get("model"), row)

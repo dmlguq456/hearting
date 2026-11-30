@@ -1028,6 +1028,23 @@ class DispatchOwnerTests(unittest.TestCase):
         self.assert_model_map(result, "codex")
         self.assertIn("quality_band=explicit", result.stdout)
 
+    def test_explicit_opencode_with_no_model_fails_without_switching_harness(self):
+        runtime = self.home / "opencode-config"
+        path = runtime / "agent-config/models.conf"
+        path.parent.mkdir(parents=True)
+        bundled = ROOT / "adapters/opencode/config/models.conf"
+        source = re.sub(r"^CFG_MODEL_PROFILE_DEEP=.*$", "CFG_MODEL_PROFILE_DEEP=off",
+                        bundled.read_text(), flags=re.MULTILINE)
+        path.write_text(source)
+        result = self.run_owner(
+            extra=("--adapter", "opencode"), model_profile="deep",
+            config=self.balanced_quality_config(),
+            env_extra={"HEARTING_MODEL_CONFIG_HOME": str(runtime)},
+        )
+        self.assertEqual(result.returncode, 65, result.stdout + result.stderr)
+        self.assertIn("reason=profile-not-set:opencode profile 'deep' has no model set", result.stdout)
+        self.assertIn("child_spawned=0", result.stdout)
+
     def test_explicit_target_receipt_warns_on_exhausted_or_unknown_headroom(self):
         # 2026-09-16: an explicit codex owner died on its first turn (backend
         # 503) behind `capacity_headroom.codex=unknown`; the explicit choice still

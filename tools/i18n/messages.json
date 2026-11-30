@@ -1234,6 +1234,18 @@
    "en": "projects {projects} · memory database {state}",
    "ko": "프로젝트 {projects} · 메모리 DB {state}"
   },
+  "fleet.models.assign_after_clear": {
+   "en": "Choose a model and apply it to make this profile available.",
+   "ko": "모델을 골라 적용하면 이 등급에 배정할 수 있습니다."
+  },
+  "fleet.models.clear": {
+   "en": "[ clear ]",
+   "ko": "[ 비우기 ]"
+  },
+  "fleet.models.clear_preview": {
+   "en": "→ not set · no dispatch",
+   "ko": "→ 모델 없음 · 배정 안 함"
+  },
   "fleet.models.tidy_shared": {
    "en": "applies to all three harnesses · change it with Apply",
    "ko": "세 하네스 공통 · 설정은 Apply로 변경"
@@ -1542,6 +1554,10 @@
    "en": "recommended",
    "ko": "추천"
   },
+  "fleet.session_block.secret_writing_choices": {
+   "en": "Enter send · ↑ choices",
+   "ko": "Enter 보내기 · ↑ 선택지"
+  },
   "fleet.session_block.send": {
    "en": "Enter send",
    "ko": "Enter 보내기"
@@ -1583,12 +1599,12 @@
    "ko": "아직 안 보냄 · 대기 목록 읽는 중 · 다시 Enter 또는 아래 입력창에 답"
   },
   "fleet.session_block.writing": {
-   "en": "Enter send · Ctrl+J newline",
-   "ko": "Enter 보내기 · Ctrl+J 줄바꿈"
+   "en": "Enter send · \\⏎ newline",
+   "ko": "Enter 보내기 · \\⏎ 줄바꿈"
   },
   "fleet.session_block.writing_choices": {
-   "en": "Enter send · Ctrl+J newline · ↑ choices",
-   "ko": "Enter 보내기 · Ctrl+J 줄바꿈 · ↑ 선택지"
+   "en": "Enter send · \\⏎ newline · ↑ choices",
+   "ko": "Enter 보내기 · \\⏎ 줄바꿈 · ↑ 선택지"
   },
   "fleet.session_page.generation": {
    "en": "generation {count}",

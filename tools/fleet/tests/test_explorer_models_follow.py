@@ -661,7 +661,8 @@ class ReadOnce(unittest.TestCase):
                 return {"CFG_MODEL_PROFILE_DEEP": "opus:xhigh", "CFG_TIER_OPUS_MODEL": "opus",
                         "CFG_MODEL_PROFILE_LIGHT": "model/claude-haiku-5-5:low"}, {}
 
-        with mock.patch.object(focus, "utility", return_value=ModelConfig):
+        profile = focus.utility("model_profile")
+        with mock.patch.object(focus, "utility", side_effect=lambda name: profile if name == "model_profile" else ModelConfig):
             config = focus.read_model_config()
         self.assertNotIn("follow", config)                    # a function that cannot answer leaves it out
         self.assertEqual(config["profile_target"]["claude"]["deep"], "tier/opus")

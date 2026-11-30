@@ -115,7 +115,7 @@ const b=create({changed(){},answer(){},action(){}}),labels=JSON.parse(process.ar
 b.update([{id:'fixture',revision:'one',answerable:true,questions:[{id:'q',question:'Question',free_text:true,choices:['one','two']}]}],'',{labels});b.enter();
 const last=()=>b.detail({budget:20,columns:92}).at(-1).map(p=>p.text).join('');
 assert.equal(last(),'↑↓ choose · type to write · Enter send · Tab next · Esc/Ctrl+] back');
-b.input(Buffer.from('hello'));assert.equal(last(),'Enter send · Ctrl+J newline · ↑ choices · Tab next · Esc/Ctrl+] back');
+b.input(Buffer.from('hello'));assert.equal(last(),'Enter send · \\⏎ newline · ↑ choices · Tab next · Esc/Ctrl+] back');
 """, json.dumps(labels))
 
     def test_the_backend_sends_the_summary_and_the_count_leads_its_name(self):
