@@ -1616,6 +1616,57 @@ def unread_total(chunk: Chunk) -> int:
 # Recent sessions of one seat
 # ---------------------------------------------------------------------------
 
+def exact_session_cwd(harness: str, sid: str, source: str | Path | None = None) -> str:
+    """Read the cwd from one unambiguous native record's metadata."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", sid) or harness not in HARNESSES:
+        return ""
+    try:
+        if harness == "claude":
+            path, = claude_projects_dir().glob(f"*/{sid}.jsonl")
+            if path.parent.is_symlink():
+                return ""
+        elif harness == "codex":
+            path, = codex_sessions_dir().rglob(f"rollout-*-{sid}.jsonl")
+            path = _sst._validated_codex_transcript(sid, path.absolute())
+        else:
+            path = opencode_db_path()
+        if not path or not path.is_file() or (source and Path(source).expanduser().absolute() != path.absolute()):
+            return ""
+        if harness == "opencode":
+            with _opencode_view(path) as con:
+                tables = con.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                     "AND name IN ('session','session_v2')").fetchall()
+                cwds = [directory for table, in tables for directory, in con.execute(
+                    f"SELECT directory FROM {table} WHERE id COLLATE BINARY = ? LIMIT 2", (sid,))]
+            cwd, = cwds
+        else:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    return ""
+                lines = handle.read(HEAD_SCAN_BYTES).split(b"\n")[:-1]
+            cwd = ""
+            for line in lines:
+                row = json.loads(line) if line.strip() else None
+                if not isinstance(row, dict):
+                    continue
+                if harness == "codex" and row.get("type") == "session_meta":
+                    meta, id_field = row.get("payload"), "id"
+                elif (harness == "claude" and row.get("type") in ("user", "assistant")
+                      and not (row.get("isSidechain") or row.get("isMeta") or row.get("isCompactSummary"))):
+                    meta, id_field = row, "sessionId"
+                else:
+                    continue
+                if not isinstance(meta, dict) or meta.get(id_field) != sid:
+                    return ""
+                if value := meta.get("cwd"):
+                    if cwd and cwd != value:
+                        return ""
+                    cwd = value
+        return cwd if isinstance(cwd, str) and os.path.isabs(cwd) and os.path.isdir(cwd) else ""
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        return ""
+
+
 def _head_cwd_claude(path: Path) -> str:
     try:
         with open(path, "rb") as handle:
@@ -1713,6 +1764,9 @@ def select_recent_sessions(seat, cwd=None, now: Optional[float] = None, days: in
             # A folder that is gone answers only from the key stored while it was there; none, read as before.
             own_key = ("" if not (batch_key and row["cwd"]) else session_tidy.project_key_for(row["cwd"])
                        if os.path.isdir(row["cwd"]) else session_tidy.cached_project_key(row["cwd"]))
+            if batch_key and not row["cwd"] and located:
+                if native_cwd := exact_session_cwd(row["harness"], row["sid"], transcript or located):
+                    own_key = session_tidy.project_key_for(native_cwd)
             if own_key and own_key != batch_key:
                 entry["skip"] = "other-project"
     if seat.kind == "project" and seat.harness in HARNESSES:

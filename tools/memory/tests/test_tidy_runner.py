@@ -43,7 +43,9 @@ from tidy_isolation import isolated_env  # noqa: E402
 import session_tidy as st  # noqa: E402
 import pane_ownership  # noqa: E402
 import session_tidy_runner as runner  # noqa: E402
+import tidy_transcripts as tt  # noqa: E402
 from test_tidy_isolation import FIXTURES  # noqa: E402
+from test_session_tidy import write_harness_record  # noqa: E402
 
 TIDY = ROOT / "utilities" / "session_tidy.py"
 MEM = ROOT / "tools" / "memory" / "mem.py"
@@ -1103,6 +1105,276 @@ class HandCallCwdTest(RunnerCase):
         item = self.wait_status(qid, "notified")
         self.assertEqual(item["cwd"], str(self.cwd))                             # the process cwd, as before the PR
         self.assertEqual([s["sid"] for s in self.saved_input()["sessions"]], ["sid-A"])
+
+
+class NativeCwdAttributionTest(RunnerCase):
+    VARIANTS = ("claude", "codex", "opencode-v1", "opencode-v2")
+
+    def native_record(self, variant, number, cwd, text, active=None):
+        if variant in ("claude", "codex"):
+            path, sid = write_harness_record(self.iso, variant, f"project-{number}", [("user", text)], str(cwd))
+            if active is not None:
+                os.utime(path, (active, active))
+            return sid, path
+        path = self.iso.opencode_db
+        sid = f"ses_{number:012d}"
+        updated = int((active if active is not None else time.time()) * 1000)
+        with sqlite3.connect(path) as con:
+            if variant == "opencode-v1":
+                con.executescript("""
+                    CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, directory TEXT, time_updated INT, parent_id TEXT);
+                    CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+                    CREATE TABLE IF NOT EXISTS part (message_id TEXT, session_id TEXT, data TEXT);
+                """)
+                con.execute("INSERT INTO session VALUES (?, ?, ?, NULL)", (sid, str(cwd), updated))
+                con.execute("INSERT INTO message VALUES (?, ?, ?)", (sid, sid, '{"role":"user"}'))
+                con.execute("INSERT INTO part VALUES (?, ?, ?)", (sid, sid, json.dumps({"type": "text", "text": text})))
+            else:
+                con.executescript("""
+                    CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_updated INT, parent_id TEXT);
+                    CREATE TABLE IF NOT EXISTS session_message (session_id TEXT, type TEXT, seq INT, data TEXT);
+                """)
+                con.execute("INSERT INTO session_v2 VALUES (?, ?, ?, NULL)", (sid, str(cwd), updated))
+                con.execute("INSERT INTO session_message VALUES (?, 'user', 1, ?)", (sid, json.dumps({"text": text})))
+        con.close()
+        return sid, path
+
+    def git(self, *args, cwd=None):
+        result = self.iso.run(["git", *args], cwd=cwd or self.cwd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def other_project(self, variant):
+        other = self.iso.root / f"other-{variant}"
+        other.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=other)
+        self.git("remote", "add", "origin", f"https://example.invalid/fixtures/{other.name}.git", cwd=other)
+        return other
+
+    def test_manual_tidy_uses_the_native_cwd_for_seat_card_queue_and_apply(self):
+        import steward_check
+
+        self.git("init", "-q", "-b", "main")
+        self.git("remote", "add", "origin", f"https://example.invalid/fixtures/{self.cwd.name}.git")
+        for number, variant in enumerate(self.VARIANTS, 1):
+            with self.subTest(variant=variant):
+                harness = variant.split("-")[0]
+                other = self.other_project(variant)
+                body = f"Finish the {variant} project report tomorrow."
+                sid, source = self.native_record(variant, number * 100, other, body)
+                with self.iso.patched_environ():
+                    here = st.resolve_seat(harness, self.cwd, sid=sid)
+                    away = st.resolve_seat(harness, other, sid=sid)
+                    self.assertNotEqual(here.project_key, away.project_key)
+                    st.record_event(here, harness, sid, "start", transcript=str(source))
+                call = len(self.calls()) + 1
+                self.scenario([{}] * (call - 1) + [{"mode": "ok", "actions": [
+                    {"kind": "add", "type": "unresolved-obligation", "tier": "working", "body": body}]}])
+                result = self.cli("tidy", "--harness", harness, "--session-id", sid, "--text", "Fixture card",
+                                  "--no-clear", HERDR_PANE_ID="")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                qid = next(line.split()[0].split("=", 1)[1]
+                           for line in result.stdout.splitlines() if line.startswith("enqueue="))
+                item = self.wait_status(qid, "notified")
+                doc = self.saved_input(call)
+                with self.iso.patched_environ():
+                    card = st.read_latest_card(away)
+                    with mock.patch.object(steward_check, "_holder_cwd", return_value=str(self.cwd)):
+                        work_here, _ = steward_check._open_work(harness, sid)
+                    with mock.patch.object(steward_check, "_holder_cwd", return_value=str(other)):
+                        work_away, _ = steward_check._open_work(harness, sid)
+                db = self.iso.mem_store / "memory.db"
+                with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as con:
+                    written = con.execute("SELECT cwd_origin FROM records WHERE type='unresolved-obligation' AND body=?",
+                                          (body,)).fetchall()
+                con.close()
+                self.assertEqual((item["cwd"], doc["project_key"], written),
+                                 (str(other), away.project_key, [(away.project_key,)]))
+                self.assertEqual((item["seat"]["key"], card["seat"]["key"], card["cwd"]),
+                                 (away.key, away.key, str(other)))
+                self.assertEqual([(row["sid"], row["role"]) for row in doc["sessions"]], [(sid, "caller")])
+                self.assertGreater(self.watermark(sid, harness)["cursor"], 0)
+                self.assertEqual((len(work_here), len(work_away)), (0, 1))
+
+    def test_standalone_enqueue_without_a_transcript_hint_uses_the_known_caller_only(self):
+        other = self.other_project("enqueue")
+        sid, _ = self.native_record("claude", 999, other, "Fixture")
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = st.resolve_seat("claude", self.cwd)
+            st.record_event(seat, "claude", sid, "start")
+            with mock.patch.object(st.os, "getcwd", return_value=str(self.cwd)):
+                args = SimpleNamespace(harness="claude", session_id=None, cwd=None)
+                self.assertEqual(st._hand_caller(args)[1], str(self.cwd))
+        qid = self.enqueue(sid)
+        self.assertEqual(self.wait_status(qid, "notified")["cwd"], str(other))
+        self.assertEqual(self.saved_input()["caller"], {"harness": "claude", "sid": sid})
+
+    def test_foreign_recent_leaves_every_read_slot_and_journal_query_for_its_own_project(self):
+        import turn_change_record
+
+        linked = self.iso.root / "linked"
+        for argv in (("init", "-q", "-b", "main"),
+                     ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                      "commit", "-q", "--allow-empty", "-m", "Fixture"),
+                     ("worktree", "add", "-qb", "linked", str(linked))):
+            self.git(*argv)
+        for number, variant in enumerate(self.VARIANTS, 1):
+            with self.subTest(variant=variant):
+                harness = variant.split("-")[0]
+                pane = f"test:recent-{variant}"
+                other = self.other_project(variant)
+                now = time.time()
+                body = f"Foreign conversation from {variant}"
+                foreign, source = self.native_record(variant, number * 100, other, body, now - 10)
+                caller, caller_path = self.native_record(variant, number * 100 + 1, self.cwd, "Caller record", now)
+                here = []
+                with self.iso.patched_environ(self.env(HERDR_PANE_ID=pane)):
+                    seat = st.resolve_seat(harness, self.cwd, sid=caller)
+                    self.assertEqual(st.project_key_for(self.cwd), st.project_key_for(linked))
+                    st.record_event(seat, harness, foreign, "start", transcript=str(source), now=now - 10)
+                    for i in range(runner.MAX_TARGETS - 1):
+                        active = now - 20 - i
+                        cwd = linked if i == runner.MAX_TARGETS - 2 else self.cwd
+                        sid, path = self.native_record(variant, number * 100 + 2 + i, cwd, "Same project", active)
+                        st.record_event(seat, harness, sid, "start", transcript=str(path), now=active)
+                        here.append(sid)
+                    call = len(self.calls()) + 1
+                    item = runner.enqueue_item(seat, harness, caller, str(self.cwd), str(caller_path), start=False)
+                    with mock.patch.object(tt, "read_pending", wraps=tt.read_pending) as read, \
+                         mock.patch.object(turn_change_record, "supplementary_records",
+                                           side_effect=lambda h, sid, cwd: [{"journal": sid}]) as journal:
+                        runner.process_item(item)
+                self.wait_status(item["id"], "notified")
+                doc = self.saved_input(call)
+                self.assertEqual([row["sid"] for row in doc["sessions"]], [caller, *here])
+                self.assertIn({"harness": harness, "sid": foreign, "reason": "other-project"}, doc["skipped_sessions"])
+                self.assertNotIn(body, json.dumps(doc))
+                self.assertEqual([entry.args[1] for entry in read.call_args_list], [caller, *here])
+                self.assertEqual([entry.args[1] for entry in journal.call_args_list], [caller, *here])
+                self.assertIsNone(self.watermark(foreign, harness))
+                self.assertGreater(self.watermark(here[-1], harness)["cursor"], 0)
+
+    def assert_cwd_resolution(self, seat, harness, sid, cwd=None, *, explicit=None, skipped=False):
+        args = SimpleNamespace(harness=harness, session_id=sid, cwd=explicit)
+        with mock.patch.object(st.os, "getcwd", return_value=str(self.cwd)):
+            _, actual = st._hand_caller(args)
+        self.assertEqual(actual, str(cwd or self.cwd))
+        entry = next(row for row in tt.select_recent_sessions(seat, cwd=str(self.cwd)) if row["sid"] == sid)
+        self.assertEqual(entry.get("skip"), "other-project" if skipped else None)
+
+    def test_jsonl_identity_ignores_nested_data_and_incomplete_rows(self):
+        other = self.other_project("jsonl")
+        for harness in ("claude", "codex"):
+            with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+                seat = st.resolve_seat(harness, self.cwd)
+                sid, path = self.native_record(harness, 999, other, "Fixture")
+                if harness == "claude":
+                    good = {**claude_row("user", "Fixture", str(other)), "sessionId": sid}
+                    wrong = {**good, "sessionId": "wrong"}
+                    nested = {"type": "user", "message": {**good, "content": "Nested metadata"}}
+                    untrusted = {**good, "isSidechain": True}
+                    conflict = {**good, "cwd": str(self.cwd)}
+                    invalid = {**good, "cwd": str(other / "missing")}
+                else:
+                    good = {"type": "session_meta", "payload": {"id": sid, "cwd": str(other)}}
+                    wrong = {"type": "session_meta", "payload": {**good["payload"], "id": "wrong"}}
+                    nested = {"type": "response_item", "payload": {**good["payload"], "content": [good]}}
+                    untrusted = {"type": "event_msg", "payload": good["payload"]}
+                    conflict = {"type": "session_meta", "payload": {**good["payload"], "cwd": str(self.cwd)}}
+                    invalid = {"type": "session_meta", "payload": {**good["payload"], "cwd": "relative"}}
+                st.record_event(seat, harness, sid, "start", transcript=str(path))
+                for case, rows in (("mismatch", [wrong]), ("nested", [nested]), ("untrusted", [untrusted]),
+                                   ("conflict", [good, conflict]), ("invalid", [invalid])):
+                    with self.subTest(harness=harness, case=case):
+                        jsonl(path, rows)
+                        self.assert_cwd_resolution(seat, harness, sid)
+                with self.subTest(harness=harness, case="no-complete-row"):
+                    path.write_text(json.dumps(good), encoding="utf-8")
+                    self.assert_cwd_resolution(seat, harness, sid)
+                with self.subTest(harness=harness, case="good-then-partial-conflict"):
+                    jsonl(path, [good])
+                    with path.open("a", encoding="utf-8") as handle:
+                        handle.write(json.dumps(conflict))
+                    self.assert_cwd_resolution(seat, harness, sid, other, skipped=True)
+                with self.subTest(harness=harness, case="metadata-outside-head"):
+                    jsonl(path, [{"type": "event", "text": "x" * tt.HEAD_SCAN_BYTES}, good])
+                    self.assert_cwd_resolution(seat, harness, sid)
+
+    def test_native_cwd_fails_closed_for_unreadable_or_duplicate_jsonl_records(self):
+        other = self.other_project("duplicate")
+        for harness in ("claude", "codex"):
+            with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+                seat = st.resolve_seat(harness, self.cwd)
+                sid, path = self.native_record(harness, 999, other, "Fixture")
+                st.record_event(seat, harness, sid, "start", transcript=str(path))
+                path.chmod(0)
+                try:
+                    self.assert_cwd_resolution(seat, harness, sid)
+                finally:
+                    path.chmod(0o600)
+                duplicate = path.parent.parent / "other-location" / path.name
+                duplicate.parent.mkdir()
+                duplicate.write_bytes(path.read_bytes())
+                self.assert_cwd_resolution(seat, harness, sid)
+                duplicate.unlink()
+                _, neighbor = self.native_record(harness, 1000, other, "Neighbor fixture")
+                st.record_event(seat, harness, sid, "start", transcript=str(neighbor))
+                self.assert_cwd_resolution(seat, harness, sid)
+
+    def test_opencode_requires_one_exact_session_row_across_table_generations(self):
+        other = self.other_project("opencode")
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = st.resolve_seat("opencode", self.cwd)
+            sid, path = self.native_record("opencode-v2", 999, other, "Fixture")
+            with sqlite3.connect(path) as con:
+                con.execute("UPDATE session_v2 SET id = ? WHERE id = ?", (sid + "1", sid))
+            con.close()
+            st.record_event(seat, "opencode", sid, "start", transcript=str(path))
+            self.assert_cwd_resolution(seat, "opencode", sid)
+            self.native_record("opencode-v1", 999, other, "Legacy fixture")
+            self.assert_cwd_resolution(seat, "opencode", sid, other, skipped=True)
+            with sqlite3.connect(path) as con:
+                con.execute("UPDATE session_v2 SET id = ? WHERE id = ?", (sid, sid + "1"))
+            con.close()
+            self.assert_cwd_resolution(seat, "opencode", sid)
+            with sqlite3.connect(path) as con:
+                con.execute("UPDATE session SET directory = ? WHERE id = ?", (str(self.cwd), sid))
+            con.close()
+            self.assert_cwd_resolution(seat, "opencode", sid)
+
+    def test_the_native_probe_leaves_explicit_known_gone_older_and_unledgered_cases_alone(self):
+        other = self.other_project("priority")
+        gone = self.iso.root / "gone"
+        gone.mkdir()
+        now = time.time()
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = st.resolve_seat("claude", self.cwd)
+            st.project_key_for(gone)
+            for number, ledger in enumerate((None, "", str(self.cwd), str(gone), ""), 900):
+                active = now - 4 * DAY if number == 904 else now
+                sid, path = self.native_record("claude", number, other, "Fixture", active)
+                if ledger is not None:
+                    st.record_event(seat, "claude", sid, "start", transcript=str(path), cwd=ledger, now=active)
+                if number == 900:
+                    unledgered = sid
+                if number == 904:
+                    old = sid
+            gone.rmdir()
+            with mock.patch.object(tt, "exact_session_cwd", create=True) as probe:
+                with mock.patch.object(st.os, "getcwd", return_value=str(self.cwd)):
+                    for sid, explicit in ((unledgered, None), ("project-901", str(self.cwd)),
+                                          ("project-902", None), ("project-903", None)):
+                        self.assertEqual(st._hand_caller(SimpleNamespace(harness="claude", session_id=sid,
+                                                                        cwd=explicit))[1], str(self.cwd))
+                # The explicitly overridden session has a blank ledger, so leave it out of the recent-only check.
+                rows = st.session_summary(seat)
+                del rows[("claude", "project-901")]
+                with mock.patch.object(st, "session_summary", return_value=rows):
+                    recent = {row["sid"]: row for row in tt.select_recent_sessions(seat, cwd=str(self.cwd))}
+                self.assertEqual(set(recent), {"project-902", "project-903"})
+                self.assertNotIn(old, recent)
+                self.assertIsNone(recent["project-902"].get("skip"))
+                self.assertEqual(recent["project-903"]["skip"], "other-project")
+                probe.assert_not_called()
 
 
 class PeerLineRunTest(RunnerCase):
