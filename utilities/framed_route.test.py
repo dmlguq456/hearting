@@ -514,7 +514,18 @@ class RegistryRegistrationTest(unittest.TestCase):
         self._assert_field_delta_and_restore(layout)
         self._assert_borrowed_read_parts_delta_and_restore(layout)
         self._assert_write_unit_delta_and_restore(layout)
+        self._assert_media_mode_delta_and_restore(layout)
         return layout
+
+    def _assert_media_mode_delta_and_restore(self, registry):
+        # The design `media` mode adds exactly: the mode name, the `render-output` external scope,
+        # and the optional `render` part that only that mode offers (route-wide nodes are unchanged).
+        design = next(r for r in registry["recipes"] if r["capability"] == "autopilot-design")
+        self.assertEqual(design["modes"], ["default", "media"])
+        design["modes"] = ["default"]
+        self.assertEqual(design["artifact_scope"].pop("external_scopes"), ["render-output"])
+        part = registry["part_catalog"]["parts"].pop("autopilot-design:render")
+        self.assertEqual((part["optional"]["modes"], part["optional"]["node"]["id"]), (["media"], "render"))
 
     def _assert_write_unit_delta_and_restore(self, registry):
         # Routing redesign piece 11 (writing half) moves exactly two nodes to editorial/write, with
@@ -632,8 +643,8 @@ class RegistryRegistrationTest(unittest.TestCase):
     def test_the_internal_recipe_is_registered_with_the_smallest_surface(self):
         registry = self.registry()
         summary = CT.validate_registry(registry)
-        # 13/29 before the `unit` recipe (route_unit.test.py).
-        self.assertEqual((summary["capabilities"], summary["recipes"]), (14, 30))
+        # 13/29 before the `unit` recipe (route_unit.test.py); 14/31 with design's `media` mode.
+        self.assertEqual((summary["capabilities"], summary["recipes"]), (14, 31))
         self.assertIn(("route-frame", "default"), CT.recipe_keys(registry))
         manifest = json.loads((HERE.parent / "harness-manifest.json").read_text(encoding="utf-8"))
         row = manifest["capabilities"]["route-frame"]
