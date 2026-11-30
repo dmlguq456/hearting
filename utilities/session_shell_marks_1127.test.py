@@ -67,12 +67,12 @@ for(const width of [36,44,60]){
 
     def test_the_one_row_form_and_the_popup_make_no_new_row(self):
         node(self, r"""
-// The bottom layout's one-row form at 36: the title gives way, the other session and the status stay.
+// The bottom layout's one-row form at 36: the title gives way, the other session and the status stay (a finished request has no status word: 11-30, `✓` alone).
 const v=draw(36,21,{requests:[req(),rejected]},{side:false}),all=lines(v);
-assert(all.includes('│ │ ✓ ← [b2] Rev… · final answer │ │'),all.join('\n'));
+assert(all.includes('│ │ ✓ ← [b2] codex Review the p… │ │'),all.join('\n'));
 assert(all.includes('│ │ ✕ → [b2] Review … · rejected │ │'),all.join('\n'));
 // The MESSAGES popup's head (one row) at the popup widths of a 48- and a 144-cell window.
-for(const [columns,row] of [[40,'✓ ← [b2] codex Review th… · final answer'],[112,'✓ ← [b2] codex gpt-5.5 high Review the pagination fix · final answer']]){
+for(const [columns,row] of [[40,'✓ ← [b2] codex Review the pagination fix'],[112,'✓ ← [b2] codex gpt-5.5 high Review the pagination fix']]){
  const rows=view.messagesBody({model:{requests:[req()],styles},columns}).map(r=>r.map(p=>p.text).join(''));
  assert(rows[0].startsWith(row),columns+' '+rows[0]);
  assert(rows.filter(s=>s.includes('[b2]')).length===1,rows.join('\n'));

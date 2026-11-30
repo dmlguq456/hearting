@@ -972,6 +972,17 @@ def main(argv):
                 }
         else:
             dropped = []
+        if explicit == "opencode":
+            from model_profile import (ModelProfileError, OPENCODE_CLEARABLE_PROFILES,
+                                       ProfileNotSet, resolve_runtime_profile)
+
+            if profile in OPENCODE_CLEARABLE_PROFILES:
+                try:
+                    resolve_runtime_profile(explicit, profile, source_root=ROOT)
+                except ProfileNotSet as exc:
+                    raise OwnerError(f"{exc.reason}:{exc}") from exc
+                except ModelProfileError:
+                    pass  # The wrapper reports other profile errors.
         # A sealed/explicit target stays exact and reports its native provider
         # error. Automatic placement applies provider/model eligibility through
         # the shared usage state before allocation and all fallback bands.

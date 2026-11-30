@@ -614,20 +614,21 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   continues leading it (`frame ✓ → code(team·standard)`: what is behind dim with `✓`, this one bold;
   `research ✓ → draft ✓ → code(team·standard)`), then its title two cells in on at most two rows
   (the second ending in `…`), then the owner two cells in (the mark, the doer's recorded role as a dim label, then harness,
-  model and effort). In the expanded side panel, the owner's and workers' CTX values end in one column at the right edge of
+  model and effort). In the expanded side panel (11-30: a unit route's worker and a frame leg too, no `CTX` row of its own for any doer), the owner's and workers' CTX values end in one column at the right edge of
   the workers' content, inside the border of a closed box. At 50 panel cells and wider the percent has a five-cell gauge.
   Narrower panels show the percent alone. Short of cells, effort goes first, then the harness, then the model is shortened.
-  Under it the session's NOW stands on at most two rows
+  Under it the session's NOW stands on one row
   four cells in (the value Fleet's session rows carry for that session, handed over by the cache producer from the job it already
-  read: no read of its own; broken between words, a word wider than a row by cells so no row is wider than the box; the second row
-  ends in `…` where it runs over, with no row where the session has no NOW), and, for a route with a stage list, the stage line (`staged 3/7: execute`,
+  read: no read of its own; a word wider than the row is cut by cells so no row is wider than the box; the row
+  ends in `…` where it runs over, with no row where the session has no NOW; 11-30, the person: "라우트나 에이전트들의 NOW는 한줄로만" and
+  one row; its color is as it was, bright while the session works or waits and dim otherwise: a dimmer NOW was tried and dropped, the person's answer "NOW  어두운것만 빼고 반영"), and, for a route with a stage list, the stage line (`staged 3/7: execute`,
   `map-reduce 2/3: analyze`: the route's own shape word, none when the record names none, then the
   position; a failed stage keeps `✕`, a done one `✓`; with no stage running the next stage and
-  what it waits for). A route whose owner is not known keeps its `CTX` row; its time is on the first row.
+  what it waits for). A route whose owner is not known draws its mark and its context at the right edge of one row; its time is on the first row.
   The owner's mark spins while it works alone and is a dim `●` while its workers run. A route its owner
   does alone has no stage line. An owner's live workers (`workers_live`) stand under it, each as a session of its own
-  (its mark, `worker`, harness, model, effort and right-aligned context, then its NOW on up to two rows). The worker's time
-  ends the last NOW row. With no NOW it stands before the context on the first row. With no context the worker's time ends
+  (its mark, `worker`, harness, model, effort and right-aligned context, then its NOW on one row). The worker's time
+  ends the NOW row (the value is cut with `…` before it). With no NOW it stands before the context on the first row. With no context the worker's time ends
   the first row when it fits. The stage line carries the stage name and its color.
   11-18, the person: "worker 부를떄 stage ~ 부분을 블록의 상단에 그려서 그냥 worker는 박스에 넣어도 되겠는데?" / "박스 여부는 내가
   골라가면서 볼 수 있게 그냥 옵션에 좀 넣어줘": the setting `worker box` (`closed`, the default; `open`; `none`, in the settings editor
@@ -644,8 +645,12 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   stage line stands (so no `●` follows it), else the first row's mark. The role column is the
   route's own width. Short of cells the values go from the back, whole: the chain behind, then the
   intensity (`● code`), the stage line's word `staged` (`3/7: execute`), effort, the
-  harness. Short of rows, the closed box's closing line goes first, then each NOW's second row, then any separate `CTX` rows.
-  When each NOW's first row goes, owner and worker lines take their existing one-row form with its percent and time columns.
+  harness. Short of rows, the closed box's closing line goes first, then each NOW's row (11-30: a route's and a worker's NOW is one row at
+  every height, and its context stands on the identity row beside the model, so no second NOW row and no `CTX` row is given back);
+  owner and worker lines then take their existing one-row form with its percent and time columns. A unit route's row gives up its values in
+  one order at every height (11-30, review of #2028): from the gauge's five cells to the bare number before each step, then the effort,
+  the harness, the percent, the time, the model; the unit's name is the last to stay, with the percent beside it only where not even the model has room.
+  A route that records no kind carries its time at the end of its title's first row, the cells set aside before the title is fitted.
   Then the stage line goes (the workers' count, `· worker 2`, ends it), then the workers go, then every route takes one row.
   A request (11-16, the person: "양식을 맞추자. [6c] claude opus 5.5 xhigh 이런식으로") reads as a
   route's doer: beside the native area its first row is its mark (→ sent, ← received, `✓`/`✕`
@@ -661,10 +666,15 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   (`[c2] other-repo`), the one Fleet puts on the session, not drawn for a session of this window's own repository or where it is not
   known; it stays after the harness, model, effort and age have gone, the title going before it), with
   the age at the right edge where a route keeps its time; two cells in, the title (`…` where it
-  goes on) where a route's title stands; then the status, dim, where a route's kind row stands
+  goes on) where a route's title stands, and after it the status, dim, on that same row (11-30, the person: "일부답, 최종답은 정보량도
+  별로 없는데 1줄이나 먹네": the status takes no row of its own; `title · partial answer`, the title the part cut; and "끝난 요청은 ✓만 남긴다":
+  a finished request writes no status word, its `✓` says it, while the other states keep theirs)
   (`open`, `partial answer`, a sent one not yet seen `sent`/`delivered`, or `awaiting delivery` and why while its
-  message has not gone in (11-17, `peer-steward show`'s words), a rejected or cancelled one in the failure color). Short of rows the status joins the title's row when the kind rows
-  go (`title · open`), and the request takes the one-row form when every route does: mark,
+  message has not gone in (11-17, `peer-steward show`'s words), a rejected or cancelled one in the failure color). 11-30 (review of
+  #2028): the row says which request it is before it says why: where the whole title and the whole reason (`awaiting delivery · text stands in
+  its input · …`) do not fit the row, the backend's short `status_head` (`awaiting delivery`, with or without a reason after it) goes to the
+  head row (`→ [c2] · awaiting delivery`, cut with `…` where even that is short) and the title keeps the whole row under it; the whole
+  reason is read in the MESSAGES popup. The request takes the one-row form when every route does: mark,
   number, harness, model, effort, title, ` · ` status, the age at the right edge. Short of
   cells the age goes first, then the effort, then the model; then the title is cut with `…`
   (past that the harness goes, then the title); the other session and the status stay. Under
@@ -832,8 +842,8 @@ then the question's extra waiting rows (the third, then the second; 11-28), its 
 the structural rows (the SESSION head's own row, which then takes MODEL's value and row; 11-26, panel B: MODEL then stands on its own row and the rule over it on a row B's forms left; the question box's two border lines); then the
 route box's own steps (11-17: its zone rules are not among them, they stay while a row of the zone shows), every
 route at the same step (v4.36.4, spec rules 34 (b), 38,
-48 (c); 11-18): the workers' closed box becomes the open one, each NOW's second row goes, any separate `CTX` row folds into the first row,
-then each NOW's first row goes and the workers take their compact one-row form. Next the workers go (the kind row ends with
+48 (c); 11-18): the workers' closed box becomes the open one, then each NOW's row goes (it is one row at every height; the context is on the identity row, never a row of its own)
+and the workers take their compact one-row form. Next the workers go (the kind row ends with
 `· worker N`), the kind rows go, every route takes one row; then the box shows fewer
 routes and scrolls in place (the wheel over it), down to one, its border counting
 what it hides (11-27, the eight marks: `↑ 2 more`, `↓ 3 more`, so the counts do not read as Git's `↑2 ↓1` on the REPO row; where
