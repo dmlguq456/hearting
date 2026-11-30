@@ -125,7 +125,9 @@ def run_action(effect, model):
 
 def _observe(receipt, observation):
     request = next((item for item in observation.get("requests", ())
-                    if item.get("id") == receipt.request_id), {})
+                    if item.get("id") == receipt.request_id), None)
+    if request is None:
+        return replace(receipt, state="undelivered")
     seen = request.get("delivery_observation", request.get("state"))
     if seen in {"accepted", "turn-completed"}:
         events = request.get("events", ())
@@ -139,6 +141,19 @@ def _observe(receipt, observation):
     state = {"queued": "pending", "sending": "pending", "undelivered": "undelivered",
              "delivery-unknown": "unknown"}.get(seen, "unconfirmed")
     return replace(receipt, state=state)
+
+
+def latest_receipt(target):
+    """Restore the latest Fleet receipt for the displayed attempt."""
+    try:
+        observation = _input_api().inspect(Path(target.jobs), target.attempt)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return None
+    request = next((item for item in reversed(observation["requests"])
+                    if item["id"].startswith("fleet-")), None)
+    if request is not None:
+        return _observe(Receipt(target, request["id"]), observation)
+    return None
 
 
 def word(name, **fields):
@@ -167,7 +182,7 @@ def draw_popup(grid, draft):
         grid.fill(x, x + width, line, " ", tint=236)
     _outline(grid, x, y, width, height, "line")
     title = f" {word('action')} · {draft.target.harness} · {draft.target.attempt[:12]} "
-    grid.put(x + 2, y, clip_cells(title, width - 4), "hearting", tint=236, limit=right)
+    grid.put(x + 2, y, clip_cells(title, width - 4), "hdr_key", limit=right)
     timing = word("active_turn" if draft.target.harness == "codex" else "next_turn")
     grid.put(x + 2, y + 1, clip_cells(timing, width - 4), "dim", tint=236, limit=right)
     body = question_shown_text(draft.text)

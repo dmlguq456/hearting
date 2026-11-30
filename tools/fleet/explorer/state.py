@@ -24,6 +24,7 @@ class NavState:
     question_overlay: object = field(default=None, repr=False, compare=False)
     owner_note: object = field(default=None, repr=False)
     owner_receipts: tuple = field(default=(), repr=False)
+    owner_note_restore_target: object = field(default=None, repr=False, compare=False)
 
     def fold_map(self):
         return dict(self.folds)
@@ -42,6 +43,7 @@ class NavState:
         values.pop("question_overlay", None)
         values.pop("owner_note", None)
         values.pop("owner_receipts", None)
+        values.pop("owner_note_restore_target", None)
         for key in ("folds", "scroll", "drag"):
             values[key] = tuple(tuple(item) for item in values.get(key, ()))
         values["parents"] = tuple(values.get("parents", ()))

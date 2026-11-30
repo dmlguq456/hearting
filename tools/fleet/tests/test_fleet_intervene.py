@@ -5,6 +5,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
              "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 from collections import deque
+from dataclasses import replace
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -121,8 +122,10 @@ class OwnerNoteTest(unittest.TestCase):
         render._explorer_question_pump_tick()
 
     def receipt_text(self, word, cols=120):
-        rows = self.paint(cols).text_rows()
-        self.assertTrue(any(word in row and "owner" in row for row in rows), (word, rows))
+        rows = [row for row in self.paint(cols).text_rows() if "└ owner" in row]
+        row = next((row for row in rows if word in row), None)
+        self.assertIsNotNone(row, (word, rows))
+        return row
 
     def test_open_submit_and_repeat_enter_share_one_correction(self):
         self.owner()
@@ -134,9 +137,17 @@ class OwnerNoteTest(unittest.TestCase):
         self.assertNotIn(str(self.jobs), str(persistable_view_model(render._EXPLORER_MODEL)))
         with mock.patch.object(owner_input, "submit", wraps=owner_input.submit) as submit:
             render._explorer_handle(13)
-            render._explorer_handle(13)
             self.assertEqual(len(render._EXPLORER_QUESTION_QUEUE), 1)
             self.accept_worker_result()
+            self.paint()
+            render._explorer_handle(13)
+            draft = render._EXPLORER_STATE.owner_note
+            self.assertIsNotNone(draft)
+            self.assertEqual(draft.text, "")
+            self.paint()
+            render._explorer_handle(13)
+            self.paint()
+            self.assertFalse(render._EXPLORER_QUESTION_QUEUE)
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[:2], (self.jobs, self.attempt))
             self.assertEqual(len(owner_input.inspect(self.jobs, self.attempt)["requests"]), 1)
@@ -224,6 +235,95 @@ class OwnerNoteTest(unittest.TestCase):
                 self.assertEqual(owner_input.inspect(self.jobs, self.attempt)["requests"], [])
                 if source == "registry":
                     self.assertEqual(owner_input.inspect(self.jobs, replacement)["requests"], [])
+
+    def test_replaced_owner_keeps_pending_then_undelivered_receipt(self):
+        consumer = self.owner()
+        self.open_note()
+        self.paste()
+        render._explorer_handle(13)
+        self.accept_worker_result()
+        self.receipt_text("대기", cols=80)
+
+        model = render._EXPLORER_MODEL
+        route, = model.routes
+        successor = replace(route["owner_note_target"], attempt="att-" + uuid.uuid4().hex,
+                            identity="e" * 64)
+        render._EXPLORER_MODEL = model.with_updates(
+            routes=(dict(route, owner_note_target=successor),))
+        with self.subTest(state="pending"):
+            self.receipt_text("대기 — 대상 바뀜", cols=80)
+        consumer.close()
+        render._explorer_refresh_owner_note()
+        self.accept_worker_result()
+        with self.subTest(state="undelivered"):
+            self.receipt_text("미전달 — 대상 바뀜", cols=80)
+        self.assertEqual([item["state"] for item in owner_input.inspect(self.jobs, self.attempt)["requests"]],
+                         ["undelivered"])
+
+    def test_finished_owner_is_undelivered_without_changed_target(self):
+        self.owner()
+        self.open_note()
+        self.paste()
+        self.write_registry(status="done")
+        render._explorer_handle(13)
+        self.accept_worker_result()
+        self.assertNotIn("대상 바뀜", self.receipt_text("미전달", cols=80))
+        self.assertEqual(owner_input.inspect(self.jobs, self.attempt)["requests"], [])
+
+    def test_missing_lease_is_undelivered_without_changed_target(self):
+        self.owner()
+        self.open_note()
+        self.paste()
+        with mock.patch.object(owner_input, "supervisor_lease_is_held", return_value=False):
+            render._explorer_handle(13)
+            self.accept_worker_result()
+        self.assertNotIn("대상 바뀜", self.receipt_text("미전달", cols=80))
+        self.assertEqual(owner_input.inspect(self.jobs, self.attempt)["requests"], [])
+
+    def test_recovered_inspect_resolves_an_unstored_submission(self):
+        self.owner()
+        self.open_note()
+        self.paste()
+        route = self.route_file.read_text(encoding="utf-8")
+        self.route_file.write_text("{not json", encoding="utf-8")
+        render._explorer_handle(13)
+        self.accept_worker_result()
+        self.receipt_text("확인 못 함", cols=80)
+        self.route_file.write_text(route, encoding="utf-8")
+        render._explorer_refresh_owner_note()
+        self.accept_worker_result()
+        self.receipt_text("미전달", cols=80)
+        self.assertEqual(owner_input.inspect(self.jobs, self.attempt)["requests"], [])
+
+    def test_restored_view_reads_the_latest_fleet_receipt_once(self):
+        self.owner()
+        target = render._EXPLORER_MODEL.routes[0]["owner_note_target"]
+        owner_input.submit(self.jobs, self.attempt, "Older note", "fleet-" + uuid.uuid4().hex,
+                           expected_live_target=target.identity)
+        self.open_note()
+        self.paste()
+        render._explorer_handle(13)
+        self.accept_worker_result()
+        latest = render._EXPLORER_STATE.owner_receipts[0]
+        owner_input.submit(self.jobs, self.attempt, "CLI note", "input-" + uuid.uuid4().hex,
+                           expected_live_target=target.identity)
+        self.receipt_text("대기", cols=80)
+        saved = json.loads(json.dumps(serialize(render._EXPLORER_STATE)))
+        render._EXPLORER_STATE = NavState.from_value(saved)
+        self.assertEqual(render._EXPLORER_STATE.owner_receipts, ())
+
+        screen = mock.Mock()
+        screen.getmaxyx.return_value = (40, 80)
+        with mock.patch.object(owner_input, "inspect", wraps=owner_input.inspect) as inspect:
+            for _ in range(2):
+                render._draw_explorer(screen, None, frame=self.paint(80))
+            self.assertEqual(len(render._EXPLORER_QUESTION_QUEUE), 1)
+            self.accept_worker_result()
+            render._draw_explorer(screen, None, frame=self.paint(80))
+            inspect.assert_called_once_with(self.jobs, self.attempt)
+        self.assertEqual(render._EXPLORER_STATE.owner_receipts, (latest,))
+        self.assertFalse(render._EXPLORER_QUESTION_QUEUE)
+        self.receipt_text("대기", cols=80)
 
     def test_stage_and_review_rows_have_no_note_hit(self):
         self.owner()

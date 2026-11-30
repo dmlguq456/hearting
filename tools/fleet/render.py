@@ -3422,15 +3422,34 @@ def _explorer_queue_owner_note(effect):
     elif effect[0] == "owner-note.submit":
         from dataclasses import replace
         _explorer_accept_owner_note(replace(effect[1], state="undelivered"))
+    return available
 
 
-def _explorer_accept_owner_note(receipt):
+def _explorer_accept_owner_note(receipt, *, restored=False):
     global _EXPLORER_STATE
     from .explorer.owner_note import receipt_for, set_receipt
     state = _explorer_state_for(_EXPLORER_STATE, 0)
     current = receipt_for(state, receipt.target.route)
-    if current is not None and current.request_id == receipt.request_id:
+    if restored:
+        if current is None and state.owner_note_restore_target == receipt.target:
+            _EXPLORER_STATE = set_receipt(state, receipt)
+    elif current is not None and current.request_id == receipt.request_id:
         _EXPLORER_STATE = set_receipt(state, receipt)
+
+
+def _explorer_restore_owner_note(state, model):
+    from dataclasses import replace
+    from .explorer.owner_note import receipt_for
+
+    route_id = state.opened_for("ropen:ROUTES") if state.view == "ROUTES" and state.scope == "-" else ""
+    target = next((row.get("owner_note_target") for row in getattr(model, "routes", ())
+                   if row.get("id") == route_id), None) if route_id else None
+    if target == state.owner_note_restore_target:
+        return state
+    if (target is not None and receipt_for(state, route_id) is None
+            and not _explorer_queue_owner_note(("owner-note.restore", target))):
+        return state
+    return replace(state, owner_note_restore_target=target)
 
 
 def _explorer_refresh_owner_note():
@@ -3451,6 +3470,9 @@ def _explorer_question_worker():
         if not _EXPLORER_QUESTION_QUEUE:
             return None
         effect = _EXPLORER_QUESTION_QUEUE.popleft()
+    if effect[0] == "owner-note.restore":
+        from .explorer.owner_note import latest_receipt
+        return _explorer_question_finished({"owner_note_restored": latest_receipt(effect[1])})
     if effect[0] in {"owner-note.submit", "owner-note.inspect"}:
         from .explorer.owner_note import run_action
         return _explorer_question_finished({"owner_note": run_action(effect, _EXPLORER_MODEL)})
@@ -3638,6 +3660,9 @@ def _explorer_question_pump_tick():
     for value in finished:
         if "owner_note" in value:
             _explorer_accept_owner_note(value["owner_note"])
+        elif "owner_note_restored" in value:
+            if value["owner_note_restored"] is not None:
+                _explorer_accept_owner_note(value["owner_note_restored"], restored=True)
         else:
             _explorer_accept_question_result(value)
     _explorer_question_loading_expired()
@@ -3728,6 +3753,7 @@ def _draw_explorer(stdscr, snapshot, frame=None):
             scrolls[slot] = int(layout[4])
         else:
             scrolls.pop(slot, None)
+    state = _explorer_restore_owner_note(state, model)
     _EXPLORER_STATE = replace(state, scroll=tuple(sorted(scrolls.items())))
     _draw_explorer_frame(stdscr, frame, snapshot, stale=_EXPLORER_REPLAY_ACTIVE)
 

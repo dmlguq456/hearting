@@ -119,8 +119,10 @@ def _require_live_target(jobs, row, target, expected):
     from dispatch_replacement import effective_attempts, source_binding
 
     meta = row.metadata
-    if target != expected or row.status not in {"open", "running"}:
+    if target != expected:
         raise InputError("owner-input-target-changed")
+    if row.status not in {"open", "running"}:
+        raise InputError("owner-input-owner-not-live")
     route_id = meta.get("owner_route_id") or meta.get("route_id")
     route_hash = meta.get("owner_route_hash") or meta.get("route_hash")
     route_file = Path(meta.get("owner_route_file") or meta.get("route_file") or "")
@@ -359,7 +361,7 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
                 break
         live = supervisor_lease_is_held(jobs, row.metadata)
         if expected_live_target is not None and not live:
-            raise InputError("owner-input-target-changed")
+            raise InputError("owner-input-owner-not-live")
         if duplicate_item is not None:
             result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata),
                       "request_id": request_id, "duplicate": True,

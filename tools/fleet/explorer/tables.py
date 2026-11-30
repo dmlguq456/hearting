@@ -1,6 +1,7 @@
 """Overview and list-view tables for the immutable explorer projection."""
 import re
 from collections.abc import Mapping
+from dataclasses import replace
 from .live import current_route_counts, route_marker_state, unknown_kind, unknown_route_kind
 from .grid import CellGrid, cell_width, put_fit
 from .style import recede_key
@@ -1878,34 +1879,41 @@ def draw_routes(grid, vm, state, x=34, y=3):
 
             grid.fill(x - 1, right, y, " ", tint=236)
             grid.add_hit(y, x, right, action)
-            cursor = grid.put(x + cols["title"], y, "└ kind ", "dim", limit=right)
+            detail_x = x + cols["title"]
+            cursor = grid.put(detail_x, y, "└ kind ", "dim", limit=right)
             # The unfolded owner is whole (harness, model, effort, profile), wrapped if need be.
             owner_words = [] if unit_route else [("  owner ", "dim")] + _owner_parts(route)
             from . import owner_note
             note_target = route.get("owner_note_target") if state.view == "ROUTES" else None
             note_receipt = owner_note.receipt_for(state, ident)
-            if (note_target and note_receipt and note_receipt.target != note_target
-                    and note_receipt.reason != "changed"):
-                note_receipt = None
+            if note_target and note_receipt and note_receipt.target != note_target:
+                note_receipt = (None if note_receipt.state == "received"
+                                else replace(note_receipt, reason="changed"))
             note_button = owner_note.word("action") if note_target else ""
             note_status = owner_note.status(note_receipt)
-            note_width = (cell_width(note_button) + (2 if note_button else 0)
-                          + sum(2 + cell_width(text) for text, _key in note_status))
-            cursor, y = _put_wrapped(grid, cursor, y, kind_parts + ([] if note_width else owner_words),
-                                     right, x + cols["title"] + 2, next_row)
-            if note_width:
+            button_width = cell_width(note_button)
+            note_count = bool(note_button) + len(note_status)
+            cursor, y = _put_wrapped(grid, cursor, y, kind_parts + ([] if note_count else owner_words),
+                                     right, detail_x + 2, next_row)
+            note_start = None
+            if note_count:
                 # The receipt can grow without moving the action to a different row.
+                label = "└ owner "
+                text_width = button_width + sum(cell_width(text) for text, _key in note_status)
+                note_gap = 1 if detail_x + len(label) + text_width + 2 * note_count > right else 2
+                note_width = text_width + note_gap * note_count
                 _tint_row(grid, y, x - 1, right, 236)
                 y += 1
                 grid.fill(x - 1, right, y, " ", tint=236)
-                cursor = put_fit(grid, x + 1, y, [("└ owner ", "dim"), *_owner_parts(route)],
+                cursor = put_fit(grid, detail_x, y, [(label, "dim"), *_owner_parts(route)],
                                  limit=right - note_width)
-                if note_button and cursor + 2 + cell_width(note_button) <= right:
-                    start = cursor + 2
-                    cursor = grid.put(start, y, note_button, "hearting", limit=right)
-                    grid.add_hit(y, start, cursor, ("owner-note.open", note_target))
+                if note_button and cursor + note_gap + button_width <= right:
+                    note_start = cursor + note_gap
+                    cursor = note_start + button_width
+                    grid.add_hit(y, note_start, cursor, ("owner-note.open", note_target))
                 for word, key in note_status:
-                    cursor = grid.put(cursor + 2, y, _clip(word, right - cursor - 2), key, limit=right)
+                    cursor = grid.put(cursor + note_gap, y, _clip(word, right - cursor - note_gap),
+                                      key, limit=right)
                 grid.add_hit(y, x, right, action)
             # The folded row shows the live doer's context; the owner's own stays here (on a
             # line of its own when the kind line has no room left for it).
@@ -1913,6 +1921,8 @@ def draw_routes(grid, vm, state, x=34, y=3):
             if owner_context:
                 _draw_owner_context(grid, cursor + 2, y, route, right)
             _tint_row(grid, y, x - 1, right, 236)
+            if note_start is not None:
+                grid.put(note_start, y, note_button, "hdr_key", limit=right)
             y += 1
             extra = [] if owner_context or not _owner_context_width(route) else [None]
             # What the folded row left out or cut (title, MODEL, context, open tool, sub-agents),
