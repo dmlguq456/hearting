@@ -1742,24 +1742,24 @@ class BacklogTests(SectionFixture):
         positions = [page.index(mark) for mark in marks]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("A finished job moves to backlog-closed.md.", readme)
-        self.assertIn("[Open backlog.md](<backlog.md>)\n   3 total · FIX ? · TASK ? · NOTE ? · TBD 3 · Discuss 0 · updated 2026-11-21 23:10", readme)
+        self.assertIn("[Open backlog.md](<backlog.md>)\n   0 topics · 3 items · FIX ? · TASK ? · NOTE ? · TBD 3 · Discuss 0 · updated 2026-11-21 23:10", readme)
         self.assertIn('<a href="backlog.md">Open backlog.md</a> '
-                      '<span class="meta">3 total · FIX ? · TASK ? · NOTE ? · TBD 3 · Discuss 0 · updated 2026-11-21 23:10</span>', page)
+                      '<span class="meta">0 topics · 3 items · FIX ? · TASK ? · NOTE ? · TBD 3 · Discuss 0 · updated 2026-11-21 23:10</span>', page)
         self.assertEqual(readme.count("(<backlog.md>)"), 1)
         self.assertEqual(page.count('href="backlog.md"'), 1)
 
     def test_only_a_top_level_bullet_outside_a_code_block_is_a_job(self):
         self._setup()
-        self.assertIn("3 total", self.entrance())
+        self.assertIn("0 topics · 3 items", self.entrance())
         self._setup("# B\n## C\n- one\n  - nested\n    - deeper\n\n````\n```\n- fenced\n````\n- two\n")
-        self.assertIn("2 total", self.entrance())
+        self.assertIn("0 topics · 2 items", self.entrance())
         self.assertNotIn("updated", self.entrance())  # no 갱신 line, no date
         self._setup("# B\n")
-        self.assertIn("0 total", self.entrance())
+        self.assertIn("0 topics · 0 items", self.entrance())
 
     def _count(self, text):
         (self.root / "backlog.md").write_text(text, encoding="utf-8")
-        return E._backlog(self.root)["count"]
+        return E._backlog(self.root)["items"]
 
     def test_a_job_is_the_top_level_dash_bullet_under_a_heading(self):
         self.spec(5)
@@ -1836,7 +1836,7 @@ class BacklogTests(SectionFixture):
         self.assertEqual(updated("# B\n   갱신 2026-11-21 23:10   \n## C\n"), "2026-11-21 23:10")  # surrounding spaces ignored
         (self.root / "backlog.md").write_text("# B\n갱신 2026-13-45 99:99\n## C\n- a\n", encoding="utf-8")
         self.refresh()
-        self.assertIn("1 total", self.entrance())
+        self.assertIn("0 topics · 1 items", self.entrance())
         self.assertNotIn("updated", self.entrance())
 
     def test_no_backlog_file_draws_no_section_and_changes_no_other_number(self):
@@ -1871,7 +1871,7 @@ class BacklogTests(SectionFixture):
         self.assertEqual(self.entrance("index.html").count('href="backlog.md"'), 1)
         self._setup("# B\n## C\n- job\n" + "x" * (E.MAX_BACKLOG_BYTES - 15))  # exactly the limit still counts
         self.assertEqual((self.root / "backlog.md").stat().st_size, E.MAX_BACKLOG_BYTES)
-        self.assertIn("1 total", self.entrance())
+        self.assertIn("0 topics · 1 items", self.entrance())
         path = self.root / "backlog.md"
         path.chmod(0)
         self.addCleanup(path.chmod, 0o644)
@@ -1909,7 +1909,7 @@ class BacklogTests(SectionFixture):
         self.assertEqual(targets[number:], ["recent-route-reports.md", "campaigns/INDEX.md"])
         out = self.reports()
         self.assertIn("Backlog\n   Work handed off, and what you said then, under the result you want.", out)
-        self.assertIn(f"{number}. Open backlog.md\n   backlog.md\n   3 total · FIX ? · TASK ? · NOTE ? · TBD 3 · Discuss 0 · updated 2026-11-21 23:10", out)
+        self.assertIn(f"{number}. Open backlog.md\n   backlog.md\n   0 topics · 3 items · FIX ? · TASK ? · NOTE ? · TBD 3 · Discuss 0 · updated 2026-11-21 23:10", out)
         self.assertEqual(self.open_line(number), str(self.root / "backlog.md"))
         self.assertEqual(self.open_line(number + 1), str(self.root / "recent-route-reports.html"))
         self.assertEqual(self.open_line(number + 2), str(self.root / "campaigns/INDEX.md"))
@@ -1920,19 +1920,19 @@ class BacklogTests(SectionFixture):
         mixed = ("# B\n갱신 2026-11-21 23:10\n## C\n- a\n  kind: fix\n  state: discuss\n- b\n  kind: Improve\n- c\n  kind: note\n- d\n- e\n  kind: fix\n  kind: note\n"
                  "## D\n- f\n  kind: FIX\n  state: Discuss\n- g\n  kind: task\n  state: waiting\n")
         self._setup(mixed)
-        meta = "7 total · FIX 2 · TASK 2 · NOTE 1 · TBD 2 · Discuss 2 · updated 2026-11-21 23:10"
+        meta = "0 topics · 7 items · FIX 2 · TASK 2 · NOTE 1 · TBD 2 · Discuss 2 · updated 2026-11-21 23:10"
         self.assertIn("[Open backlog.md](<backlog.md>)\n   " + meta, self.entrance())
         self.assertIn('<span class="meta">' + meta + '</span>', self.entrance("index.html"))
         self.assertEqual(E._backlog(self.root)["kinds"], {"fix": 2, "task": 2, "note": 1, "tbd": 2})
         self.assertEqual(E._backlog(self.root)["states"], {"discuss": 2, "ready": 0, "waiting": 1})
         # an old document (no `kind:` line anywhere): what is sorted is not told, as against none; nothing else of the line moves
         self._setup("# B\n갱신 2026-11-21 23:10\n## C\n- a\n- b\n")
-        self.assertIn("\n   2 total · FIX ? · TASK ? · NOTE ? · TBD 2 · Discuss 0 · updated 2026-11-21 23:10", self.entrance())
+        self.assertIn("\n   0 topics · 2 items · FIX ? · TASK ? · NOTE ? · TBD 2 · Discuss 0 · updated 2026-11-21 23:10", self.entrance())
         # an empty one is zeros (no TBD); only notes is zeros for the rest
         self._setup("# B\n")
-        self.assertIn("\n   0 total · FIX 0 · TASK 0 · NOTE 0 · Discuss 0\n", self.entrance())
+        self.assertIn("\n   0 topics · 0 items · FIX 0 · TASK 0 · NOTE 0 · Discuss 0\n", self.entrance())
         self._setup("# B\n## C\n- a\n  kind: note\n")
-        self.assertIn("\n   1 total · FIX 0 · TASK 0 · NOTE 1 · Discuss 0\n", self.entrance())
+        self.assertIn("\n   0 topics · 1 items · FIX 0 · TASK 0 · NOTE 1 · Discuss 0\n", self.entrance())
 
     def test_the_backlog_is_read_only_and_leaves_the_file_as_it_was(self):
         self._setup()
@@ -1949,7 +1949,7 @@ class BacklogTests(SectionFixture):
         readme = self.entrance()
         self.assertIn("## 백로그", readme)
         self.assertIn("맡긴 일과 그때 하신 말을 원하는 결과(주제) 아래에 적습니다.", readme)
-        self.assertIn("[backlog.md 열기](<backlog.md>)\n   전체 3 · FIX ? · TASK ? · NOTE ? · TBD 3 · Discuss 0 · 갱신 2026-11-21 23:10", readme)
+        self.assertIn("[backlog.md 열기](<backlog.md>)\n   주제 0 · 할 일 3 · FIX ? · TASK ? · NOTE ? · TBD 3 · Discuss 0 · 갱신 2026-11-21 23:10", readme)
         self.assertIn("<h2>백로그</h2>", self.entrance("index.html"))
 
     def test_the_fallback_dictionary_carries_the_backlog_words(self):

@@ -184,8 +184,7 @@ def counts(parsed):
     """``{fix, task, note, tbd, discuss, ready, waiting, total, topics, no_topic}``: the jobs of each kind (``tbd``: no kind) and state, all of
     them, the topics holding at least one job (the same name under another campaign is another topic) and the jobs with no topic."""
     out = {name: 0 for name in KINDS + ("tbd",) + STATES + ("total", "topics", "no_topic")}
-    for group in parsed["groups"]:
-        out["topics"] += len(group.get("topics") or [])
+    out["topics"] = len({(group["heading"], topic) for group in parsed["groups"] for topic in group.get("topics") or []})
     for _heading, job in jobs(parsed):
         out[job["kind"] or "tbd"] += 1
         if job["state"]:

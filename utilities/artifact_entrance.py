@@ -604,7 +604,7 @@ BACKLOG_KINDS = ("fix", "task", "note")     # the kinds the line counts (`utilit
 
 
 def _backlog(root: Path) -> Optional[Dict[str, Any]]:
-    """The root's `backlog.md` as `{"count", "topics", "updated", "kinds", "states"}`, or None when there is no such regular file.
+    """The root's `backlog.md` as `{"count", "topics", "items", "updated", "kinds", "states"}`, or None when there is no such regular file.
 
     Read by name from a no-follow fd, never written, never followed (a link is no file).  A file that
     cannot be read or is over MAX_BACKLOG_BYTES keeps the line but has no count (`count`, `topics`, `kinds` and `states` None).
@@ -616,7 +616,7 @@ def _backlog(root: Path) -> Optional[Dict[str, Any]]:
             return None
     except OSError:
         return None
-    entry: Dict[str, Any] = {"count": None, "topics": None, "updated": "", "kinds": None, "states": None}
+    entry: Dict[str, Any] = {"count": None, "topics": None, "items": None, "updated": "", "kinds": None, "states": None}
     try:
         root_fd = open_root(os.path.realpath(str(root)))
         try:
@@ -641,7 +641,7 @@ def _backlog(root: Path) -> Optional[Dict[str, Any]]:
     import backlog_items
     parsed = backlog_items.parse(raw.decode("utf-8", "replace").splitlines(), detail=False)
     counts = backlog_items.counts(parsed)
-    entry.update({"count": counts["total"], "topics": counts["topics"], "updated": parsed["updated_text"],
+    entry.update({"count": counts["topics"], "topics": counts["topics"], "items": counts["total"], "updated": parsed["updated_text"],
                   "kinds": {name: counts[name] for name in BACKLOG_KINDS + ("tbd",)},
                   "states": {name: counts[name] for name in backlog_items.STATES}})
     return entry
@@ -945,16 +945,12 @@ def entrance_sections(snapshot: Dict[str, Any], t) -> List[Dict[str, Any]]:
         if backlog["count"] is not None:
             kinds = backlog.get("kinds") or {}
             states = backlog.get("states") or {}
-            # 11-26 (scheme A): `146 total · FIX n · TASK n · NOTE n · Discuss n`, and `TBD n` after NOTE where some job has no kind.
+            # Topic and item totals precede the per-item kind and state counts.
             # A document with no kind written anywhere (an old one) has every kind unknown, not none: `?`.
             sorted_any = any(kinds.get(name) for name in BACKLOG_KINDS)
             shown = {name: (_count(kinds.get(name, 0)) if sorted_any or not kinds.get("tbd") else "?") for name in BACKLOG_KINDS}
-            # 11-29 (topics): a document with a topic says both numbers first (`3 topics · 5 items`); an old one keeps `5 total`.
-            if backlog.get("topics"):
-                meta.append(t("entrance.backlog_topics", topics=_count(backlog["topics"])))
-                meta.append(t("entrance.backlog_items", count=_count(backlog["count"])))
-            else:
-                meta.append(t("entrance.backlog_count", count=_count(backlog["count"])))
+            meta.append(t("entrance.backlog_topics", topics=_count(backlog["topics"])))
+            meta.append(t("entrance.backlog_items", count=_count(backlog["items"])))
             meta.append(t("entrance.backlog_kinds", **shown))
             if kinds.get("tbd"):
                 meta.append(t("entrance.backlog_tbd", tbd=_count(kinds["tbd"])))
