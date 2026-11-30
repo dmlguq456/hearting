@@ -214,8 +214,8 @@ def build_parser():
     model_sub = p_model.add_subparsers(dest="model_command", required=True, parser_class=_UsageExitParser)
     p_model_set = model_sub.add_parser("set", help="Set a model target or the common context window")
     p_model_set.add_argument("harness", choices=RUNTIMES)
-    p_model_set.add_argument("target", help="tier/profile/role name, or context-window")
-    p_model_set.add_argument("model", help="Model identifier with optional @effort/@variant, or token count for context-window; keep or follow holds or releases the cell's model (the value stays)")
+    p_model_set.add_argument("target", help="tier/profile/role name, agent/general-purpose, or context-window")
+    p_model_set.add_argument("model", help="Model identifier with optional @effort/@variant, profile for agent/general-purpose, or token count for context-window; keep or follow holds or releases the cell's model (the value stays)")
     p_model_set.add_argument("--dry-run", action="store_true")
     p_model_set.add_argument("--json", action="store_true")
     p_model_get = model_sub.add_parser("get", help="Query a resolved common model setting")
@@ -384,7 +384,7 @@ def cmd_model(args):
                     "error": str(exc), "lines": [f"model get: blocked: {exc}"]}
     try:
         variant_observation = None
-        if args.harness == "opencode" and not (
+        if args.harness == "opencode" and args.target != model_settings.GENERAL_PURPOSE and not (
                 model_settings._norm(args.target) == "context-window"
                 and "/" not in args.target):
             utilities = Path(__file__).resolve().parents[2] / "utilities"
