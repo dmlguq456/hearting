@@ -39,7 +39,8 @@ def setUpModule():
 def tearDownModule():
     _KOREAN.stop()
 
-CLEAR = b"\x1b[H\x1b[2J"          # xterm-256color clear: a full repaint starts with it
+CLEAR = b"\x1b[2J"               # xterm-256color erase display
+REPAINT_ROW = b"fleet-static-repaint-sentinel"
 
 
 class FakeScreen:
@@ -126,10 +127,9 @@ class ScreenGuardTest(unittest.TestCase):
         frame(guard, "back")
         tail = screen.calls[len(before):]
         self.assertEqual([name for name, _args in tail],
-                         ["erase", "addstr", "addstr", "clearok", "refresh"])
+                         ["erase", "addstr", "addstr", "redrawwin", "refresh"])
         self.assertEqual(tail[1], ("addstr", (0, 0, "back")))
         self.assertIn("막혔다가 다시 그림", tail[2][1][2])      # the bottom-row note
-        self.assertEqual(tail[3], ("clearok", (True,)))
 
     def test_short_stall_does_not_repaint_everything(self):
         screen = FakeScreen()
@@ -138,7 +138,7 @@ class ScreenGuardTest(unittest.TestCase):
         frame(guard)
         writable[0] = True
         frame(guard)
-        self.assertNotIn("clearok", screen.names())
+        self.assertNotIn("redrawwin", screen.names())
 
     def test_unwritable_terminal_skips_the_frame_without_a_write(self):
         screen = FakeScreen()
@@ -303,19 +303,19 @@ class ScreenGuardTest(unittest.TestCase):
         writable[0] = True
         screen.gate = threading.Event()
         frame(guard)                       # the repaint itself is slow (a few KB/s link)
-        self.assertEqual(screen.names().count("clearok"), 1)
+        self.assertEqual(screen.names().count("redrawwin"), 1)
         clock[0] += 10
         screen.gate.set()
         guard._done.wait(5)
         screen.gate = None
         frame(guard)
-        self.assertEqual(screen.names().count("clearok"), 1, "one repaint per stall")
+        self.assertEqual(screen.names().count("redrawwin"), 1, "one repaint per stall")
         writable[0] = False
         frame(guard)
         clock[0] += 10
         writable[0] = True
         frame(guard)                       # a new stall still earns its repaint
-        self.assertEqual(screen.names().count("clearok"), 2)
+        self.assertEqual(screen.names().count("redrawwin"), 2)
 
     def test_skipped_frame_leaves_the_click_map_on_the_frame_on_screen(self):
         writable = [True]
@@ -484,7 +484,8 @@ def _frames_child(directory, guarded):
         while True:
             rows, cols = screen.getmaxyx()
             screen.erase()
-            for y in range(rows - 1):
+            screen.addstr(0, 0, REPAINT_ROW.decode())
+            for y in range(1, rows - 1):
                 screen.addstr(y, 0, "".join(cells.choice("abcdefghijklmnopqrstuvwxyz")
                                             for _ in range(cols - 1)))
             screen.refresh()
@@ -670,10 +671,12 @@ class RealTerminalTest(unittest.TestCase):
         self.assertEqual(later["hold"], STALLED)
         self.assertGreater(later["skipped"], stalled.get("skipped", 0))
         mark = len(terminal.received)
-        self.assertTrue(terminal.read_for(10, lambda: CLEAR in terminal.received[mark:]
+        # A static row is sent again only by a full recovery repaint.
+        self.assertTrue(terminal.read_for(10, lambda: REPAINT_ROW in terminal.received[mark:]
                                           and self.progress().get("hold") is None))
         resumed = self.progress()["tick"]
         terminal.read_for(0.5)
+        self.assertNotIn(CLEAR, terminal.received[mark:])
         self.assertGreater(self.progress()["tick"], resumed)
         os.write(terminal.master, b"q")
         self.assertTrue(terminal.read_for(10, lambda: terminal.child.poll() is not None))
@@ -783,8 +786,10 @@ class RealTerminalTest(unittest.TestCase):
                         self.stderr_log())
         time.sleep(0.6)                    # longer than the fixture's repaint threshold
         mark = len(terminal.received)
-        self.assertTrue(terminal.read_for(10, lambda: CLEAR in terminal.received[mark:].rsplit(b"~", 1)[-1]),
+        recovered = "막혔다가 다시 그림".encode()
+        self.assertTrue(terminal.read_for(10, lambda: recovered in terminal.received[mark:]),
                         self.stderr_log())
+        self.assertNotIn(CLEAR, terminal.received[mark:])
 
         # Stall 2: a newer release appears; the viewer waits instead of exec'ing into it.
         terminal.read_for(0.5)
