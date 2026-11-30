@@ -25,7 +25,7 @@ def shipped(adapter):
 class NativeDefaultTests(unittest.TestCase):
     def test_light_profile_per_adapter(self):
         self.assertEqual(native_agents.native_subagent_default("codex", shipped("codex"))["model"], "gpt-6-luna")
-        self.assertEqual(native_agents.native_subagent_default("claude", shipped("claude"))["model"], "sonnet")
+        self.assertEqual(native_agents.native_subagent_default("claude", shipped("claude"))["model"], "haiku")
         self.assertTrue(native_agents.native_subagent_default("opencode", shipped("opencode"))["model"]
                         .startswith("opencode-go/"))
 

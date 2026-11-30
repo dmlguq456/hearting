@@ -305,7 +305,7 @@ class DefinitionTest(Homes):
 
     def test_claude_a_changed_frontmatter_or_body_is_not_hearting_s(self):
         shipped = (ROOT / "adapters/claude/agents/light.md").read_text()
-        for changed in (shipped.replace("\nmodel: sonnet\n", "\nmodel: sonnet\nisolation: worktree\n"),  # a field
+        for changed in (shipped.replace("\nname: light\n", "\nname: light\nisolation: worktree\n"),  # a field
                         shipped.replace("\nname: light\n", "\nname: light # local choice\n"),           # a comment
                         shipped.replace("\nname: light\n", "\nname: 'light'\n"),
                         shipped + "\nAlso keep notes.\n"):
