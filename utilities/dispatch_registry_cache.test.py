@@ -1694,6 +1694,72 @@ class RegistryLineageTest(unittest.TestCase):
             self.assertEqual(fallback.lines, tuple(rows))
         CACHE.clear_cache()
 
+    def test_writer_protocol_reader_reuses_only_a_proven_settled_replacement(self):
+        import dispatch_contract_registry as writer
+
+        rows = [f"t\tdone\t/r\t/w\trow-{n}\tattempt_id=att-{n}" for n in range(300)]
+        # Keep the first match in the reused prefix and change the last one.
+        before = rows[:-1] + [rows[0].replace("\tdone\t", "\topen\t")]
+        after = rows[:-1] + [rows[0].replace("\tdone\t", "\trunning\t")]
+        self.addCleanup(CACHE.clear_cache)
+        for mode in ("proven", "unsettled", "untracked", "ordinary-reader", "racing"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                jobs = Path(directory) / "jobs.log"
+                jobs.write_text("\n".join(before) + "\n", encoding="utf-8")
+                CACHE.clear_cache()
+                with mock.patch.object(CACHE, "_PARSE_CHUNK_LINES", 10), \
+                     mock.patch.object(CACHE, "_settled_read", return_value=True):
+                    preceding = CACHE.registry_view(jobs, append_only=True)
+                    if mode == "untracked":
+                        swap = jobs.with_suffix(".new")
+                        swap.write_text("\n".join(after) + "\n", encoding="utf-8")
+                        swap.replace(jobs)
+                    else:
+                        writer._atomic_registry_replace(jobs, after)
+                    racer_rows = after[:-1] + [before[-1]]
+                    real_pread = CACHE.os.pread
+                    stable_read = CACHE._stable_read
+                    raced = False
+
+                    def replace_once():
+                        nonlocal raced
+                        if not raced:
+                            writer._atomic_registry_replace(jobs, racer_rows)
+                            raced = True
+
+                    def race(fd, length, offset):
+                        result = real_pread(fd, length, offset)
+                        replace_once()
+                        return result
+
+                    def read_full(*args):
+                        if mode == "racing":
+                            replace_once()
+                        return stable_read(*args)
+
+                    read_before = CACHE.metrics_snapshot()["bytes_read"]
+                    with mock.patch.object(CACHE, "_settled_read", return_value=mode != "unsettled"), \
+                         mock.patch.object(CACHE.os, "pread", side_effect=race if mode == "racing" else real_pread), \
+                         mock.patch.object(CACHE, "_stable_read", side_effect=read_full) as full:
+                        current = CACHE.registry_view(jobs, append_only=mode != "ordinary-reader")
+                    expected = racer_rows if mode == "racing" else after
+                    last = "open" if mode == "racing" else "running"
+                    self.assertEqual(current.lines, tuple(expected))
+                    self.assertEqual([r.status for r in current.completion_attempt_records("att-0")],
+                                     ["done", last])
+                    if mode == "proven":
+                        full.assert_not_called()
+                        self.assertLess(CACHE.metrics_snapshot()["bytes_read"] - read_before,
+                                        jobs.stat().st_size)
+                        self.assertIs(current._segments[0], preceding._segments[0])
+                    else:
+                        full.assert_called_once()
+                    with mock.patch.object(CACHE, "_stable_read", wraps=CACHE._stable_read) as full:
+                        jobs.unlink()
+                        with self.assertRaises(OSError):
+                            CACHE.registry_view(jobs, append_only=True)
+                    full.assert_not_called()
+
     def test_incomplete_suffix_and_racing_replacement_use_full_read(self):
         import dispatch_contract_registry as writer
         rows = [f"t\tdone\t/r\t/w\trow-{n}\tattempt_id=att-{n}" for n in range(300)]
