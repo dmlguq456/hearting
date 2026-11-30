@@ -255,7 +255,7 @@ def vm(harness,sid,kind):
     return ExplorerViewModel.from_mapping(json.load(open({vm!r})))
 m._popup_view_model=vm
 m.session_questions=lambda harness,sid,**_kw:[]
-m._request_views=lambda harness,sid,now,errors=None:([],[])
+m._request_views=lambda harness,sid,now,errors=None,**_kw:([],[])
 real_read=session_status.read
 def read(cwd,routes=(),now=None):
     note('read-start')
