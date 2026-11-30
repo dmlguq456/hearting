@@ -3073,7 +3073,8 @@ class FallbackTest(unittest.TestCase):
   self.assertEqual(dry.returncode,0,dry.stdout+dry.stderr)
   self.assertIn("selected_hop=cross-harness-headless",dry.stdout)
   self.assertIn("child_harness=claude",dry.stdout)
-  self.assertIn("attempt_count.codex=1",dry.stdout)
+  # The ungraded parent stays out of the light plan-check's window.
+  self.assertIn("attempt_count.codex=0",dry.stdout)
 
  def test_three_harness_stage_ranking_uses_only_recent_attempt_counts(self):
   node={

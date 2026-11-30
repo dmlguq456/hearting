@@ -1415,6 +1415,16 @@ class TestRoute(unittest.TestCase):
  def _reseal(self,route):
   route["route_hash"]=R.route_hash(route); route["route_id"]="rt-"+route["route_hash"].split(":",1)[1][:16]
   return route
+ def test_new_balanced_allocations_seal_the_split_light_history(self):
+  with dispatch_defaults_config(self._shipped_config()):
+   route=self._standard()
+  allocation=route["dispatch_allocation"]
+  self.assertIs(allocation.get("split_light_history"),True)
+  self.assertEqual(allocation["harness_weights"],{"claude":0.5,"opencode":0.3})
+  R.verify_route(route,R.ROOT)
+  legacy=json.loads(json.dumps(route))
+  legacy["dispatch_allocation"].pop("split_light_history")
+  R.verify_route(self._reseal(legacy),R.ROOT)
  def test_a_field_route_seals_its_applied_row_and_keeps_harness_weights_flat(self):
   with dispatch_defaults_config(self._shipped_config()):
    route=self._standard()
@@ -1437,6 +1447,7 @@ class TestRoute(unittest.TestCase):
    neutral=self._standard()
   with dispatch_defaults_config(self._shipped_config()):
    expected=R.DEFAULTS.query_allocation(R.DEFAULTS.load_validated(R.DEFAULTS.default_config_path(),R.DEFAULTS.default_topology_path())[0])
+  expected["split_light_history"]=True
   self.assertEqual(neutral["dispatch_allocation"],expected)
   self.assertNotIn("field_weights",neutral["dispatch_allocation"])
   # the legacy-schema configs these older tests use never read a field row
@@ -1483,6 +1494,7 @@ class TestRoute(unittest.TestCase):
   with dispatch_defaults_config(self._shipped_config()):
    route=self._standard()
   route["dispatch_allocation"].pop("field_weights")
+  route["dispatch_allocation"].pop("split_light_history")
   R.verify_route(self._reseal(route),R.ROOT)
   self.assertEqual(DA.effective_harness_weights(route["dispatch_allocation"]),{"claude":0.5,"opencode":0.3})
  def test_verify_rejects_invalid_field_weights(self):

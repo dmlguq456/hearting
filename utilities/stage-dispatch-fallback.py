@@ -94,7 +94,7 @@ from model_profile import tier_note, top_stage_selected  # noqa: E402
 from dispatch_allocation_receipt import (  # noqa: E402
     changed_raw_headroom, raw_headroom_lines, record_allocation_receipt,
 )
-from dispatch_allocation import effective_harness_weights, inert_allocation_keys  # noqa: E402
+from dispatch_allocation import allocation_for_profile, effective_harness_weights, inert_allocation_keys  # noqa: E402
 import dispatch_launch_tuple as LAUNCH_TUPLE  # noqa: E402
 from dispatch_quality_peer import quality_peer_families  # noqa: E402
 from dispatch_allocation import (  # noqa: E402
@@ -715,8 +715,10 @@ def ordered_fallback_hops(
         # harness (via headless.setdefault below) and therefore needs the
         # parent filter.
         return apply_worker_pin(route, hops, parent_identity), None
-    counts = attempt_counts(jobs, window=int(allocation["window"]))
-    states = _usage_states(jobs, node.get("model_profile"), recheck=recheck)
+    profile = node.get("model_profile")
+    allocation = allocation_for_profile(allocation, profile)
+    counts = attempt_counts(jobs, window=int(allocation["window"]), allocation=allocation, profile=profile)
+    states = _usage_states(jobs, profile, recheck=recheck)
     worker_pin = sealed_pin_harness(route, worker_type="stage")
     if worker_pin in states and states[worker_pin].startswith("limited(provider-model-"):
         # A sealed pin is an explicit choice: automatic provider/model
