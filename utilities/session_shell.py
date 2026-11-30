@@ -474,6 +474,14 @@ def open_panel(harness: str, sid: str) -> dict:
     return control(binding, "panel", expanded=True) if binding else {"ok": False, "reason": reason}
 
 
+def input_latency(harness: str, sid: str) -> dict | None:
+    """Read the exact attachment's aggregate timings in milliseconds."""
+    binding, _ = exact_binding(harness, sid)
+    result = control(binding, "input-latency") if binding else {}
+    metrics = result.get("input_latency") if result.get("ok") else None
+    return metrics if isinstance(metrics, dict) else None
+
+
 def control(binding: dict, operation: str, **fields) -> dict:
     """One bounded request to the same live attachment, never a different fallback."""
     if not valid_binding(binding):

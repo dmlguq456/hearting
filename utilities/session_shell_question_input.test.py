@@ -262,7 +262,7 @@ const body=source.slice(source.indexOf('function wireDisplay() {'),source.indexO
 (async()=>{
  for(const enabled of [false,true]){
   let exit,output='',code;
-  const ctx={terminal:{onData(){},onWriteParsed(){},onTitleChange(){}},
+  const ctx={terminal:{onData(){},onWriteParsed(){},onTitleChange(){},buffer:{onBufferChange(){}}},nativeReply(){},
    child:{onData(){},onExit(fn){exit=fn}},process:{on(){},stdin:{on(){}},stdout:{on(){}},exit(n){code=n}},
    userInput(){},switched:true,ended:false,heldStop(){},clearTimeout(){},frameTimer:0,projectionTimer:0,beatTimer:0,
    watchers:new Map(),releaseWatchers:[],server:{close(){}},source:async()=>{},backend:null,
