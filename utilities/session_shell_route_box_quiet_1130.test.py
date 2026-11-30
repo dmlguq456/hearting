@@ -319,7 +319,8 @@ const final=q('rq-3','✓','[e1]','finished thing','final answer','request-done'
 const rejected=q('rq-4','✕','[d2]','a request that was refused','rejected','request-rejected','2m');
 const cancelled=q('rq-5','✕','[d3]','a request that was withdrawn','cancelled','request-rejected','4m');
 const unread=q('rq-6','→','[f4]','sent and not yet read by the other session','awaiting delivery','request-out','5m');
-const all=[open,partial,final,rejected,cancelled,unread];
+// (11-30: the box shows three requests at most and folds the rest into `+N`, so the six are two sets of three here.)
+const sets=[[partial,open,final],[rejected,cancelled,unread]];   // (the received one to answer stands first)
 const model=(requests,o={})=>({styles,colors:256,tag:'[e9]',repo_side:[t('hearting','loc_repo')],selected:[t('Opus 5.5','loc_repo')],session_title:'panel',now:'x',
   route_count:0,route_total:0,routes:[],requests,messages:[],...o});
 const draw=(requests,width=50,height=60)=>view.render({width,height,side:true,model:model(requests),state:'working',frame:1000,since:990,cellWidth:cells,
@@ -335,7 +336,7 @@ class RequestRowTest(unittest.TestCase):
 
     def test_a_request_takes_two_rows_and_its_status_stands_after_its_title(self):
         self.node(r"""
-for(const width of [32,36,50,60]){
+for(const all of sets)for(const width of [32,36,50,60]){
  const v=draw(all,width),rows=lines(v);
  const rule=rows.findIndex(s=>/^│ │ ─ request ─+ │ │$/.test(s)),end=rows.findIndex((s,i)=>i>rule&&/^│ ╰/.test(s));
  const label=width+'\n'+rows.join('\n');
@@ -357,7 +358,7 @@ for(const width of [32,36,50,60]){
     def test_a_refused_or_withdrawn_request_stays_red_and_an_unread_one_keeps_its_delivery_word(self):
         self.node(r"""
 for(const width of [32,50]){
- const v=draw(all,width),rows=lines(v);
+ const v=draw(sets[1],width),rows=lines(v);
  for(const word of ['rejected','cancelled']){
   const at=rows.findIndex(s=>s.includes(word));
   assert(at>0,word+'\n'+rows.join('\n'));
@@ -368,13 +369,15 @@ for(const width of [32,50]){
  assert(unread>0,rows.join('\n'));
  assert.equal(v.rows[unread].find(p=>p.text==='awaiting delivery').dim,true);
  // A closed one keeps its mark's color too.
- assert.equal(v.rows[rows.findIndex(s=>s.includes('✓'))].find(p=>p.text==='✓').foreground,styles.lvl_g.foreground);
+ const done=draw(sets[0],width),at=lines(done).findIndex(s=>s.includes('✓'));
+ assert.equal(done.rows[at].find(p=>p.text==='✓').foreground,styles.lvl_g.foreground);
 }
 """)
 
     def test_the_status_keeps_its_place_where_the_height_is_short(self):
         self.node(r"""
 let last=null;
+const all=sets[0];
 for(let height=60;height>=10;height--){
  const rows=lines(draw(all,50,height)),end=rows.findIndex(s=>/^│ ╰/.test(s)),start=rows.findIndex(s=>/^│ ╭─/.test(s));
  assert.equal(rows.length,height);
