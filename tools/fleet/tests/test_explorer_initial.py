@@ -202,6 +202,67 @@ class LoadingGate(unittest.TestCase):
         self.assertNotIn("불러오는 중", self.draw(loading=False))
         self.assertNotIn("불러오는 중", self.draw(loading=False, pending=True))
 
+    def test_release_handoff_replays_cells_without_live_hits_until_the_next_view(self):
+        import json
+
+        render = self.render
+        render.reset_scroll()
+        self.addCleanup(render.reset_scroll)
+        before = self.draw(loading=False)
+        self.assertNotIn("불러오는 중", before)
+        self.assertTrue(render._EXPLORER_FRAME.hits)
+        cells = render._EXPLORER_FRAME.cells
+        transfer = json.loads(json.dumps(render.viewer_state(render._LiveOrderState())))
+
+        # The replacement release has no compatible persisted model and its
+        # first collection still has incomplete required sources.
+        render.reset_scroll()
+        render._EXPLORER_MODEL = render._EXPLORER_PUBLISHED_MODEL = None
+        render.restore_viewer_state(transfer)
+        self.assertNotIn("불러오는 중", self.draw(loading=True))
+        self.assertEqual(render._EXPLORER_FRAME.cells, cells)
+        self.assertFalse(render._EXPLORER_FRAME.hits)
+        self.assertNotIn("불러오는 중", self.draw(loading=False, pending=True))
+        self.assertEqual(render._EXPLORER_FRAME.cells, cells)
+
+        self.draw(loading=False)
+        self.assertTrue(render._EXPLORER_FRAME.hits)
+        self.assertNotEqual(render._EXPLORER_FRAME.status, "install-handoff")
+
+    def test_handoff_yields_to_saved_replay_and_basic_observation(self):
+        import json
+        import time
+
+        render = self.render
+        render.reset_scroll()
+        self.addCleanup(render.reset_scroll)
+        self.draw(loading=False)
+        published = render._EXPLORER_PUBLISHED_MODEL
+        transfer = json.loads(json.dumps(render.viewer_state(render._LiveOrderState())))
+
+        render.reset_scroll()
+        render.restore_viewer_state(transfer)
+        render._EXPLORER_PUBLISHED_MODEL = published
+        render._EXPLORER_REPLAY_ACTIVE = True
+        self.draw(loading=True)
+        self.assertTrue(render._EXPLORER_FRAME.hits)
+
+        render.reset_scroll()
+        render.restore_viewer_state(transfer)
+        render._EXPLORER_MODEL = render._EXPLORER_PUBLISHED_MODEL = None
+        self.snapshot.observations = {
+            "basic": {"state": "complete", "observed_at": time.time(), "generation_identity": "g1"},
+            "required-details": {"state": "pending"},
+            "resource-runs": {"state": "absent", "attempted": True},
+            "remote-host": {"state": "absent", "attempted": True},
+        }
+        screen = _Screen()
+        with mock.patch.object(render._explorer_runtime(), "_strict_readiness", True):
+            render._draw(screen, self.snapshot.sessions, self.snapshot.jobs, "all", 0,
+                         snapshot=self.snapshot)
+        self.assertTrue(render._EXPLORER_FRAME.hits)
+        self.assertNotIn("불러오는 중", screen.text())
+
     def test_only_the_model_that_can_be_published_is_rendered(self):
         from tools.fleet.explorer import frame
 
