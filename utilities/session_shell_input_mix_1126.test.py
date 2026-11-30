@@ -94,7 +94,8 @@ function make(){
     currentDelivery:null,screenRevision:0,keyRevision:-1,keyAt:0,performance:{now:()=>0},settings:undefined,table:null,
     fleetView:undefined,heldBytes:0,activated:true,ended:false,succeeding:false,
     block:{focused:false,question:null,answeredEscape:()=>false},popupShown:()=>false,sections:()=>['FLEET'],
-    openPopup:name=>opened.push(name),queueDisplay(){},rebuildDisplay(){},child:{write:b=>written.push(Buffer.from(b).toString('latin1'))}};
+    openPopup:name=>opened.push(name),queueDisplay(){},rebuildDisplay(){},latencyWrite(){},
+    child:{write:b=>written.push(Buffer.from(b).toString('latin1'))}};
   vm.createContext(s);vm.runInContext(code+'\nthis.input=inputBytes;this.observe=observeInput;',s);
   return {s,written,opened};
 }
@@ -178,7 +179,7 @@ class OuterTtyAfterStopTest(unittest.TestCase):
         return False
 
     def test_a_stopped_and_continued_owner_sets_the_outer_tty_raw_again(self):
-        with tempfile.TemporaryDirectory(prefix="hearting-stop-", dir="/var/tmp") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hearting-stop-") as tmp:
             tmp = Path(tmp)
             (tmp / "driver.py").write_text(DRIVER)
             (tmp / "host.py").write_text(FAKE_HOST)
