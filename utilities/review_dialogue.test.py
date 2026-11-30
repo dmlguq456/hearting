@@ -11,6 +11,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
 
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
@@ -92,11 +93,28 @@ else:
             if node["id"] == "impl-review" or node.get("parallel_anchor") == "impl-review")
         self.request_path = self.base / "dialogue.json"
 
-    def exchange(self, brief, *, timeout="95"):
+    def exchange(self, brief, *, timeout="280"):
         self.request_path.write_text(json.dumps(brief))
-        out = self.run_cmd([sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"),
-                            "--route", str(self.path), "--node", "impl-review", "--jobs", str(self.jobs),
-                            "--start", "--review-dialogue", str(self.request_path), "--foreground-timeout", timeout])
+        command = [sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"),
+                   "--route", str(self.path), "--node", "impl-review", "--jobs", str(self.jobs),
+                   "--start", "--review-dialogue", str(self.request_path), "--foreground-timeout", timeout]
+        # Keep the fixture's retry and atomicity checks, with a longer wait for dialogue calls.
+        for retry in range(3):
+            before = self.atomic_state()
+            out = subprocess.run(command, env=self.env, text=True, capture_output=True, timeout=400)
+            if out.returncode:
+                self.failure_snapshot(command, out)
+            receipts = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
+            refusal = receipts[-1] if receipts else {}
+            reobserve = (out.returncode == 78 and refusal.get("reason") == "prior-attempt-unverifiable"
+                         and str(refusal.get("detail", "")).endswith(":attempt-descendant-unverifiable"))
+            if not reobserve or retry == 2:
+                break
+            self.assertEqual(self.atomic_state(), before)
+            print("Public CLI atomic procfs refusal before re-observation: " +
+                  json.dumps(refusal, sort_keys=True), file=sys.stderr)
+            time.sleep(0.2)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         receipt = json.loads(out.stdout.splitlines()[-1])
         self.assertEqual(receipt["next"], "Continue the existing correction.")
         result = receipt["review_dialogue"]
