@@ -240,10 +240,10 @@ def _replace_pass_graph(read_context, signature, graph):
         read_context.lineage_graph(signature, lambda: graph)
 
 
-def _build_lineage_graph(read_context=None) -> LineageGraph:
+def _build_lineage_graph(read_context=None, *, prefer_compact=False) -> LineageGraph:
     directory = _st().state_root() / "sessions"
     try:
-        if getattr(read_context, "compact_lineage", False):
+        if prefer_compact or getattr(read_context, "compact_lineage", False):
             compact = _build_compact_lineage_graph(directory, read_context)
             if compact is not None:
                 return compact
@@ -427,7 +427,7 @@ def publish_lineage_rows(dispatch_root=None, *, expected_root_identity=None) -> 
             "rows": sum(len(entry["rows"]) for entry in payload["ledgers"].values())}
 
 
-def _pass_lineage_graph(read_context=None) -> LineageGraph:
+def _pass_lineage_graph(read_context=None, *, compact_if_unobserved=False) -> LineageGraph:
     """Resolve read-only records from this pass; effects observe without it.
 
     Detect writer changes during a pass, but do not reopen every ledger for
@@ -436,6 +436,8 @@ def _pass_lineage_graph(read_context=None) -> LineageGraph:
     """
     if read_context is None:
         return lineage_graph()
+    if compact_if_unobserved and read_context.needs_pinned_lineage_graph():
+        return _build_lineage_graph(read_context, prefer_compact=True)
     try:
         signature = read_context.lineage_signature(
             lambda: _lineage_signature(_st().state_root() / "sessions"))

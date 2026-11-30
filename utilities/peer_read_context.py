@@ -168,6 +168,11 @@ class PeerReadContext:
             self._lineage_pin = observe()
         return self._lineage_pin
 
+    def needs_pinned_lineage_graph(self):
+        """Whether the active pinned pass still needs its first graph."""
+        return self._lineage_pin is not None and (
+            self._lineage_pin is _UNOBSERVED or self._lineage_hot is None)
+
     @contextmanager
     def pinned_lineage(self):
         """Resolve one loop of recipients against a single lineage observation.

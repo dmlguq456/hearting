@@ -354,10 +354,11 @@ def _predecessors(harness, sid, *, read_context=None):
     try:
         import dispatch_seat_handover as handover
         from peer_read_context import PeerReadContext
-        # The runner-published compact rows stand in for unchanged ledgers; a
-        # missing or unusable file falls back to the full read.
+        # The panel can reuse the graph its questions already read. If it has
+        # none, seed the same pass from the runner's compact rows when usable.
         context = read_context or PeerReadContext(compact_lineage=True)
-        graph = (handover._pass_lineage_graph(context) if read_context is not None
+        graph = (handover._pass_lineage_graph(context, compact_if_unobserved=True)
+                 if read_context is not None
                  else handover.lineage_graph(read_context=context))
         reverse = {}
         for edge_harness, origin, target in graph.edges:

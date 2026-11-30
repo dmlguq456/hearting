@@ -34,6 +34,7 @@ sys.modules["session_shell_idle_1117"] = shell
 spec.loader.exec_module(shell)
 
 import dispatch_seat_handover as handover  # noqa: E402
+import human_wait_state as waits  # noqa: E402
 import peer_request  # noqa: E402
 import session_tidy  # noqa: E402
 from fleet.collectors import steward  # noqa: E402
@@ -225,6 +226,27 @@ class CompactPredecessors(Isolated):
     def predecessors(self, harness, sid):
         return sorted(peer_request._predecessors(harness, sid))
 
+    def test_an_empty_panel_observes_published_lineage_once_without_reading_ledgers(self):
+        self.lineage_fixture()
+        published = handover.publish_lineage_rows(self.dispatch_root)
+        self.assertEqual(published["ledgers"], 13)
+
+        with mock.patch.object(waits, "_request_producer"), \
+             mock.patch.object(session_tidy, "prompt_display", return_value={"received": []}), \
+             mock.patch.object(handover, "_build_compact_lineage_graph",
+                               wraps=handover._build_compact_lineage_graph) as compact, \
+             mock.patch.object(handover, "_readable_lineage_signature",
+                               wraps=handover._readable_lineage_signature) as full_read, \
+             mock.patch.object(handover, "_observed_ledger_bytes",
+                               wraps=handover._observed_ledger_bytes) as ledger_read:
+            panel = shell.panel_projection("claude", "claude-c")
+
+        self.assertEqual(panel["questions"], [])
+        self.assertEqual(panel["panel"]["requests"], [])
+        compact.assert_called_once()
+        full_read.assert_not_called()
+        ledger_read.assert_not_called()
+
     def test_predecessors_use_published_rows_and_match_the_full_read(self):
         self.lineage_fixture()
         handover.lineage_graph()  # warm: the comparison below is of results, not of cost
@@ -248,6 +270,12 @@ class CompactPredecessors(Isolated):
     def test_without_published_rows_the_full_read_gives_the_same_list(self):
         self.lineage_fixture()
         self.assertEqual(self.predecessors("claude", "claude-c"), ["claude-a", "claude-b"])
+        context = PeerReadContext()
+        with context.pinned_lineage(), mock.patch.object(handover, "_readable_lineage_signature",
+                wraps=handover._readable_lineage_signature) as full_read:
+            predecessors = peer_request._predecessors("claude", "claude-c", read_context=context)
+        self.assertEqual(sorted(predecessors), ["claude-a", "claude-b"])
+        full_read.assert_called_once_with(self.sessions)
 
     def test_a_ledger_changed_after_publishing_is_read_fresh(self):
         self.lineage_fixture()
@@ -256,6 +284,13 @@ class CompactPredecessors(Isolated):
                                    "source": "tidy-clear", "from": "claude-c"})
         self.assertEqual(self.predecessors("claude", "claude-d"), ["claude-a", "claude-b", "claude-c"])
         self.assertEqual(self.predecessors("claude", "claude-c"), [])
+        context = PeerReadContext()
+        with context.pinned_lineage(), mock.patch.object(handover, "_observed_ledger_bytes",
+                wraps=handover._observed_ledger_bytes) as ledger_read:
+            predecessors = peer_request._predecessors("claude", "claude-d", read_context=context)
+        self.assertEqual(sorted(predecessors), ["claude-a", "claude-b", "claude-c"])
+        ledger_read.assert_called_once()
+        self.assertEqual(ledger_read.call_args.args[0], self.sessions / "seat-chain.jsonl")
 
     def test_follow_passes_the_context_only_when_given(self):
         self.lineage_fixture()
