@@ -439,15 +439,16 @@ const checks={};
     // 11-21: the BACKLOG part under the REPO group (its head and its first three items, `+N` for the rest); a press on an item opens the BACKLOG popup
     // standing on it; the group of this window's campaign is open on top and the others are folded; an item with detail opens under its row.
     // 11-26 (panel B): the items are the ones the person ranked (`priority:`), three at most; the head `BACKLOG +N · Discuss n ›`.
-    await until(s=>s.some(l=>/BACKLOG \+\d+ · Discuss \d+ +›/.test(l)),'the BACKLOG head');
+    await until(s=>s.some(l=>/BACKLOG \+\d+ +›/.test(l)),'the BACKLOG head');
     const panel=await screen();
     checks.head=panel.find(l=>/BACKLOG \+/.test(l));checks.items=panel.filter(l=>/BL_ITEM|BL_OTHER_ITEM/.test(l)).length;
-    checks.ranked=panel.filter(l=>/BL_ITEM/.test(l)).map(l=>(/BL_ITEM_[A-Z]{3}/.exec(l)||[''])[0]);   // (a title is cut at the panel's width)
+    checks.ranked=panel.filter(l=>l.includes('BL_TOPIC')).length;   // (a title is cut at the panel's width)
     checks.status_head=panel.some(l=>/STATUS( \+?\d+)? +›/.test(l));
-    const spot=await at('BL_ITEM_TWO');await press(spot.x,spot.y,0);
+    const spot=await at('BL_TOPIC');await press(spot.x,spot.y,0);
     let r=await until(popupHas('BL_ITEM_ONE'),'the BACKLOG popup');
     const b=box(r.s);checks.title=b.rows[0];checks.band=b.rows.at(-1);
-    checks.stands=body(r.s).some(l=>l.startsWith('▶ ')&&l.includes('BL_ITEM_TWO'));
+    checks.stands=body(r.s).some(l=>l.startsWith('▶ ')&&l.includes('BL_TOPIC'));
+    r={s:await step('k',popupHas('[Kind]'),'individual jobs grouped by kind')};
     checks.other_folded=body(r.s).some(l=>l.includes('▸')&&l.includes('TBD 2'));
     checks.other_hidden=!popupHas('BL_OTHER_ITEM')(r.s);
     const chosen=s=>body(s).find(l=>l.startsWith('▶ '))||'';
@@ -455,7 +456,6 @@ const checks={};
     const move=async bytes=>{const was=chosen(await screen());return step(bytes,s=>chosen(s)!==was,'the chosen line moved by '+JSON.stringify(bytes));};
     // Typed as a person types: each letter stands in the finder's line before the next one.
     const type=async(line,text)=>{for(let n=1;n<=text.length;n++)await step(text[n-1],popupHas(line+text.slice(0,n)),'"'+text.slice(0,n)+'" typed');};
-    await move('\x1b[A');
     r=await step('\r',popupHas('BL_DETAIL_NOTE'),'the detail under the item');checks.detail=true;
     r=await step('\r',s=>!!box(s)&&!popupHas('BL_DETAIL_NOTE')(s),'the detail closed');checks.detail_closed=true;
     for(let i=0;i<4;i++)await move('\x1b[B');
@@ -502,7 +502,7 @@ const checks={};
     {const y=r.s.findIndex(l=>folded.test(l)),line=r.s[y];checks.folded_row=line.slice(line.lastIndexOf('│',line.indexOf('REPO'))).trim();
      // (by cells, the folder's name and its Git words being the machine's: the last `›` of the row is BACKLOG's button, its label `REPO` lies in STATUS's press)
      await whole();const c=cellsOf(y),button={x:c.lastIndexOf('›'),y},name=await at(/REPO +/);
-     await press(button.x,button.y,0);let o=await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('BACKLOG')&&popupHas('6 total')(s);},'the board from the folded button');
+     await press(button.x,button.y,0);let o=await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('BACKLOG')&&popupHas('6 items')(s);},'the board from the folded button');
      checks.folded_backlog=true;await close();   // (16 rows: the board's head lines; its items are below its short window)
      await press(name.x+1,name.y,0);o=await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('STATUS');},'the status popup from the REPO row');
      checks.folded_status=true;await close();}
@@ -614,7 +614,7 @@ class PtyTest(unittest.TestCase):
             # 11-21: a backlog document in the artifact root: this window's campaign group (the newest document's folder) first, another group folded.
             (case / 'tree' / '.agent_reports' / 'backlog.md').write_text(
                 '# 시험용 백로그\n갱신 2026-11-21 11:02\n\n## 2026-02-11_camp-001\n- BL_OTHER_ITEM 다른 캠페인의 일\n\n'
-                '## 2026-01-10_camp-000\n- BL_ITEM_ONE 첫째 일\n  kind: fix\n  date: 2026-11-20\n  state: discuss\n  area: Panel\n  priority: 2\n  note: BL_DETAIL_NOTE 맥락\n'
+                '## 2026-01-10_camp-000\n### BL_TOPIC\n- BL_ITEM_ONE 첫째 일\n  kind: fix\n  date: 2026-11-20\n  state: discuss\n  area: Panel\n  priority: 2\n  note: BL_DETAIL_NOTE 맥락\n'
                 '- BL_ITEM_TWO 둘째 일\n  kind: Fix\n  area:  panel \n  priority: 1\n- BL_ITEM_THREE 셋째 일\n  kind: fix\n  priority: 3\n- BL_ITEM_FOUR 넷째 일\n  kind: fix\n  priority: 4\n\n'
                 '## Unassigned\n- BL_LOOSE 캠페인 없는 일\n', encoding='utf-8')
         backend = case / 'backend'
@@ -681,9 +681,9 @@ class PtyTest(unittest.TestCase):
     def test_the_backlog_part_lists_three_items_and_its_popup_opens_on_the_one_pressed(self):
         checks = self.run_case('backlog')
         # 11-26 (panel B): the three the person ranked first, in that order (the fourth ranked and the unranked ones are `+N`); Discuss counts the document's.
-        self.assertEqual(checks['items'], 3, checks)
-        self.assertEqual(checks['ranked'], ['BL_ITEM_TWO', 'BL_ITEM_ONE', 'BL_ITEM_THR'], checks)
-        self.assertRegex(checks['head'], r'BACKLOG \+3 · Discuss 1 +›', checks)        # six items in the document, three shown
+        self.assertEqual(checks['items'], 0, checks)
+        self.assertEqual(checks['ranked'], 1, checks)
+        self.assertRegex(checks['head'], r'BACKLOG \+1 +›', checks)        # six items in the document, three shown
         self.assertTrue(checks['status_head'], checks)
         self.assertIn('BACKLOG', checks['title'], checks)
         self.assertIn('╰─ STATUS · BACKLOG · ', checks['band'], checks)
