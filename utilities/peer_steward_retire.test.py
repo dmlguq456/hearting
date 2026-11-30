@@ -5289,6 +5289,17 @@ class ObservedStartTest(_TmpRootMixin, unittest.TestCase):
                     entry = marker["targets"]["observed-sid"]
                     self.assertEqual((entry["harness"], entry["pane"], entry["source"]), (kind, "w1:pM", "start"))
 
+    def test_agent_not_ready_settles_like_a_late_start_on_all_harnesses(self):
+        for kind in ("claude", "codex", "opencode"):
+            with self.subTest(kind=kind):
+                world = self.world(kind, error="agent_not_ready")
+                rc, line = self.invoke(kind, world)
+                self.assertEqual(rc, 0)
+                self.assertIn("started=true", line)
+                self.assertIn("start_verify=observed-pane", line)
+                self.assertNotIn("pane_cleanup=", line)
+                self.assertEqual(sum(a[:3] == ["herdr", "agent", "start"] for a in world.calls), 1)
+
     def test_a_refused_start_names_why_the_observed_agent_was_not_adopted(self):
         for cwd, miss in (("", "cwd-empty"), ("/elsewhere", "cwd-mismatch")):
             with self.subTest(cwd=cwd):
@@ -9084,6 +9095,39 @@ class ReceiverStateRetentionCycleTest(_TmpRootMixin, unittest.TestCase):
             self.assertIsNotNone(self._duty(ref))
             self.assertIn(f"next: nothing to resend - the runtime delivers ref={ref} to claude:sid-child",
                           err.getvalue())
+
+    def test_the_carrier_note_promises_only_what_the_runner_does_for_the_row(self):
+        """Exact receiver: nothing to resend. Name only: kept and retried. Else: not delivered."""
+        pm = peer_steward.peer_message
+        exact = {"harness": "claude", "session_id": "sid-child", "name": None}
+        named = {"harness": None, "session_id": None, "name": "worker-a"}
+        window = {"harness": "codex", "session_id": None, "pane_id": "w1:p2", "name": None}
+        cases = (
+            ({"to": exact}, "bound", "nothing to resend"),
+            ({"to": named}, "retrying", "receiving session not confirmed yet"),
+            ({"to": named, "receipt": "target-identity-changed"}, "unresolved", "not delivered"),
+            ({"to": named, "receipt": "target-name-ambiguous"}, "unresolved", "not delivered"),
+            ({"to": window}, "unresolved", "not delivered"),
+        )
+        for row, state, said in cases:
+            with self.subTest(state=state, said=said, receipt=row.get("receipt")), \
+                    mock.patch.object(peer_steward.peer_obligations.ObligationStore, "get",
+                                      return_value={"state": "pending"}), \
+                    mock.patch.object(pm, "_read_pending", return_value=row):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    peer_steward._prompt_carrier_note("ref-1", "worker-a", "queued")
+                self.assertIn(said, err.getvalue())
+                self.assertEqual(peer_steward._peer_recipient_state(row), state)
+                if state != "bound":
+                    self.assertNotIn("nothing to resend", err.getvalue())
+                    self.assertNotIn("you are told", err.getvalue())
+                entry = {"ref": "ref-1", "to": {"harness": row["to"]["harness"], "session_id": None,
+                                                "name": "worker-a"},
+                         "state": "pending", "receipt": row.get("receipt"), "age_s": 3, "steer": False,
+                         "confirming": state == "retrying"}
+                self.assertEqual("recipient=confirming" in peer_steward._peer_status_line(entry),
+                                 state == "retrying")
 
     # --- 5.5 provably unstarted write --------------------------------------------
     def test_unstarted_popen_returns_the_row_to_pending_and_retries_once(self):
