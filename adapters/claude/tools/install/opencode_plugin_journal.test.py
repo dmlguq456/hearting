@@ -1,0 +1,1 @@
+../../../../tools/install/opencode_plugin_journal.test.py
