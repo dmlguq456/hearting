@@ -471,15 +471,25 @@ def draw_chrome(grid: CellGrid, vm, state, beat=1):
         x = 1
         limit = width - 12
         annotations = []
+        # A harness error (Codex login refused) holds its short form's room before other rows.
+        reserved = sum(cell_width(str(item.get("short", ""))) + 3 for item in usage if item.get("status"))
         for item in usage:
             fragment, annotation = usage_fragment(item)
-            if fragment is None:
-                if item.get("key") == "hb_claude" or item.get("harness") == "claude" or annotation \
-                        or item.get("status"):
-                    status = _clip(str(item.get("text", "")), limit - x)
-                    x = grid.put(x, 1, status, item.get("key", "dim"), limit=limit) + 3
+            if item.get("status"):
+                reserved -= cell_width(str(item.get("short", ""))) + 3
+                text = str(item.get("text", ""))
+                if cell_width(text) > limit - reserved - x:
+                    text = str(item.get("short") or text)
+                x = grid.put(x, 1, _clip(text, limit - reserved - x), item.get("key", "dim"), limit=limit) + 3
                 continue
-            if x + sum(cell_width(text) for text, _key in fragment) >= limit:
+            room = limit - reserved
+            if fragment is None:
+                if item.get("key") == "hb_claude" or item.get("harness") == "claude" or annotation:
+                    if room - x > 1:
+                        x = grid.put(x, 1, _clip(str(item.get("text", "")), room - x),
+                                     item.get("key", "dim"), limit=room) + 3
+                continue
+            if x + sum(cell_width(text) for text, _key in fragment) >= room:
                 continue
             for text, key in fragment:
                 x = grid.put(x, 1, text, key, limit=limit)

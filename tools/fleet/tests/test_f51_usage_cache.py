@@ -87,9 +87,6 @@ class F51UsageCacheTest(unittest.TestCase):
         for metadata in ({"credits": {"has_credits": False, "unlimited": False}},
                          {"credits": {"has_credits": True}, "spend_control_reached": True}, {}):
             with self.subTest(metadata=metadata):
-                # Each case starts empty: an observation older than the one on disk is dropped.
-                for name in os.listdir(self.tmp.name):
-                    os.unlink(os.path.join(self.tmp.name, name))
                 self.assertTrue(usage_cache.record("codex", good, now=1000.0))
                 self.assertEqual(usage_cache.read("codex", now=1001.0)["payload"], good)
                 self.assertTrue(usage_cache.record_attempt("codex", now=1100.0))

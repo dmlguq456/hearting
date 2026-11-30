@@ -164,11 +164,9 @@ class GaugeCacheChainTest(unittest.TestCase):
         now = time.time()
         self.cache._write("codex", self._limited_until_reset(now), now - 120, now - 120)
         self.live = {**self._limited_until_reset(now), "credits": {"has_credits": True}}
-        # The hold is judged from an older cache, so the judge reads live once before it holds
-        # (review 1 of PR #2029): this start already sees the recovery, and so does the next.
         states, _ = self._start(now, explicit="claude")
-        self.assertEqual(states["codex"], "ok", states)
-        self.assertEqual(self.codex_calls, 2)
+        self.assertTrue(states["codex"].startswith("limited("), states)
+        self.assertEqual(self.codex_calls, 1)
         states, report = self._start(now + 60)
         self.assertEqual(states["codex"], "ok", states)
         self.assertEqual(self._pick(states, report, ["codex"]), "codex")

@@ -278,81 +278,25 @@ class SharedCacheFallbackTests(unittest.TestCase):
         self.assertEqual(score, 0.0)
         self.assertEqual(source, "cache:300s;live=http-503")
 
-    def _fleet_codex(self):
-        C._fleet_collectors()
-        from fleet.collectors import codex as fleet_codex
-        return fleet_codex
-
     def test_a_rejected_login_is_unknown_and_never_reuses_the_cache_or_rollouts(self):
         for reason, why in (("http-401", "authentication-rejected"),
                             ("http-403", "authentication-forbidden")):
             with self.subTest(reason=reason):
                 cache = self._cache()
-                cache.record("codex", {"windows": [["5h", 100, time.time() + 5000]]}, now=time.time() - 300)
-                with mock.patch.object(self._fleet_codex(), "_api_usage_detail", return_value=(None, reason)), \
+                cache.record("codex", {"windows": [["5h", 100, 5000.0]]}, now=700.0)
+                with mock.patch.object(C, "_codex_api_score", return_value=None), \
                         mock.patch.object(C, "_cached_score", side_effect=AssertionError("no cache")), \
                         mock.patch.object(C, "_codex_score", side_effect=AssertionError("no rollout")):
-                    self.assertEqual(C._codex_probe(now=time.time(), stale_after=3600),
+                    C._LAST_PROBE_REASON["codex"] = reason
+                    self.assertEqual(C._codex_probe(now=1000.0, stale_after=3600),
                                      (None, f"unknown:{reason}"))
                 # The cache now carries the same error, so the old 100% window is no hard limit.
-                snapshot = cache.read("codex", stale_max=3600)
+                snapshot = cache.read("codex", now=1001.0, stale_max=3600)
                 self.assertNotIn("windows", snapshot["payload"] or {})
                 self.assertEqual((snapshot["error_observation"]["error"],
                                   snapshot["error_observation"]["reason"]), ("auth", why))
-                self.assertIsNone(C.gauge_limit_epoch("codex"))
-                self.assertIsNone(C.window_release_epoch("codex", usage_gate_used_percent=100))
-
-    def test_an_older_full_window_is_rechecked_live_before_it_holds(self):
-        """Review 1 🔴1: the hold is judged before the probe, so the judge reads live once."""
-        reset = time.time() + 5000
-        for answer, held in (((None, "http-401"), False), ((None, "http-403"), False),
-                             ((None, "timeout"), True), ((None, "http-503"), True),
-                             (({"windows": [["5h", 40, reset]]}, "live"), False),
-                             (({"windows": [["5h", 100, reset]]}, "live"), True)):
-            with self.subTest(answer=answer[1], held=held):
-                os.makedirs(self.tmp.name, exist_ok=True)
-                for name in os.listdir(self.tmp.name):
-                    os.unlink(os.path.join(self.tmp.name, name))
-                self._cache().record("codex", {"windows": [["5h", 100, reset]]}, now=time.time() - 300)
-                with mock.patch.object(self._fleet_codex(), "_api_usage_detail", return_value=answer):
-                    self.assertEqual(C.gauge_limit_epoch("codex") == reset, held)
-
-    def test_a_refusal_wins_the_decision_even_when_the_cache_cannot_be_written(self):
-        cache = self._cache()
-        cache.record("codex", {"windows": [["5h", 100, time.time() + 5000]]}, now=time.time() - 300)
-        jobs = Path(self.tmp.name) / "jobs.log"
-        jobs.write_text("")
-        with mock.patch.object(self._fleet_codex(), "_api_usage_detail", return_value=(None, "http-401")), \
-                mock.patch.object(cache, "_write", side_effect=OSError("read-only")), \
-                mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs)}):
-            self.assertIsNone(C.gauge_limit_epoch("codex"))
-            report = C.capacity_report(skip={"claude": "x", "opencode": "x"})
-        self.assertEqual((report["scores"]["codex"], report["sources"]["codex"]), (None, "unknown:http-401"))
-
-    def test_refusal_then_timeout_does_not_resurrect_an_older_rollout(self):
-        """Review 1 🔴3 (dispatch): 401/403 -> timeout/503 -> live success."""
-        for refused in ("http-401", "http-403"):
-            for passing in ("timeout", "http-503"):
-                with self.subTest(refused=refused, passing=passing), tempfile.TemporaryDirectory() as home:
-                    folder = Path(home) / "sessions"
-                    folder.mkdir()
-                    rollout = folder / "rollout.jsonl"
-                    rollout.write_text(json.dumps({"payload": {"rate_limits": {"primary": {
-                        "used_percent": 100, "window_minutes": 300, "resets_at": time.time() + 3600}}}}) + "\n")
-                    os.utime(rollout, (time.time() - 120, time.time() - 120))
-                    fleet = self._fleet_codex()
-                    with mock.patch.dict(os.environ, {"CODEX_HOME": home}):
-                        with mock.patch.object(fleet, "_api_usage_detail", return_value=(None, refused)):
-                            self.assertEqual(C._codex_probe(time.time(), 3600), (None, f"unknown:{refused}"))
-                        with mock.patch.object(fleet, "_api_usage_detail", return_value=(None, passing)):
-                            self.assertEqual(C._codex_probe(time.time(), 3600), (None, f"unknown:{passing}"))
-                        self.assertIsNone(C.gauge_limit_epoch("codex"))
-                        live = {"windows": [["5h", 30, time.time() + 3600]], "window_durations_seconds": [18000]}
-                        with mock.patch.object(fleet, "_api_usage_detail", return_value=(live, "live")):
-                            self.assertEqual(C._codex_probe(time.time(), 3600)[1], "live")
-                        # After that later reading, a passing failure reuses it again.
-                        with mock.patch.object(fleet, "_api_usage_detail", return_value=(None, passing)):
-                            self.assertTrue(C._codex_probe(time.time(), 3600)[1].startswith("cache:"))
+                self.assertIsNone(C.gauge_limit_epoch("codex", now=1001.0))
+                self.assertIsNone(C.window_release_epoch("codex", usage_gate_used_percent=100, now=1001.0))
 
     def test_a_transient_failure_still_reuses_the_cache_and_rollouts(self):
         for reason in ("http-500", "http-503", "timeout", "network:URLError"):

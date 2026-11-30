@@ -15,7 +15,7 @@ import time
 
 from .view_model import ExplorerViewModel
 from ..config import ui_text
-from ..display import codex_credits, codex_login_rejected
+from ..display import codex_credits, codex_login_code, codex_login_rejected
 from ..model import current_attempt_rank
 from ..palette import ROUTE_FIELDS
 from .. import route_visibility
@@ -2785,7 +2785,8 @@ def _usage_records(snapshot, session_rows, now):
         seen = snap.get("error_observation") if isinstance(snap, Mapping) else None
         if harness == "codex" and isinstance(seen, Mapping) and seen.get("error") == "auth":
             # The account refused the login: say why, ahead of any session's older windows.
-            refused = codex_login_rejected(seen.get("reason"), 0)
+            code = codex_login_code(seen.get("reason")) or "login rejected"
+            refused = (codex_login_rejected(seen.get("reason"), 0), "codex %s · run Codex" % code)
             best.pop(harness, None)
             continue
         payload = snap.get("payload") if isinstance(snap, Mapping) else None
@@ -2799,7 +2800,7 @@ def _usage_records(snapshot, session_rows, now):
     for harness in HARNESSES:
         if harness not in best:
             if harness == "codex" and refused:
-                usage.append({"text": "codex " + refused, "key": "hb_codex",
+                usage.append({"text": "codex " + refused[0], "short": refused[1], "key": "hb_codex",
                               "windows": [None, None, None], "status": True})
             if harness == "claude" and claude_present:
                 usage.append(_claude_usage_unavailable(claude_snapshot, now,
