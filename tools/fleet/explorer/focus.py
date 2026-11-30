@@ -1231,6 +1231,8 @@ def read_model_config(refresh=True):
     import importlib.util
     model_config = utility("model_config")
     profile_map, choices, main_only, context, profile_target = {}, {}, {}, {}, {}
+    opencode_off = set()
+    profile_resolver = utility("model_profile")
     for adapter in ("claude", "codex", "opencode"):
         try:
             values, _receipt = model_config.resolve_config(adapter)
@@ -1239,13 +1241,15 @@ def read_model_config(refresh=True):
         profile_map[adapter] = {profile: _profile_cell(values, profile) for profile in _PROFILES}
         profile_target[adapter] = {profile: _profile_target(values, profile) for profile in _PROFILES}
         if adapter == "opencode":
-            try:
-                # Use the selected runtime config's normal resolver: an omitted
-                # TOP uses the installed collapse, without rewriting the file.
-                top = utility("model_profile").resolve_profile_values(adapter, values, "top")
-                profile_map[adapter]["top"] = [top["model"], top["budget"]]
-            except Exception:
-                pass
+            for profile in _PROFILES:
+                try:
+                    active = profile_resolver.resolve_profile_values(adapter, values, profile)
+                except profile_resolver.ProfileNotSet:
+                    opencode_off.add(profile)
+                except profile_resolver.ModelProfileError:
+                    continue
+                else:
+                    profile_map[adapter][profile] = [active["model"], active["budget"]]
         picked = []
         for cell in profile_map[adapter].values():
             if cell and cell[0] not in picked:
@@ -1288,6 +1292,9 @@ def read_model_config(refresh=True):
         policy, ignored, _warnings = module.load_with_ignored(module.default_config_path(),
                                                              module.default_topology_path())
         for profile, bands in (policy.get("profiles") or {}).items():
+            if profile in opencode_off:
+                bands = {**bands, **{band: [h for h in bands.get(band, ()) if h != "opencode"]
+                                    for band in ("primary", "relief", "last_resort")}}
             note = ""
             if bands.get("relief"):
                 note = "relief " + " ".join(bands["relief"]) + f" below {bands.get('promote_relief_below')}%"
@@ -1321,7 +1328,9 @@ def read_model_config(refresh=True):
                 shown[model] = render._clean_model(render._dispatch_display_model(model)) or model
     except Exception:
         shown = {}
-    config = {"profiles": [p for p in _PROFILES if any(m.get(p) for m in profile_map.values())],
+    clearable = profile_resolver.OPENCODE_CLEARABLE_PROFILES if "opencode" in profile_map else ()
+    config = {"profiles": [p for p in _PROFILES if p in clearable or any(m.get(p) for m in profile_map.values())],
+              "opencode_clearable_profiles": clearable,
               "profile_map": profile_map, "model_choices": choices, "main_only": main_only,
               "efforts": list(_EFFORTS), "pools": pools, "effort_keys": dict(_EFFORT_KEYS), "shown": shown,
               "context": context, "context_source": dict(_CONTEXT_SOURCE), "catalog_sources": catalog_sources,

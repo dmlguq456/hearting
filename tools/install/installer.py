@@ -384,9 +384,10 @@ def cmd_model(args):
                     "error": str(exc), "lines": [f"model get: blocked: {exc}"]}
     try:
         variant_observation = None
-        if args.harness == "opencode" and args.target != model_settings.GENERAL_PURPOSE and not (
+        if (args.harness == "opencode" and args.target != model_settings.GENERAL_PURPOSE
+                and args.model != "off" and not (
                 model_settings._norm(args.target) == "context-window"
-                and "/" not in args.target):
+                and "/" not in args.target)):
             utilities = Path(__file__).resolve().parents[2] / "utilities"
             if str(utilities) not in sys.path:
                 sys.path.insert(0, str(utilities))
