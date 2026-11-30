@@ -2340,9 +2340,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         quiet_checkpoint = False
         seen = set(previous.get("event_keys", []))
         outbox = list(previous.get("outbox", []))
-        # A queued notice also blocks the rest it said with the six-hour attention (`also`).
-        known = {key for item in outbox if isinstance(item, dict) for key in (item.get("key"), item.get("also"))}
-        also = None
+        known = {item.get("key") for item in outbox if isinstance(item, dict)}
         if notify_events and final:
             event_specs.append(("final", f"final:{identity}"))
         if (notify_events and said["attention"]
@@ -2352,16 +2350,10 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             # carries its episode and size step; the others carry their epoch or episode).
             # It counts what the notice says (`said`): a hidden six-hour attention whose
             # episode moves does not make the same text a new notice.
-            def digest(items):
-                return hashlib.sha256(json.dumps([attention_identity(item, eta_episode)
-                    for item in items], sort_keys=True, separators=(",", ":"),
-                    ensure_ascii=False).encode()).hexdigest()[:16]
-            attention_digest = digest(said["attention"])
-            # The notice that says the six-hour attention once tells the rest its text carries
-            # (the first three): received, that rest without it is no new notice.
-            rest = [item for item in said["attention"] if item not in six_hour]
-            if rest and rest != said["attention"] and all(item in said["attention"][:3] for item in rest):
-                also = f"attention:{identity}:{digest(rest)}"
+            identities = [attention_identity(item, eta_episode)
+                          for item in said["attention"]]
+            attention_digest = hashlib.sha256(json.dumps(identities, sort_keys=True,
+                separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()[:16]
             # A new or changed attention is `attention:` whenever it appears; the same
             # attention again at a periodic checkpoint is `attention-checkpoint:`, which
             # waits for the recipient's next input instead of waking it (session_notice).
@@ -2395,8 +2387,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             outbox.append({"key": event_key, "kind": event_kind,
                            "recipients": _notice_targets(run),
                            "texts": notice_texts, "text": notice_texts[0],
-                           "quiet": _quiet_event(event_kind, observation, status),
-                           **({"also": also} if also and event_kind == "attention" else {})})
+                           "quiet": _quiet_event(event_kind, observation, status)})
             known.add(event_key)
         previous_observation = previous.get("observation") if isinstance(previous.get("observation"), dict) else {}
         previous_stagnation = previous_observation.get("stagnation") \
@@ -2560,8 +2551,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                             all_received = all_received and state == "acked"
                     delivery.append({"key": event["key"], "recipients": delivered_to})
                     if delivered_to and all_received:
-                        received_events.update(key for key in (event["key"], event.get("also"))
-                                               if isinstance(key, str))
+                        received_events.add(event["key"])
                 if attempted_delivery:
                     next_state["last_delivery_at"] = float(now)
                     _write_observation_state(state_path, next_state)

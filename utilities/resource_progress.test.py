@@ -1362,9 +1362,13 @@ class ExperimentObservationTest(unittest.TestCase):
                                                   waits=[(150 * 60, 160 * 60), (350 * 60, 380 * 60)]),
                          [7200, 160 * 60 + 7200, 380 * 60 + 7200])
         # One 130-minute step, then a stop with a one-minute wait every three hours: told at 6h01m,
-        # the end of the first two-hour grace, already past the 195-minute threshold.
+        # the end of the first two-hour grace, already past the 195-minute threshold.  The stall
+        # stands first at the read where the six-hour attention does, so the next read, which hides
+        # that attention, says the stall alone once more (an accepted limit: the notice key counts
+        # what the notice says, and no key is carried over from another).
         self.assertEqual(self._stall_notice_times(increases=[130 * 60], until=420 * 60, poll=60,
-            waits=[(minute * 60, minute * 60 + 60) for minute in range(240, 421, 180)]), [7200, 361 * 60])
+            waits=[(minute * 60, minute * 60 + 60) for minute in range(240, 421, 180)]),
+            [7200, 361 * 60, 362 * 60])
         # A state that told the first step at two hours is taken over by an observer that now knows a
         # plan (a longer threshold): the same stretch keeps its episode and is not told again.
         with tempfile.TemporaryDirectory() as tmp:
