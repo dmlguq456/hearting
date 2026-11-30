@@ -83,6 +83,25 @@ def by_name(plan: dict) -> dict[str, dict]:
 
 
 class SharedRendererTest(unittest.TestCase):
+    def test_general_purpose_uses_balanced_and_the_runtime_catalog_can_override_it(self):
+        for adapter in ADAPTERS:
+            with self.subTest(adapter), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                config = shipped_cfg(adapter)
+                self.assertEqual(dict(native_agents.parse_catalog(config))["general-purpose"], "balanced")
+                fresh = by_name(run_plan(adapter, home))
+                self.assertEqual(fresh["general-purpose"]["model"], fresh["balanced"]["model"])
+                write_user_conf(home, adapter, {
+                    "CFG_NATIVE_AGENT_CATALOG": config["CFG_NATIVE_AGENT_CATALOG"].replace(
+                        "general-purpose:balanced ", "general-purpose:balanced-deep ",
+                    ),
+                })
+                plan = run_plan(adapter, home)
+                self.assertEqual(plan["config"]["source"], "user")
+                older = by_name(plan)["general-purpose"]
+                expected = model_profile.resolve_profile_values(adapter, config, "balanced-deep")
+                self.assertEqual(older["model"], expected["model"])
+
     def test_shipped_render_matches_committed_files_and_parse_is_stable(self):
         for adapter in ADAPTERS:
             with self.subTest(adapter):
@@ -212,6 +231,8 @@ class SharedRendererTest(unittest.TestCase):
                 home = Path(tmp)
                 edits = {key: "fixture-user-deep" for key in DEEP_KEYS[adapter]}
                 edits.update({key: "fixture-user-light" for key in LIGHT_KEYS[adapter]})
+                if adapter == "claude":
+                    edits["CFG_MODEL_PROFILE_LIGHT"] = "model/fixture-user-light:medium"
                 write_user_conf(home, adapter, edits)
                 plan = run_plan(adapter, home)
                 self.assertEqual(plan["config"]["source"], "user")

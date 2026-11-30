@@ -40,6 +40,7 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"utilities"))
 from hearting_gates import note_same_work_drift
+from dispatch_allocation import with_light_history
 import artifact_locator as ARTIFACT_LOCATOR
 import harness_state_roots as HARNESS_STATE_ROOTS
 import git_index_lock
@@ -904,7 +905,7 @@ def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, f
             node["harness_policy"] = DEFAULTS.query_profile_policy(
                 cfg, node["model_profile"]
             )
-    allocation = DEFAULTS.query_allocation(cfg)
+    allocation = with_light_history(DEFAULTS.query_allocation(cfg))
     field_weights = DEFAULTS.query_field_weights(cfg, field, field_table)
     if field_weights:
         allocation["field_weights"] = field_weights
