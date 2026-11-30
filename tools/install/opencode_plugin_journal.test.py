@@ -71,6 +71,8 @@ class InterruptedPluginTest(unittest.TestCase):
                          "herdr-opencode/neighbor.js", "plugins/hearting-tui-identity/neighbor.ts"):
             self.assertFalse(activation._journal_dest_allowed("opencode", self.home / neighbor, "global"))
         if removable_source:
+            self.assertEqual(removable_source.resolve(), self.root / "source/adapters/opencode/plugins/herdr-agent-state.js")
+            # destructive-ok: reason=exercise recovery after the plugin source disappears; boundary=one plugin file in the reduced test TemporaryDirectory
             removable_source.unlink()
         activation._recover_transactions("opencode")
         self.assertFalse(dest.exists())
