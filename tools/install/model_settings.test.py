@@ -225,7 +225,7 @@ class ModelSettingsCliTest(unittest.TestCase):
         self.assertEqual(selected["model"], "vendor-custom-light")
 
     def test_role_alias_updates_shared_tier_only_and_cli_json(self):
-        adapter, home = "claude", self.root / "claude"
+        adapter, home = "claude", self.home / ".claude"
         before = model_config.parse_config(model_config.shipped_path(adapter))
         code, output = self.run_cli(adapter, "role/fast reviewer", "vendor-reviewer@high", "--json")
         self.assertEqual(code, 0, output)
@@ -233,13 +233,15 @@ class ModelSettingsCliTest(unittest.TestCase):
         self.assertEqual(result["target"]["kind"], "role")
         self.assertEqual(result["target"]["tier"], "LIGHT")
         self.assertTrue(result["target"]["shared"])
-        after = model_config.parse_config(self.user_path(adapter, self.home / ".claude"))
+        after = model_config.parse_config(self.user_path(adapter, home))
         self.assertEqual(after["CFG_TIER_LIGHT_MODEL"], "vendor-reviewer")
         self.assertEqual(after["CFG_TIER_LIGHT_EFFORT"], "high")
         self.assertEqual(after["CFG_TIER_DEEP_EFFORT"], before["CFG_TIER_DEEP_EFFORT"])
         self.assertEqual(after["CFG_ROLES_LIGHT"], before["CFG_ROLES_LIGHT"])
-        self.assertEqual(model_profile.resolve_runtime_profile(adapter, "light", runtime=self.home / ".claude", source_root=ROOT)[0]["model"],
-                         "vendor-reviewer")
+        balanced, _ = model_profile.resolve_runtime_profile(adapter, "balanced", runtime=home, source_root=ROOT)
+        light, _ = model_profile.resolve_runtime_profile(adapter, "light", runtime=home, source_root=ROOT)
+        self.assertEqual((balanced["model"], balanced["budget"]), ("vendor-reviewer", "high"))
+        self.assertEqual((light["model"], light["budget"]), ("haiku", "medium"))
 
     def test_explicit_top_opt_in_from_old_user_copies(self):
         import json
