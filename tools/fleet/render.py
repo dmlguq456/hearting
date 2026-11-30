@@ -2850,6 +2850,7 @@ _PROCESS_LAYOUT_META = {}
 _EXPLORER_ENABLED = False
 _EXPLORER_STATE = None
 _EXPLORER_FRAME = None
+_EXPLORER_HANDOFF_MAX_CELLS = 65536   # bound the display payload in the existing private descriptor
 _EXPLORER_NAV_ROWS = ()
 _EXPLORER_ALL_ROWS = ()      # every navigation row, folded or not: the s/x target map is built from these
 _EXPLORER_RESULT = None      # the accepted selected-scope result; never one read for another session
@@ -6259,11 +6260,17 @@ def viewer_state(live_order):
     from .explorer.state import serialize
     layout = dict(_RELOAD_LAYOUT) if isinstance(_RELOAD_LAYOUT, dict) else {}
     frame = _RELOAD_FRAME
+    explorer_cells = None
     if _EXPLORER_ENABLED:
         layout = {"schema_version": 3}
         frame = None
+        shown = _EXPLORER_FRAME
+        if (shown is not None and (shown.hits or shown.status == "install-handoff")
+                and shown.rows * shown.cols <= _EXPLORER_HANDOFF_MAX_CELLS):
+            explorer_cells = shown.cells
     return {"offset": _OFFSET, "process_view": _PROCESS_VIEW, "show_all": _SHOW_ALL,
             "explorer_state": serialize(_EXPLORER_STATE),
+            "explorer_cells": explorer_cells,
             "layout": _LAYOUT,
             "terminal_modes": _SHELL_TTY_MODE,
             "folds": list(_ROUTE_FOLD.items()), "select_mode": _SELECT_MODE,
@@ -6275,13 +6282,37 @@ def viewer_state(live_order):
                       "sessions": live_order.sessions}}
 
 
+def _restore_explorer_cells(rows):
+    """Read the old viewer's display cells, without its hits or live bindings."""
+    from .explorer.frame import CellFrame
+
+    if not isinstance(rows, (list, tuple)) or not rows or not isinstance(rows[0], (list, tuple)):
+        return None
+    cols = len(rows[0])
+    if not cols or len(rows) * cols > _EXPLORER_HANDOFF_MAX_CELLS:
+        return None
+    cells = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) != cols:
+            return None
+        for cell in row:
+            if (not isinstance(cell, (list, tuple)) or len(cell) != 3
+                    or not isinstance(cell[0], str) or len(cell[0]) > 1
+                    or (cell[1] is not None and not isinstance(cell[1], str))
+                    or (cell[2] is not None and not isinstance(cell[2], int))):
+                return None
+        cells.append(tuple(tuple(cell) for cell in row))
+    return CellFrame(tuple(cells), (), cols, len(rows), status="install-handoff")
+
+
 def restore_viewer_state(value):
     global _OFFSET, _PROCESS_VIEW, _SHOW_ALL, _ROUTE_FOLD, _SELECT_MODE, _CURSOR_ID
     global _RESUME_ORDER, _RELOAD_FRAME, _SHELL_TTY_MODE, _RELOAD_LAYOUT
     global _RELOAD_FRAME_AT, _RELOAD_FRAME_COMPUTE_AT
     global _LAYOUT, _REPO_FOLD, _SELECTABLE, _FOLDABLE, _REPO_FOLDABLE
-    global _EXPLORER_STATE
+    global _EXPLORER_STATE, _EXPLORER_FRAME
     if _EXPLORER_ENABLED:
+        _EXPLORER_FRAME = _restore_explorer_cells(value.get("explorer_cells"))
         _EXPLORER_STATE = _explorer_state_for(value.get("explorer_state", value), 140)
     else:
         from .explorer.state import restore
@@ -6305,7 +6336,7 @@ def restore_viewer_state(value):
     layout_meta = value.get("frame_layout")
     _RELOAD_LAYOUT = dict(layout_meta) if isinstance(layout_meta, dict) else None
     if _EXPLORER_ENABLED:
-        _RELOAD_FRAME = None                    # only view state is persisted for the explorer
+        _RELOAD_FRAME = None                    # group/process frames use a separate layout
         _RELOAD_LAYOUT = {"schema_version": 3}
     _SELECTABLE = []
     _FOLDABLE = []
@@ -6351,6 +6382,13 @@ def _draw(stdscr, sessions, jobs, section, malformed, memory=None, live_order=No
         state = _explorer_state_for(_EXPLORER_STATE, w)
         _EXPLORER_STATE = state
         runtime = _explorer_runtime()
+        previous_frame = _EXPLORER_FRAME
+        handoff = (previous_frame if previous_frame is not None
+                   and previous_frame.status == "install-handoff"
+                   and (previous_frame.rows, previous_frame.cols) == (h, w) else None)
+        if loading and handoff is not None:
+            _draw_explorer_frame(stdscr, handoff, current, stale=True)
+            return
         # Generation zero has no live rows to compose. Paint a persisted VM (or
         # the loading frame) directly; later generations still compose first so
         # their readiness evidence is current before a publication decision.
@@ -6386,6 +6424,10 @@ def _draw(stdscr, sessions, jobs, section, malformed, memory=None, live_order=No
                 if runtime.all_new(readiness):
                     runtime.persist_complete_async(_EXPLORER_PUBLISHED_MODEL, readiness,
                                                    _EXPLORER_DETAIL_CONTINUATION)
+            elif handoff is not None:
+                _EXPLORER_MODEL = None
+                _draw_explorer_frame(stdscr, handoff, current, stale=True)
+                return
             elif _EXPLORER_PUBLISHED_MODEL is not None:
                 from .explorer.live import selected_detail, current_claude_usage, current_session_activity
                 base = _EXPLORER_PUBLISHED_MODEL

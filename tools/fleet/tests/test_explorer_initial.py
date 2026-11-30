@@ -202,6 +202,33 @@ class LoadingGate(unittest.TestCase):
         self.assertNotIn("불러오는 중", self.draw(loading=False))
         self.assertNotIn("불러오는 중", self.draw(loading=False, pending=True))
 
+    def test_release_handoff_replays_cells_without_live_hits_until_the_next_view(self):
+        import json
+
+        render = self.render
+        render.reset_scroll()
+        self.addCleanup(render.reset_scroll)
+        before = self.draw(loading=False)
+        self.assertNotIn("불러오는 중", before)
+        self.assertTrue(render._EXPLORER_FRAME.hits)
+        cells = render._EXPLORER_FRAME.cells
+        transfer = json.loads(json.dumps(render.viewer_state(render._LiveOrderState())))
+
+        # The replacement release has no compatible persisted model and its
+        # first collection still has incomplete required sources.
+        render.reset_scroll()
+        render._EXPLORER_MODEL = render._EXPLORER_PUBLISHED_MODEL = None
+        render.restore_viewer_state(transfer)
+        self.assertNotIn("불러오는 중", self.draw(loading=True))
+        self.assertEqual(render._EXPLORER_FRAME.cells, cells)
+        self.assertFalse(render._EXPLORER_FRAME.hits)
+        self.assertNotIn("불러오는 중", self.draw(loading=False, pending=True))
+        self.assertEqual(render._EXPLORER_FRAME.cells, cells)
+
+        self.draw(loading=False)
+        self.assertTrue(render._EXPLORER_FRAME.hits)
+        self.assertNotEqual(render._EXPLORER_FRAME.status, "install-handoff")
+
     def test_only_the_model_that_can_be_published_is_rendered(self):
         from tools.fleet.explorer import frame
 
