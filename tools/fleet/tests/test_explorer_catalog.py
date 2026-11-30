@@ -132,7 +132,8 @@ class ModelCatalogTests(unittest.TestCase):
                         "CFG_TIER_BALANCED_MODEL": "opencode-go/argon",
                         "CFG_TIER_BALANCED_VARIANT": "high"}, {}
 
-        with mock.patch.object(focus, "utility", return_value=ModelConfig):
+        profile = focus.utility("model_profile")
+        with mock.patch.object(focus, "utility", side_effect=lambda name: profile if name == "model_profile" else ModelConfig):
             config = focus.read_model_config()
         self.assertEqual(config["catalog_sources"]["opencode"]["variants"], catalog.variants)
         self.assertEqual(config["efforts"], ["low", "medium", "high", "xhigh", "max"])
@@ -352,7 +353,8 @@ class ModelCatalogTests(unittest.TestCase):
                 return {"CFG_MODEL_PROFILE_DEEP": "opus:xhigh", "CFG_TIER_OPUS_MODEL": "opus",
                         "CFG_MODEL_PROFILE_BALANCED": "sonnet:high", "CFG_TIER_SONNET_MODEL": "sonnet"}, {}
 
-        with mock.patch.object(focus, "utility", return_value=ModelConfig):
+        profile = focus.utility("model_profile")
+        with mock.patch.object(focus, "utility", side_effect=lambda name: profile if name == "model_profile" else ModelConfig):
             return focus.read_model_config()
 
     def test_current_claude_cache_feeds_models_choices_with_its_aliases(self):
