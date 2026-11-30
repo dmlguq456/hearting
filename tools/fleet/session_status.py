@@ -781,9 +781,10 @@ def backlog_total(parsed):
 
 
 def backlog_topics(parsed):
-    """``[(campaign name, topic name)]`` in the document's order: the topics holding at least one item, the same definition
-    ``utilities/backlog_items.counts()["topics"]`` counts by (the same name under another campaign is another topic)."""
-    return [(group["name"], name) for group in parsed["groups"] for name in group.get("topics") or []]
+    """Named topics with items, in first-seen order, shared by the panel badge and board.
+    Repeated headings in one campaign share a topic. The same name in different campaigns counts separately.
+    """
+    return list(dict.fromkeys((group["name"], name) for group in parsed["groups"] for name in group.get("topics") or []))
 
 
 def _updated_words(parsed, old, now):
@@ -832,8 +833,6 @@ def backlog_board(parsed, old=False, now=None, cut=False, limit=None):
     if any(group.get("topics") for group in parsed["groups"]):
         topics, index = [], {}
         for campaign, name in backlog_topics(parsed):
-            if (campaign, name) in index:
-                continue
             if campaign not in at:
                 at[campaign] = len(campaigns)
                 campaigns.append(campaign)
@@ -1062,6 +1061,9 @@ def panel_lists(cwd, view, have=None, now=None):
                 parsed = parse_backlog(lines, detail=False)
                 items, total = panel_backlog_items(parsed, own)
                 counts = backlog_counts(parsed)
+                topics = backlog_topics(parsed)
+                if topics:
+                    counts["topics"] = len(topics)
             out["backlog"] = {"sign": sign, "has_doc": has, "items": items, "total": total, "more": more is True, "counts": counts}
         return out
     except Exception:  # noqa: BLE001 -- the panel draws on without its lists

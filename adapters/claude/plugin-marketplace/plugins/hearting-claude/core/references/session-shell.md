@@ -451,7 +451,8 @@ stand, the two buttons where they do not), then PEERS, then the **STATUS part** 
 띄우고"), each a section head one cell in, no rule, the word in the title role, `›` at the row's right end, a press opening that popup:
 - **STATUS** is its head alone at every size: ` STATUS 5                  ›`, the number the whole count the board shows (what is in progress,
   `session_status.panel_items`'s `total`; none for zero). No item row and no press on an item.
-- **BACKLOG** is its head and the items the person ranked: ` BACKLOG +136 · Discuss 2  ›` (the word bold; `+N` the items of the document not shown,
+- **BACKLOG** shows the number of named topics when the document has them, e.g. `BACKLOG 40 topics`. The expanded head and both folded buttons use the same count, including the topics of visible ranked items. A partial read adds a trailing `+` to the number. The board inside shows both topic and item counts.
+  For a document without topics, BACKLOG is its head and the items the person ranked: ` BACKLOG +136 · Discuss 2  ›` (the word bold; `+N` the items of the document not shown,
   in the MESSAGES head's color, a `+` after it where the file is longer than is read, nothing for zero; `Discuss n` the document's count of items in
   Discuss; short of cells ` · ` becomes ` `, then Discuss goes, then `+N`). The items are chosen by the backend (`session_status.panel_backlog_items`,
   read by the one rule of core/ARTIFACT_META.md `backlog.md`, `utilities/backlog_items.py`): only the items with a `priority:` line (a positive
@@ -474,13 +475,13 @@ as the rule above the last row always did); what is left stands empty above MESS
 route box, PEERS, MODEL, TITLE, MEM, RESOURCES, USAGE, the notices and the last row have the rows, the places and the form they have without
 B, and none has more; a message that had folded stays folded. Where the two heads do not stand the REPO row ends in the two buttons,
 `STATUS 5 ›  BACKLOG +139 ›` (11-26, fix 1 of #1863: the numbers mean what the heads' do, STATUS the board's whole count without `+`, none for zero,
-BACKLOG `+N` every item of the document, none drawn). They give way as step 3 of the repository row's one order (above): beside the counted
+BACKLOG `+N` every item of a document without topics, none drawn). They give way as step 3 of the repository row's one order (above): beside the counted
 buttons, then beside the words, then beside `›` alone, the row's value is tried whole (`wt` and the label column's blanks giving way first, and
 standing again beside the narrower buttons where they fit); only beside `›` alone are the letters of the name and the branch cut, then the Git
 words (so at 40 cells, the panel's default, a short window reads `REPO   trial (main ↑2 ↓5)      ›  ›`); a press on a button opens that popup, on
 the rest of the row the status popup. (The layout is made once, then the parts are fitted in that order; there is no
 second budget and nothing is drawn twice.) The bottom layout has no list and no more rows: its first row ends in `STATUS +N ›  BACKLOG +N ›` (`N`
-the whole count, for BACKLOG its FIX and TASK together, nothing for zero; short of cells the counts go, then the words, then the row is cut; the
+the whole count, for a topic-less BACKLOG its FIX and TASK together, nothing for zero; short of cells the counts go, then the words, then the row is cut; the
 rest of the row opens the status popup). The two parts' items come with the status button's value, in the same read and the same worker, only
 where a document changed (the host sends the documents' path, modification time, size, inode and change time back as `have` and, for the backlog,
 the folder it was read for; an unchanged one is neither read nor parsed again); the panel's drawing reads no file. SESSION is this session's: its

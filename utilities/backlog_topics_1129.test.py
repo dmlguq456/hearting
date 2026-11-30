@@ -314,7 +314,7 @@ class KeysTest(unittest.TestCase):
         self.assertEqual(sorted(answer), sorted(GOLD_ANSWER))                  # no `topics`, no other key
         self.assertEqual(json.dumps(answer, sort_keys=True, ensure_ascii=False), json.dumps(GOLD_ANSWER, sort_keys=True, ensure_ascii=False))
 
-    def test_the_panels_lists_do_not_change_with_topics(self):
+    def test_panel_counts_topics_and_preserves_ranked_items_and_totals(self):
         from fleet import session_status
         with tempfile.TemporaryDirectory(prefix="btl") as folder:
             root = Path(folder)
@@ -324,7 +324,12 @@ class KeysTest(unittest.TestCase):
                     (root / "backlog.md").write_text(text, encoding="utf-8")
                     lists = session_status.panel_lists(root, {"path": "", "has_doc": False}, {})
                     backlog = lists["backlog"]
-                    seen.append(([item["key"] for item in backlog["items"]], backlog["total"], backlog["counts"], backlog["more"], backlog["has_doc"]))
+                    counts = dict(backlog["counts"])
+                    if text == PLAIN:
+                        self.assertNotIn("topics", counts)
+                    else:
+                        self.assertEqual(counts.pop("topics"), 3)
+                    seen.append(([item["key"] for item in backlog["items"]], backlog["total"], counts, backlog["more"], backlog["has_doc"]))
                 self.assertEqual(seen[0], seen[1])
                 self.assertEqual(seen[1][1], 5)
                 self.assertEqual(seen[1][2], {"fix": 2, "task": 2, "note": 1, "tbd": 0, "discuss": 1, "ready": 0, "waiting": 0})

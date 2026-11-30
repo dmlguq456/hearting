@@ -815,16 +815,22 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const kindsOf=doc=>{const c=doc&&doc.counts;if(!c||typeof c!=='object')return null;const out={};
       for(const name of ['fix','task','note','tbd']){if(!Number.isInteger(c[name])||c[name]<0)return null;out[name]=Math.min(c[name],99999);}return out;};
     const unsortedOnly=k=>k.tbd>0&&!(k.fix||k.task||k.note);
+    const topicCountWords=doc=>{
+      const n=doc.counts?.topics;
+      if(doc.word!=='BACKLOG'||doc.has_doc!==true||!Number.isInteger(n)||n<1)return '';
+      return String(n)+(doc.more?'+':'')+(n===1&&!doc.more?' topic':' topics');
+    };
     const listButton=(doc,stage)=>{const arrow=text('›','dim');if(stage>=2)return [arrow];
       const k=kindsOf(doc),n=k?k.fix+k.task:listTotalOf(doc),q=!!k&&n===0&&unsortedOnly(k);
-      return [text(clean(doc.word).trim(),doc.has_doc===true?'loc_repo':'dim'),...(stage===0&&(n>0||q||doc.more===true)?[text(' '),text(q?'?':countWords(n,doc.more===true),'loc_repo')]:[]),text(' '),arrow];};
+      const label=topicCountWords(doc)||(q?'?':n>0||doc.more===true?countWords(n,doc.more===true):'');
+      return [text(clean(doc.word).trim(),doc.has_doc===true?'loc_repo':'dim'),...(stage===0&&label?[text(' '),text(label,'loc_repo')]:[]),text(' '),arrow];};
     const buttonDocs=()=>[['STATUS',statusDoc],['BACKLOG',backlogDoc]].filter(([,d])=>d);
     // 11-26 (fix 1 of #1863): beside the native area a folded button says what its head says: `STATUS 5 ›` (the board's whole count, no `+`; none
     // for zero) and `BACKLOG +N ›` (the items not drawn: all of them, folded; a `+` after it where the file is longer than is read). The bottom
     // layout's buttons keep their own numbers (`listButton`).
     const listButtonB=(doc,stage)=>{const arrow=text('›','dim');if(stage>=2)return [arrow];
       const n=listTotalOf(doc),word=clean(doc.word).trim(),status=word==='STATUS';
-      const count=stage===0&&doc.has_doc===true&&(n>0||!status&&doc.more===true)?[text(' '),text(status?String(n):countWords(n,doc.more===true),'loc_repo')]:[];
+      const count=stage===0&&doc.has_doc===true&&(n>0||!status&&doc.more===true)?[text(' '),text(topicCountWords(doc)||(status?String(n):countWords(n,doc.more===true)),'loc_repo')]:[];
       return [text(word,doc.has_doc===true?'loc_repo':'dim'),...count,text(' '),arrow];};
     const placeButtons=(docs,stage,b=false)=>{const parts=[],spans=[];let used=0;
       docs.forEach(([n,d],i)=>{const btn=(b?listButtonB:listButton)(d,stage),gap=i?[text('  ')]:[];parts.push(...gap,...btn);used+=size(gap);spans.push({name:n,left:used});used+=size(btn);});
@@ -2360,7 +2366,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const listHeadOf=entry=>{
       const doc=entry.doc,faint=doc.has_doc!==true,total=entry.total;
       if(entry.name==='STATUS')return [pad(IND),...narrow(()=>sectionHead([],'STATUS',!faint&&total>0?[text(String(total),'loc_repo')]:[],[[]],true,faint))];
-      const hidden=Math.max(0,total-backlogShown),plus=hidden>0||doc.more===true?[text(' '+countWords(hidden,doc.more===true),'loc_repo')]:[];
+      const hidden=Math.max(0,total-backlogShown);
+      const label=topicCountWords(doc)||(hidden>0||doc.more===true?countWords(hidden,doc.more===true):'');
+      const plus=label?[text(' '+label,'loc_repo')]:[];
       const talk=doc.counts&&Number.isInteger(doc.counts.discuss)&&doc.counts.discuss>=0?String(Math.min(doc.counts.discuss,99999)):null;
       const word=faint?text('BACKLOG','dim'):{...text('BACKLOG','plain'),bold:true};
       const tries=faint?[[]]:[...(talk===null?[]:plus.length?[[...plus,text(' · Discuss '+talk,'loc_repo')],[...plus,text(' Discuss '+talk,'loc_repo')]]:[[text(' Discuss '+talk,'loc_repo')]]),plus,[]];

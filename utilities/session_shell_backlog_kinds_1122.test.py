@@ -273,6 +273,21 @@ for(const name of ['notes','tbd_notes']){const {a}=at({width:44,height:40,backlo
 {const {a}=at({width:44,height:40,backlog:backlog()});assert(a.some(l=>/^ BACKLOG \+11 +›$/.test(l)),a.join('\n'));assert(a.some(l=>/^  · —       TBD  — +시험용 나중 일/.test(l)),a.join('\n'));}
 """, self.docs())
 
+    def test_topic_badge_counts_all_topics_in_each_panel_layout(self):
+        self.node(r"""
+const d=JSON.parse(process.argv[2]).ranked;
+d.counts.topics=2;
+for(const layout of [{side:true,width:70,height:40},{side:true,width:80,height:14},{side:false,width:120,height:14}]){
+  const render=()=>lines(draw({...layout,status:status(),backlog:d,routes:1})).find(row=>row.includes('BACKLOG'));
+  assert(render().includes('BACKLOG 2 topics'),render());
+  d.more=true;
+  assert(render().includes('BACKLOG 2+ topics'),render());
+  d.more=false;
+}
+d.counts.topics=1;
+assert(lines(draw({width:70,height:40,backlog:d})).some(row=>row.includes('BACKLOG 1 topic ')));
+""", self.docs())
+
     def test_short_of_rows_the_buttons_carry_fix_and_task_together(self):
         self.node(r"""
 const docs=JSON.parse(process.argv[2]);

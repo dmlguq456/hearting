@@ -703,7 +703,9 @@ function listItems(v){return (Array.isArray(v?.items)?v.items:[]).filter(i=>i&&t
 // 11-22: the backlog's count of each kind (`fix`, `task`, `note`, `tbd`; 11-26 and of each state), as the document was read; a backend that does not send them has none and the part is drawn as it was.
 function listCounts(v){const c=v?.counts;if(!c||typeof c!=='object')return null;const out={};
   for(const name of BACKLOG_KINDS){if(!Number.isInteger(c[name])||c[name]<0)return null;out[name]=c[name];}
-  for(const name of BACKLOG_STATES)if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];return out;}
+  for(const name of BACKLOG_STATES)if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];
+  if(Number.isInteger(c.topics)&&c.topics>0)out.topics=c.topics;
+  return out;}
 function listTotal(v,items){return Math.max(items.length,Number.isInteger(v?.total)&&v.total>=0?v.total:0);}
 function statusDoc(){
   if(!(statusValue&&typeof statusValue.word==='string'))return null;

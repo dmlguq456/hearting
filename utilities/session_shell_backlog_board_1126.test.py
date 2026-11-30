@@ -177,6 +177,7 @@ vm.runInContext(cut('const BACKLOG_KINDS=','function listTotal(')+'\nthis.listIt
 const items=ctx.listItems({items:[{text:'a',key:'i:a',kind:'task',state:'discuss',area:' Panel ',date:'2026-11-26'},{text:'b',key:'i:b',kind:'improve',state:'later',area:'',date:'26-11'}]});
 assert.deepEqual(JSON.parse(JSON.stringify(items)),[{mark:'',text:'a',key:'i:a',kind:'task',state:'discuss',area:'Panel',date:'2026-11-26'},{mark:'',text:'b',key:'i:b'}]);
 assert.deepEqual(JSON.parse(JSON.stringify(ctx.listCounts({counts:{fix:1,task:2,note:3,tbd:0,discuss:4}}))),{fix:1,task:2,note:3,tbd:0,discuss:4});
+assert.equal(ctx.listCounts({counts:{fix:1,task:2,note:3,tbd:0,topics:2}}).topics,2);
 assert.equal(ctx.listCounts({counts:{fix:1,improve:2,note:3,tbd:0}}),null);       // an older backend's counts are not taken as the new ones
 const view=require(path.join(process.argv[1],'panel-view.cjs')),cells=s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
 const t=(text,key='dim')=>({text,dim:key==='dim'});
