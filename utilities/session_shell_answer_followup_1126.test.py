@@ -450,7 +450,7 @@ const src=fs.readFileSync(process.argv[1]+'/host.cjs','utf8');
 const a=src.indexOf('function rawRelay() {'),b=src.indexOf('// A display exception never owns',a);assert(a>=0&&b>a);
 function relay(native,painted){
  const out=[];const context={relay:false,ended:false,activated:true,succeeding:false,fleetView:undefined,table:null,state:'idle',empty:true,
-  heldStop(){},clearTimeout(){},frameTimer:undefined,projectionTimer:undefined,beatTimer:undefined,mouseInput:{flush(){}},displayVTs:new Set(),watchers:new Map(),cols:80,rows:24,child:{resize(){}},
+  heldStop(){},interruptLatency(){},clearTimeout(){},frameTimer:undefined,projectionTimer:undefined,beatTimer:undefined,mouseInput:{flush(){}},displayVTs:new Set(),watchers:new Map(),cols:80,rows:24,child:{resize(){}},
   bypass(){throw Error('not active');},emit:t=>out.push(t),paintedModes:new Map(painted),
   terminal:{modes:{bracketedPasteMode:false,applicationCursorKeysMode:false,mouseTrackingMode:'none',sendFocusMode:false,...native},dispose(){}}};
  vm.createContext(context);vm.runInContext(src.slice(a,b)+'\nrawRelay();',context);

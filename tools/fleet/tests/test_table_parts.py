@@ -2,9 +2,8 @@
 
 ``transcript.table_parts(lines, width)`` keeps every line that is no table's as the string it was (its
 caller wraps it as before) and gives each table as Fleet's drawn rows (``doc_rows``' rule: GFM recognition,
-two cells between columns, the head and ``┈``, wide tables wrapped in their cells). The question popup's
-body (``session_block.question_presentations``) draws a table in the question's text that way; the answer
-path (choices, typed answer, sending) is untouched. ``doc_rows`` itself draws as before.
+two cells between columns, the head and ``┈``, wide tables wrapped in their cells). The question popup uses
+the same table recognition and draws its own box. The popup presents the original choices alongside it.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -64,14 +63,17 @@ class TablePartsTest(unittest.TestCase):
         body = [text(row) for row in display["body"]]
         self.assertEqual(body[0], "어느 쪽으로 할까요?")
         self.assertEqual(body[-1], "고른 뒤 보내 주세요.")
-        self.assertTrue(any(set(row.strip()) == {"┈"} for row in body), body)
+        self.assertEqual(body[1], "")
+        self.assertRegex(body[2], r"^┌─+┬─+┬─+┐$")
+        self.assertRegex(body[-2], r"^└─+┴─+┴─+┘$")
+        self.assertTrue(any("a|b" in row and row.endswith(" 12 │") for row in body))
         self.assertFalse(any("|:--" in row or row.startswith("| 항목") for row in body), body)
         # The choices (the answer path) are as before.
         self.assertEqual([text(row) for row in display["options"]], ["1  가", "2  나"])
-        # A question without a table reads as it did (each line wrapped).
+        # Authored paragraph gaps also make it through the popup projection.
         plain = [{"id": "q", "answerable": True, "questions": [{"id": "a", "question": "첫 줄\n\n둘째 줄 | 막대"}]}]
         session_block.question_presentations(plain, 64)
-        self.assertEqual([text(row) for row in plain[0]["questions"][0]["display"]["body"]], ["첫 줄", "둘째 줄 | 막대"])
+        self.assertEqual([text(row) for row in plain[0]["questions"][0]["display"]["body"]], ["첫 줄", "", "둘째 줄 | 막대"])
 
 
 if __name__ == "__main__":

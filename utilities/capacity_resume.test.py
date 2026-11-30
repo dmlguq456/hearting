@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 from types import SimpleNamespace
 
+import capacity_auto_resume as CA
 import dispatch_contract as D
 import dispatch_replacement as R
 import work_start as W
@@ -29,6 +30,7 @@ from dispatch_completion_join import CurrentDeliveryState
 from split_module_fixture import patch_split
 os.environ.setdefault("HEARTING_CAPACITY_PROBE_CLI", os.devnull)  # never ask a real Claude login
 
+ARM = CA.arm  # setUp replaces it; the answer-kept tests below arm for real
 LIMITED = "resets 2099-01-01 00:00 (UTC)"
 FREE = "resets 2020-01-01 00:00 (UTC)"
 
@@ -630,6 +632,59 @@ class CapacityResumeTest(unittest.TestCase):
         result = self.start()
         self.assertEqual(result["reason"], "replacement-owner-child-unsettled", result)
         self.assertEqual((self.calls, self.claims(), self.cleaned), ([], [], []))
+
+    def test_a_failed_owner_with_a_kept_answer_and_a_live_process_resumes_itself_then_reports_what_lives(self):
+        import dispatch_owner_input as I
+        self.reseed(note="dead-worker-fail", failure_class="fail")
+        self.statuses["att-owner"] = dict(verdict="FAIL", completion_proven=False, marker=None, marker_digest=None)
+        self.set_status("att-owner", "open")
+        I.initialize_owner_input(self.jobs, "att-owner", "claude-next-turn")
+        self.set_status("att-owner", "done")
+        self.assertEqual(self.start()["reason"], "owner-failed")
+        self.quiet["att-owner"] = ("live", "host-pid-live", 4242)
+        self.assertTrue(I.submit(self.jobs, "att-owner", "fix it", "a1").get("retained"))
+        spawned = []
+
+        def arm(chain):
+            return mock.patch("capacity_auto_resume.arm", side_effect=lambda result, route, jobs: ARM(
+                result, route, jobs, environ={CA.CHAIN_ENV: str(chain)} if chain else {},
+                spawn=lambda argv, **kw: spawned.append(kw["env"][CA.CHAIN_ENV])))
+        with arm(0):
+            first = self.start()
+        # (1) the live process stops the start, a kept answer arms the one automatic resume; nothing launches
+        self.assertEqual((first["reason"], first["required_action"], first["auto_resume"]["state"]),
+                         ("replacement-process-live", "wait-for-auto-resume", "armed"))
+        self.assertEqual((spawned, self.calls, self.claims()), (["1"], [], []))
+        self.assertEqual((first["live_kind"], first["live_pids"], first["detail"]), ("pid", ["4242"], "host-pid-live"))
+        self.assertIn("4242", first["next_step"])
+        self.assertNotIn("registered payloads remain bound", first["replacement_attention"][0]["retry_when"])
+        # (2) past the three automatic resumes it still names what lives and the command to run once it ends
+        with arm(CA.MAX_CHAIN):
+            last = self.start()
+        self.assertEqual((last["reason"], last["required_action"], last["live_pids"], len(spawned)),
+                         ("replacement-process-live", "resume-later", ["4242"], 1))
+        sent = []
+        record = {"route_id": "rt-cap", "retry_at": "2026-10-07T12:03:00Z", "cause": "launch-not-started",
+                  "route_file": str(self.path), "jobs": str(self.jobs), "exit_code": 0}
+        with mock.patch("session_identity.identity", return_value=SimpleNamespace(known=True, session_id="s", harness="claude")), \
+                mock.patch("session_notice.notify", side_effect=lambda *a, **kw: sent.append(kw)):
+            CA._notify(record, last)
+        self.assertIn("pid 4242 is still alive", sent[0]["text"])
+        self.assertIn(f"start --route {self.path}", sent[0]["text"])
+        self.assertEqual(sent[0]["required_action"], "resume-later")
+        self.assertIn("while the owner's process was still alive", sent[0]["text"])
+        # (2b) with no kept answer the same live owner keeps main's notice: no command, reported to the person
+        unkept = {**last, "required_action": "inspect-preparation"}
+        with mock.patch("session_identity.identity", return_value=SimpleNamespace(known=True, session_id="s", harness="claude")), \
+                mock.patch("session_notice.notify", side_effect=lambda *a, **kw: sent.append(kw)):
+            CA._notify(record, unkept)
+        self.assertEqual(sent[-1]["required_action"], "report-to-user")
+        self.assertNotIn("when it ends", sent[-1]["text"])
+        # (3) once the process has ended, one start launches the one corrected replacement
+        self.quiet["att-owner"] = ("quiescent", "process-absent", None)
+        self.assertEqual(self.start()["state"], "running")
+        self.assertEqual((len(self.calls), len(self.claims())), (1, 1))
+        self.assertEqual(self.rows()[self.replacement_id()][1]["automatic_retry_of"], "att-owner")
 
     def seed_unit(self, harness="claude", **extra):
         self.jobs.write_text("")

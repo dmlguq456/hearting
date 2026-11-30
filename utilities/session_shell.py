@@ -474,6 +474,14 @@ def open_panel(harness: str, sid: str) -> dict:
     return control(binding, "panel", expanded=True) if binding else {"ok": False, "reason": reason}
 
 
+def input_latency(harness: str, sid: str) -> dict | None:
+    """Read the exact attachment's aggregate timings in milliseconds."""
+    binding, _ = exact_binding(harness, sid)
+    result = control(binding, "input-latency") if binding else {}
+    metrics = result.get("input_latency") if result.get("ok") else None
+    return metrics if isinstance(metrics, dict) else None
+
+
 def control(binding: dict, operation: str, **fields) -> dict:
     """One bounded request to the same live attachment, never a different fallback."""
     if not valid_binding(binding):
@@ -1259,13 +1267,10 @@ def styled_parts(parts, *, colors=256, no_color=False) -> list:
     the panel reads one."""
     from fleet.palette import style_components
     from fleet.session_line import fresh_part
-    from fleet.session_block import CHOICE_DETAIL
     # Spec E9 rule 50 (d): Git's `↑N`/`↓N` are marked so the panel can read them as the
-    # rest of the Git words where it shows no hue (mono, eight colors). A choice's words under its
-    # name (11-27) are marked so the editor keeps them dim on the chosen choice's rows.
+    # rest of the Git words where it shows no hue (mono, eight colors).
     return [{"text": text, **style_components(key, colors=colors, no_color=no_color),
-             **({"role": "git-fresh"} if fresh_part(text, key) else
-                {"role": "choice-detail"} if key == CHOICE_DETAIL else {})} for text, key in parts]
+             **({"role": "git-fresh"} if fresh_part(text, key) else {})} for text, key in parts]
 
 
 def block_labels(editor: int) -> dict:

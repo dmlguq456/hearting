@@ -3,6 +3,7 @@ import re
 
 from .session_line import route_text, status_lines, clip_segments, wrap_segments as wrap_parts, wrap_words
 from .explorer.grid import cell_width
+from .explorer.question_markdown import question_label, question_preview, question_rows
 from .config import ui_text
 
 
@@ -38,11 +39,6 @@ _ANSWER_WAIT_WORDS = {"old-shell": ("session_shell.upgrade_pending", "fleet.sess
 # What a drawn value may not carry, whatever draws it (Fleet's grid drops these; the panel may not):
 # C0/C1 controls (ESC, NUL), DEL and the bidirectional overrides and isolates.
 _UNDRAWABLE = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
-
-
-# A choice's words under its name (11-27, design 가): drawn dim (`style.KEY_ALIASES`); the panel's editor
-# knows them by this key's role (`choice-detail`) and keeps them dim on the chosen choice's rows too.
-CHOICE_DETAIL = "choice_detail"
 
 
 def _drawable(value):
@@ -156,31 +152,21 @@ def question_presentations(items, columns, *, native_wait=None, own=True, brief_
             label = choice.get("label", choice.get("value", "?")) if isinstance(choice, dict) else choice
             # 11-17: the number in the question's rose, two cells before the words (the popup bolds it).
             prefix = str(choice_number) + "  "
-            parts = [(str(label), "loc_repo")]
-            if question.get("recommended") == choice_number - 1:
-                parts.append((" (" + ui_text("fleet.session_block.recommended") + ")", "dim"))
+            recommendation = (ui_text("fleet.session_block.recommended")
+                              if question.get("recommended") == choice_number - 1 else "")
+            parts = question_label(label, recommendation)
             # Two cells stay free before the number for the editor's mark column (spec E9 rule 53).
             room = max(1, width - cell_width(prefix) - 2)
             for line_index, line in enumerate(wrap_words(parts, room)):
                 options.append([(prefix, "g_blocked") if line_index == 0 else (" " * cell_width(prefix), "dim"), *line])
             # 11-27 (design 가): the choice's words on the rows under its name, from its name's first cell,
-            # dim (`CHOICE_DETAIL`); they belong to the choice as its name's own rows do.
+            # dim; they belong to the choice as its name's own rows do.
             words = str(described[choice_number - 1] or "") if choice_number <= len(described) else ""
-            for said in filter(str.strip, map(_drawable, words.splitlines())):
-                for line in wrap_words([(said, CHOICE_DETAIL)], room):
-                    options.append([(" " * cell_width(prefix), "dim"), *line])
-        body = []
-        # 11-15: a markdown table in the question's text reads as aligned columns (the documents' one
-        # table rule, ``transcript.table_parts``); every other line wraps at its spaces (``wrap_words``).
-        from .explorer.transcript import table_parts
-        for source_line in table_parts(str(question.get("question") or "?").splitlines(), width):
-            if isinstance(source_line, list):
-                body.extend(source_line)
-            elif source_line.strip():
-                body.extend(wrap_words([(source_line, "loc_repo")], width))
+            for line in question_rows(words, room, details=True):
+                options.append([(" " * cell_width(prefix), "dim"), *line])
         question["display"] = {
             "head": heading, "source": source,
-            "body": body,
+            "body": question_rows(question.get("question") or "?", width),
             # Not open: the state's whole words (rule 54), never the machine reason.
             "options": (options or [[(ui_text("fleet.session_block.text_hint"), "dim")]])
                        if state == "open" else [[(ui_text("fleet.session_block." + state), "dim")]],
@@ -194,8 +180,7 @@ def _brief_line(question):
     """The panel's row of one waiting question (11-28, the person: "선지는 미리 보기를 날리고"): its
     first line that draws (fix 1: a line of control characters alone is blank), after the panel's `◑ 답 대기 · `;
     its choices are the popup's alone."""
-    first = next(filter(str.strip, map(_drawable, str(question.get("question") or "?").splitlines())), "?")
-    return [(first, "loc_repo")]
+    return question_preview(question.get("question") or "?")
 
 
 def block_sections(values, *, columns, route="", received=(), human="", work="", gpu=""):
