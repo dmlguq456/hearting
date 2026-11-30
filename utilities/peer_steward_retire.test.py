@@ -184,10 +184,18 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
                          mock.patch.object(peer_steward, "_export_opencode_tui_scoped", return_value=None), \
                          mock.patch.object(peer_steward, "_process_session", return_value=None), \
                          mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-                         mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), mock.patch("builtins.print"):
+                         mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
+                         mock.patch.object(peer_steward, "_record") as record, mock.patch("builtins.print"):
+                        first = ["--prompt", "first-message"] if kind == "opencode" else ["first-message"]
                         self.assertEqual(peer_steward.main(["start", "grid", "--kind", kind,
-                                                           "--beside", "w1:p0", "--cwd", str(self.tmp_root)]), 0)
+                                                           "--beside", "w1:p0", "--cwd", str(self.tmp_root),
+                                                           "--", *first]), 0)
                     launch = next(a for a in calls if a[1:3] == ["agent", "start"])
+                    self.assertEqual(sum(a[1:3] == ["agent", "start"] for a in calls), 1)
+                    self.assertEqual(launch[-len(first):], first)
+                    self.assertEqual(launch.count("first-message"), 1)
+                    self.assertTrue(record.called)
+                    self.assertTrue(all(c.kwargs.get("status", "sent") == "sent" for c in record.call_args_list))
                     self.assertEqual(launch[1:3], ["agent", "start"])
                     self.assertEqual(launch[launch.index("--pane") + 1], target if action == "reuse" else "w1:pNew")
                     if action == "reuse":
@@ -201,6 +209,23 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
                             self.assertEqual(create[create.index("--ratio") + 1], "0.5")
                         else:
                             self.assertEqual(create[create.index("--workspace") + 1], "w1")
+
+    def test_start_line_submits_once_to_fake_native_executables(self):
+        capture = self.tmp_root / "native-args"
+        for kind in ("claude", "codex", "opencode"):
+            executable = self.tmp_root / kind
+            executable.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$FAKE_CAPTURE"\n')
+            executable.chmod(0o755)
+            first = ["--prompt", "first-message"] if kind == "opencode" else ["first-message"]
+            args = SimpleNamespace(kind=kind, permission_mode="inherit", cwd=None, agent_args=first)
+            with patch_split(peer_steward, "_managed_ingress_dir", return_value=None), \
+                 patch_split(peer_steward, "_opencode_tui_scoped_config", return_value=None):
+                line, _ = peer_steward._tmux_launch_line(args)
+            env = dict(os.environ, PATH=str(self.tmp_root) + os.pathsep + os.environ["PATH"],
+                       FAKE_CAPTURE=str(capture))
+            subprocess.run(line, shell=True, env=env, check=True)
+            self.assertEqual(capture.read_text().splitlines(), first)
+            capture.unlink()
 
     def test_beside_a_full_reference_tab_opens_a_new_tab_and_never_splits_another_tabs_pane(self):
         """A tab of four takes no fifth pane, and the newer tab with room is not split either: it holds
@@ -396,6 +421,42 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
         self.primary_mock = patch.start()
         self.addCleanup(patch.stop)
 
+    def test_different_first_messages_keep_distinct_failure_records(self):
+        peer = peer_steward.peer_message
+        with mock.patch.object(peer_steward, "_current_session_identity", return_value=("controller", "codex")), \
+             mock.patch.object(peer_steward, "_start_request", return_value=1), \
+             mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            for text in ("private-first", "private-second", "private-first"):
+                self.assertEqual(peer_steward.main(["start", "same", "--kind", "codex", "--", text]), 1)
+        rows = [row for row in peer._pending_rows() if row.get("start_request", {}).get("name") == "same"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len({row["start_request"]["agent_args_sha256"] for row in rows}), 2)
+        self.assertNotIn("private-first", json.dumps(rows))
+        self.assertNotIn("private-second", json.dumps(rows))
+
+    def test_a_start_arg_that_is_not_utf8_still_starts_and_keeps_only_its_digest(self):
+        # A non-UTF-8 byte arrives as a surrogate (`\udcff`); the digest must not stop the start (main tried it).
+        peer = peer_steward.peer_message
+        with mock.patch.object(peer_steward, "_current_session_identity", return_value=("controller", "codex")), \
+             mock.patch.object(peer_steward, "_start_request", return_value=1), \
+             mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(peer_steward.main(["start", "bytes", "--kind", "codex", "--", "first\udcff"]), 1)
+        rows = [row for row in peer._pending_rows() if row.get("start_request", {}).get("name") == "bytes"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["start_request"]["agent_args_count"], 1)
+        self.assertEqual(len(rows[0]["start_request"]["agent_args_sha256"]), 64)
+
+    def test_a_start_with_no_args_keeps_the_key_main_wrote(self):
+        # Rows main retained before the upgrade are found again: no args keys exactly as main keyed it.
+        sender = {"harness": "codex", "session_id": "controller"}
+        requested = {"server": "default", "name": "plain", "kind": "codex", "pane": None, "beside": None,
+                     "cwd": "/w", "permission_mode": None, "project_workspace": None}
+        main_identity = {**requested, "agent_args": None}
+        expected = hashlib.sha256(json.dumps([sender, main_identity], sort_keys=True).encode()).hexdigest()
+        self.assertEqual(peer_steward._start_request_key(sender, requested), expected)
+
     def test_layout_failure_returns_once_to_the_exact_native_controller_then_same_start_continues(self):
         peer = peer_steward.peer_message
         opened = [terminal_surface.PaneResult("herdr", None, "none", ["layout-unavailable"]),
@@ -451,7 +512,9 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
         cases += [("before-allocation", None), ("explicit", None), ("default-cwd", "closed")]
         primary, launch = self.tmp_root / "primary", self.tmp_root / "linked" / "nested"
         primary.mkdir(); launch.mkdir(parents=True)
-        for index, (placement, cleanup) in enumerate(cases):
+        cases = [(placement, cleanup, args) for placement, cleanup in cases
+                 for args in (("--model", "fixture-model"), ("secret-first-message",))]
+        for index, (placement, cleanup, native_args) in enumerate(cases):
             name = "request-" + str(index)
             state = {"failed": True, "agent": None}
             starts, openings, wires = [], [], []
@@ -511,10 +574,12 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
                     argv += ["--beside", "w1:pOld"]
                 if placement != "default-cwd":
                     argv += ["--cwd", str(launch)]
-                argv += ["--permission-mode", "inherit", "--", "--model", "fixture-model"]
+                argv += ["--permission-mode", "inherit", "--", *native_args]
                 self.assertEqual(peer_steward.main(argv), 4 if placement == "explicit" else 1)
                 rows = [r for r in peer._pending_rows() if r.get("start_request", {}).get("name") == name]
                 self.assertEqual(len(rows), 1)
+                self.assertNotIn("secret-first-message", json.dumps(rows[0]))
+                self.assertNotIn("secret-first-message", wires[0] if wires else "")
                 row = rows[0]
                 identity = {key: row[key] for key in ("ref", "refs", "text", "from", "to")}
                 store = peer_steward.peer_obligations.ObligationStore()
@@ -524,7 +589,10 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
                 peer_steward._resume_message_obligation(store.get(duty["id"]), store)
                 self.assertEqual(len(wires), 1)
                 self.assertIn('"server": "selected"', wires[0])
+                self.assertIn(f"agent_args=omitted({len(native_args)})", wires[0])
+                self.assertNotIn("secret-first-message", wires[0])
                 command = shlex.split(wires[0].split("Same start: ", 1)[1].splitlines()[0])
+                self.assertNotIn("--", command)
                 self.assertEqual(command[command.index("--herdr-session") + 1], "selected")
                 self.assertEqual(command[command.index("--cwd") + 1], expected_cwd)
                 if cleanup in {"retained", "close-failed"}:
@@ -711,10 +779,11 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
         line = printed.call_args[0][0]
         self.assertIn("reason=beside-shell-readiness-timeout", line)
         self.assertIn("pane_cleanup=retained", line)
+        self.assertIn("agent_args=omitted(2)", line)
         reuse = next(v.split("=", 1)[1] for v in shlex.split(line) if v.startswith("reuse_command="))
         self.assertEqual(shlex.split(reuse), ["hearting", "run", "peer-steward", "--herdr-session", "default", "start", "new",
                          "--kind", "opencode", "--pane", "w1:pN", "--cwd", str(self.tmp_root),
-                         "--permission-mode", "inherit", "--", "--model", "user/model"])
+                         "--permission-mode", "inherit"])
 
     def test_same_tab_right_no_focus_split_reuses_start_with_new_pane_and_cwd(self):
         calls = []
@@ -5289,6 +5358,17 @@ class ObservedStartTest(_TmpRootMixin, unittest.TestCase):
                     entry = marker["targets"]["observed-sid"]
                     self.assertEqual((entry["harness"], entry["pane"], entry["source"]), (kind, "w1:pM", "start"))
 
+    def test_agent_not_ready_settles_like_a_late_start_on_all_harnesses(self):
+        for kind in ("claude", "codex", "opencode"):
+            with self.subTest(kind=kind):
+                world = self.world(kind, error="agent_not_ready")
+                rc, line = self.invoke(kind, world)
+                self.assertEqual(rc, 0)
+                self.assertIn("started=true", line)
+                self.assertIn("start_verify=observed-pane", line)
+                self.assertNotIn("pane_cleanup=", line)
+                self.assertEqual(sum(a[:3] == ["herdr", "agent", "start"] for a in world.calls), 1)
+
     def test_a_refused_start_names_why_the_observed_agent_was_not_adopted(self):
         for cwd, miss in (("", "cwd-empty"), ("/elsewhere", "cwd-mismatch")):
             with self.subTest(cwd=cwd):
@@ -9084,6 +9164,39 @@ class ReceiverStateRetentionCycleTest(_TmpRootMixin, unittest.TestCase):
             self.assertIsNotNone(self._duty(ref))
             self.assertIn(f"next: nothing to resend - the runtime delivers ref={ref} to claude:sid-child",
                           err.getvalue())
+
+    def test_the_carrier_note_promises_only_what_the_runner_does_for_the_row(self):
+        """Exact receiver: nothing to resend. Name only: kept and retried. Else: not delivered."""
+        pm = peer_steward.peer_message
+        exact = {"harness": "claude", "session_id": "sid-child", "name": None}
+        named = {"harness": None, "session_id": None, "name": "worker-a"}
+        window = {"harness": "codex", "session_id": None, "pane_id": "w1:p2", "name": None}
+        cases = (
+            ({"to": exact}, "bound", "nothing to resend"),
+            ({"to": named}, "retrying", "receiving session not confirmed yet"),
+            ({"to": named, "receipt": "target-identity-changed"}, "unresolved", "not delivered"),
+            ({"to": named, "receipt": "target-name-ambiguous"}, "unresolved", "not delivered"),
+            ({"to": window}, "unresolved", "not delivered"),
+        )
+        for row, state, said in cases:
+            with self.subTest(state=state, said=said, receipt=row.get("receipt")), \
+                    mock.patch.object(peer_steward.peer_obligations.ObligationStore, "get",
+                                      return_value={"state": "pending"}), \
+                    mock.patch.object(pm, "_read_pending", return_value=row):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    peer_steward._prompt_carrier_note("ref-1", "worker-a", "queued")
+                self.assertIn(said, err.getvalue())
+                self.assertEqual(peer_steward._peer_recipient_state(row), state)
+                if state != "bound":
+                    self.assertNotIn("nothing to resend", err.getvalue())
+                    self.assertNotIn("you are told", err.getvalue())
+                entry = {"ref": "ref-1", "to": {"harness": row["to"]["harness"], "session_id": None,
+                                                "name": "worker-a"},
+                         "state": "pending", "receipt": row.get("receipt"), "age_s": 3, "steer": False,
+                         "confirming": state == "retrying"}
+                self.assertEqual("recipient=confirming" in peer_steward._peer_status_line(entry),
+                                 state == "retrying")
 
     # --- 5.5 provably unstarted write --------------------------------------------
     def test_unstarted_popen_returns_the_row_to_pending_and_retries_once(self):

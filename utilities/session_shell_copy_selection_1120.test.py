@@ -236,6 +236,7 @@ async function world(options={}){
     require:p=>p.startsWith('./')?require(path.join(shell,p)):require(p)};
   try{c.picking=require(path.join(shell,'selection.cjs'));}catch{} // (a host before the selection has none: the pinned cases still run)
   vm.createContext(c);vm.runInContext(code,c);
+  c.enterLatency=()=>undefined; // Stub the latency observer for the routing fixture.
   const say=(code,x,y,release)=>c.mouseInput.feed(Buffer.from(`\x1b[<${code};${x};${y}${release?'m':'M'}`,'latin1'));
   const mode=m=>{t.modes.mouseTrackingMode=m;};
   return {c,t,calls,say,mode,g};

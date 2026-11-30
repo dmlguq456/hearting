@@ -43,7 +43,7 @@ if (cols < 20 || rows < 8) bypass();
 const nativeDisplay=require('./native-display.cjs');
 const succession=require('./succession.cjs');
 const picking=require('./selection.cjs');
-const {serialize}=succession;
+const {cellAttr,serialize}=succession;
 // A broker that offers hand-over names its channel; without it this host never asks for or takes one.
 const SUCCESSION=process.env.HEARTING_SHELL_SUCCESSION==='1'&&Number(process.env.HEARTING_SHELL_SUCCESSION_FD)>=3;
 const SUCCESSOR=SUCCESSION&&process.env.HEARTING_SHELL_SUCCESSOR==='1';
@@ -157,6 +157,81 @@ function observeForm(){
 let nativeEpoch = 0, lastEnter = -1, submitted = -1, unselected = null, currentDelivery, releasing, heldBytes = 0;
 let expanded = !initialFold.folded, relay = false, paste = false, keyTail = '', cursorVisible = true;
 let screenRevision = 0;
+const latencyBounds=[0.125,0.25,0.5,1,2,4,8,16,32,64,128,256,512,1024,2000];
+const latencyBins=Object.fromEntries(['write_call_ms','write_callback_ms','first_output_lower_ms','output_to_frame_ms','input_to_frame_ms']
+  .map(key=>[key,new Uint16Array(latencyBounds.length+1)]));
+let latency,latencyCounts,latencyEnd=0,latencyNext=0,latencyEntry,latencyParses=0;
+function resetLatency(windowEnd=0){
+  latency=undefined;child?.forgetTiming();latencyEnd=windowEnd;
+  if(!windowEnd)latencyNext=0;
+  latencyCounts={events:0,candidates:0,rate_limited:0,overlap:0,transition:0,expired:0,write_failed:0,frame_missing:0,multiple_output:0,output_before_callback:0};
+  for(const bins of Object.values(latencyBins))bins.fill(0);
+}
+resetLatency();
+function discardLatency(reason){
+  latencyCounts[reason]++;
+  if(latency.c!==undefined&&latency.o!==undefined&&latency.f===undefined)latencyCounts.frame_missing++;
+  latency=undefined;child.forgetTiming();
+}
+function liveLatency(at){
+  if(at>=latencyEnd)resetLatency(at+60000);
+  if(latency&&at-latency.k>=2000)discardLatency('expired');
+  return latency;
+}
+function interruptLatency(reason){if(latency&&liveLatency(performance.now()))discardLatency(reason);}
+function recordLatency(metric,ms){
+  const bin=latencyBounds.findIndex(bound=>ms<=bound);
+  latencyBins[metric][bin<0?latencyBounds.length:bin]++;
+}
+function recordLatencyOutput({o,c}){
+  recordLatency('first_output_lower_ms',Math.max(0,o-c));
+  if(o<c)latencyCounts.output_before_callback++;
+}
+function recordLatencyFrame({k,o,f}){
+  recordLatency('output_to_frame_ms',f-o);recordLatency('input_to_frame_ms',f-k);latency=undefined;
+}
+function timedWrite(at,written){
+  const sample=liveLatency(at);if(!sample)return;
+  if(written===undefined){sample.s=at;return;}
+  if(written===0){sample.s=sample.o=sample.f=sample.revision=undefined;sample.outputs=0;return;}
+  if(written!==1){discardLatency('write_failed');return;}
+  sample.c=at;
+  recordLatency('write_call_ms',sample.s-sample.k);recordLatency('write_callback_ms',at-sample.k);
+  if(sample.o!==undefined)recordLatencyOutput(sample);
+  if(sample.outputs===2)latencyCounts.multiple_output++;
+  if(sample.f!==undefined)recordLatencyFrame(sample);
+}
+function latencyWrite(){
+  const k=latencyEntry;if(k===undefined||!sid||!running||succeeding||currentDelivery||table||block.focused)return;
+  if(k<latencyNext){latencyCounts.rate_limited++;return;}
+  latencyNext=k+62.5;latency={k,outputs:0};latencyCounts.candidates++;
+  return timedWrite;
+}
+// The WriteBuffer may signal a revision with older writes still pending. Only
+// the FIFO callback for O lets a later revision qualify; stale callbacks carry no sample.
+function latencyParsed(){
+  if(--latencyParses===0&&latency?.o!==undefined)latency.revision=screenRevision+1;
+}
+function observeLatencyOutput(){
+  if(latency?.s===undefined||latency.f!==undefined||latency.outputs===2)return;
+  const at=performance.now(),sample=liveLatency(at);if(!sample)return;
+  if(++sample.outputs===2){if(sample.c!==undefined)latencyCounts.multiple_output++;return;}
+  sample.o=at;
+  if(sample.c!==undefined)recordLatencyOutput(sample);
+  latencyParses++;return latencyParsed;
+}
+function readLatency(){
+  liveLatency(performance.now());
+  const metrics=Object.fromEntries(Object.entries(latencyBins).map(([key,bins])=>{
+    const n=bins.reduce((total,count)=>total+count,0),percentile=q=>{
+      let rank=Math.ceil(n*q);
+      return n ? latencyBounds[bins.findIndex(count=>(rank-=count)<=0)]??null : null;
+    };
+    return [key,{n,p50:percentile(0.5),p95:percentile(0.95),overflow:bins[latencyBounds.length]}];
+  }));
+  const {events,candidates,rate_limited}=latencyCounts;
+  return {window_ms:60000,counts:{...latencyCounts,excluded_input:events-candidates-rate_limited},metrics};
+}
 // The mouse selection in the native area (see `nativePick`) and the last press that began one.
 let pick = null, pressed = null;
 // The screen revision the native had painted when its last native-bound byte arrived, and when
@@ -475,24 +550,6 @@ let viewGroups=[],paintedGroups=new Set(),viewSpins=[],paintedSpins=new Set(),vi
 let viewMotion=null,paintedMotion=null,viewBlinks=false,panelBlinks=false,panelKey=[],written=[];
 // What the terminal shows at each moving cell (`row,column` on the screen).
 const motionShown=new Map();
-// A part's foreground as SGR: a 256-color index, or `#rrggbb` (24-bit, where the terminal takes it:
-// the moving frame's breath), as the scratch VT writes them back.
-function foregroundSgr(value){
-  if(Number.isInteger(value)&&value>=0&&value<=255)return '38;5;'+value;
-  const m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(value??''));
-  return m?'38;2;'+m.slice(1).map(x=>parseInt(x,16)).join(';'):null;
-}
-// A part's background as SGR: a 256-color index, or `#rrggbb` (24-bit: the popup's ground where the terminal takes it).
-function backgroundSgr(value){
-  if(Number.isInteger(value)&&value>=0&&value<=255)return '48;5;'+value;
-  const m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(value??''));
-  return m?'48;2;'+m.slice(1).map(x=>parseInt(x,16)).join(';'):'49';
-}
-function cellAttr(part){
-  const a=[0,foregroundSgr(part.foreground)||'39',backgroundSgr(part.background)];
-  if(part.bold===true)a.push(1);if(part.dim===true)a.push(2);if(part.reverse===true)a.push(7);
-  return a.join(';');
-}
 const TOKENS=/\x1b\[[0-9;]*m|[\s\S]/gu;
 // The glyph at each cell of a serialized row.
 function rowGlyphs(row){
@@ -1414,7 +1471,7 @@ function observeSelectedModel(lines){
 }
 let paintedCursor='',paintedModes=new Map();
 // A whole repaint also repairs terminal state lost outside the host.
-function repaintWhole(){last=[];paintedModes.clear();paintedCursor='';}
+function repaintWhole(){interruptLatency('transition');last=[];paintedModes.clear();paintedCursor='';}
 function render() {
   frameTimer=undefined;if(ended||!activated||relay||succeeding)return;
   try {
@@ -1446,7 +1503,8 @@ function render() {
     const tone=veilTone();
     if(tone!==veiledFrame){veiledFrame=tone;repaintWhole();written=[];motionShown.clear();}
     popupBefore();const wrote=new Set();
-    let text='';
+    let text='',nativeChanged=false;
+    const measuring=latency?.revision!==undefined&&screenRevision>=latency.revision&&latency.f===undefined;
     const view=fleetView?.terminal||terminal;
     for(let y=0;y<view.rows;y++) {
       // The rest of a Codex footer row whose ID cells are concealed keeps the
@@ -1455,7 +1513,7 @@ function render() {
       let line=y===notice||y===ownLine?footerLine(view.cols):concealed.has(y)?'\x1b[0m'+' '.repeat(view.cols):masked?
         '\x1b[0m'+' '.repeat(indent)+serialize(view.buffer.active.getLine(view.buffer.active.viewportY+y),view.cols,masked)+' '.repeat(masked-indent):
         serialize(view.buffer.active.getLine(view.buffer.active.viewportY+y),view.cols,0,pickMark(y));
-      let motion=false;
+      let motion=false,sameNative=false;
       if(!fleetView&&geometry().side){
         // The two cells between the native and the panel take the native's own background at
         // that edge (OpenCode paints its whole area): the native's area then reaches the panel's
@@ -1463,7 +1521,7 @@ function render() {
         // terminal's own background keeps the bytes it had.
         const plain=y!==notice&&!concealed.has(y)&&!masked;
         const gap=plain?gapOf(view.buffer.active.getLine(view.buffer.active.viewportY+y),geometry().left?0:view.cols-1):gapText();
-        const same=nativeLast[y]===line&&nativeGap[y]===gap;nativeLast[y]=line;nativeGap[y]=gap;
+        const same=nativeLast[y]===line&&nativeGap[y]===gap;sameNative=same;nativeLast[y]=line;nativeGap[y]=gap;
         const shown=y<panelRows.length,panel=shown?spun(y,panelRows[y]):' '.repeat(panelColumns());
         line=geometry().left?panel+`\x1b[${panelColumns()+1}G`+gap+line:line+`\x1b[${view.cols+1}G`+gap+panel;
         // A row of the moving frame whose native part and other panel cells are unchanged: only
@@ -1475,7 +1533,10 @@ function render() {
         written[y]=shown&&!tone?panelKey[y]:undefined;
       }
       if(tone)line=veilRow(line,tone);
-      if(last[y]!==line){text+=`\x1b[${y+1};1H${line}`;last[y]=line;wrote.add(y);}
+      if(last[y]!==line){
+        if(measuring&&!fleetView&&!sameNative&&!concealed.has(y)&&y!==ownLine&&y!==notice)nativeChanged=true;
+        text+=`\x1b[${y+1};1H${line}`;last[y]=line;wrote.add(y);
+      }
     }
     if(!fleetView&&!geometry().side&&(expanded||height()>0))for(let y=0;y<panelRows.length;y++){
       const row=rows-height()+y,first=expanded&&y===0&&!panelLines.length&&typeof nativeContext?.percent==='number'&&harness!=='claude';
@@ -1508,9 +1569,16 @@ function render() {
     // Disable an old mouse mode before enabling its replacement. Reasserting focus/paste
     // or toggling visibility on every native keystroke can disturb terminal IME composition.
     for(const enabled of [false,true])for(const [mode,value] of modes){
-      if(!!value===enabled&&paintedModes.get(mode)!==enabled){text+=`\x1b[?${mode}${enabled?'h':'l'}`;paintedModes.set(mode,enabled);}
+      if(!!value===enabled&&paintedModes.get(mode)!==enabled){
+        if(mode!==25)interruptLatency('transition');
+        text+=`\x1b[?${mode}${enabled?'h':'l'}`;paintedModes.set(mode,enabled);
+      }
     }
-    if(text)emit('\x1b[?2026h'+text+'\x1b[?2026l');
+    if(text){
+      const frame='\x1b[?2026h'+text+'\x1b[?2026l',at=nativeChanged&&latency?performance.now():undefined;
+      emit(frame);
+      if(at!==undefined){const sample=liveLatency(at);if(sample){sample.f=at;if(sample.c!==undefined)recordLatencyFrame(sample);}}
+    }
     armBeat();checkRelease();
   } catch { rawRelay(); }
 }
@@ -1525,13 +1593,7 @@ function displayLines(lines,height,done) {
   const vt=new Terminal({cols:width,rows:height,scrollback:0,allowProposedApi:true,logLevel:'off'});displayVTs.add(vt);
   vt.loadAddon(new Unicode11Addon());vt.unicode.activeVersion='11';
   const safe=s=>String(s).replace(/[\x00-\x1f\x7f]/g,' ');
-  const paint=line=>Array.isArray(line)?line.map(part=>{
-    const attrs=[0];
-    const fg=foregroundSgr(part.foreground);if(fg)attrs.push(fg);
-    if(Number.isInteger(part.background)&&part.background>=0&&part.background<=255)attrs.push(48,5,part.background);
-    if(part.bold===true)attrs.push(1);if(part.dim===true)attrs.push(2);if(part.reverse===true)attrs.push(7);
-    return `\x1b[${attrs.join(';')}m${safe(part.text)}`;
-  }).join(''):safe(line);
+  const paint=line=>Array.isArray(line)?line.map(part=>`\x1b[${cellAttr(part)}m${safe(part.text)}`).join(''):safe(line);
   try{vt.write('\x1b[?7l'+lines.slice(0,height).map((s,i)=>`\x1b[${i+1};1H${paint(s)}`).join(''),()=>{
     try{if(!relay&&!ended)done(Array.from({length:height},(_,y)=>serialize(vt.buffer.active.getLine(y),width)),Array.from({length:height},(_,y)=>block.focused?lineLength(vt.buffer.active.getLine(y)):0),Array.from({length:height},(_,y)=>vt.buffer.active.getLine(y)?.translateToString(true)||''));}
     catch{rawRelay();}
@@ -1792,7 +1854,7 @@ function claudeStatusRecord(){
 }
 function rawRelay() {
   if(relay||ended)return;
-  if(!activated){bypass();return;}relay=true;state='unknown';empty=false;
+  if(!activated){bypass();return;}interruptLatency('transition');relay=true;state='unknown';empty=false;
   // A display lost while frozen for hand-over reads again: the relay needs the PTY and the keyboard.
   // Ending this side of the hand-over channel first tells the owner (`eof`), so it drops the successor
   // before that one is told to read; a `retire` already sent still arrives and ends this host.
@@ -2130,7 +2192,20 @@ function nativePointer(code,release,raw){
 // closed by now), each read is asked first, as it came: the paste's bulk is dropped, never the native's (a read of the
 // person's holding several keys is the bulk too); a read holding one key (a mouse or focus report too) and a new paste
 // go on their own way.
-function userInput(data){if(block.discarding){data=block.swallow(data);if(!data.length){queueDisplay();return;}}if(data.length){epoch+=data.length;empty=false;if(pick&&(!pick.live||data[0]!==27||data[1]!==91||data[2]!==60))clearPick();mouseInput.feed(data);}}
+function enterLatency(data){
+  if(!data.length)return;
+  const at=performance.now(),overlap=!!liveLatency(at);
+  if(overlap){discardLatency('overlap');latencyNext=at+62.5;}
+  latencyCounts.events++;
+  if(!overlap&&data.length===1&&data[0]>=0x20&&data[0]<=0x7e&&!paste&&!keyTail&&!block.discarding&&!mouseInput.pending())return at;
+}
+function userInput(data){
+  latencyEntry=enterLatency(data);
+  try{
+    if(block.discarding){data=block.swallow(data);if(!data.length){queueDisplay();return;}}
+    if(data.length){epoch+=data.length;empty=false;if(pick&&(!pick.live||data[0]!==27||data[1]!==91||data[2]!==60))clearPick();mouseInput.feed(data);}
+  }finally{latencyEntry=undefined;}
+}
 function inputBytes(data) {
   if(!data.length)return;
   while(data.length){
@@ -2176,7 +2251,7 @@ function inputBytes(data) {
       const rest=data.subarray(exit+1);if(rest.length){observeInput(rest);child.write(rest);}return;
     }
     const offset=data.indexOf(0x1d);
-    if(offset<0){observeInput(data);child.write(data);return;}
+    if(offset<0){observeInput(data);child.write(data,latencyWrite());return;}
     const prefix=data.subarray(0,offset);
     if(prefix.length){observeInput(prefix);child.write(prefix);}
     // Escape has already reached native. Ctrl+] cannot continue an Escape/CSI
@@ -2279,6 +2354,7 @@ async function lifecycle(req) {
      ||typeof req.sid!=='string'||!/^[A-Za-z0-9._-]{1,256}$/.test(req.sid))return {ok:false,reason:'event-identity'};
   if(!Number.isSafeInteger(req.seq)||req.seq<=sequence)return {ok:false,reason:'stale-event'};
   if(req.event==='start'||req.event==='select') {
+    resetLatency();
     // Spec E9 rule 34 (f): `/clear` keeps the process and its model, so the model and
     // effort row stays as last observed (its context starts empty); a start or a
     // switch (`/resume`) reads them anew.
@@ -2319,6 +2395,7 @@ async function lifecycle(req) {
   if(req.sid!==sid)return {ok:false,reason:'selection-changed'};
   sequence=req.seq;const was=state;
   if(req.event==='deselect'){
+    resetLatency();
     unselected={sid:req.sid,nativeEpoch,table,routeScroll};
     selection++;sid='';state=harness==='opencode'?'idle':'unknown';nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;footer='';footerSegments=[];panelLines=[];panelSections=undefined;panelModel={};displayValues={};nativeContext=undefined;table=null;heldStop();block.update([]);
     for(const row of watchers.values())row.watch.close();watchers.clear();
@@ -2354,6 +2431,7 @@ async function request(req) {
   }
   if(req.op==='event')return lifecycle(req);
   if(!exact(req))return {ok:false,reason:'attachment-changed',not_started:true};
+  if(req.op==='input-latency')return {ok:true,input_latency:readLatency()};
   if(req.op==='native-selection')return {ok:!relay,native_frame:nativeSelectionFrame()};
   if(req.op==='status'){await refreshReadiness();if(empty)checkRelease();return {ok:true,...status()};}
   // The native cells under the panel and frame: the seat's own screen for draft/form judgments.
@@ -2373,6 +2451,7 @@ async function request(req) {
   const selected=selection,revision=screenRevision;
   const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state});
   if(!data.ok||selected!==selection||revision!==screenRevision||!safe())return {ok:false,reason:data.reason||'input-changed',not_started:true};
+  interruptLatency('overlap');
   currentDelivery=req.ref;state='submitting';eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=nativeEpoch;queueDisplay();queueProjection();
   if(deliveries.size>=128)deliveries.delete(deliveries.keys().next().value);
   deliveries.set(req.ref,'transport-accepted');
@@ -2381,10 +2460,11 @@ async function request(req) {
   await inputOwner.begin(req.ref,data.text);
   rebuildDisplay();return {ok:true,state:'transport-accepted'};
 }
+function nativeReply(data){interruptLatency('overlap');child.write(data);}
 terminal.parser.registerCsiHandler({prefix:'?',final:'h'},p=>{if(p.includes(25))cursorVisible=true;return false;});
 terminal.parser.registerCsiHandler({prefix:'?',final:'l'},p=>{if(p.includes(25))cursorVisible=false;return false;});
 for(const [code,rgb] of [[10,'dddd/dddd/dddd'],[11,'1111/1111/1111']])terminal.parser.registerOscHandler(code,text=>{
-  if(text==='?'){child.write(`\x1b]${code};rgb:${rgb}\x1b\\`);return true;}return false;
+  if(text==='?'){nativeReply(`\x1b]${code};rgb:${rgb}\x1b\\`);return true;}return false;
 });
 // A connection's one request line, answered by this host's own state.
 function serve(conn,line) {
@@ -2418,7 +2498,7 @@ function listenControl(target,done) {
 terminal.parser.registerCsiHandler({prefix:'?',final:'h'},p=>{if(p.includes(25))cursorVisible=true;return false;});
 terminal.parser.registerCsiHandler({prefix:'?',final:'l'},p=>{if(p.includes(25))cursorVisible=false;return false;});
 for(const [code,rgb] of [[10,'dddd/dddd/dddd'],[11,'1111/1111/1111']])terminal.parser.registerOscHandler(code,text=>{
-  if(text==='?'){child.write(`\x1b]${code};rgb:${rgb}\x1b\\`);return true;}return false;
+  if(text==='?'){nativeReply(`\x1b]${code};rgb:${rgb}\x1b\\`);return true;}return false;
 });
 // 11-20: a clipboard write the native asks for goes on to the outer terminal (the shell holds the
 // native's output, which would otherwise end it here); a read of the clipboard is never passed on.
@@ -2451,11 +2531,12 @@ function startBackend() {
   });
 }
 function wireDisplay() {
-  terminal.onData(data=>child.write(data));terminal.onWriteParsed(()=>{screenRevision++;if(pick&&!pick.live)pick=null;schedule();});
+  terminal.onData(nativeReply);terminal.onWriteParsed(()=>{screenRevision++;if(pick&&!pick.live)pick=null;schedule();});
+  terminal.buffer.onBufferChange(()=>interruptLatency('transition'));
   terminal.onTitleChange(title=>{
     try{if(!ended&&!relay)emit(nativeDisplay.titleSequence(title));}catch{rawRelay();}
   });
-  child.onData(data=>{if(relay)emit(data);else try{terminal.write(data);}catch{rawRelay();emit(data);}});
+  child.onData(data=>{if(relay)emit(data);else try{terminal.write(data,observeLatencyOutput());}catch{rawRelay();emit(data);}});
   process.stdin.on('data',userInput);
   process.on('SIGCONT',()=>{
     if(ended||relay||!switched)return;
@@ -2608,6 +2689,7 @@ function displayBusy(){return rebuilding||displayVTs.size>0||checkingNativeSelec
 async function freeze() {
   for(let waited=0;displayBusy()&&waited<200;waited++)await new Promise(resolve=>setTimeout(resolve,5));
   if(!successionSafe())return {ok:false,reason:'unsafe'};
+  interruptLatency('transition');
   succeeding=true;
   try{
     process.stdin.pause();child.pause();

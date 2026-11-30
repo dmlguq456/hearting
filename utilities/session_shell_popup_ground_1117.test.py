@@ -20,8 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SHELL = ROOT / "utilities/session-shell"
 
 SCRIPT = r"""
-const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const assert=require('node:assert/strict'),path=require('node:path');
 const pv=require(path.join(process.argv[1],'panel-view.cjs'));
+const {cellAttr}=require(path.join(process.argv[1],'succession.cjs'));
 // What each face and color count must paint (named here, not read from FACES): ground, line, title, chosen ground.
 const WANT={
  dark:{256:{popup:235,line:137,title:255,chosen:52},24:{popup:'#29221e',line:'#786453',title:'#f1eae3',chosen:'#5a3a1e'}},
@@ -99,11 +100,10 @@ for(const [name,kind] of kinds)for(const [model,cfg] of none){
 // The shade setting does not reach the popup (it never did): a medium shade paints the same cells.
 {for(const shade of ['none','light','medium']){const r=draw(256,{shade},'dark');assert.deepEqual(r.rows,draw(256,{},'dark').rows,shade);}}
 // The host writes the ground: a step as `48;5;n`, a hex as `48;2;r;g;b`, nothing as the terminal's own.
-{const src=fs.readFileSync(path.join(process.argv[1],'host.cjs'),'utf8'),a=src.indexOf('function foregroundSgr('),b=src.indexOf('const TOKENS=');
- const ctx={};vm.createContext(ctx);vm.runInContext(src.slice(a,b)+'\nthis.attr=cellAttr;',ctx);
- assert.equal(ctx.attr({foreground:174,background:235}),'0;38;5;174;48;5;235');
- assert.equal(ctx.attr({foreground:'#786453',background:'#29221e',bold:true}),'0;38;2;120;100;83;48;2;41;34;30;1');
- assert.equal(ctx.attr({foreground:null}),'0;39;49');assert.equal(ctx.attr({background:'#zzzzzz'}),'0;39;49');}
+assert.equal(cellAttr({foreground:174,background:235}),'0;38;5;174;48;5;235');
+assert.equal(cellAttr({foreground:'#786453',background:'#29221e',bold:true}),'0;38;2;120;100;83;48;2;41;34;30;1');
+assert.equal(cellAttr({foreground:null}),'0;39;49');assert.equal(cellAttr({background:'#zzzzzz'}),'0;39;49');
+assert.equal(cellAttr({bold:true,italic:true,underline:true,strike:true}),'0;39;49;1;3;4;9');
 // The values a design changes: the eight in each face, and no other popup value stands in the code.
 for(const face of ['dark','light']){const F=pv.FACES[face],w=WANT[face];
   assert.deepEqual([F.popup,F.popupLine,F.popupTitle,F.chosen],[w[256].popup,w[256].line,w[256].title,w[256].chosen],face);

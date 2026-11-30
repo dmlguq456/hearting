@@ -1,5 +1,8 @@
 """Explorer style aliases that resolve only through Fleet's existing palette."""
 
+CHOICE_DETAIL = "choice_detail"
+RECOMMENDATION = "question_recommendation"
+
 KEY_ALIASES = {
     "text": "loc_repo", "body": "loc_repo", "selected": "loc_repo", "primary": "section_head",
     "muted": "dim", "label": "dim", "faint": "name_dim", "head": "section_head",
@@ -18,8 +21,7 @@ KEY_ALIASES = {
     # `fam_*` model keys pass through unchanged: one key per family keeps every viewer
     # on the same hue. A local alias here is how Sol/Astra/Luna once shared one yellow.
     "bold": "section_head", "code": "fam_sonnet", "tool": "g_work",
-    # A question's choice words under its name (11-27): the dim words' look (``session_block.CHOICE_DETAIL``).
-    "choice_detail": "dim",
+    CHOICE_DETAIL: "dim", RECOMMENDATION: "dim",
 }
 
 REFERENCE_STYLES = {
@@ -36,6 +38,17 @@ REFERENCE_STYLES = {
     ("y", 0, 0): "g_idle", ("y", 0, 1): "lvl_y_dim", ("y", 1, 0): "stg3_on",
     ("p", 1, 0): "tag_steward",
 }
+
+
+def question_style(base, flags=""):
+    """A question span's palette key and composable inline attributes."""
+    return "question/" + base + "/" + "".join(sorted(set(flags)))
+
+
+def question_style_parts(key):
+    if isinstance(key, str) and key.startswith("question/"):
+        return tuple(key.split("/", 2)[1:])
+    return None
 
 
 # A FINISHED route row (dead or done) recedes one rung on the SAME palette: every value
