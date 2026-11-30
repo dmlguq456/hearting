@@ -1492,12 +1492,12 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       return [...who,pad(inner-size(who)-size(right)),...right];
     }
     // The session's NOW at `gap` cells in, on one row (ending in `…` where the value goes on; a word wider than a row goes on by
-    // cells, so no row is wider than the box), none when the session has none (no empty row). One step below the body's ink, as
-    // Fleet's spawned rows' NOW (11-30, the person: "NOW는 조금 어두운 색으로"): `dim`.
-    const nowRows=(p,gap,elapsed='')=>{
+    // cells, so no row is wider than the box), none when the session has none (no empty row). Bright while the session works or
+    // waits, as Fleet's NOW cell (11-30: the person asked for it dimmer, then answered "NOW  어두운것만 빼고 반영": its color is as it was).
+    const nowRows=(p,kind,gap,elapsed='')=>{
       const value=clean(p?.now||'').replace(/\s+/g,' ').trim();
       if(!value)return [];
-      const room=Math.max(1,inner-gap),body=[text(value,'dim')];
+      const key=kind==='working'||kind==='blocked'?'loc_repo':'dim',room=Math.max(1,inner-gap),body=[text(value,key)];
       const stampWidth=measure(elapsed),showTime=stampWidth>0&&room>stampWidth+1;
       const lastRoom=showTime?room-stampWidth-1:room;
       const rows=wrapAll(body,room);
@@ -1507,12 +1507,12 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(showTime)row.push(pad(room-size(row)-stampWidth),text(elapsed,'dim'));
       return [[text(' '.repeat(gap)),...row]];
     };
-    const nowRow=(p,gap)=>nowRows(p,gap)[0]||null;
+    const nowRow=(p,kind,gap)=>nowRows(p,kind,gap)[0]||null;
     // A doer's row without a CTX value: its time, where it has one, ends the first row (`workerBlock`).
-    const sessionOf=({who,one,p,gap,called=[]})=>({who,one,called,now:nowRows(p,gap)});
+    const sessionOf=({who,one,p,kind,gap,called=[]})=>({who,one,called,now:nowRows(p,kind,gap)});
     const sessionRowsOf=u=>[...(keepNow?[u.who||u.one]:[u.one||u.who]),...(keepNow?u.now:[]),...(keepCalled&&u.called?u.called:[])];
-    function alignedSessionOf({lead,p,role,one,gap,called,elapsed='',closed=false}){
-      const now=nowRows(p,gap,elapsed);
+    function alignedSessionOf({lead,p,role,one,kind,gap,called,elapsed='',closed=false}){
+      const now=nowRows(p,kind,gap,elapsed);
       const time=now.length?'':elapsed,who=alignedWhoRow(lead,p,role,time);
       // Reserve the two cells of the workers' right border on the owner's row too.
       const closedWho=closed?narrower(2,()=>alignedWhoRow(lead,p,role,time)):null;
@@ -1561,7 +1561,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const lead=withBare([...bare,...roleCell(role)],bare);
       const one=foldRow(lead,p,role,E)||cut(lead,inner),called=calledRows(w.called,gap);
       if(p.ctx)
-        return alignedSessionOf({lead,p,role,one,gap,elapsed:clean(w.elapsed||''),called});
+        return alignedSessionOf({lead,p,role,one,kind:w.kind,gap,elapsed:clean(w.elapsed||''),called});
       // A model name longer than the line itself is cut with `…` rather than left out.
       let who=whoOf(lead,p,role)||cut(lead,inner);
       if(!unitLabel&&size(who)<=size(lead)&&(p.model_text||p.harness))who=cut([...lead,p.model_text||p.harness],inner);
@@ -1572,14 +1572,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const room=inner-1-measure(stamp),tight=whoOf(lead,p,role,room);
         if(tight&&size(tight)<=room&&size(tight)>size(lead))who=[...tight,pad(inner-size(tight)-measure(stamp)),text(stamp,'dim')];
       }
-      return sessionOf({who,one,p,gap,called});
+      return sessionOf({who,one,p,kind:w.kind,gap,called});
     }
     function ownerSession(r,supervising,closed){
       const lead=ownerLead(r,supervising),p=leadPaint(r),role=leadRole(r),gap=4;
       const one=foldRow(lead,p,role,[]),who=whoOf(lead,p,role),called=calledRows(r.called,gap);
       if(p.ctx)
-        return alignedSessionOf({lead,p,role,one:one||who,gap,called,closed});
-      return sessionOf({who,one,p,gap,called});
+        return alignedSessionOf({lead,p,role,one:one||who,kind:r.kind,gap,called,closed});
+      return sessionOf({who,one,p,kind:r.kind,gap,called});
     }
     // Spec rule 24 (11-12), 36 (b), 11-17: the stage line under the owner: `staged 3/6: execute`, the current stage's name
     // the one thing that blinks (a failed one keeps `✕`, a done one `✓`); with no stage running, the next stage and what it
@@ -1727,7 +1727,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const boxed=!open&&place?boxedWorkers(r,workers.length):null;
         const running=stages.find(stage=>stage.current||stage.mark==='✕');
         const session=side&&!open?ownerSession(r,supervising,!!boxed?.closed):null;
-        routeRows.push({zone:r.zone==='direct'?'direct':'dispatch',parts:folded(r),two:side,bnow:side?null:nowRow(leadPaint(r),2),first:side?headRow(r):null,
+        routeRows.push({zone:r.zone==='direct'?'direct':'dispatch',parts:folded(r),two:side,bnow:side?null:nowRow(leadPaint(r),r.kind,2),first:side?headRow(r):null,
           session,
           stampTail,
           names,name:[cut(title,inner-2-aside)],glyph,place,action:key,kind:r.kind,
@@ -2775,7 +2775,8 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
   const who=q.who?[text(String(q.who),'dim'),...(repo.length?[text(' '),...repo]:[])]:[];
   const H=piece(paint.harness),M=piece(paint.model_text),F=piece(paint.effort);
   const title=[text(String(q.title||q.id),'loc_repo')];
-  const status=q.status?[text(String(q.status),q.kind==='request-rejected'?'lvl_r':'dim')]:[];
+  // (11-30, the person: "끝난 요청은 ✓만 남긴다": a finished request's `final answer` is not written; its `✓` says it. Other states keep their word.)
+  const status=q.status&&q.kind!=='request-done'?[text(String(q.status),q.kind==='request-rejected'?'lvl_r':'dim')]:[];
   const age=q.age?[text(String(q.age),'dim')]:[];
   const joint=[text(' · ','dim')],indent=[text('  ')];
   const spaced=list=>list.filter(x=>x.length).flatMap((x,i)=>i?[text(' '),...x]:x);

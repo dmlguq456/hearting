@@ -149,7 +149,8 @@ assert(/^│ │   review the popup keys · partial answer +│ │$/.test(rows[
 // (11-27: and its direction after it, `✓ → [e1]`.)
 const closed=draw({width:60,requests:[done]}),rows2=lines(closed),c=rows2.findIndex(s=>s.includes('✓ → [e1] claude'));
 assert(c>0,rows2.join('\n'));assert.equal(closed.rows[c].find(p=>p.text==='✓').foreground,styles.lvl_g.foreground);
-assert.equal(closed.rows[c+1].find(p=>p.text.includes('final answer')).dim,true);
+// (11-30, the person: "끝난 요청은 ✓만 남긴다": no `final answer` word on a finished request's rows; the `✓` says it.)
+assert(!rows2.some(s=>s.includes('final answer')),rows2.join('\n'));
 """)
 
     def test_a_value_the_fleet_session_does_not_know_is_left_out_and_a_gone_session_keeps_its_name(self):

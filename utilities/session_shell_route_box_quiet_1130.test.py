@@ -266,6 +266,44 @@ class HeightTest(unittest.TestCase):
             self.assertLessEqual(lowest, len(full_rows) + 14, (width, lowest, len(full_rows)))
 
 
+class NowKeepsItsColorTest(unittest.TestCase):
+    """11-30, the person's answer ("NOW  어두운것만 빼고 반영"): no NOW is drawn dimmer than it was (v4.85.3): bright while the route works, dim otherwise."""
+
+    KEYS = ("dim", "loc_repo", "g_idle", "g_work", "g_spin", "g_work_off", "g_blocked", "g_dead", "lvl_g", "lvl_y", "lvl_r", "tag_steward")
+
+    def parts(self, rows):
+        script = r"""
+const fs = require('node:fs'), view = require(process.argv[1]);
+const scene = JSON.parse(fs.readFileSync(0, 'utf8'));
+console.log(JSON.stringify(view.render({side:true, fill:true, state:'working', harness:'codex', frame:2, ...scene}).rows));
+"""
+        model = model_for(50, rows)
+        model["styles"] = {key: style_components(key) for key in self.KEYS}
+        model["colors"] = 256
+        scene = {"width": 50, "height": 70, "model": model}
+        result = subprocess.run(["node", "-e", script, str(RENDERER)], input=json.dumps(scene), text=True, capture_output=True, timeout=60, check=True)
+        return [part for row in json.loads(result.stdout) for part in row]
+
+    def words(self, parts, word):
+        found = [part for part in parts if part["text"] == word]
+        self.assertTrue(found, word)
+        return found
+
+    def test_a_working_routes_and_workers_now_is_the_body_color_and_an_idle_ones_is_dim(self):
+        working = self.parts(routes())
+        for word in ("every", "margins", "diff"):
+            for part in self.words(working, word):
+                self.assertEqual((part.get("foreground"), bool(part.get("dim"))), (253, False), (word, part))
+        idle = [{**row, "state": "idle", "marker": "idle", "workers_live": [{**w, "marker": "idle"} for w in row.get("workers_live", [])]} for row in routes()]
+        for word in ("every", "margins", "diff"):
+            for part in self.words(self.parts(idle), word):
+                self.assertTrue(part.get("dim"), (word, part))
+
+    def test_the_session_heads_now_is_not_dimmed_either(self):
+        for part in self.words(self.parts(routes()), "placements"):
+            self.assertEqual((part.get("foreground"), bool(part.get("dim"))), (253, False), part)
+
+
 REQUEST_HEAD = r"""
 const assert=require('node:assert/strict'),path=require('node:path');
 const view=require(process.argv[1]);
@@ -308,7 +346,9 @@ for(const width of [32,36,50,60]){
   assert(/^│ │ [→←✓✕]/.test(head)&&head.includes(r.who),'head '+r.id+' '+label);
   // The status ends the title's row; the title is the part cut where the row is short.
   // (where not even three cells of the title fit beside the whole status, the status stands alone on that one row)
-  assert(body.includes(' · '+r.status)||new RegExp('^│ │   '+r.status+' +│ │$').test(body),'status '+r.id+' '+label);
+  // (11-30, the person's second answer: a finished request writes no status word, its `✓` says it; every other state keeps its word.)
+  if(r.kind==='request-done')assert(!body.includes('final answer')&&!rows.slice(rule).some(s=>s.includes('final answer'))&&head.includes('✓')&&body.includes(r.title.slice(0,6)),'finished '+r.id+' '+label);
+  else assert(body.includes(' · '+r.status)||new RegExp('^│ │   '+r.status+' +│ │$').test(body),'status '+r.id+' '+label);
  }
  for(const s of rows)assert.equal(cells(s),width,label);
 }

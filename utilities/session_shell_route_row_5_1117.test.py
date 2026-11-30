@@ -112,9 +112,9 @@ assert(!rows.some(s=>/[╭╮╰╯├┤│┌└]/.test(s)),rows.join('\n'));
 const col=(s,w)=>[...s.slice(0,s.indexOf(w))].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
 assert.equal(col(rows[5],'↳'),4);assert.equal(col(rows[6],'Edit'),8);assert.equal(col(rows[8],'Bash'),8);
 assert.equal(col(rows[2],'owner'),4);assert.equal(col(rows[3],'Waiting'),4);
-// The NOW is dim, working or not (11-30, the person: "NOW는 조금 어두운 색으로": one step under the body's ink, which stays the title's); the gauge and the worker's stage / tool rows are gone.
+// The NOW is bright while the session works, dim otherwise (11-30: the person's "NOW  어두운것만 빼고 반영" leaves its color as it was); the gauge and the worker's stage / tool rows are gone.
 const nowOf=(route,re,o)=>rowParts(render([route],44,60,o),re).find(p=>p.text==='Waiting');   // (a NOW is drawn word by word: its first word wears the NOW's color)
-assert.equal(nowOf(R.staged,/Waiting on/).dim,true);assert.notEqual(nowOf(R.staged,/Waiting on/).foreground,253);
+assert.equal(nowOf(R.staged,/Waiting on/).foreground,253);assert.notEqual(nowOf(R.staged,/Waiting on/).dim,true);
 assert.equal(nowOf({...R.staged,kind:'idle',state:'idle'},/Waiting on/).dim,true);
 assert(!rows.some(s=>/━|─|execute ·|· Edit|· Bash/.test(s)),rows.join('\n'));
 // The kind line carries the route's time. The owner has no time of its own.

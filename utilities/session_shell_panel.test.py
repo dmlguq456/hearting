@@ -745,10 +745,10 @@ const rowOf=re=>v1.rows.find(r=>re.test(r.map(p=>p.text).join('')));
 const ownerRow=rowOf(/● owner/),workerRow=rowOf(/│ ⠋ worker/);
 assert(ownerRow.find(p=>p.text==='●').dim&&ownerRow.find(p=>p.text==='owner ').dim&&ownerRow.some(p=>p.text==='Opus 5.5'),JSON.stringify(ownerRow));
 assert(workerRow.find(p=>p.text==='worker').dim&&workerRow.some(p=>p.text==='Sonnet 5.5'),JSON.stringify(workerRow));
-// A NOW is dim, one step under the body's ink, whether its session works or not (11-30, the person: "NOW는 조금 어두운 색으로"); its words are
+// A NOW is bright while its session works or waits on an answer, dim otherwise (the route's kind, a worker's own kind; 11-30: the person's "NOW  어두운것만 빼고 반영" leaves its color as it was); its words are
 // drawn one by one, so the first word stands for the row.
-assert.equal(rowOf(/waiting for the worker/).find(p=>p.text==='waiting').dim,true);
-assert.equal(rowOf(/^│ │   │   editing/).find(p=>p.text==='editing').dim,true);
+assert.equal(rowOf(/waiting for the worker/).find(p=>p.text==='waiting').dim,false);
+assert.equal(rowOf(/^│ │   │   editing/).find(p=>p.text==='editing').dim,false);
 const idleRoute=view.render({width:40,height:60,side:true,model:{...head,routes:[{...solo,kind:'idle',state:'idle'}],route_count:1},configuration:{},questions:()=>[]});
 assert.equal(idleRoute.rows.find(r=>/editing host/.test(r.map(p=>p.text).join(''))).find(p=>p.text==='editing').dim,true);
 // Every row of the route opens it (11-15: the routes popup with it unfolded), the worker's and the box's as the owner's.
@@ -760,10 +760,10 @@ for(const i of routeRows)assert(area.includes(i),i+' '+JSON.stringify(area));
 b=box(draw([two],40,60));const top=b.findIndex(s=>/^│ │   │ ⠋ worker .*34% │ │ │$/.test(s));
 assert(top>0&&/^│ │   │   running the codex r… +12m │ │ │$/.test(b[top+1])&&/^│ │   │ ● worker .*71% │ │ │$/.test(b[top+2])
  &&/^│ │   │   waiting for the owner +8m │ │ │$/.test(b[top+3])&&/^│ │   └─+┘ │ │$/.test(b[top+4])&&b[top+5].startsWith('│ ╰'),b.join('\n'));
-// A worker's NOW is dim whether the worker works or not.
+// A worker's NOW is dim when the worker is not working (its own kind), bright while it works.
 const v2=view.render({width:40,height:60,side:true,model:{...head,routes:[two],route_count:1},configuration:{},questions:()=>[]});
 const nowOf=(re,word)=>v2.rows.find(r=>re.test(r.map(p=>p.text).join(''))).find(p=>p.text===word);
-assert.equal(nowOf(/running the codex/,'running').dim,true);assert.equal(nowOf(/waiting for the owner/,'waiting').dim,true);
+assert.equal(nowOf(/running the codex/,'running').dim,false);assert.equal(nowOf(/waiting for the owner/,'waiting').dim,true);
 // No role recorded anywhere: no role column, one space before the model.
 b=box(draw([{...solo,role:undefined}],40,60));
 assert(b.some(s=>s.includes('│ │   ⠋ claude Opus 5.5 xhigh'))&&b.some(s=>/^│ │   ⠋ claude Opus 5\.5 xhigh +38% │ │$/.test(s))&&b.some(s=>/^│ │     editing host\.cjs +│ │$/.test(s)),b.join('\n'));
@@ -3193,9 +3193,10 @@ for(const width of [32,37,38])for(const height of [30,11])for(const status of ['
  const label=[width,height,status,glyph].join(' ')+'\n'+lines.join('\n');
  assert(at>0,'the head row stands with the other session: '+label);
  const rows=lines.slice(at,at+3).join('\n');
- assert(rows.includes(status),'the status stays: '+label);
+ // (11-30, the person: "끝난 요청은 ✓만 남긴다": a finished request writes no status word; the others keep theirs.)
+ if(kind==='request-done')assert(!rows.includes(status),'a finished request has only its mark: '+label);else assert(rows.includes(status),'the status stays: '+label);
  assert(rows.includes('…')||rows.includes(title),'the title is cut with an ellipsis: '+label);
- if(height===11)assert(lines[at+1].includes('· '+status),'short of rows the status joins the title row: '+label);
+ if(height===11&&kind!=='request-done')assert(lines[at+1].includes('· '+status),'short of rows the status joins the title row: '+label);
 }
 // A title that fits stays whole beside the session and the status.
 const whole=text(render(38,11,{},{...base,messages:[],requests:[q('rq-aaaaaa','←','[6e]','짧은 일','final answer','request-in')]}));

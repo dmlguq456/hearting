@@ -431,7 +431,7 @@ class PanelRequestLinesTest(unittest.TestCase):
         self.assertEqual(cases.panel_request_lines(tagged, ["Move patch"], "→✓✕", layout=RIGHT),
                          ["✓ ← [b2] Move patch · final", "✓ [b2] Move patch · final"])
         # The rows the panel draws for them, read as the scenario reads them (44 cells, the bottom layout).
-        for name, want in (("arrow-title-old", "✓ → Move patch · final answer"), ("arrow-title-new", "✓ → → Move patch · final answer")):
+        for name, want in (("arrow-title-old", "✓ → Move patch"), ("arrow-title-new", "✓ → → Move patch")):   # (11-30: a finished request has no status word)
             panel = self.panels[name]
             self.assertTrue(any(want in row for row in panel), "\n".join(panel))
             layout = {"folded": False, "panelColumn": 0, "panelCols": cells(panel[0])}
@@ -526,7 +526,7 @@ class PanelRequestLinesTest(unittest.TestCase):
 
     def test_a_finished_route_with_the_same_title_is_not_a_closed_request(self):
         self.assertEqual(self.lines("requester", "→✓✕"),
-                         [f"→ [b2] {self.TITLE} · partial answer", f"✓ → [b2] {self.TITLE} · final answer"])
+                         [f"→ [b2] {self.TITLE} · partial answer", f"✓ → [b2] {self.TITLE}"])   # (11-30: a finished request has `✓` alone)
         rows = self.panels["requester-no-request"]
         self.assertTrue(any(row.startswith("│ │ ✓ ") for row in rows), "\n".join(rows))
         self.assertEqual(self.lines("requester-no-request", "→✓✕"), [])

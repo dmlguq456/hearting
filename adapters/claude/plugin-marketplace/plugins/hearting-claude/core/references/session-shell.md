@@ -621,7 +621,7 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   four cells in (the value Fleet's session rows carry for that session, handed over by the cache producer from the job it already
   read: no read of its own; a word wider than the row is cut by cells so no row is wider than the box; the row
   ends in `…` where it runs over, with no row where the session has no NOW; 11-30, the person: "라우트나 에이전트들의 NOW는 한줄로만" and
-  "NOW는 조금 어두운 색으로": one row, and drawn `dim`, one step under the body's ink, whether the session works or not), and, for a route with a stage list, the stage line (`staged 3/7: execute`,
+  one row; its color is as it was, bright while the session works or waits and dim otherwise: a dimmer NOW was tried and dropped, the person's answer "NOW  어두운것만 빼고 반영"), and, for a route with a stage list, the stage line (`staged 3/7: execute`,
   `map-reduce 2/3: analyze`: the route's own shape word, none when the record names none, then the
   position; a failed stage keeps `✕`, a done one `✓`; with no stage running the next stage and
   what it waits for). A route whose owner is not known draws its mark and its context at the right edge of one row; its time is on the first row.
@@ -667,7 +667,8 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   known; it stays after the harness, model, effort and age have gone, the title going before it), with
   the age at the right edge where a route keeps its time; two cells in, the title (`…` where it
   goes on) where a route's title stands, and after it the status, dim, on that same row (11-30, the person: "일부답, 최종답은 정보량도
-  별로 없는데 1줄이나 먹네": the status takes no row of its own; `title · partial answer`, the title the part cut)
+  별로 없는데 1줄이나 먹네": the status takes no row of its own; `title · partial answer`, the title the part cut; and "끝난 요청은 ✓만 남긴다":
+  a finished request writes no status word, its `✓` says it, while the other states keep theirs)
   (`open`, `partial answer`, a sent one not yet seen `sent`/`delivered`, or `awaiting delivery` and why while its
   message has not gone in (11-17, `peer-steward show`'s words), a rejected or cancelled one in the failure color). 11-30 (review of
   #2028): the row says which request it is before it says why: where the whole reason (`awaiting delivery · text stands in its input · …`)

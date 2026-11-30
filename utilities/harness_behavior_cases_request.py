@@ -200,6 +200,10 @@ def panel_request_lines(screen, titles, marks, *, layout):
                     if below:
                         words, state = below[0].split(" · ", 1) if " · " in below[0] else (below[0], below[1] if len(below) > 1 else "")
                         title = " ".join(words.split()) if _title_matches(words, titles) else None
+                    if title is None:
+                        # 11-30: a finished request writes no status word, so its row can be the title alone (`✓ → Move patch`).
+                        shown = _title_after(re.split(r"\s{2,}", after.strip())[0], titles)
+                        title, state = (shown, "") if shown else (None, "")
                 return None if title is None else (who, title, state)
 
             # 11-27: a closed request keeps its direction after its result (`✓ → [b2] …`), read with the mark. An older record
