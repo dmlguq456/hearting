@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
+import json
 import re
 import sys
 from pathlib import Path
@@ -103,21 +105,20 @@ def _next_hint(via, reason):
     return reason or "native-callback"
 
 
+def _row(steward, ref):
+    try:
+        return steward.peer_message._read_pending(ref)
+    except (OSError, ValueError):
+        return None
+
+
 def _rows(steward, record):
-    rows = {}
     refs = []
     for revision in record["revisions"]:
         refs.append(revision["transfer_ref"])
         refs.extend(revision.get("followups") or ())
     refs.extend(report.get("transfer_ref") for report in record["reports"])
-    for ref in refs:
-        if not ref:
-            continue
-        try:
-            rows[ref] = steward.peer_message._read_pending(ref)
-        except (OSError, ValueError):
-            rows[ref] = None
-    return rows
+    return {ref: _row(steward, ref) for ref in refs if ref}
 
 
 def _received_by(row, sessions):
@@ -126,6 +127,19 @@ def _received_by(row, sessions):
         return False
     to = row.get("to") or {}
     return (to.get("harness"), to.get("session_id")) in sessions
+
+
+def _receipts(steward, me):
+    harness, sid = me["harness"], me["session_id"]
+    sessions = [(harness, sid)] + [(harness, old) for old in pr._predecessors(harness, sid)]
+    return lambda ref: _received_by(_row(steward, ref), sessions)
+
+
+def _reused(steward, head, ref):
+    row = _row(steward, ref)
+    delivery = _delivery("true" if row["state"] == "received" else "queued") if row else "unconfirmed"
+    print("%s delivery=%s ref=%s" % (head, delivery, ref))
+    return 0
 
 
 def _delivered_to(row, sessions):
@@ -186,6 +200,12 @@ def request(args, steward):
     me = _me(steward)
     if me is None:
         return _refuse("request=-", "sender-unknown")
+    discussion = getattr(args, "discussion", False)
+    deadline = getattr(args, "deadline", None)
+    if discussion and (_ID.fullmatch(args.target or "") or getattr(args, "route", None)):
+        return _refuse("request=-", "discussion-needs-new-request")
+    if deadline is not None and not discussion:
+        return _refuse("request=-", "deadline-needs-discussion")
     if _ID.fullmatch(args.target or ""):
         if getattr(args, "route", None):
             return _refuse("request=%s" % args.target, "route-needs-new-request")
@@ -223,7 +243,8 @@ def request(args, steward):
     title = args.title or body.strip().splitlines()[0]
     label = args.rev or ""
     record, reserved = pr.open_request(_endpoint(steward, me), _endpoint(steward, recipient),
-                                       title=title, address=args.target, label=label)
+                                       title=title, address=args.target, label=label,
+                                       discussion=discussion, deadline=deadline)
     request_id = record["id"]
     line = pr.render_line(record, "request", revision=1, label=label,
                           body_lines=len(body.splitlines()))
@@ -256,7 +277,7 @@ def request(args, steward):
     pane = identity.get("pane") if recipient["harness"] == "codex" else None
     rc, outcome, ref, via, why = _send(steward, pane or _label(steward, recipient), body, recipient, seal,
                                        line, refs, commit, ref=reserved["ref"],
-                                       retry=(record["title"], reserved["label"]) if not routes else None)
+                                       retry=(record["title"], reserved["label"]) if not (routes or discussion) else None)
     moved = "".join(" route=%s holder=%s" % (route, alias()) for route in routes)
     if not committed:
         dropped = pr.abort(request_id, reserved["ref"])
@@ -367,7 +388,9 @@ def _revise(args, steward, me):
         return _refuse(head, "request-unknown" if record is None else "request-incomplete")
     if not pr._same(pr.current_requester(record), me):
         return _refuse(head, "not-the-requester")
-    if record["state"] not in pr._OPEN_STATES:
+    current = pr.current_revision(record)
+    discussion = current is not None and pr.discussion_revision(record, current["n"])
+    if record["state"] not in pr._OPEN_STATES and not discussion:
         return _refuse(head, "request-closed")
     body = _read_body(args).rstrip("\n")
     if not body.strip():
@@ -375,9 +398,13 @@ def _revise(args, steward, me):
     try:
         # The number (a new revision, or a follow-up's serial) is fixed in this one
         # locked update, and the message is sealed under exactly that number.
-        record, reserved = pr.reserve_message(request_id, label=args.rev)
+        record, reserved = pr.reserve_message(
+            request_id, label=args.rev, digest=hashlib.sha256(body.encode()).hexdigest() if discussion else None,
+            received=_receipts(steward, me) if discussion else None)
     except ValueError as exc:
         return _refuse(head, str(exc))
+    if reserved.get("reused"):
+        return _reused(steward, "%s followup=%d" % (head, reserved["n"]), reserved["ref"])
     recipient = pr.current_recipient(record)
     role, number, label = reserved["role"], reserved["revision"], reserved.get("label", "")
     new_revision = reserved["what"] == "revision"
@@ -400,6 +427,8 @@ def _revise(args, steward, me):
         return _refuse(head, why or "seal-failed", rc or 5)
     extra = (" revision=%d supersedes=%d" % (number, number - 1) if new_revision
              else " followup=%d" % reserved["n"])
+    if pr.discussion_revision(record, number):
+        extra += " ref=" + reserved["ref"]
     print("%s delivery=%s%s to=%s harness=%s via=%s reason=%s next=%s" % (
         head, _delivery(outcome), extra,
         steward.peer_message.peer_alias(recipient["harness"], recipient["session_id"]),
@@ -456,6 +485,23 @@ def _open_received(me):
             if record["state"] in pr._OPEN_STATES]
 
 
+def _discussion_answer(record, kind, result, remaining, artifact, detail):
+    revision = "%s 판 1" % record["id"]
+    partial = pr.discussion_partial(record)
+    evidence = [revision]
+    if partial:
+        evidence[0] += " 답 %d" % partial["n"]
+    if pr.revision_of(record, 1)["followups"]:
+        evidence.append(revision + " 추가 확인")
+    if artifact:
+        evidence.append(artifact)
+    if kind == "reject":
+        remaining = result
+        result = partial["result"] if partial else ""
+    summary = pr.discussion_summary(result, remaining, " · ".join(evidence))
+    return summary + "\n\n" + detail if detail.strip() else summary
+
+
 def report(args, steward):
     me = _me(steward)
     if me is None:
@@ -490,6 +536,7 @@ def report(args, steward):
             body = handle.read()
     elif args.body_stdin:
         body = sys.stdin.read()
+    detail = body
     if not body.strip():
         pieces = [result, ("남은 것: " + args.remaining) if args.remaining else ""]
         body = "\n".join(piece for piece in pieces if piece)
@@ -515,15 +562,24 @@ def report(args, steward):
                            revisions=",".join(str(r["n"]) for r in record["revisions"]),
                            next="report %s --rev N" % request_id)
         revision = max(received or delivered)
+    discussion = pr.discussion_revision(record, revision)
+    digest = hashlib.sha256(json.dumps([kind, result, args.remaining or "", args.artifact or "", body],
+                                      ensure_ascii=False).encode()).hexdigest() if discussion else None
     try:
         # The report's number (and whether it is late) is fixed in this one locked
         # update; its message is sealed under exactly that number.
         record, reserved = pr.reserve_report(
             request_id, kind=kind, revision=revision, result=result,
             remaining=args.remaining or "", artifact=args.artifact or "",
-            reporter=_endpoint(steward, me))
+            reporter=_endpoint(steward, me), digest=digest,
+            received=_receipts(steward, me) if discussion else None)
     except ValueError as exc:
         return _refuse(head, str(exc))
+    if reserved.get("reused"):
+        return _reused(steward, "%s kind=%s revision=%d state=%s number=%d" % (
+            head, kind, revision, record["state"], reserved["n"]), reserved["ref"])
+    if discussion and kind != "partial":
+        body = _discussion_answer(record, kind, result, args.remaining, args.artifact, detail)
     target = pr.revision_of(record, revision)
     number, late, role = reserved["n"], reserved["late"], reserved["role"]
     synthetic = {"n": number, "revision": revision, "kind": kind, "result": reserved["result"],
@@ -544,12 +600,14 @@ def report(args, steward):
         return _refuse(head, why or "seal-failed", rc or 5)
     after = pr.load(request_id)
     applied = state["report"] or {}
-    print("%s kind=%s revision=%d late=%s state=%s delivery=%s via=%s reason=%s next=%s number=%d" % (
+    print("%s kind=%s revision=%d late=%s state=%s delivery=%s via=%s reason=%s next=%s number=%d%s" % (
         head, kind, revision, str(bool(applied.get("late", late))).lower(), after["state"],
-        _delivery(outcome), via or "-", why or "-", _next_hint(via, why), number))
+        _delivery(outcome), via or "-", why or "-", _next_hint(via, why), number,
+        " ref=" + reserved["ref"] if discussion else ""))
     # A transfer retry never repeats a report; running this command again does.
-    print("report-again: running this command again sends report %d (a new report, not a retry)"
-          % (number + 1))
+    if not discussion:
+        print("report-again: running this command again sends report %d (a new report, not a retry)"
+              % (number + 1))
     return 0 if outcome in ("true", "queued") else rc
 
 
@@ -559,6 +617,35 @@ def _party(record, me):
     return any(pr._same(who, me) for who in (
         record["requester"], record["recipient"], pr.current_requester(record),
         pr.current_recipient(record)))
+
+
+def _revision_parts(record, revision):
+    number = revision["n"]
+    opening = [("revision %d" % number, revision["transfer_ref"])]
+    followups = [("followup %d" % (index + 1), ref) for index, ref in enumerate(revision["followups"])]
+    if not pr.discussion_revision(record, number):
+        return opening + followups
+    replies = [report for report in record["reports"] if report["revision"] == number]
+    partial = [("report %d" % r["n"], r["transfer_ref"]) for r in replies if r["kind"] == "partial"]
+    final = [("report %d" % r["n"], r["transfer_ref"]) for r in replies if r["kind"] != "partial"]
+    return opening + partial + followups + final
+
+
+def _show_discussion_next(steward, record, revision, me, *, report=None):
+    if record["state"] not in pr._OPEN_STATES or revision["state"] != "current":
+        return
+    if pr._same(pr.current_requester(record), me):
+        if (report is None or report == pr.discussion_partial(record)) and pr.discussion_followup_ready(
+                record, revision, _receipts(steward, me)):
+            print('next=%s %s "<추가 확인>"' % (pr.REQUEST_COMMAND, record["id"]))
+    elif report is None and pr._same(pr.current_recipient(record), me):
+        kinds = pr.discussion_report_kinds(record, revision, _receipts(steward, me))
+        commands = pr.report_commands(record["id"], revision["n"])
+        for kind in kinds:
+            command = commands[kind]
+            if kind == "final":
+                command += ' --remaining "<남은 이견>" --artifact "<근거>"'
+            print("report-%s: %s" % (kind, command))
 
 
 def show(args, steward):
@@ -579,8 +666,11 @@ def show(args, steward):
                     print("%s %s %s %s │ %s" % (mark, record["id"], shown,
                                                 pr._name(other), record.get("title", "")))
                     if side == "in" and record["state"] in pr._OPEN_STATES:
-                        print("  %s" % pr.report_commands(
-                            record["id"], pr.current_revision(record)["n"])["final"])
+                        revision = pr.current_revision(record)
+                        if pr.discussion_revision(record, revision["n"]):
+                            _show_discussion_next(steward, record, revision, me)
+                        else:
+                            print("  %s" % pr.report_commands(record["id"], revision["n"])["final"])
                     count += 1
         if not count:
             print("requests=none")
@@ -599,20 +689,22 @@ def show(args, steward):
         # Its first revision has no seal: shown, kept, and not readable yet.
         print("body=unreadable reason=request-incomplete")
         return 1
+    report = None
     if args.report is not None:
         report = next((item for item in record["reports"] if item["n"] == args.report), None)
         if report is None:
             print("body=unreadable reason=report-unknown")
             return 1
+        revision = pr.revision_of(record, report["revision"])
         refs = [("report %d" % report["n"], report["transfer_ref"])]
     else:
         revision = pr.revision_of(record, args.rev) if args.rev else pr.current_revision(record)
         if revision is None:
             print("body=unreadable reason=revision-unknown")
             return 1
-        refs = [("revision %d" % revision["n"], revision["transfer_ref"])] + [
-            ("followup %d" % (index + 1), ref) for index, ref in enumerate(revision.get("followups") or ())]
-    if args.report is None and pr._same(pr.current_recipient(record), me) \
+        refs = _revision_parts(record, revision)
+    discussion = revision and pr.discussion_revision(record, revision["n"])
+    if not discussion and args.report is None and pr._same(pr.current_recipient(record), me) \
             and record["state"] in pr._OPEN_STATES:
         for kind, command in pr.report_commands(record["id"], revision["n"]).items():
             print("report-%s: %s" % (kind, command))
@@ -631,4 +723,6 @@ def show(args, steward):
         print("--- %s (sealed body) ---" % label)
         print(body.rstrip("\n"))
         print("--- end ---")
+    if discussion and status == 0:
+        _show_discussion_next(steward, record, revision, me, report=report)
     return status
