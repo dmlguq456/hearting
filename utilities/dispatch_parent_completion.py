@@ -151,7 +151,12 @@ def resolve_parent_completion_delivery(args, *, probe=probe_managed_codex_parent
     What each parent runtime carries is its adapter's declaration
     (`harness_capabilities`); this is the one place that decides from it.
     """
+    from unit_continue import frame_reply_origin
+
     args.managed_gateway_binding = None
+    if frame_reply_origin(args):
+        args.parent_completion_reason = "frame-advisory-report"
+        return "poll-fallback"
     if _direct_registered_parent(args):
         declared = declared_parent_completion(args.parent_harness)
         if declared["carrier"] and _parent_reachable(args, declared):
@@ -177,6 +182,7 @@ def validate_interactive_parent_launch(args) -> None:
     if not (
         _direct_registered_parent(args)
         and args.parent_completion_delivery == "poll-fallback"
+        and getattr(args, "parent_completion_reason", "") != "frame-advisory-report"
         and declared_parent_completion(args.parent_harness)["without_carrier"] == "refuse"
     ):
         return
