@@ -257,17 +257,26 @@ terminals. Updates preserve existing choices and older absent policies. Use
 `hearting session shell disable` to restore native launch behavior, or
 `hearting session shell enable` to enable it again. Existing sessions keep running.
 
-In the shell's Claude window, `**strong**` spans in answers are red (`#F38BA8` on a dark
-theme, `#B4233C` on a `light*` theme; `auto` takes the dark red) for paragraphs, flat or
-inner lists and a heading with text under it. Tables (any line with `|`), quotes, code,
-list shapes it cannot draw exactly, text that needs its surroundings (indented code,
-reference definitions, HTML) and answers past 20,000 characters stay bold only, as does a
-window that was already open (reopen it). The window starts its native Claude (first
-start and reopen alike) with `--plugin-dir <copy>`, a copy of the mod under
-`$XDG_CACHE_HOME/hearting/session-shell/mods/`; no Claude setting and no environment
-variable is written. A Claude outside the shell, registered workers, a `claude -p` and any
-`claude` a person starts inside the window get no argument. If the copy cannot be made or
-is damaged, only that window starts without the mod (bold only). Only link text changes
+`**strong**` spans in Claude's answers can be drawn red (`#F38BA8` on a dark theme, `#B4233C`
+on a `light*` theme; `auto` takes the dark red) for paragraphs, flat or inner lists and a heading
+with text under it. Tables (any line with `|`), quotes, code, list shapes it cannot draw exactly,
+text that needs its surroundings (indented code, reference definitions, HTML) and answers past
+20,000 characters stay bold only, as does a window that was already open (reopen it). It is a
+plugin, `hearting-emphasis-color`, in Hearting's Claude marketplace, and you turn it on yourself;
+Hearting never writes your Claude settings and an update does not turn it on. It does not need
+`hearting-claude`.
+
+```sh
+claude plugin marketplace add "${XDG_DATA_HOME:-$HOME/.local/share}/hearting/current/adapters/claude/plugin-marketplace"
+claude plugin install hearting-emphasis-color@hearting
+```
+
+Use the `current` link path, not a numbered release, so an update uses the new release's mod
+with nothing to redo. Turn it off with `claude plugin disable hearting-emphasis-color@hearting`;
+`claude plugin uninstall hearting-emphasis-color@hearting` removes it. Reach: every Claude that
+uses your own HOME (Hearting's shell window, a terminal you open yourself, `/bg` sessions,
+`claude -p`). Hearting's workers use their own HOME and never load it. If the marketplace folder
+or the plugin is gone or damaged, Claude still starts and shows bold only. Only link text changes
 hue. Codex already draws strong red; OpenCode is out of scope.
 
 ## Left arrow stays in the conversation

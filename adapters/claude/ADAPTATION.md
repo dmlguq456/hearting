@@ -53,11 +53,17 @@ Official surfaces: [CLI flags](https://code.claude.com/docs/en/cli-reference),
 
 `~/.claude/*` should point at `claude_setting/*`, not directly at common files.
 
-`adapters/claude/mods/emphasis-color/` is not an installed surface: the session shell's
-Claude window starts its native Claude with `--plugin-dir <cached copy>`
-(`utilities/session-shell/entry.py`, the one start `pty_owner.py` makes), draws `**strong**`
-red through the `ui.render` mod hook, and leaves other blocks to the engine. An argument is not
-inherited, so workers, `claude -p` and a `claude` started inside the window never carry it.
+`adapters/claude/mods/emphasis-color/` is the source of the `hearting-emphasis-color` plugin of the
+Claude marketplace (`adapters/claude/plugin-marketplace/plugins/hearting-emphasis-color/`, a copy
+`sync-native-plugin.py` makes and `--check` compares, listed in the generated `marketplace.json`).
+It is not installed or enabled by Hearting and the session shell does not pass it to Claude: the
+user runs `claude plugin marketplace add "${XDG_DATA_HOME:-$HOME/.local/share}/hearting/current/adapters/claude/plugin-marketplace"`
+and `claude plugin install hearting-emphasis-color@hearting` (the `current` link, so an update
+brings the new release's mod). `claude plugin disable hearting-emphasis-color@hearting` turns it
+off. It draws `**strong**` red through the `ui.render` mod hook and leaves other blocks to the
+engine. It reaches every Claude that uses the user's HOME (shell window, own terminal, `/bg`,
+`claude -p`), not Hearting workers (their own HOME drops enabled plugins). `plugin.json` has no
+`version`. The `hearting-claude` conflict check in `runtime_activation.py` looks at that name only.
 
 ## Worklog And Agent Notes Realization
 

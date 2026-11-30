@@ -50,51 +50,10 @@ def asset_root(node):
     return cache / "hearting" / "session-shell" / asset_key(node)
 
 
-MOD_FILES = (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.js")
-
-
-def window_mod():
-    """The red-emphasis mod folder this release ships, as a content-keyed copy under the cache, or None.
-
-    Claude writes type files into every plugin folder it loads, so the window never loads
-    the release's own folder. A copy that is damaged or is a link is left as it is (another
-    window may use it) and this window starts without the mod; a new release has a new name.
-    """
-    import hashlib
-    try:
-        source = ROOT / "adapters" / "claude" / "mods" / "emphasis-color"
-        payload = {name: (source / name).read_bytes() for name in MOD_FILES}
-        key = hashlib.sha256(b"\0".join(payload[name] for name in MOD_FILES)).hexdigest()[:16]
-        target = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "hearting/session-shell/mods" / f"emphasis-color-{key}"
-        def intact():
-            try:
-                return not target.is_symlink() and all((target / name).read_bytes() == data for name, data in payload.items())
-            except OSError:
-                return False
-        if not intact() and not os.path.lexists(target):
-            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=target.parent))
-            try:
-                for name, data in payload.items():
-                    (stage / name).parent.mkdir(parents=True, exist_ok=True)
-                    (stage / name).write_bytes(data)
-                os.rename(stage, target)  # a window that was first wins; the winner's copy is then checked
-            except OSError:
-                pass
-            finally:
-                shutil.rmtree(stage, ignore_errors=True)
-        return target if intact() else None
-    except Exception:
-        return None
-
-
 def wrapped_command(harness, command):
     # A configuration override selects Codex's embedded backend. Preserve its
     # native shared-daemon ingress and per-thread queue instead.
-    # Claude's window loads the red-emphasis mod by an argument: it reaches this native
-    # start only, never a child, a worker or a `claude` the user starts inside the window.
-    mod = window_mod() if harness == "claude" and os.path.basename(command[0]) == "claude" else None
-    return [command[0], "--plugin-dir", str(mod), *command[1:]] if mod else list(command)
+    return list(command)
 
 
 def native_environment(harness, environment):

@@ -1,29 +1,23 @@
 """Claude's session-shell window draws **strong** red through one mod; nothing else changes.
 
 Covers the block split (which shapes the mod draws and which stay with the engine), the theme
-colour, the fall-back to the engine's own drawing, and how the window loads the mod (environment
-only, appended, never for a worker). The real window is checked in the change's capture report.
+colour, the fall-back to the engine's own drawing, and that the mod ships as a plugin of Hearting's
+Claude marketplace (the user turns it on; the window start carries nothing). The real window is
+checked in the change's capture report.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
-import importlib.util
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "utilities"))
 MOD = ROOT / "adapters/claude/mods/emphasis-color"
 REGISTER = MOD / "hooks/register.js"
-spec = importlib.util.spec_from_file_location("shell_claude_entry", ROOT / "utilities/session-shell/entry.py")
-entry = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(entry)
-import environment_inheritance
 
 DARK, LIGHT = "#F38BA8", "#B4233C"
 HARNESS = r"""
@@ -220,187 +214,26 @@ class ReviewFindingsTest(unittest.TestCase):
         self.assertIn(DARK, r["colors"])
 
 
-class WindowLoadTest(unittest.TestCase):
-    """The window's native Claude is started with `--plugin-dir <cache copy>`; nothing else carries the mod."""
-    USER = "/opt/team/session-shell/mods/emphasis-color-team-tools"
+class MarketplaceCopyTest(unittest.TestCase):
+    """The mod ships as a plugin of Hearting's Claude marketplace; the user turns it on in Claude's settings."""
+    MARKET = ROOT / "adapters/claude/plugin-marketplace"
 
-    def setUp(self):
-        self.cache = tempfile.TemporaryDirectory(prefix="emph-cache-")
-        self.addCleanup(self.cache.cleanup)
-        patcher = mock.patch.dict(entry.os.environ, {"XDG_CACHE_HOME": self.cache.name, "CLAUDE_CODE_PLUGIN_DIRS": self.USER})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        entry.os.environ.pop("HEARTING_SHELL_SOCKET", None)
+    def test_the_marketplace_lists_the_mod_and_carries_the_three_files_unchanged(self):
+        listed = {p["name"]: p for p in json.loads((self.MARKET / ".claude-plugin/marketplace.json").read_text())["plugins"]}
+        self.assertEqual(listed["hearting-emphasis-color"]["source"], "./plugins/hearting-emphasis-color")
+        copy = self.MARKET / "plugins/hearting-emphasis-color"
+        for relative in (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.js"):
+            self.assertEqual((copy / relative).read_bytes(), (MOD / relative).read_bytes(), relative)
 
-    def folder(self):
-        return Path(entry.window_mod())
+    def test_the_manifest_has_no_version(self):
+        manifest = json.loads((MOD / ".claude-plugin/plugin.json").read_text())
+        self.assertEqual(manifest["name"], "hearting-emphasis-color")
+        self.assertNotIn("version", manifest, "no version: Claude reads the marketplace folder itself, so a new release's mod is used after update")
 
-    def start_window(self, args, **patches):
-        """`entry.main` as a person's terminal start with a display; returns what the owner was asked to run."""
-        sys.path.insert(0, str(ROOT / "utilities/session-shell"))
-        import pty_owner
-        seen = {}
-        def fake_run(harness, original, wrapped, node, host, environment, directory, *rest):
-            seen.update(original=original, wrapped=wrapped, environment=dict(environment), rest=rest)
-            if patches.get("fail"):
-                raise pty_owner.BeforeStartError("no display")
-            return 0
-        with mock.patch.object(entry.sys.stdin, "isatty", return_value=True, create=True), mock.patch.object(entry.sys.stdout, "isatty", return_value=True, create=True), \
-                mock.patch.object(entry.session_shell, "policy", return_value=(True, "enabled")), mock.patch.object(entry.shutil, "which", return_value="/bin/node"), \
-                mock.patch.object(entry.os, "get_terminal_size", return_value=os.terminal_size((100, 30))), mock.patch.object(pty_owner, "run", fake_run), \
-                mock.patch.object(entry.os, "execvpe", side_effect=SystemExit(0)) as execvpe:
-            try:
-                seen["returned"] = entry.main(["claude", "/usr/bin/claude", *args])
-            except SystemExit as exc:
-                seen["exited"] = exc.code
-            seen["execvpe"] = execvpe.call_args
-        return seen
-
-    def test_every_native_start_of_the_window_gets_the_argument_before_the_users_arguments(self):
-        mod = self.folder()
-        self.assertTrue(str(mod).startswith(self.cache.name), "never the release's own folder: Claude writes type files into a plugin folder")
-        for name in entry.MOD_FILES:
-            self.assertEqual((mod / name).read_bytes(), (MOD / name).read_bytes(), name)
-        # first start, reopen (`--continue`, `--resume`, `-c`, `-r`), a prompt, other options: the same one place
-        for args in ([], ["--continue"], ["-c"], ["--resume"], ["--resume", "5ab577ce"], ["-r", "x"], ["hello there"], ["--permission-mode", "bypassPermissions"], ["--model", "m", "--continue"]):
-            before = dict(entry.os.environ)
-            seen = self.start_window(args)
-            self.assertEqual(seen["wrapped"], ["/usr/bin/claude", "--plugin-dir", str(mod), *args], args)
-            self.assertEqual(seen["returned"], 0)
-            self.assertEqual(seen["original"], ["/usr/bin/claude", *args], "the fallback start is the user's own command")
-            self.assertEqual(seen["environment"].get("CLAUDE_CODE_PLUGIN_DIRS"), self.USER, "the user's value passes untouched")
-            self.assertEqual(dict(entry.os.environ), before, "the variable is neither set nor changed")
-        self.assertEqual(entry.wrapped_command("claude", [sys.executable, "script.py", "--continue"]), [sys.executable, "script.py", "--continue"], "only the claude command takes it")
-        self.assertEqual(entry.wrapped_command("codex", ["/usr/bin/claude", "--continue"]), ["/usr/bin/claude", "--continue"])
-        self.assertEqual(entry.wrapped_command("opencode", ["/usr/bin/claude"]), ["/usr/bin/claude"])
-        self.assertEqual(sorted(p.name for p in mod.parent.iterdir()), [mod.name], "no staging leftovers")
-
-    def test_the_fallback_start_and_a_herdr_restart_carry_no_argument(self):
-        seen = self.start_window(["--continue"], fail=True)
-        self.assertEqual(seen["execvpe"].args[:2], ("/usr/bin/claude", ["/usr/bin/claude", "--continue"]), "BeforeStartError -> the user's own command")
-        self.assertEqual(seen["execvpe"].args[2]["CLAUDE_CODE_PLUGIN_DIRS"], self.USER)
-        herdr = {"HERDR_ENV": "1", "HERDR_PANE_ID": "p", "HERDR_BIN_PATH": "/b", "HERDR_SOCKET_PATH": "/s"}
-        with mock.patch.dict(entry.os.environ, herdr), mock.patch.object(entry.sys.stdin, "isatty", return_value=True, create=True), \
-                mock.patch.object(entry.sys.stdout, "isatty", return_value=True, create=True), mock.patch.object(entry.session_shell, "policy", return_value=(True, "enabled")), \
-                mock.patch.object(entry.shutil, "which", return_value="/bin/node"), mock.patch.object(entry.os, "get_terminal_size", return_value=os.terminal_size((100, 30))), \
-                mock.patch.object(entry.os, "execve", side_effect=SystemExit(0)) as execve:
-            with self.assertRaises(SystemExit):
-                entry.main(["claude", "/usr/bin/claude", "--continue"])
-        self.assertEqual(execve.call_args.args[1][-3:], ["claude", "/usr/bin/claude", "--continue"], "the restart re-enters with the user's arguments; the argument is added once, at the native start")
-
-    def test_the_native_start_is_never_broken_when_the_mod_cannot_be_loaded(self):
-        good = self.folder()
-        # a read-only or impossible cache
-        with mock.patch.dict(entry.os.environ, {"XDG_CACHE_HOME": "/proc/none"}):
-            seen = self.start_window(["--continue"])
-            self.assertEqual((seen["wrapped"], seen["returned"]), (["/usr/bin/claude", "--continue"], 0))
-        # a damaged copy and a copy that is a link: this window starts without the mod and leaves them alone
-        shutil.copytree(good, good.with_name("elsewhere"))
-        for damage in ("register", "json", "missing", "link"):
-            with tempfile.TemporaryDirectory(prefix="emph-cache-") as td, mock.patch.dict(entry.os.environ, {"XDG_CACHE_HOME": td}):
-                copy = self.folder()
-                if damage == "register":
-                    (copy / "hooks/register.js").write_text("export function register(")
-                elif damage == "json":
-                    (copy / "hooks/hooks.json").write_text("{}")
-                elif damage == "missing":
-                    (copy / ".claude-plugin/plugin.json").unlink()
-                else:
-                    other = copy.with_name("real")
-                    copy.rename(other)
-                    copy.symlink_to(other)
-                snapshot = {p: (p.read_bytes() if p.is_file() else None) for p in sorted(copy.parent.rglob("*"))}
-                seen = self.start_window(["--resume"])
-                self.assertEqual((seen["wrapped"], seen["returned"]), (["/usr/bin/claude", "--resume"], 0), damage)
-                self.assertEqual({p: (p.read_bytes() if p.is_file() else None) for p in sorted(copy.parent.rglob("*"))}, snapshot, f"{damage}: the copy and the folder are left as they were")
-                self.assertEqual([p.name for p in copy.parent.iterdir() if p.name.startswith(".stage-")], [])
-
-    def test_a_release_switch_between_reading_the_script_and_its_helpers_cannot_break_the_start(self):
-        # entry.py reads nothing from its release beyond what it read before this change.
-        import ast
-        modules = set()
-        for node in ast.walk(ast.parse((ROOT / "utilities/session-shell/entry.py").read_text())):
-            if isinstance(node, ast.Import):
-                modules.update(a.name.split(".")[0] for a in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                modules.add(node.module.split(".")[0])
-        self.assertEqual(sorted(modules - set(sys.stdlib_module_names)), ["pty_owner", "session_shell"])
-        # and a release that holds only the files it had before starts and reaches the native
-        with tempfile.TemporaryDirectory(prefix="emph-release-") as td:
-            release = Path(td)
-            for relative in ("utilities/session-shell/entry.py", "utilities/session_shell.py"):
-                (release / relative).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / relative, release / relative)
-            native = release / "native.sh"
-            native.write_text("#!/bin/sh\necho \"ARGS=$* DIRS=$CLAUDE_CODE_PLUGIN_DIRS\"\n")
-            native.chmod(0o755)
-            for args in (["--version"], ["-p", "x"]):
-                result = subprocess.run([sys.executable, str(release / "utilities/session-shell/entry.py"), "claude", str(native), *args], stdin=subprocess.DEVNULL,
-                                        capture_output=True, text=True, timeout=30, env={**os.environ, "CLAUDE_CODE_PLUGIN_DIRS": self.USER})
-                self.assertEqual((result.returncode, result.stdout.strip()), (0, f"ARGS={' '.join(args)} DIRS={self.USER}"))
-
-    def test_a_second_window_never_removes_the_copy_another_window_finished(self):
-        # A is preparing the copy and stops; B finishes it and Claude writes its own files into it; A goes on.
-        real = Path.write_bytes
-        state = {"calls": 0, "b": None, "inode": None}
-        def a_pauses(path, data):
-            state["calls"] += 1
-            if state["calls"] == 2 and state["b"] is None:
-                state["b"] = Path(entry.window_mod())  # B, in the same cache, runs to the end
-                (state["b"] / "tsconfig.json").write_text("{}")
-                (state["b"] / ".claude-plugin/types").mkdir()
-                (state["b"] / ".claude-plugin/types/index.d.ts").write_text("//")
-                state["inode"] = state["b"].stat().st_ino
-            return real(path, data)
-        with mock.patch.object(Path, "write_bytes", a_pauses):
-            a = Path(entry.window_mod())
-        b = state["b"]
-        self.assertEqual(a, b, "A uses the finished copy")
-        self.assertEqual(b.stat().st_ino, state["inode"], "B's folder was neither removed nor replaced")
-        for name in entry.MOD_FILES:
-            self.assertEqual((b / name).read_bytes(), (MOD / name).read_bytes(), name)
-        self.assertTrue((b / "tsconfig.json").is_file() and (b / ".claude-plugin/types/index.d.ts").is_file())
-        self.assertEqual(sorted(p.name for p in b.parent.iterdir()), [b.name], "A took back its own .stage-*")
-
-    def test_a_failed_copy_leaves_nothing(self):
-        writes = []
-        real = Path.write_bytes
-        def failing(path, data):
-            writes.append(path)
-            if len(writes) == 3:
-                raise OSError(28, "No space left on device")
-            return real(path, data)
-        with mock.patch.object(Path, "write_bytes", failing):
-            seen = self.start_window([])
-        self.assertEqual((seen["wrapped"], seen["returned"]), (["/usr/bin/claude"], 0))
-        self.assertEqual(sorted(p.name for p in (Path(self.cache.name) / "hearting/session-shell/mods").iterdir()), [])
-
-    def test_nothing_but_the_windows_native_carries_the_mod(self):
-        mod = self.folder()
-        for env_extra, args in (({}, ["-p", "x"]), ({}, ["--print", "x"]), ({}, ["--output-format", "json"]), ({"HEARTING_SHELL_SOCKET": "/x"}, []),
-                                ({"HEARTING_SHELL_SOCKET": "/x"}, ["--continue"]), ({}, ["plugin", "list"])):
-            # a start from inside the window (what its Claude, a worker or a person typed), with the user's own value
-            for child_env in ({"CLAUDE_CODE_PLUGIN_DIRS": self.USER}, {"CLAUDE_CODE_PLUGIN_DIRS": f"{self.USER}:/b", "XDG_CACHE_HOME": "/tmp/other-cache"},
-                              {"CLAUDE_CODE_PLUGIN_DIRS": self.USER, "XDG_CACHE_HOME": f"{self.cache.name}/."}):
-                got = {}
-                def run(exe, command, env):
-                    got.update(exe=exe, command=list(command), env=dict(env))
-                    raise SystemExit(0)
-                with mock.patch.dict(entry.os.environ, {**child_env, **env_extra}), mock.patch.object(entry.os, "execvpe", run):
-                    with self.assertRaises(SystemExit):
-                        entry.main(["claude", "/usr/bin/claude", *args])
-                self.assertEqual((got["exe"], got["command"]), ("/usr/bin/claude", ["/usr/bin/claude", *args]), (args, "no argument"))
-                self.assertEqual(got["env"]["CLAUDE_CODE_PLUGIN_DIRS"], child_env["CLAUDE_CODE_PLUGIN_DIRS"], "the user's value exactly as given")
-        # a registered worker started from a window gets the caller's environment as it was
-        window = {"CLAUDE_CODE_PLUGIN_DIRS": self.USER, "XDG_CACHE_HOME": self.cache.name, "HEARTING_SHELL_SOCKET": "/s", "KEEP": "1"}
-        self.assertEqual(environment_inheritance.inherited_environment(window), {"CLAUDE_CODE_PLUGIN_DIRS": self.USER, "XDG_CACHE_HOME": self.cache.name, "KEEP": "1"})
-        # the mod's folder is named nowhere in the environment code
-        for relative in ("utilities/environment_inheritance.py", "utilities/session-shell/pty_owner.py", "utilities/session-shell/entry.py"):
-            source = (ROOT / relative).read_text()
-            self.assertNotIn("without_window_mod", source, relative)
-            self.assertNotIn("CLAUDE_CODE_PLUGIN_DIRS", source.replace("loads the red-emphasis mod by an argument", ""), relative)
-        self.assertNotIn("emphasis", (ROOT / "utilities/environment_inheritance.py").read_text())
-        self.assertTrue(mod.is_dir())
+    def test_the_window_start_carries_nothing_for_the_mod(self):
+        entry = (ROOT / "utilities/session-shell/entry.py").read_text()
+        for word in ("plugin-dir", "emphasis", "CLAUDE_CODE_PLUGIN_DIRS"):
+            self.assertNotIn(word, entry)
 
 
 class ReviewRound2Test(unittest.TestCase):

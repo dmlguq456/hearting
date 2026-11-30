@@ -44,6 +44,13 @@ PLUGIN_NAME = "hearting-claude"
 MARKETPLACE_ROOT = ADAPTER / "plugin-marketplace"
 MARKETPLACE = MARKETPLACE_ROOT / ".claude-plugin" / "marketplace.json"
 PLUGIN_ROOT = MARKETPLACE_ROOT / "plugins" / PLUGIN_NAME
+# The red-emphasis mod: its source stays at `adapters/claude/mods/emphasis-color/` (like
+# `skills/` and `hooks/`); the marketplace folder is generated, so the generator copies the three
+# files and `--check` compares them. The user turns it on in Claude's settings; this never does.
+MOD_NAME = "hearting-emphasis-color"
+MOD_SOURCE = ADAPTER / "mods" / "emphasis-color"
+MOD_ROOT = MARKETPLACE_ROOT / "plugins" / MOD_NAME
+MOD_FILES = (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.js")
 SKILLS = ADAPTER / "skills"
 # Stage skills stay in adapters/claude/skills (workers read them by path) but are not
 # copied into the plugin, so they never enter the main session's skill list.
@@ -116,7 +123,12 @@ def marketplace_json() -> dict:
                 "description": (
                     "Portable agent harness — skills/agents/hooks projection for Claude Code."
                 ),
-            }
+            },
+            {
+                "name": MOD_NAME,
+                "source": f"./plugins/{MOD_NAME}",
+                "description": "Draws **strong** spans of Claude answers in red.",
+            },
         ],
     }
 
@@ -192,6 +204,30 @@ def check_portable_bundle(stale: list[str]) -> None:
                 if target.is_file() and target not in expected_targets:
                     stale.append(str(target.relative_to(ROOT)))
 
+def sync_mod() -> None:
+    for relative in MOD_FILES:
+        if not (MOD_SOURCE / relative).is_file():
+            raise SystemExit(f"Claude emphasis mod file is missing: {MOD_SOURCE / relative}")
+    if MOD_ROOT.exists():
+        shutil.rmtree(MOD_ROOT)
+    for relative in MOD_FILES:
+        destination = MOD_ROOT / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(MOD_SOURCE / relative, destination)
+
+
+def check_mod(stale: list[str]) -> None:
+    expected = {MOD_ROOT / relative for relative in MOD_FILES}
+    for relative in MOD_FILES:
+        source, target = MOD_SOURCE / relative, MOD_ROOT / relative
+        if not source.is_file() or not target.is_file() or target.read_bytes() != source.read_bytes():
+            stale.append(str(target.relative_to(ROOT)))
+    if MOD_ROOT.exists():
+        for target in MOD_ROOT.rglob("*"):
+            if target.is_file() and target not in expected and not _bytecode_cache(target):
+                stale.append(str(target.relative_to(ROOT)))
+
+
 def sync() -> None:
     if not SKILLS.exists():
         raise SystemExit(f"Claude native skills are missing: {SKILLS}")
@@ -231,6 +267,7 @@ def sync() -> None:
     for name in UTIL_BUNDLE:
         shutil.copy2(UTILITIES_SOURCE / name, plugin_utils / name)
     sync_portable_bundle()
+    sync_mod()
 
 
 def check_file(path: Path, expected: str, stale: list[str]) -> None:
@@ -255,6 +292,7 @@ def _bytecode_cache(path: Path) -> bool:
 def check() -> int:
     stale: list[str] = []
     check_portable_bundle(stale)
+    check_mod(stale)
 
     check_file(
         PLUGIN_ROOT / ".claude-plugin" / "plugin.json",
