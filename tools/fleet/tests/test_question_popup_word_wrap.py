@@ -149,15 +149,21 @@ class Popup(unittest.TestCase):
                 for whole in ("스테이징만 먼저 반영하고 하루 동안 지켜보기 (recommended)", "Staging and production together today",
                               "운영 반영 전에 하루 동안 오류 기록을 지켜봅니다. " + WIDE, EN):
                     self.assertIn(whole, joined)
-                self.assertEqual({key for row in display["options"] for text, key in row if "recommended" in text}, {"dim"})
+                from tools.fleet.palette import style_components
+                recommendation = [style_components(key) for row in display["options"] for text, key in row
+                                  if "recommended" in text]
+                self.assertTrue(recommendation and all(part["dim"] for part in recommendation))
 
-    def test_a_table_in_the_question_draws_as_on_main(self):
-        from tools.fleet.explorer.transcript import table_parts
+    def test_a_table_in_the_question_has_a_box_and_keeps_its_cells(self):
         table = "어느 쪽으로 할까요?\n| 안 | 시간 | 위험 |\n|---|---|---|\n| 스테이징 먼저 | 하루 | 낮음 |\n| 운영과 함께 | 오늘 | 높음 |"
         display = self.present({"id": "q", "question": table, "choices": ["먼저", "함께"]}, 40)
-        drawn = [row for line in table_parts(table.splitlines(), 36) if isinstance(line, list) for row in line]
-        self.assertTrue(drawn)
-        self.assertEqual(display["body"][1:], drawn)
+        body = texts(display["body"])
+        self.assertEqual(body[1], "")
+        drawn = body[2:]
+        self.assertTrue(drawn[0].startswith("┌") and drawn[-1].endswith("┘"))
+        self.assertEqual(len(set(map(cells, drawn))), 1)
+        self.assertIn("스테이징 먼저", drawn[3])
+        self.assertIn("운영과 함께", drawn[5])
 
 
 if __name__ == "__main__":

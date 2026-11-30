@@ -246,34 +246,41 @@ def _cut(segments, width):
     return out
 
 
-def table_rows(header, aligns, body, width):
-    """An aligned table as rows: the header in Fleet's table-head key, a ``┈`` rule the table's width,
-    then the body. Over ``width`` the widest columns narrow first and their cells wrap inside the column
-    (no column goes under 6 cells, 12 for a wider header; nothing is cut). A table that cannot fit even
-    so is ``None`` (the caller draws its lines as written). A short row gets empty cells; cells over
-    the header's count join the last one with `` | ``."""
-    count = len(header)
-    rows = []
+def table_records(body, count):
+    """Give each table row its header's field count, keeping any surplus text in the last field."""
     for cells in body:
         cells = list(cells)
         if len(cells) < count:
             cells += [""] * (count - len(cells))
         elif len(cells) > count:
             cells = cells[:count - 1] + [" | ".join(cells[count - 1:])]
-        rows.append(cells)
-    head = [_cell_spans(cell, "head") for cell in header]
-    grid = [[_cell_spans(cell, "soft") for cell in row] for row in rows]
-    natural = [max([_width(head[i])] + [_width(row[i]) for row in grid]) for i in range(count)]
-    floors = [min(natural[i], max(_FLOOR, min(_width(head[i]), _HEAD_FLOOR))) for i in range(count)]
-    room = width - _GAP * (count - 1)
+        yield cells
+
+
+def fit_table_columns(natural, floors, room):
+    """Shrink the widest columns first, down to their display floors."""
     if sum(floors) > room:
         return None
     sizes = list(natural)
-    while sum(sizes) > room:
-        index = max((i for i in range(count) if sizes[i] > floors[i]), key=lambda i: sizes[i], default=None)
-        if index is None:
-            return None
+    for _ in range(sum(sizes) - room):
+        index = max((i for i in range(len(sizes)) if sizes[i] > floors[i]), key=sizes.__getitem__)
         sizes[index] -= 1
+    return sizes
+
+
+def table_rows(header, aligns, body, width):
+    """An aligned table as rows: the header in Fleet's table-head key, a ``┈`` rule the table's width,
+    then the body. Over ``width`` the widest columns narrow first and their cells wrap inside the column
+    (no column goes under 6 cells, 12 for a wider header; nothing is cut). A table that cannot fit even
+    so is ``None`` (the caller draws its lines as written)."""
+    count = len(header)
+    head = [_cell_spans(cell, "head") for cell in header]
+    grid = [[_cell_spans(cell, "soft") for cell in row] for row in table_records(body, count)]
+    natural = [max([_width(head[i])] + [_width(row[i]) for row in grid]) for i in range(count)]
+    floors = [min(natural[i], max(_FLOOR, min(_width(head[i]), _HEAD_FLOOR))) for i in range(count)]
+    sizes = fit_table_columns(natural, floors, width - _GAP * (count - 1))
+    if sizes is None:
+        return None
 
     def draw(cells):
         wrapped = [_wrap_cell(cells[i], sizes[i]) for i in range(count)]

@@ -3053,6 +3053,16 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                      "next_action": replacement.get("next_action", "same-command"),
                      "retry_when": replacement.get("retry_when", ""),
                      "next_step": replacement.get("retry_when") or replacement.get("next_step", "Retry resume_command after the exact launch settles.")}
+        if replacement["reason"] == "replacement-process-live":
+            # What is still alive, and the command that starts the replacement once it has ended. A kept answer
+            # waits on the one automatic resume (`capacity_auto_resume`); the live part is checked again at launch.
+            attention.update({key: replacement[key] for key in ("detail", "live_kind", "live_pids") if key in replacement})
+            kept = bool(dispatch_replacement._retained_corrections(jobs, aid))
+            attention["next_step"] = (f"No replacement started: the owner's {replacement.get('live_kind', 'process')} "
+                f"{', '.join(replacement.get('live_pids') or ['-'])} is still alive. "
+                f"{'The answer is kept; run' if kept else 'Run'} resume_command once it has ended.")
+            if kept:
+                attention["required_action"] = "resume-later"
         # A refusal with its own next_step and no retry condition is not
         # cleared by running the same command again.
         if (replacement["reason"] == "replacement-parent-identity-unproven"
@@ -3718,9 +3728,11 @@ def _arm_capacity_resume(result, path, jobs):
         return {**result, "state": "waiting-capacity", "retry_at": armed["resume_at"],
                 "auto_resume": armed, "required_action": "wait-for-auto-resume",
                 "parent_next": "end-turn", "parent_next_reason": "launch-auto-resume",
-                "next_step": f"Nothing failed: the owner did not start and nothing ran. The runtime runs "
-                    f"resume_command itself at {armed['resume_at']} and then leaves this session one notice "
-                    "of the result; there is nothing to run now. resume_command stays valid to try earlier."}
+                "next_step": ("Nothing failed: the owner did not start and nothing ran. " if not result.get("live_pids") else
+                    f"The answer is kept; the owner's {result.get('live_kind', 'process')} "
+                    f"{', '.join(result['live_pids'])} is still alive, so no replacement started. ")
+                    + f"The runtime runs resume_command itself at {armed['resume_at']} and then leaves this session one "
+                    "notice of the result; there is nothing to run now. resume_command stays valid to try earlier."}
     if armed.get("cause") == "launch-capacity":
         return {**result, "auto_resume": armed, "required_action": "wait-for-auto-resume",
                 "parent_next": "end-turn", "parent_next_reason": "launch-capacity-auto-resume",
