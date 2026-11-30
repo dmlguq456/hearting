@@ -993,12 +993,13 @@ Tab and closing/reopening retain each question's mark, its default/explicit
 provenance, and its draft. Enter's existing next-field behavior stays.
 Its one localized guidance row reads
 `↑↓ choose · type to write · Enter send · Tab next · Esc/Ctrl+] back` before writing,
-and `Enter send · Ctrl+J newline · ↑ choices · Tab next · Esc/Ctrl+] back` while writing
+and `Enter send · \→Enter newline · ↑ choices · Tab next · Esc/Ctrl+] back` while writing
 (without `↑ choices` when no choices exist). The existing key packing shortens narrow
 rows, leaving out `Tab next` first, then `↑ choices`: in a popup narrower than 64 cells the
 closing key reads `Esc/Ctrl+] 뒤로` in Korean, so a 50-cell popup (46 inside) keeps
-`Enter 보내기 · Ctrl+J 줄바꿈 · Esc/Ctrl+] 뒤로` on its one row while writing (11-26: Enter, which
-sends, stays named), and narrower than 50 cells it reads `Esc back` (`Esc 뒤로`), so 46-48-cell
+`Enter 전송 · \→Enter 줄바꿈 · Esc/Ctrl+] 뒤로` on its one row while writing (11-26: Enter, which
+sends, stays named). Here `\→Enter` means type a backslash, then press Enter. In a secret
+answer the editor names Enter to send. Narrower than 50 cells it reads `Esc back` (`Esc 뒤로`), so 46-48-cell
 popups keep the line-break key too.
 A written answer takes lines (11-26, the person: "질문 답변에서 줄바꿈이 안되네.. 내가 자유도
 높이라고 했지 않나?"), alike in the shell's question popup and Fleet's question board. Enter
