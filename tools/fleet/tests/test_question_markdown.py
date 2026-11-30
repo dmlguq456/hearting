@@ -88,6 +88,9 @@ class Markdown(unittest.TestCase):
         self.assertTrue(struck["strike"] and struck["bold"])
         self.assertFalse(style_components(row[1][1])["bold"])
 
+    def test_a_terminal_control_keeps_the_existing_space(self):
+        self.assertEqual(plain(question_rows("질문 본문 \u009b7m뒤 글", 40)), ["질문 본문  7m뒤 글"])
+
     def test_table_boxes_and_folded_fields_keep_numbers_and_units(self):
         boxed = plain(question_rows(TABLE, 44))
         self.assertTrue(boxed[0].startswith("┌") and boxed[-1].endswith("┘"))

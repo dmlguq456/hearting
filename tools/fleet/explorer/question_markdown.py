@@ -9,11 +9,11 @@ import unicodedata
 
 from .grid import cell_width
 from .style import CHOICE_DETAIL, RECOMMENDATION, question_style, question_style_parts
-from .transcript import _table_end, fit_table_columns, split_cells, table_aligns, table_records
+from .transcript import _table_end, clean, fit_table_columns, split_cells, table_aligns, table_records
 from ..session_line import wrap_segments, wrap_words
 
 
-_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+_DIRECTION_MARKS = re.compile(r"[\u061c\u200e\u200f\u2028\u2029]")
 _TICKS = re.compile(r"`+")
 _DELIMITERS = re.compile(r"\*+|_+|~+")
 _ADDRESS = re.compile(
@@ -30,7 +30,8 @@ _NUMBER = re.compile(r"[+−-]?[$€£]?(?:\d+(?:[.,]\d+)*|\.\d+)(?:\s?(?:%|°[C
 
 
 def _safe(text):
-    return _CONTROLS.sub("", str(text).replace("\r\n", "\n").replace("\r", "\n")).expandtabs(4)
+    text = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    return _DIRECTION_MARKS.sub("", clean(text)).expandtabs(4)
 
 
 def _key(base, flags="", hue=None):
