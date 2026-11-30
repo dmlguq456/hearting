@@ -8,7 +8,7 @@ the existing ones, and the caller is the session `prompt` names
 what a request's work state records and what its one-line message says.
 ``steward`` is the peer-steward module.
 
-Order of record and seal (the request lock is outermost and is never held while
+Order of record and seal (an individual record lock is never held while
 a message is sealed or delivered): one locked update reserves the message in
 the request record with its number and transfer ref; the message is sealed
 under exactly those; the `on_prepared` callback applies the reservation before
@@ -197,40 +197,59 @@ def _started_pane(steward, me, name):
 
 # --- request ---------------------------------------------------------------
 
+def _resolve(steward, target):
+    import peer_address
+    identity, reason = peer_address.resolve(target, server=steward._HERDR_SESSION)
+    sid = steward.peer_message.usable_session_id((identity or {}).get("session_id"))
+    if identity is None or reason or identity.get("harness") not in steward._PROMPT_HARNESSES or not sid:
+        return None, reason or "target-session-unresolved"
+    return {**identity, "session_id": sid}, None
+
+
 def request(args, steward):
     me = _me(steward)
     if me is None:
         return _refuse("request=-", "sender-unknown")
-    discussion = getattr(args, "discussion", False)
+    other = getattr(args, "discuss_with", None)
+    discussion = getattr(args, "discussion", False) or other is not None
+    synthesis = getattr(args, "synthesis", False)
+    existing = _ID.fullmatch(args.target or "")
+    cancel = getattr(args, "cancel", False)
     deadline = getattr(args, "deadline", None)
-    if discussion and (_ID.fullmatch(args.target or "") or getattr(args, "route", None)):
+    if (discussion and getattr(args, "route", None)) or (other is not None and existing):
         return _refuse("request=-", "discussion-needs-new-request")
+    if synthesis and not existing:
+        return _refuse("request=-", "discussion-needs-request-id")
     if deadline is not None and not discussion:
         return _refuse("request=-", "deadline-needs-discussion")
     if deadline is not None and deadline <= time.time():
         return _refuse("request=-", "deadline-past")
-    if _ID.fullmatch(args.target or ""):
+    if existing:
         if getattr(args, "route", None):
             return _refuse("request=%s" % args.target, "route-needs-new-request")
-        if getattr(args, "cancel", False):
+        if discussion or synthesis or cancel:
+            record = pr.load(args.target)
+            if record and pr.discussion_parent(record) and (not cancel or not pr.revision_of(record, 2)):
+                return _paired_request(args, steward, me, record)
+            if discussion or synthesis:
+                return _refuse("request=-", "discussion-needs-new-request")
+        if cancel:
             return _cancel(args, steward, me)
         return _revise(args, steward, me)
-    if getattr(args, "cancel", False):
+    if cancel:
         return _refuse("request=-", "cancel-needs-request-id")
     body = _read_body(args).rstrip("\n")
     if not body.strip():
         return _refuse("request=-", "empty-body")
-    import peer_address
-    identity, reason = peer_address.resolve(args.target, server=steward._HERDR_SESSION)
-    sid = steward.peer_message.usable_session_id((identity or {}).get("session_id"))
-    if (identity is None or reason or identity.get("harness") not in steward._PROMPT_HARNESSES
-            or not sid):
+    identity, reason = _resolve(steward, args.target)
+    if identity is None:
         # A request is bound to one exact session. An address Hearting cannot
         # resolve is refused, never kept pending under a guessed recipient.
         if reason == "target-name-not-found" and (pane := _started_pane(steward, me, args.target)):
             return _refuse("request=-", reason, 5, pane=pane,
                            hint="use-pane-address-instead-of-name")
-        return _refuse("request=-", reason or "target-session-unresolved", 5)
+        return _refuse("request=-", reason, 5)
+    sid = identity["session_id"]
     recipient = {"harness": identity["harness"], "session_id": sid}
     if recipient == me:
         return _refuse("request=-", "request-to-self")
@@ -245,12 +264,87 @@ def request(args, steward):
         body += _route_notes(me, alias(), routes)
     title = args.title or body.strip().splitlines()[0]
     label = args.rev or ""
+    pair = None
+    if other is not None:
+        peer, reason = _resolve(steward, other)
+        if peer is None or pr._same(peer, me) or pr._same(peer, recipient):
+            return _refuse("request=-", reason or "discussion-peers-not-distinct", 5 if reason else 1)
+        pair = dict(recipient=pr._identity(_endpoint(steward, peer)), address=pr.clean(other, 200),
+                    digest=hashlib.sha256(body.encode()).hexdigest())
     record, reserved = pr.open_request(_endpoint(steward, me), _endpoint(steward, recipient),
                                        title=title, address=args.target, label=label,
-                                       discussion=discussion, deadline=deadline)
+                                       discussion=discussion, deadline=deadline, pair=pair)
+    if pair:
+        return _paired_request(args, steward, me, record, body=body)
     pane = identity.get("pane") if recipient["harness"] == "codex" else None
     return _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, pane=pane,
                                 discussion=discussion)
+
+
+def _open_pair(steward, me, records, body):
+    import peer_address
+
+    root = records[0]
+    pair = root["discussion_pair"]
+    if "summary" in pair:
+        return _refuse("request=" + root["id"], "discussion-closed")
+    if len(records) == 1:
+        peer, _ = pr.open_request(root["requester"], pair["recipient"], title=root["title"],
+                                  address=pair["address"], label=pair["label"], parent=root)
+        records.append(peer)
+    print("request=%s request=%s" % (root["id"], pair["id"]), flush=True)
+    if not body:
+        for record in records:
+            if opening := pr.revision_of(record, 1):
+                body = (steward.peer_message.read_peer_payload(opening["transfer_ref"]) or {}).get("body", "")
+                break
+    if hashlib.sha256(body.encode()).hexdigest() != pair["digest"]:
+        return _refuse("request=" + root["id"], "discussion-opening-mismatch")
+    code = 0
+    for record in records:
+        record = pr.load_settled(record["id"])
+        if record["state"] == "preparing":
+            entry = pr.unconfirmed(record)[0]
+            pane = record.get("address")
+            if record["recipient"]["harness"] != "codex" or not peer_address.is_pane_address(pane):
+                pane = None
+            code = _send_handed_request(steward, me, record["recipient"], record, entry, body,
+                                        entry["label"], (), pane=pane, discussion=True) or code
+    if code:
+        print("request=%s delivery=refused next=%s %s --discussion"
+              % (root["id"], pr.REQUEST_COMMAND, root["id"]))
+    return code
+
+
+def _paired_request(args, steward, me, record, *, body=None):
+    head = "request=" + record["id"]
+    if not pr._same(pr.current_requester(record), me):
+        return _refuse(head, "not-the-requester")
+    try:
+        with pr.discussion_lock(record):
+            if getattr(args, "cancel", False):
+                root = pr.load(pr.discussion_parent(record)) or {}
+                records = pr.settle_discussion(record, stop=True)
+                codes = [_cancel(argparse.Namespace(target=item["id"], reason=args.reason), steward, me)
+                         for item in records if item["state"] in pr._OPEN_STATES + ("preparing",)
+                         and not pr.revision_of(item, 2)]
+                code = max(codes) if codes else _refuse(head, "request-closed")
+                if "summary" not in root.get("discussion_pair", {}):
+                    print(records[0]["discussion_pair"]["summary"])
+                return code
+            body = _read_body(args).rstrip("\n") if body is None else body
+            if getattr(args, "synthesis", False):
+                if not body.strip() or len(body.encode()) > 16384:
+                    return _refuse(head, "discussion-synthesis-body-invalid")
+                root = pr.settle_discussion(record, summary=body)[0]
+                if root["discussion_pair"]["summary"] != body:
+                    return _refuse(head, "discussion-closed")
+                print(head)
+                return 0
+            return _open_pair(steward, me, pr.settle_discussion(record), body)
+    except (OSError, ValueError) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else ""
+        return _refuse(head, reason if re.fullmatch(r"[a-z0-9-]+", reason) else "request-incomplete")
 
 
 def _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, *, pane=None, assigned=False,
@@ -386,7 +480,7 @@ def _abort_handed_request(request_id, entry):
 
 def _notify_handed_cancel(steward, me, record):
     request_id, cancel = record["id"], record["cancel"]
-    if cancel["notice_ref"]:
+    if cancel["notice_ref"] or _handed_over(steward, record):
         return
     recipient = pr.current_recipient(record)
     revision = record["revisions"][-1]["n"] if record["revisions"] else 1
@@ -478,8 +572,12 @@ def resolve_reservation(steward, jobs, latest, request_id):
             kind = "cancelled-after"
     text = ui_translator()("handover." + kind, route=",".join(routes), holder=holder, request=request_id, reason=reason)
     old = record["requester"]
-    session_notice.notify(old["harness"], old["session_id"], key=f"handover:{request_id}:{kind}",
-                          subject="Route handover", text=text.strip(), jobs=jobs)
+    try:
+        session_notice.notify(old["harness"], old["session_id"], key=f"handover:{request_id}:{kind}",
+                              subject="Route handover", text=text.strip(), jobs=jobs)
+    except ValueError as exc:
+        if kind not in {"fire", "cancelled-after"} or str(exc) != "notice-key-identity-conflict":
+            raise
     if not word:
         if reason and entry:
             _abort_handed_request(request_id, entry)
@@ -564,11 +662,12 @@ def _revise(args, steward, me):
     try:
         # The number (a new revision, or a follow-up's serial) is fixed in this one
         # locked update, and the message is sealed under exactly that number.
-        record, reserved = pr.reserve_message(
-            request_id, label=args.rev, digest=hashlib.sha256(body.encode()).hexdigest() if discussion else None,
-            received=_receipts(steward, me) if discussion else None)
-    except ValueError as exc:
-        return _refuse(head, str(exc))
+        with pr.discussion_lock(record):
+            record, reserved = pr.reserve_message(
+                request_id, label=args.rev, digest=hashlib.sha256(body.encode()).hexdigest() if discussion else None,
+                received=_receipts(steward, me) if discussion else None)
+    except (OSError, ValueError) as exc:
+        return _refuse(head, "request-incomplete" if isinstance(exc, OSError) else str(exc))
     if reserved.get("reused"):
         return _reused(steward, "%s followup=%d" % (head, reserved["n"]), reserved["ref"])
     recipient = pr.current_recipient(record)
@@ -586,8 +685,19 @@ def _revise(args, steward, me):
         pr.confirm(request_id, reserved["ref"], ref)
         state["n"] = number
 
-    rc, outcome, ref, via, why = _send(steward, _label(steward, recipient), body,
-                                       recipient, seal, line, refs, commit, ref=reserved["ref"])
+    with contextlib.ExitStack() as sending:
+        if new_revision:
+            try:
+                sending.enter_context(pr.discussion_lock(record))
+            except OSError:
+                with contextlib.suppress(OSError, ValueError):
+                    pr.abort(request_id, reserved["ref"])
+                return _refuse(head, "request-incomplete")
+        rc, outcome, ref, via, why = _send(steward, _label(steward, recipient), body,
+                                           recipient, seal, line, refs, commit, ref=reserved["ref"])
+        if new_revision and pr.discussion_parent(record):
+            with contextlib.suppress(OSError, ValueError):
+                pr.settle_discussion(record)
     if "n" not in state:
         pr.abort(request_id, reserved["ref"])
         return _refuse(head, why or "seal-failed", rc or 5)
@@ -814,6 +924,23 @@ def _show_discussion_next(steward, record, revision, me, *, report=None):
             print("report-%s: %s" % (kind, command))
 
 
+def _show_pair(steward, record, me, *, allow_next):
+    records = pr.settle_discussion(record)
+    pair = records[0]["discussion_pair"]
+    if "summary" in pair:
+        print(pair["summary"])
+    elif allow_next and len(records) == 2 and all(item["state"] in pr._CLOSED_STATES for item in records):
+        print('next=%s %s "<결론>" --synthesis' % (pr.REQUEST_COMMAND, record["id"]))
+    elif allow_next and any(item["state"] in pr._CLOSED_STATES and not pr.discussion_partial(item)
+                            for item in records):
+        print("next=%s %s --cancel" % (pr.REQUEST_COMMAND, record["id"]))
+    elif allow_next and pr.discussion_cross_ready(record, received := _receipts(steward, me)):
+        for item in records:
+            if item["state"] in pr._OPEN_STATES and pr.discussion_followup_ready(
+                    item, pr.current_revision(item), received):
+                print('next=%s %s "<추가 확인>"' % (pr.REQUEST_COMMAND, item["id"]))
+
+
 def show(args, steward):
     me = _me(steward)
     if me is None:
@@ -895,6 +1022,9 @@ def show(args, steward):
         print("--- %s (sealed body) ---" % label)
         print(body.rstrip("\n"))
         print("--- end ---")
-    if discussion and status == 0:
+    if pr.discussion_parent(record) and pr._same(pr.current_requester(record), me):
+        with contextlib.suppress(OSError, ValueError), pr.discussion_lock(record):
+            _show_pair(steward, record, me, allow_next=status == 0)
+    elif discussion and status == 0:
         _show_discussion_next(steward, record, revision, me, report=report)
     return status
