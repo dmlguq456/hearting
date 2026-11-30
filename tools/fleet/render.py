@@ -69,6 +69,7 @@ from .model import (fmt_min, dash, project_of, exec_child_is_wait,
 from . import gitinfo, titles
 from .config import ui_text
 from .palette import _HUE_OF, _KIND_256, _ZONE_256, harness_spin, hue_colors
+from .explorer.style import normalize_style, question_style_parts
 from .palette import KIND_FIELDS as _KIND_FIELDS
 from .work_titles import readable as _readable_name, resource_name as _resource_name, resource_title_key, subject_command
 from .collectors import compute_hosts as _compute_hosts
@@ -238,6 +239,24 @@ _TINT_PAIR = {}    # (tint_char, hue_char) → curses attr — the (fg, tint_bg)
 
 def _key_attr(key, tint=None):
     """Attr for a color_key, composed with the row's tint background when active (spec §5.3)."""
+    if markdown := question_style_parts(key):
+        base, flags = markdown
+        attr = _key_attr(normalize_style(base)[0], tint)
+        no_color = bool(os.environ.get("NO_COLOR")) or not getattr(curses, "COLORS", 0)
+        if no_color:
+            attr &= ~curses.A_COLOR
+        if "b" in flags:
+            attr |= curses.A_BOLD
+        if "i" in flags:
+            italic = getattr(curses, "A_ITALIC", 0)
+            try:
+                italic = italic if curses.tigetstr("sitm") else 0
+            except curses.error:
+                pass
+            attr |= italic or curses.A_UNDERLINE
+        if "u" in flags or ("c" in flags and no_color):
+            attr |= curses.A_UNDERLINE
+        return attr
     if tint is None or not _TINT_OK:
         return _COLOR.get(key, 0)
     hue, attr = _HUE_OF.get(key, ("d", 0))
@@ -3672,6 +3691,11 @@ _EXPLORER_DRAW_CACHE = None
 _EXPLORER_PAINT_ROW_MAX_BYTES = 40 * 1024
 
 
+def _is_question_strike(key):
+    markdown = question_style_parts(key)
+    return markdown is not None and "s" in markdown[1]
+
+
 def _explorer_paint_runs(frame, height, width):
     """Compile one immutable cell frame; animation and attributes stay live."""
     from itertools import groupby
@@ -3708,9 +3732,11 @@ def _explorer_paint_runs(frame, height, width):
             lead = 0
             while glyphs[lead] == "":
                 lead += 1
-            if (len(text) == len(glyphs) - lead and text.isascii() and text.isprintable()) or (
-                    all(run_safe(char) for char in text)
-                    and sum(cell_width(char) for char in text) == len(glyphs) - lead):
+            # Strike needs each cell's width and any attached combining marks.
+            if not _is_question_strike(style[0]) and (
+                    (len(text) == len(glyphs) - lead and text.isascii() and text.isprintable())
+                    or (all(run_safe(char) for char in text)
+                        and sum(cell_width(char) for char in text) == len(glyphs) - lead)):
                 runs.append((y, start + lead, text, style))
             else:
                 runs.extend((y, start + offset, glyph, style)
@@ -3732,10 +3758,14 @@ def _draw_explorer_frame(stdscr, frame, snapshot, *, stale=False):
     # The composed frame keeps the approved still glyph; working marks turn here, like Fleet's.
     spin = _SPIN[int(time.time() * 10) % len(_SPIN)]
     if frame.cells:
+        from .explorer.grid import cell_width
         dim = getattr(curses, "A_DIM", 0) if stale else 0
         attrs = {}
+        struck = set()
         runs = _explorer_paint_runs(frame, h, w)
         for style in dict.fromkeys(run[3] for run in runs):
+            if _is_question_strike(style[0]):
+                struck.add(style)
             try:
                 attrs[style] = _key_attr(*style) | dim
             except Exception:
@@ -3758,6 +3788,14 @@ def _draw_explorer_frame(stdscr, frame, snapshot, *, stale=False):
                 continue
             if not stale and style[0] in _EXPLORER_SPIN_KEYS and "⠏" in text:
                 text = text.replace("⠏", spin)
+            if style in struck:
+                # A combining stroke can split wide glyphs during shaping.
+                # Keep the glyph and its marks intact and dim it in that case.
+                width = cell_width(text[0])
+                if width > 1:
+                    attr |= curses.A_DIM
+                elif width == 1 and not text[0].isspace():
+                    text += "\u0336"
             try:
                 stdscr.addstr(y, x, text, attr)
             except Exception:
