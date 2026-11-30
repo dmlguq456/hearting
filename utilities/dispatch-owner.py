@@ -1005,10 +1005,13 @@ def main(argv):
         allocation = (
             sealed_context.get("allocation")
             if sealed_context and isinstance(sealed_context.get("allocation"), dict)
-            else _defaults.query_allocation(config)
+            else _allocation.with_light_history(_defaults.query_allocation(config))
         )
+        allocation = _allocation.allocation_for_profile(allocation, profile)
         counts = (
-            _allocation.attempt_counts(jobs, window=allocation["window"])
+            _allocation.attempt_counts(
+                jobs, window=allocation["window"], allocation=allocation, profile=profile,
+            )
             if allocation["strategy"] in {_allocation.STRATEGY, "capacity-aware", "balanced"}
             else {harness: 0 for harness in _allocation.HARNESSES}
         )

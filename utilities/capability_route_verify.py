@@ -554,13 +554,17 @@ def _verify_route(route, expected_cwd, *, allow_stale_registry):
     if allocation is not None:
         required = {"strategy", "window", "harness_order"}
         optional = {"usage_gate_used_percent", "depth_affinity", "depth_affinity_weight", "usage_headroom_exponent",
-                    "harness_weights", "field_weights", "owner_order"}
+                    "harness_weights", "field_weights", "owner_order", "split_light_history"}
         if not isinstance(allocation, dict) or not required <= set(allocation) or set(allocation) - required - optional:
             raise ValueError("invalid dispatch_allocation shape")
         if allocation.get("strategy") not in {
             "config-order", "least-recent-attempts", "capacity-aware", "balanced"
         }:
             raise ValueError("invalid dispatch_allocation strategy")
+        if "split_light_history" in allocation and (
+            allocation["split_light_history"] is not True or allocation["strategy"] != "balanced"
+        ):
+            raise ValueError("invalid dispatch_allocation split_light_history")
         window = allocation.get("window")
         if (
             not isinstance(window, int)

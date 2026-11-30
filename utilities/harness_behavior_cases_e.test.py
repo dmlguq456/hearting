@@ -140,6 +140,13 @@ class RegisteredOwnerTest(unittest.TestCase):
                         for tier in tiers:
                             self.assertNotRegex(line, rf"(?<![\w./-]){tier}(?![\w./-])")
 
+    def test_fixture_replaces_the_model_of_a_quoted_direct_profile(self):
+        source = "CFG_MODEL_PROFILE_LIGHT='model/provider/account-model:max' # comment\n"
+        self.assertEqual(
+            ce.fixture_models_conf(source, "fixture/hearting-fixture"),
+            "CFG_MODEL_PROFILE_LIGHT='model/fixture/hearting-fixture:max' # comment\n",
+        )
+
     def test_script_probes_once_then_ends_the_owner_with_a_typed_handoff(self):
         scenario = ce.OwnerPublishRegisteredScenario()
         scenario.port = 9

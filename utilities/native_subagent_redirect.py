@@ -69,13 +69,13 @@ _ARGUMENTS = {"claude": {"description", "prompt", "subagent_type", "run_in_backg
 # The agent name a call gives, and the depth its route runs at (capabilities/unit.md, the name table).
 NAMES = {
     "light": "light", "Explore": "light", "explorer": "light", "explore": "light", "memory-scout": "light",
-    "balanced": "balanced", "worker": "balanced", "default": "balanced",
-    "general-purpose": "balanced-deep", "Plan": "balanced-deep",
+    "balanced": "balanced", "worker": "balanced", "default": "balanced", "general-purpose": "balanced",
+    "Plan": "balanced-deep",
     "deep": "deep",
 }
-UNNAMED = {"claude": "balanced-deep", "codex": "balanced"}
 # The agent a call without a name runs as, and the agents the harness itself defines.
 DEFAULT_AGENT = {"claude": "general-purpose", "codex": "default"}
+UNNAMED = {harness: NAMES[name] for harness, name in DEFAULT_AGENT.items()}
 BUILT_IN = {"claude": {"Explore", "Plan", "general-purpose"}, "codex": {"default", "worker", "explorer"}}
 # Names Hearting once shipped a definition for and no longer does: with no definition anywhere the native call
 # has nothing to run, so such a call is taken like a built-in's.

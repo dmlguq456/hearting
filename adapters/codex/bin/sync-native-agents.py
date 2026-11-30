@@ -53,7 +53,7 @@ Report completed steps, verification and remaining gaps.
     "general-purpose": {
         "description": (
             "General-purpose delegated agent for research, code search, and "
-            "multi-step tasks on the balanced-deep budget." + _UNIT_ROUTE.format(depth="balanced-deep")
+            "multi-step tasks. The default budget is balanced." + _UNIT_ROUTE.format(depth="balanced")
         ),
         "instructions": """You are a delegated general-purpose agent.
 Complete the assigned task fully — don't gold-plate, but don't leave it half-done.
