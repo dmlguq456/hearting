@@ -108,7 +108,7 @@ class ParkedPanel(unittest.TestCase):
     def project(self):
         calls = []
 
-        def statusline(harness, sid):
+        def statusline(harness, sid, **kwargs):
             calls.append(sid)
             return (0, 1 if sid == NEW else 0), "route 1" if sid == NEW else ""
 
