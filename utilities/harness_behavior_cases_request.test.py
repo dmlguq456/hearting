@@ -323,6 +323,8 @@ const t=text=>({text}),title='검토 제목 9c4f7d',paint={harness:t('codex'),mo
 const req=(glyph,kind,status,id='rq-aaaaaa',way=glyph==='→'?'→':'←')=>({id,way,glyph,who:'[b2]',title,status,age:'2m',kind,paint,details:[],body:[]});
 const route=(state,glyph)=>({id:'rt-a',title,state,kind:state,shape:'one-shot',kind_word:'code',role:'owner',elapsed:'3m',
   paint:{glyph:t(glyph),harness:t('claude')}});
+const opus={harness:t('claude'),model_text:t('claude-opus-5-5'),effort:t('xhigh')};
+const done=(name,repo,age,pt=paint)=>({id:'rq-dddddd',way:'→',glyph:'✓',who:'[c2]',...(repo?{repo}:{}),title:name,status:'final answer',age,kind:'request-done',paint:pt,details:[],body:[]});
 const message={way:'←',who:'[b2]',harness:'codex',when:'09:01',kind:'reply',text:title+' · open'};
 // A received message whose three lines quote a route box with the request in it (the review's screen, 72 cells).
 const quoting=['│ ╭─ ROUTE ─────────── ›─╮ │','│ │ ← [b2] '+title+' · open │ │','│ ╰────────────────────╯ │']
@@ -342,6 +344,13 @@ const cases={
  // and a newer one that carries its direction; the bottom layout at 44 cells.)
  'arrow-title-old':[44,24,false,[{id:'rq-cccccc',glyph:'✓',title:'→ Move patch',status:'final answer',age:'2m',kind:'request-done',details:[],body:[]}],[],[]],
  'arrow-title-new':[44,24,false,[{id:'rq-cccccc',glyph:'✓',way:'→',title:'→ Move patch',status:'final answer',age:'2m',kind:'request-done',details:[],body:[]}],[],[]],
+ // (11-30, second review of #2028: a finished request is its mark alone; the other session's repository, a `·` in the title and the
+ // age a cell behind the title are all on the row.)
+ 'done-repo-bottom-38':[38,14,false,[done('Move patch','other-sample','2m')],[],[]],
+ 'done-repo-side-38':[38,11,true,[done('Move patch','other-sample','2m')],[],[]],
+ 'done-dot-80':[80,14,false,[done('Move patch · retest','','2m')],[],[]],
+ 'done-age-65':[65,14,false,[done(title,'','3m',opus)],[],[]],
+ 'done-age-66':[66,14,false,[done(title,'','3m',opus)],[],[]],
 };
 const out={};
 for(const [name,[width,height,side,requests,messages,routes]] of Object.entries(cases)){
@@ -431,11 +440,26 @@ class PanelRequestLinesTest(unittest.TestCase):
         self.assertEqual(cases.panel_request_lines(tagged, ["Move patch"], "→✓✕", layout=RIGHT),
                          ["✓ ← [b2] Move patch · final", "✓ [b2] Move patch · final"])
         # The rows the panel draws for them, read as the scenario reads them (44 cells, the bottom layout).
-        for name, want in (("arrow-title-old", "✓ → Move patch · final answer"), ("arrow-title-new", "✓ → → Move patch · final answer")):
+        for name, want in (("arrow-title-old", "✓ → Move patch"), ("arrow-title-new", "✓ → → Move patch")):   # (11-30: a finished request has no status word)
             panel = self.panels[name]
             self.assertTrue(any(want in row for row in panel), "\n".join(panel))
             layout = {"folded": False, "panelColumn": 0, "panelCols": cells(panel[0])}
             self.assertEqual(cases.panel_request_lines(on_screen(panel, (), 44), title, "→✓✕", layout=layout), [want], name)
+
+    def test_a_finished_request_with_no_status_is_read_to_the_end_of_its_row(self):
+        # Second review of #2028 (🔴4): each is the panel's own drawing of a finished request, read for its recorded title.
+        for name, titles, cols in (("done-repo-bottom-38", ["Move patch"], 38), ("done-repo-side-38", ["Move patch"], 38),
+                                   ("done-dot-80", ["Move patch · retest"], 80), ("done-age-65", [self.TITLE], 65),
+                                   ("done-age-66", [self.TITLE], 66)):
+            with self.subTest(name=name):
+                panel = self.panels[name]
+                self.assertTrue(any("✓ →" in row for row in panel), (name, "\n".join(panel)))
+                layout = {"folded": False, "panelColumn": 0, "panelCols": cells(panel[0])}
+                found = cases.panel_request_lines(on_screen(panel, (), cols), titles, "→✓✕", layout=layout)
+                self.assertEqual(len(found), 1, (name, found, "\n".join(panel)))
+                self.assertTrue(found[0].startswith("✓ → [c2]"), (name, found))
+                # a title the request does not have reads nothing
+                self.assertEqual(cases.panel_request_lines(on_screen(panel, (), cols), ["Other title"], "→✓✕", layout=layout), [], name)
 
     def test_the_bottom_layout_reads_the_one_row_form_under_the_conversation(self):
         # An 80-column window: the panel stands under the native area, as wide as the window.
@@ -526,7 +550,7 @@ class PanelRequestLinesTest(unittest.TestCase):
 
     def test_a_finished_route_with_the_same_title_is_not_a_closed_request(self):
         self.assertEqual(self.lines("requester", "→✓✕"),
-                         [f"→ [b2] {self.TITLE} · partial answer", f"✓ → [b2] {self.TITLE} · final answer"])
+                         [f"→ [b2] {self.TITLE} · partial answer", f"✓ → [b2] {self.TITLE}"])   # (11-30: a finished request has `✓` alone)
         rows = self.panels["requester-no-request"]
         self.assertTrue(any(row.startswith("│ │ ✓ ") for row in rows), "\n".join(rows))
         self.assertEqual(self.lines("requester-no-request", "→✓✕"), [])

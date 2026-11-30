@@ -466,7 +466,7 @@ assert(box.length===4&&box.every(x=>x.foreground===217&&x.bold===false),JSON.str
 assert(failed.rows[0][0].foreground==null&&failed.rows[0][0].dim===true);
 // Repo row, then Git on its own row; the route box high; MESSAGES (no box) keeps to the bottom, right
 // above the quota row, the rows left over standing between the box and it (11-15).
-// (35 rows: every structural row of spec rule 35 stands with three routes in their full form, each now four rows: who, CTX row, NOW and title.)
+// (35 rows: every structural row of spec rule 35 stands with three routes in their full form, each now three rows: title, who with its CTX at the right edge, and NOW.)
 let rows=text(paint({state:'idle',height:35}));
 // 11-26 (panel B): one repository row, its Git words in their parentheses after the name (an older backend's, as they came), no GIT row.
 assert(/^│  REPO   project \(topic 🚧 3\) +│$/.test(rows[1])&&!rows[1].includes('[e9]')&&!rows.some(s=>/^│  GIT /.test(s)),rows.join('\n'));
@@ -481,11 +481,11 @@ assert(/^│ ─+ │$/.test(rows[2])&&/^│  MODEL  fixture high +42% │$/.tes
 assert(rows[4].startsWith('│  TITLE  SESSION_TITLE')&&rows[5].startsWith('│  NOW    NOW_LINE')&&/^│ +│$/.test(rows[6])&&rows[7].includes('╭─ 3 ROUTE'),rows.join('\n'));
 const r=rows.findIndex(s=>s.includes('╭─ 3 ROUTE ')),m=rows.findIndex(s=>s.startsWith('│ MESSAGES')),rb=rows.findIndex(s=>s.startsWith('│ ╰'));
 assert(r>0&&m>rb&&rb>r&&rows.slice(r,rb).filter(s=>s.includes('ROUTE_')).length===3,rows.join('\n'));
-// Spec rules 24, 38 (11-18, route row 5; the CTX row under the who row, then the NOW row): beside the native area a route
-// reads its title (with the route's mark; this fixture names no kind), then who two cells in (the glyph with its harness: no
-// context, no time), then its CTX row (`CTX 72%`, this fixture has no gauge) four cells in, then its NOW four cells in.
+// Spec rules 24, 38 (11-18, route row 5; 11-30: the CTX ends the who row): beside the native area a route
+// reads its title (with the route's mark; this fixture names no kind), then who two cells in (the glyph with its harness, `72%` at the
+// right edge: no time, and this fixture has no gauge), then its NOW four cells in. No row of the CTX's own.
 const t0=rows.findIndex(s=>s.includes('ROUTE_0'));
-assert(/^│ │ \S ROUTE_0 +│ │$/.test(rows[t0])&&/^│ │   \S codex +│ │$/.test(rows[t0+1])&&/^│ │ {5}CTX 72% +│ │$/.test(rows[t0+2])&&/^│ │ {5}DOING_0 +│ │$/.test(rows[t0+3]),rows.join('\n'));
+assert(/^│ │ \S ROUTE_0 +42m │ │$/.test(rows[t0])&&/^│ │   \S codex +72% │ │$/.test(rows[t0+1])&&/^│ │ {5}DOING_0 +│ │$/.test(rows[t0+2])&&!rows.some(s=>/CTX/.test(s)),rows.join('\n'));
 // Each message takes one row (11-26, panel B: `← [e7] MESSAGE_1`, its time at the right end), the head `MESSAGES` carries no count of rows shown.
 assert(rows.at(-2).includes('7d 60%')&&/^│ MESSAGES +› │$/.test(rows[m]),rows.join('\n'));
 assert(rows[m+1].startsWith('│  ← [e7] MESSAGE_1')&&rows[m+2].startsWith('│  ← [e7] MESSAGE_2')&&rows[m+3].startsWith('│  ← [e7] MESSAGE_3'),rows.join('\n'));
@@ -497,7 +497,7 @@ for(const s of rows)assert.equal(cells(s),40,s);
 const asked=paint({state:'working',q:question,model:{answerable:true},height:39});rows=text(asked);
 const qTop=rows.findIndex(s=>/^│ ╭─ 1 QUESTIONS ─+ ›─╮ │$/.test(s)),ra=rows.findIndex(s=>s.includes('╭─ 3 ROUTE ')),mq=rows.findIndex(s=>s.startsWith('│ MESSAGES'));
 assert(qTop>0&&rows[qTop+1].startsWith('│ │ ◑ answer below · Q_HEAD')&&/^│ ╰─+╯ │$/.test(rows[qTop+2])&&ra===qTop+3&&mq>ra&&rows.at(-2).includes('7d 60%')
- &&rows.some(s=>/^│ │ \S ROUTE_0 {24}│ │$/.test(s)),rows.join('\n'));
+ &&rows.some(s=>/^│ │ \S ROUTE_0 +42m │ │$/.test(s)),rows.join('\n'));
 const border=(i,ch)=>asked.rows[i].find(x=>x.text.startsWith(ch));
 assert.equal(asked.rows[qTop].find(x=>x.text==='1').foreground,174);assert.equal(asked.rows[qTop].find(x=>x.text==='QUESTIONS').dim,true);
 assert.equal(asked.rows[qTop+1].find(x=>x.text==='◑').foreground,174);
@@ -558,20 +558,20 @@ const model={route_count:2,routes:[
 const paint=(cfg,width=40,height=30)=>view.render({width,height,side:width<80,model,configuration:cfg,questions:()=>[]}).rows.map(r=>r.map(s=>s.text).join(''));
 const time=paint({}),byModel=paint({route_line:'model'});
 const at=(rows,title)=>rows.findIndex(s=>s.includes(title.slice(0,5)));
-// Spec rules 24, 38 (11-18, route row 5; the CTX row with its gauge under the who row, the NOW under it): the title (with the route's
-// mark), then who two cells in (glyph, harness, model, effort: no context, no time), then its CTX row four cells in (`CTX`, the backend's
-// five-cell gauge and the percent), then its NOW four cells in; the `route line` choice does not touch this full form.
+// Spec rules 24, 38 (11-18, route row 5; 11-30: the CTX ends the who row, the NOW under it): the title (with the route's
+// mark), then who two cells in (glyph, harness, model, effort, then the percent at the right edge: no time), then its NOW four cells in;
+// the `route line` choice does not touch this full form. The gauge stands from 50 cells, on the who row.
 for(const rows of [time,byModel]){const i=at(rows,'셸 표기');
- assert(/^│ │ \S 셸 표기 통일 +│ │$/.test(rows[i])&&!rows[i].includes('codex')&&/^│ │   ⠋ codex gpt-6\.1-sol high +│ │$/.test(rows[i+1])&&/^│ │ {5}CTX ━+─+ 72% +│ │$/.test(rows[i+2])&&/^│ │ {5}패치 적용 중 +│ │$/.test(rows[i+3]),rows.join('\n'));
- assert(rows.filter(s=>s.includes('━')).every(s=>/^│ │ {5}CTX /.test(s)),'the gauge stands on the CTX row alone\n'+rows.join('\n'));}
-// Where the row has room nothing joins the who row: no time on an owner (a route with no context has no CTX row either).
+ assert(/^│ │ \S 셸 표기 통일 +42m │ │$/.test(rows[i])&&!rows[i].includes('codex')&&/^│ │   ⠋ codex gpt-6\.1-sol high +72% │ │$/.test(rows[i+1])&&/^│ │ {5}패치 적용 중 +│ │$/.test(rows[i+2]),rows.join('\n'));
+ assert(!rows.some(s=>/CTX|━/.test(s)),'no CTX row, and no gauge at 40 cells\n'+rows.join('\n'));}
+// Where the row has room nothing joins the who row: no time on an owner (a route with no context has no percent either).
 const roomy=paint({},60);
-assert(roomy.some(s=>/^│ │   ⠋ codex gpt-6\.1-sol high +│ │$/.test(s))&&roomy.some(s=>/^│ │ {5}CTX ━+─+ 72% +│ │$/.test(s))&&roomy.some(s=>/^│ │   ✕ claude +│ │$/.test(s))&&!roomy.some(s=>/42m|1h 27m/.test(s)),roomy.join('\n'));
+assert(roomy.some(s=>/^│ │   ⠋ codex gpt-6\.1-sol high +72% │ │$/.test(s))&&!roomy.some(s=>/CTX/.test(s))&&roomy.some(s=>/^│ │   ✕ claude +│ │$/.test(s))&&!roomy.some(s=>/(codex|claude).*(42m|1h 27m)/.test(s))&&roomy.some(s=>/셸 표기 통일 +42m │ │$/.test(s))&&roomy.some(s=>/잘림 +1h 27m │ │$/.test(s)),roomy.join('\n'));
 // Short of rows the CTX row folds into the who row (its percent at the right edge, no time: an owner has none; at 40 cells the effort fits
 // beside it). (13 rows: spec rule 49 (b)'s last row stays.)
 const low=paint({},40,13),lowRow=low[at(low,'셸 표기')+1];
 assert(/⠋ codex gpt-6\.1-sol high +72% │/.test(lowRow)&&!lowRow.includes('42m')&&!low.some(s=>s.includes('CTX')),low.join('\n'));
-assert(low.some(s=>/✕ claude +│ │$/.test(s))&&!low.some(s=>s.includes('1h 27m')),low.join('\n'));
+assert(low.some(s=>/✕ claude +│ │$/.test(s))&&!low.some(s=>/claude.*1h 27m/.test(s))&&low.some(s=>/1h 27m │ │$/.test(s)),low.join('\n'));
 // Narrower, spec rule 36 (a): the harness goes before the model, the percent stays beside it whole. The `route line` choice (kept for a
 // time column that only a worker fills) does not change an owner's row: both settings read alike.
 // (30 cells: the owner's row stands two cells in, so the percent still fits its row at 30, not at 26.)
@@ -586,7 +586,7 @@ assert(!time[long].includes('…')&&time[long+1].includes('│ │   ')&&time.sl
 // Every row of a folded route opens the route popup with it unfolded (11-15: nothing opens in place).
 const v=view.render({width:40,height:30,side:true,model,configuration:{},questions:()=>[]});
 const hitRows=v.hits.filter(h=>h.action==='popup:ROUTE:a').map(h=>h.row);
-assert.equal(hitRows.length,4);assert.deepEqual(hitRows,[hitRows[0],hitRows[0]+1,hitRows[0]+2,hitRows[0]+3]);   // (title, who, CTX row, NOW)
+assert.equal(hitRows.length,3);assert.deepEqual(hitRows,[hitRows[0],hitRows[0]+1,hitRows[0]+2]);   // (title, who, NOW)
 assert(v.hits.some(h=>h.action==='popup:ROUTE')&&!v.hits.some(h=>/^(route|request|message)[:-]/.test(h.action)),JSON.stringify(v.hits));
 // Unreported context is left out, never `?`.
 assert(!time.join('\n').includes('?'));
@@ -600,9 +600,10 @@ for(const rows of [time,byModel,paint({},80)])for(const s of rows)assert([...s].
     def test_a_folded_one_step_route_adds_its_tool_only_where_the_row_has_room(self):
         # Supervisor 2026-11-12 had a one-step route's owner row add its open tool; 11-17 (the person: CTX beside the model, the NOW
         # under it) took the tool off the owner row for good, and 11-18 (the person: the CTX row under the first row) moved the
-        # context down: the owner's first row reads who only (mark, role, harness, model), under it a `CTX 24%` row two cells further
-        # in, then the session's NOW; the owner never carries a time (the route's time stands at the right end of its first line),
-        # at any width, and the tool and its file name are drawn nowhere in the side layout.
+        # context down; 11-30 (the person: "CTX가 아래에 뜨는게?") brought it back beside the model: the owner's first row reads who and
+        # the percent at its right edge (mark, role, harness, model, `24%`), then the session's NOW; the owner never carries a time
+        # (the route's time stands at the right end of its first line), at any width, and the tool and its file name are drawn
+        # nowhere in the side layout.
         script = r'''
 const assert=require('node:assert/strict'),view=require(process.argv[1]);
 const P=(c)=>({glyph:{text:'⠋'},harness:{text:'claude'},model_text:{text:'Opus 5.5'},ctx:{text:c},now:'running the tests'});
@@ -611,21 +612,22 @@ const staged={...one,id:'b',title:'staged',flow:'plan ✓ › execute ● › re
 const paint=(width)=>view.render({width,height:30,side:true,model:{routes:[one,staged],route_count:2,messages:[]},sid:'s',
  configuration:{},expandedKeys:[],questions:()=>[]}).rows.map(x=>x.map(p=>p.text).join(''));
 const narrow=paint(34),wide=paint(40),roomy=paint(52);
-// The owner's blocks: who (title above it), the CTX row two cells further in, then the NOW under it.
-const at=wide.findIndex(x=>/│ │   ⠋ claude Opus 5\.5 +│/.test(x));
-assert(at>0&&/│ │     CTX 24% +│ │/.test(wide[at+1])&&/│ │     running the tests +│ │/.test(wide[at+2])&&wide[at-1].includes('│ │ ⠋ one step'),wide.join('\n'));
+// The owner's blocks: who with its percent (title above it), then the NOW under it; no row of the context's own.
+const at=wide.findIndex(x=>/│ │   ⠋ claude Opus 5\.5 +24% │ │/.test(x));
+assert(at>0&&/│ │     running the tests +│ │/.test(wide[at+1])&&wide[at-1].includes('│ │ ⠋ one step'),wide.join('\n'));
+for(const rows of [narrow,wide,roomy])assert(!rows.some(x=>/CTX/.test(x)),rows.join('\n'));
 // No tool and no file name on any row, at any width: the owner row no longer carries them.
 for(const rows of [narrow,wide,roomy])assert(!rows.some(x=>x.includes('python3')||x.includes('>_')||x.includes('run-tests.py')),rows.join('\n'));
-// An owner shows no time at any width (the route's is on its first line): with room the CTX row still reads the percent alone.
-for(const rows of [narrow,wide,roomy])assert(!rows.some(x=>/47m/.test(x)),rows.join('\n'));
-assert(roomy.some(x=>/│ │   ⠋ claude Opus 5\.5 +│/.test(x))&&roomy.some(x=>/│ │     CTX 24% +│ │/.test(x))&&roomy.some(x=>/│ │     running the tests +│/.test(x)),roomy.join('\n'));
-// A route with a kind word has a first line of its own above the title with its time at the right end; the owner's who, its CTX row and its NOW follow.
+// A route with no kind word has no first line of the kind's, so its time ends its title's row (11-30, review of #2028), at any width; the owner's own row carries none.
+for(const rows of [narrow,wide,roomy]){assert(rows.some(x=>/^│ │ ⠋ one step +47m │ │$/.test(x)),rows.join('\n'));assert(!rows.some(x=>/⠋ claude Opus.*47m/.test(x)),rows.join('\n'));}
+assert(roomy.some(x=>/│ │   ⠋ claude Opus 5\.5 +24% │ │/.test(x))&&roomy.some(x=>/│ │     running the tests +│/.test(x)),roomy.join('\n'));
+// A route with a kind word has a first line of its own above the title with its time at the right end; the owner's who (with its percent) and its NOW follow.
 const kinded=view.render({width:40,height:30,side:true,model:{routes:[{...one,kind_word:'code'}],route_count:1,messages:[]},sid:'s',
  configuration:{},expandedKeys:[],questions:()=>[]}).rows.map(x=>x.map(p=>p.text).join(''));
-const ki=kinded.findIndex(x=>/│ │   ⠋ claude Opus 5\.5 +│/.test(x));
-assert(ki>2&&/^│ │ ● code(?: · \d+\/\d+(?:: [\w-]+)?)? +47m │ │$/.test(kinded[ki-2])&&kinded[ki-1].includes('│   one step')&&/│ │     CTX 24% +│ │/.test(kinded[ki+1])&&kinded[ki+2].includes('│     running the tests'),kinded.join('\n'));
-// Narrower the CTX row stays on its own row (the word `CTX` and the percent), and the NOW keeps its row; no tool, no time.
-assert(narrow.some(x=>/│ │   ⠋ claude Opus 5\.5 +│/.test(x))&&narrow.some(x=>/│ │     CTX 24% +│ │/.test(x))&&narrow.some(x=>/│ │     running the tests +│/.test(x)),narrow.join('\n'));
+const ki=kinded.findIndex(x=>/│ │   ⠋ claude Opus 5\.5 +24% │ │/.test(x));
+assert(ki>2&&/^│ │ ● code(?: · \d+\/\d+(?:: [\w-]+)?)? +47m │ │$/.test(kinded[ki-2])&&kinded[ki-1].includes('│   one step')&&kinded[ki+1].includes('│     running the tests'),kinded.join('\n'));
+// Narrower the percent stays on the who row, and the NOW keeps its row; no tool, no time.
+assert(narrow.some(x=>/│ │   ⠋ claude Opus 5\.5 +24% │ │/.test(x))&&narrow.some(x=>/│ │     running the tests +│/.test(x)),narrow.join('\n'));
 '''
         self.node(script, "panel-view.cjs")
 
@@ -729,7 +731,7 @@ assert.equal(col(b[at+1],'editing'),col(b[at],'owner'));
 b=box(draw([one],40,60));at=b.findIndex(s=>s.includes('● owner'));
 for(const [i,want] of [[-2,/^│ │ ● code · 3\/7 +2h 10m │ │$/],[-1,/^│ │   속도 3단계 +│ │$/],[0,/^│ │   ● owner  claude Opus 5\.5 +52%   │ │$/],
  [1,/^│ │     waiting for the worker +│ │$/],[2,/^│ │   ┌ 3\/7: execute ─+┐ │ │$/],[3,/^│ │   │ ⠋ worker Sonnet 5\.5 +22% │ │ │$/],
- [4,/^│ │   │   editing +│ │ │$/],[5,/^│ │   │   utilities\/panel\.py +12m │ │ │$/],[6,/^│ │   └─+┘ │ │$/],[7,/^│ ╰─+╯ │$/]])
+ [4,/^│ │   │   editing… +12m │ │ │$/],[5,/^│ │   └─+┘ │ │$/],[6,/^│ ╰─+╯ │$/]])   // (11-30: the NOW is one row, cut before the time)
  assert(want.test(b[at+i]),i+'\n'+b.join('\n'));
 assert.equal(col(b[at+2],'┌'),col(b[at],'●'));
 assert.equal(col(b[at+3],'⠋'),col(b[at+2],'┌')+2);
@@ -743,7 +745,7 @@ const rowOf=re=>v1.rows.find(r=>re.test(r.map(p=>p.text).join('')));
 const ownerRow=rowOf(/● owner/),workerRow=rowOf(/│ ⠋ worker/);
 assert(ownerRow.find(p=>p.text==='●').dim&&ownerRow.find(p=>p.text==='owner ').dim&&ownerRow.some(p=>p.text==='Opus 5.5'),JSON.stringify(ownerRow));
 assert(workerRow.find(p=>p.text==='worker').dim&&workerRow.some(p=>p.text==='Sonnet 5.5'),JSON.stringify(workerRow));
-// A NOW is bright while its session works or waits on an answer, dim otherwise (the route's kind, a worker's own kind); its words are
+// A NOW is bright while its session works or waits on an answer, dim otherwise (the route's kind, a worker's own kind; 11-30: the person's "NOW  어두운것만 빼고 반영" leaves its color as it was); its words are
 // drawn one by one, so the first word stands for the row.
 assert.equal(rowOf(/waiting for the worker/).find(p=>p.text==='waiting').dim,false);
 assert.equal(rowOf(/^│ │   │   editing/).find(p=>p.text==='editing').dim,false);
@@ -751,20 +753,20 @@ const idleRoute=view.render({width:40,height:60,side:true,model:{...head,routes:
 assert.equal(idleRoute.rows.find(r=>/editing host/.test(r.map(p=>p.text).join(''))).find(p=>p.text==='editing').dim,true);
 // Every row of the route opens it (11-15: the routes popup with it unfolded), the worker's and the box's as the owner's.
 const area=v1.hits.filter(h=>h.action==='popup:ROUTE:w').map(h=>h.row),routeRows=v1.rows.map((r,i)=>/^│ │ /.test(r.map(p=>p.text).join(''))&&!/^│ │ ─ dispatch ─+ │ │$/.test(r.map(p=>p.text).join(''))?i:-1).filter(i=>i>=0);// (11-17: the zone rule `─ dispatch ───` opens nothing)
-assert.equal(routeRows.length,9,JSON.stringify(routeRows));
+assert.equal(routeRows.length,8,JSON.stringify(routeRows));
 for(const i of routeRows)assert(area.includes(i),i+' '+JSON.stringify(area));
-// Two workers still share the stage box and show their own time in NOW. (11-27, reviews of #1885: the value keeps its rows;
-// where the time does not fit the last one, it takes a row of its own at the right end.)
+// Two workers still share the stage box and show their own time in NOW. (11-27, reviews of #1885, then 11-30: the NOW is one row, so the time
+// ends it, and the value is cut before it where both do not fit.)
 b=box(draw([two],40,60));const top=b.findIndex(s=>/^│ │   │ ⠋ worker .*34% │ │ │$/.test(s));
-assert(top>0&&/^│ │   │   running the codex review +│ │ │$/.test(b[top+1])&&/^│ │   │ +12m │ │ │$/.test(b[top+2])&&/^│ │   │ ● worker .*71% │ │ │$/.test(b[top+3])
- &&/^│ │   │   waiting for the owner +8m │ │ │$/.test(b[top+4])&&/^│ │   └─+┘ │ │$/.test(b[top+5])&&b[top+6].startsWith('│ ╰'),b.join('\n'));
+assert(top>0&&/^│ │   │   running the codex r… +12m │ │ │$/.test(b[top+1])&&/^│ │   │ ● worker .*71% │ │ │$/.test(b[top+2])
+ &&/^│ │   │   waiting for the owner +8m │ │ │$/.test(b[top+3])&&/^│ │   └─+┘ │ │$/.test(b[top+4])&&b[top+5].startsWith('│ ╰'),b.join('\n'));
 // A worker's NOW is dim when the worker is not working (its own kind), bright while it works.
 const v2=view.render({width:40,height:60,side:true,model:{...head,routes:[two],route_count:1},configuration:{},questions:()=>[]});
 const nowOf=(re,word)=>v2.rows.find(r=>re.test(r.map(p=>p.text).join(''))).find(p=>p.text===word);
 assert.equal(nowOf(/running the codex/,'running').dim,false);assert.equal(nowOf(/waiting for the owner/,'waiting').dim,true);
 // No role recorded anywhere: no role column, one space before the model.
 b=box(draw([{...solo,role:undefined}],40,60));
-assert(b.some(s=>s.includes('│ │   ⠋ claude Opus 5.5 xhigh'))&&b.some(s=>/^│ │     CTX ━━━─+ 38% +│ │$/.test(s))&&b.some(s=>/^│ │     editing host\.cjs +│ │$/.test(s)),b.join('\n'));
+assert(b.some(s=>s.includes('│ │   ⠋ claude Opus 5.5 xhigh'))&&b.some(s=>/^│ │   ⠋ claude Opus 5\.5 xhigh +38% │ │$/.test(s))&&b.some(s=>/^│ │     editing host\.cjs +│ │$/.test(s)),b.join('\n'));
 // An unknown context: no CTX label (owner or worker). The owner, with no context and no time of its own, has no CTX row at all; a worker's
 // own time ends its first row (no CTX row of only a time) where it has one (56 cells).
 const noCtx=[{...one,owner_paint:{harness:P('claude'),model_text:P('Opus 5.5'),effort:P('xhigh')},workers_live:[{...worker('claude','Sonnet 5.5','high','22%','━━'),paint:{glyph:P('⠋'),harness:P('claude'),model_text:P('Sonnet 5.5')}}]}];
@@ -788,14 +790,14 @@ for(const [w,want] of [[52,/worker claude Sonnet 5\.5 high +22% │/],[44,/worke
  [40,/worker Sonnet 5\.5 +22% │/],[36,/worker Sonnet 5\.5 +22% │/],[32,/worker Sonnet… +22% │/]])
  assert.match(whoAt(w),want);
 b=box(draw([{...one,workers_live:[worker('claude','Sonnet 5.5','high','22%','━━',{now:'editing utilities/panel.py and then running every test of the suite twice'})]}],40,60));
-assert(b.some(s=>/… +12m │ │ │$/.test(s))&&b.filter(s=>/^│ │   │   \S/.test(s)).length===2,b.join('\n'));
+assert(b.some(s=>/… +12m │ │ │$/.test(s))&&b.filter(s=>/^│ │   │   \S/.test(s)).length===1,b.join('\n'));   // (11-30: one NOW row, cut before the time)
 b=box(draw([{...one,workers_live:[worker('opencode','deepseek-v4.1-flash','max','22%','━━')]}],40,60));
 assert(b.some(s=>/worker deepseek… 12m 22% │ │ │$/.test(s)),b.join('\n'));
 // The unboxed worker hangs by its arrow, and NOW retains its indentation.
 const flat=view.render({width:40,height:60,side:true,fill:true,model:{...head,routes:[one],route_count:1},state:'working',configuration:{worker_box:'none'},questions:()=>[]}).rows.map(r=>r.map(p=>p.text).join(''));
 b=box(flat);at=b.findIndex(s=>s.includes('● owner'));
 for(const [i,want] of [[1,/^│ │     waiting for the worker +│ │$/],[2,/^│ │     3\/7: execute +│ │$/],
- [3,/^│ │     ↳ ⠋ worker Sonnet 5\.5 +22% │ │$/],[4,/^│ │         editing +│ │$/],[5,/^│ │         utilities\/panel\.py +12m │ │$/],[6,/^│ ╰─+╯ │$/]])
+ [3,/^│ │     ↳ ⠋ worker Sonnet 5\.5 +22% │ │$/],[4,/^│ │         editing… +12m │ │$/],[5,/^│ ╰─+╯ │$/]])
  assert(want.test(b[at+i]),i+'\n'+b.join('\n'));
 assert.equal(col(b[at+2],'3/7'),col(b[at+1],'waiting'));
 assert.equal(col(b[at+3],'↳'),col(b[at+1],'waiting'));
@@ -887,10 +889,11 @@ for(let width=32;width<=38;width++)for(const pct of ['100%','250K','9%']){
         self.node(script, "panel-view.cjs")
 
 
-    def test_a_session_now_wraps_to_two_rows_and_the_second_ends_in_an_ellipsis(self):
-        # 11-18 (the person: "NOW를 두줄까지는 허용치를 늘려주고 (owner, worker 둘다)"): an owner's and a worker's NOW take up to two rows,
-        # wrapped between words (Hangul too); where it goes on past the second row that row ends in `…`; a NOW that fits takes one
-        # row, none takes none. Whatever the width no row is wider than the panel, and a closed box keeps its right line.
+    def test_an_owners_and_a_workers_now_take_one_row_and_end_in_an_ellipsis(self):
+        # 11-18 (the person: "NOW를 두줄까지는 허용치를 늘려주고 (owner, worker 둘다)") took them up to two rows; 11-30 (the person: "라우트나
+        # 에이전트들의 NOW는 한줄로만 뜨게 해줘"): an owner's and a worker's NOW take one row, cut between words (Hangul too) with `…` where it
+        # goes on; a NOW that fits takes one row without it, none takes none. Whatever the width no row is wider than the panel, and a closed
+        # box keeps its right line.
         script = self.FIXTURE + r"""
 const D=t=>({text:t,dim:true});
 const doer=(h,m,pct,now)=>({harness:P(h),model_text:P(m),ctx:P(pct),gauge_row:[P('━━'),D('────'),D(' '),P(pct)],...(now?{now}:{})});
@@ -908,17 +911,18 @@ for(const width of [30,32,34,36,40,44,52]){
   for(const s of rows)assert.equal(cells(s),width,where);
   const owner=nowOf(rows,rows.findIndex(s=>/⠋ owner|● owner/.test(s))),worker=nowOf(rows,rows.findIndex(s=>/worker/.test(s)));
   for(const [name,list] of [['owner',owner],['worker',worker]]){
-   // At most two rows; this NOW is longer than two rows at every width here, so exactly two, the second ending in `…`, the first not.
-   assert.equal(list.length,2,name+' '+where);
-   const [first,second]=list.map(words);
-   assert(second.endsWith('…')&&!first.endsWith('…'),name+' '+where);
-   if(name==='worker')assert(/12m (?:│ )?│ │$/.test(list[1])&&!list[0].includes('12m'),where);
-   // The first row breaks between words: its words are the NOW's first words, whole.
-   assert(LONG.startsWith(first+' ')&&LONG.split(' ').length>first.split(' ').length,name+' '+where);
+   // One row; this NOW is longer than a row at every width here, so it ends in `…` (and the worker's time after it).
+   assert.equal(list.length,1,name+' '+where);
+   const first=words(list[0]);
+   assert(first.endsWith('…'),name+' '+where);
+   if(name==='worker')assert(/…\s+12m (?:│ )?│ │$/.test(list[0]),where);
+   // The row is the NOW's own first words (the cut may fall inside the last one, where the time takes its cells).
+   const head=first.slice(0,-1).trim();
+   assert(head.length>0&&LONG.startsWith(head),name+' '+where);
   }
  }
 }
-// A NOW that fits one row takes one row and ends in no `…`; a NOW of exactly two rows keeps both whole; none takes no row.
+// A NOW that fits one row takes one row and ends in no `…`; none takes no row.
 for(const width of [36,44]){
  const rows=plain([route(SHORT,SHORT)],width),where=width+'\n'+rows.join('\n');
  assert(nowOf(rows,rows.findIndex(s=>/owner/.test(s))).length===1&&!rows.some(s=>s.includes('…')&&/설명/.test(s)),where);
@@ -926,7 +930,7 @@ for(const width of [36,44]){
  assert(/52%/.test(none[at])&&/^│ │   ┌ /.test(none[at+1]),'no NOW, no NOW row\n'+none.join('\n'));
 }
 {const rows=plain([route('가나다라 마바사아 자차카타 파하',SHORT)],32),list=nowOf(rows,rows.findIndex(s=>/owner/.test(s)));
- assert.equal(list.length,2,rows.join('\n'));assert(!list.some(s=>s.includes('…'))&&words(list[0]).startsWith('가나다라')&&words(list[1]).endsWith('파하'),rows.join('\n'));}
+ assert.equal(list.length,1,rows.join('\n'));assert(words(list[0]).startsWith('가나다라')&&words(list[0]).endsWith('…'),rows.join('\n'));}
 """
         self.node(script, "panel-view.cjs")
 
@@ -1249,13 +1253,16 @@ for(const rows of [60,22]){
   for(let width=60;width>=23;width--){   // (below 23 even the name has no room: it goes whole, see the long name below)
     const got=words(draw([unit],width,rows));
     assert(got&&got.includes('code-review'),'name stays at '+width+'x'+rows+': '+JSON.stringify(got));
-    if(wider)for(const w of got)assert(wider.includes(w),'width '+width+'x'+rows+' shows `'+w+'` that '+(width+1)+' lacks: '+JSON.stringify(got)+' / '+JSON.stringify(wider));
+    // (11-30: the row ends in its CTX, as the owners' and workers' do. At 50 cells the doers' five-cell gauge comes in: it gives way to the
+    // bare number before any word does, so the comparison covers the step from 49 to 50 too (review of #2028). The one word a wider row may
+    // lack is the percent, and then only where it shows the model in its place: the model outlasts the percent, as in the one-row form.)
+    if(wider)for(const w of got)assert(wider.includes(w)||/%$/.test(w)&&wider.includes('Opus')&&!got.includes('Opus'),'width '+width+'x'+rows+' shows `'+w+'` that '+(width+1)+' lacks: '+JSON.stringify(got)+' / '+JSON.stringify(wider));
     wider=got;
   }
 }
 // The order the values go in, at the widths where each form stands.
 const seen=new Set();
-for(let width=60;width>=23;width--){const got=words(draw([unit],width,60));seen.add(got.filter(w=>w!=='code-review').join(' '));}
+for(let width=60;width>=23;width--){const got=words(draw([unit],width,60));seen.add(got.filter(w=>w!=='code-review'&&!/^[━─]+$|%$/.test(w)).join(' '));}
 for(const form of ['claude Opus 5.5 xhigh','claude Opus 5.5','Opus 5.5',''])assert(seen.has(form),'a form is missing: `'+form+'`: '+[...seen].join(' | '));
 // A name with no room goes whole, and the line is then the bare harness and model as before.
 const longName={...unit,unit_word:'research-survey-with-a-very-long-name'};
@@ -1735,19 +1742,20 @@ const draw=(routes,width,height,{side=true,open=[]}={})=>view.render({width,heig
 
     def test_a_value_breaks_only_between_tokens_after_its_lesser_pieces_go(self):
         # Spec E9 rule 34 (a), 36 (11-15: the route box again, nothing opens in place; 11-18 route row 5: the
-        # title, the who row two cells in, its CTX row and the stage line four in): a folded route keeps each value whole (a
+        # title, the who row two cells in, its CTX row and the stage line four in; 11-30: the CTX ends the who row): a folded route keeps each value whole (a
         # model name with its version) and lets the lesser pieces go first (the effort, the harness); TITLE and NOW
         # fold only between tokens.
         script = self.FIXTURE + r"""
 const rows=draw([oneShot,staged,failed],40,76),all=rows.join('\n');
 for(const s of rows)assert.equal(cells(s),40,s);
-// (11-17: the open tool is not on the owner's row; 11-18: nor its context, which is the row under it: `CTX`, the gauge and the percent.)
-for(const want of ['│ │   ⠋ claude Opus 5.5 xhigh ','│ │     CTX ━━─── 38% ','│ │   ⠋ claude Sonnet 5.5 high ','│ │     CTX ━──── 12% ','│ │     3/7: execute ','│ │     2/3: execute ✕ '])
+// (11-17: the open tool is not on the owner's row; 11-30: its context ends the who row, the percent at the right edge, with no `CTX` row.)
+for(const want of ['│ │   ⠋ claude Opus 5.5 xhigh ','│ │   ⠋ claude Sonnet 5.5 high ','│ │     3/7: execute ','│ │     2/3: execute ✕ '])
  assert(all.includes(want),want+'\n'+all);
+assert(/⠋ claude Opus 5\.5 xhigh +38% │ │/.test(all)&&/⠋ claude Sonnet 5\.5 high +12% │ │/.test(all)&&!/CTX/.test(all),all);
 assert(!/· Edit|>_/.test(all),'no tool on a side row\n'+all);
 // An owner shows no time wherever the row has room: the route's own stands at the right end of its first line (a route with a kind word).
 const roomy=draw([{...oneShot,kind_word:'code'},staged,failed],52,76);
-assert(roomy.some(s=>/^│ │ ● code(?: · \d+\/\d+(?:: [\w-]+)?)? +41m │ │$/.test(s))&&roomy.some(s=>s.includes('│ │   ⠋ claude Opus 5.5 xhigh '))&&roomy.some(s=>/^│ │     CTX ━━─── 38% +│ │$/.test(s))&&!roomy.some(s=>/· \d+m/.test(s)),'the owner takes no time where the row has room\n'+roomy.join('\n'));
+assert(roomy.some(s=>/^│ │ ● code(?: · \d+\/\d+(?:: [\w-]+)?)? +41m │ │$/.test(s))&&roomy.some(s=>s.includes('│ │   ⠋ claude Opus 5.5 xhigh '))&&roomy.some(s=>/^│ │   ⠋ claude Opus 5\.5 xhigh +(?:[━─]+ +)?38% │ │$/.test(s))&&!roomy.some(s=>/· \d+m/.test(s)),'the owner takes no time where the row has room\n'+roomy.join('\n'));
 // No model name, version or path is cut apart, and nothing opens in place under a route.
 for(const s of rows)assert(!/\((Opus|Sonnet) *│|│ +5\.5|utilities\/sessio( |$)|sessio *│/.test(s),s+'\n'+all);
 for(const gone of ['OWNER','DOER','KIND','┆','impl-review','lines ›'])assert(!all.includes(gone),gone+'\n'+all);
@@ -2094,9 +2102,9 @@ for(const height of [50,70,90]){
  // (11-16: with no row to show inside it, the section stays its head row: an empty box is no box.)
  assert(r>0&&/^│ 1 QUESTIONS /.test(rows[r-1])&&blank(rows[r-2]),height+'\n'+rows.join('\n'));
  // MESSAGES keeps its rows (three at most since 11-20; 11-26, panel B: one row each) above the thin rule and the 5h/7d row; the blank rows stand above its head.
- // (11-18: the route box is its top line, the `dispatch` rule, the first route's title, who and CTX row, the second's title, who, CTX row and stage line, then its bottom: `r+9`; no NOW, no row.)
+ // (11-18: the route box is its top line, the `dispatch` rule, the first route's title and who row, the second's title, who row and stage line, then its bottom: `r+7` (11-30: the CTX ends the who row, no row of its own); no NOW, no row.)
  const last=rows.findLastIndex(s=>/^│  [←→] /.test(s));
- assert(last===rows.length-4&&/^│ ─+ │$/.test(rows.at(-3))&&/⚙   ▾ │$/.test(rows.at(-2))&&rb===r+9&&m>rb&&m+5===rows.length-2,height+'\n'+rows.join('\n'));
+ assert(last===rows.length-4&&/^│ ─+ │$/.test(rows.at(-3))&&/⚙   ▾ │$/.test(rows.at(-2))&&rb===r+7&&m>rb&&m+5===rows.length-2,height+'\n'+rows.join('\n'));
  assert(blank(rows[m-1])&&rows.slice(rb+1,m).every(blank)&&rows.slice(r+1,rb).every(s=>/^│ │ /.test(s)),height+'\n'+rows.join('\n'));
  // The press targets went with their rows.
  const v=view.render({width:40,height,side:true,fill:true,model:{...head,routes:[oneShot,staged],route_count:2},state:'idle',configuration:{},questions:()=>[]});
@@ -2220,7 +2228,7 @@ for(const [height,rowsOf] of [[46,{QUESTIONS:2,MESSAGES:3,MEM:2}],[20,{QUESTIONS
  assert(/^│ │ ─ dispatch ─+ │ │$/.test(box[0]),label);
  const first=sec.ROUTE.from+1;assert.deepEqual(act(first),['popup:ROUTE:a']);assert.deepEqual(act(sec.ROUTE.from),[],label);
  if(height===46){
-  assert.deepEqual(box.slice(1,-1).map((_,k)=>act(first+k)[0]),['a','a','a','b','b','c','c','d','d'].map(id=>'popup:ROUTE:'+id),label);}
+  assert.deepEqual(box.slice(1,-1).map((_,k)=>act(first+k)[0]),['a','a','a','b','c','d'].map(id=>'popup:ROUTE:'+id),label);}
  assert.deepEqual(act(sec.ROUTE.from+box.length-1),[],'the bottom line opens nothing');
  assert.deepEqual(act(sec.MESSAGES.head),['popup:MESSAGES']);sec.MESSAGES.rows.forEach((_,k)=>assert.deepEqual(act(sec.MESSAGES.from+k),['popup:MESSAGES']));
  // (11-20: MEM opens its popup, a record the popup on that record.)
@@ -2369,8 +2377,8 @@ for(const [cfg,m,word] of [[{theme:'mono'},{},x=>x.bold===true&&x.foreground==nu
  assert(inside(r)[0].foreground===pv.FACES.light.accent&&inside(r).filter(x=>/로그/.test(x.text)).every(x=>x.foreground===237)&&!grounds(v).some(Boolean),JSON.stringify(r));}
 {const v=paint({q:choice(),cfg:{shade:'medium'},background:'dark'}),r=v.rows.find(r=>str(r).includes('◑ 답 대기 · 로그를'));
  assert(inside(r).every(x=>x.background===235)&&inside(r).filter(x=>/로그/.test(x.text)).every(x=>x.foreground===253),JSON.stringify(r));}
-// (e0) Short of rows (19): the plain section, no box lines; the word blinks again as before, the words stand still.
-{const v=paint({q:choice(),height:19,sent}),rows=v.rows.map(str),at=rows.findIndex(r=>r.includes('◑ 답 대기 · 로그를'));
+// (e0) Short of rows (18; 11-30: a route with no kind word takes a row less, its time on its title's row): the plain section, no box lines; the word blinks again as before, the words stand still.
+{const v=paint({q:choice(),height:18,sent}),rows=v.rows.map(str),at=rows.findIndex(r=>r.includes('◑ 답 대기 · 로그를'));
  assert(rows.some(r=>/^│ 1 QUESTIONS +› │$/.test(r))&&!rows.some(r=>/╭─ 1 QUESTIONS/.test(r))&&at>0,rows.join('\n'));
  const word=v.rows[at].find(x=>x.text==='◑ 답 대기');assert(red(word)&&word.blink===true,JSON.stringify(v.rows[at]));
  assert(v.rows[at].filter(x=>/로그/.test(x.text)).every(x=>bodyInk(x)&&x.blink!==true),JSON.stringify(v.rows[at]));}
@@ -3171,8 +3179,8 @@ assert.notDeepEqual(text(wheel),lines);
     def test_a_long_status_cuts_the_title_first_and_keeps_the_other_session(self):
         # r3: `← 검토 제목 1c… · partial answer` lost its `[6e]`; the title is what gives way.
         # (11-16: beside the native area a request reads as a route's doer: its head row `← [6e]` with the age at
-        # the right edge, then the title, then the status on a row of its own; short of rows the title and the
-        # status share a row and the title is the part cut: the other session and the status stay in every form.
+        # the right edge, then the title, then the status on a row of its own (11-30: now always on the title's row, the title
+        # the part cut): the other session and the status stay in every form.
         # 11-17: with the zone rules the shortest such panel holds 11 rows, not 9.)
         self.node(r"""
 // (11-17: the route's and the request's named rules take a row each; 11 rows is the shortest panel that still holds the request's head and
@@ -3185,9 +3193,10 @@ for(const width of [32,37,38])for(const height of [30,11])for(const status of ['
  const label=[width,height,status,glyph].join(' ')+'\n'+lines.join('\n');
  assert(at>0,'the head row stands with the other session: '+label);
  const rows=lines.slice(at,at+3).join('\n');
- assert(rows.includes(status),'the status stays: '+label);
+ // (11-30, the person: "끝난 요청은 ✓만 남긴다": a finished request writes no status word; the others keep theirs.)
+ if(kind==='request-done')assert(!rows.includes(status),'a finished request has only its mark: '+label);else assert(rows.includes(status),'the status stays: '+label);
  assert(rows.includes('…')||rows.includes(title),'the title is cut with an ellipsis: '+label);
- if(height===11)assert(lines[at+1].includes('· '+status),'short of rows the status joins the title row: '+label);
+ if(height===11&&kind!=='request-done')assert(lines[at+1].includes('· '+status),'short of rows the status joins the title row: '+label);
 }
 // A title that fits stays whole beside the session and the status.
 const whole=text(render(38,11,{},{...base,messages:[],requests:[q('rq-aaaaaa','←','[6e]','짧은 일','final answer','request-in')]}));
@@ -3202,7 +3211,7 @@ const lone=text(render(32,24,{},{...base,routes:[],route_count:0,requests:[
 assert(lone.some(s=>/^│ ╭─ ROUTE ─+ ›─╮ │$/.test(s))&&!lone.some(s=>/REQUEST/.test(s)),lone.join('\n'));
 assert(lone.filter(s=>/^│ │ ─ request ─+ │ │$/.test(s)).length===1&&!lone.some(s=>/─ (dispatch|direct) ─/.test(s))&&!lone.some(s=>s.includes('├')),lone.join('\n'));
 const at=lone.findIndex(s=>s.includes('→ [52]'));
-assert(at>0&&lone[at+1].includes('…')&&lone[at+2].includes('전달됨'),lone.join('\n'));
+assert(at>0&&lone[at+1].includes('…')&&lone[at+1].includes('· 전달됨')&&!lone[at+2].includes('전달됨'),lone.join('\n'));   // (11-30: the status shares the title's row)
 assert(lone.every(s=>[...s].length<=32));
 """)
 

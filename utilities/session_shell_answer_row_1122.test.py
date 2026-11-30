@@ -182,6 +182,7 @@ class AnswerRowWithoutObservationTest(unittest.TestCase):
             request_id = peer_request.reserve(mine, theirs, title=f"Fixture request {n}")
             peer_request.commit_open(request_id, str(n) * 32)
             request_ids.append(request_id)
+        handover.publish_lineage_rows()
 
         question_file = waits._questions_path("claude", SID)
         target_files = {waits._cache_path(), question_file}
@@ -196,6 +197,8 @@ class AnswerRowWithoutObservationTest(unittest.TestCase):
         with mock.patch.object(Path, "open", count_open), \
              mock.patch.object(handover, "_readable_lineage_signature",
                                wraps=handover._readable_lineage_signature) as lineage, \
+             mock.patch.object(handover, "_build_compact_lineage_graph",
+                               wraps=handover._build_compact_lineage_graph) as compact, \
              mock.patch.object(peer_obligations, "ObligationStore", wraps=peer_obligations.ObligationStore) as store, \
              mock.patch.object(peer_obligations, "peer_state_root", side_effect=AssertionError("reloaded peer module")):
             projected = self.project()
@@ -203,6 +206,7 @@ class AnswerRowWithoutObservationTest(unittest.TestCase):
             self.assertEqual(set(row["id"] for row in projected["panel"]["requests"]), set(request_ids))
             self.assertEqual(opened, Counter({path: 1 for path in target_files}))
             lineage.assert_called_once_with(session_tidy.state_root() / "sessions")
+            compact.assert_not_called()
             store.assert_called_once_with(self.f.root)
 
         # An unreadable new generation cannot retain a question's old ownership.

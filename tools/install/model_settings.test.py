@@ -28,6 +28,34 @@ import model_profile
 import safe_fs
 
 
+def staggered_opencode_edit(first, journal_ready, second_at_lock):
+    import runtime_activation
+
+    write_journal = runtime_activation._write_journal
+    enter_locks = safe_fs.TargetLocks.__enter__
+
+    def pause_after_journal(path, runtime, status, records):
+        write_journal(path, runtime, status, records)
+        if status == "applying" and not journal_ready.is_set():
+            journal_ready.set()
+            if not second_at_lock.wait(120):
+                raise TimeoutError("second writer did not reach the installation locks")
+
+    def enter_after_journal(locks):
+        second_at_lock.set()
+        return enter_locks(locks)
+
+    if first:
+        with mock.patch.object(runtime_activation, "_write_journal", pause_after_journal):
+            settings.set_model("opencode", "profile/balanced", "example/next@high", source_root=ROOT)
+    else:
+        try:
+            with mock.patch.object(safe_fs.TargetLocks, "__enter__", enter_after_journal):
+                settings.set_model("opencode", "profile/deep", "off", source_root=ROOT)
+        finally:
+            second_at_lock.set()
+
+
 class ModelSettingsCliTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="model-settings-test-")
@@ -67,6 +95,91 @@ class ModelSettingsCliTest(unittest.TestCase):
         result = subprocess.run([str(launcher), "model", "get", *args, "--json"],
                                 env=dict(os.environ), text=True, capture_output=True, timeout=10)
         return result.returncode, result.stdout + result.stderr
+
+    def test_opencode_profile_off_excludes_dispatch_and_reenables_the_profile(self):
+        from dispatch_capacity_evidence import model_hold
+
+        runtime = self.user_path("opencode").parent.parent
+        cleared = settings.set_model("opencode", "profile/balanced-deep", "off",
+                                     runtime=runtime, dry_run=True)
+        self.assertEqual(cleared["status"], "planned")
+        self.assertIsNone(cleared["new_model"])
+        self.assertFalse(self.user_path("opencode").exists())
+
+        settings.set_model("opencode", "profile/balanced-deep", "off", runtime=runtime)
+        values = model_config.parse_config(self.user_path("opencode"))
+        self.assertEqual(values["CFG_MODEL_PROFILE_BALANCED_DEEP"], "off")
+        self.assertNotEqual(values["CFG_MODEL_PROFILE_DEEP"], "off")
+        with self.assertRaisesRegex(model_profile.ProfileNotSet, "balanced-deep"):
+            model_profile.resolve_profile_values("opencode", values, "balanced-deep")
+        with mock.patch("opencode_runtime.automatic_candidates") as candidates:
+            self.assertEqual(model_hold("opencode", "balanced-deep", env=self.env),
+                             "limited(profile-not-set)")
+            candidates.assert_not_called()
+
+        before = self.user_path("opencode").read_bytes()
+        with self.assertRaises(settings.ModelSettingsUsageError):
+            settings.set_model("opencode", "profile/light", "off", runtime=runtime)
+        self.assertEqual(self.user_path("opencode").read_bytes(), before)
+
+        restored = settings.set_model("opencode", "profile/balanced-deep",
+                                      "example/next@high", runtime=runtime)
+        self.assertEqual(restored["new_model"], "example/next")
+        self.assertEqual(model_profile.resolve_runtime_profile(
+            "opencode", "balanced-deep", runtime=runtime)[0]["model"], "example/next")
+
+    def test_opencode_model_edit_refreshes_installed_native_agents(self):
+        import runtime_activation
+
+        runtime = self.user_path("opencode").parent.parent
+        runtime_activation.activate("opencode", "linked", str(ROOT))
+        agent = runtime / "agents/general-purpose.md"
+        deep = runtime / "agents/deep.md"
+        self.assertTrue(agent.is_file())
+        self.assertTrue(deep.is_file())
+
+        settings.set_model("opencode", "profile/balanced", "example/next@high", runtime=runtime)
+        self.assertIn("model: example/next", agent.read_text())
+        settings.set_model("opencode", "profile/deep", "off", runtime=runtime)
+        self.assertFalse(deep.exists())
+        self.assertEqual(runtime_activation.status("opencode")["freshness"], "fresh")
+
+    def test_concurrent_opencode_edits_keep_installed_agents_fresh(self):
+        self.check_staggered_edits("linked")
+
+    def check_staggered_edits(self, mode):
+        import multiprocessing
+        import runtime_activation
+
+        runtime_activation.activate("opencode", mode, str(ROOT))
+        ctx = multiprocessing.get_context("spawn")
+        journal_ready, second_at_lock = ctx.Event(), ctx.Event()
+        writers = []
+        try:
+            for first in (True, False):
+                writer = ctx.Process(target=staggered_opencode_edit,
+                                     args=(first, journal_ready, second_at_lock))
+                writer.start()
+                writers.append(writer)
+                if first:
+                    self.assertTrue(journal_ready.wait(120), "first writer did not publish its journal")
+            for writer in writers:
+                writer.join(180)
+            self.assertEqual([writer.exitcode for writer in writers], [0, 0])
+        finally:
+            second_at_lock.set()
+            for writer in writers:
+                if writer.is_alive():
+                    writer.terminate()
+                writer.join()
+        transactions = runtime_activation.paths.harness_state_dir("opencode", "global") / "transactions"
+        self.assertFalse(list(transactions.glob("*")))
+        agents = self.user_path("opencode").parent.parent / "agents"
+        self.assertFalse((agents / "deep.md").exists())
+        self.assertIn("model: example/next", (agents / "general-purpose.md").read_text())
+        self.assertEqual(runtime_activation.status("opencode")["freshness"], "fresh")
+        runtime_activation.refresh("opencode")
+        self.assertEqual(runtime_activation.status("opencode")["freshness"], "fresh")
 
     def test_general_purpose_changes_only_the_native_agent_profile(self):
         key = "CFG_NATIVE_AGENT_CATALOG"
