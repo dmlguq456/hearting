@@ -270,7 +270,7 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
     if getattr(args, "continues_attempt_id", None):
         import unit_continue
         plan = unit_continue.plan_for_args(args, args.jobs_path, Path(h.__file__).resolve().parents[1].name)
-        if route.get("slug", "").startswith("review-reply-") and args.unit == "general/explore":
+        if unit_continue.is_review_reply(route, args):
             task = unit_continue.review_reply_prompt(plan, task)
         elif plan is not None and plan.kind == "resumed":
             # The woken session holds the brief and the kernel's rules already: only this turn's facts and text.

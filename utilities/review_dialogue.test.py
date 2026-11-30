@@ -20,7 +20,7 @@ from unittest import mock
 from review_batch_revision_fixture import ROOT, RevisionBatchFixture
 from dispatch_completion_join import exact_attempt_row
 import review_dialogue as dialogue
-from unit_continue import SessionPlan, review_reply_prompt
+from unit_continue import SessionPlan, is_review_reply, review_reply_prompt
 
 BLOCKER = "**x:1** — concurrent replay writes a second result after restore."
 SUGGESTION = "**x:1** — rename this variable for readability."
@@ -198,6 +198,18 @@ class AdvisoryBoundaryTest(unittest.TestCase):
                 self.assertFalse(dialogue._validate_reply_row(
                     SimpleNamespace(metadata=dict(reply, continues_attempt_id="unrelated")), expected))
 
+    def test_user_named_explore_unit_keeps_its_ordinary_continuation(self):
+        args = SimpleNamespace(unit="general/explore", continues_attempt_id="original", jobs_path=Path("/synthetic/jobs"))
+        route = {"slug": "review-reply-not-reserved", "route_id": "rt-unit", "cwd": "/synthetic/repo",
+                 "artifact_root": "/synthetic/artifacts"}
+        row = SimpleNamespace(raw="now\tdone\trepo\t/synthetic/repo\texplore\t",
+                              metadata={"capability": "unit", "worker_type": "support", "route_id": "rt-unit"})
+        with mock.patch("unit_ephemeral.is_scratch_root", return_value=True), \
+             mock.patch("dispatch_completion_join.exact_attempt_row", return_value=row):
+            self.assertFalse(is_review_reply(route, args))
+            row.metadata.update(capability="autopilot-code", worker_type="review", route_id="rt-reviewed")
+            self.assertTrue(is_review_reply(route, args))
+
     def test_recurrence_names_the_preceding_verdict_and_allows_a_moved_location(self):
         node = {"id": "impl-review", "kind": "review-worker", "completion_gate": "code-impl-review"}
         route = {"route_id": "current", "capability": "autopilot-code", "nodes": [node]}
@@ -247,6 +259,7 @@ class AdvisoryBoundaryTest(unittest.TestCase):
                  mock.patch.object(dialogue.artifact_producer, "require_cycle_output"), \
                  mock.patch.object(dialogue.route_parent_close, "intent", return_value=None), \
                  mock.patch.object(dialogue.route_parent_close, "row_requested", return_value=False), \
+                 mock.patch("dispatch_owner_input.correction_after", return_value=False), \
                  mock.patch.object(dialogue, "_collect", return_value=proof), \
                  mock.patch.object(dialogue, "_reply", side_effect=[
                      {"status": "answered", "text": "Verified the reproduction."}, dialogue.Unavailable("deadline")]) as reply:

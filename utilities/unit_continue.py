@@ -503,6 +503,23 @@ def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
             f"{carried}Request for this turn:\n{text.rstrip()}\n")
 
 
+def is_review_reply(route, args):
+    """Distinguish an advisory turn from ordinary follow-ups to user-named units."""
+    if (not route.get("slug", "").startswith("review-reply-") or args.unit != "general/explore"
+            or not args.continues_attempt_id):
+        return False
+    from dispatch_completion_join import JoinContractError, exact_attempt_row
+    from unit_ephemeral import is_scratch_root
+    try:
+        origin = exact_attempt_row(args.jobs_path, args.continues_attempt_id)
+        return (is_scratch_root(route.get("artifact_root")) and origin.raw.split("\t")[3] == route.get("cwd")
+                and origin.metadata.get("capability") == "autopilot-code"
+                and origin.metadata.get("worker_type") in {"owner", "stage", "review"}
+                and route.get("route_id") != origin.metadata.get("route_id"))
+    except (JoinContractError, OSError, ValueError):
+        return False
+
+
 def review_reply_prompt(plan, brief):
     """Carry the bounded assignment regardless of whether the original worker can resume."""
     state = ("This continues the exact party's session." if plan and plan.kind == "resumed"
