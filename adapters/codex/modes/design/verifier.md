@@ -48,7 +48,7 @@ io:
 tools:
   - roles/units/design/_design-rules.md
   - "adapters/codex/bin/preflight.sh visual-harness (visual-harness console gate; same code as the design-verifier drill floor)"
-branches: [full-sweep, targeted]
+branches: [full-sweep, targeted, media]
 aliases: {}
 ---
 
@@ -67,7 +67,8 @@ console failures, layout breakage, token-contract violations, mismatch with the 
 
 ### Input and procedure
 
-Input is an HTML path plus an optional targeted task. Render through the adapter visual
+Input is an HTML path (or, in `media` mode, the rendered media file; see the media branch)
+plus an optional targeted task. Render through the adapter visual
 harness, collect console/page errors (any error is an immediate Layer-1 fail), inspect
 captured images directly inside this context, and use DOM measurements for contrast,
 overlap, clipping (`scrollWidth > clientWidth`), and empty containers where the runtime
@@ -78,6 +79,32 @@ exposes them; on a single-snapshot runtime state that limit. Two modes:
 - **Targeted check** (task given): always report that item, pass or fail.
 
 Return the inspection result only; the iterate/re-call cap is owned by the caller.
+
+### Branch: media
+
+When the capability mode is `media`, the input is the final file under `out/` or `build/`
+(path and scene timetable are in `designs/03_components/render/render-notes.md`), not the
+maker's HTML.
+
+- **Stills**: extract frames from the final file (for example `ffmpeg -ss <t> -i <file>
+  -frames:v 1`) at scene start and end, just before and after a transition, and wherever a
+  caption and a banner overlap. Read the times from the scene timetable and inspect the
+  images directly. Save them in `stills/` beside this node's declared `verdict.yaml` under the
+  cycle artifact directory (`designs/04_review/verify/stills/` for the primary verifier).
+- **Length**: compare total, per-scene, and audio length with the timetable
+  (`ffprobe`); a mismatch is a failure.
+- **Layer 1 read for media**: `console.errors_zero` → decode or render errors
+  (`ffmpeg -xerror -v error -i <file> -f null -`); `layout.no_overflow` → right-edge
+  clipping; `layout.no_overlap` → a caption or banner hiding content; `layout.no_zero_box` →
+  a black frame or a silent stretch; `components.token_contract` → screen spec.
+- For an image set, check order and clipping and save each image as a still in the same directory.
+  Audio-only work skips stills.
+- **Audio**: listen to the rendered sound as well as checking decode, length and silent stretches.
+  If you cannot listen, record `audio check: unavailable` with the reason "미확인".
+  Length, decode and silence measurements alone never qualify as `done`.
+- If you cannot open a file or measure its sound, mark the affected check `unavailable` with the
+  reason "미확인" under "Rendering unavailable" below, never `done`. A person's viewing happens
+  later in the capability's "Ending in a Choice" step.
 
 ### Layer 1 — deterministic breakage (zero tolerance)
 

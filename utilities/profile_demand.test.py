@@ -849,6 +849,7 @@ QUICK_OWNER_ROWS = (
     ("autopilot-code", "debug", "balanced-deep"),
     ("autopilot-code", "audit", "balanced-deep"),
     ("autopilot-design", "default", "balanced"),
+    ("autopilot-design", "media", "balanced"),
     ("autopilot-draft", "doc", "balanced"),
     ("autopilot-draft", "paper", "balanced"),
     ("autopilot-draft", "presentation", "balanced"),

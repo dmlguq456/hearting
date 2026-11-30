@@ -63,7 +63,7 @@ PRESERVED_FULL_FIELD_DIGESTS = {
         "f2860df23ae5f7d983d261d8dbdd8367df32499c428421bdf869f28a466c632e",
         "c04f23733b6f6ad650d53b8997143b735c771631b5eaa8fb8679bb2f38555cbc",
     ),
-    ("autopilot-design", ('default',)): (
+    ("autopilot-design", ('default', 'media')): (
         "ada624f2f8ce6303a9be8e064525353a7a3099037494118552b16868af067389",
         "535ac7afb655d7d8040841733ed2b46bb7cb7d467279b7ed83cf34496659fca5",
     ),
@@ -113,7 +113,7 @@ def full_field_digest(value):
 class TestTopology(unittest.TestCase):
     def setUp(self): self.r = T.load_registry()
     def test_exact_coverage_and_digest(self):
-        result = T.validate_registry(self.r); self.assertEqual((14, 30), (result["capabilities"], result["recipes"])); self.assertEqual(T.registry_digest(self.r), T.registry_digest(json.loads(json.dumps(self.r, sort_keys=True))))
+        result = T.validate_registry(self.r); self.assertEqual((14, 31), (result["capabilities"], result["recipes"])); self.assertEqual(T.registry_digest(self.r), T.registry_digest(json.loads(json.dumps(self.r, sort_keys=True))))
     def test_missing_coverage(self):
         r=copy.deepcopy(self.r); r["recipes"].pop(); self.assertRaises(T.TopologyError, T.validate_registry, r)
     def test_cycle(self):
@@ -837,7 +837,7 @@ class PartCatalogTest(unittest.TestCase):
                   if r["capability"] not in T.COMPILER_INTERNAL_CAPABILITIES}  # never composable, no catalog parts
         optional = {part for part, row in self.parts.items() if "optional" in row}
         self.assertEqual(set(self.parts), stages | optional)
-        self.assertEqual(optional, {"autopilot-lab:diagnose", "autopilot-lab:eval-spec", "autopilot-lab:eval-smoke",
+        self.assertEqual(optional, {"autopilot-design:render", "autopilot-lab:diagnose", "autopilot-lab:eval-spec", "autopilot-lab:eval-smoke",
                                     "autopilot-lab:resume-run", "autopilot-lab:host-run",
                                     "analyze-project:analysis"})
         self.invalid(lambda c, r: c["parts"].pop("audit:inspect"), "lacks a row for recipe stages")

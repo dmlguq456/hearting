@@ -7,7 +7,7 @@ metadata:
   group: entry
   fam: design
   invocation_class: entry-router
-  modes: []
+  modes: ["default", "media"]
   blurb: "Visual-design pipeline coordinating references→tokens→components→review→handoff."
   use_when: "Use when a visual product surface needs references, design tokens, components or mockups, review, and development handoff. Owns design; default preset."
   not_for: "Not for implementing an already-approved design in code or for document prose work."
