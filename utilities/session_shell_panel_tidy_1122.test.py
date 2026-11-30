@@ -38,7 +38,7 @@ const route=i=>({id:'rt-'+i,title:'시험용 작업 '+i,kind:'working',state:'wo
 // The two parts' values as the host holds them: `{word, has_doc, items: [{mark, text, key}], total}`.
 const SI=[{mark:'!',text:'시험용 정할 것 하나',key:'i:a1'},{mark:'',text:'시험용 하는 일 하나 · #101',key:'i:a2'},{mark:'',text:'시험용 하는 일 둘 — 제목이 길면 이렇게 잘린다 이렇게 길게 이어지는 시험용 제목입니다',key:'i:a3'}];
 const BI=[{mark:'',text:'시험용 나중 일 하나',key:'i:b1'},{mark:'',text:'시험용 나중 일 둘',key:'i:b2'},{mark:'',text:'시험용 나중 일 셋',key:'i:b3'}];
-const part=(word,list,n,total,has=true)=>({word,has_doc:has,items:list.slice(0,n),total});
+const part=(word,list,n,total,has=true)=>({word,has_doc:has,items:list.slice(0,n),total,...(word==='BACKLOG'?{counts:{topics:total}}:{})});
 const status=(n=3,total=5,has=true)=>part('STATUS',SI,n,total,has),backlog=(n=3,total=14,has=true)=>part('BACKLOG',BI,n,total,has);
 function model(o={}){
   const routes=Array.from({length:o.routes??0},(_,i)=>route(i+1));
@@ -78,7 +78,7 @@ const SHOWN=[
 '│  REPO   hearting (branch ✓)  wt 12       │',
 '│  PEERS  [e9] ⚑  ─ [d4]                   │',
 '│  STATUS 5                              › │',
-'│  BACKLOG +11                           › │',
+'│  BACKLOG +14                           › │',
 '│   · —       TBD  —     시험용 나중 일 …  │',
 '│   · —       TBD  —     시험용 나중 일 둘 │',
 '│   · —       TBD  —     시험용 나중 일 셋 │',
@@ -317,7 +317,7 @@ const short=seen.find(r=>r.heads&&r.items>0&&r.items<3&&!r.rule);
 assert(short,JSON.stringify(seen));
 // The picture at that height: the head counts what is not drawn, one item stands, and the row over USAGE is no rule.
 {const ls=inside(drawW({...o,height:short.h})),u=ls.findIndex(l=>/^USAGE$/.test(l));
- assert(ls.some(l=>new RegExp('^ BACKLOG \\+'+(14-short.items)+' +›$').test(l))&&!/^─+$/.test(ls[u-1]),short.h+'\n'+ls.join('\n'));}
+ assert(ls.some(l=>new RegExp('^ BACKLOG \\+'+14+' +›$').test(l))&&!/^─+$/.test(ls[u-1]),short.h+'\n'+ls.join('\n'));}
 """)
 
     def test_the_repo_row_keeps_its_arrows_and_warning_and_the_buttons_their_words_where_they_fit(self):
@@ -357,7 +357,7 @@ assert(/^│  REPO h… \(m… ↑2 ↓5 …\) ›  › │$/.test(row(30,24,'he
 {const v=drawW({width:60,height:24,question:true,routes:1,messages:2,mem:2,status:status(),backlog:backlog()});
  assert(/STATUS 5 ›  BACKLOG \+14 › │$/.test(lines(v)[1]),lines(v)[1]);}
 {const v=drawW({width:60,height:24,question:true,routes:1,messages:2,mem:2,status:status(0,0),backlog:backlog(0,0)});
- assert(/ STATUS ›  BACKLOG › │$/.test(lines(v)[1]),lines(v)[1]);}
+ assert(/ STATUS ›  BACKLOG \+0 › │$/.test(lines(v)[1]),lines(v)[1]);}
 // The bottom layout keeps its own buttons (`STATUS +5 ›  BACKLOG +14 ›`: the items not shown there are all of them).
 {const v=drawW({width:120,height:10,side:false,status:status(),backlog:backlog()});assert(lines(v).some(l=>/STATUS \+5 ›  BACKLOG \+14 ›/.test(l)),lines(v).join('\n'));}
 """)

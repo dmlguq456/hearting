@@ -187,6 +187,17 @@ class ReadingTest(unittest.TestCase):
         self.assertEqual([(job["title"], job["kind"], job["topic"]) for job in parsed["groups"][0]["jobs"]],
                          [("a", "fix", None), ("b", None, "T")])
 
+    def test_backlog_size_counts_distinct_nonempty_topics(self):
+        import backlog_items
+        from fleet import session_status
+        docs = ["## A\n### One\n- a", "## A\n### One\n- a\n- b\n## A\n### One\n- c",
+                "## A\n### One\n- a\n## B\n### One\n- b", "## A\n### Empty\n## B\n- ungrouped",
+                "## **A**\n### T\n- a\n## A\n### T\n- b\n### **T**\n- c"]
+        for doc, expected in zip(docs, [1, 1, 2, 0, 3]):
+            self.assertEqual(backlog_items.counts(backlog_items.parse(doc.splitlines()))["topics"], expected)
+            board = session_status.backlog_board(session_status.parse_backlog(doc.splitlines()))
+            self.assertEqual(board["counts"].get("topics", 0), expected)
+
     def test_counts_names_the_topics_and_the_jobs_without_one(self):
         import backlog_items
         counts = backlog_items.counts(backlog_items.parse(TOPICS.splitlines()))
@@ -314,7 +325,7 @@ class KeysTest(unittest.TestCase):
         self.assertEqual(sorted(answer), sorted(GOLD_ANSWER))                  # no `topics`, no other key
         self.assertEqual(json.dumps(answer, sort_keys=True, ensure_ascii=False), json.dumps(GOLD_ANSWER, sort_keys=True, ensure_ascii=False))
 
-    def test_the_panels_lists_do_not_change_with_topics(self):
+    def test_panel_counts_topics_and_preserves_ranked_items_and_totals(self):
         from fleet import session_status
         with tempfile.TemporaryDirectory(prefix="btl") as folder:
             root = Path(folder)
@@ -324,7 +335,13 @@ class KeysTest(unittest.TestCase):
                     (root / "backlog.md").write_text(text, encoding="utf-8")
                     lists = session_status.panel_lists(root, {"path": "", "has_doc": False}, {})
                     backlog = lists["backlog"]
-                    seen.append(([item["key"] for item in backlog["items"]], backlog["total"], backlog["counts"], backlog["more"], backlog["has_doc"]))
+                    counts = dict(backlog["counts"])
+                    if text == PLAIN:
+                        self.assertEqual(counts.pop("topics"), 0)
+                        self.assertEqual(backlog["topic_rows"], [])
+                    else:
+                        self.assertEqual(counts.pop("topics"), 3)
+                    seen.append(([item["key"] for item in backlog["items"]], backlog["total"], counts, backlog["more"], backlog["has_doc"]))
                 self.assertEqual(seen[0], seen[1])
                 self.assertEqual(seen[1][1], 5)
                 self.assertEqual(seen[1][2], {"fix": 2, "task": 2, "note": 1, "tbd": 0, "discuss": 1, "ready": 0, "waiting": 0})
@@ -395,6 +412,24 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
+    def test_clicking_a_ranked_topic_reveals_its_group_after_the_board_order_changes(self):
+        doc = ("## A\n### Shared\n- A job\n  priority: 3\n"
+               "### Left out\n- Unranked\n"
+               "## B\n### Shared\n- Old job\n  priority: 1\n- Another\n  priority: 2\n"
+               "### Third\n- Last job\n  priority: 4\n")
+        self.answer(doc)
+        panel = self.status.panel_lists(self.root, {})["backlog"]
+        self.assertEqual(panel["counts"]["topics"], 4)
+        self.assertEqual([row["text"] for row in panel["topic_rows"]], ["Shared · B", "Shared · A", "Third"])
+        key = panel["topic_rows"][0]["key"]
+        self.node("const t={sel:" + json.dumps(key) + ",fold:new Set(),items:new Set()},bs=board.newState(b);" + r"""
+board.prepare(b,bs,t);
+assert.deepEqual([...t.fold],['topic:3']);
+assert.equal(t.sel,'g:topic:3');
+const rows=screenOf(b,{bs,t}).join('\n');
+assert(rows.includes('Shared · B') && rows.includes('Old job') && rows.includes('Another'));
+""", text=doc.replace("## A\n", "## A\n### Earlier\n- New job\n"))
+
     def test_a_document_with_a_topic_opens_on_topic_with_both_numbers(self):
         self.node(r"""
 const st=fresh(),s=screen(st);
@@ -422,7 +457,7 @@ assert.equal(board.setAxis(b,st.bs,st.t,'topic'),false);        // the same key 
         self.node(r"""
 const st=fresh(),s=screen(st);
 assert.equal(st.bs.axis,'kind');
-assert(s.includes('5 total · FIX 2 · TASK 2 · TBD 0 · NOTE 1'));
+assert(s.includes('0 topics · 5 items · FIX 2 · TASK 2 · TBD 0 · NOTE 1'));
 assert(s.includes('group [Kind] Area Date Topic · showing 5 · Discuss 1'));
 """, text=PLAIN)
 
@@ -433,7 +468,7 @@ for(const bad of [-1,'3',2.5,null]){
   const o=open(a);
   assert.equal(o.b.counts.topics,0,String(bad));
   assert.equal(o.st.bs.axis,'kind',String(bad));
-  assert(o.lines.includes('5 total · FIX 2 · TASK 2 · TBD 0 · NOTE 1'),String(bad));
+  assert(o.lines.includes('0 topics · 5 items · FIX 2 · TASK 2 · TBD 0 · NOTE 1'),String(bad));
 }
 """)
 
@@ -493,7 +528,7 @@ for(const row of old.board.items) row.length=7;
 delete old.board.topics;delete old.board.counts.topics;
 const o=open(old);
 assert.equal(o.st.bs.axis,'kind');
-assert(o.lines.includes('5 total · FIX 2 · TASK 2 · TBD 0 · NOTE 1'));
+assert(o.lines.includes('0 topics · 5 items · FIX 2 · TASK 2 · TBD 0 · NOTE 1'));
 assert.deepEqual(o.lines.filter(l=>/^[▾▸] /.test(l.trim())).map(l=>l.trim().replace(/^▶ /,'')),['▾ FIX 2','▸ TASK 2','▸ NOTE 1']);
 const partial=JSON.parse(JSON.stringify(answer));for(const row of partial.board.items) row.length=7;
 const p=open(partial);                                  // rows without the eighth cell: every item is `No topic`
@@ -551,9 +586,16 @@ class EntranceTest(unittest.TestCase):
         self.assertTrue(note.startswith("3 topics · 5 items · FIX 2 · TASK 2 · NOTE 1 · Discuss 1 · updated 2026-11-29 10:00"), note)
         self.assertEqual(self.note(TOPICS, "ko").split(" · ")[:2], ["주제 3", "할 일 5"])
 
-    def test_a_document_without_a_topic_keeps_the_old_line(self):
-        self.assertEqual(self.note(PLAIN), "5 total · FIX 2 · TASK 2 · NOTE 1 · Discuss 1 · updated 2026-11-29 10:00")
-        self.assertTrue(self.note(PLAIN, "ko").startswith("전체 5 · FIX 2 · TASK 2 · NOTE 1 · Discuss 1 · 갱신 2026-11-29 10:00"))
+    def test_ungrouped_items_do_not_count_as_topics_at_the_entrance(self):
+        self.assertEqual(self.note(PLAIN), "0 topics · 5 items · FIX 2 · TASK 2 · NOTE 1 · Discuss 1 · updated 2026-11-29 10:00")
+        self.assertTrue(self.note(PLAIN, "ko").startswith("주제 0 · 할 일 5 · FIX 2 · TASK 2 · NOTE 1 · Discuss 1 · 갱신 2026-11-29 10:00"))
+
+    def test_snapshot_backlog_count_is_topics_and_item_count_is_explicit(self):
+        import artifact_entrance as E
+        for doc, topics, items in [(TOPICS, 3, 5), (PLAIN, 0, 5)]:
+            (self.root / "backlog.md").write_text(doc, encoding="utf-8")
+            snapshot = E._backlog(self.root)
+            self.assertEqual((snapshot["count"], snapshot["topics"], snapshot["items"]), (topics, topics, items))
 
     def test_the_fallback_dictionary_carries_the_two_new_words(self):
         import artifact_entrance as E

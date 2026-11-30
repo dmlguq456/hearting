@@ -93,7 +93,7 @@ for(const status_doc of [undefined,null,{word:'',has_doc:true}]){
 {const v=render({width:32,model:{repo_side:[p('hearting')],status_doc:{word:'STATUS',has_doc:true},backlog_doc:{word:'BACKLOG',has_doc:true}}});
  assert.equal(str(v.rows[1]),'│  REPO   hearting  wt 12      │');assert(!v.hits.some(h=>h.row===1));}
 // The bottom layout: the right end of the first row (`repo │ model │ context`) holds two buttons; the counts go first, then the words (`›` stays), then the row is cut.
-const two=(w,s,b)=>render({width:w,side:false,height:8,model:{repo:[p('hearting')],context:[p('ctx 46%')],status_doc:{word:'STATUS',has_doc:true,total:s},backlog_doc:{word:'BACKLOG',has_doc:true,total:b}}});
+const two=(w,s,b)=>render({width:w,side:false,height:8,model:{repo:[p('hearting')],context:[p('ctx 46%')],status_doc:{word:'STATUS',has_doc:true,total:s},backlog_doc:{word:'BACKLOG',has_doc:true,total:b,counts:{topics:b}}}});
 for(const [w,want] of [[120,/│ hearting │ Opus 5\.5 │ ctx 46% +STATUS \+2 ›  BACKLOG \+11 › │$/],[60,/│ hearting │ Opus 5\.5 │ ctx 46% STATUS \+2 ›  BACKLOG \+11 › │$/],[56,/│ hearting │ Opus 5\.5 │ ctx 46% +STATUS ›  BACKLOG › │$/],[52,/│ hearting │ Opus 5\.5 │ ctx 46% +›  › │$/],[34,/│ hearting │ Opus 5\.5 │ ct… ›  › │$/]]){
  const v=two(w,2,11);
  assert.match(str(v.rows[1]),want,w+' '+str(v.rows[1]));assert.equal(cells(str(v.rows[1])),w);
@@ -102,7 +102,7 @@ for(const [w,want] of [[120,/│ hearting │ Opus 5\.5 │ ctx 46% +STATUS \+2 
  assert(a&&b&&a.left===2&&b.right===w-3&&a.right+1===b.left,JSON.stringify(v.hits));
  const text=str(v.rows[1]).slice(1);assert(b.left>=2);
 }
-{const v=two(120,0,0);assert.match(str(v.rows[1]),/ctx 46% +STATUS ›  BACKLOG › │$/,str(v.rows[1]));}
+{const v=two(120,0,0);assert.match(str(v.rows[1]),/ctx 46% +STATUS ›  BACKLOG \+0 › │$/,str(v.rows[1]));}
 // The folded strip carries no button.
 {const v=render({width:120,folded:true,height:1,model:{repo_side:[p('hearting')],status_doc:{word:'STATUS',has_doc:true},backlog_doc:{word:'BACKLOG',has_doc:true}}});
  assert(!str(v.rows[0]).includes('STATUS')&&!v.hits.some(h=>/popup:(STATUS|BACKLOG)/.test(h.action)),str(v.rows[0]));}
