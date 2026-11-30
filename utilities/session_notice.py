@@ -299,6 +299,11 @@ def in_answered_order(items: list, record=lambda item: item) -> list:
     return [next(answers) if _is_answer(record(item)) else item for item in items]
 
 
+def capacity_live_notice(receipt: dict, subject: str, action: str) -> bool:
+    return (isinstance(receipt, dict) and str(receipt.get("key", "")).startswith("capacity-resume:")
+            and receipt.get("subject") == subject and receipt.get("required_action") == action)
+
+
 def classify(receipt: dict) -> str:
     """`attention`, `terminal`, `routine` or `progress`, from existing receipt fields only.
 
@@ -313,6 +318,8 @@ def classify(receipt: dict) -> str:
     except ValueError:
         return PROGRESS
     key, subject = receipt["key"], receipt["subject"]
+    if capacity_live_notice(receipt, "capacity resume: report live process", "report-to-user"):
+        return ATTENTION
     if EXPERIMENT_ATTENTION_KEY.match(key):
         return ATTENTION
     if EXPERIMENT_FINAL_KEY.match(key):
@@ -409,6 +416,8 @@ def waits_for_next_delivery(record: dict, harness: str, storage: str, jobs=None)
     owner (`owner-session`) still gets it as before: it may be waiting for exactly this end.
     """
     receipt = record.get("receipt") if isinstance(record, dict) else None
+    if capacity_live_notice(receipt, "capacity resume: live process waiting", "read-notice"):
+        return True
     if not is_quiet(receipt):
         return False
     try:
