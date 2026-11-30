@@ -319,7 +319,7 @@ def doer_paint(row, cells=None):
         shown.update(ctx=_percent(percent), ctx_key=_level(percent), gauge=[list(part) for part in gauge_parts(percent)],
                      gauge5=[list(part) for part in gauge_parts(percent, cells=5)])
         if cells:
-            # Frame legs and legacy doers still use the panel-width gauge on a separate row.
+            # Still emitted for older readers; the panel draws no separate context row (11-30): its context stands on the identity row.
             shown["gauge_row"] = [list(part) for part in gauge_parts(percent, cells=cells)]
     elif token_text(row.get("ctx_tokens")):
         # No window known: the exact token count, as Fleet writes it, never a made-up percent.
@@ -348,8 +348,12 @@ def called_rows(items, now, depth=0):
         title = sanitize_title(str(item.get("title") or ""))[:160]
         if title:
             shown["title"] = title
+        # (The word and its hue come from the recorded field, here at the boundary where they are drawn: `kind` is Fleet's tree label,
+        # already a display word (`explore`), and is no field. Only an older record with no field falls back to its `kind`.)
         from .palette import route_field, route_word, ROUTE_FIELDS
-        word = sanitize_title(str(item.get("kind") or item.get("field") or ""))[:16]
+        word = sanitize_title(str(item.get("field") or ""))[:16]
+        if word not in ROUTE_FIELDS:
+            word = sanitize_title(str(item.get("kind") or ""))[:16]
         if word in ROUTE_FIELDS:
             shown["kind_word"] = route_word(word, unit)
             if route_field(word, word):

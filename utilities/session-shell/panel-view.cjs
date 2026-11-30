@@ -1465,13 +1465,30 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const C=[p.ctx],gauge=p.gauge5;
       const gaugeWidth=width>=50&&Array.isArray(gauge)?size(gauge)-size(C):0;
       const reading=gaugeWidth>0?[...clip(gauge,gaugeWidth).parts,pad(percentWidth-size(C)),...C]:C;
+      // 11-30 (review of #2028): a unit route's row gives up its values in the order its one-row form (`foldRow`) does, whatever the height:
+      // the effort, then the harness (the gauge before each of them, so a width where the gauge appears never costs a word the width before
+      // it showed), then the percent, then the time, then the model; the name is the last to stay, with the percent alone beside it
+      // where that fits before the name stands by itself.
+      if(unitLabel&&lead.bare){
+        const value=x=>x?[x]:[],H=value(p.harness),M=value(p.model_text),F=value(p.effort),keep=M.length?M:H;
+        const forms=[[H,M,F],[H,M],[[],keep,[]]].filter(parts=>parts.some(x=>x.length));
+        const readings=[reading,...(reading!==C?[C]:[])];
+        for(const [i,parts] of forms.entries()){
+          const form=[...lead,...spaced(parts)],rights=readings.map(r=>elapsed?[text(elapsed,'dim'),text(' '),...r]:r);
+          // (the last form, the model alone, gives its percent up before its time, and its time before the model)
+          if(i===forms.length-1)rights.push(...(elapsed?[[text(elapsed,'dim')]]:[]),[]);
+          for(const right of rights)
+            if(size(form)+(right.length?1+size(right):0)<=inner)return right.length?[...form,pad(inner-size(form)-size(right)),...right]:form;
+        }
+        const name=lead.slice(0,-1);
+        if(size(name)+1+size(C)<=inner)return [...name,pad(inner-size(name)-size(C)),...C];
+        if(size(name)<=inner)return name;
+      }
       const time=elapsed&&size(lead)+measure(elapsed)+size(reading)+2<=inner;
       const right=time?[text(elapsed,'dim'),text(' '),...reading]:reading;
       const room=inner-size(right)-1;
       if(room<1)return cut(C,inner);
       const who=whoOf(lead,p,role,room,true)||cut(lead,room);
-      // A unit's name is the last word to stay (as in `whoOf`): where it has no room beside the reading, the reading goes and the row is the name alone.
-      if(unitLabel&&lead.bare&&!who.map(x=>x.text).join('').includes(unitLabel)&&size(lead)-1<=inner)return lead.slice(0,-1);
       return [...who,pad(inner-size(who)-size(right)),...right];
     }
     // The session's NOW at `gap` cells in, on one row (ending in `…` where the value goes on; a word wider than a row goes on by
@@ -1526,7 +1543,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // The name stays after the model has gone (the unit's name alone), as in `whoOf`.
       for(const [head,word] of unitLabel&&lead0.bare?[[lead0,role0],[lead0.bare,'']]:[[lead0,role0]]){
         lead=head;role=word;
-        for(const pick of head===lead0&&unitLabel&&lead0.bare?[...drops,[[],[],[],0,0,1]]:drops){
+        for(const pick of head===lead0&&unitLabel&&lead0.bare?[...drops,[[],[],[],1,0,1],[[],[],[],0,0,1]]:drops){
           if(!E.length&&pick[4]&&!pick[3])continue;   // (no time of its own: a row that gave its percent up for a time column would show neither)
           const got=build(...pick);
           if(got.empty)return null;
@@ -1694,8 +1711,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       for(const r of listed){
         const key='popup:ROUTE:'+r.id,title=titleOf(r),glyph=[routeGlyph(r),text(' ')];
         // Spec rule 36 (c): the title takes at most two rows, the second ending in `…`.
-        let names=side?wrapAll(title,inner-2):[];
-        if(names.length>2)names=[names[0],ellipsis(names[1],inner-2)];
+        // 11-30 (review of #2028): a route that records no kind has no first line of the kind's to end with its time, so the time ends
+        // its title's first row, and the cells it takes are set aside before the title is fitted (no row of its own for it).
+        const stamp=side&&r.elapsed&&!headRow(r)?clean(r.elapsed).trim():'',aside=stamp?measure(stamp)+1:0,boxInner=inner;
+        // (the row's end is read now, inside the box: the row is drawn after the box's width is given back)
+        const stampTail=row=>stamp?[pad(Math.max(1,boxInner-size(glyph)-size(row)-measure(stamp))),text(stamp,'dim')]:[];
+        let names=side?wrapAll(title,inner-2-aside):[];
+        if(names.length>2)names=[names[0],ellipsis(names[1],inner-2-aside)];
         setRoles(r);
         const tree=treeOf(r),open=framed(r)&&tree,base=open?2:4,workerList=tree?workersOf(r):[],workers=workerList.map(w=>workerBlock(w,base));
         // The `none` form: each stage's own stage row, its workers under it.
@@ -1707,9 +1729,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const session=side&&!open?ownerSession(r,supervising,!!boxed?.closed):null;
         routeRows.push({zone:r.zone==='direct'?'direct':'dispatch',parts:folded(r),two:side,bnow:side?null:nowRow(leadPaint(r),2),first:side?headRow(r):null,
           session,
-          // A route with no doer values or kind word keeps its time alone at the right edge.
-          time:session&&r.elapsed&&!session.who&&!headRow(r)?[pad(inner-measure(r.elapsed)),text(r.elapsed)]:null,
-          names,name:[cut(title,inner-2)],glyph,place,action:key,kind:r.kind,
+          stampTail,
+          names,name:[cut(title,inner-2-aside)],glyph,place,action:key,kind:r.kind,
           // The stage name blinks while the stage line stands and a stage runs; else the first line's dot does.
           stageBlinks:!!place&&live(r)&&running&&running.mark==='●',
           calledRows:side?null:(calledBottom.get(r)||[]).map(c=>folded(c)),calledCount:flatCalled(r).length,
@@ -1782,10 +1803,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         if(headStage&&headStage.name&&showPlace&&!head.named){apart=true;head=x.first(!x.stageBlinks,headStage);}
         out.push(head);out.push(...names.map(row=>[indent,...row]));
       }
-      else out.push([...x.glyph,...names[0]],...names.slice(1).map(row=>[indent,...row]));
+      else out.push([...x.glyph,...names[0],...x.stampTail(names[0])],...names.slice(1).map(row=>[indent,...row]));
       const owner=x.session?doerRowsOf(x.session,!!boxed&&boxed===x.boxed.closed).filter(Boolean):[];
       out.push(...owner);
-      if(keepNow&&x.time)out.push(x.time);
       const standing=[text(owner.length?'    ':'  ')];
       if(boxed)out.push(...boxed.lines());
       else if(apart&&some&&keepWorkers&&x.groups.length>1)for(const g of x.groups){
@@ -2769,9 +2789,20 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
     if(row){head=row;break;}
   }
   head=head||cut(lead(who),width);
-  const room=width-2-size(joint)-size(status);
-  // (Where not even three cells of the title fit beside the whole status, the status stands alone on the row: it is the part that stays.)
-  const titled=!status.length?[...indent,...cut(title,width-2)]:room>=3?[...indent,...cut(title,room),...joint,...status]:[...indent,...cut(status,width-2)];
+  // 11-30 (review of #2028): the second row says which request it is before it says why. An unread delivery's status is its word and the
+  // reason the other window holds it (`awaiting delivery · text stands in its input · …`). The whole stands where the title keeps a
+  // fragment that tells it from its neighbour (12 cells, or the whole title when it is shorter); else the backend's short `status_head`
+  // (`awaiting delivery`) stands in for it and the reason is read in MESSAGES (the one-row form below keeps it whole); where even that
+  // leaves the title under 6 cells the row gives up its two cells' indent for it; only then the word stands alone.
+  const headWord=typeof q.status_head==='string'&&q.status_head.trim()&&q.status.length>q.status_head.length?[text(clean(q.status_head).trim(),'dim')]:[];
+  const roomWith=(standing,lead)=>width-size(lead)-size(joint)-size(standing);
+  const titled=(()=>{
+    if(!status.length)return [...indent,...cut(title,width-2)];
+    // (Where not even three cells of the title fit beside the status, the status stands alone on the row: it is the part that stays.)
+    const place=(standing,lead,least)=>{const room=roomWith(standing,lead);return room>=least?[...lead,...cut(title,room),...joint,...standing]:null;};
+    return (headWord.length?place(status,indent,Math.min(size(title),12))||place(headWord,indent,Math.min(size(title),6))||place(headWord,[],3):null)
+      ||place(status,indent,3)||[...indent,...cut(headWord.length?headWord:status,width-2)];
+  })();
   // (`→ [c2] other-repo · title`: with no harness or model between them, the repository and the title read as the sketch does.)
   const body=(w,t,bare=false)=>[...lead(w),...(t.length?[bare&&repo.length?joint[0]:text(' '),...t]:[]),...(status.length?[...joint,...status]:[])];
   const one=(()=>{

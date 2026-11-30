@@ -19,6 +19,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
         "--direct-run", sys.executable, *sys.orig_argv[1:],
     ])
 
+import importlib.util
 import json
 import re
 import subprocess
@@ -104,6 +105,7 @@ const fs = require('node:fs'), view = require(process.argv[1]);
 const scenes = JSON.parse(fs.readFileSync(0, 'utf8'));
 console.log(JSON.stringify(scenes.map(scene => view.render({
   side:true, fill:true, state:'working', harness:'codex', frame:2, ...scene,
+  ...(scene.brief_value ? {brief: () => scene.brief_value} : {}),
 }).rows.map(row => row.map(part => part.text).join('')))));
 """
     result = subprocess.run(["node", "-e", script, str(RENDERER)], input=json.dumps(scenes), text=True,
@@ -155,6 +157,10 @@ class CtxBesideTheModelTest(unittest.TestCase):
                 for who, percent in ((r"owner +(?:claude )?Opus", "41%"), (r"worker +(?:codex )?gpt-6\.2-sol", "63%"), (r"owner +(?:claude )?Sonnet", "27%"),
                                       (r"⠹ explore", "12%"), (r"⠹ code-review", "55%")):
                     line = next(line for line in rows if re.search(who, line))
+                    # (11-30, review of #2028: a unit's row keeps its model before its percent where both do not fit: `code-review gpt-6.2-sol` at 36)
+                    if who == r"⠹ code-review" and width == 36:
+                        self.assertIn("gpt-6.2-sol", line, rows)
+                        continue
                     self.assertIn(percent, line, (who, rows))
 
     def test_the_unit_row_gives_up_what_the_one_row_form_gives_up_first(self):
@@ -349,6 +355,319 @@ assert(head&&head.includes('popup colors across the themes · partial answer'),r
 const red=rows.find(s=>s.includes('[d2]'));
 assert(red&&red.includes('a request that was refused · rejected'),rows.join('\n'));
 """)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# 11-30 (fix 1 of #2028, the independent review's four reds): each is the review's own reproduction.
+
+def unread_requests(titles, tag="c2"):
+    """The rows Fleet's `request_rows` makes for requests to one session that has not taken them in (the real `draft` hold reason)."""
+    views = []
+    for i, title in enumerate(titles):
+        ref = "tr-%d" % i
+        views.append({"side": "out", "rows": {ref: {"state": "pending", "held": {"reason": "draft"}}}, "body": "",
+                      "record": {"id": "rq-%d" % i, "state": "open", "title": title, "updated": NOW - 180, "reports": [],
+                                 "revisions": [{"n": 1, "state": "current", "label": "", "transfer_ref": ref}],
+                                 "requester": {"name": "me"}, "recipient": {"harness": "claude", "session_id": "sid-" + tag, "name": "other"}}})
+    with patch("time.time", return_value=NOW):
+        return session_panel.request_rows(views, NOW, lambda harness, sid: tag,
+                                          lambda harness, sid: {"model": "claude-opus-5-5", "effort": "xhigh"})
+
+
+class UnreadDeliveryKeepsItsTitleTest(unittest.TestCase):
+    TITLES = ("Check the cursor module tests", "Summarize popup width findings")
+
+    def draw_unread(self, extra):
+        rows = unread_requests(self.TITLES)
+        script = r"""
+const rows=JSON.parse(process.argv[2]).map(r=>({...r,paint:{harness:t(r.harness),model_text:t(r.model_text||'Opus 5.5'),effort:t(r.effort||'xhigh')}}));
+""" + extra
+        result = subprocess.run(["node", "-e", REQUEST_HEAD + script, str(RENDERER), json.dumps(rows)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return rows
+
+    def test_two_unread_requests_to_one_session_are_told_apart_at_32_and_50_cells(self):
+        rows = unread_requests(self.TITLES)
+        for row in rows:
+            # The backend's own words: the whole status (`awaiting delivery · <the draft reason>`) and its short head.
+            self.assertTrue(row["status"].startswith(row["status_head"]) and len(row["status"]) > len(row["status_head"]), row)
+        self.draw_unread(r"""
+for(const width of [32,36,50]){
+ const rule=s=>/^│ │ ─ request ─+ │ │$/.test(s),v=draw(rows,width,40),out=lines(v);
+ const at=out.findIndex(rule),bodies=[out[at+2],out[at+4]];
+ const label=width+'\n'+out.join('\n');
+ rows.forEach((r,i)=>{
+  // the delivery word and the first cells of its own title stand together on the title's row
+  assert(bodies[i].includes(r.status_head),'word '+r.id+' '+label);
+  assert(bodies[i].includes(r.title.slice(0,3)),'title '+r.id+' '+label);
+ });
+ assert.notEqual(bodies[0],bodies[1],label);
+ for(const s of out)assert.equal(cells(s),width,label);
+}
+""")
+
+    def test_where_the_row_has_room_the_whole_reason_stands_and_messages_always_reads_it_whole(self):
+        rows = self.draw_unread(r"""
+// a roomy row keeps the reason after the delivery word
+{const out=lines(draw([{...rows[0],title:'Fix it'}],140,40)),at=out.findIndex(s=>s.includes('Fix it'));
+ assert(out[at].includes(rows[0].status),out.join('\n'));}
+// the MESSAGES popup's row reads the whole reason (and the request's own details do too)
+const body=view.messagesBody({model:model(rows),columns:140,cellWidth:cells}).map(r=>Array.isArray(r)?str(r):String(r));
+assert(body.some(s=>s.includes(rows[0].status)),body.join('\n'));
+""")
+        self.assertIn(rows[0]["status"], [d[1] for d in rows[0]["details"]])
+
+    def test_a_short_title_stays_whole_beside_the_delivery_word_and_a_status_with_no_short_head_reads_as_it_did(self):
+        self.draw_unread(r"""
+const short={...rows[0],title:'Hi'},out=lines(draw([short],36,40)),at=out.findIndex(s=>s.includes('Hi'));
+assert(/  Hi · /.test(out[at]),out.join('\n'));
+const plain={...rows[0],status:'partial answer',status_head:undefined,title:'Review the whole cursor module carefully'},o2=lines(draw([plain],36,40));
+assert(o2.some(s=>/Review .* · partial answer/.test(s)),o2.join('\n'));
+""")
+
+
+def thaw(value):
+    return json.loads(json.dumps(value, default=lambda item: dict(item)))
+
+
+class CalledUnitReadsTheSameRecordTest(unittest.TestCase):
+    """Fleet's own record of a called `general/explore` goes through both projections; the bottom panel's KIND cell is read as drawn."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("called_unit_fixture_1130", str(ROOT / "tools/fleet/tests/test_called_unit_show_1119.py"))
+        cls.fixture = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = cls.fixture
+        spec.loader.exec_module(cls.fixture)
+
+    def snapshot(self, field="other", unit="general/explore"):
+        fx = self.fixture
+        world = fx.World(self)
+        rec, path = world.solo()
+        world.solo_owner(rec, path)
+        world.called(fx.CALLED, fx.OWNER, unit, field, "find the route word", "unit-explore")
+        return world.snapshot(ledger=[rec["route_id"]])
+
+    def bottom_called_row(self, snapshot):
+        from fleet import session_line, session_panel as shown_panel
+        fx = self.fixture
+        key = "claude\0" + fx.SID
+        labels, panels = session_line.session_route_status(snapshot, fx.NOW, include_details=True)
+        values = {"harness": "claude", "model": "Opus 5.5", "effort": "xhigh", "ctx_pct": 31, "tag": "[4f]", "title": "main", "cwd": fx.CWD,
+                  "branch": "main", "route_label": labels[key]}
+        model = shown_panel.presentation(values, {"route_panels": {key: panels[key]}}, "claude", fx.SID, 114, now=fx.NOW)
+        for name in ("head", "repo", "repo_side", "git", "git_side", "worktrees", "selected", "context", "context_side"):
+            model[name] = [part(*piece) for piece in model[name]]
+        model["context_gauges"] = [[part(*piece) for piece in parts] for parts in model.get("context_gauges", [])]
+        for row in model["routes"]:
+            paint(row)
+        panel = render_panels([{"width": 114, "height": 25, "side": False, "model": model}])[0]
+        return next(line for line in panel if "explore" in line and "Opus" in line)
+
+    def kind_cell(self, line):
+        # (the columns of the box: `│ │ <mark> <name> <doer> │ <gauge> │ <kind> … <time> │ │`)
+        cells = [cell.strip() for cell in line.split("│")]
+        at = next(i for i, cell in enumerate(cells) if "Opus" in cell)
+        return cells[at + 2].split()[0] if cells[at + 2] else ""
+
+    def test_the_bottom_panel_reads_explore_in_its_kind_cell_where_fleet_reads_it(self):
+        fx = self.fixture
+        snapshot = self.snapshot()
+        item = fx.routes_of(snapshot)[0]["called"][0]
+        self.assertEqual((item["field"], item["unit"]), ("other", "explore"))
+        called = thaw(fx.routes_of(snapshot)[0]["called"])                    # (the panel reads Fleet's record from its JSON cache)
+        fleet = tables.called_kind_parts(item)[0][0]
+        self.assertEqual(fleet, "explore")
+        # The same record, fed to the panel's projection as it stands, says the same.
+        from fleet import session_line, session_panel as shown_panel
+        record = session_line.called_tree(called, item["caller"], NOW)
+        self.assertEqual(shown_panel.called_rows(record, NOW)[0]["kind_word"], fleet)
+        self.assertEqual(self.kind_cell(self.bottom_called_row(snapshot)), fleet)
+
+    def test_a_field_with_a_hue_and_an_older_record_without_a_field_read_as_they_did(self):
+        fx = self.fixture
+        called = thaw(fx.routes_of(self.snapshot("code", "qa/code-review"))[0]["called"])
+        item = called[0]
+        self.assertEqual(tables.called_kind_parts(item)[0][0], "code")
+        from fleet import session_line, session_panel as shown_panel
+        shown = shown_panel.called_rows(session_line.called_tree(called, item["caller"], NOW), NOW)[0]
+        self.assertEqual((shown["kind_word"], shown["kind_field"]), ("code", "code"))
+        old = {"unit": "code-review", "kind": "code", "marker": "working"}                # (no `field`: the old record's `kind`)
+        self.assertEqual(shown_panel.called_rows([old], NOW)[0]["kind_word"], "code")
+        self.assertEqual(tables.called_kind_parts(old)[0][0], "code")
+        # a display word in `kind` that is no field is never taken for one
+        self.assertNotIn("kind_word", shown_panel.called_rows([{"unit": "explore", "kind": "explore", "marker": "working"}], NOW)[0])
+        self.assertEqual(tables.called_kind_parts({"unit": "explore", "kind": "explore"})[0][0], "unit")
+
+
+def unit_route(name="qa/code-review", model="gpt-6.2-sol", pct=36, effort="high", harness="codex", now="Read the diff"):
+    return {"id": "rt-u", "title": "Review the panel change", "state": "working", "shape": "solo", "capability": "unit", "field": "code",
+            "worker_unit": name, "intensity": "quick", "role": "worker", "elapsed_min": 5,
+            "owner_doer": {"harness": harness, "model": model, "effort": effort, "ctx_pct": pct, "now": now}}
+
+
+def unit_row(panel, name="code-review"):
+    """The unit's own row inside the box (its mark, then its name, then what the row still shows), or None where the box has none."""
+    try:
+        rows = box(panel)
+    except StopIteration:
+        return None
+    return next((line for line in rows if re.match(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏●] " + re.escape(name), line.strip())), None)
+
+
+def shown(panel, name, model, percent="55%"):
+    row = unit_row(panel, name)
+    return None if row is None else (name in row, model in row, percent in row)
+
+
+class UnitRowOrderTest(unittest.TestCase):
+    def test_the_model_and_the_percent_are_the_same_at_every_height(self):
+        # The review's cases: a unit row at 36 and 34 cells keeps (or loses) the same words whether the panel has the rows for its
+        # NOW or not (the aligned form and the one-row form read one order). The solo route beside it shows when the NOW rows go.
+        solo = routes()[1]
+        for width, model in ((36, "gpt-6.2-sol"), (34, "Haiku 4.5"), (34, "gpt-6.2-sol"), (36, "Haiku 4.5"), (40, "gpt-6.2-sol"), (44, "Haiku 4.5"),
+                             (50, "gpt-6.2-sol"), (52, "Haiku 4.5")):
+            with self.subTest(width=width, model=model):
+                seen, forms = {}, set()
+                for height in range(17, 71):
+                    panel = draw(width, height, [solo, unit_route(model=model, pct=55)])
+                    value = shown(panel, "code-review", model)
+                    if value is not None:
+                        seen[height] = value
+                        forms.add(any("Read the diff" in line for line in panel))
+                self.assertEqual(forms, {True, False}, "both the aligned form and the one-row form are drawn")
+                self.assertEqual(len(set(seen.values())), 1, seen)
+
+    def test_the_model_outlasts_the_percent_and_the_name_outlasts_both(self):
+        # (the order the one-row form always had: effort, harness, percent, time, model; the name last. Where neither fits with the
+        # other, the model stays; a percent beside the name alone stands where the model has no room at all.)
+        want = {}
+        for width in range(26, 61):
+            row = unit_row(draw(width, 40, [unit_route(model="gpt-6.2-sol", pct=55)]))
+            self.assertIsNotNone(row, width)
+            want[width] = ("code-review" in row, "gpt-6.2-sol" in row, "55%" in row)
+        self.assertTrue(all(name for name, _model, _pct in want.values()), want)
+        for width in range(27, 61):
+            # a narrower row never shows a model a wider one lacks
+            if want[width - 1][1]:
+                self.assertTrue(want[width][1], (width, want))
+            # nor a percent a wider one lacks, unless the wider one shows the model in its place
+            if want[width - 1][2] and not want[width][2]:
+                self.assertTrue(want[width][1] and not want[width - 1][1], (width, want))
+        # and the model and the percent stand together from the width where both fit
+        self.assertTrue(want[60][1] and want[60][2], want)
+
+    def test_a_long_unit_name_keeps_its_percent_across_the_width_where_the_gauge_appears(self):
+        # 49 -> 50 cells: the five-cell gauge appears; the name and the percent alone fit at 49, 50 and 51, so all three keep the percent
+        # (the gauge gives way to the number, never the whole reading), at every height.
+        name = "qa/compare-the-session-panel-layouts"
+        for height in (17, 20, 40, 60):
+            with self.subTest(height=height):
+                got = {}
+                for width in range(46, 60):
+                    row = unit_row(draw(width, height, [routes()[1], unit_route(name=name, pct=55, model="gpt-6.2-sol")]), "compare-the-session-panel-layouts")
+                    self.assertIsNotNone(row, (width, height))
+                    got[width] = ("55%" in row, "gpt-6.2-sol" in row)
+                self.assertTrue(all(got[w][0] for w in (49, 50, 51)), got)
+                for width in range(47, 60):
+                    if got[width - 1][0] and not got[width][0]:
+                        self.assertTrue(got[width][1], (width, got))     # (only for the model that fits in its place)
+
+    def test_the_elapsed_column_and_the_workers_box_follow_the_same_order(self):
+        # A route's workers (their time at the row's end, the box's two cells narrower) lose words only in the order, never to a wider width.
+        staged = {**routes()[0], "workers_live": [worker("codex", "gpt-6.2-sol", "high", 63, "", 12, role="worker")]}
+        words = []
+        for width in range(30, 56):
+            panel = draw(width, 70, [staged])
+            self.assertEqual(len(panel), 70)
+            self.assertTrue(all(cell_width(line) == width for line in panel), width)
+            text = "\n".join(box(panel))
+            words.append(("63%" in text, "gpt-6.2-sol" in text, "12m" in text))
+        for narrow, wide in zip(words, words[1:]):
+            for a, b in zip(narrow, wide):
+                self.assertFalse(a and not b, words)
+
+
+class LegacyRouteKeepsItsTimeTest(unittest.TestCase):
+    LEGACY = {"id": "rt-legacy", "title": "Legacy route", "state": "working", "ctx_pct": 40, "elapsed_min": 23}
+
+    def test_a_route_with_no_kind_carries_its_time_on_its_first_row(self):
+        for width in (30, 36, 44):
+            with self.subTest(width=width):
+                panel = draw(width, 40, [self.LEGACY])
+                first = next(line for line in panel if "Legacy route" in line)
+                self.assertRegex(first, r"Legacy route +23m ?│", panel)
+                self.assertIn("40%", "\n".join(panel))
+                self.assertTrue(all(cell_width(line) == width for line in panel))
+
+    def test_a_long_title_gives_the_time_its_cells_first(self):
+        long = {**self.LEGACY, "title": "A legacy route whose title is much longer than the rows of the box can hold in one go"}
+        for width in (30, 36, 44):
+            with self.subTest(width=width):
+                panel = draw(width, 40, [long])
+                first = next(line for line in panel if "A legacy" in line)
+                self.assertRegex(first, r"23m ?│", panel)
+                self.assertFalse(any(re.fullmatch(r"[│ ]*23m[│ ]*", line) for line in panel), panel)
+
+    def test_it_spends_no_row_of_its_own_for_it_and_one_with_no_context_too(self):
+        plain = {k: v for k, v in self.LEGACY.items() if k != "ctx_pct"}
+        for route in (self.LEGACY, plain):
+            rows = box(draw(36, 40, [route]))
+            self.assertEqual(sum("23m" in line for line in rows), 1, rows)
+            self.assertRegex(next(line for line in rows if "23m" in line), r"Legacy route")
+
+
+class MixedHeightTest(unittest.TestCase):
+    """The review's mixed fixture at 32x40: four routes with two live workers each and long NOW values, one open request, three
+    questions waiting, three backlog items. The box gave rows back; where they go is the panel's own allocation, which the review found
+    gives a route's detail precedence over extra question previews and the backlog list."""
+
+    def scene(self, width=32, height=40):
+        rows = []
+        for index, row in enumerate(routes()):
+            workers = [worker("codex", "gpt-6.2-sol", "high", 63, LONG, 12), worker("opencode", "Atlas-Preview-XL", "", 82, LONG, 8)]
+            rows.append({**row, "id": "rt-%d" % index, "shape": "staged", "stages": routes()[0]["stages"], "workers_live": workers})
+        model = model_for(width, rows)
+        t = lambda text, key="loc_repo": {"text": text, **style_components(key)}  # noqa: E731
+        model["backlog_doc"] = {"word": "BACKLOG", "has_doc": True, "total": 3, "counts": {"fix": 1, "task": 1, "note": 1, "tbd": 0, "topics": 3},
+                                "items": [{"mark": "", "text": "Backlog item %s" % name, "key": "i:" + name, "kind": "task"} for name in "abc"]}
+        model["requests"] = [{**row, "paint": {"harness": part(row["harness"], "hb_claude")}} for row in unread_requests(["Check the cursor module tests"])[:1]]
+        wait = lambda i: {"word": "answer", "answerable": True, "open": "S4:t%d@r" % i, "line": [t("Question number %d about the panel" % i)]}  # noqa: E731
+        return {"width": width, "height": height, "model": model, "brief_value": {"count": 3, "answerable": True, "label": "QUESTIONS",
+                                                                                      "waits": [wait(1), wait(2), wait(3)]}}
+
+    def test_what_the_box_gave_back_goes_where_the_panels_allocation_puts_it(self):
+        panel = render_panels([self.scene()])[0]
+        self.assertEqual(len(panel), 40)
+        self.assertTrue(all(cell_width(line) == 32 for line in panel))
+        text = "\n".join(panel)
+        for word in ("ROUTE", "REPO", "QUESTIONS"):
+            self.assertIn(word, text)
+        # every route and every worker the box holds stands (eight of them), and the open request with them
+        for title in ("Quiet the", "Fix the narrow", "Find where", "Review the panel"):
+            self.assertIn(title, text)
+        self.assertEqual(sum(bool(re.search(r"⠹ (worker|explore|code-review)", line)) for line in panel), 8, text)
+        self.assertIn("[c2]", text)
+        # The allocation the panel already had, measured here (11-30, review of #2028): a route's detail comes before a question's preview
+        # and before the backlog's list, so the rows the box gave back go to the workers; one question title stands (`+2` for the others)
+        # and BACKLOG is its button on the REPO row, not a list. (The old panel kept two backlog previews and three titles and showed no worker.)
+        self.assertEqual(sum("◑ answer" in line for line in panel), 1, text)
+        self.assertIn("+2", text)
+        self.assertEqual(sum("TASK" in line for line in panel), 0, text)
+
+    def test_lower_heights_never_show_more_than_a_taller_one(self):
+        counts = []
+        for height in range(40, 17, -1):
+            panel = render_panels([self.scene(height=height)])[0]
+            self.assertEqual(len(panel), height)
+            self.assertTrue(all(cell_width(line) == 32 for line in panel))
+            counts.append(sum("Compare every" in line or "Check margins" in line for line in panel))
+        self.assertEqual(counts, sorted(counts, reverse=True))
+
+    def test_a_roomier_panel_shows_the_questions_and_the_backlog_the_box_did_not_leave_room_for(self):
+        large = render_panels([self.scene(height=80)])[0]
+        self.assertEqual(sum("◑ answer" in line for line in large), 3, "\n".join(large))
+        self.assertEqual(sum("TASK" in line for line in large), 3, "\n".join(large))
 
 
 if __name__ == "__main__":

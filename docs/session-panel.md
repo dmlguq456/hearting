@@ -74,7 +74,7 @@ route box and the question box carry their name in their top line and the `›` 
 machine's other sessions read in Fleet (LAB, SESSIONS), not in the panel. A
 40-row window keeps two or three rows per section; short of rows the other
 sections step down to one row first (`RESOURCES` before any of them), then the route box folds its routes
-(the closed workers' box becomes the open one, each NOW's second row goes, any separate `CTX` row folds into the first row, each NOW's first row goes and workers use their compact line, then the kind row goes and each route takes one row. A zone's rule stays while one row of the zone shows) and scrolls
+(the closed workers' box becomes the open one, each NOW's row goes (a NOW is one row at every height and the context stands beside the model, so no second NOW row or `CTX` row is left to give back) and workers use their compact line, then the kind row goes and each route takes one row. A zone's rule stays while one row of the zone shows) and scrolls
 in place under the wheel, its borders counting what they hide (`↑ 2 more`, `↓ 22 more`; the REPO row's `↑2 ↓5` is Git's own count). A press on a
 section's head or rows opens its popup (below); a press on any row of a route
 opens the routes popup on that route's page (Fleet's route page: the frame first, then the route row, then the lines about it). From the press on, the

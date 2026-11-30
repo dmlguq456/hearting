@@ -645,8 +645,12 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   stage line stands (so no `●` follows it), else the first row's mark. The role column is the
   route's own width. Short of cells the values go from the back, whole: the chain behind, then the
   intensity (`● code`), the stage line's word `staged` (`3/7: execute`), effort, the
-  harness. Short of rows, the closed box's closing line goes first, then each NOW's second row, then any separate `CTX` rows.
-  When each NOW's first row goes, owner and worker lines take their existing one-row form with its percent and time columns.
+  harness. Short of rows, the closed box's closing line goes first, then each NOW's row (11-30: a route's and a worker's NOW is one row at
+  every height, and its context stands on the identity row beside the model, so no second NOW row and no `CTX` row is given back);
+  owner and worker lines then take their existing one-row form with its percent and time columns. A unit route's row gives up its values in
+  one order at every height (11-30, review of #2028): from the gauge's five cells to the bare number before each step, then the effort,
+  the harness, the percent, the time, the model; the unit's name is the last to stay, with the percent beside it only where not even the model has room.
+  A route that records no kind carries its time at the end of its title's first row, the cells set aside before the title is fitted.
   Then the stage line goes (the workers' count, `· worker 2`, ends it), then the workers go, then every route takes one row.
   A request (11-16, the person: "양식을 맞추자. [6c] claude opus 5.5 xhigh 이런식으로") reads as a
   route's doer: beside the native area its first row is its mark (→ sent, ← received, `✓`/`✕`
@@ -665,7 +669,11 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   goes on) where a route's title stands, and after it the status, dim, on that same row (11-30, the person: "일부답, 최종답은 정보량도
   별로 없는데 1줄이나 먹네": the status takes no row of its own; `title · partial answer`, the title the part cut)
   (`open`, `partial answer`, a sent one not yet seen `sent`/`delivered`, or `awaiting delivery` and why while its
-  message has not gone in (11-17, `peer-steward show`'s words), a rejected or cancelled one in the failure color). The request takes the one-row form when every route does: mark,
+  message has not gone in (11-17, `peer-steward show`'s words), a rejected or cancelled one in the failure color). 11-30 (review of
+  #2028): the row says which request it is before it says why: where the whole reason (`awaiting delivery · text stands in its input · …`)
+  would leave the title under twelve cells (or the whole title where it is shorter) the backend's short `status_head` (`awaiting delivery`)
+  stands in its place, and where that leaves the title under six cells the row gives up its indent; the whole reason is read in
+  the MESSAGES popup. The request takes the one-row form when every route does: mark,
   number, harness, model, effort, title, ` · ` status, the age at the right edge. Short of
   cells the age goes first, then the effort, then the model; then the title is cut with `…`
   (past that the harness goes, then the title); the other session and the status stay. Under
@@ -833,8 +841,8 @@ then the question's extra waiting rows (the third, then the second; 11-28), its 
 the structural rows (the SESSION head's own row, which then takes MODEL's value and row; 11-26, panel B: MODEL then stands on its own row and the rule over it on a row B's forms left; the question box's two border lines); then the
 route box's own steps (11-17: its zone rules are not among them, they stay while a row of the zone shows), every
 route at the same step (v4.36.4, spec rules 34 (b), 38,
-48 (c); 11-18): the workers' closed box becomes the open one, each NOW's second row goes, any separate `CTX` row folds into the first row,
-then each NOW's first row goes and the workers take their compact one-row form. Next the workers go (the kind row ends with
+48 (c); 11-18): the workers' closed box becomes the open one, then each NOW's row goes (it is one row at every height; the context is on the identity row, never a row of its own)
+and the workers take their compact one-row form. Next the workers go (the kind row ends with
 `· worker N`), the kind rows go, every route takes one row; then the box shows fewer
 routes and scrolls in place (the wheel over it), down to one, its border counting
 what it hides (11-27, the eight marks: `↑ 2 more`, `↓ 3 more`, so the counts do not read as Git's `↑2 ↓1` on the REPO row; where

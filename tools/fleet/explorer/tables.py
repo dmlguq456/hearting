@@ -1062,12 +1062,13 @@ def called_age(item):
 
 def called_kind_parts(item):
     """The called unit's kind cell: its field (`code`, `docs`) and the unit's own name."""
-    word = str(item.get("kind") or item.get("field") or "").strip()
     field = str(item.get("field") or "").strip()
-    if field in ROUTE_FIELDS and word in (field, route_word(field, item.get("unit"))):
+    if field in ROUTE_FIELDS:
         word = route_word(field, item.get("unit"))         # (`other` reads as the unit's last word, as the panel's)
-    elif word not in ROUTE_FIELDS:
-        word = "unit"
+    else:
+        # An older record that names no field: its `kind` (never `tree_label`, which is a display word already) when that is a field.
+        kind = str(item.get("kind") or "").strip()
+        word = kind if kind in ROUTE_FIELDS else "unit"
     parts = [(word, kind_word_key(route_field(item.get("field"), word)) or "grp")]
     return parts + ([(" · ", "dim"), (str(item["unit"]), "soft")] if item.get("unit") and str(item["unit"]) != word else [])
 
