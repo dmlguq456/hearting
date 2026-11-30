@@ -18,6 +18,17 @@ def gpu_owner(label):
     return "" if str(label).startswith(("run:", "job:")) else label
 
 
+def codex_login_rejected(reason, width=None):
+    """Why Codex's usage is old or missing after the endpoint refused its login (403 is not
+    called an expiry): the longest wording `width` columns hold, down to ``401 · run Codex``."""
+    code = {"authentication-rejected": " (401)", "authentication-forbidden": " (403)"}.get(reason, "")
+    for text in ("Codex login rejected" + code + " — run Codex once to renew",
+                 "Login rejected" + code + " · run Codex"):
+        if width is None or len(text) <= width:
+            return text
+    return (code.strip(" ()") or "login rejected") + " · run Codex"
+
+
 def codex_credits(payload):
     """Optional account annotation; flags, rather than balance, decide usability."""
     if not isinstance(payload, Mapping) or "credits" not in payload:

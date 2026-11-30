@@ -1592,7 +1592,36 @@ def collect_views(jobs, node_evidence=None, now=None, degradations=None):
         resolve_gate_marks(records, jobs=jobs, node_evidence=node_evidence),
         degradations,
     )
-    return [with_frame_corrections(view, records.get(view["route_id"]) or {}) for view in views]
+    return [with_review_dialogue(with_frame_corrections(view, records.get(view["route_id"]) or {}),
+                                 records.get(view["route_id"]) or {}, now) for view in views]
+
+
+def with_review_dialogue(view, record, now, scope=None):
+    """Read an advisory report for a realized implementation-review stage."""
+    if record.get("capability") != "autopilot-code":
+        return view
+    started = {node["id"] for node in view.get("nodes", ()) if node["state"] not in {"pending", "todo"}}
+    members = [node.get("parallel_anchor") or node["id"] for node in record.get("nodes", ())
+               if node.get("kind") == "review-worker" and node.get("completion_gate") == "code-impl-review"
+               and node["id"] in started]
+    if not members:
+        return view
+    try:
+        utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+        if utilities not in sys.path:
+            sys.path.insert(0, utilities)
+        from review_dialogue import read_display
+        sealed = {key: value for key, value in record.items() if key != "_fleet_schema_status"}
+        def read():
+            return read_display(sealed, members, now)
+        reports = (scope.memoized("review-dialogue", (record["route_hash"], tuple(members)), read)
+                   if scope is not None else read())
+    except Exception:  # An unreadable optional report does not change the route view.
+        return view
+    for node in view.get("nodes", ()):
+        if node["id"] in reports:
+            node["review_dialogue"] = reports[node["id"]]
+    return view
 
 
 def with_frame_corrections(view, record):
@@ -1643,7 +1672,7 @@ def summary(views):
                 node["degradation"] = source.get("degradation")
             if source.get("attempt_round") is not None:
                 node["attempt_round"] = source.get("attempt_round")
-            for key in ("route_attempt_round", "prior_attempt_rounds", "revision_of"):
+            for key in ("route_attempt_round", "prior_attempt_rounds", "revision_of", "review_dialogue"):
                 if source.get(key) is not None:
                     node[key] = source.get(key)
         lineage = v.get("lineage")

@@ -754,10 +754,13 @@ def ordered_fallback_hops(
     eligible = [harness for harness in candidates if _usage_eligible(states[harness])]
     limited = [harness for harness in candidates if harness not in eligible]
     scores = None
+    capacity_sources = None
     quality_band = None
     relief_promoted = False
     if allocation["strategy"] in {"capacity-aware", "balanced"} and isinstance(node.get("harness_policy"), dict):
-        scores = CAPACITY.capacity_scores()
+        capacity_read = CAPACITY.capacity_report()
+        scores = capacity_read["scores"]
+        capacity_sources = capacity_read["sources"]
         available = set(candidates)
         policy = {
             **node["harness_policy"],
@@ -893,6 +896,7 @@ def ordered_fallback_hops(
         "states": states,
         "rank": ranked,
         "capacity": scores,
+        "capacity_sources": capacity_sources,
         "quality_band": quality_band,
         "relief_promoted": relief_promoted,
         "parent_cross": parent_cross,
@@ -1004,6 +1008,9 @@ def emit_allocation(context: dict | None) -> None:
                 f"capacity_headroom.{harness}="
                 + ("unknown" if value is None else str(round(value, 1)))
             )
+            source = (context.get("capacity_sources") or {}).get(harness)
+            if source:
+                print(f"capacity_source.{harness}={source}")
         for line in raw_headroom_lines(changed_raw_headroom(context["capacity"])):
             print(line)
         print(f"quality_band={context.get('quality_band') or 'none'}")
@@ -2350,6 +2357,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     p.add_argument("--worker-role")
     p.add_argument("--model-role")
     p.add_argument("--prompt-file", type=Path)
+    p.add_argument("--review-dialogue", type=Path, metavar="BRIEF",
+                   help="optional post-verdict reply before the ordinary correction")
     from review_input import add_arguments, drop_inapplicable, resolve_input
     add_arguments(p)
     p.add_argument("--jobs", type=Path)
@@ -2461,7 +2470,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     if args.broker_root is not None or args.broker_timeout is not None:
         return fail("retired-broker-option", 64, child_spawned="0")
     group = node.get("parallel_group") or node.get("replica_group")
-    if group and args.action == "start":
+    if group and args.action == "start" and args.review_dialogue is None:
         return start_parallel_group(args, str(group))
     if group and args.action == "register":
         return fail(
@@ -2494,6 +2503,17 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     except DispatchContractError as exc:
         reason = exc.reason
         return fail(reason, 73, child_spawned="0")
+
+    if args.review_dialogue is not None:
+        import review_dialogue
+        try:
+            sealed_node = next(item for item in raw_route["nodes"] if item["id"] == node["id"])
+            result = review_dialogue.run(args, raw_route, sealed_node)
+        except Exception as exc:  # Advisory failures leave the existing correction path available.
+            result = {"state": "skipped", "reason": str(exc)[:160]}
+        print(json.dumps({"review_dialogue": result, "next": "Continue the existing correction."},
+                         ensure_ascii=False))
+        return 0
 
     if args.action == "start":
         # A provably dead claimed row is closed first, so neither the round
