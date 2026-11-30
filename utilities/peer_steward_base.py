@@ -595,7 +595,7 @@ def _retire_predecessor(duty):
 
 
 def _start_request_key(sender, requested):
-    fields = ("server", "name", "kind", "pane", "beside", "cwd", "permission_mode", "agent_args",
+    fields = ("server", "name", "kind", "pane", "beside", "cwd", "permission_mode", "agent_args_sha256",
               "project_workspace")
     identity = {key: requested.get(key) for key in fields}
     if identity["project_workspace"]:
