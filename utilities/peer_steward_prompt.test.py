@@ -31,6 +31,8 @@ globals().update({name: value for name, value in vars(FIXTURE).items()
                   and not (isinstance(value, type) and issubclass(value, unittest.TestCase))})
 import peer_address  # noqa: E402
 
+sys.modules.setdefault(peer_steward.__name__, peer_steward)
+
 
 def _install_native_seats(test, rows, tags=None):
     """Simulated Hearting records for ``peer_address`` (no procfs, no multiplexer).
@@ -1960,6 +1962,213 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
 
     _SHELL_IDLE_EMPTY = {"ok": True, "state": "idle", "empty": True, "focused": False}
 
+    @contextlib.contextmanager
+    def _empty_codex_window(self, sid):
+        """Private app-server socket with the Codex 0.171 first-turn behavior."""
+        import base64
+        import socketserver
+        import struct
+        import threading
+        from fleet.collectors import codex, procscan
+        import codex_queue_delivery as queue
+
+        owner = (44101, "123456")
+        state = SimpleNamespace(calls=[], adds=[], turn=None, pending=[], history_visible=True,
+                                lose_add=False, root_pid=owner[0], read_failed=False,
+                                error_sid=sid, error_text="thread/turns/list is unavailable before first user message",
+                                screen=CODEX_EMPTY, draft_on_add=False)
+
+        def rpc(method, params):
+            state.calls.append((method, params))
+            if method == "initialize":
+                return {"result": {}}
+            if method == "thread/loaded/list":
+                return {"result": {"data": [sid]}}
+            self.assertEqual(params["threadId"], sid)
+            if method == "thread/read":
+                self.assertIs(params["includeTurns"], False)
+                if state.read_failed:
+                    return {"error": {"code": -32600, "message": "read failed"}}
+                return {"result": {"thread": {"id": sid, "threadSource": "user"}}}
+            if method == "mcpServerStatus/list":
+                return {"result": {"data": [{"name": "codex_tui", "runtimeStatus": "connected",
+                                             "httpOrigin": "http://127.0.0.1:41501"}]}}
+            if method == "thread/turns/list":
+                if state.turn is not None and (state.history_visible or state.pending):
+                    return {"result": {"data": [state.turn]}}
+                return {"error": {"code": -32600, "message": (
+                    f"thread {state.error_sid} is not materialized yet; {state.error_text}")}}
+            if method == "thread/queue/list":
+                return {"result": {"data": state.pending}}
+            if method == "thread/queue/add":
+                state.adds.append(params)
+                if state.draft_on_add:
+                    state.screen = CODEX_DRAFT
+                state.turn = {"id": "first-turn", "status": "completed", "items": [
+                    {"type": "userMessage", "clientId": params["clientUserMessageId"],
+                     "content": params["input"]}]}
+                return None if state.lose_add else {"result": {"queuedSubmission": {"id": "first-item"}}}
+            self.fail(f"unexpected app-server RPC: {method}")
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.connection.settimeout(3)
+                headers = {}
+                self.rfile.readline()
+                while (line := self.rfile.readline()) not in (b"", b"\r\n"):
+                    key, value = line.split(b":", 1)
+                    headers[key.lower()] = value.strip()
+                salt = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                accept = base64.b64encode(hashlib.sha1(headers[b"sec-websocket-key"] + salt).digest())
+                self.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: "
+                                 + accept + b"\r\n\r\n")
+                while header := self.rfile.read(2):
+                    length = header[1] & 127
+                    if length == 126:
+                        length, = struct.unpack("!H", self.rfile.read(2))
+                    mask = self.rfile.read(4)
+                    request = json.loads(bytes(byte ^ mask[i % 4]
+                                               for i, byte in enumerate(self.rfile.read(length))))
+                    if "id" not in request:
+                        continue
+                    response = rpc(request["method"], request["params"])
+                    if response is None:
+                        return  # Add succeeded and started the turn, but no reply reached Hearting.
+                    body = json.dumps({"jsonrpc": "2.0", "id": request["id"], **response}).encode()
+                    size = bytes([len(body)]) if len(body) < 126 else b"\x7e" + struct.pack("!H", len(body))
+                    self.wfile.write(b"\x81" + size + body)
+
+        def observe(_path, thread, client_id, **_kwargs):
+            self.assertEqual(thread, sid)
+            if state.history_visible and state.turn and state.turn["items"][0]["clientId"] == client_id:
+                return queue._PeerObservation("matched", state.turn)
+            return queue._PeerObservation("unknown")
+
+        def screen(pane, **_kwargs):
+            self.assertEqual(pane, "w1:pX")
+            state.calls.append(("screen", {}))
+            return peer_steward._screen_lines(state.screen)
+
+        def run(command, target, body):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = peer_steward.main([command, target, body])
+            return code, output.getvalue()
+
+        self._set_inventory([self._inventory_row(harness="codex", sid=sid)])
+        with tempfile.TemporaryDirectory(prefix="cx1-", dir="/tmp") as scratch, contextlib.ExitStack() as stack:
+            home = Path(scratch) / "codex"
+            endpoint = home / "app-server-control" / "app-server-control.sock"
+            endpoint.parent.mkdir(parents=True, mode=0o700)
+            stack.enter_context(mock.patch.dict(os.environ, CODEX_HOME=str(home)))
+            os.environ.pop("AGENT_CODEX_MANAGED_CONTROL_SOCKET", None)
+            server = stack.enter_context(socketserver.UnixStreamServer(str(endpoint), Handler))
+            endpoint.chmod(0o600)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            thread.start()
+            stack.callback(thread.join)
+            stack.callback(server.shutdown)
+            stack.enter_context(mock.patch.object(peer_steward, "_current_session_identity",
+                                                   return_value=("first-request-sender", "claude")))
+            stack.enter_context(mock.patch.object(peer_steward, "_prompt_codex_native_owner", return_value=owner))
+            stack.enter_context(mock.patch.object(peer_steward, "_read_screen", side_effect=screen))
+            stack.enter_context(mock.patch.object(codex, "_tcp_listener_snapshot",
+                                                   side_effect=lambda *_: ({"socket-inode"}, {state.root_pid})))
+            stack.enter_context(mock.patch.object(codex, "_live_tui_start", return_value=owner[1]))
+            stack.enter_context(mock.patch.object(procscan, "read_proc_start", return_value=owner[1]))
+            stack.enter_context(mock.patch.object(queue, "_observe_peer_message", side_effect=observe))
+            stack.enter_context(mock.patch("session_shell.exact_binding", return_value=(None, "attachment-unavailable")))
+            stack.enter_context(mock.patch.object(peer_steward.subprocess, "run",
+                                                   side_effect=AssertionError("fixture must not touch a window")))
+            state.run = run
+            yield state
+
+    def test_empty_codex_request_adds_once_and_receives_its_original_ref(self):
+        import peer_request as pr
+        pm = peer_steward.peer_message
+        for lose_reply in (False, True):
+            sid = "01000013-0000-7000-8000-00000000001" + str(int(lose_reply))
+            with self.subTest(lose_reply=lose_reply), self._empty_codex_window(sid) as fixture:
+                fixture.lose_add = lose_reply
+                fixture.history_visible = False
+                fixture.draft_on_add = not lose_reply
+                body = f"first request through the window address (loss={lose_reply})"
+                _code, line = fixture.run("request", "w1:pX", body)
+                self.assertIn("delivery=queued-not-delivered", line)
+                request = re.search(r"request=(rq-[a-f0-9]+)", line)[1]
+                ref = pr.load(request)["revisions"][0]["transfer_ref"]
+                self.assertEqual([p["clientUserMessageId"] for p in fixture.adds], ["delivery-peer-" + ref])
+                methods = [method for method, _params in fixture.calls]
+                self.assertLess(methods.index("thread/turns/list"), methods.index("thread/read"))
+                self.assertLess(methods.index("thread/read"), methods.index("screen"))
+                self.assertLess(methods.index("screen"), methods.index("thread/queue/add"))
+                if lose_reply:
+                    self.assertEqual(pm._read_pending(ref)["receipt"], "native-queue-inflight")
+                else:
+                    self.assertEqual(fixture.screen, CODEX_DRAFT)
+                self.assertIn(f"request={request} ", fixture.run("request", "w1:pX", body)[1])
+                self.assertEqual(pm.deliver_pending_codex(ref)["status"], "unverified")
+                fixture.pending = [{"id": "first-item", **fixture.adds[0]}]
+                fixture.turn["status"] = "interrupted"
+                self.assertEqual(pm.deliver_pending_codex(ref, start_interrupted=True)["status"], "queued")
+                fixture.pending = []
+                fixture.history_visible = True
+                self.assertEqual(pm.deliver_pending_codex(ref)["status"], "received")
+                self.assertEqual(pm._read_pending(ref)["actual_message_id"], "delivery-peer-" + ref)
+                received = fixture.run("request", "w1:pX", body)[1]
+                self.assertIn(f"request={request} delivery=delivered", received)
+                self.assertEqual(len(fixture.adds), 1)
+                self.assertEqual([method for method, _params in fixture.calls].count("screen"), 1)
+                self.assertNotIn("thread/queue/start", [method for method, _params in fixture.calls])
+
+    def test_empty_codex_first_input_waits_for_each_missing_condition(self):
+        cases = (("error_sid", "01000013-0000-7000-8000-000000000099"),
+                 ("error_text", "thread/turns/list is unavailable for an unrelated reason"),
+                 ("root_pid", 44102), ("read_failed", True),
+                 ("screen", CODEX_DRAFT), ("screen", CODEX_FORM))
+        for index, (field, value) in enumerate(cases):
+            sid = f"01000013-0000-7000-8000-00000000002{index}"
+            with self.subTest(field=field, index=index), self._empty_codex_window(sid) as fixture:
+                original = getattr(fixture, field)
+                setattr(fixture, field, value)
+                body = f"first prompt through the window address (case {index})"
+                code, waiting = fixture.run("prompt", "w1:pX", body)
+                self.assertEqual(code, 0, waiting)
+                self.assertIn("prompted=queued", waiting)
+                self.assertEqual(fixture.adds, [])
+                setattr(fixture, field, original)
+                code, queued = fixture.run("prompt", "w1:pX", body)
+                self.assertEqual(code, 0, queued)
+                ref = re.search(r"ref=([0-9a-f]{32})", waiting)[1]
+                self.assertIn("ref=" + ref, queued)
+                self.assertEqual([p["clientUserMessageId"] for p in fixture.adds], ["delivery-peer-" + ref])
+                self.assertNotIn("thread/queue/start", [method for method, _params in fixture.calls])
+
+    def test_sidless_start_and_missing_request_show_the_same_window_address(self):
+        pane = "w1:pX"
+        payload = _agent_json("codex", None, "new-window")
+        marker = {"targets": {"new-window": {"harness": "codex", "name": "new-window",
+                                              "source": "start", "pane": pane, "server": "default"}}}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(peer_steward, "_HERDR_SESSION", None))
+            stack.enter_context(mock.patch.object(peer_steward, "_current_session_identity",
+                                                   return_value=("first-request-sender", "claude")))
+            stack.enter_context(mock.patch.object(peer_steward, "_observed_start_agent",
+                                                   return_value=payload["result"]["agent"]))
+            stack.enter_context(mock.patch.object(peer_steward, "_read_screen", return_value=[]))
+            stack.enter_context(mock.patch.object(peer_steward, "_mark_started"))
+            stack.enter_context(mock.patch.object(peer_steward.peer_message, "_steward_marker", return_value=marker))
+            output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            self.assertEqual(peer_steward.main(["start", "new-window", "--kind", "codex", "--pane", pane]), 0)
+            self.assertEqual(peer_steward.main(["request", "new-window", "body"]), 5)
+        start, refused = output.getvalue().splitlines()
+        with self.subTest(command="start"):
+            self.assertIn(f"pane={pane}", start)
+            self.assertIn("hint=use-pane-address-instead-of-name", start)
+        with self.subTest(command="request"):
+            self.assertIn(f"reason=target-name-not-found pane={pane}", refused)
+            self.assertIn("hint=use-pane-address-instead-of-name", refused)
+
     def test_d1_interrupted_empty_composer_starts_exact_hearting_item(self):
         server = self._AppServer(turn_status="interrupted")
         with self._codex_e2e(server, shell=self._SHELL_IDLE_EMPTY) as env:
@@ -2479,13 +2688,18 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
         for obsolete in ("_prompt_box", "_verify_after_send", "_transcript_arrival",
                          "_prompt_input_reason", "no_verify", "state-flip"):
             self.assertNotIn(obsolete, prompt)
-        # Every address resolves from Hearting records and goes to the native carrier;
-        # nothing on that path types into or reads a window.
+        # Every address resolves from Hearting records and goes to the native carrier.
+        # Only the guarded first-input queue add may read the composer.
         self.assertIn("peer_address.resolve(", prompt)
         self.assertIn("_cmd_prompt_native(", prompt)
         for path in ("cmd_prompt", "_cmd_prompt_native", "_prompt_unresolved"):
-            for window_io in ("_herdr_prompt", "_read_screen", "send-text", "send-keys", "_pane_send"):
+            for window_io in ("_herdr_prompt", "send-text", "send-keys", "_pane_send"):
                 self.assertNotIn(window_io, segments[path], (path, window_io))
+        self.assertNotIn("_read_screen", segments["cmd_prompt"])
+        self.assertNotIn("_read_screen", segments["_prompt_unresolved"])
+        native = segments["_cmd_prompt_native"]
+        self.assertNotIn("_read_screen", native.split("if first_input:", 1)[0])
+        self.assertLessEqual(native.count("_read_screen"), 1)
         self.assertNotIn("--no-verify", peer_steward.build_parser().format_help())
 
 

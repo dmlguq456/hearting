@@ -2668,7 +2668,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
         path = pending / name
         raw_row, raw = _raw_pending_row(path)
         if isinstance(raw_row, dict):
-            if raw_row.get("state") == "received":
+            if raw_row.get("state") == "received" and not (strict and raw_row.get("codex_first_input")):
                 continue
             if markers is not None and not any(marker in raw for marker in markers):
                 continue
@@ -2696,7 +2696,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
                 ref = path.stem if re.fullmatch(r"[0-9a-f]{32}", path.stem) else "invalid-ref"
                 print(f"peer-pending-invalid ref={ref}", file=sys.stderr)
             continue
-        if not row or row["state"] == "received":
+        if not row or (row["state"] == "received" and not (strict and row.get("codex_first_input"))):
             continue
         if wanted_ref is not None and wanted_ref not in (row.get("refs") or ()):
             continue
@@ -2830,9 +2830,11 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
             display = {"kind": "runtime", "line": display_line}
     body_hash = hashlib.sha256(body.rstrip("\n").encode("utf-8")).hexdigest()
     request_seal = dict(request["seal"]) if request is not None else None
-    address_namespace = None
+    address_namespace, pane_request = None, False
     if original_target is not None:
         import peer_address
+        pane_request = (request_seal and request_seal.get("role") == "request"
+                        and recipient.get("harness") == "codex" and peer_address.is_pane_address(original_target))
         if peer_address.is_herdr_pane_address(original_target):
             address_namespace = namespace or peer_address.caller_endpoint(
                 server=None if server in (None, "default") else server)["socket"]
@@ -2909,16 +2911,19 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                 and not _unresolved_target(recipient) and _same_transfer_session(bound, recipient))
 
     def same_intent(row):
+        same_request = (pane_request and (row.get("request") or {}).get("role") == "request"
+                        and (row["state"] == "pending" or row.get("codex_first_input"))
+                        and row.get("original_target") == original_target and same_namespace(row)
+                        and _same_transfer_session(row["to"], recipient))
         return (all(row["from"].get(k) == sender.get(k) for k in ("harness", "session_id"))
                     and (_unresolved_target(recipient) or recipient.get("session_id") is not None
                          or row["to"].get("name") == recipient.get("name"))
                     and (sender.get("session_id") is not None or row["from"].get("name") == sender.get("name"))
                     and row.get("source_sha256") == body_hash
-                    and row.get("refs", []) == list(refs)
+                    and (same_request or (row.get("refs", []) == list(refs) and row.get("request") == request_seal))
                     and bool(row.get("no_trailer", False)) == (not with_trailer)
                     and row.get("producer_binding") == producer_binding
                     and row.get("handoff") == handoff
-                    and row.get("request") == request_seal
                     and matches_target(row))
 
     def existing():
@@ -2980,7 +2985,7 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
         key = json.dumps(parts, ensure_ascii=False, sort_keys=producer_binding is not None)
         if handoff is not None:
             key += json.dumps(handoff, sort_keys=True)
-        if request_seal is not None:
+        if request_seal is not None and not pane_request:
             key += json.dumps(request_seal, sort_keys=True)
         return "prepare-" + hashlib.sha256(key.encode()).hexdigest()
 
@@ -3491,15 +3496,17 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
         claim = {"token": token, "pid": os.getpid(), "start": process_start_ticks(os.getpid())}
         _save_pending(dict(row, rpc_claim=claim))
         steer = _codex_steer_eligible(row)
+        if row.get("codex_first_input"):
+            steer = start_interrupted = False
         steer_turn = row.get("steer_turn_id")
         if (row.get("receipt") not in {"native-steer-accepted", "native-steer-inflight"}
                 or not isinstance(steer_turn, str) or not steer_turn):
             steer_turn = None
 
-    def before_add():
+    def before_add(*, first_input=False):
         from peer_obligations import message_answer_submission_current
         if before_submit is not None:
-            before_submit()
+            before_submit(first_input=first_input)
         if not message_answer_submission_current(row):
             raise QueueDeliveryError("question-current-session-unverified")
         with pending_lock(ref):
@@ -3513,6 +3520,8 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             if not _registered_submission_current(current):
                 raise QueueDeliveryError("peer-dispatch-recipient-changed-before-add")
             current = {key: value for key, value in current.items() if key != "steer_turn_id"}
+            if first_input:
+                current["codex_first_input"] = True
             _save_pending(dict(current, state="unverified", receipt="native-queue-inflight"))
 
     def before_steer(turn_id):
@@ -3539,6 +3548,7 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             message=pasted_text(row, strict=True), timeout=timeout, allow_restart=start_interrupted is True,
             retry_ambiguous=False, allow_add=row["state"] == "pending", require_message_match=True,
             before_add=before_add, steer=steer, owned_queue_only_restart=True,
+            before_first_add=(lambda: before_add(first_input=True)) if before_submit else None,
             observe_turn=True, steer_turn_id=steer_turn, before_steer=before_steer)
     except (QueueDeliveryError, OSError, ValueError, RuntimeError) as exc:
         error = exc

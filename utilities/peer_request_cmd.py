@@ -178,6 +178,13 @@ def request(args, steward):
             or not sid):
         # A request is bound to one exact session. An address Hearting cannot
         # resolve is refused, never kept pending under a guessed recipient.
+        if reason == "target-name-not-found":
+            marker = steward.peer_message._steward_marker(me["harness"], me["session_id"])
+            panes = {entry["pane"] for entry in steward.peer_message.steward_evidence_targets(marker)
+                     if entry.get("source") == "start" and entry.get("harness") == "codex" and entry.get("pane")
+                     and entry.get("name") == args.target and entry.get("server") == (steward._HERDR_SESSION or "default")}
+            return _refuse("request=-", reason, 5, pane=next(iter(panes)) if len(panes) == 1 else "-",
+                           hint="use-pane-address-instead-of-name")
         return _refuse("request=-", reason or "target-session-unresolved", 5)
     recipient = {"harness": identity["harness"], "session_id": sid}
     if recipient == me:
@@ -196,15 +203,18 @@ def request(args, steward):
     record, reserved = pr.open_request(_endpoint(steward, me), _endpoint(steward, recipient),
                                        title=title, address=args.target, label=label)
     request_id = record["id"]
-    head = "request=%s" % request_id
     line = pr.render_line(record, "request", revision=1, label=label,
                           body_lines=len(body.splitlines()))
     seal = pr.request_seal(request_id, 1, "request")
     committed = []
 
     def commit(ref):
-        pr.confirm(request_id, reserved["ref"], ref)
-        committed.append(ref)
+        confirmed = request_id
+        if ref != reserved["ref"]:
+            confirmed = steward.peer_message._read_pending(ref)["request"]["id"]
+            pr.abort(request_id, reserved["ref"])
+        pr.confirm(confirmed, ref, ref)
+        committed.append(confirmed)
 
     refs = [pr.ref_for(request_id, 1, "request")]
     assigned = False
@@ -218,7 +228,8 @@ def request(args, steward):
         except (OSError, ValueError) as exc:
             pr.abort(request_id, reserved["ref"])
             return _route_refused(exc, routes)
-    rc, outcome, ref, via, why = _send(steward, _label(steward, recipient), body, recipient, seal,
+    pane = identity.get("pane") if recipient["harness"] == "codex" and not routes else None
+    rc, outcome, ref, via, why = _send(steward, pane or _label(steward, recipient), body, recipient, seal,
                                        line, refs, commit, ref=reserved["ref"])
     moved = "".join(" route=%s holder=%s" % (route, alias()) for route in routes)
     if not committed:
@@ -230,7 +241,7 @@ def request(args, steward):
             return rc or 5
         return _refuse("request=-", why or "seal-failed", rc or 5)
     print("%s delivery=%s to=%s harness=%s via=%s reason=%s next=%s%s" % (
-        head, _delivery(outcome), alias(),
+        "request=" + committed[0], _delivery(outcome), alias(),
         recipient["harness"], via or "-", why or "-", _next_hint(via, why), moved))
     return 0 if outcome in ("true", "queued") else rc
 

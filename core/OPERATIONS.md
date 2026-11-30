@@ -3100,6 +3100,7 @@ session ID only when the existing shared process-identity resolver already prove
 it; unknown identity does not make a successful launch fail, and the start path
 does not infer identity from newly appearing rollouts or elapsed time. Resume and
 fork keep their explicit thread targets.
+Use the exact `pane=` address from `start` for the first Codex `request` or `prompt` when its name is unresolved.
 
 Window contract: every pane Hearting opens comes from
 `utilities/terminal_surface.py:open_pane`, reached through `peer-steward start`

@@ -1963,6 +1963,7 @@ def _tmux_started(args, surface, agent, start_verify, cwd_note):
         managed = "unknown" if verdict is None else str(verdict).lower()
     print(f"started=true agent={args.kind} name={args.name} pane={args.pane} "
           f"permission_mode={mode} session_id={sid or '-'} managed={managed}"
+          + (" hint=use-pane-address-instead-of-name" if args.kind == "codex" and not sid else "")
           + (f" ready=false reason={trust_wait}" if trust_wait else "")
           + cwd_note + " surface=tmux"
           + (f" start_verify={start_verify}" if start_verify else "")
@@ -2004,6 +2005,7 @@ def _start_in_pane(args):
             print(f"started=true agent={args.kind} name={args.name} pane={args.pane} "
                   f"permission_mode={mode} session_id={sid or '-'} managed=- "
                   "start_verify=observed-pane" + (f" cwd={pane_cwd}" if pane_cwd else "")
+                  + (" hint=use-pane-address-instead-of-name" if args.kind == "codex" and not sid else "")
                   + (f" ready=false reason={trust_wait}" if trust_wait else ""))
             return 0
 
@@ -2209,6 +2211,7 @@ def _start_in_pane(args):
         f"started={str(started).lower()} agent={args.kind} name={args.name} "
         f"pane={args.pane} permission_mode={mode} session_id={started_sid or '-'} "
         f"managed={managed}"
+        + (" hint=use-pane-address-instead-of-name" if started and args.kind == "codex" and not started_sid else "")
         + (f" ready=false reason={trust_wait}" if trust_wait else "")
         + (f" reason={failure_reason} herdr_rc={proc.returncode}" if failure_reason else "")
         + (f" observed={args.observed_miss}" if not started and getattr(args, "observed_miss", None) else "")
@@ -8500,13 +8503,20 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             # Same exact native queue; shell display grants no start permission
             # beyond the host's own idle/empty/unfocused input observation.
             delivery_options = {}
-            if native_owner is not None:
-                def before_submit():
+            if native_owner is not None or pane and binding:
+                def before_submit(*, first_input=False):
                     from codex_queue_delivery import QueueDeliveryError
-                    if _prompt_codex_native_owner(sid) != native_owner:
+                    if native_owner is not None and _prompt_codex_native_owner(sid) != native_owner:
                         raise QueueDeliveryError("target-native-process-changed")
+                    if first_input:
+                        from fleet.collectors import codex
+                        owner = native_owner or (binding["native_pid"], binding["native_start"])
+                        if not pane or codex.process_for_thread(sid, fresh=True) != owner:
+                            raise QueueDeliveryError("target-native-process-changed")
+                        if reason := _screen_ready("codex", _read_screen(pane, seat=binding) or []):
+                            raise QueueDeliveryError(reason)
                 # Discovery of this new address does not repair historical refs.
-                delivery_options = {"before_submit": before_submit, "_promote_prior": False}
+                delivery_options = {"before_submit": before_submit, "_promote_prior": native_owner is None}
             result = peer_message.deliver_pending_codex(
                 ref, start_interrupted=_codex_shell_start_gate(binding), **delivery_options)
         elif binding is not None:
@@ -8530,7 +8540,7 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
     surface = "codex-queue" if harness == "codex" else harness + "-native"
     elapsed_ms = int((time.monotonic() - started) * 1000)
     _record(to_harness=harness, to_name=args.target, kind=_prompt_message_kind(body, request),
-            summary_text=text, to_session_id=sid, to_pane=None, ref=args.ref,
+            summary_text=text, to_session_id=sid, to_pane=None, ref=row["refs"],
             status=_PROMPT_LEDGER_STATUS[outcome],
             receipt=(("native-process:" if native_owner is not None else
                       "session-shell:" if binding is not None else
@@ -8681,6 +8691,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         if native_owner is None and _prompt_codex_owner_conflict(t_sid):
             return unresolved_reply(args, body, "target-identity-changed", **unresolved)
     return _cmd_prompt_native(args, body, t_harness, t_sid, binding=binding,
+        pane=args.target if peer_address.is_pane_address(args.target) else None,
         native_owner=native_owner, from_identity=from_identity, from_name=from_name,
         expected_recipient=expected_recipient, on_prepared=on_prepared,
         producer_binding=producer_binding, handoff=handoff, sender_row=sender_row,

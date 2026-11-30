@@ -1138,7 +1138,7 @@ def send_at_least_once(
     # exact RPC sequence.
     steer: bool = False, owned_queue_only_restart: bool = False,
     observe_turn: bool = False, steer_turn_id: str | None = None,
-    before_steer=None,
+    before_steer=None, before_first_add=None,
 ) -> dict[str, Any]:
     """Inspect exact history and pending input before every at-least-once send."""
     if not thread_id or not client_message_id.startswith("delivery-"):
@@ -1244,8 +1244,15 @@ def send_at_least_once(
             raise QueueDeliveryError("queue-add-previously-unconfirmed", ambiguous=True)
         extra = {}
         if peer_turn:
-            latest_status, latest_id = _turn_fields(
-                _peer_latest_turn(path, thread_id, timeout=timeout, session=session))
+            try:
+                latest = _peer_latest_turn(path, thread_id, timeout=timeout, session=session)
+            except QueueDeliveryError as exc:
+                if before_first_add is None or lost or queued or exc.reason != (
+                        f"queue-rpc-refused:thread/turns/list:-32600:thread {thread_id} is not "
+                        "materialized yet; thread/turns/list is unavailable before first user message"):
+                    raise
+                latest, before_add, retry_ambiguous = None, before_first_add, False
+            latest_status, latest_id = _turn_fields(latest)
             if steer and not lost and latest_status == "inProgress" and latest_id:
                 if before_steer is not None:
                     before_steer(latest_id)
