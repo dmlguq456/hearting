@@ -222,15 +222,53 @@ def check_portable_bundle(stale: list[str]) -> None:
                 if target.is_file() and target not in expected_targets:
                     stale.append(str(target.relative_to(ROOT)))
 
+def _present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _remove(path: Path) -> None:
+    """Remove a folder without following links in or to it; a link or a file is just unlinked."""
+    if path.is_symlink() or not path.is_dir():
+        path.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _mod_folders() -> Path:
+    """Make the marketplace root, the list's folder and the copies' folder real folders before any
+    write, so the generator never writes through a hand-made link into another folder."""
+    for folder in (MOD_MARKET_ROOT, MOD_MARKETPLACE.parent, MOD_ROOT.parent):
+        if not _present(folder):
+            folder.mkdir()
+        if folder.is_symlink() or not folder.is_dir():
+            raise SystemExit(f"Claude emphasis mod folder is a link or not a folder: {folder}; "
+                             "replace it with a plain folder (or remove it) and run the generator again")
+    return MOD_ROOT.parent
+
+
+def _reclaim(plugins: Path) -> None:
+    """Take back the `.new.`/`.old.` folders an interrupted run left: when the plugin is missing, the
+    old copy goes back in place first, so this run's own failure still leaves a plugin."""
+    for entry in sorted(plugins.iterdir()):
+        retired = entry.name.startswith(f".{MOD_NAME}.old.")
+        if not retired and not entry.name.startswith(f".{MOD_NAME}.new."):
+            continue
+        kept = entry / MOD_NAME
+        if retired and not entry.is_symlink() and not _present(MOD_ROOT) and kept.is_dir() and not kept.is_symlink():
+            os.replace(kept, MOD_ROOT)
+        _remove(entry)
+
+
 def sync_mod() -> None:
     """Build the plugin copy beside its final place, swap it in, and list it last, so a failure
-    never leaves a half-empty plugin that the marketplace list advertises."""
+    never leaves a half-empty plugin that the marketplace list advertises. The old copy goes only
+    once a copy is in place; if it cannot go back, its `.old.` folder stays for the next run."""
     for relative in MOD_FILES:
         source = MOD_SOURCE / relative
         if source.is_symlink() or not source.is_file():
             raise SystemExit(f"Claude emphasis mod file is missing or not a regular file: {source}")
-    plugins = MOD_ROOT.parent
-    plugins.mkdir(parents=True, exist_ok=True)
+    plugins = _mod_folders()
+    _reclaim(plugins)
     staging = Path(tempfile.mkdtemp(prefix=f".{MOD_NAME}.new.", dir=plugins))
     retired: Path | None = None
     try:
@@ -239,19 +277,19 @@ def sync_mod() -> None:
             destination = staging / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(MOD_SOURCE / relative, destination)
-        if MOD_ROOT.exists() or MOD_ROOT.is_symlink():
+        if _present(MOD_ROOT):
             retired = Path(tempfile.mkdtemp(prefix=f".{MOD_NAME}.old.", dir=plugins))
             os.replace(MOD_ROOT, retired / MOD_NAME)
-        try:
-            os.replace(staging, MOD_ROOT)
-        except BaseException:
-            if retired is not None and not MOD_ROOT.exists():
-                os.replace(retired / MOD_NAME, MOD_ROOT)
-            raise
+        os.replace(staging, MOD_ROOT)
     finally:
-        for leftover in (staging, retired):
-            if leftover is not None and (leftover.exists() or leftover.is_symlink()):
-                shutil.rmtree(leftover, ignore_errors=True)
+        if retired is not None and not _present(MOD_ROOT):
+            try:
+                os.replace(retired / MOD_NAME, MOD_ROOT)
+            except OSError:
+                print(f"kept the previous plugin copy in {retired}; the next run puts it back", file=sys.stderr)
+        _remove(staging)
+        if retired is not None and _present(MOD_ROOT):
+            _remove(retired)
     write_json(MOD_MARKETPLACE, mod_marketplace_json())
 
 
@@ -269,13 +307,13 @@ def check_mod(stale: list[str]) -> None:
         stale.append(str(MOD_MARKET_ROOT.relative_to(ROOT)))
         return
     for directory, subdirectories, files in os.walk(MOD_MARKET_ROOT):
-        subdirectories[:] = [name for name in subdirectories if name != "__pycache__"]
         for name in subdirectories + files:
             target = Path(directory) / name
-            if target.is_symlink():
+            if target.is_symlink() or not (target.is_dir() or target.is_file()):  # a link (even `__pycache__`), a FIFO
                 stale.append(str(target.relative_to(ROOT)))
             elif target.is_file() and target not in expected and not _bytecode_cache(target):
                 stale.append(str(target.relative_to(ROOT)))
+        subdirectories[:] = [name for name in subdirectories if name != "__pycache__"]
 
 
 def sync() -> None:
@@ -321,7 +359,7 @@ def sync() -> None:
 
 
 def check_file(path: Path, expected: str, stale: list[str]) -> None:
-    if path.is_symlink() or not path.exists() or path.read_text(encoding="utf-8") != expected:
+    if path.is_symlink() or not path.is_file() or path.read_text(encoding="utf-8") != expected:
         stale.append(str(path.relative_to(ROOT)))
         return
     # Git preserves the executable bit for regular files, not group/other
