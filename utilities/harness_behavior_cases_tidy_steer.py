@@ -5,13 +5,18 @@ Loaded by ``harness_behavior_scenarios.py`` (``SCENARIOS`` below).  Runs the rea
 base harness's throwaway HOME with the loopback model; nothing else is read or written.
 
 ``tidy-steer``
-    The first prompt makes the fixture model run one slow shell call.  While that call runs
-    (the turn is still active) a second line is typed into the composer and submitted: Claude
-    keeps it as a ``queued_command`` attachment, Codex takes it into the active turn, OpenCode 2
-    takes it while the session is busy.  A second probe repeats this through the call Hearting's
-    peer delivery makes: on Codex a headless ``codex app-server`` thread in the same fixture HOME
-    gets ``turn/steer`` (``utilities/codex_queue_delivery.py``), on OpenCode a probe plugin calls
+    The first prompt makes the fixture model run one slow shell call.  While the turn is still
+    active a second line is typed into the composer and submitted once: Claude keeps it as a
+    ``queued_command`` attachment, Codex takes it into the active turn, OpenCode 2 takes it while
+    the session is busy.  On Claude and OpenCode the turn lasts the whole call; Codex's
+    ``exec_command`` hands the call back after about 10 s (``Process running ...``) and that result
+    is answered with text, so there the window closes about 10 s after the call starts.  A second
+    probe repeats this through the call Hearting's peer delivery makes: on Codex a headless
+    ``codex app-server`` thread in the same fixture HOME gets ``turn/steer``
+    (``utilities/codex_queue_delivery.py``), on OpenCode a probe plugin calls
     ``ctx.session.prompt({delivery: "steer"})`` (``adapters/opencode/plugins/hearting-guards.js``).
+    Both probes send plain text, so ``[peer] 0`` means only that a person's text is not marked
+    ``[peer]``; whether a peer delivery's envelope is marked ``[peer]`` is not measured here.
 
 The oracle reads the harness's own record with ``tidy_transcripts.read_chunk(..., peer=True)``
 (the tidy input) inside the fixture environment and counts the ``[user]`` lines carrying each
@@ -19,9 +24,16 @@ mid-turn text.  Beside it the row keeps whether the text reached the model insid
 (``mid_turn``), the screen right after the submit, and every native record row carrying the text
 (all text here is the fixture's own).
 
-Verdict: ``pass`` when every mid-turn text is one ``[user]`` line; ``gap`` when one is missing
-from the tidy input; ``fail`` when one is read more than once; ``error`` when a probe never
-reached the model (nothing was measured).
+A probe measures something only when the text reached the model inside the turn its first
+prompt began, that first prompt reached the model as one input, and a typed text was seen in
+the composer before its one Enter.  Otherwise the probe's ``unmeasured`` names why
+(``not-reached``, ``turn-unidentified``, ``next-turn``, ``submit-unconfirmed``,
+``first-prompt-repeated``): an ordinary input of the next turn is also one ``[user]`` line, so it
+proves nothing about mid-turn input.
+
+Verdict: ``error`` when any probe measured nothing; otherwise ``pass`` when every mid-turn text
+is one ``[user]`` line, ``gap`` when one is missing from the tidy input, ``fail`` when one is read
+more than once.
 """
 from __future__ import annotations
 
@@ -224,6 +236,29 @@ def _mid_turn(requests, first: str, text: str) -> dict:
             "request_last_kind": requests[seen]["last_kind"]}
 
 
+def _first_prompt_inputs(requests, first: str) -> int:
+    """How many separate person inputs carrying ``first`` the model was given (the most any one
+    request held): a retry that typed the first prompt again shows as 2."""
+    return max((sum(1 for item in r.get("user_inputs") or [] if first in str(item.get("text") or ""))
+                for r in requests), default=0)
+
+
+def _unmeasured(found: dict, step: dict) -> list:
+    """Why a probe did not measure a mid-turn input; empty when it did."""
+    reasons = []
+    if found["first_request"] is None:
+        reasons.append("not-reached")
+    elif found["turn_start"] is None:
+        reasons.append("turn-unidentified")
+    elif found["mid_turn"] is not True:
+        reasons.append("next-turn")
+    if "typed_visible" in step and step["typed_visible"] is not True:
+        reasons.append("submit-unconfirmed")
+    if found["first_prompt_inputs"] > 1:
+        reasons.append("first-prompt-repeated")
+    return reasons
+
+
 def _jsonl_rows(path: Path, marks) -> list:
     rows = []
     with contextlib.suppress(OSError):
@@ -300,11 +335,13 @@ class TidySteerScenario(Scenario):
         time.sleep(SHELL_LEAD)
         step = {"submitted_at": hb._now()}
         if typed:
-            step["typed_visible"] = run.tui.type_text(typed)
+            # One try: a retry presses Escape first, which ends the running turn, and the text
+            # typed again would go into a new turn.
+            step["typed_visible"] = run.tui.type_text(typed, attempts=1)
             time.sleep(1.5)
             step["screen_after_submit"] = run.tui.screen()[-1500:]
-        # The turn ends with the first text answer (the shell outlasts any quiet period); a submit
-        # the harness held until then starts one more turn right after it.
+        # The turn ends with the first text answer (after the shell call, or after Codex's 10 s
+        # hand-back of it); a submit the harness held until then starts one more turn after it.
         step["answered"] = bool(hb.wait_for(lambda: any(
             not r["reply"].get("shell") for r in run.main_requests()[before:]), SHELL_SECONDS + 150))
         run.wait_idle(8, 90)
@@ -356,10 +393,12 @@ class TidySteerScenario(Scenario):
                                    and not line.startswith(("[user]", "[peer]"))),
                 "first_prompt_user_lines": sum(1 for line in lines
                                                if line.startswith("[user]") and first in line),
+                "first_prompt_inputs": _first_prompt_inputs(requests, first),
             } | _mid_turn(requests, first, text)
+            found["unmeasured"] = _unmeasured(found, ev["turns"].get(label) or {})
             ev["probes"][label] = found
-            if found["first_request"] is None:
-                run.note(f"{label}: the mid-turn text never reached the model")
+            if found["unmeasured"]:
+                run.note(f"{label}: not measured mid-turn ({', '.join(found['unmeasured'])})")
                 verdicts.append("error")
             elif found["user_lines"] == 1:
                 verdicts.append("pass")
@@ -369,8 +408,6 @@ class TidySteerScenario(Scenario):
             else:
                 run.note(f"{label}: mid-turn text read {found['user_lines']} times")
                 verdicts.append("fail")
-            if found.get("mid_turn") is False:
-                run.note(f"{label}: the text reached the model only after the turn ended")
         for verdict in ("error", "fail", "gap"):
             if verdict in verdicts:
                 return verdict
