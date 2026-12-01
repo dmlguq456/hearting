@@ -3531,9 +3531,10 @@ class CompletionWatchTest(unittest.TestCase):
                       sweep.delivery_context([(state / "dispatch", parents)]))
 
     def _end_of_a_worker_run(self, harness, carrier, *, attempt_status="open", code=0, seconds=30,
-                             metric=False, claimed=False, with_session=True, token="1", then=None):
+                             metric=False, claimed=False, with_session=True, token="1", then=None, receipt=False):
         """One run end a registered worker started under a `harness` supervisor, as the supervisor's
-        carrier sees it: (subject, whether the notice waits for the supervisor's next delivery)."""
+        carrier sees it: (subject, whether the notice waits for the supervisor's next delivery), or
+        with `receipt` the stored notice receipt itself."""
         module = load_module()
         attempt, supervisor = f"att-worker-{harness}-{token}", f"sid-supervisor-{harness}-{token}"
         state = self.root / f"state-{harness}-{token}"
@@ -3568,8 +3569,25 @@ class CompletionWatchTest(unittest.TestCase):
             self.assertEqual(records, [])
             return None
         self.assertEqual(len(records), 1)
+        if receipt:
+            return records[0]["receipt"]
         return (records[0]["receipt"]["subject"],
                 session_notice.waits_for_next_delivery(records[0], harness, supervisor, jobs))
+
+    def test_every_carrier_receives_the_runs_exit_code_and_host_as_receipt_fields(self):
+        # The run's end states how and where it ended in fields its readers judge it by (not its words),
+        # in one receipt shape for every harness's carrier.
+        import session_notice
+        carriers = (("claude", "claude-parent-runtime"), ("codex", "codex-native-queue"),
+                    ("opencode", "opencode-turn"))
+        for harness, carrier in carriers:
+            for code, kind in ((0, session_notice.ROUTINE), (6, session_notice.ATTENTION)):
+                with self.subTest(harness=harness, code=code):
+                    stored = self._end_of_a_worker_run(harness, carrier, token=f"fields-{code}", code=code,
+                                                       attempt_status="done", receipt=True)
+                    self.assertEqual(set(stored), session_notice.KEYS | session_notice.RUN_FIELDS)
+                    self.assertEqual((stored["exit_code"], stored["host"]), (code, "here"))
+                    self.assertEqual(session_notice.classify(stored), kind)
 
     def test_a_quiet_normal_end_waits_for_the_supervisor_only_while_the_worker_is_open(self):
         carriers = (("claude", "claude-parent-runtime"), ("codex", "codex-native-queue"),
