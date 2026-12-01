@@ -3032,8 +3032,12 @@ generation. This check is not a completion watch (S3).
 
 Per-repository steward limit. `grant_steward` records explicit/watch/start role
 evidence under the existing seat and grant locks. `steward.max_supervisors_per_repo`
-(default 2, range 1..8) limits new holders. Unknown holders keep counting; proven-ended
-holders leave the count. Existing roles, resumed sessions and confirmed successors keep their
+(default 2, range 1..8) limits new holders. Unknown holders keep counting while their own
+records — role marker fields and file writes, or the holder's native session record (Codex
+rollout, Claude transcript, OpenCode session) — show them within Fleet's session window
+(`SESSION_STALE_MIN`, 48 h); one quiet longer shows as `stale` and leaves the count, and so
+do proven-ended holders. Leaving the count releases nothing, and a holder with no dated
+record keeps counting. Existing roles, resumed sessions and confirmed successors keep their
 roles even when that makes the count exceed the limit. A proven same-seat successor
 uses the non-live predecessor's place. `repo_supervision` owns this count for both
 Fleet and the shell. A limited grant shows each holder's liveness, reason, role
@@ -3052,8 +3056,8 @@ and reactivates its duty. Explicit off, retire and confirmed clear retain their 
 semantics. A successful grant or self reconciliation also retains an exact native
 process birth, fenced by host, boot and PID namespace, in the marker. Its confirmed
 death or a later boot on the same host proves exit even when native session files have
-vanished. An unreadable or foreign process context stays unknown. No age threshold,
-new poller, cleanup command or setting is introduced.
+vanished. An unreadable or foreign process context stays unknown. No age threshold
+proves an end, and no new poller, cleanup command or setting is introduced.
 A watch whose supervisor ended or whose target was replaced ends with its receipt before it is re-armed,
 without the herdr socket: the supervisor's end comes from the same session proof or from
 its seat pane missing in a complete CLI pane census, the target's from that census or the
@@ -3749,7 +3753,7 @@ divider when worker or resource children exist (including folded workers),
 otherwise the closing rail. The other rail stays bare; worker layouts retain
 their existing columns. Fleet ignores a marker whose entries carry no role source;
 `peer-message prune-steward-markers [--apply]` lists/removes those, and `peer-steward.py steward off` (or `peer-message release`)
-clears a marker.
+clears a marker under every root the readers cover, including a runtime's own older root.
 
 `peer-steward start` settles from the requested pane's actual agent when native
 startup reports a timeout or busy pane. A matching harness, requested directory
@@ -3956,7 +3960,9 @@ writes one receipt; working, unreadable, and unknown states write none. `join`/`
 report the stored duty and observation; a fulfilled duty allows a new watch. A pane is only a
 location hint, not identity. Shared readiness remains target-bound and cannot settle a watch
 by itself. Unknown observations remain pending and reconnect through the same watch id.
-A target with no session id cannot arm a new watch (`target-session-unresolved`). The
+A target with no session id cannot arm a new watch (`target-session-unresolved`). A name
+no registry name matches is also tried as a `start <name>` window name: steward start
+evidence that ties it to exactly one present session gives that `harness:<session id>`. The
 location is the window value the target's own native process carries (`HERDR_PANE_ID` or
 `TMUX_PANE`), however its window was opened; a target with none cannot arm a watch
 (`watch-target-window-unknown`). A

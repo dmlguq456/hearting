@@ -5807,7 +5807,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     nothing, so no send path can raise the flag by accident again. Every entry carries
     its ``source`` so the reader can show the grounds.
 
-    New holders are limited by the repository census; unknown holders count.
+    New holders are limited by the repository census; unknown holders count until stale.
     The existing grant lock serializes the census and marker write. ``steward_seat`` is the caller's already-proven seat (a dict with
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
@@ -6056,6 +6056,23 @@ def steward_marker_roots():
     return [peer_state_root()], "own-root"
 
 
+def steward_marker_files(harness, session_id, roots=None):
+    """This session's existing marker files under every root the readers cover
+    (``steward_marker_roots``), the canonical one first. A release removes all of them,
+    so a marker kept under an older runtime root no longer outlives its release."""
+    canonical = steward_marker_path(harness, session_id)
+    if roots is None:
+        roots = steward_marker_roots()[0]
+    found, seen = [], set()
+    for path in (canonical, *(Path(root) / "peer-steward" / canonical.parent.name / canonical.name
+                              for root in roots)):
+        key = os.path.realpath(path)
+        if key not in seen and path.is_file():
+            seen.add(key)
+            found.append(path)
+    return found
+
+
 def read_steward_markers(roots=None):
     """``{(harness, session_id): marker_dict}`` over every marker under the ledger
     root(s). ``roots`` = iterable of dispatch state roots (F-100c: Fleet passes every
@@ -6247,9 +6264,9 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
     import dispatch_seat_handover as handover
     import session_tidy as tidy
 
-    path = steward_marker_path(harness, session_id)
+    paths = steward_marker_files(harness, session_id)
     relations = handover.resolved_steward_relations(include_released=True)
-    marker = tidy.read_json(path)
+    marker = tidy.read_json(paths[0]) if paths else None
     if isinstance(marker, dict) and is_steward_marker(marker):
         key = marker.get("seat_key") or getattr(seat, "key", None)
         if key:
@@ -6301,21 +6318,22 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
 
 
 def cmd_release(args):
-    """Release this session's role generations before removing its marker projection."""
-    path = steward_marker_path(args.harness, args.session_id)
+    """Release this session's role generations before removing its marker projection
+    from every root the readers cover."""
     try:
         import dispatch_seat_handover as handover
 
         seat = handover.pane_seat(os.environ, args.harness, args.session_id)
         selected, _fresh = _release_role_relations(args.harness, args.session_id, seat=seat)
 
-        try:
-            # destructive-ok: reason=caller-requested release after exact generation tombstone; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
-            with _steward_grant_lock():
-                path.unlink()
-            result = "released"
-        except FileNotFoundError:
-            result = "released" if selected else "not-marked"
+        removed = False
+        with _steward_grant_lock():
+            for path in steward_marker_files(args.harness, args.session_id):
+                with contextlib.suppress(FileNotFoundError):
+                    # destructive-ok: reason=caller-requested release after exact generation tombstone; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+                    path.unlink()
+                    removed = True
+        result = "released" if removed or selected else "not-marked"
         if result == "released":
             _steward_check("settle_session", args.harness, args.session_id,
                            reason="role-released")
@@ -6548,8 +6566,8 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
         except RuntimeError:
             selected, fresh = 0, 0
             summary["roles"] = "unresolved"
-        path = steward_marker_path(harness, session_id)
-        if path.exists():
+        paths = steward_marker_files(harness, session_id)
+        if paths:
             remaining = [
                 row for row in handover.resolved_steward_relations(include_released=False)
                 if any((row.get(field) or {}) == {"harness": harness, "sid": session_id}
@@ -6557,12 +6575,13 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
             if remaining or summary["roles"] == "unresolved":
                 summary["marker"] = "kept"
             else:
-                try:
-                    # destructive-ok: reason=closed session released every role it held; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
-                    path.unlink()
-                    summary["marker"] = "removed"
-                except FileNotFoundError:
-                    summary["marker"] = "absent"
+                for path in paths:
+                    try:
+                        # destructive-ok: reason=closed session released every role it held; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+                        path.unlink()
+                        summary["marker"] = "removed"
+                    except FileNotFoundError:
+                        pass
     if selected or natural_end:
         _steward_check("settle_session", harness, session_id, reason=reason)
     state_root = str(peer_state_root())

@@ -3675,6 +3675,29 @@ def _codex_turn_in_progress(thread_id):
         return False
 
 
+def _started_session_address(name):
+    """``<harness>:<sid>`` of the one present session a ``start <name>`` recorded.
+
+    `start` gives the name to the window; the session keeps its own registry name
+    (``hearting-<n>``), so the name lookup cannot find it. Every steward's start
+    evidence that ties the name to an exact session is read; a name reused by an
+    earlier start counts only while its session is still present, and more than one
+    such session is no answer."""
+    import peer_address
+    try:
+        markers = peer_message.read_steward_markers(peer_message.steward_marker_roots()[0])
+        found = {(entry["harness"], sid) for marker in markers.values()
+                 for entry in peer_message.steward_evidence_targets(marker)
+                 if entry.get("name") == name and entry.get("harness") in _PROMPT_HARNESSES
+                 and (entry.get("source") == "start" or "start_ts" in entry)
+                 and (sid := peer_message.usable_session_id(entry.get("session_id")))}
+        if len(found) > 1:
+            found = {seat for seat in found if peer_address.presence(*seat) == "present"}
+    except Exception:
+        return None
+    return "%s:%s" % next(iter(found)) if len(found) == 1 else None
+
+
 def cmd_watch(args):
     root = _watch_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -3708,6 +3731,9 @@ def cmd_watch(args):
     try:
         import peer_address
         resolved, resolve_reason = peer_address.resolve(target, server=server)
+        if resolve_reason == "target-name-not-found" and (started := _started_session_address(target)):
+            target = started
+            resolved, resolve_reason = peer_address.resolve(target, server=server)
         payload = (native_agent(
             resolved.get("harness"), resolved.get("session_id"),
             pane=resolved.get("pane"), server=server) if isinstance(resolved, dict) else None)

@@ -21,6 +21,7 @@ import os
 import copy
 import sqlite3
 import threading
+import time
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -925,14 +926,67 @@ def _holder_name(harness, session_id, rows):
         return None
 
 
+def _session_record_time(harness, session_id):
+    """Last write (epoch s) of the session's own native record — Codex rollout, Claude
+    transcript, OpenCode session row — or None when it cannot be found."""
+    try:
+        if harness == "opencode":
+            from . import opencode
+            activity = opencode.session_activity(session_id)
+            return activity[0] / 1000.0 if activity else None
+        if harness == "codex":
+            from . import codex
+            path = codex.exact_rollout_for_session_id(session_id)
+        elif harness == "claude" and os.path.basename(session_id) == session_id:
+            import glob
+            home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+            found = glob.glob(os.path.join(home, "projects", "*", glob.escape(session_id) + ".jsonl"))
+            path = max(found, key=os.path.getmtime) if found else None
+        else:
+            return None
+        return os.path.getmtime(path) if path else None
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _quiet_past_session_window(owners, marker, marker_files, now):
+    """True when an end-unproven holder's own records are all older than Fleet's session
+    window (``SESSION_STALE_MIN``, the panel's ``stale`` rule): its role marker's fields
+    and file writes, then the holder's native session record. No dated record at all
+    judges nothing."""
+    import calendar
+    from ..model import SESSION_STALE_MIN
+    cutoff, dated = now - SESSION_STALE_MIN * 60, False
+    try:
+        activity = str(marker.get("updated") or marker.get("since"))
+        if calendar.timegm(time.strptime(activity, "%Y-%m-%dT%H:%M:%SZ")) >= cutoff:
+            return False
+        dated = True
+    except (TypeError, ValueError):
+        pass
+    for owner in owners:
+        for path in marker_files(*owner):
+            try:
+                if os.path.getmtime(path) >= cutoff:
+                    return False
+                dated = True
+            except OSError:
+                continue
+    stamp = _session_record_time(*owners[0])
+    if stamp is not None:
+        return stamp < cutoff
+    return dated
+
+
 def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None, agents=None,
                   observation=None, _rows=None, _read=None):
     """Distinct current holders attributed to ``repository_key``.
 
     A holder belongs to the repository when its role shows there (``basis="role"``,
     the Fleet flag rule) or its marker recorded the repository at grant time
-    (``basis="grant"``) while no row says otherwise. ``counted`` is False only for
-    a session whose exit is proven."""
+    (``basis="grant"``) while no row says otherwise. ``counted`` is False for a
+    session whose exit is proven and for an end-unproven one whose own records have
+    been quiet past Fleet's session window (``stale``); counting releases nothing."""
     if not repository_key:
         return []
     markers = read_markers() if markers is None else markers
@@ -951,7 +1005,17 @@ def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None
             agents = herdr.list_agents()
         except Exception:
             agents = None
-    out, seen = [], set()
+    out, seen, marker_roots = [], set(), []
+
+    def marker_files(harness, sid):
+        # The roots are resolved once, and only for a holder this rule has to judge.
+        try:
+            if not marker_roots:
+                marker_roots.append(mod.steward_marker_roots()[0])
+            return mod.steward_marker_files(harness, sid, roots=marker_roots[0])
+        except Exception:
+            return ()
+
     for relation in relations:
         if relation.get("released") is True:
             continue
@@ -979,15 +1043,20 @@ def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None
         seen.add((harness, sid))
         liveness = session_liveness(harness, sid, agents=agents, observation=observation)
         origin = relation.get("origin") or {}
-        marker = (markers.get((harness, sid)) or
-                  markers.get((str(origin.get("harness") or "").lower(), origin.get("sid"))) or {})
+        origin_key = (str(origin.get("harness") or "").lower(), origin.get("sid"))
+        marker = markers.get((harness, sid)) or markers.get(origin_key) or {}
+        reason = "end-unproven" if liveness == "unknown" else liveness
+        owners = [key for key in dict.fromkeys(((harness, sid), origin_key)) if key[1]]
+        if liveness == "unknown" and _quiet_past_session_window(owners, marker, marker_files,
+                                                                time.time()):
+            reason = "stale"
         out.append({"harness": harness, "session_id": sid,
                     "name": _holder_name(harness, sid, rows), "liveness": liveness,
-                    "basis": basis, "counted": liveness != "ended",
+                    "basis": basis, "counted": liveness != "ended" and reason != "stale",
                     "seat_key": relation.get("seat_key") or marker.get("seat_key"),
                     "last_activity": marker.get("updated") or marker.get("since"),
                     "activity_basis": "role-marker",
-                    "count_reason": "end-unproven" if liveness == "unknown" else liveness})
+                    "count_reason": reason})
     # A new holder at the same physical seat does not consume two places.
     # Keep uncertainty and history; this is counting, never authority to end work.
     for holder in out:
