@@ -1074,12 +1074,11 @@ def _loop_lanes(grid, pos, w, bottoms, row, stages, loops):
 
 
 def current_leg_values(stages):
-    """``(index, stage, done, total)``: the stage of a leg that matters now (an active or failed one, else the first not
-    done, else the last) and how many of its stages are done, as the leg band's stage line counts them (the producer hands
-    the panel these very values, `live._panel_bands`)."""
-    cur = next((i for i, item in enumerate(stages) if item.get("st") in ("active", "failed")), None)
-    if cur is None:
-        cur = next((i for i, item in enumerate(stages) if item.get("st") != "done"), len(stages) - 1)
+    """``(index, stage, done, total)``: the stage of a leg that matters now (``session_line.stage_at``, the count every
+    route display writes as ``index + 1/total``) and how many of its stages are done (the progress rule's fill), as the
+    leg band's stage line reads them (the producer hands the panel these very values, `live._panel_bands`)."""
+    from ..session_line import stage_at
+    cur = stage_at(stages)
     return cur, stages[cur], sum(1 for item in stages if item.get("st") == "done"), len(stages)
 
 
@@ -1098,7 +1097,7 @@ def _current_leg(grid, x, y, stages, room):
         mark, key = _STATE_MARK.get(stage.get("st"), ("·", "dim"))
         x = grid.put(x + 1, y, mark, key, limit=limit)
     x += 2
-    x = grid.put(x, y, "%d/%d" % (done, total), "soft", limit=limit) + 1
+    x = grid.put(x, y, "%d/%d" % (cur + 1, total), "soft", limit=limit) + 1
     cells = max(0, min(12, limit - x))
     fill = round(cells * done / total)
     for i in range(cells):
