@@ -3248,12 +3248,15 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                     final_check[key] = value
             # A refusal before this exact attempt started (its own row closed never-launched,
             # the same parent) keeps the existing wait its reason names; anything else stays pending.
-            refusal = final_check.get('reason') if (
-                completed.returncode == 73 and final_check.get('check') == 'failed'
-                and final_check.get('reason') in {'admission-busy', 'handover-unreadable'}
-                and final_check.get('attempt_id', replacement) == replacement
-                and current and never_started(current[0][1], current[1])
-                and route_authority.replacement_parent_matches(source, current[1], jobs, lineage=True)) else None
+            proven = (completed.returncode == 73 and final_check.get('check') == 'failed'
+                      and final_check.get('reason') in {'admission-busy', 'handover-unreadable'}
+                      and final_check.get('attempt_id', replacement) == replacement
+                      and current and never_started(current[0][1], current[1]))
+            try:
+                proven = proven and route_authority.replacement_parent_matches(source, current[1], jobs, lineage=True)
+            except DC.DispatchContractError:
+                proven = False  # the parent cannot be read now: the current judgment (launch pending) waits
+            refusal = final_check.get('reason') if proven else None
             if (completed.returncode == 64 and final_check.get('check') == 'failed'
                     and final_check.get('reason') == 'headless-main-session-only-model'):
                 result.update(
