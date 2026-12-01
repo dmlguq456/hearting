@@ -22,6 +22,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import distribution  # noqa: E402
+import fixture_env  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
 
 # The release's activation records, per runtime, the home this environment
 # resolves and whether it still ran as a worker.
@@ -57,23 +60,20 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.home = self.root / "home"
-        self.data_root = self.root / "xdg-data/hearting"
-        self.releases = self.data_root / "releases"
-        self.env = {
-            "HOME": str(self.home),
-            "XDG_DATA_HOME": str(self.root / "xdg-data"),
-            "XDG_STATE_HOME": str(self.root / "xdg-state"),
-            "XDG_CONFIG_HOME": str(self.root / "xdg-config"),
-            "HARNESS_BIN_DIR": str(self.home / ".local/bin"),
-            "HEARTING_FIXTURE_ROOT": str(self.root),
-        }
+        self.env = fixture_env.build_environment(self.root, REPO)
+        fixture_env.prepare_environment(self.env)
+        # The normal case is the native default: no config dir variable at all.
         for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "HEARTING_WORKER_HOME",
-                     "HEARTING_MODEL_CONFIG_HOME", "HARNESS_DATA_ROOT", "HARNESS_STATE_ROOT"):
-            self.env[name] = ""
+                     "HEARTING_MODEL_CONFIG_HOME", "HARNESS_DATA_ROOT"):
+            self.env.pop(name, None)
+        self.home = Path(self.env["HOME"])
+        self.data_root = Path(self.env["XDG_DATA_HOME"]) / "hearting"
+        self.releases = self.data_root / "releases"
+        self.bin_dir = Path(self.env["HARNESS_BIN_DIR"])
+        self.state = Path(self.env["HARNESS_STATE_ROOT"]) / "distribution.json"
         self.claude = self.home / ".claude"
         self.codex = self.home / ".codex"
-        self.opencode = self.root / "xdg-config/opencode"
+        self.opencode = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
         self.archives = {}
 
     # -- fixture ---------------------------------------------------------
@@ -91,31 +91,24 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
         self.archives[version] = (archive, hashlib.sha256(archive.read_bytes()).hexdigest())
         return package
 
-    def install(self, version):
-        """A managed install at `version`, as an earlier update leaves it."""
-        package = self.release(version)
-        root = self.releases / version
-        root.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(package, root)
-        (root / ".hearting-release.json").write_text(json.dumps(
-            {"schema": 1, "version": version, "archive_sha256": self.archives[version][1]}))
+    def install(self, *versions):
+        """A managed install of `versions`, the last one current, as earlier updates leave it."""
+        for version in versions:
+            package = self.release(version)
+            root = self.releases / version
+            root.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(package, root)
+            (root / ".hearting-release.json").write_text(json.dumps(
+                {"schema": 1, "version": version, "archive_sha256": self.archives[version][1]}))
         current = self.data_root / "current"
-        if current.is_symlink():
-            current.unlink()
         current.symlink_to(root)
-        bin_dir = self.home / ".local/bin"
-        bin_dir.mkdir(parents=True, exist_ok=True)
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
         for name in ("hearting", "harness"):
-            link = bin_dir / name
-            if not link.is_symlink():
-                link.symlink_to(current / "tools/install/harness.sh")
+            (self.bin_dir / name).symlink_to(current / "tools/install/harness.sh")
         for name, relative in distribution.TOOL_LAUNCHERS:
-            link = bin_dir / name
-            if not link.is_symlink():
-                link.symlink_to(current / relative)
-        state = self.root / "xdg-state/hearting/distribution.json"
-        state.parent.mkdir(parents=True, exist_ok=True)
-        state.write_text(json.dumps({
+            (self.bin_dir / name).symlink_to(current / relative)
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({
             "schema": distribution.STATE_SCHEMA,
             "repository": distribution.DEFAULT_REPOSITORY,
             "version": version,
@@ -124,7 +117,7 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
             "runtimes": list(distribution.RUNTIMES),
             "channel": "stable",
         }))
-        return root
+        return [self.releases / version for version in versions]
 
     def activate(self, home, source, mode="packaged"):
         path = Path(home) / ".harness/activation.json"
@@ -152,12 +145,8 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
                        distribution.CHECKSUM_NAME: "https://fixture.invalid/a.sha256"},
             "metadata_url": "https://fixture.invalid/releases/" + version,
         }
-        values = {**self.env, **env}
         with ExitStack() as stack:
-            stack.enter_context(mock.patch.dict(os.environ, values))
-            for name, value in values.items():
-                if value == "":
-                    os.environ.pop(name)
+            stack.enter_context(mock.patch.dict(os.environ, {**self.env, **env}, clear=True))
             for name, result in (("_release_metadata", release), ("_expected_checksum", digest),
                                  ("_migration_m0_preflight", {}), ("_succeed_dispatch_state", True),
                                  ("_list_refresh_begin", None), ("_model_follow_pass", ([], [])),
@@ -176,7 +165,7 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
 
     # -- normal, user-chosen and worker-masked config homes ----------------
     def test_a_normal_home_is_updated(self):
-        old = self.install("v1.0.0")
+        old, = self.install("v1.0.0")
         for home in (self.claude, self.codex, self.opencode):
             self.activate(home, old)
         self.release("v2.0.0")
@@ -186,7 +175,7 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
         self.assertEqual(self.activation(self.claude)["source_root"], str(self.releases / "v2.0.0"))
 
     def test_a_worker_masked_claude_home_updates_the_users_claude(self):
-        old = self.install("v1.0.0")
+        old, = self.install("v1.0.0")
         for home in (self.claude, self.codex, self.opencode):
             self.activate(home, old)
         worker = self.worker_home("claude-owner", self.claude)
@@ -200,12 +189,12 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
         # The activation ran as the user: no worker marker, no one-harness model pin.
         self.assertEqual((recorded["worker"], recorded["pin"]), ("", ""))
         self.assertEqual(self.activation(self.codex)["pin"], "")
-        self.assertFalse((worker / ".harness").exists(), "the worker's own home is not written")
+        self.assertIsNone(self.activation(worker), "the worker's own home is not written")
 
     def test_a_worker_masked_codex_home_inside_a_claude_worker_follows_each_manifest(self):
         claude_custom = self.root / "configs/claude"
         codex_custom = self.root / "configs/codex"
-        old = self.install("v1.0.0")
+        old, = self.install("v1.0.0")
         for home in (claude_custom, codex_custom, self.opencode):
             self.activate(home, old)
         outer = self.worker_home("claude-owner", claude_custom)
@@ -220,12 +209,12 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
         for home in (claude_custom, codex_custom):
             self.assertEqual(self.activation(home)["source_root"], str(self.releases / "v2.0.0"))
         for home in (outer, nested, codex_worker, self.claude, self.codex):
-            self.assertFalse((home / ".harness").exists(), home)
+            self.assertIsNone(self.activation(home), home)
 
     def test_a_config_dir_the_user_chose_is_kept_isolated(self):
         managed = self.root / "managed-claude"
         isolated = self.root / "isolated-claude"
-        old = self.install("v1.0.0")
+        old, = self.install("v1.0.0")
         for home in (managed, self.claude, self.codex, self.opencode):
             self.activate(home, old)
         self.release("v2.0.0")
@@ -243,7 +232,7 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
 
     # -- a runtime left behind catches up -----------------------------------
     def test_the_next_normal_update_catches_up_a_skipped_runtime(self):
-        old = self.install("v1.0.0")
+        old, = self.install("v1.0.0")
         for home in (self.claude, self.codex, self.opencode):
             self.activate(home, old)
         isolated = self.root / "isolated-claude"
@@ -259,9 +248,7 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
         self.assertEqual(self.update("v2.0.0")["status"], "up-to-date")
 
     def test_a_new_release_takes_a_runtime_from_an_earlier_release_along(self):
-        old = self.install("v1.0.0")
-        self.install("v1.1.0")
-        current = self.releases / "v1.1.0"
+        old, current = self.install("v1.0.0", "v1.1.0")
         self.activate(self.claude, old)
         self.activate(self.codex, current)
         self.activate(self.opencode, current)
@@ -272,7 +259,7 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
         self.assertEqual(self.activation(self.claude)["source_root"], str(self.releases / "v2.0.0"))
 
     def test_foreign_and_linked_sources_stay_skipped(self):
-        old = self.install("v1.0.0")
+        old, = self.install("v1.0.0")
         elsewhere = self.root / "elsewhere/hearting"
         self.activate(self.claude, elsewhere)
         self.activate(self.codex, self.root / "checkout", mode="linked")
@@ -291,7 +278,7 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
         codex_worker = self.worker_home("codex-owner", custom, harness="codex")
         values = {**self.env, "CLAUDE_CONFIG_DIR": str(worker), "CODEX_HOME": str(codex_worker),
                   "HEARTING_WORKER_HOME": str(worker)}
-        with mock.patch.dict(os.environ, {k: v for k, v in values.items() if v}, clear=True):
+        with mock.patch.dict(os.environ, values, clear=True):
             baked = distribution._scheduler_environment()
         self.assertNotIn("CLAUDE_CONFIG_DIR", baked)
         self.assertEqual(baked["CODEX_HOME"], str(custom))
