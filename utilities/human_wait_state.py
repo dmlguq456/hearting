@@ -2037,6 +2037,45 @@ def cached_view(*, now=None, request=True, max_age=_DISPLAY_TTL, display_reads=N
             "observed_at": value["observed_at"]}
 
 
+def _producer_running():
+    """Whether a producer holds ``.projection.lock`` now (it holds it for its whole life).
+
+    A non-blocking shared probe, released at once; a missing lock file is no producer."""
+    try:
+        fd = os.open(state_root() / ".projection.lock", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def late_route_view(*, display_reads=None):
+    """The panel's last route rows while a live producer's pass runs long, else None (12-01).
+
+    A cache's age counts from when its pass began, so a pass longer than half of
+    ``_DISPLAY_TTL`` lets ``cached_view`` expire before the next write and the panel's
+    ROUTE box emptied every cycle. While the producer still holds its lock it is late, not
+    gone: the panel keeps its display-only rows (``route_read_at`` already says as of when).
+    The question fields stay out, so counts, waits and answers read exactly what they did.
+    A clock that went back (negative age) is still refused by ``_read_cache``; the lock is
+    probed only for a published cache, never while there is none."""
+    value = _read_cache(max_age=float("inf"), display_reads=display_reads)
+    if value is None or not _producer_running():
+        return None
+    return {"route_panels": value.get("route_panels", {}),
+            "session_doers": _valid_doers(value.get("session_doers")),
+            "session_peers": _valid_peers(value.get("session_peers")),
+            "resources": _valid_resources(value.get("resources")),
+            "observed_at": value["observed_at"]}
+
+
 def _selected_identity(envelope):
     if not isinstance(envelope, dict):
         return None
