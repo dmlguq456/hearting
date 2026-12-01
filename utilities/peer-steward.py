@@ -8584,7 +8584,9 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         return 5
     try:
         if row.get("state") == "received":
-            result = {"ok": True, "state": "received"}
+            # An earlier send of this exact intent was received (a resent first input):
+            # nothing is sent again, and the line says so instead of reading as a wait.
+            result = {"ok": True, "state": "received", "reason": "already-received"}
         elif row.get("state") != "pending" or args.no_trailer:
             result = {"ok": False, "reason": "awaiting-native-receiver"}
         elif binding is not None and _current_shell_binding(harness, sid)[0] != binding:
