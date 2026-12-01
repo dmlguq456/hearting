@@ -1847,7 +1847,318 @@ class BeginBesideARequestTest(Q.S.SourceRepoStartBase):
                     self.assertEqual((outcome(True), outcome(False)), (("members", [folder.name]),) * 2)
 
 
-_WRITER_FUNCTIONS = ("_write_cycle_record", "_write_campaign", "_write_cycle_binding", "_publish_event")
+def _no_grain(test):
+    """Reuse rows read just now: fixture files are milliseconds old (`_ROW_REUSE_GRAIN_NS`)."""
+    patcher = mock.patch.object(loc, "_ROW_REUSE_GRAIN_NS", 0)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
+def _watch_reads(test):
+    """The folders a test's own begins open files in (`_cycle_entry_id`, request `members`) under the
+    admission lock, outside main's oracle (the entrance refresh after a begin reads them unlocked)."""
+    import artifact_request
+    test.read = []
+    real_entry, real_members = loc._cycle_entry_id, artifact_request.members
+
+    def entry(root, campaign, campaign_id, path, layout, *args):
+        if test._counting and adm.holds_lock(Path(root)):
+            test.read.append(Path(path).name)
+        return real_entry(root, campaign, campaign_id, path, layout, *args)
+
+    def members(root, directory, **kwargs):
+        if test._counting and adm.holds_lock(Path(root)):
+            test.read.append(Path(directory).name)
+        return real_members(root, directory, **kwargs)
+    for owner, name, fake in ((loc, "_cycle_entry_id", entry), (artifact_request, "members", members)):
+        patcher = mock.patch.object(owner, name, side_effect=fake)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
+class BeginScansWithReusedRowsTest(BeginScansItsCampaignOnceTest):
+    """Every scene above again, with the sealed rows a begin's precheck kept reused by the next."""
+
+    def setUp(self):
+        super().setUp()
+        _no_grain(self)
+
+
+class BeginBesideARequestReusingRowsTest(BeginBesideARequestTest):
+    """The request scenes above again, with kept sealed rows reused; a request is always read."""
+
+    def setUp(self):
+        super().setUp()
+        _no_grain(self)
+
+    def test_request_and_legacy_folders_are_read_by_every_begin(self):
+        frame, execution, folder = self._request()
+        camp_dir = folder.parents[3]
+        sealed = []
+        for _ in range(2):
+            route, route_file, result = self._begin(campaign_id=frame["campaign_id"])
+            self.write_output(result)
+            self.close(route, route_file)
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+            sealed.append(result)
+        (camp_dir / "cycles").mkdir()
+        Path(sealed[1]["cycle_dir"]).rename(camp_dir / "cycles" / sealed[1]["cycle_id"])   # the old layout
+        self._locked(lambda: loc.rebuild_indexes(self.root))
+        _watch_reads(self)
+        for _ in range(3):
+            self.read.clear()
+            with self._against_main():
+                self._begin(campaign_id=frame["campaign_id"], _reconcile=False)
+            self.assert_index_matches_full_rebuild("beside a request")
+        self.assertTrue({folder.parents[2].name, folder.name, sealed[1]["cycle_id"]} <= set(self.read))
+        self.assertNotIn(Path(sealed[0]["cycle_dir"]).name, self.read)   # the ordinary sealed one is reused
+
+
+class SealedRowReuseTest(F.ProducerTestBase, IndexEquivalenceMixin):
+    """A begin's precheck reuses its campaign's unchanged sealed rows (`_RowReuse`).
+
+    Each precheck and update is checked against main's full computation (`_against_main`) and
+    the published pair against a full rebuild; a refusal leaves every campaign file, cycle
+    record and kept row as it was."""
+
+    T = BeginScansItsCampaignOnceTest
+    _watch_scans, _begin, _sealed, _index_bytes = T._watch_scans, T._begin, T._sealed, T._index_bytes
+    assert_index_matches_full_rebuild, _main_answer, _against_main, _locked = (
+        T.assert_index_matches_full_rebuild, T._main_answer, T._against_main, T._locked)
+    del T
+
+    def setUp(self):
+        super().setUp()
+        self.activate()
+        self._watch_scans()
+        _watch_reads(self)
+        _no_grain(self)
+
+    def _campaign(self, key, count):
+        first = self._sealed(campaign_key=key)[2]
+        return [first] + [self._sealed(campaign_id=first["campaign_id"])[2] for _ in range(count - 1)]
+
+    def _next(self, cycles, refused=None):
+        self.read.clear()
+        with self._against_main():
+            if refused is None:
+                result = self._begin(campaign_id=cycles[0]["campaign_id"], _reconcile=False)[2]
+                self.assert_index_matches_full_rebuild()
+                return result
+            with self.assertRaises(loc.LocatorError) as caught:
+                self._begin(campaign_id=cycles[0]["campaign_id"], _reconcile=False)
+        self.assertEqual(caught.exception.code, refused)
+        return None
+
+    def _primed(self, key, count=2):
+        """Sealed cycles whose rows the next begin reuses."""
+        cycles = self._campaign(key, count)
+        for _ in range(3):
+            self._next(cycles)
+        self.assertFalse(self._names(cycles) & set(self.read))
+        return cycles
+
+    def _names(self, cycles):
+        return {Path(cycle["cycle_dir"]).name for cycle in cycles}
+
+    def _kept_path(self, cycles):
+        return self.root / ".runtime/artifact-locator/rows" / f"{cycles[0]['campaign_id']}.json"
+
+    def _rows(self):
+        return loc.parse_index_markdown(self._index_bytes()[1])
+
+    def _state(self):
+        files = {}
+        for base in (self.root / "campaigns", P.producer_dir(self.root) / "cycles", self.root / ".runtime/artifact-locator"):
+            for path in sorted(base.rglob("*")):
+                files[path.relative_to(self.root).as_posix()] = path.read_bytes() if path.is_file() else None
+        return files
+
+    def _refused_before_any_write(self, cycles, code):
+        before = self._state()
+        self._next(cycles, refused=code)
+        self.assertEqual(self._state(), before)
+
+    def _settled(self, cycles):
+        """A folder read again after a change is read once more before its row is reused: the
+        read that kept it began before the change could be shown to be over."""
+        self._next(cycles)
+
+    def test_unchanged_sealed_rows_are_reused(self):
+        cycles = self._campaign("reuse-stable", 4)
+        names = self._names(cycles)
+        self._kept_path(cycles).unlink()   # each begin above kept some; start from none
+        self._next(cycles)
+        self.assertTrue(names <= set(self.read))   # nothing kept: every folder read, as on main
+        self.assertEqual(set(json.loads(self._kept_path(cycles).read_bytes())["cycles"]), names)
+        self._next(cycles)   # one sealed after the time the first read could be shown to follow
+        self.assertLessEqual(names & set(self.read), {Path(cycles[-1]["cycle_dir"]).name})
+        self._next(cycles)
+        self.assertFalse(names & set(self.read))
+        kept = self._kept_path(cycles).read_bytes()
+        self._next(cycles)
+        self.assertEqual(self._kept_path(cycles).read_bytes(), kept)   # unchanged: not written again
+
+    def test_a_binding_swapped_in_place_is_refused_before_the_first_write(self):
+        # Folder names and inodes stay; one `.cycle.json` now holds the other's bytes.
+        for state in ("sealed", "open"):
+            with self.subTest(state=state):
+                if state == "sealed":
+                    cycles = self._primed("reuse-swap")
+                    code = "locator-cycle-binding-id-mismatch"
+                else:
+                    cycles = [self._begin(campaign_key="reuse-swap-open")[2]]
+                    cycles.append(self._begin(campaign_id=cycles[0]["campaign_id"])[2])
+                    code = "locator-index-duplicate-id"
+                one, two = (Path(cycle["cycle_dir"]) for cycle in cycles)
+                inodes = [path.stat().st_ino for path in (one, two)]
+                (two / loc.CYCLE_BINDING).write_bytes((one / loc.CYCLE_BINDING).read_bytes())
+                self.assertEqual([path.stat().st_ino for path in (one, two)], inodes)
+                self._refused_before_any_write(cycles, code)
+
+    def test_a_rewrite_its_attributes_cannot_show_is_read_within_the_grain(self):
+        patcher = mock.patch.object(loc, "_ROW_REUSE_GRAIN_NS", 3600 * 10**9)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        cycles = self._campaign("reuse-grain", 2)
+        for _ in range(2):
+            self._next(cycles)
+        one, two = (Path(cycle["cycle_dir"]) for cycle in cycles)
+        marker = two / loc.CYCLE_BINDING
+        shown, real = loc._control_stat(marker), loc._control_stat
+        marker.write_bytes((one / loc.CYCLE_BINDING).read_bytes())
+        def stat(path):   # a file system whose attributes do not show that rewrite
+            return shown if (path.parent.name, path.name) == (two.name, marker.name) else real(path)
+        with mock.patch.object(loc, "_control_stat", side_effect=stat):
+            self._refused_before_any_write(cycles, "locator-cycle-binding-id-mismatch")
+
+    def test_a_copied_sealed_folder_is_refused_before_the_first_write(self):
+        cycles = self._primed("reuse-copy")
+        old = Path(cycles[0]["cycle_dir"])
+        shutil.copytree(old, old.with_name(old.name + "-copy"))
+        self._refused_before_any_write(cycles, "locator-index-duplicate-id")
+
+    def test_a_changed_manifest_is_read_again(self):
+        cycles = self._primed("reuse-manifest")
+        one, two = (Path(cycle["cycle_dir"]) for cycle in cycles)
+        (one / "manifest.json").write_bytes((one / "manifest.json").read_bytes() + b"\n")   # the same document
+        self._next(cycles)
+        self.assertEqual(self._names(cycles) & set(self.read), {one.name})
+        (one / "manifest.json").write_bytes((two / "manifest.json").read_bytes())   # now naming the other cycle
+        self._refused_before_any_write(cycles, "locator-cycle-binding-id-mismatch")
+
+    def test_a_retitled_record_campaign_or_published_row_is_read_again(self):
+        cycles = self._primed("reuse-title")
+        one, two = cycles
+        record_path = P.cycle_record_path(self.root, one["cycle_id"])
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["title"] = "retitled record"
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+        self._next(cycles)
+        self.assertEqual(self._names(cycles) & set(self.read), {Path(one["cycle_dir"]).name})
+        self.assertEqual(self._rows()[one["cycle_id"]]["title"], "retitled record")
+        self._settled(cycles)
+        # Another title published for an unchanged cycle: its row is read again, not taken from the kept file.
+        title = self._rows()[two["cycle_id"]]["title"]
+        rows = self._rows()
+        rows[two["cycle_id"]]["title"] = "published elsewhere"
+        mapping = {identifier: row["path"] for identifier, row in rows.items()}
+        self._locked(lambda: loc._write_index_pair(self.root, *loc.render_indexes(mapping, rows)))
+        self._next(cycles)
+        self.assertEqual(self._names(cycles) & set(self.read), {Path(two["cycle_dir"]).name})
+        self.assertEqual(self._rows()[two["cycle_id"]]["title"], title)
+        self._next(cycles)
+        self.assertFalse(self._names(cycles) & set(self.read))   # its files did not change: kept again at once
+        # A campaign retitle can change any row's fallback title: every folder is read again.
+        path = Path(one["cycle_dir"]).parent / "campaign.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["title"] = "retitled campaign"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self._next(cycles)
+        self.assertEqual(self._names(cycles) & set(self.read), self._names(cycles))
+
+    def test_folders_outside_the_index_do_not_stop_reuse(self):
+        cycles = self._campaign("reuse-outside", 3)
+        camp_dir = Path(cycles[0]["cycle_dir"]).parent
+        outside = {f"2026-01-0{n}_artifacts-only" for n in (1, 2, 3)}
+        for name in outside:
+            (camp_dir / name / "artifacts").mkdir(parents=True)   # no binding, no manifest: never indexed
+        opened, inside = [], []
+        real_open, real_read = loc._cycle_id_for_open_dir, loc.read_cycle_record
+
+        def open_dir(*args):
+            inside.append(True)
+            try:
+                return real_open(*args)
+            finally:
+                inside.pop()
+
+        def read(root, cycle_id):
+            if inside and self._counting:
+                opened.append(cycle_id)
+            return real_read(root, cycle_id)
+        with mock.patch.object(loc, "_cycle_id_for_open_dir", side_effect=open_dir), \
+                mock.patch.object(loc, "read_cycle_record", side_effect=read):
+            for _ in range(3):
+                opened.clear()
+                self._next(cycles)
+        self.assertTrue(outside <= set(self.read))
+        self.assertFalse(self._names(cycles) & set(self.read))
+        self.assertTrue(opened)   # the open cycles' records, read for each folder outside the index
+        self.assertFalse({cycle["cycle_id"] for cycle in cycles} & set(opened))
+
+    def test_a_torn_or_foreign_kept_file_is_ignored_and_written_again(self):
+        cycles = self._primed("reuse-torn")
+        path = self._kept_path(cycles)
+        changed = json.loads(path.read_bytes())
+        next(iter(changed["cycles"].values()))[2] = "a title no row shows"
+        foreign = dict(changed, head=changed["head"][:3] + ["another release", changed["head"][4]])
+        for damage, reread in ((b"{", 2), (b"[]", 2), (json.dumps(foreign).encode(), 2), (json.dumps(changed).encode(), 1)):
+            with self.subTest(damage=damage[:20]):
+                path.write_bytes(damage)
+                self._next(cycles)
+                self.assertEqual(len(self._names(cycles) & set(self.read)), reread)
+                self.assertEqual(set(json.loads(path.read_bytes())["cycles"]), self._names(cycles))
+        path.unlink()
+        self._next(cycles)
+        self.assertTrue(path.is_file())
+
+    def test_two_processes_beginning_in_one_campaign_converge(self):
+        cycles = self._primed("reuse-concurrent")
+        barrier = self.root / ".barrier-reuse"
+        script = (
+            "import json, os, sys, time\n"
+            "sys.path.insert(0, {utildir!r})\n"
+            "import artifact_locator, artifact_producer as P\n"
+            "artifact_locator._ROW_REUSE_GRAIN_NS = 0\n"
+            "while not os.path.exists({barrier!r}):\n"
+            "    time.sleep(0.01)\n"
+            "result = P.begin({root!r}, route_file={route_file!r}, capability='autopilot-code',\n"
+            "                 intensity='direct', campaign_id={campaign_id!r})\n"
+            "print(json.dumps([result['status'], result['cycle_id']]))\n")
+        env = {**os.environ, "HEARTING_WORKFLOW_GROUP_REVIEW": "off"}
+        procs = []
+        for n in range(2):
+            route_file = self.route(slug=f"reuse-concurrent-{n}", gate_source=f"reuse-concurrent-{n}")[1]
+            procs.append(subprocess.Popen([sys.executable, "-c", script.format(
+                utildir=str(Path(__file__).parent), barrier=str(barrier), root=str(self.root),
+                route_file=str(route_file), campaign_id=cycles[0]["campaign_id"])],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        time.sleep(0.05)
+        barrier.write_text("go", encoding="utf-8")
+        answers = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=120)
+            self.assertEqual(proc.returncode, 0, err)
+            answers.append(json.loads(out.strip().splitlines()[-1]))
+        self.assertEqual([status for status, _ in answers], ["begun", "begun"])
+        self.assertNotEqual(answers[0][1], answers[1][1])
+        self.assert_index_matches_full_rebuild("two concurrent begins")
+        self._next(cycles)
+        self.assertFalse(self._names(cycles) & set(self.read))
+
+
+_WRITER_FUNCTIONS =("_write_cycle_record", "_write_campaign", "_write_cycle_binding", "_publish_event")
 
 
 def _writer_census():
