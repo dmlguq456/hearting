@@ -1852,12 +1852,25 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // first routes in their own order, and a taller window took a head row's place).
     const rank={working:0,blocked:1,idle:2,dead:3,done:4,stale:4};
     // Rank routes within their zone when scrolling. Requests already have their own order.
-    const routeOrder=()=>routeLimit<routeRows.length?[...routeRows].sort((a,b)=>
-      zoneIndex(a)-zoneIndex(b)||(a.zone==='request'?0:(rank[a.kind]??2)-(rank[b.kind]??2))):routeRows;
+    // (The routes stay the same while the panel lays out, so they are ranked once.)
+    let ranked=null;
+    const routeOrder=()=>routeLimit<routeRows.length?(ranked||=[...routeRows].sort((a,b)=>
+      zoneIndex(a)-zoneIndex(b)||(a.zone==='request'?0:(rank[a.kind]??2)-(rank[b.kind]??2)))):routeRows;
     // (A window's rows count the named rule of each zone it shows a row of: `routeRule` below.)
-    const routeWindows=()=>{const list=routeOrder(),n=Math.max(1,list.length-routeLimit+1);
-      return Math.max(...Array.from({length:n},(_,at)=>{const view=list.slice(at,at+routeLimit);
-        return view.reduce((a,x)=>a+routeSize(x),0)+(routeRule()?new Set(view.map(x=>x.zone)).size:0);}));};
+    // 12-01 (1,300 routes took 7.5–8.5 s, each window measuring its routes again): every route is measured once, and the
+    // window's rows and its zones slide one route at a time. The same windows, so the same rows.
+    // A route's rows hang on these choices alone (`routeForm` and the rows it draws): its size is measured again when one changes.
+    let sized=null;
+    const routeSizes=list=>{const key=[list===routeRows,twoRows,keepNow,keepCalled,keepMulti,keepWorkers,keepPlace,keepBoxEnd,inner].join();
+      if(sized?.key!==key)sized={key,sizes:list.map(routeSize)};return sized.sizes;};
+    const routeWindows=()=>{const list=routeOrder(),sizes=routeSizes(list),rule=routeRule(),zones=new Map();
+      let sum=0,most=0;
+      const move=(i,d)=>{sum+=d*sizes[i];const c=(zones.get(list[i].zone)||0)+d;if(c)zones.set(list[i].zone,c);else zones.delete(list[i].zone);};
+      for(let i=0;i<list.length;i++){
+        move(i,1);if(i>=routeLimit)move(i-routeLimit,-1);
+        if(i>=routeLimit-1)most=Math.max(most,sum+(rule?zones.size:0));
+      }
+      return most;};
     // 11-17 (route zones, the person: "나로 하고 direct / 그 아래는 dispatch 라고 쓰고, 다시 그 아래에 request"): a named rule
     // (`─ direct ───`) opens each zone that has rows, in the zone's own color; a zone with no row has no rule. Short of rows the
     // content rows give way first (the steps below); a zone's rule stays as long as one row of that zone shows, in a box
