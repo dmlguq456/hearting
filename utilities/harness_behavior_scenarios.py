@@ -1010,11 +1010,11 @@ class PrivateHerdrTui:
             wait_for(lambda: len(self.read(name).strip()) > 40, 60)
         return result
 
-    def _send(self, name, text):
+    def _send(self, name, text, attempts: int = 4):
         """Type into the agent's pane, confirm it is visible, then submit."""
         pane = self.panes.get(name, name)
         probe = text[:24]
-        for _ in range(4):
+        for _ in range(attempts):
             sent = self.herdr("pane", "send-text", pane, text, timeout=15)
             if sent.returncode == 0 and wait_for(lambda: probe in self.read(name), 6):
                 time.sleep(0.6)
@@ -1042,8 +1042,8 @@ class PrivateHerdrTui:
         return bool(self.started and self.server and self.server.poll() is None
                     and self.herdr("agent", "get", self.name, timeout=10).returncode == 0)
 
-    def type_text(self, text: str, attempts: int = 2):
-        return self._send(self.name, text)
+    def type_text(self, text: str, attempts: int = 4):
+        return self._send(self.name, text, attempts)
 
     def settle(self, quiet: float = 3, timeout: float = 45):
         # The class itself: a scenario may swap the module's ``PrivateTui`` for a factory.
