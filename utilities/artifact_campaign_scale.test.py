@@ -27,7 +27,9 @@ _spec = importlib.util.spec_from_file_location(
 F = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(F)
 
-MEMBERS = 300  # the rows of this many cycles take more than 64 KiB
+# The rows of this many cycles take more than 64 KiB: about 446 bytes each, so 147 already do.
+# Building them is nearly all of this suite's time, so the count stays close to that.
+MEMBERS = 160
 
 
 def _rss_mib():

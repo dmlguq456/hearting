@@ -10856,6 +10856,17 @@ class RouteChainWriterTest(ComposeRouteTest):
    self.assertEqual(identity,("claude","sid-depth0",0,None))
 
 
+# A subclass above borrows its parent's fixtures. Where it changes none of them, the
+# parent's cases only ran a second time under the same conditions: the parent runs them.
+# RouteChainWriterTest changes setUp, so it keeps every case it inherited so far.
+for _name in [name for name in dir(TestRoute) if name.startswith("test")]:
+ if _name not in vars(ComposeRouteTest):
+  if _name not in vars(RouteChainWriterTest): setattr(RouteChainWriterTest,_name,getattr(TestRoute,_name))
+  setattr(ComposeRouteTest,_name,None)
+for _name in [name for name in dir(TestContinuation) if name.startswith("test")]:
+ if _name not in vars(VerifiedRouteLineageTest): setattr(VerifiedRouteLineageTest,_name,None)
+del _name
+
 class CompletionLockKilledHolderTest(unittest.TestCase):
  """6번 잠금 회귀: a killed lock holder must never require the lock file's
  deletion. The completion lock is `open("a")` + `flock(LOCK_EX)` on a file

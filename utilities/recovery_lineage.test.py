@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Recovery lineage regressions, through the real consumers in temporary state.
 
-Existing falsifiers stay at their owning boundary. This one command runs them
-with the shared history/authority/evidence rules and adds the cross-boundary
-selection and grant cases. Each group is isolated from the next group's mocks.
+Existing falsifiers stay at their owning boundary, where the full suite runs
+each of them once. This suite adds the cross-boundary selection and grant
+cases. It used to re-run those owning suites as groups under a second gate
+setting; that setting is gone, so a re-run would only repeat them.
 No model, GPU workload, installed registry or other project's state is used.
 """
 from __future__ import annotations
@@ -17,8 +18,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -339,72 +338,5 @@ class RecoveryAuthorityTest(unittest.TestCase):
                 AUTHORITY.require_recovery_binding(record, source, candidate, self.root / "jobs.log")
 
 
-GROUPS = (
-    ("recovery_history.test.py", ()),
-    ("recovery_evidence.test.py", ()),
-    ("dispatch_replacement.test.py", ()),
-    ("dispatch_replacement_batch.test.py", ()),
-    ("dispatch-batch.test.py", ()),
-    ("resource_sequence.test.py", ()),
-    ("owner_continuation_supervision.test.py", ()),
-    ("owner_route_binding.test.py", ()),
-    ("route_authority.test.py", ()),
-    ("artifact_producer.test.py", ("RouteLineageBindingTest",)),
-    ("capability_route.test.py", ("TestContinuation", "FrameSummaryContractTest",)),
-    ("dispatch_contract.test.py", ()),
-    ("dispatch_registry.test.py", ()),
-    ("capacity_resume.test.py", ()),
-    ("review_input_preview.test.py", ()),
-    ("dispatch_harvest.test.py", ()),
-    ("dispatch_liveness_matrix.test.py", ()),
-    ("dispatch_completion_marker.test.py", (
-        "CompletionMarkerTest.test_a_sd154_dry_run_unobserved_review_preserves_marker_and_row",
-        "CompletionMarkerTest.test_complete_unwritable_jobs_marker_preserved_then_reconcile_repairs")),
-    ("stage_dispatch_fallback.test.py", (
-        "FallbackTest.test_registry_prevents_explicitly_classified_tuple_retry",
-        "FallbackTest.test_registry_worker_deaths_do_not_spend_a_launch_tuple",
-        "FallbackTest.test_review_round_cap_correction_round_carries_protocol_block_with_prompt_file",
-        "FallbackTest.test_review_round_cap_correction_round_carries_protocol_block_without_prompt_file")),
-    ("../tools/fleet/tests/test_f28_route.py", ("OrphanConductorAnnotationTest",)),
-)
-
-
-def main():
-    runner = unittest.TextTestRunner(verbosity=1)
-    local = runner.run(unittest.defaultTestLoader.loadTestsFromTestCase(RecoveryAuthorityTest))
-    total = local.testsRun
-    skipped = len(local.skipped)
-    failures = not local.wasSuccessful()
-    child = """import importlib.util,sys,unittest
-from pathlib import Path
-path=Path(sys.argv[1]); sys.path.insert(0,str(path.parent))
-spec=importlib.util.spec_from_file_location('lineage_group',path)
-module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
-loader=unittest.defaultTestLoader
-suite=unittest.TestSuite(loader.loadTestsFromName(name,module) for name in sys.argv[2:]) if len(sys.argv)>2 else loader.loadTestsFromModule(module)
-result=unittest.TextTestRunner(verbosity=1).run(suite)
-sys.exit(not result.wasSuccessful())
-"""
-    # Gate-sensitive falsifiers run under their own test environment. This does
-    # not alter the person's disabled gates or any installed runtime setting.
-    environment = dict(os.environ)
-    for filename, classes in GROUPS:
-        result = subprocess.run([sys.executable, "-c", child, str(HERE / filename), *classes],
-                                env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        output = result.stdout + result.stderr
-        match = re.search(r"Ran (\d+) tests?", output)
-        count = int(match.group(1)) if match else 0
-        skip_match = re.search(r"skipped=(\d+)", output)
-        group_skipped = int(skip_match.group(1)) if skip_match else 0
-        skipped += group_skipped
-        total += count
-        print(f"{filename}: {'PASS' if result.returncode == 0 else 'FAIL'} ({count} tests, {group_skipped} skipped)", flush=True)
-        if result.returncode:
-            failures = True
-            print(output[-12000:], file=sys.stderr)
-    print(f"recovery-lineage: {'FAIL' if failures else 'PASS'} ({total} tests, {skipped} skipped)")
-    return int(failures)
-
-
 if __name__ == "__main__":
-    raise SystemExit(main())
+    unittest.main()
