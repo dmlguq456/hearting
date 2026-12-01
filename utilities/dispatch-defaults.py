@@ -527,7 +527,7 @@ def _validate(config, capmap, topology_path=None):
                            if key not in {"owner", "worker"} | kinds])
             elif any(not _one_of(value, DISPATCHABLE_HARNESSES | ({"none"} if key in kinds else set()))
                      for key, value in depth_affinity.items()):
-                optional("allocation.depth_affinity values must name known harnesses (a kind may say none)",
+                optional("allocation.depth_affinity values must name known harnesses",
                          *[("allocation", "depth_affinity", key) for key, value in depth_affinity.items()
                            if not _one_of(value, DISPATCHABLE_HARNESSES | ({"none"} if key in kinds else set()))])
             if "owner_order" in allocation and not valid_owner_order(allocation["owner_order"]):

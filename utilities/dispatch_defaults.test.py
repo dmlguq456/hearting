@@ -665,7 +665,7 @@ class DropOptionalCellTests(unittest.TestCase):
                               text=True, capture_output=True)
 
     def test_the_same_error_twice_drops_each_named_entry_and_keeps_its_sibling(self):
-        keys = "allocation.depth_affinity keys must be a subset of owner and worker"
+        keys = "allocation.depth_affinity keys must be owner, worker or a kind of work"
         config, ignored, _ = self.load("  depth_affinity:\n    owner: claude\n    owne: codex\n    workre: opencode\n")
         self.assertEqual(config["allocation"]["depth_affinity"], {"owner": "claude"})
         self.assertEqual(ignored, [f"allocation.depth_affinity.owne ignored: {keys}",

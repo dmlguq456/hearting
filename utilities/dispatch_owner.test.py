@@ -2489,7 +2489,10 @@ class OwnerAllocationRouteChainTest(unittest.TestCase):
                 "profiles:\n" + "".join(f"  {profile}:\n    primary: [claude, codex]\n"
                     "    relief: [opencode]\n    last_resort: []\n    promote_relief_below: 0\n"
                     for profile in ("deep", "balanced-deep", "balanced", "light", "mini"))
-                + "allocation:\n  strategy: balanced\n  window: 30\n  usage_gate_used_percent: 90\n")
+                + "allocation:\n  strategy: balanced\n  window: 30\n  usage_gate_used_percent: 90\n"
+                # A team route's owner leans to Claude by kind (`kind_harness_lean`); this
+                # fixture compares the recent-attempt allocation alone, so it drops that lean.
+                + "  depth_affinity:\n    supervise: none\n")
             config.write_text(config_text, encoding="utf-8")
 
             # Attempts are valid registered rows so the production allocator
