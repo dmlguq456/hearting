@@ -1431,6 +1431,42 @@ class CwdFallbackEnrichmentTest(unittest.TestCase):
         self.assertEqual(job.harness, "claude")
         self.assertEqual(job.worker_role, "g8b_design_verifier_clean_pass")
 
+    def test_proc_scan_finds_the_parent_session_of_every_harness(self):
+        def scan(ps_line, env):
+            with mock.patch("fleet.collectors.procscan._ps_lines", return_value=[ps_line]), \
+                 mock.patch("fleet.collectors.dispatch.os.readlink", return_value="/tmp/unit-wt"), \
+                 mock.patch("fleet.collectors.procscan.read_environ", return_value=env), \
+                 mock.patch("fleet.collectors.procscan.read_proc_start", return_value="11"), \
+                 mock.patch.object(dispatch, "_claude_job_model", return_value="claude-test"):
+                jobs = dispatch._scan_processes()
+            self.assertEqual(len(jobs), 1)
+            return jobs[0]
+
+        lines = {
+            "dispatch": "123 claude 00:08 claude -p /autopilot-code --mode dev",
+            "loop": "1002 bash 00:57 bash /home/u/.claude/loops/study.sh",
+        }
+        parents = {
+            "claude": {"CLAUDE_CODE_SESSION_ID": "claude-parent"},
+            "codex": {"CODEX_THREAD_ID": "codex-parent", "CODEX_HOME": "/nonexistent/codex-home"},
+            "opencode": {"OPENCODE_SESSION_ID": "opencode-parent"},
+        }
+        for kind, line in lines.items():
+            for harness, env in parents.items():
+                with self.subTest(kind=kind, harness=harness):
+                    job = scan(line, env)
+                    self.assertEqual(job.parent_sid, harness + "-parent")
+                    self.assertTrue(job.is_child)
+            with self.subTest(kind=kind, harness="registered parent wins"):
+                job = scan(line, {"AGENT_DISPATCH_PARENT_SESSION_ID": "registered-parent",
+                                  "CODEX_THREAD_ID": "inherited-thread",
+                                  "CODEX_HOME": "/nonexistent/codex-home"})
+                self.assertEqual(job.parent_sid, "registered-parent")
+            with self.subTest(kind=kind, harness="none"):
+                job = scan(line, {})
+                self.assertIsNone(job.parent_sid)
+                self.assertFalse(job.is_child)
+
     def test_collect_reads_current_and_legacy_jobs_logs_by_default(self):
         with tempfile.TemporaryDirectory() as tmp:
             current = os.path.join(tmp, "current.jobs.log")
