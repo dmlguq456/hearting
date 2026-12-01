@@ -925,7 +925,7 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(by_host[("audit", ("default",))], [
             "autopilot-draft:quality-review", "autopilot-draft:fact-verify", "autopilot-research:retrieval",
             "autopilot-research:synthesis", "autopilot-lab:diagnose", "analyze-project:analysis"])
-        self.assertIn("autopilot-lab:full-run", by_host[("autopilot-code", ("audit", "debug", "dev"))])
+        self.assertIn("autopilot-lab:full-run", by_host[("autopilot-code", ("dev",))])
         self.assertNotIn("autopilot-lab:full-run", by_host[("autopilot-draft", ("doc", "paper", "presentation"))])
         design = next(b for b in blocks if b["capability"] == "autopilot-design")
         self.assertEqual(design["frame_brief_inputs"], [

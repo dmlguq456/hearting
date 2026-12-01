@@ -327,13 +327,11 @@ class CodexOwnerRegistryProjection(unittest.TestCase):
 
 
 class CodexRouteBoundWorkerGrant(unittest.TestCase):
-    """Plan-check round-1 Finding 1/2: nested_owner_writable_dirs() only fires
-    for an owner with nested_headless_network -- an ordinary registered
-    dispatch_depth==2 worker got zero .core-grounding grant from it, so
-    core-read-marker.sh's mkdir died EROFS for every plain depth-2 Codex
-    worker. route_bound_worker_writable_dirs() must grant .core-grounding
-    unconditionally whenever route_id is set, independent of the owner-only
-    network-widening gate."""
+    """The harness state a route-bound or child-spawning Codex launch prepares
+    and opens. It once also created and granted `<agent_home>/.core-grounding`
+    for the core-read marker hook; that hook is retired, and a release tree
+    replaced while a route ran then refused the next child launch with
+    `owner-writable-root-uncreatable` (Errno 30)."""
 
     def _depth2_args(self, tmp):
         agent_home = Path(tmp) / "agent-home"
@@ -367,13 +365,86 @@ class CodexRouteBoundWorkerGrant(unittest.TestCase):
         self._state_env.start()
         self.addCleanup(self._state_env.stop)
 
-    def test_ordinary_depth2_worker_gets_core_grounding_independent_of_network_gate(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            args = self._depth2_args(tmp)
-            self.assertEqual(WH.nested_owner_writable_dirs(args), ())
-            WH.ensure_owner_writable_dirs(args)
-            granted = WH.route_bound_worker_writable_dirs(args)
-        self.assertEqual(granted, (args.agent_home.resolve() / ".core-grounding",))
+    # The launch shapes that carry a route binding or spawn children from
+    # inside the owner sandbox, each on both delivery builders.
+    _LAUNCH_SHAPES = (
+        ("route-bound-stage", dict(command_attempt_id="att-fixture")),
+        ("route-bound-owner", dict(dispatch_depth=1, worker_type="owner",
+                                   nested_headless_network=True, command_attempt_id="att-fixture")),
+        ("routeless-nested-owner", dict(dispatch_depth=1, worker_type="owner", route_id=None,
+                                        nested_headless_network=True)),
+    )
+    _DELIVERIES = (("one-shot", "--add-dir"), ("app-server-supervised", "--writable-root"))
+
+    def _release_launch_args(self, tmp, **overrides):
+        # The release tree stands apart from every project and state root, as an
+        # installed `releases/<version>` tree does.
+        args = self._depth2_args(tmp)
+        args.agent_home = Path(tmp) / "releases" / "v-launch"
+        (args.agent_home / "core").mkdir(parents=True)
+        (args.agent_home / "core" / "CORE.md").write_text("fixture\n")
+        args.jobs_path = Path(tmp) / "state" / "jobs.log"
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+    @staticmethod
+    def _write_roots(command, flag):
+        import shlex
+        tokens = shlex.split(command)
+        return [Path(tokens[i + 1]) for i, token in enumerate(tokens[:-1]) if token == flag]
+
+    def test_route_bound_launch_creates_and_grants_nothing_under_agent_home(self):
+        # A release tree is read-only and replaced on install; nothing a launch
+        # prepares or opens may live under it, or a route that outlives its
+        # release cannot launch its next child.
+        real_mkdir = Path.mkdir
+        for shape, overrides in self._LAUNCH_SHAPES:
+            for delivery, flag in self._DELIVERIES:
+                with self.subTest(shape=shape, delivery=delivery), tempfile.TemporaryDirectory() as tmp:
+                    args = self._release_launch_args(
+                        tmp, resolved_completion_delivery=delivery, **overrides)
+                    home = args.agent_home.resolve()
+                    before = sorted(home.rglob("*"))
+                    created = []
+
+                    def recording_mkdir(path, *a, **k):
+                        created.append(Path(path).resolve(strict=False))
+                        return real_mkdir(path, *a, **k)
+
+                    with mock.patch.object(Path, "mkdir", autospec=True, side_effect=recording_mkdir):
+                        WH.ensure_owner_writable_dirs(args)
+                    command = WH.shell_command(args, Path(tmp) / "p.txt", Path(tmp) / "l.log")
+                    granted = [root.resolve(strict=False) for root in self._write_roots(command, flag)]
+                    self.assertTrue(created)
+                    self.assertTrue(granted)
+                    self.assertEqual([p for p in created if p.is_relative_to(home)], [])
+                    self.assertEqual([p for p in granted if p.is_relative_to(home)], [])
+                    self.assertEqual(sorted(home.rglob("*")), before)
+
+    def test_read_only_release_home_does_not_block_launch_preparation(self):
+        # Errno 30 from a release tree that the installer replaced while the
+        # route ran (backlog: review of a running route refused on the new release).
+        import errno
+        real_mkdir = Path.mkdir
+        for shape, overrides in self._LAUNCH_SHAPES:
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as tmp:
+                args = self._release_launch_args(tmp, **overrides)
+                home = args.agent_home.resolve()
+
+                def read_only_release(path, *a, **k):
+                    if Path(path).resolve(strict=False).is_relative_to(home):
+                        raise OSError(errno.EROFS, "Read-only file system", str(path))
+                    return real_mkdir(path, *a, **k)
+
+                home.chmod(0o555)
+                try:
+                    with mock.patch.object(Path, "mkdir", autospec=True, side_effect=read_only_release):
+                        WH.ensure_owner_writable_dirs(args)
+                except WH.DispatchContractError as exc:
+                    self.fail(f"{exc.reason}: {exc.detail}")
+                finally:
+                    home.chmod(0o755)
 
     def test_routeless_registered_workers_can_record_required_spec_reads(self):
         # Cairn att-4726c1b6: depth-1 review without route/network widening.
@@ -412,48 +483,24 @@ class CodexRouteBoundWorkerGrant(unittest.TestCase):
             self.assertNotIn(str(marker_dir), command)
             self.assertFalse(marker_dir.exists())
 
-    def test_ordinary_depth2_worker_add_dir_list_includes_core_grounding(self):
-        # The direct verification requirement (c): build the args for a plain
-        # dispatch_depth=2 worker (not owner, no nested_headless_network) and
-        # assert .core-grounding is present in the actual --add-dir set the
-        # wrapper hands to `codex exec`.
+    def test_only_a_child_spawning_owner_gets_the_route_chain_grant(self):
+        # A plain route-bound worker, with or without a route, needs no grant
+        # from this rule; only an owner that dispatches from inside its sandbox
+        # appends its parent session's route chain.
         with tempfile.TemporaryDirectory() as tmp:
             args = self._depth2_args(tmp)
-            WH.ensure_owner_writable_dirs(args)
-            command = WH.shell_command(args, Path(tmp) / "p.txt", Path(tmp) / "l.log")
-            core_grounding = str((args.agent_home.resolve() / ".core-grounding"))
-            self.assertIn(core_grounding, command)
-            self.assertIn(f"--add-dir {core_grounding}", command)
-            self.assertTrue((args.agent_home / ".core-grounding").is_dir())
-
-    def test_owner_network_widened_worker_also_still_gets_core_grounding(self):
-        # .spec-grounding's shape (unconditional grant, D-B) must not regress
-        # for the owner-network case either -- .core-grounding stays granted
-        # via route_bound_worker_writable_dirs() regardless of the owner path.
-        with tempfile.TemporaryDirectory() as tmp:
-            args = self._depth2_args(tmp)
-            args.dispatch_depth = 1
-            args.worker_type = "owner"
-            args.nested_headless_network = True
-            WH.ensure_owner_writable_dirs(args)
-            command = WH.shell_command(args, Path(tmp) / "p.txt", Path(tmp) / "l.log")
-        core_grounding = str((args.agent_home.resolve() / ".core-grounding"))
-        self.assertIn(f"--add-dir {core_grounding}", command)
-
-    def test_route_bound_grant_empty_without_route_id_or_owner_network(self):
-        # Only a launch that is neither route-bound nor an owner-network owner
-        # gets no read-guard grant. An owner without a route_id keeps its
-        # SD-72 unconditional .core-grounding/.spec-grounding grants (F-3).
-        with tempfile.TemporaryDirectory() as tmp:
-            args = self._depth2_args(tmp)
-            args.route_id = None
-            args.nested_headless_network = False
             self.assertEqual(WH.route_bound_worker_writable_dirs(args), ())
+            args.route_id = None
+            self.assertEqual(WH.route_bound_worker_writable_dirs(args), ())
+            ledger = Path(tmp) / "route-chains"
+            with mock.patch.dict(os.environ, {"FLEET_ROUTE_CHAIN_DIR": str(ledger)}):
+                args.nested_headless_network = True
+                self.assertEqual(WH.route_bound_worker_writable_dirs(args), (ledger.resolve(),))
 
-    def test_owner_network_without_route_id_keeps_read_guard_grants(self):
+    def test_owner_network_without_route_id_keeps_spec_read_grant(self):
         # Review F-3: a standard+ codex owner launched without a route_id must
-        # not lose the .core-grounding/.spec-grounding grants SD-72 states
-        # unconditionally, or the portable read-guard hooks die on EROFS.
+        # not lose the spec-grounding grant, or the portable spec-read marker
+        # hook dies on EROFS.
         with tempfile.TemporaryDirectory() as tmp:
             args = self._depth2_args(tmp)
             args.route_id = None
@@ -461,10 +508,6 @@ class CodexRouteBoundWorkerGrant(unittest.TestCase):
             args.worker_type = "owner"
             args.nested_headless_network = True
             WH.ensure_owner_writable_dirs(args)
-            granted = WH.route_bound_worker_writable_dirs(args)
-            self.assertIn(
-                (args.agent_home / ".core-grounding").resolve(), granted
-            )
             command = WH.shell_command(
                 args, Path(tmp) / "p.txt", Path(tmp) / "l.log"
             )

@@ -109,6 +109,19 @@ class DisplayFixture(unittest.TestCase):
         })
         self.env.start()
         self.addCleanup(self.env.stop)
+        # session_tidy loads this reader only for a prompt carrying one of its marks:
+        # every origin found anywhere in these fixtures must carry one.
+        import session_tidy
+        real_origin = pm.prompt_origin
+
+        def origin_with_mark(text, *args, **kwargs):
+            origin = real_origin(text, *args, **kwargs)
+            if origin is not None:
+                self.assertTrue(any(mark in text for mark in session_tidy._TRANSFER_PROMPT_MARKS), text)
+            return origin
+        origin_patch = mock.patch.object(pm, "prompt_origin", side_effect=origin_with_mark)
+        origin_patch.start()
+        self.addCleanup(origin_patch.stop)
         self.sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012", "name": "동명"}
         self.recipient = {"harness": "codex", "session_id": "recipient-a"}
 
@@ -368,6 +381,21 @@ class DisplayForms(DisplayFixture):
         self.assertIn(r"/^— (?:\[(?:[0-9a-f]{2}|\?)\]|claude|codex|opencode)(?: [^\n]{1,80})?[ \t]*$/m", plugin)
         title = (ROOT / "tools/fleet/refresh_title.py").read_text(encoding="utf-8")
         self.assertIn(r'(?:\[(?:[0-9a-f]{2}|\?)\]|claude|codex|opencode)(?: [^\n]{1,80})?[ \t]*"', title)
+
+    def test_session_tidy_loads_the_origin_reader_only_for_a_prompt_with_a_mark(self):
+        import session_tidy as tidy
+        native = '<cross-session-message from="a">hi</cross-session-message>'
+        for text in ("본문\n\n— [d4] 이름", "↳ 작업 끝", native, "x " + pm.peer_trailer("codex", "s2", transfer_ref="a" * 32),
+                     "x " + pm.peer_trailer("runtime", "s2", transfer_ref="a" * 32), "글\n" + pm.display_tail("claude", "s2")):
+            self.assertTrue(any(mark in text for mark in tidy._TRANSFER_PROMPT_MARKS), text)
+        loads = mock.patch.object(importlib.util, "spec_from_file_location", wraps=importlib.util.spec_from_file_location)
+        with loads as spec:
+            for text in ("그냥 입력", "please continue the task", "a runtime-from b", ""):
+                self.assertIsNone(pm.prompt_origin(text, "claude", "s1"))
+                self.assertIsNone(tidy._current_request_origin(text, "claude", "s1"))
+            self.assertEqual(spec.call_count, 0)
+            tidy._current_request_origin(native, "claude", "s1")
+            self.assertEqual(spec.call_count, 1)
 
 
 class RuntimeDisplayForms(DisplayFixture):

@@ -1181,11 +1181,14 @@ console.log(JSON.stringify(calls[0]));
         watch_scans = []
         batch_scans = []
         registry_reads = []
+        process_table_walks = []
         passes = []
         original_watch_entries = peer_steward._watch_entries
         original_batch_records = batch._read_only_records
         original_reconcile = peer_steward._reconcile_external_obligations
         original_read_text = Path.read_text
+        original_process_table = contract.scan_process_table
+        jobs_file = os.stat(self.jobs)
 
         def count_watch_scan(root):
             watch_scans.append(root)
@@ -1196,9 +1199,19 @@ console.log(JSON.stringify(calls[0]));
             return original_batch_records(path)
 
         def count_registry_read(path, *args, **kwargs):
-            if path.resolve(strict=False) == self.jobs.resolve(strict=False):
-                registry_reads.append(path)
+            # Every read_text of the process passes here, including each /proc
+            # file the census reads. One stat names the registry file, where two
+            # resolve() calls per read were the test's own CPU inside the window.
+            try:
+                if os.path.samestat(os.stat(path), jobs_file):
+                    registry_reads.append(path)
+            except OSError:
+                pass
             return original_read_text(path, *args, **kwargs)
+
+        def count_process_table_walk():
+            process_table_walks.append(1)
+            return original_process_table()
 
         host_processes = []
 
@@ -1212,14 +1225,26 @@ console.log(JSON.stringify(calls[0]));
         class StopRunnerWindow(Exception):
             pass
 
+        steady = {}
+
+        def process_cpu():
+            fields = process_ticks()
+            return time.monotonic(), int(fields[11]) + int(fields[12])
+
         def measured_sleep(delay):
             if delay < 0.5:
                 return real_sleep(delay)
+            # The first idle wait closes the runner's start-up pass (its imports and
+            # the sixteen takeovers). The steady runner is measured from here to the
+            # stop, without that pass or the fixture teardown after the window.
+            steady.setdefault("start", process_cpu())
             remaining = stop_at - time.monotonic()
             if remaining <= 0:
+                steady["end"] = process_cpu()
                 raise StopRunnerWindow()
             real_sleep(min(delay, remaining))
             if time.monotonic() >= stop_at:
+                steady["end"] = process_cpu()
                 raise StopRunnerWindow()
 
         def track_current(*args, **kwargs):
@@ -1238,6 +1263,8 @@ console.log(JSON.stringify(calls[0]));
         try:
             with patch_split(peer_steward, "_watch_root", return_value=watch_root), \
                  patch_split(peer_steward, "_watch_entries", side_effect=count_watch_scan), \
+                 patch_split(contract, "scan_process_table",
+                             side_effect=count_process_table_walk), \
                  patch_split(peer_steward, "_herdr_missing", return_value=False), \
                  mock.patch.object(peer_steward.herdr_observation,
                                    "socket_path_for_endpoint", return_value=None), \
@@ -1278,8 +1305,11 @@ console.log(JSON.stringify(calls[0]));
         self.assertEqual(cpu_fields[19], start_tick)
         cpu_after = int(cpu_fields[11]) + int(cpu_fields[12])
         hz = os.sysconf("SC_CLK_TCK")
-        cpu_percent = (cpu_after - cpu_before) * 100.0 / (hz * elapsed)
+        window_percent = (cpu_after - cpu_before) * 100.0 / (hz * elapsed)
         self.assertGreaterEqual(elapsed, 19.0)
+        self.assertEqual(sorted(steady), ["end", "start"])
+        steady_seconds = steady["end"][0] - steady["start"][0]
+        cpu_percent = (steady["end"][1] - steady["start"][1]) * 100.0 / (hz * steady_seconds)
         self.assertGreaterEqual(len(passes), 3)
         census_reads = [process for process in current_processes
                         if list(process.args)[:1] == ["herdr"]]
@@ -1293,13 +1323,19 @@ console.log(JSON.stringify(calls[0]));
         self.assertLessEqual(len(registry_reads), 1)
         print(
             f"runner_idle_window=20s one_core=100% child_cpu=excluded "
-            f"cpu={cpu_percent:.3f}% passes={len(passes)} "
+            f"cpu={cpu_percent:.3f}% steady={steady_seconds:.2f}s "
+            f"window_cpu={window_percent:.3f}% passes={len(passes)} "
             f"watch_scans={len(watch_scans)} batch_scans={len(batch_scans)} "
             f"jobs_registry_reads={len(registry_reads)} live_legacy=16 "
+            f"process_table_walks={len(process_table_walks)} "
             f"host_processes={min(host_processes)}-{max(host_processes)}"
         )
+        # The registry holds no open attempt, so no pass has a stall to observe:
+        # the runner must not walk every /proc entry for one (two walks a pass did).
+        self.assertEqual(len(process_table_walks), 0)
         self.assertLess(cpu_percent, 15.0,
-                        f"steady runner consumed {cpu_percent:.2f}% of one core with "
+                        f"steady runner consumed {cpu_percent:.2f}% of one core over "
+                        f"{steady_seconds:.1f} s with "
                         f"{min(host_processes)}-{max(host_processes)} host processes")
         self.assertEqual(old_exit_codes, [-signal.SIGTERM] * 16)
 

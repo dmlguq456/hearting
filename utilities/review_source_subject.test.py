@@ -222,6 +222,24 @@ class SourceSubjectTest(unittest.TestCase):
         (self.repo / "core" / "CONVENTIONS.md").write_text("changed runtime meaning\n", encoding="utf-8")
         self.assertNotEqual(before, self.observe()["digest"])
 
+    def test_a_reviews_own_report_and_verdict_never_move_its_subject(self):
+        # The implementation review and the code test write only under their own scope. Wherever
+        # those files land -- the artifact root or the checkout -- rewriting them leaves the PASS current.
+        for node, own in ((self.node, "_internal/dev_reviews"), (self.test_node, "test_logs")):
+            with self.subTest(node=node["id"]):
+                before = SUBJECT.observe(self.route, node, worktree=self.repo)
+                self.assertFalse([scope for scope in before["scope"] if scope.startswith(own)])
+                for round_number in (1, 2):
+                    for base in (self.repo / ".agent_reports", self.repo):
+                        for name in ("phase_review.md", "verdict.json"):
+                            path = base / own / name
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            path.write_text(f"verdict: PASS (round {round_number})\n", encoding="utf-8")
+                    self.assertEqual(before["digest"],
+                                     SUBJECT.observe(self.route, node, worktree=self.repo)["digest"])
+        (self.repo / "engine.py").write_text("value = 'B'\n", encoding="utf-8")
+        self.assertNotEqual(before["digest"], SUBJECT.observe(self.route, self.test_node, worktree=self.repo)["digest"])
+
     def test_artifact_only_stage_scopes_do_not_become_source_subjects(self):
         planning_node = {
             "id": "plan-alternative", "kind": "pipeline-stage",

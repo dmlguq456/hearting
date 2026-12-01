@@ -137,14 +137,18 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # ---------------------------------------------------------------------------
 
 
+def is_suite_name(name: str) -> bool:
+    return name.endswith(".test.py") or name.endswith(".test.sh") or (
+        name.startswith("test_") and name.endswith(".py")
+    )
+
+
 def collect_suites(root: Path) -> list[Path]:
     suites: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = [d for d in dirnames if d not in PRUNE_DIRS]
         for name in filenames:
-            if name.endswith(".test.py") or name.endswith(".test.sh") or (
-                name.startswith("test_") and name.endswith(".py")
-            ):
+            if is_suite_name(name):
                 p = Path(dirpath) / name
                 if p.is_symlink():
                     continue
@@ -161,6 +165,100 @@ def glob_match(relpath: str, pattern: str) -> bool:
     import fnmatch
 
     return fnmatch.fnmatch(relpath, pattern) or fnmatch.fnmatch(relpath, pattern.rstrip("/") + "/*")
+
+
+# --changed picks suites by file name only, so a worker can run the tests that
+# touch a change without guessing their names. Import graphs and other
+# inference stay out: a changed file with no paired test is listed, not guessed.
+CHANGED_DEFAULT_BASE = "origin/main"
+
+
+class ChangedFilesError(Exception):
+    """The changed-file list could not be read, so nothing runs."""
+
+
+def changed_files(root: Path, base: str) -> tuple[str, list[str]]:
+    """Return the merge-base of BASE and HEAD and every file changed since it.
+
+    The list holds committed, staged, unstaged and untracked (not ignored)
+    files, relative to ``root``. Old and new names of a rename both appear.
+    """
+    git = resolve_git_executable()
+    if git is None:
+        raise ChangedFilesError("git was not found (set RUN_TESTS_GIT to its path)")
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+
+    def git_out(*args: str) -> str:
+        try:
+            done = subprocess.run([git, "-C", str(root), *args], env=env,
+                                  capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ChangedFilesError(f"git {args[0]} did not finish: {exc}") from None
+        if done.returncode != 0:
+            reason = last_nonempty_line(done.stderr) or f"exit {done.returncode}"
+            raise ChangedFilesError(f"git {args[0]}: {reason}")
+        return done.stdout
+
+    try:
+        merge_base = git_out("merge-base", base, "HEAD").strip()
+    except ChangedFilesError as exc:
+        raise ChangedFilesError(
+            f"cannot find the base {base!r}: {exc} (pass another base: --changed <ref>)"
+        ) from None
+    diffed = git_out("diff", "--name-only", "--no-renames", "--relative", "-z", merge_base)
+    untracked = git_out("ls-files", "--others", "--exclude-standard", "-z")
+    paths = {p for p in (diffed + untracked).split("\0") if p}
+    return merge_base, sorted(paths)
+
+
+def _name_key(name: str) -> str:
+    return name.replace("-", "_")
+
+
+def _suite_stem(name: str) -> str:
+    """`a-b.test.py`, `a-b.test.sh` and `test_a-b.py` all read as `a_b`."""
+    if name.endswith((".test.py", ".test.sh")):
+        return _name_key(name[:-len(".test.py")])
+    return _name_key(name[len("test_"):-len(".py")])
+
+
+def select_changed_suites(root: Path, changed: list[str],
+                          relpaths: list[str]) -> tuple[list[str], list[str]]:
+    """Pick the suites a changed-file list touches, with one reason line each.
+
+    A changed suite runs itself. Any other changed file runs the suites beside
+    it -- in its folder or a `tests/` folder there -- named after it, alone or
+    followed by a dot (`run-tests.py` -> `run_tests.test.py`, `x.sh` ->
+    `x.case.test.sh`, `tests/test_x.py`); `-` and `_` read alike. A changed file
+    with neither is listed as having no paired test.
+    """
+    collected = set(relpaths)
+    stems_by_dir: dict[str, list[tuple[str, str]]] = {}
+    for rel in relpaths:
+        folder, name = rel.rpartition("/")[::2]
+        stems_by_dir.setdefault(folder, []).append((_suite_stem(name), rel))
+    chosen: list[str] = []
+    lines: list[str] = []
+    for path in changed:
+        folder, name = path.rpartition("/")[::2]
+        if is_suite_name(name):
+            if path in collected:
+                chosen.append(path)
+                lines.append(f"changed: run {path} (changed test)")
+            else:
+                state = "deleted" if not (root / path).exists() else "not collected"
+                lines.append(f"changed: no paired test for {path} ({state})")
+            continue
+        key = _name_key(os.path.splitext(name)[0])
+        beside = (folder, f"{folder}/tests" if folder else "tests")
+        pairs = [rel for d in beside for stem, rel in stems_by_dir.get(d, ())
+                 if stem == key or stem.startswith(key + ".")]
+        for rel in pairs:
+            chosen.append(rel)
+            lines.append(f"changed: run {rel} (same name as {path})")
+        if not pairs:
+            lines.append(f"changed: no paired test for {path}")
+    return list(dict.fromkeys(chosen)), lines
 
 
 # ---------------------------------------------------------------------------
@@ -2437,6 +2535,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--select", action="append", default=[])
     p.add_argument("--exclude", action="append", default=[])
     p.add_argument(
+        "--changed", nargs="?", const=CHANGED_DEFAULT_BASE, default=None, metavar="BASE",
+        help="run only the tests that touch the files changed since the merge-base of BASE "
+             f"(default {CHANGED_DEFAULT_BASE}) and HEAD, uncommitted and untracked files "
+             "included: a changed test, and a test beside a changed file named after it "
+             "(x.py -> x.test.py, x.<case>.test.sh, test_x.py, also in a tests/ folder; "
+             "'-' and '_' alike). Prints one reason line per test and each changed file "
+             "with no paired test. With --select/--exclude only tests matching both run. "
+             "Without git or BASE nothing runs (exit 64); with no test to run it says so "
+             "and exits 0",
+    )
+    p.add_argument(
         "--jobs", type=int, default=DEFAULT_JOBS,
         help="parallel suite count (full repository runs are capped at 4)",
     )
@@ -2460,7 +2569,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="isolated",
         help="Explicit single-profile override (used by Phase 5 narrow_verify commands). "
         "Without this flag the per-suite profile is decided by tools/test-isolation.tsv. "
-        "ci-like is diagnostic-only, requires --select, and is not a local pre-CI gate.",
+        "ci-like is diagnostic-only, requires --select or --changed, and is not a local pre-CI gate.",
     )
     p.add_argument("--report-only", action="store_true")
     p.add_argument(
@@ -2532,12 +2641,13 @@ def execution_policy_errors(args: argparse.Namespace, root: Path) -> list[str]:
         errors.append("--jobs must be positive")
     if args.retries < 0:
         errors.append("--retries must be non-negative")
-    if args.isolation == "ci-like" and not args.select:
+    narrowed = bool(args.select) or args.changed is not None
+    if args.isolation == "ci-like" and not narrowed:
         errors.append(
-            "--isolation=ci-like is diagnostic-only and requires --select; "
+            "--isolation=ci-like is diagnostic-only and requires --select or --changed; "
             "it is not a supported local pre-CI gate"
         )
-    full_repository_run = root == ROOT.resolve() and not args.select
+    full_repository_run = root == ROOT.resolve() and not narrowed
     if full_repository_run:
         if args.retries < 1:
             errors.append("full repository runs require --retries 1 or greater")
@@ -2765,8 +2875,29 @@ def _run_main(argv: list[str]) -> int:
     if args.exclude:
         rel_selected = [suite_relpath(root, s) for s in selected]
         selected = [s for s, r in zip(selected, rel_selected) if not any(glob_match(r, g) for g in args.exclude)]
+    changed_scope: set[str] | None = None
+    if args.changed is not None:
+        try:
+            merge_base, changed = changed_files(root, args.changed)
+        except ChangedFilesError as exc:
+            print(f"run-tests: --changed: {exc}; no test was run", file=sys.stderr)
+            return 64
+        print(f"changed: base {args.changed}, merge-base {merge_base[:9]}, changed files {len(changed)}")
+        picked, reasons = select_changed_suites(root, changed, relpaths)
+        for line in reasons:
+            print(line)
+        sys.stdout.flush()
+        changed_scope = set(picked)
+        selected = [s for s in selected if suite_relpath(root, s) in changed_scope]
+        if len(selected) < len(picked):
+            print(f"changed: --select/--exclude leave {len(selected)} of {len(picked)} tests")
+        if not selected:
+            print("changed: no test to run")
+            if args.report:
+                write_report(args.report, [])
+            return 0
 
-    # Sharding splits what --select/--exclude left. STALE below is still judged
+    # Sharding splits what --select/--exclude/--changed left. STALE below is still judged
     # against the whole corpus, so it needs the pre-split view.
     shard_index = shard_count = 0
     durations: dict[str, float] | None = None
@@ -2821,6 +2952,8 @@ def _run_main(argv: list[str]) -> int:
     for (suite_path, test_id) in baseline:
         if args.select and not any(glob_match(suite_path, g) for g in args.select):
             continue
+        if changed_scope is not None and suite_path not in changed_scope:
+            continue  # --changed narrows like --select
         if args.shard and shard_index != 1:
             continue  # shard 1 alone reports a stale row, so the merged report has it once
         if suite_path not in full_corpus_relpaths:

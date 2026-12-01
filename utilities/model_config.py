@@ -261,6 +261,20 @@ def shipped_path(adapter: str, *, source_root: str | Path | None = None) -> Path
     return root / "adapters" / adapter / "config" / "models.conf"
 
 
+def _pin_is_own(adapter: str, env: Mapping[str, str]) -> bool:
+    """Whether the pinned home is `adapter`'s own: the pin names the home one worker
+    masked, so it holds only when this adapter's home variable is that worker's mask
+    (or inside it). A pin with no worker mark (a person's session, a test) holds as set."""
+    worker = env.get("HEARTING_WORKER_HOME")
+    if not worker:
+        return True
+    names = {"claude": ("CLAUDE_CONFIG_DIR",), "codex": ("CODEX_HOME",)}.get(
+        adapter, ("OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME"))
+    mask = Path(worker).expanduser().resolve()
+    return any(env.get(name) and Path(env[name]).expanduser().resolve().is_relative_to(mask)
+               for name in names)
+
+
 def runtime_home(
     adapter: str,
     explicit: str | Path | None = None,
@@ -273,7 +287,7 @@ def runtime_home(
     # A registered worker may mask its native home after launch. The worker
     # home builder pins the original per-harness config directory here so
     # descendants keep resolving the user's model policy through the mask.
-    if env.get("HEARTING_MODEL_CONFIG_HOME"):
+    if env.get("HEARTING_MODEL_CONFIG_HOME") and _pin_is_own(adapter, env):
         return _absolute(env["HEARTING_MODEL_CONFIG_HOME"], "HEARTING_MODEL_CONFIG_HOME")
     home = _absolute(env.get("HOME") or str(Path.home()), "HOME")
     if adapter == "claude":

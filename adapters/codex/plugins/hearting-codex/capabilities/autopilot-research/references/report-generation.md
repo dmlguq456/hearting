@@ -118,7 +118,7 @@ Always close `06_implementation.md` with `## Next Pipeline` and one copy-paste-r
 
 | Goal | Recommended command | Rationale |
 |---|---|---|
-| build | `/autopilot-code --mode dev "<task>"` | Run the code plan, execution, test, and report loop. |
+| build | `/autopilot-code "<task>"` | Run the code plan, execution, test, and report loop. |
 | seminar | `/autopilot-draft "<task>" --mode presentation` | Generate slide-by-slide Markdown; PowerPoint transfer remains manual. |
 | write | `/autopilot-draft "<task>" --mode paper` | Generate a paper strategy and paste-ready draft. |
 | research | `/autopilot-draft "<task> grant proposal" --mode doc` | Turn hypotheses and experiments into proposal prose, or remain research-only. |

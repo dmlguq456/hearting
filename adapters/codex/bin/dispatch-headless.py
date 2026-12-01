@@ -646,7 +646,6 @@ def invalid_codex_mount_target(args: argparse.Namespace, worktree: Path) -> Path
 # this adapter opens it in its OS sandbox.
 spec_read_marker_required = HARNESS_STATE.spec_read_marker_required
 _spec_grounding_dir = HARNESS_STATE.spec_grounding_dir
-_core_grounding_dir = HARNESS_STATE.core_grounding_dir
 route_bound_worker_writable_dirs = HARNESS_STATE.route_bound_worker_writable_dirs
 nested_opencode_store_writable_dirs = HARNESS_STATE.nested_opencode_store_writable_dirs
 progress_writable_dirs = HARNESS_STATE.progress_writable_dirs
@@ -715,10 +714,6 @@ def ensure_owner_writable_dirs(args: argparse.Namespace) -> None:
         to_create.extend(nested_opencode_store_writable_dirs(args))
     if spec_read_marker_required(args):
         to_create.append(_spec_grounding_dir(args))
-    if getattr(args, "route_id", None) or getattr(
-        args, "nested_headless_network", False
-    ):
-        to_create.append(_core_grounding_dir(args))
     for path in to_create:
         try:
             Path(frame_repository.execution_path(path)).mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -989,16 +984,16 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         for progress_dir in progress_writable_dirs(args):
             cmd += ["--add-dir", str(progress_dir)]
     for writable_dir in nested_owner_writable_dirs(args):
-        # Core read markers and Claude's Bash pre-exec snapshot are the only
-        # home-scoped writes needed by a recursive standard+ Codex owner.
+        # Claude's Bash pre-exec snapshot is the only runtime-home write a
+        # recursive standard+ Codex owner needs; the rest are state roots.
         cmd += ["--add-dir", frame_repository.native_path(writable_dir)]
     if spec_read_marker_required(args):
         # The same read obligation and exact grant as the supervisor builder.
         cmd += ["--add-dir", str(_spec_grounding_dir(args))]
     for writable_dir in route_bound_worker_writable_dirs(args):
-        # SD-72: an ordinary route-bound depth-2 worker also runs the portable
-        # core-read guard hook and must record its own .core-grounding marker,
-        # independent of the owner-only nested_headless_network network grant.
+        # A child-spawning owner appends its parent session's route chain.
+        # Nothing here lies in the release tree, which a later install replaces
+        # while the route still runs.
         cmd += ["--add-dir", frame_repository.native_path(writable_dir)]
     for writable_dir in linked_worktree_git_writable_dirs(args):
         # Commit-expected linked-worktree workers get exact Git metadata dirs;

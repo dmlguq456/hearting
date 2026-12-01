@@ -811,6 +811,17 @@ def _supervised_owner_wait(jobs, attempt_id, metadata, now) -> str:
     return "supervisor-live"
 
 
+def _launch_unpublished(metadata) -> bool:
+    """A registered row whose launcher has recorded no process yet (`launch_claimed` 0/1).
+
+    Only the row's existing launch fields decide: once a process identity or the fence's
+    `launch_started` is recorded, an absent process is a real stall again."""
+    from dispatch_contract import _has_persisted_process_identity
+    return (metadata.get("launch_claimed") in {"0", "1"}
+            and metadata.get("launch_started") != "1"
+            and not _has_persisted_process_identity(metadata))
+
+
 def _execution_confirmed(jobs, aid, status, metadata, *, now=None, decision=None) -> bool:
     """대기(확인된 실행): the existing observers show the attempt running or draining.
 
@@ -977,6 +988,10 @@ def update_attempt_stall_observation(jobs, attempt_id, *, now=None,
             # owner; its unconfirmed wait falls to the quiet windows below.
             if tool_active:
                 observation_state, reason = "unknown", "runtime-tool-active-process-absent"
+            elif _launch_unpublished(metadata):
+                # Registered, but no launcher has recorded a process yet: absence is the
+                # start gap, not a stall. It stays unverified under the existing windows.
+                observation_state, reason = "unknown", execution.reason or "execution-unverifiable"
             else:
                 from codex_dispatch_terminal import terminal_envelope_observed
                 if terminal_envelope_observed(metadata.get("log_file")):
@@ -1201,6 +1216,10 @@ def stall_observer_signature(jobs):
     from dispatch_contract import process_table_scan_scope
     values = []
     rows = _open_attempt_rows(jobs)
+    if not rows:
+        # The obligation runner asks on every pass; the scope walks all of /proc on
+        # entry, so a registry with no open attempt must not reach it.
+        return ()
     with process_table_scan_scope():
         for status, metadata in rows:
             attempt_id = metadata.get("attempt_id", "")
@@ -1217,8 +1236,11 @@ def update_open_attempt_stall_observations(jobs):
     from dispatch_contract import process_table_scan_scope
     jobs = Path(jobs).resolve(strict=True)
     records = []
+    rows = _open_attempt_rows(jobs)
+    if not rows:
+        return records  # as in `stall_observer_signature`: no /proc walk without a row
     with process_table_scan_scope():
-        for status, metadata in _open_attempt_rows(jobs):
+        for status, metadata in rows:
             attempt_id = metadata.get("attempt_id", "")
             observation = update_attempt_stall_observation(
                 jobs, attempt_id, persist=True, row=(status, metadata))

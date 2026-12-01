@@ -194,6 +194,18 @@ class RelationsReuse(Isolated):
             self.assertFalse(steward.read_relations()[0]["released"])
             self.assertEqual(read.call_count, 5)
 
+    def test_runner_duty_update_reuses_steward_relations(self):
+        self.trust()
+        directory = self.marker_dir.parent / "runner-duties"
+        directory.mkdir()
+        settled = directory / "settled-owners.json"
+        settled.write_text("{}")
+        with self.counted() as read:
+            before = steward.read_relations()
+            settled.write_text('{"updated": true}')
+            self.assertEqual(steward.read_relations(), before)
+            self.assertEqual(read.call_count, 1)
+
     def test_reader_that_did_not_opt_in_reads_every_time(self):
         self.assertFalse(handover.trusting_unchanged_ledgers())
         with self.counted() as read:

@@ -51,11 +51,15 @@ python3 tools/generate.py --check
 ./tools/skill-conformance/check.sh
 ```
 
-Run only the tests that touch your change. Test files end in `.test.py` or
-`.test.sh`, or start with `test_`; the runner isolates the home directory and
-configuration for each suite:
+Run only the tests that touch your change. A test sits beside its source as
+`<name>.test.py`, `<name>.test.sh` or `test_<name>.py`; `--changed` runs the ones
+named after the files changed since `origin/main` (or `--changed <ref>`),
+uncommitted files included, prints why each runs, and lists changed files with no
+such test so you can `--select` one by path. The runner isolates the home
+directory and configuration for each suite:
 
 ```sh
+python3 tools/run-tests.py --changed
 python3 tools/run-tests.py --select tools/install/installer_runtime.test.py
 ```
 
@@ -63,7 +67,7 @@ To run one utility or script outside the suites, do not just point HOME at a
 temporary folder: the path variables a worker carries (`AGENT_RUNTIME_DIR`,
 `AGENT_ARTIFACT_ROOT`, `HEARTING_*`, …) still reach the real project. Create an
 empty scratch project directory outside every checkout and run from there:
-`python3 tools/run-tests.py --direct-run python3 -I -B
+`python3 <checkout>/tools/run-tests.py --direct-run python3 -I -B
 <checkout>/utilities/x.py …`, which drops every one of them. The working
 directory still decides the project root even under `--direct-run`, so a run
 started inside a checkout reaches that checkout's real `.agent_reports` and

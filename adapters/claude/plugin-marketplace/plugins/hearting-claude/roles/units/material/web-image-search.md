@@ -5,6 +5,7 @@ role: fast tool worker
 worker_type: support
 floor: near-zero
 read_only: false
+writes: output
 stance: none
 io:
   verdict: [SUCCESS, PARTIAL, FAIL]
