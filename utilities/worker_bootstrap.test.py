@@ -1202,6 +1202,18 @@ class NodeScopeTest(unittest.TestCase):
         other = {**route, "nodes": [{**node, "write_scope": [*write_scope, "reviews/**"]}]}
         self.assertEqual(W._resolved_write_scopes(W.resolve_node_scope(other, "one-shot", env))[0],
                          [*declared, "/primary/cycle/artifacts/reviews/**"])
+        # nor is one without the cycle's plans
+        no_plans = {**route, "nodes": [{**node, "write_scope": ["source-scoped", "spec/**"]}]}
+        self.assertEqual(W._resolved_write_scopes(W.resolve_node_scope(no_plans, "one-shot", env))[0],
+                         ["/primary/cycle/artifacts/spec/**"])
+        # a sealed route (the only kind a real assignment sees) takes the shared resolver's branch
+        sealed_route = {**route, "route_id": "rt-" + "a" * 16, "route_hash": "sha256:" + "a" * 64,
+                        "artifact_root": "/primary"}
+        context = SimpleNamespace(node=node, cycle_record=None, output_dir=Path("/primary/cycle/artifacts"),
+                                  source_worktree=Path("/task/worktree"), inherited_cycle_mismatch=False)
+        with mock.patch("artifact_context.resolve_context", return_value=context):
+            sealed_scope = W.resolve_node_scope(sealed_route, "one-shot", env)
+        self.assertEqual(W._resolved_write_scopes(sealed_scope)[0], ["/primary/cycle/artifacts/**"])
         unbound = W.resolve_node_scope(route, "one-shot", {})
         self.assertIn("do not write durable artifacts", W.node_scope_prompt(unbound))
 
