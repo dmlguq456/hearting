@@ -616,20 +616,6 @@ recorded children and their descendants. Outside a test `bind` records nothing,
 so production lifetimes are unchanged. A new detaching spawn site calls `bind`
 the same way.
 
-### §4.6. Running Repository Code Outside a Suite
-
-A session or worker that changes Hearting already runs under Hearting, so its
-environment names the real registry, artifact root, runtime directory and
-governor root (`AGENT_DISPATCH_JOBS`, `AGENT_ARTIFACT_*`, `AGENT_RUNTIME_DIR`,
-`AGENT_MODEL_GOVERNOR_ROOT`). Repository code follows those before it looks at
-`HOME`, so a changed `HOME` alone is not isolation. A suite runs through
-`python3 tools/run-tests.py --select <file>`, and one started by hand re-enters
-the runner by itself. A utility or function called directly, to reproduce
-something, runs as `python3 <checkout>/tools/run-tests.py --direct-run
-<command...>` started from a scratch project directory: the runner builds the
-environment from nothing, and the project root is still read from the working
-directory.
-
 ## §5. Skill Output Convention — T1/T2/T3
 
 Every autopilot capability and `analyze-project` follows this artifact structure. Existing artifacts keep their legacy flat layout; new invocations use this convention.
