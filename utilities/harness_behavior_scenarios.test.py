@@ -339,5 +339,41 @@ class TidyCompactFlowTest(unittest.TestCase):
             self.assertIn("steward._herdr_prompt = queued_start", source)
 
 
+class TidySteerOracleTest(unittest.TestCase):
+    """``tidy-steer``: a mid-turn text counts as inside the turn only when every request from the
+    one answered with the slow shell call up to it was answered with a tool call."""
+
+    def setUp(self):
+        import harness_behavior_cases_tidy_steer as ts
+        self.ts = ts
+
+    def request(self, last_text, text, shell=None):
+        return {"last_text": last_text, "text": text, "last_kind": "user",
+                "reply": {"text": "" if shell else "answer", "shell": shell}}
+
+    def test_a_text_absorbed_with_the_tool_result_is_mid_turn(self):
+        ts = self.ts
+        requests = [self.request(ts.FIRST, ts.FIRST, shell="sleep"),
+                    self.request(ts.MID, ts.FIRST + ts.MID)]
+        self.assertTrue(ts._mid_turn(requests, ts.FIRST, ts.MID)["mid_turn"])
+
+    def test_a_text_held_until_the_turn_answered_is_not(self):
+        ts = self.ts
+        requests = [self.request(ts.FIRST, ts.FIRST, shell="sleep"),
+                    self.request("DONE", ts.FIRST),
+                    self.request(ts.MID, ts.FIRST + ts.MID)]
+        self.assertFalse(ts._mid_turn(requests, ts.FIRST, ts.MID)["mid_turn"])
+        self.assertIsNone(ts._mid_turn(requests[:2], ts.FIRST, ts.MID)["mid_turn"])
+
+    def test_each_turn_runs_its_slow_shell_once(self):
+        ts = self.ts
+        answer = ts.TidySteerScenario().script(None)
+        first = answer({"last_kind": "user", "last_text": ts.FIRST, "main_index": 0}, [])
+        self.assertIn(ts.FIRST, first.shell)
+        earlier = [{"reply": first.as_dict()}]
+        self.assertIsNone(answer({"last_kind": "user", "last_text": ts.FIRST, "main_index": 1}, earlier).shell)
+        self.assertIsNone(answer({"last_kind": "tool", "last_text": ts.SECOND, "main_index": 1}, earlier).shell)
+
+
 if __name__ == "__main__":
     unittest.main()
