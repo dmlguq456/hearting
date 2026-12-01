@@ -2325,7 +2325,8 @@ def main():
             jobs=Path(a.jobs or _compose_default_jobs())
             access_change=_record_access_change(route,jobs)
             print("\n".join(compose_decision_lines(route, non_git_decision)), file=sys.stderr, flush=True)
-            started=start_work(route,path,jobs,compose_argv=sys.argv[1:] if a.ephemeral else None)
+            started=(start_work(route,path,jobs,compose_argv=sys.argv[1:]) if a.ephemeral
+                     else start_work(route,path,jobs))
             if access_change is not None:
                 started={**started,"access_change":access_change}
             if worktree is not None and worktree.get("cwd"):
