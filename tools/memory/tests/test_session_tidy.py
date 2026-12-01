@@ -5187,6 +5187,26 @@ class ClearHelperTest(TidyCase):
         self.assertEqual(self.run_helper(seat, req, verdict={"cleared": "skipped", "reason": "draft"}), "skipped")
         self.assertNotIn("detail", st.read_json(self.state / "clear" / f"{seat.key}.json"))
 
+    def test_a_seat_outside_the_shell_says_so_when_its_screen_was_not_read(self):
+        # 11-30 (감독 [74], Q3 of the 11-20 report §5): a manual tidy at a native seat outside the
+        # Hearting shell could not read its screen, so /compact was not typed; the line says where.
+        # The same answer at a shell pane keeps its line as it was.
+        import session_tidy_native as native
+        verdict = {"cleared": "skipped", "reason": "screen-unknown", "detail": "not-quiet"}
+        seat, req = self.booked()
+        self.assertEqual(self.run_helper(seat, req, verdict=verdict), "skipped")
+        self.assertIn("(화면을 읽지 못했습니다)", self.notices(seat)[-1])
+        self.assertNotIn("셸 밖", self.notices(seat)[-1])
+        seat, req = self.booked()
+        with self.iso.patched_environ(self.extra):
+            req["seat"] = {**req["seat"], "kind": "native", "native": {"job": "private-fixture"}}
+            clear._write_reservation(req)
+        with mock.patch.object(native, "wait_idle", return_value="idle"):
+            self.assertEqual(self.run_helper(seat, req, verdict=verdict), "skipped")
+        self.assertEqual(self.notices(seat)[-1],
+                         "[정리] /compact를 자동으로 입력하지 않았습니다(하팅 셸 밖 자리라 화면을 읽지 못했습니다). "
+                         "필요하면 /compact 하세요. 카드는 저장돼 있어 압축 뒤 이 세션의 다음 차례에 실립니다.")
+
     def test_an_unverified_compact_is_not_resent_and_becomes_cleared_when_the_compaction_shows_up(self):
         seat, req = self.booked()
 

@@ -113,8 +113,12 @@ or transport ACK is never compaction evidence. Interrupted observation resumes
 from the same booking without typing either request again.
 
 After successful card persistence and compaction, show only one short localized
-line, such as "쉬는 동안 정리: 카드 저장, 대화 압축". Do not send a status or
-continue prompt, restart work, or show skipped/cancelled attempts. Keep operation
+line, such as "쉬는 동안 정리: 카드 저장, 대화 압축". A booking that ends skipped
+or unconfirmed leaves one such line with its plain reason, such as "쉬는 동안
+정리: 건너뜀(질문·확인 창이 열려 있었습니다)", except for what the person did or
+what made it unnecessary (new input, writing in the input box, a rewritten card, a
+newer booking, an earlier compaction, the switch turned off); a cancel stays
+silent. Do not send a status or continue prompt or restart work. Keep operation
 IDs, byte coverage and long conditions in internal evidence, out of this notice.
 Claude installation manages `idleCompaction:false` independently of normal
 auto-compaction and restores its prior value on uninstall.
@@ -143,8 +147,8 @@ activity frontier and card generation. A late helper never replaces a newer
 manual card or writes after cancellation or new activity. Repeated callbacks
 reuse that same queue and accepted card. Memory application can finish after
 card persistence and does not hold up compaction when it fails. Idle work does not publish its
-internal operation/coverage/undo text as a second user notification. Only the
-saved-card plus native-compaction result emits the short human notice, through
+internal operation/coverage/undo text as a second user notification. Only that
+one result line (saved card plus native compaction, or why it ended without one) emits the short human notice, through
 the existing adapter output and notice receipt handling, with no model turn.
 
 Manual and idle tidy end the same way: one native `/compact` in the same session,
@@ -164,7 +168,8 @@ not evidence. The PostCompact of a booked compaction writes no card and queues
 no second memory tidy. A panel host that gives no answer to the screen request
 (`shell-no-answer`, as while it is replaced) is asked again for about a minute (12 looks, 5 seconds
 apart) before the booking ends with that reason; a host that is gone for good answers the same, so the
-two are not told apart, and this also covers the `/compact` step of a rest-time booking. After a confirmed compaction a manual booking asks
+two are not told apart, and this also covers the `/compact` step of a rest-time booking. When an exact-native seat
+outside the Hearting shell cannot read its screen, the result line says the seat is outside the shell. After a confirmed compaction a manual booking asks
 `utilities/peer-steward.py continue` for the same session inside a window as long as
 the compaction wait (900 seconds from the confirmation). Every ask passes the same checks
 again and sends at most once; nothing already handed to the receiver is asked twice. A

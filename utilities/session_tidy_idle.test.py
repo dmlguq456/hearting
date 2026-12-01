@@ -325,6 +325,37 @@ class IdleObserverTests(unittest.TestCase):
                 else:
                     self.assertEqual((held["nonce"], held["status"]), (first["nonce"], "skipped"))
 
+    def test_an_idle_booking_that_ends_skipped_leaves_one_plain_line_unless_the_person_caused_it(self):
+        # 11-30 (감독 [74], Q4 of the 11-20 report §5): a skipped automatic tidy leaves one line on
+        # the idle line's human-only path; writing in the input box (a quiet reason) leaves none.
+        cases = (("draft", ""),
+                 ("draft-unknown", "쉬는 동안 정리: 건너뜀(입력창이 비어 있는지 알 수 없었습니다)"),
+                 ("not-idle-working", "쉬는 동안 정리: 건너뜀(화면이 쉬는 중이 아니었습니다)"),
+                 ("route-active", "쉬는 동안 정리: 건너뜀(열린 route가 있었습니다)"))
+        for reason, line in cases:
+            clock = [1000.0]
+            with self.subTest(reason=reason), self.iso.patched_environ(self.extra), \
+                 mock.patch.object(clear, "_ensure_helper", return_value=(True, "")), \
+                 mock.patch.object(st, "now_epoch", side_effect=lambda: clock[0]):
+                shutil.rmtree(self.iso.xdg_state / "hearting" / "session-tidy", ignore_errors=True)
+                if reason == "route-active":     # found by the due-time check, before any look
+                    st.run_hook("claude", "prompt", "sid-A", cwd=str(self.cwd), prompt_text="start work")
+                    self.observe_claude(tokens=600000, now=clock[0])
+                    seat = st.resolve_seat("claude", str(self.cwd), sid="sid-A")
+                    first = clear.read_reservation(seat.key)
+                    clock[0] = first["idle"]["due_at"] + 1
+                    with mock.patch.object(clear, "_idle_route_reason", return_value=reason), \
+                         mock.patch.object(clear, "_run_idle_card_request", side_effect=AssertionError):
+                        self.assertEqual(clear._idle_due_and_request(seat.key, first["nonce"], lambda _s: None),
+                                         "skipped")
+                else:
+                    seat, _first = self.skip_at_due_for(clock, reason)
+                items = (st.read_json(st._notices_path(seat)) or {}).get("items", [])
+                self.assertEqual([item["text"] for item in items], [line] if line else [])
+                human = []
+                st.emit_idle_notice(seat, "claude", "sid-A", human.append)
+                self.assertEqual(human, [line] if line else [])      # shown to the person, not the model
+
     def test_cancel_ends_an_idle_booking_and_a_turn_that_is_not_the_person_does_not_book_again(self):
         clock = [1000.0]
         with self.iso.patched_environ(self.extra), \
@@ -841,7 +872,9 @@ class IdleObserverTests(unittest.TestCase):
         steward.assert_not_called()
         self.assertNotIn("idle_request", held)                    # no request was ever claimed
         self.assertEqual((held["status"], held["reason"]), ("skipped", "form-open"))
-        self.assertEqual(text, "")  # skipped work has no user notice
+        # 11-30 (Q4): one plain line on the idle line's own human-only path.
+        self.assertEqual(text, "쉬는 동안 정리: 건너뜀(질문·확인 창이 열려 있었습니다)")
+        self.assertTrue(all(item["id"].startswith("idle:") for item in notices["items"]))
 
     def test_a_screen_that_was_never_read_keeps_what_the_look_was_waiting_for(self):
         # 11-18: every look of a native session answered queued/screen-unknown, and the booking
@@ -870,9 +903,24 @@ class IdleObserverTests(unittest.TestCase):
 
     @mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "Korean"})   # Korean notice words
     def test_an_idle_result_line_tells_sent_from_not_sent(self):
-        for state in ("sending", "sent", "unverified", "accepted"):
-            self.assertEqual(clear._idle_notice_text({"origin": "idle", "idle_request": {"state": state}},
-                                                    "arrival-not-observed"), "")
+        # 11-30 (Q4): unconfirmed and failed say so; a skip names its plain reason; a cancel and
+        # the quiet reasons (the person's input or writing, a new card, an earlier compaction) say
+        # nothing. A native seat outside the Hearting shell is named when its screen was not read.
+        req = {"origin": "idle", "seat": {"kind": "pane"}}
+        for outcome in ("unverified", "failed"):
+            self.assertEqual(clear._idle_notice_text(req, outcome, "arrival-not-observed"),
+                             "쉬는 동안 정리: 압축을 확인하지 못함")
+        for reason in ("new-input", "draft", "card-changed", "superseded", "off", "compacted", "below-threshold"):
+            self.assertEqual(clear._idle_notice_text(req, "skipped", reason), "", reason)
+        self.assertEqual(clear._idle_notice_text(req, "cancelled", "explicit-cancelled"), "")
+        for reason, why in (("expired", "보낼 수 있는 때가 예약 시간 안에 오지 않았습니다"),
+                            ("route-active", "열린 route가 있었습니다"),
+                            ("not-idle-working", "화면이 쉬는 중이 아니었습니다"),
+                            ("shell-no-answer", "하팅 셸이 화면 요청에 답하지 않았습니다"),
+                            ("screen-unknown", "화면을 읽지 못했습니다")):
+            self.assertEqual(clear._idle_notice_text(req, "skipped", reason), f"쉬는 동안 정리: 건너뜀({why})")
+        self.assertEqual(clear._idle_notice_text({"seat": {"kind": "native"}}, "skipped", "screen-unknown"),
+                         "쉬는 동안 정리: 건너뜀(하팅 셸 밖 자리라 화면을 읽지 못했습니다)")
 
     def test_threshold_unknown_and_worker_signals_fail_closed(self):
         with self.iso.patched_environ(self.extra), mock.patch.object(clear, "herdr_command", return_value="fake"), \
@@ -1772,7 +1820,11 @@ class UnifiedIdleTests(unittest.TestCase):
                 return {"cleared":"true"}  # A transport ACK is not a compaction boundary.
             sent = mock.Mock(side_effect=command)
             self.assertEqual(clear.run_helper(seat.key, req["nonce"], wait=lambda *_:"idle", steward=sent), "unverified")
-            self.assertIsNone(st.read_json(st._notices_path(seat)))
+            # 11-30 (Q4): the unconfirmed end says so in one line, on the idle line's human-only path.
+            items = (st.read_json(st._notices_path(seat)) or {}).get("items", [])
+            self.assertEqual([item["text"] for item in items], ["쉬는 동안 정리: 압축을 확인하지 못함"])
+            self.assertTrue(items[0]["id"].startswith("idle:"))
+            self.assertEqual(st.waiting_notice_display(seat, "claude", "private-uncertain")[0], "")
             self.assertTrue(st.card_text_path(seat).is_file())
             self.assertEqual(clear.observe_idle_event("claude", "private-uncertain", str(self.cwd), event_id="again",
                                                       tokens=350000, now=clock[0]+1), "booking=skipped reason=not-rearmed")
