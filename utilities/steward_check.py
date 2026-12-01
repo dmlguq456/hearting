@@ -442,9 +442,11 @@ def _is_user_decision(row: dict, headline: str) -> bool:
     return bool(tags & _USER_DECISION_TAGS) or any(word in text for word in _USER_DECISION_WORDS)
 
 
-def _open_work(harness: str, session_id: str) -> tuple[list[str], list[str]]:
+def _open_work(harness: str, session_id: str, launchers=()) -> tuple[list[str], list[str]]:
     """``(open work, awaiting the user)`` headlines for the holder's repository from the
-    existing Fleet work source (``fleet.session_work.observe``); ([], []) when unknown."""
+    existing Fleet work source (``fleet.session_work.observe``); ([], []) when unknown.
+    ``launchers`` are the holder's own targets: a route one of them launched is the
+    holder's hand-off too (steward → target → route)."""
     cwd = _holder_cwd(harness, session_id)
     if not cwd:
         return [], []
@@ -471,12 +473,13 @@ def _open_work(harness: str, session_id: str) -> tuple[list[str], list[str]]:
         open_rows.append((row, headline))
     # Work handed to a route whose worker runs now is the route's, not this session's to do:
     # it comes back as the route's own completion. A finished route's unreceived result and
-    # a record with no running route, or one that also names another session's or a finished
-    # route, stay open work.
+    # a record with no running route, or one that also names a finished route or a route
+    # neither this session nor one of its targets launched, stay open work.
+    parents = {session_id, *launchers} - {None, ""}
     try:
         from fleet.session_work import delegated
         handed = {id(row) for row in delegated(
-            [row for row, _ in open_rows], lambda ids: _running_routes(ids, session_id))}
+            [row for row, _ in open_rows], lambda ids: _running_routes(ids, parents))}
     except Exception:  # noqa: BLE001
         handed = set()
     work, decisions = [], []
@@ -488,13 +491,13 @@ def _open_work(harness: str, session_id: str) -> tuple[list[str], list[str]]:
     return work, decisions
 
 
-def _running_routes(route_ids, session_id) -> set:
-    """Which of these route ids this session launched and still have a live worker, from the
-    existing dispatch observer."""
+def _running_routes(route_ids, session_ids) -> set:
+    """Which of these route ids one of ``session_ids`` launched and still have a live worker,
+    from the existing dispatch observer."""
     import dispatch_supervision
     import session_notice
     return dispatch_supervision.running_route_ids(
-        session_notice._registry(None), route_ids, session_id or "")
+        session_notice._registry(None), route_ids, set(session_ids))
 
 
 def _pending_count(module, harness: str, session_id) -> int:
@@ -679,7 +682,8 @@ def _observe_role(harness: str, session_id: str) -> dict:
         if view is not None and _waiting(target) and target.get("session_id"):
             target["open_routes"] = count(view, target["session_id"])
     pending = _pending_count(module, harness, session_id)
-    work, decisions = _open_work(harness, session_id)
+    work, decisions = _open_work(harness, session_id, [
+        t["session_id"] for t in targets if t.get("session_id") and not t.get("unresolved")])
     lab = _observe_lab(cwds)
     return {"targets": targets, "pending_messages": pending,
             "open_work": work, "user_decisions": decisions, "lab": lab,

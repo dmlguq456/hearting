@@ -1152,8 +1152,9 @@ def open_route_count(view, session_id):
 def running_route_ids(jobs, candidates, session_id=None):
     """Which of the ``candidates`` route ids have a worker that works or waits on its own work now.
 
-    With ``session_id``, only routes that session launched count (an attempt whose
-    ``parent_sid`` is that session): another session's running route is not its hand-off.
+    With ``session_id`` (one id or a collection of them), only routes those sessions launched
+    count (an attempt whose ``parent_sid`` is one of them): another session's running route is
+    not their hand-off.
 
     Read-only, from the same observer the stall notice uses: an open attempt of the route
     whose observation reads ``active``, or ``waiting`` on something other than a person
@@ -1163,6 +1164,8 @@ def running_route_ids(jobs, candidates, session_id=None):
     wanted = {str(item) for item in candidates or ()}
     if not wanted:
         return set()
+    parents = (None if session_id is None else
+               {session_id} if isinstance(session_id, str) else set(session_id))
     from dispatch_contract import process_table_scan_scope
     running = set()
     try:
@@ -1172,7 +1175,7 @@ def running_route_ids(jobs, candidates, session_id=None):
                 route = metadata.get("owner_route_id") or metadata.get("route_id")
                 if route not in wanted or route in running:
                     continue
-                if session_id is not None and metadata.get("parent_sid") != session_id:
+                if parents is not None and metadata.get("parent_sid") not in parents:
                     continue
                 observation = update_attempt_stall_observation(
                     jobs, metadata.get("attempt_id", ""), persist=False, row=(status, metadata))
