@@ -1662,6 +1662,17 @@ class RegistryLineageTest(unittest.TestCase):
         self.assertEqual(CACHE.resolve_lineage(self.jobs, first, third), (2, "a" * 64))
         self.assertEqual(CACHE.resolve_lineage(self.jobs, second, third), (4, "b" * 64))
 
+    def test_retired_generation_cannot_prove_a_prefix(self):
+        first, second, third, fourth = [self._key(ino=i) for i in range(1, 5)]
+        CACHE.record_lineage(self.jobs, first, second, 4, "a" * 64)
+        CACHE.record_lineage(self.jobs, second, third, 2, "b" * 64)
+        # A reader can observe the replacement before its change fact is written.
+        self.assertIsNone(CACHE.resolve_lineage(self.jobs, first, second))
+        CACHE.record_lineage(self.jobs, third, second, 4, "c" * 64)
+        self.assertIsNone(CACHE.resolve_lineage(self.jobs, first, second))
+        CACHE.record_lineage(self.jobs, second, fourth, 4, "d" * 64)
+        self.assertIsNone(CACHE.resolve_lineage(self.jobs, first, fourth))
+
     def test_scoped_read_uses_proven_suffix_and_falls_back_on_missing_evidence(self):
         import dispatch_contract_registry as writer
         rows = [f"t\tdone\t/r\t/w\trow-{n}\tattempt_id=att-{n}" for n in range(300)]
@@ -1732,16 +1743,13 @@ class RegistryLineageTest(unittest.TestCase):
                         replace_once()
                         return result
 
-                    def read_full(*args):
-                        if mode == "racing":
-                            replace_once()
-                        return stable_read(*args)
-
                     read_before = CACHE.metrics_snapshot()["bytes_read"]
                     with mock.patch.object(CACHE, "_settled_read", return_value=mode != "unsettled"), \
                          mock.patch.object(CACHE.os, "pread", side_effect=race if mode == "racing" else real_pread), \
-                         mock.patch.object(CACHE, "_stable_read", side_effect=read_full) as full:
+                         mock.patch.object(CACHE, "_stable_read", wraps=stable_read) as full:
                         current = CACHE.registry_view(jobs, append_only=mode != "ordinary-reader")
+                    if mode == "racing":
+                        self.assertTrue(raced, "the range read must trigger the racing replacement")
                     expected = racer_rows if mode == "racing" else after
                     last = "open" if mode == "racing" else "running"
                     self.assertEqual(current.lines, tuple(expected))

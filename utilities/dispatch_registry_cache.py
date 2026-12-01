@@ -175,7 +175,11 @@ def resolve_lineage(jobs, from_key, to_key) -> tuple[int, str] | None:
             return None
         successors = {}
         for entry in data["entries"]:
-            successors.setdefault(_key_tuple(entry["p"]), []).append(entry)
+            parent = _key_tuple(entry["p"])
+            successors.setdefault(parent, []).append(entry)
+            # A retired key observed again makes the recorded generations ambiguous.
+            if parent == target or _key_tuple(entry["c"]) in successors:
+                return None
         best = None
         stack = [(start, [])]
         seen = set()
