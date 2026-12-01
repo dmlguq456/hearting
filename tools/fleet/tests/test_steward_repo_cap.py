@@ -215,6 +215,91 @@ class RepoSupervisionTest(_RepoFixture, unittest.TestCase):
         self.assertEqual(second[self.key]["counted"], 3)
 
 
+def _entry(sid, source, ts, *, harness="claude", name=None):
+    entry = {"harness": harness, "session_id": sid, "name": name or sid, "kind": source,
+             "source": source, "ts": ts}
+    return dict(entry, start_ts=ts) if source == "start" else entry
+
+
+class LaunchedOrWatchedElsewhereTest(_RepoFixture, unittest.TestCase):
+    """A steward's own start/watch shows its exact session in a plain folder or another
+    repository (user 12-01); same-repository placement and the count stay as they were."""
+
+    def setUp(self):
+        super().setUp()
+        self.plain = Path(self.temp.name).resolve() / "plain"
+        self.plain.mkdir()
+        self.assertIsNone(steward._repository_key(str(self.plain)))  # not inside any checkout
+        for name, value in (("read_relations", []), ("_registry_sessions", []),
+                            ("_native_role_sessions", [])):
+            patcher = mock.patch.object(steward, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def enrich(self, rows, entries):
+        markers = {("claude", holder): {"harness": "claude", "session_id": holder,
+                                        "targets": {e["session_id"] or e["name"]: e for e in targets}}
+                   for holder, targets in entries.items()}
+        steward.enrich(rows, markers=markers, record_supervision=False)
+        return markers
+
+    def shown(self, row):
+        return ([t["session_id"] for t in row.steward_targets or ()],
+                [p["session_id"] for p in row.steward_parents or ()])
+
+    def test_a_session_started_in_a_plain_folder_shows_under_its_steward(self):
+        boss, child = self.row("boss", self.primary), self.row("child", self.plain, "codex")
+        markers = self.enrich([boss, child], {"boss": [_entry("child", "start", "1", harness="codex")]})
+        self.assertTrue(boss.steward)
+        self.assertEqual((self.shown(boss), self.shown(child)), ((["child"], []), ([], ["boss"])))
+        self.assertEqual([t["session_id"] for t in steward.role_targets(
+            "claude", "boss", markers=markers, sessions=[boss, child], _relations=[])], ["child"])
+
+    def test_a_session_watched_in_another_repository_shows_under_its_steward(self):
+        boss, child = self.row("boss", self.primary), self.row("child", self.other)
+        self.enrich([boss, child], {"boss": [_entry("child", "watch", "1")]})
+        self.assertTrue(boss.steward)
+        self.assertEqual((self.shown(boss), self.shown(child)), ((["child"], []), ([], ["boss"])))
+
+    def test_same_repository_steward_and_target_keep_their_places(self):
+        # `near` started `t` and `s` in its repository; a newer watch of `t` from another
+        # repository does not take `t`, and `s` watching a plain folder stays a target.
+        near, far = self.row("near", self.primary), self.row("far", self.other)
+        t, s, f = self.row("t", self.linked), self.row("s", self.primary), self.row("f", self.plain)
+        self.enrich([near, far, t, s, f], {
+            "near": [_entry("t", "start", "1"), _entry("s", "start", "1")],
+            "far": [_entry("t", "watch", "9")], "s": [_entry("f", "watch", "9")]})
+        self.assertEqual(self.shown(near), (["t", "s"], []))
+        self.assertEqual((self.shown(t), self.shown(s)), (([], ["near"]), ([], ["near"])))
+        self.assertFalse(far.steward or s.steward)
+        self.assertEqual(self.shown(f), ([], []))
+
+    def test_a_session_elsewhere_the_steward_never_started_or_watched_is_no_relation(self):
+        # A name-only entry never joins across repositories, and an explicit claim is no start/watch.
+        boss = self.row("boss", self.primary)
+        named = SimpleNamespace(harness="claude", session_id="u1", cwd=str(self.other),
+                                runtime_name="worker")
+        claimed, idle = self.row("u2", self.plain), self.row("u3", self.other)
+        self.enrich([boss, named, claimed, idle], {"boss": [
+            _entry(None, "start", "1", name="worker"), _entry("u2", "explicit", "1")]})
+        self.assertFalse(boss.steward)
+        self.assertEqual([self.shown(r) for r in (boss, named, claimed, idle)], [([], [])] * 4)
+
+    def test_the_count_reads_same_repository_targets_only(self):
+        # The relations the two scenes above now show elsewhere neither add a holder nor
+        # turn a grant into a role: the same census as before the display change.
+        boss, other_boss = self.row("boss", self.primary), self.row("boss2", self.primary)
+        rows = [boss, other_boss, self.row("w", self.other), self.row("p", self.plain)]
+        watch, start = _entry("w", "watch", "1"), _entry("p", "start", "1")
+        markers = self.enrich(rows, {"boss": [watch], "boss2": [start]})
+        markers[("claude", "boss2")]["repository"] = self.key  # a non-git target is admitted here
+        result = self.census(rows, [_relation("boss", targets=[watch]),
+                                    _relation("boss2", targets=[start])], markers=markers)
+        self.assertEqual([(h["session_id"], h["basis"]) for h in result["holders"]],
+                         [("boss2", "grant")])
+        self.assertEqual(result["counted"], 1)
+
+
 class SessionLivenessTest(_RepoFixture, unittest.TestCase):
     def test_herdr_row_means_live(self):
         agents = [{"agent": "claude", "agent_session": {"value": "s1"}}]

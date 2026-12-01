@@ -2276,9 +2276,10 @@ def _peer_session_views(session_rows, session_index, now, snapshot):
     return views
 
 
-def _steward_targets(session_rows, session_index, tag_by_sid):
+def _steward_targets(session_rows, session_index, tag_by_sid, any_repo=False):
     """``{steward tag: [watched tags]}``: the registered steward relations between two live sessions of
-    one repository, the one reading of "who supervises whom" (the steward columns and the panel's PEERS line)."""
+    one repository, the one reading of "who supervises whom" (the steward columns and the panel's PEERS line).
+    ``any_repo`` (the PEERS lines) keeps the role collector's launched/watched session of another repository."""
     harness_of = {row["tag"]: row["harness"] for row in session_rows}
     repo_of = {row["tag"]: row["repo"] for row in session_rows}
     steward_targets = {}
@@ -2290,7 +2291,7 @@ def _steward_targets(session_rows, session_index, tag_by_sid):
             sid = _text(_get(target, "session_id"))
             other = tag_by_sid.get(sid)
             if (other and other in harness_of and other != tag
-                    and repo_of.get(other) == row["repo"] and other not in targets):
+                    and (any_repo or repo_of.get(other) == row["repo"]) and other not in targets):
                 targets.append(other)
         if targets:
             steward_targets[tag] = targets
@@ -2328,7 +2329,7 @@ def session_peers(snapshot, now=None, records=None):
     tag_by_sid = {known: tag for tag, info in index.items() for known in info["ids"]}
     joined = _get(_get(snapshot, "observations", default={}) or {}, "replay_sources", default={}) or {}
     tag_by_sid.update(_get(joined, "historical_tags", default={}) or {})
-    targets = _steward_targets(rows, index, tag_by_sid)
+    targets = _steward_targets(rows, index, tag_by_sid, any_repo=True)
     harness_of = {row["tag"]: row["harness"] for row in rows}
     supervisors = {}
     for steward, watched in targets.items():
@@ -2534,7 +2535,7 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
                     ordered_lanes.append([upper, lower])
     return nodes, {"links": unique, "cross": [cross] if cross else [],
                    "side_lanes": ordered_lanes, "steward_columns": steward_columns,
-                   "supervision": steward_targets}
+                   "supervision": _steward_targets(session_rows, session_index, tag_by_sid, any_repo=True)}
 
 
 # -- hosts / compute / usage / memory / system / events ------------------------------------

@@ -6,7 +6,8 @@ the shell panel's grammar.
   * `PEERS  [c7] ⚑ ─ [d4] [3b]` stands under the page title, before MODEL, the same order from every window; a window with no
     relation has no line; short of cells the last numbers go as `+N`; a number that is not this window's opens that page.
   * A route staged into one stage reads `code(team·standard) · 1/1: execute`, as the panel does.
-  * The supervision relation is the one the steward columns read (same repository, registered), and the panel's cache map.
+  * The supervision relation is the registered one the steward columns read (same repository), plus (12-01) a session of
+    another repository the steward watched or started, which joins the PEERS lines and the panel's cache map, not a column.
   * `+N`: the numbers a group lost are counted inside that group; a group whose head does not fit goes whole, and no count is put
     on the groups left. The older PEERS row (the sessions a message links, and the `PEERS tab ›` link) stays under MESSAGES: whole
     in a window with no supervision, and in a window with one it leaves off the numbers the top line names.
@@ -210,7 +211,7 @@ class PeersLine(unittest.TestCase):
         self.vm = model(tree())
 
     def test_the_three_windows_read_the_same_order_under_the_title_before_model(self):
-        for tag, want in (("c7", r"\[c7\] ⚑ ─ \[d4\] \[3b\]"), ("d4", r"\[c7\] ⚑ ─ \[d4\]"),
+        for tag, want in (("c7", r"\[c7\] ⚑ ─ \[d4\] \[3b\] \[zz\]"), ("d4", r"\[c7\] ⚑ ─ \[d4\]"),
                           ("3b", r"\[c7\] ⚑ ─ \[3b\] · \[3b\] ⚑ ─ \[a1\]"), ("a1", r"\[3b\] ⚑ ─ \[a1\]")):
             lines = page(self.vm, tag)
             top = next(i for i, line in enumerate(lines) if line.startswith("── [" + tag + "]"))
@@ -225,11 +226,12 @@ class PeersLine(unittest.TestCase):
         top = next(i for i, line in enumerate(lines) if line.startswith("── [e9]"))
         self.assertTrue(lines[top + 1].lstrip().startswith("MODEL"))
 
-    def test_only_the_same_repository_counts_as_supervision(self):
-        self.assertEqual({k: list(v) for k, v in self.vm.peer_edges["supervision"].items()}, {"c7": ["d4", "3b"], "3b": ["a1"]})   # zz is another repository's
-        zz = page(self.vm, "zz")
-        self.assertFalse(any(" ⚑ ─ " in line for line in zz))
-        self.assertNotIn("[zz]", peers_line(page(self.vm, "c7")))
+    def test_a_watched_session_of_another_repository_joins_the_peers_line_not_the_column(self):
+        self.assertEqual({k: list(v) for k, v in self.vm.peer_edges["supervision"].items()},
+                         {"c7": ["d4", "3b", "zz"], "3b": ["a1"]})   # zz is another repository's, watched by c7
+        self.assertFalse(any("zz" in column for column in self.vm.peer_edges["steward_columns"]))
+        self.assertIn("[c7] ⚑ ─ [zz]", peers_line(page(self.vm, "zz")))
+        self.assertIn("[zz]", peers_line(page(self.vm, "c7")))
 
     def test_it_carries_the_harness_colors_the_own_number_bold_the_flag_pink_and_no_state(self):
         grid = draw(self.vm, NavState(scope="session:3b"), 120, 45, beat=1)
@@ -368,11 +370,13 @@ class RouteNowFeed(unittest.TestCase):
 class SupervisionFeed(unittest.TestCase):
     def test_the_panels_map_names_each_window_its_supervisors_and_the_ones_it_supervises(self):
         got = live.session_peers({"sessions": tree(), "resources": [], "observations": {}}, NOW)
-        self.assertEqual(got["claude\0sid-c7"], {"tag": "c7", "supervisors": [], "targets": [["d4", "claude"], ["3b", "codex"]]})
+        self.assertEqual(got["claude\0sid-c7"], {"tag": "c7", "supervisors": [],
+                                                 "targets": [["d4", "claude"], ["3b", "codex"], ["zz", "claude"]]})
         self.assertEqual(got["claude\0sid-d4"], {"tag": "d4", "supervisors": [["c7", "claude"]], "targets": []})
         self.assertEqual(got["codex\0sid-3b"], {"tag": "3b", "supervisors": [["c7", "claude"]], "targets": [["a1", "claude"]]})
         self.assertNotIn("claude\0sid-e9", got)                         # no relation: no entry
-        self.assertNotIn("claude\0sid-zz", got)                         # another repository: not supervision
+        # Another repository's session c7 watched (the collector's 12-01 rule) is c7's on the panel too.
+        self.assertEqual(got["claude\0sid-zz"], {"tag": "zz", "supervisors": [["c7", "claude"]], "targets": []})
 
     def test_the_session_records_a_pass_worked_out_are_used_again_not_worked_out_twice(self):
         snapshot = {"sessions": tree(), "resources": [], "observations": {}}

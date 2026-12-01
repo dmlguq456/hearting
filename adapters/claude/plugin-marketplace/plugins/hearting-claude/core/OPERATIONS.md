@@ -3039,7 +3039,8 @@ uses the non-live predecessor's place. `repo_supervision` owns this count for bo
 Fleet and the shell. A limited grant shows each holder's liveness, reason, role
 marker activity, and `steward off` in that holder's session or the
 next normal check for proven-ended holders. Watch/start work still proceeds.
-Repository identity uses the git common directory; foreign targets remain communication.
+Repository identity uses the git common directory; a foreign target is neither counted nor
+limited, even where Fleet shows it.
 
 Natural session exit preserves the marker and role generation for resume. Claude's
 SessionEnd and OpenCode's session.deleted write a short end receipt into that existing
@@ -3660,16 +3661,20 @@ Claude hook records as `kind=watch`. The explicit `steward on` entry
 (`source=explicit`, `kind=explicit`, target `unknown` / `-`) displays the calling
 session's role flag even without a target; it is not a supervision relation or
 workflow-health or execution-authority evidence. Fleet and herdr share
-`steward.role_flag` for this flag decision. Target-specific role evidence still
-requires targets confirmed in the same repository. The shared
+`steward.role_flag` for this flag decision. Target-specific role evidence
+requires targets confirmed in the same repository, or an exact session that a holder
+in a known repository launched (`start`) or watched (`watch`) in another or an unknown
+repository. The shared
 `steward.role_targets` lookup compares
 Git common directories (so linked worktrees count as the same repository) from
 existing session metadata.
 When an evidenced holder is absent from the snapshot, read its exact native
 directory metadata before deciding its repository; targets retain their own
 repository evidence. A current snapshot row takes precedence over history.
-Unknown or foreign repository targets grant no role, connector or pink tag;
-cross-repository messages remain communication (`✉`).
+Other unknown or foreign repository targets grant no role or pink tag, a shown
+foreign target draws no connector, and cross-repository messages remain communication
+(`✉`). A foreign launch or watch fills only what the same-repository decision left
+empty, and the per-repository count reads same-repository targets only.
 Wrapped sessions also mirror their existing shell projection through Herdr's
 `hearting:pane` display metadata, guarded by the current native agent label.
 The Agent sidebar keeps the session identity prefix and adds `Q<count>/◑A<count>`
@@ -3686,7 +3691,7 @@ birth-bound native attachment and pane-owner check runs immediately before each
 report; a missing or changed binding leaves the previous display to expire.
 No new role probe or execution authority follows from this projection. Fleet
 reads one steward per target: the newest same-repository start/watch/explicit
-evidence wins, with a stable identity tie-break. A session's watch of the
+evidence wins (else the newest exact foreign start/watch), with a stable identity tie-break. A session's watch of the
 same-repository steward that started it is reply-wait communication, not
 steward-role evidence. The common lookup excludes that reverse watch after
 resolving the start's exact/name/alias identities; the watch record and its actual
