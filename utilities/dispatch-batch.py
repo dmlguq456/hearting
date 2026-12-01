@@ -1568,7 +1568,7 @@ def gap_continuation_fields(jobs: Path, legs: list[dict], results: list[dict]) -
 
 
 def partial_gap_lineage(jobs: Path, partial: dict, *, lines: list[str] | None = None,
-                        observe: bool = True) -> dict:
+                        observe: bool = True, widened: bool = True) -> dict:
     """Follow one gap's sealed successors past attempts that ended without a result.
 
     A launched original that died (`route_authority.batch_gap_death` "harness") is
@@ -1576,7 +1576,8 @@ def partial_gap_lineage(jobs: Path, partial: dict, *, lines: list[str] | None = 
     parent took down keeps its harness at step 1. Each sealed successor that again
     ends without a result adds its harness to the exclusions and moves the chain on.
     A successor that is registered, live, has a result, or has no row yet ends the walk
-    (`end` names which: "", "live", "unverifiable" or "result").
+    (`end` names which: "", "live", "unverifiable" or "result"). An explicit continuation
+    route (`widened=False`) keeps its sealed placement: only no-start attempts move it on.
     """
     if lines is None:
         try:
@@ -1602,10 +1603,11 @@ def partial_gap_lineage(jobs: Path, partial: dict, *, lines: list[str] | None = 
 
     source_kind, source_harness, source_note = death(str(partial["failed_source_attempt_id"]))
     excluded, reasons = [], {}
-    if source_kind in {"unstarted", "harness"} and source_harness:
+    gap_kinds = GAP_DEATHS if widened else {"unstarted"}
+    if (source_kind == "unstarted" or widened and source_kind == "harness") and source_harness:
         excluded.append(source_harness)
         reasons[source_harness] = source_note
-    reassign = source_kind == "harness"
+    reassign = widened and source_kind == "harness"
     step, seal, passed, predecessor = 1, None, [], str(partial["failed_source_attempt_id"])
     while True:
         path = _partial_seal_path(jobs, partial, step)
@@ -1615,14 +1617,14 @@ def partial_gap_lineage(jobs: Path, partial: dict, *, lines: list[str] | None = 
             seal = None
         except (OSError, ValueError) as exc:
             raise BatchError("partial-continuation-seal-invalid", str(path)) from exc
-        state = {"step": step, "seal": seal, "excluded": sorted(set(excluded)),
+        state = {"step": step, "seal": seal, "excluded": sorted(set(excluded)), "widened": widened,
                  "excluded_reasons": reasons, "prior_successors": passed,
                  "reassign": reassign or step > 1, "source_death": source_kind}
         if seal is None:
             return {**state, "predecessor_attempt_id": predecessor, "end": ""}
         attempt = str(seal.get("replacement_attempt_id", ""))
         kind, harness, note = death(attempt)
-        if kind not in GAP_DEATHS or not harness:
+        if kind not in gap_kinds or not harness:
             ended = kind == "" and len(rows.get(attempt, [])) == 1
             return {**state, "predecessor_attempt_id": str(seal.get("predecessor_attempt_id", "")),
                     "end": kind if kind in {"live", "unverifiable"} else "result" if ended else ""}
@@ -1636,7 +1638,8 @@ def partial_gap_lineage(jobs: Path, partial: dict, *, lines: list[str] | None = 
 def _seal_partial_successor(jobs, partial, lines, lineage, gap_assignment, *, apply, base,
                             first_attempt=""):
     """Seal one placed-again successor under the registry lock (see partial_gap_lineage)."""
-    current = partial_gap_lineage(jobs, partial, lines=lines, observe=False)
+    current = partial_gap_lineage(jobs, partial, lines=lines, observe=False,
+                                  widened=lineage.get("widened", True))
     if current["step"] != lineage["step"]:
         error = BatchError("partial-continuation-lineage-advanced",
                            f"step={lineage['step']}:current={current['step']}")
@@ -3301,8 +3304,8 @@ def main(argv: list[str] | None = None) -> int:
                            "family_exclusions": {}, "capacity": {},
                            "degradation_cause": "", "sole_gate": "not-applicable",
                            "allocation_source": "sealed-source-manifest"}
-            partial_lineage = partial_gap_lineage(jobs, partial)
-            if partial_lineage["end"] in {"live", "unverifiable"}:
+            partial_lineage = partial_gap_lineage(jobs, partial, widened=args.continuation is None)
+            if partial_lineage["widened"] and partial_lineage["end"] in {"live", "unverifiable"}:
                 raise gap_wait_error(partial_lineage["end"], str(partial["gap_leg_id"]))
             sealed = partial_lineage["seal"]
             if partial_lineage["reassign"] and (sealed is None or "replacement_harness" in sealed):
@@ -3659,8 +3662,9 @@ def main(argv: list[str] | None = None) -> int:
         gap_leg["attempt_id"] = replacement_seal["replacement_attempt_id"]
 
     # A launched original's successor reviews the original's sealed input.
-    launched_source = (str(partial["failed_source_attempt_id"]) if partial is not None and
-                       (partial_lineage or {}).get("source_death") in {"harness", "parent"} else None)
+    launched_source = (str(partial["failed_source_attempt_id"]) if partial is not None
+                       and (partial_lineage or {}).get("widened")
+                       and partial_lineage.get("source_death") in {"harness", "parent"} else None)
     if prior_input is not None:
         manifest, manifest_digest, leg_digests = verify_manifest(prior_input["manifest"])
         for leg in legs:
