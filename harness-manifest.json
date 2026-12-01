@@ -97,9 +97,7 @@
    "group": "entry",
    "family": "code",
    "modes": [
-    "dev",
-    "debug",
-    "audit"
+    "dev"
    ],
    "summary": "Code-work entrypoint that detects spec context and closes the plan→execute→test→report loop.",
    "invocation": {
@@ -107,7 +105,7 @@
     "use_when": "Use when source code must be implemented, debugged, refactored, or code-audited through a plan, execution, test, and report loop. Owns source changes; default preset.",
     "not_for": "Not for requirements-only changes, new empirical experiments, or document-only editing."
    },
-   "argument_shape": "--mode dev|debug <task/plan/error description> [--from <step>] [--intensity direct|quick|standard|strong|thorough|adversarial] [--user-refine]",
+   "argument_shape": "<task/plan/error description> [--from <step>] [--intensity direct|quick|standard|strong|thorough|adversarial] [--user-refine]",
    "requires": {
     "capabilities": [
      "code-plan",

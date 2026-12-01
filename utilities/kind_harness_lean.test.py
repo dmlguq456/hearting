@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The kind lean (core/OPERATIONS.md §5.10): a debug route or a debug unit leans to Codex, a
-team route's owner to Claude. Compose seals it as `dispatch_allocation.kind_lean`; the
-selector reads it only for an empty `depth_affinity` cell.
+"""The kind lean (core/OPERATIONS.md §5.10): a debug unit leans to Codex, a team route's owner
+to Claude. Compose seals it as `dispatch_allocation.kind_lean`, only in a `depth_affinity` cell
+the user left empty; the selector reads it only there. Code's folded `debug` mode is no kind.
 
 Real compose, real registry, the real selector and the real receipts.
 """
@@ -37,6 +37,7 @@ import dispatch_allocation_receipt as RECEIPT  # noqa: E402
 
 SHIPPED_AFFINITY = "  depth_affinity:\n    owner: claude\n    worker: codex\n  depth_affinity_weight: 0.85\n"
 DEBUG = {"kind": "debug", "owner": "codex", "worker": "codex"}
+EMPTY_CELLS = "  depth_affinity: {}\n"   # the user's own config: both cells empty (the shipped file fills them)
 
 
 class KindTableTest(unittest.TestCase):
@@ -46,12 +47,12 @@ class KindTableTest(unittest.TestCase):
     def test_the_shipped_table_and_its_check(self):
         table = self.registry()["kind_harness_lean"]
         self.assertEqual(table["weight"], 0.85)
-        self.assertEqual(table["kinds"]["debug"]["units"], ["qa/ml-debug", "qa/root-cause"])
+        self.assertEqual(table["kinds"]["debug"], {"lean": "codex", "units": ["qa/ml-debug", "qa/root-cause"]})
         self.assertEqual(table["kinds"]["supervise"], {"lean": "claude", "owner_of": "team"})
         cases = (
             ("table missing", lambda t: t.pop("kind_harness_lean")),
             ("unknown harness", lambda t: t["kind_harness_lean"]["kinds"]["debug"].update(lean="gemini")),
-            ("undeclared mode", lambda t: t["kind_harness_lean"]["kinds"]["debug"].update(modes=["autopilot-code:fix"])),
+            ("a mode cell", lambda t: t["kind_harness_lean"]["kinds"]["debug"].update(modes=["autopilot-code:dev"])),
             ("unknown unit", lambda t: t["kind_harness_lean"]["kinds"]["debug"].update(units=["qa/nope"])),
             ("a kind named like a cell", lambda t: t["kind_harness_lean"]["kinds"].update(owner={"lean": "codex"})),
             ("neutral weight", lambda t: t["kind_harness_lean"].update(weight=0.5)),
@@ -101,10 +102,12 @@ class KindComposeTest(F.FramedBase):
     def unit(self, unit):
         return self.compose(capability=None, capability_mode=None, shape=None, unit=unit)
 
-    def test_a_debug_route_leans_to_codex_and_a_dev_route_seals_nothing(self):
+    def test_a_code_route_seals_no_lean_even_from_the_old_debug_mode(self):
+        self.config(EMPTY_CELLS)
+        old = self.compose(capability_mode="debug")
+        self.assertEqual(old["capability_mode"], "dev")
+        self.assertNotIn("kind_lean", old["dispatch_allocation"])
         self.config()
-        debug = self.compose(capability_mode="debug")["dispatch_allocation"]
-        self.assertEqual(debug["kind_lean"], DEBUG)
         dev = self.compose()["dispatch_allocation"]
         self.assertNotIn("kind_lean", dev)
         # the dev route's allocation is exactly what the config gives (bytes as before the key existed)
@@ -113,21 +116,20 @@ class KindComposeTest(F.FramedBase):
                          DA.with_light_history(R.DEFAULTS.query_allocation(cfg)))
 
     def test_a_debug_unit_leans_and_a_lookup_unit_does_not(self):
-        self.config()
+        self.config(EMPTY_CELLS)
         self.assertEqual(self.unit("qa/root-cause")["dispatch_allocation"]["kind_lean"], DEBUG)
         self.assertEqual(self.unit("qa/ml-debug")["dispatch_allocation"]["kind_lean"], DEBUG)
         self.assertNotIn("kind_lean", self.unit("general/explore")["dispatch_allocation"])
 
-    def test_a_team_route_owner_leans_to_claude_and_a_team_debug_route_keeps_codex_workers(self):
-        self.config()
-        self.assertEqual(self.team("dev")["dispatch_allocation"]["kind_lean"],
-                         {"kind": "supervise", "owner": "claude"})
-        self.assertEqual(self.team("debug")["dispatch_allocation"]["kind_lean"],
-                         {"kind": "debug+supervise", "owner": "claude", "worker": "codex"})
+    def test_a_team_route_owner_leans_to_claude_and_an_old_team_debug_route_is_the_same(self):
+        self.config(EMPTY_CELLS)
+        for mode in ("dev", "debug"):
+            self.assertEqual(self.team(mode)["dispatch_allocation"]["kind_lean"],
+                             {"kind": "supervise", "owner": "claude"}, mode)
 
     def test_a_route_with_frame_legs_leans_its_workers_only(self):
         # frame legs read the owner cell: the frame pair stays neutral
-        self.config()
+        self.config(EMPTY_CELLS)
         nodes = [{"id": leg, "worker_type": "frame", "dispatch_depth": 1, "launch_authority": "depth-0",
                   "model_profile": "top"} for leg in ("frame", "frame-alternative")]
         _digest, allocation, _policy = R._seal_dispatch_defaults(
@@ -137,40 +139,50 @@ class KindComposeTest(F.FramedBase):
 
     def test_the_frame_route_of_its_own_seals_no_lean(self):
         # A frame runs in its own `framed` route (compose's default), which is no kind of work.
-        self.config()
+        self.config(EMPTY_CELLS)
         frame = F.FramedBase.compose(self)
         self.assertEqual(frame["capability"], "route-frame")
         self.assertNotIn("kind_lean", frame["dispatch_allocation"])
 
     def test_the_user_changes_or_drops_a_kind_and_the_sealed_affinity_keeps_two_cells(self):
         self.config("  depth_affinity:\n    debug: none\n")
-        allocation = self.compose(capability_mode="debug")["dispatch_allocation"]
+        allocation = self.unit("qa/root-cause")["dispatch_allocation"]
         self.assertNotIn("kind_lean", allocation)
         self.assertEqual(allocation["depth_affinity"], {})
-        self.config("  depth_affinity:\n    owner: codex\n    debug: claude\n    supervise: none\n")
-        allocation = self.team("debug")["dispatch_allocation"]
-        self.assertEqual(allocation["kind_lean"], {"kind": "debug", "owner": "claude", "worker": "claude"})
-        self.assertEqual(allocation["depth_affinity"], {"owner": "codex"})
+        self.config("  depth_affinity:\n    worker: codex\n    debug: claude\n    supervise: none\n")
+        allocation = self.unit("qa/root-cause")["dispatch_allocation"]
+        self.assertEqual(allocation["kind_lean"], {"kind": "debug", "owner": "claude"})   # worker is the user's
+        self.assertEqual(allocation["depth_affinity"], {"worker": "codex"})
 
     def test_the_table_weight_is_sealed_only_when_the_user_wrote_none(self):
-        self.config("  depth_affinity: {}\n")
-        self.assertEqual(self.compose(capability_mode="debug")["dispatch_allocation"]["depth_affinity_weight"], 0.85)
+        self.config(EMPTY_CELLS)
+        self.assertEqual(self.unit("qa/root-cause")["dispatch_allocation"]["depth_affinity_weight"], 0.85)
         self.assertEqual(self.compose()["dispatch_allocation"]["depth_affinity_weight"], 0.5)
         self.config("  depth_affinity: {}\n  depth_affinity_weight: 0.6\n")
-        self.assertEqual(self.compose(capability_mode="debug")["dispatch_allocation"]["depth_affinity_weight"], 0.6)
+        self.assertEqual(self.unit("qa/root-cause")["dispatch_allocation"]["depth_affinity_weight"], 0.6)
+
+    def test_cells_the_user_wrote_get_neither_the_lean_nor_its_weight(self):
+        # #2125 review 1: a weightless `{owner: claude, worker: claude}` must not turn into a 0.85 lean the other way
+        self.config("  depth_affinity:\n    owner: claude\n    worker: claude\n")
+        allocation = self.unit("qa/root-cause")["dispatch_allocation"]
+        self.assertNotIn("kind_lean", allocation)
+        self.assertEqual(allocation["depth_affinity_weight"], 0.5)
+        self.config()   # the shipped file fills both cells: nothing to lean, so the receipt names no kind
+        self.assertNotIn("kind_lean", self.unit("qa/root-cause")["dispatch_allocation"])
 
     def test_a_disabled_lean_harness_writes_no_cell(self):
-        text = (R.ROOT / "profiles" / "dispatch-defaults.yaml").read_text(encoding="utf-8")
-        self.config()
-        self.assertEqual(self.compose(capability_mode="debug")["dispatch_allocation"]["kind_lean"], DEBUG)
+        self.config(EMPTY_CELLS)
+        self.assertEqual(self.unit("qa/root-cause")["dispatch_allocation"]["kind_lean"], DEBUG)
         path = Path(os.environ["DISPATCH_DEFAULTS_CONFIG"])
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("  enabled: [claude, codex, opencode]", text)
         path.write_text(text.replace("  enabled: [claude, codex, opencode]", "  enabled: [claude, opencode]"),
                         encoding="utf-8")
-        self.assertNotIn("kind_lean", self.compose(capability_mode="debug")["dispatch_allocation"])
+        self.assertNotIn("kind_lean", self.unit("qa/root-cause")["dispatch_allocation"])
 
     def test_verify_accepts_the_key_and_refuses_a_wrong_cell_or_value(self):
-        self.config()
-        route = self.compose(capability_mode="debug")
+        self.config(EMPTY_CELLS)
+        route = self.unit("qa/root-cause")
         for value in ({}, {"kind": "debug"}, {"kind": "", "owner": "codex"}, {"kind": "debug", "frame": "codex"},
                       {"kind": "debug", "owner": "gemini"}, {"kind": "debug", "owner": ["codex"]}, "codex"):
             bad = json.loads(json.dumps(route))

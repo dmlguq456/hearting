@@ -1,4 +1,4 @@
-## Pipeline: Mode dev
+## Pipeline
 
 Select the stage graph from `--intensity` before QA. `direct` performs produce plus sanity/report without this durable pipeline. `quick` (`solo`) uses one registered-headless dispatch-depth-1 owner with an inline micro-plan, plan-check-lite, and focused verification; a `solo` route at `standard` or higher adds the kind's declared verification nodes (`owner-execution.md`). A `team` route follows the durable pipeline below.
 
@@ -232,7 +232,7 @@ as a registered review worker instead of an owner:
 ```bash
 python3 <agent-home>/utilities/dispatch-owner.py --adapter <harness> --start \
   --worktree <worktree> --slug <slug> \
-  --capability autopilot-code --capability-mode debug \
+  --capability autopilot-code --capability-mode dev \
   --intensity standard --dispatch-depth 1 --worker-type review \
   --unit qa/code-review --model-role qa/code-review \
   --assigned-contract autopilot-code --owner <slug> --model-profile deep \
@@ -448,7 +448,7 @@ The boundary run is a separate step because `tools/sync-missing-projections.py` 
 
 Before writing shared singleton files such as `pipeline_summary.md` or `pipeline_state.yaml`, acquire the OPERATIONS §5.8 `.pipeline-lock` and release it immediately after the write. Spec updates also use their owning Skill's lock. Cycle ownership remains path-separated. On lock exit 3, stop the write and report.
 
-Write the dev-mode summary, then report its path and a two- or three-line verdict.
+Write the pipeline summary, then report its path and a two- or three-line verdict.
 
 ### Step 7: Refresh `analysis_project/code/`
 
@@ -465,4 +465,4 @@ Ambiguity defaults to B.
 /analyze-project --mode code --skip-qa
 ```
 
-Report how many analysis artifacts changed. Skip Step 7 only on explicit input such as `"분석 자료 update skip"` or `"--no-analyze-update"`. Apply the same logic after debug fixes; they usually take route A.
+Report how many analysis artifacts changed. Skip Step 7 only on explicit input such as `"분석 자료 update skip"` or `"--no-analyze-update"`. Apply the same logic after a fix; it usually takes route A.

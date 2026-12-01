@@ -639,6 +639,9 @@ class RegistryRegistrationTest(unittest.TestCase):
         # The middle cell's declaration (`one_shot_review`) is one additive key on the code recipe (the route
         # form 3b-1); every other field of the recipe stays what the frozen digests below hold.
         self.assertEqual(code.pop("one_shot_review")["node"], "impl-review")
+        # Code's `debug` and `audit` folded into `dev` (2026-12-02): one mode left of the three.
+        self.assertEqual(code["modes"], ["dev"])
+        code["modes"] = ["audit", "debug", "dev"]
         code["quick"]["write_scope"].remove("spec/**")
         del code["quick"]["guard_preconditions"]
         execute["write_scope"].remove("spec/**")
@@ -647,8 +650,9 @@ class RegistryRegistrationTest(unittest.TestCase):
     def test_the_internal_recipe_is_registered_with_the_smallest_surface(self):
         registry = self.registry()
         summary = CT.validate_registry(registry)
-        # 13/29 before the `unit` recipe (route_unit.test.py); 14/31 with design's `media` mode.
-        self.assertEqual((summary["capabilities"], summary["recipes"]), (14, 31))
+        # 13/29 before the `unit` recipe (route_unit.test.py); 14/31 with design's `media` mode;
+        # 14/29 once code's `debug` and `audit` folded into `dev`.
+        self.assertEqual((summary["capabilities"], summary["recipes"]), (14, 29))
         self.assertIn(("route-frame", "default"), CT.recipe_keys(registry))
         manifest = json.loads((HERE.parent / "harness-manifest.json").read_text(encoding="utf-8"))
         row = manifest["capabilities"]["route-frame"]

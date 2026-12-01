@@ -865,12 +865,12 @@ def _note_warning(line):
         DISPATCH_DEFAULTS_WARNINGS.append(line)
 
 
-def _route_kinds(table, capability, capability_mode, unit, form):
+def _route_kinds(table, unit, form):
     """The kinds of work (`kind_harness_lean`) a route is, in table order, read only from
-    facts it already seals: its `capability:mode`, a unit route's unit, a team route's owner."""
+    facts it already seals: a unit route's unit, a team route's owner."""
     rows = (table or {}).get("kinds") if isinstance(table, dict) else None
     return [name for name, row in (rows or {}).items() if isinstance(row, dict) and (
-        f"{capability}:{capability_mode}" in row.get("modes", ()) or (unit is not None and unit in row.get("units", ()))
+        (unit is not None and unit in row.get("units", ()))
         or (row.get("owner_of") is not None and ROUTE_FORM.SHAPE_ALIASES.get(row["owner_of"]) == form))]
 
 
@@ -1003,7 +1003,7 @@ def _compose_slug_field(a, shape, route_plan_binding=None):
                   and r["capability"] not in TOPO.COMPILER_INTERNAL_CAPABILITIES]
     if not candidates:
         return None
-    mode = a.capability_mode or _compose_default_mode(candidates)
+    mode = TOPO.current_mode(a.capability, a.capability_mode or _compose_default_mode(candidates))
     recipe = next((r for r in candidates if mode in r["modes"]), None)
     return TOPO.recipe_field(recipe, mode) if recipe is not None else None
 
@@ -1147,7 +1147,7 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
                   and (capability != TOPO.UNIT_CAPABILITY or unit is not None)]
     if not candidates:
         raise ValueError(f"compose-capability-unknown:{capability}")
-    capability_mode = capability_mode or _compose_default_mode(candidates)
+    capability_mode = TOPO.current_mode(capability, capability_mode or _compose_default_mode(candidates))
     base = next((r for r in candidates if capability_mode in r["modes"]), None)
     if base is None:
         modes = sorted({mode for r in candidates for mode in r["modes"]})
@@ -1751,7 +1751,7 @@ def _compile_from_recipe(registry, recipe, capability, capability_mode, requeste
     dispatch_defaults_digest,dispatch_allocation,owner_harness_policy=_seal_dispatch_defaults(
         nodes, capability, owner_model_profile,
         field=route_field, field_table=registry.get("field_harness_weights"),
-        kinds=_route_kinds(registry.get("kind_harness_lean"), capability, capability_mode, unit, form),
+        kinds=_route_kinds(registry.get("kind_harness_lean"), unit, form),
         kind_table=registry.get("kind_harness_lean"),
     )
     spec_touch=any(_scope_touches_spec(scope) for node in nodes for scope in node["write_scope"])

@@ -65,7 +65,7 @@ cd <project_root>
 # Rare external-folder override
 /analyze-project --mode doc ~/external_patent_folder/
 
-/autopilot-code --mode dev "<task>"
+/autopilot-code "<task>"
 /autopilot-draft "<task>" --mode presentation
 /autopilot-research <topic>
 /autopilot-refine "<prompt>"

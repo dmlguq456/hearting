@@ -33,8 +33,8 @@ capability contract. It is adapter-owned output, not a legacy compatibility Skil
 
 - Identifier: `autopilot-code`
 - Invocation class: `entry-router`
-- Supported modes: `dev, debug, audit`
-- Argument shape: `--mode dev|debug <task/plan/error description> [--from <step>] [--intensity direct|quick|standard|strong|thorough|adversarial] [--user-refine]`
+- Supported modes: `dev`
+- Argument shape: `<task/plan/error description> [--from <step>] [--intensity direct|quick|standard|strong|thorough|adversarial] [--user-refine]`
 - Portable meaning: Code-work entrypoint that detects spec context and closes the plan→execute→test→report loop.
 
 
@@ -44,7 +44,6 @@ Read the complete portable procedure files listed here when they apply; this log
 
 - `capabilities/autopilot-code/references/arguments-and-decisions.md`
 - `capabilities/autopilot-code/references/context-and-guards.md`
-- `capabilities/autopilot-code/references/debug-audit.md`
 - `capabilities/autopilot-code/references/dev-pipeline.md`
 - `capabilities/autopilot-code/references/owner-execution.md`
 - `capabilities/autopilot-code/references/pipeline-summary-safety.md`

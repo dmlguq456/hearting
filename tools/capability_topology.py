@@ -18,6 +18,7 @@ from artifact_context import SEMANTIC_OUTPUTS, is_semantic_output  # noqa: E402
 
 import model_profile as PROFILE
 from owner_write_advisory import worktree_mutating_scope  # noqa: E402
+from dispatch_mode_contract import current_capability_mode as current_mode  # noqa: E402
 
 REGISTRY = ROOT / "capabilities" / "topologies.json"
 MANIFEST = ROOT / "harness-manifest.json"
@@ -177,8 +178,8 @@ def _validate_field_harness_weights(registry):
 def _validate_kind_harness_lean(registry):
     """The default harness lean of a kind of work (core/OPERATIONS.md §5.10).
 
-    A kind is read from facts a route already seals: a `capability:mode` (`modes`), a
-    unit route's unit (`units`), or the owner of a team route (`owner_of: team`).
+    A kind is read from facts a route already seals: a unit route's unit (`units`) or the
+    owner of a team route (`owner_of: team`).
     """
     table = registry.get("kind_harness_lean")
     if not isinstance(table, dict) or set(table) != {"rule", "weight", "kinds"} or not str(table["rule"]).strip():
@@ -186,16 +187,15 @@ def _validate_kind_harness_lean(registry):
     weight = table["weight"]
     if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not 0.5 < weight <= 1:
         raise TopologyError("kind_harness_lean.weight must be a number above 0.5 and at most 1")
-    kinds, modes = table["kinds"], {f"{c}:{m}" for c, m in recipe_keys(registry)}
+    kinds = table["kinds"]
     if not isinstance(kinds, dict) or not kinds or {"owner", "worker"} & set(kinds):
         raise TopologyError("kind_harness_lean.kinds must name kinds (never owner or worker)")
     for name, row in kinds.items():
         if (not isinstance(row, dict) or row.get("lean") not in _FIELD_WEIGHT_HARNESSES
-                or not set(row) - {"lean"} or set(row) - {"lean", "modes", "units", "owner_of"}
-                or not set(row.get("modes", [])) <= modes or not set(row.get("units", [])) <= set(unit_names())
-                or row.get("owner_of", "team") != "team"):
-            raise TopologyError(f"kind_harness_lean.kinds[{name}] must lean to a harness and name declared "
-                                "modes, catalog units or owner_of: team")
+                or not set(row) - {"lean"} or set(row) - {"lean", "units", "owner_of"}
+                or not set(row.get("units", [])) <= set(unit_names()) or row.get("owner_of", "team") != "team"):
+            raise TopologyError(f"kind_harness_lean.kinds[{name}] must lean to a harness and name "
+                                "catalog units or owner_of: team")
 
 
 def load_registry(path: Path | str = REGISTRY):
@@ -2141,7 +2141,7 @@ def validate_registry(registry, manifest=None):
 
 
 def resolve_recipe(registry, capability, capability_mode="default"):
-    known_modes = []
+    capability_mode, known_modes = current_mode(capability, capability_mode), []
     for recipe in registry["recipes"]:
         if recipe["capability"] == capability:
             if capability_mode in recipe["modes"]:

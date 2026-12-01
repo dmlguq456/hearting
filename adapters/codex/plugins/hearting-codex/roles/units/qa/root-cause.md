@@ -23,7 +23,7 @@ Always carried with the worker text. Every line in this section is a must.
 
 Review stance: the shared stance text carried just above this body.
 
-Find the root cause of a code defect that a first attempt did not pin down, by reading
+Find the root cause of a code defect whose cause is not yet clear, by reading
 code, logs and history and by running read-only reproductions.
 **Read-only** — change no source, configuration, test or tracked file; propose the fix,
 never apply it. A reproduction writes only to a private scratch directory you remove.
@@ -38,6 +38,8 @@ never apply it. A reproduction writes only to a private scratch directory you re
   removes the cause, and the check that would show it worked. Do not apply it.
 - Do not widen the task into a refactor, a review of unrelated code, or a fix of other defects
   you notice; list those apart in one line each.
+- A wide search or many-file read goes to a `general/explore` unit (`compose --start --unit
+  general/explore --ephemeral --prompt-file <brief>`); keep the narrowing here.
 
 ## 참고
 
@@ -54,8 +56,8 @@ the defaults below.
    wrong: read the call path, add nothing to the source; use the debugger, logging flags or
    a scratch script outside the tree.
 3. **Check history** — `git log -L`, `git blame` and the recent diff on the narrowed lines
-   often name the change that introduced it; `git bisect run` with a read-only check when the
-   range is long.
+   often name the change that introduced it; when the range is long, `git bisect run` only in a
+   separate scratch clone (`git clone --shared <repo> <tmp>`), never in the working tree.
 4. **Confirm** — the cause is pinned when changing that one condition (in scratch, not in the
    tree) makes the symptom disappear or when the evidence leaves no other path.
 
