@@ -261,8 +261,9 @@ written again as the work moves, without the section.
   after the official spec PRD; an explicit `--primary` still wins), and its row carries
   `audience: "user"`; Fleet's project line reads the same file
   (`core/CORE.md` §3, primary selection). Names match NFC-normalized and case-folded. A
-  file at the cycle root (`campaigns/<campaign>/<cycle>/현황.md`) makes the seal fail
-  with `file-outside-artifacts` and is not read; copies under `_internal/` or
+  file at the cycle root (`campaigns/<campaign>/<cycle>/현황.md`) is not read there; the
+  first completed close moves it into `artifacts/` (`core/CORE.md`, cycle payload paths)
+  or refuses with `file-outside-artifacts`; copies under `_internal/` or
   `versions/`, or deeper inside `artifacts/`, are not read either. These cycle documents
   are legacy: nothing keeps them current now (a finalized cycle still takes writes, D-123).
 - **`campaign.md` first.** A campaign folder's `campaign.md` is opened by name before

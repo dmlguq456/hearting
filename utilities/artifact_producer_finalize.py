@@ -58,8 +58,8 @@ from artifact_producer_interim import (
 
 from artifact_producer_manifest import (
     _bundle_exact_evidence_facts, _cycle_relative_primary, _output_paths, _output_placements,
-    _placed_locator, _publish_bundle_descriptors, _scan_directory_bundles, build_manifest,
-    output_invalid_detail,
+    _placed_locator, _publish_bundle_descriptors, _record_output_moves, _root_output_moves,
+    _scan_directory_bundles, build_manifest, output_invalid_detail,
 )
 
 from artifact_producer_lease import (
@@ -374,6 +374,15 @@ def _finalize(
             if target.exists() or target.is_symlink():
                 raise ProducerError("root-output-adoption-target-exists", name)
             adoption_moves.append((name, source, target))
+        if (state == "completed" and first_close_read and prescan.error is None
+                and prescan.violations):
+            # A report left directly in the cycle folder is output the seal moves in itself; the
+            # move is recorded first, so the handoff that named the old path still finds it.
+            root_moves = _root_output_moves(directory, prescan.violations,
+                                            _output_placements(root, record))
+            if root_moves and _record_output_moves(root, cycle_id, root_moves):
+                adoption_moves = [(name, directory / name, directory / rel) for name, rel in root_moves]
+                first_close_read = False  # read again under this lock, after the moves
         for name, source, target in adoption_moves:
             os.replace(source, target)
             adopted_root_outputs.append(name)

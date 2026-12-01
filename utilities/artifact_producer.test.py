@@ -7,6 +7,7 @@ real canonical root, registry, and routes directory are never touched.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import base64
 import dataclasses
 import importlib.util
 import io
@@ -2112,12 +2113,149 @@ class FinalizeTest(ProducerTestBase):
         self.activate()
         route, route_file, result = self.begin()
         self.write_output(result)
-        (Path(result["cycle_dir"]) / "stray.md").write_text("x", encoding="utf-8")
+        stray = Path(result["cycle_dir"]) / "logs" / "stray.md"
+        stray.parent.mkdir()
+        stray.write_text("x", encoding="utf-8")
         self.close(route, route_file)
         with self.assertRaises(P.ProducerError) as ctx:
             P.finalize(self.root, cycle_id=result["cycle_id"])
         self.assertEqual(ctx.exception.code, "output-invalid")
-        self.assertIn("file-outside-artifacts:stray.md", ctx.exception.detail)
+        self.assertIn("file-outside-artifacts:logs/stray.md", ctx.exception.detail)
+
+    # -- a report left directly in the cycle folder (backlog: the seal moves it in itself) --
+
+    def _root_report_cycle(self, name="report.md", data=b"terminal report\n"):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result)
+        report = Path(result["cycle_dir"]) / name
+        report.write_bytes(data)
+        self.close(route, route_file)
+        return result, report
+
+    def _ledger(self, result):
+        path = P.producer_dir(self.root) / "bucket-placements" / f"{result['cycle_id']}.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def _sealed_paths(self, sealed):
+        document = json.loads(Path(sealed["manifest_path"]).read_text(encoding="utf-8"))
+        return {row["locator"]["path"] for row in document["artifact_revisions"]}
+
+    def test_completed_close_moves_a_root_report_in_and_records_the_move(self):
+        result, report = self._root_report_cycle("보고서 1.md")
+        sealed = P.finalize(self.root, cycle_id=result["cycle_id"])
+        moved = Path(result["cycle_dir"]) / "artifacts" / "보고서 1.md"
+        self.assertEqual(sealed["status"], "sealed", sealed)
+        self.assertEqual(sealed["adopted_root_outputs"], ["보고서 1.md"])
+        self.assertFalse(report.exists())
+        self.assertEqual(moved.read_bytes(), b"terminal report\n")       # same bytes, so same evidence digest
+        self.assertIn("artifacts/보고서 1.md", self._sealed_paths(sealed))
+        self.assertIn("artifacts/plans/cycle/plan.md", self._sealed_paths(sealed))
+        self.assertEqual(self._ledger(result)["moves"], [{"from": "보고서 1.md", "to": "artifacts/보고서 1.md"}])
+        # The handoff that named the old path keeps finding the report, and is still who named it.
+        self.assertEqual(P.resolve_placed_output(report), moved)
+        from codex_dispatch_terminal import inspect_terminal_attempt
+        log = Path(self._tmp.name) / "owner.jsonl"
+        log.write_text("\n".join(json.dumps(row) for row in (
+            {"type": "turn.started"},
+            {"type": "item.completed", "item": {"type": "agent_message",
+                                                "text": f"artifact: {report}\nverdict: PASS\nblocker: none"}},
+            {"type": "turn.completed"})) + "\n", encoding="utf-8")
+        worktree = Path(self._tmp.name) / "repo"
+        worktree.mkdir()
+        subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+        with mock.patch.dict(os.environ, {"AGENT_ARTIFACT_ROOT": str(self.root)}):
+            handoff = inspect_terminal_attempt(log, worktree=str(worktree), artifact_root_metadata=str(self.root))
+        decode = lambda value: Path(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)).decode())
+        self.assertEqual((handoff["state"], handoff["verdict"], handoff["artifact_state"]),
+                         ("valid", "PASS", "readable"), handoff)
+        self.assertEqual(decode(handoff["artifact_path_b64"]), moved)
+        self.assertEqual(decode(handoff["artifact_origin_path_b64"]), report)
+        # Closing again changes nothing.
+        self.assertEqual(P.finalize(self.root, cycle_id=result["cycle_id"])["status"], "already-sealed")
+        self.assertEqual((moved.read_bytes(), P.resolve_placed_output(report)), (b"terminal report\n", moved))
+
+    def test_root_report_whose_name_is_taken_keeps_the_existing_output(self):
+        result, report = self._root_report_cycle()
+        existing = self.write_output(result, "report.md", b"the valid result\n")
+        sealed = P.finalize(self.root, cycle_id=result["cycle_id"])
+        alternate = Path(result["cycle_dir"]) / "artifacts" / "report.cycle-root.md"
+        self.assertEqual(sealed["status"], "sealed", sealed)
+        self.assertEqual(existing.read_bytes(), b"the valid result\n")
+        self.assertEqual(alternate.read_bytes(), b"terminal report\n")
+        self.assertTrue({"artifacts/report.md", "artifacts/report.cycle-root.md"} <= self._sealed_paths(sealed))
+        self.assertEqual(P.resolve_placed_output(report), alternate)
+        self.assertEqual(P.resolve_placed_output(existing), existing)
+
+    def test_root_report_with_no_free_name_or_beside_another_refusal_stays_put(self):
+        result, report = self._root_report_cycle()
+        self.write_output(result, "report.md", b"one\n")
+        self.write_output(result, "report.cycle-root.md", b"two\n")
+        with self.assertRaises(P.ProducerError) as caught:
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual((caught.exception.code, caught.exception.detail),
+                         ("output-invalid", "file-outside-artifacts:report.md"))
+        self.assertTrue(report.is_file())
+        self.assertIsNone(self._ledger(result))
+        self.assertEqual(P.read_cycle_record(self.root, result["cycle_id"])["state"], "open")
+        (Path(result["cycle_dir"]) / "artifacts" / "report.cycle-root.md").unlink()
+        stray = Path(result["cycle_dir"]) / "logs" / "run.log"
+        stray.parent.mkdir()
+        stray.write_text("x", encoding="utf-8")
+        with self.assertRaises(P.ProducerError) as caught:
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertIn("file-outside-artifacts:logs/run.log", caught.exception.detail)
+        self.assertIn("file-outside-artifacts:report.md", caught.exception.detail)
+        self.assertTrue(report.is_file())                       # a refused close moves nothing
+        self.assertIsNone(self._ledger(result))
+        stray.unlink()
+        stray.parent.rmdir()
+        self.assertEqual(P.finalize(self.root, cycle_id=result["cycle_id"])["status"], "sealed")
+        self.assertEqual(P.resolve_placed_output(report),
+                         Path(result["cycle_dir"]) / "artifacts" / "report.cycle-root.md")
+
+    def test_root_report_move_survives_an_interrupted_close(self):
+        result, report = self._root_report_cycle()
+        moved = Path(result["cycle_dir"]) / "artifacts" / "report.md"
+        real = P.build_manifest
+        with mock.patch("artifact_producer_finalize.build_manifest",
+                        side_effect=RuntimeError("interrupted after the moves")):
+            with self.assertRaises(RuntimeError):
+                P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertFalse(report.exists())
+        self.assertEqual(P.resolve_placed_output(report), moved)
+        self.assertEqual(P.read_cycle_record(self.root, result["cycle_id"])["state"], "open")
+        self.assertIs(P.build_manifest, real)
+        sealed = P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(sealed["status"], "sealed", sealed)
+        self.assertIn("artifacts/report.md", self._sealed_paths(sealed))
+        self.assertEqual(self._ledger(result)["moves"], [{"from": "report.md", "to": "artifacts/report.md"}])
+
+    def test_a_recorded_but_unmade_root_move_is_finished_where_it_was_recorded(self):
+        result, report = self._root_report_cycle()
+        ledger = P.producer_dir(self.root) / "bucket-placements" / f"{result['cycle_id']}.json"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        recorded = {"moves": [{"from": "report.md", "to": "artifacts/report.cycle-root.md"}]}
+        ledger.write_text(json.dumps(recorded), encoding="utf-8")
+        sealed = P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(sealed["status"], "sealed", sealed)
+        self.assertEqual(self._ledger(result), recorded)
+        self.assertEqual(P.resolve_placed_output(report),
+                         Path(result["cycle_dir"]) / "artifacts" / "report.cycle-root.md")
+
+    def test_abandoned_close_still_refuses_a_root_report(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result)
+        report = Path(result["cycle_dir"]) / "report.md"
+        report.write_text("x", encoding="utf-8")
+        R.close_route(route, route_file, commit="a" * 40, summary="abandoned fixture")
+        with self.assertRaises(P.ProducerError) as caught:
+            P.finalize(self.root, cycle_id=result["cycle_id"], state="abandoned",
+                       abandon_reason="route-unrecoverable")
+        self.assertEqual(caught.exception.code, "output-invalid")
+        self.assertTrue(report.is_file())
+        self.assertIsNone(self._ledger(result))
 
     def test_every_intensity_shares_one_lifecycle(self):
         self.activate()
