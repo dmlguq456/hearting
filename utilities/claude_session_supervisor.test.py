@@ -82,6 +82,37 @@ def chain_successor_row(index: int) -> str:
     )
 
 
+def quiet_child_row() -> str:
+    """Its process is gone and its row stays open: the terminal commit keeps being refused."""
+    return child_row().replace("note=RAW_CLAUDE_SENTINEL", "parent=owner,launch_outcome=reaped-before-publish") \
+        .replace("registered_worker=1,", "registered_worker=1,fallback_hop=same-harness-headless,")
+
+
+def quiet_join_script(base: Path, *, fail_after: int | None = None) -> Path:
+    """A join that never proves the children's end: each round is a timeout, or after
+    `fail_after` rounds a failed observer process. Each takes longer than the 0.05 s budget."""
+    counter = base / "quiet_join.count"
+    counter.write_text("0", encoding="utf-8")
+    script = base / "fake_quiet_join.py"
+    script.write_text(textwrap.dedent(f"""\
+        import json, sys, time
+        calls = int(open({str(counter)!r}, encoding='utf-8').read()) + 1
+        open({str(counter)!r}, 'w', encoding='utf-8').write(str(calls))
+        time.sleep(0.1)
+        parent = sys.argv[sys.argv.index('--parent-attempt-id') + 1]
+        attempts = [sys.argv[i + 1] for i, value in enumerate(sys.argv) if value == '--attempt-id']
+        if {fail_after!r} is not None and calls > {fail_after!r}:
+            print(json.dumps({{'schema_version': 2, 'state': 'contract-error', 'parent_attempt_id': parent,
+                               'children': [], 'reason': 'join-internal-error-OSError'}}))
+            raise SystemExit(69)
+        print(json.dumps({{'schema_version': 2, 'state': 'timeout', 'parent_attempt_id': parent,
+            'children': [{{'attempt_id': attempt, 'status': 'open', 'readiness': 'pending',
+                           'reason': 'terminal-commit-pending', 'required_action': 'complete-open'}}
+                         for attempt in attempts]}}))
+        """), encoding="utf-8")
+    return script
+
+
 class ClaudeSessionSupervisorTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -1904,6 +1935,66 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
             "supervisor-finalize-state-JoinContractError",
             result.stdout,
         )
+
+    def test_children_that_never_settle_end_the_owner_blocked_after_one_quiet_join_timeout(self):
+        # 12-01 (backlog "the supervisor may never end"): a child whose process is gone while its
+        # row stays open held this wait forever, on timeout rounds and on failed join rounds.
+        import dispatch_replacement
+        import dispatch_completion_join as completion_join
+        spec = importlib.util.spec_from_file_location("registry_quiet_cascade", ROOT / "utilities" / "dispatch-registry.py")
+        registry = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(registry)
+        for case, fail_after in (("timeout-rounds", None), ("failed-join-rounds", 1)):
+            with self.subTest(case=case):
+                if case != "timeout-rounds":
+                    self.setUp()
+                self.jobs.write_text(owner_row(self.lease) + quiet_child_row(), encoding="utf-8")
+                cmd = self.command_with_join(quiet_join_script(self.base, fail_after=fail_after))
+                cmd[cmd.index("--join-timeout") + 1] = "0.05"
+                result = subprocess.run(cmd, input="initial assignment", text=True, capture_output=True,
+                                        env=self.child_env(FAKE_TRACE=str(self.trace)), timeout=60)
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+                ends = [(event["terminal"]["note"], event["terminal"]["failure_class"],
+                         event["terminal"]["reconcile_reason"])
+                        for event in events if event.get("type") == "dispatch.supervisor.terminal"]
+                self.assertEqual(ends, [("dead-worker-blocked", "blocked", "watch-deadline:att-child")])
+                owner = completion_join.exact_attempt_row(self.jobs, PARENT)
+                self.assertEqual((owner.status, owner.metadata.get("note")), ("done", "dead-worker-blocked"))
+                # Not an automatic replacement: the same stuck child is not met again by a new owner.
+                self.assertIsNone(dispatch_replacement.death_kind(owner.raw.split("\t"), owner.metadata,
+                                                                  jobs=self.jobs))
+                self.assertNotIn('"watch-deadline"', "".join(
+                    path.read_text(errors="replace") for path in self.base.rglob("delivery-*.json")))
+                # The child is left as it was, and the owner's orphan cascade closes it without a signal.
+                self.assertEqual(completion_join.exact_attempt_row(self.jobs, "att-child").status, "open")
+                rows = registry.read_rows(self.jobs)
+                owner_entry = next(item for item in rows if item["meta"].get("attempt_id") == PARENT)
+                args = SimpleNamespace(jobs=self.jobs, agent_home=self.base, apply=True,
+                                       cascade_grace=0.0, cascade_kill_wait=0.0)
+                with mock.patch.object(registry, "_signal_exact_group") as signal_group:
+                    decisions = registry.cascade_orphan_children(owner_entry, None, args)
+                signal_group.assert_not_called()
+                self.assertEqual([(item["attempt_id"], item["closed"]) for item in decisions],
+                                 [("att-child", True)])
+                self.assertEqual(completion_join.exact_attempt_row(self.jobs, "att-child").metadata.get("note"),
+                                 "dead-parent-exited")
+
+    def test_opencode_rides_the_same_quiet_budget(self):
+        self.jobs.write_text(owner_row(self.lease).replace("harness=claude", "harness=opencode")
+                             + quiet_child_row(), encoding="utf-8")
+        cmd = self.command_with_join(quiet_join_script(self.base))
+        cmd[cmd.index("--join-timeout") + 1] = "0.05"
+        with mock.patch.object(supervisor, "run_turn", return_value=(
+                {"type": "result", "subtype": "success", "result": "runtime_wait: registered-children"}, 0)), \
+             mock.patch.object(supervisor, "reconcile", return_value=True) as reconcile, \
+             mock.patch.object(supervisor, "emit"), \
+             mock.patch("sys.stdin", io.StringIO("initial assignment")):
+            code = supervisor.main(cmd[2:] + ["--runtime-harness", "opencode", "--turn-transport", "resume-process"])
+        self.assertEqual(code, 3)
+        terminal = reconcile.call_args.args[1]
+        self.assertEqual((terminal.note, terminal.failure_class, terminal.reconcile_reason),
+                         ("dead-worker-blocked", "blocked", "watch-deadline:att-child"))
 
     def test_join_deadlines_preserve_owner_past_old_repark_bound(self):
         self.jobs.write_text(owner_row(self.lease) + child_row(), encoding="utf-8")

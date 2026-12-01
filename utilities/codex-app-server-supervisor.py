@@ -1796,12 +1796,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 from dispatch_supervision import wait_for_batch
                 from dispatch_replacement import advance_batch, adopt_receipt
+                stop = DECISIONS.quiet_stop(args, state_path, control)
                 try:
                     receipt = wait_for_batch(
                         join=DECISIONS.join_with_resource_attention(
                             args, state_path, control, delivered, run_join),
                         attempts=set(park_attempts), jobs=Path(args.jobs),
                         parent_attempt_id=args.parent_attempt_id, emit=emit,
+                        stop_check=stop, on_observer_error=stop,
                         replacement_checkpoint=lambda selected: advance_batch(Path(args.jobs), selected)
                             if not control.pending() else (selected, [], []),
                     )
@@ -1834,6 +1836,7 @@ def main(argv: list[str] | None = None) -> int:
                         join=lambda attempts: run_join(args, attempts),
                         reconcile=lambda rows, attempts: runtime_reconcile(args, rows, attempts),
                         max_reparks=args.max_join_reparks,
+                        quiet_stop=lambda: DECISIONS.quiet_stop(args, state_path, control),
                         allow_advance=lambda: not control.pending(),
                         emit=emit,
                     )
@@ -1850,9 +1853,11 @@ def main(argv: list[str] | None = None) -> int:
                 delivered.update(partition.refusal_settled)
                 chain_notice = subsession_advance.chain_delivery_notice(drive, joined_rows, Path(args.jobs))
                 if runtime_reconcile(args, joined, set(new_attempts)):
+                    stop = DECISIONS.quiet_stop(args, state_path, control)
                     receipt = wait_for_batch(join=lambda selected: run_join(args, selected),
                         attempts=set(new_attempts), jobs=Path(args.jobs),
-                        parent_attempt_id=args.parent_attempt_id, emit=emit)
+                        parent_attempt_id=args.parent_attempt_id, emit=emit,
+                        stop_check=stop, on_observer_error=stop)
                     joined_rows = current_children(
                         Path(args.jobs), args.parent_attempt_id, new_attempts
                     )
@@ -1944,7 +1949,7 @@ def main(argv: list[str] | None = None) -> int:
                     reconcile=lambda attempts: runtime_reconcile(
                         args, {row.attempt_id: row for row in current_children(
                             Path(args.jobs), args.parent_attempt_id, attempts)}, attempts),
-                    emit=emit,
+                    emit=emit, stop=DECISIONS.quiet_stop(args, state_path, control),
                 )
 
             if not control.terminal_boundary():
@@ -1998,7 +2003,7 @@ def main(argv: list[str] | None = None) -> int:
                     }
                 )
             return 0 if terminal.failure_class == "pass" else 3
-    except RESOURCE_WAIT.ParentDeployWaitBlocked as exc:
+    except (RESOURCE_WAIT.ParentDeployWaitBlocked, DECISIONS.WaitExpired) as exc:
         from dispatch_supervisor_terminal import classify_parent_deploy_wait_blocked
         terminal = classify_parent_deploy_wait_blocked(str(exc))
         if not reconcile(args, terminal):

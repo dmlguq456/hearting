@@ -32,7 +32,7 @@ from dispatch_continuation_budget import AdmitVerdict, ContinuationLedger
 from foreground_activity import OWNER_TURN_IDLE_SECONDS  # noqa: F401
 from foreground_activity import ActivityWindow as OwnerTurnActivity  # noqa: F401
 
-from dispatch_supervision import StopWaiting
+from dispatch_supervision import StopWaiting, WaitExpired, quiet_owner_stop  # noqa: F401
 
 # Registered supervisors share the bounded, no-progress transient retry chain
 # used by the interactive Codex capacity continuation.
@@ -521,6 +521,19 @@ def join_with_resource_attention(
     return run
 
 
+def quiet_stop(args, state_path, control) -> Callable[..., str]:
+    """One managed wait's quiet budget over `--join-timeout` (`dispatch_supervision.quiet_owner_stop`).
+
+    A resource this owner holds and has not been handed yet is a wait meant to last;
+    a holder that cannot be read counts the same."""
+    def holds() -> bool:
+        found = resource_wait.context(args, control)
+        state = completion_join.read_supervisor_phase_state(state_path, args.parent_attempt_id)
+        handed = set(((state.resource or {}) if state else {}).get("delivered") or ())
+        return bool(found) and any(resource_wait.resource_key(row) not in handed for _armed, row in found[3])
+    return quiet_owner_stop(Path(args.jobs), args.parent_attempt_id, float(args.join_timeout), holds=holds)
+
+
 def recovered_resource_wait(args, state_path, control, delivered: set[str], emit,
                             join: Callable[[Any, set[str]], dict]) -> str | None:
     """A restarted supervisor's first wait over the resource state it recovered.
@@ -544,11 +557,12 @@ def recovered_resource_wait(args, state_path, control, delivered: set[str], emit
     def park():
         from dispatch_supervision import wait_for_batch
         from dispatch_replacement import advance_batch, adopt_receipt
+        stop = quiet_stop(args, state_path, control)
         try:
             receipt = wait_for_batch(
                 join=join_with_resource_attention(args, state_path, control, delivered, join),
                 attempts=set(children), jobs=jobs, parent_attempt_id=args.parent_attempt_id,
-                emit=emit,
+                emit=emit, stop_check=stop, on_observer_error=stop,
                 replacement_checkpoint=lambda selected: advance_batch(jobs, selected)
                     if not control.pending() else (selected, [], []))
         except ResourceAttentionReady as ready:
