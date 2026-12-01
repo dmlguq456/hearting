@@ -171,14 +171,17 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
         return (DR.STOPPED if meta.get('worker_type') == 'frame' and meta.get('launch_started') == '1'
                 and meta.get('note') == route_parent_close.STOP_NOTE else None)
     if meta.get('capability') == 'unit':
-        # A recorded unit can resume a launched turn at a usage limit. Its other ends keep
-        # their ordinary unit result, including a finished review with blocking findings.
+        # A recorded unit can resume a launched turn at a usage limit, or after its provider refused
+        # the content (`runtime`: the selector leaves the refused pair out, a second refusal stops).
+        # Its other ends keep their ordinary unit result, including a finished review with blocking findings.
         from unit_continue import recorded_leg
         if (status == 'done' and meta.get('launch_started') == '1' and recorded_leg(meta)
-                and not verdict_pass(meta) and not readable_result(meta)
-                and (meta.get('note') == 'dead-capacity' or meta.get('failure_class') == 'capacity'
-                     or _closed_native_capacity(status, meta, jobs=jobs, lines=lines))):
-            return 'capacity'
+                and not verdict_pass(meta) and not readable_result(meta)):
+            if (meta.get('note') == 'dead-capacity' or meta.get('failure_class') == 'capacity'
+                    or _closed_native_capacity(status, meta, jobs=jobs, lines=lines)):
+                return 'capacity'
+            if DR.refused_candidate(meta):
+                return 'runtime'
         return None
     if meta.get('worker_type') == 'owner' and DR.never_started(status, meta):
         # The launch fence is the execution boundary. A reservation may carry a

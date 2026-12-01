@@ -1439,6 +1439,14 @@ def _fixed_provider_refusal(kind, source):
             and refused_candidate(source) is not None)
 
 
+def _refusal_reselect(jobs, aid, source):
+    """A settled no-alternative refusal: the parent's next explicit start may run its exact claim
+    again with a new pin or model (the selector still leaves the refused pair out)."""
+    attention = _read(_directory(jobs) / "attention/by-source" / (_id(aid) + ".json")) or {}
+    return (refused_candidate(source) is not None
+            and (attention.get("attention") or {}).get("reason") == PROVIDER_REFUSAL_NO_ALTERNATIVE)
+
+
 def _provider_refusal_attention(source):
     return {"state": "needs-attention", "reason": PROVIDER_REFUSAL_NO_ALTERNATIVE,
             "source_attempt_id": source["attempt_id"], "node": source.get("route_node") or "__owner__",
@@ -2415,6 +2423,7 @@ def validate_claim_source(jobs, lines, record, *, owned_launch=None):
         raise DC.DispatchContractError('replacement-claim-drift')
     rows = _rows(lines); prior = record['original_attempt_id']
     if (recovery_delivery_state(jobs, prior) == 'settled'
+            and not (prior in rows and _refusal_reselect(jobs, prior, rows[prior][1]))
             and not _identity_refusal_reentry(jobs, lines, prior, record, allow_registered=True,
                                               allow_launch_claimed=True, owned_launch=owned_launch)):
         raise DC.DispatchContractError('replacement-duty-settled')
@@ -2761,10 +2770,11 @@ def _command(jobs, record, source, replay):
     if prompt.is_symlink() or (not _write_once(prompt.parent,prompt,raw) and prompt.read_bytes()!=raw):
         raise DC.DispatchContractError('replacement-task-conflict')
     unit = source.get('capability') == 'unit'
-    if ((source.get('worker_type') == 'frame' or unit)
-            and (record.get('proof') or {}).get('death_kind') == 'capacity'):
+    kind = (record.get('proof') or {}).get('death_kind')
+    if (source.get('worker_type') == 'frame' or unit) and kind == 'capacity' or unit and kind == 'runtime':
         # Use the route's ordinary selector and the node's sealed profile, scope and role.
-        # A unit also uses the normal continuation session decision and the unfinished cycle.
+        # A unit also uses the normal continuation session decision and the unfinished cycle;
+        # after a provider refusal (its only `runtime` end) the selector leaves the refused pair out.
         command = [sys.executable, str(root/'utilities/dispatch-owner.py'), '--start',
                    '--route-evidence', record['route_file'], '--route-node', source['route_node'],
                    '--jobs', str(Path(jobs).resolve()), '--worktree', replay['worktree'],
@@ -3069,10 +3079,8 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
     if recovery_delivery_state(jobs, aid) == "settled":
         if not resume_capacity:
             return {"state": "not-applicable"}
-        attention = _read(_directory(jobs) / "attention/by-source" / (_id(aid) + ".json")) or {}
-        can_reselect = (refused_candidate(source) is not None
-                        and (attention.get("attention") or {}).get("reason") == PROVIDER_REFUSAL_NO_ALTERNATIVE)
-        if not can_reselect and not _identity_refusal_reentry(jobs, lines, aid, allow_registered=True):
+        if not _refusal_reselect(jobs, aid, source) and not _identity_refusal_reentry(
+                jobs, lines, aid, allow_registered=True):
             return {"state": "not-applicable"}
     unit = source.get('capability') == 'unit'
     if unit and not resume_capacity:
@@ -3119,7 +3127,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
             moved = (route_authority.moved_owner_harness(current_route, launch_input(jobs, aid, source).get('harness'))
                      if source.get('worker_type') == 'owner' else None)
             hold_source = {**source, 'harness': moved, 'model': None} if moved else source
-            hold = None if refused and source.get("worker_type") == "owner" else _capacity_hold(
+            hold = None if refused and (unit or source.get("worker_type") == "owner") else _capacity_hold(
                 jobs, hold_source, None if moved else _retry_model(source, kind),
                 allow_frame_peer=(kind == "capacity" and source.get("worker_type") == "frame"))
             if unit:
