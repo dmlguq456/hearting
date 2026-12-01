@@ -611,9 +611,11 @@ _SECTION_FIELDS = (
     ("limits", (), ("한계", "limitation", "limits", "open risk")),
     # "하지 않은 것" lists what the work left to others on purpose (install, merge): follow-ups.
     ("follow_up", ("6",), ("후속", "하지", "follow-up", "follow up", "follow-ups", "not done")),
-    # "근거" and "실행한 것" are where review reports list what they ran and observed.
-    ("verified", ("4",), ("검증", "시험", "검사", "명령", "근거", "qa", "verification", "validation", "checks", "tests",
-                          "testing", "evidence")),
+    # Only a heading that says checks were run ("실행한 것" too, in `_section_field`). "근거" / "evidence"
+    # names what a conclusion rests on -- a file list, a path alias, a description -- so its lines are
+    # neither the checks nor a place a failure word is read from.
+    ("verified", ("4",), ("검증", "시험", "검사", "명령", "qa", "verification", "validation", "checks", "tests",
+                          "testing")),
     ("changed", ("1",), ("변경 개요", "변경 사항", "변경 내용", "수정 사항", "수정 내용", "변경 파일", "바뀐 것", "고친 것", "고친 행동", "사용자용",
                          "change overview", "changes", "what changed")),
 )

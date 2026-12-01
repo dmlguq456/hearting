@@ -555,6 +555,27 @@ class CompletionSummaryTest(unittest.TestCase):
         self.assertEqual(sections['verified'], ['focused checks PASS'])
         self.assertEqual(sections['remaining'], ['전체 시험은 180초 제한에서 중단, CI 미확인'])
 
+    def test_an_evidence_heading_is_not_the_checks(self):
+        # A publish report's "근거" section lists the files the result rests on and a path alias.
+        no_checks = "검증: " + WI.ui_translator()("completion.no_checks")
+        listed = "## 해결하지 않은 범위\n- 없음\n\n## 근거\nP/state.json, P/evidence/, P/run.log\n(P = /srv/run/publish-1)\n"
+        spans = "## 해결하지 않은 범위\n- 없음\n\n## 근거\n`P/state.json`, `P/evidence/`\nP = /srv/run/publish-1\n"
+        for label, report in (("file list and alias", listed), ("code spans", spans),
+                              ("english", listed.replace("## 근거", "## Evidence"))):
+            with self.subTest(label):
+                self.assertNotIn("verified", WI.report_sections(report))
+                self.report.write_text(report)
+                lines = WI.completion_summary(self.route, self.report).splitlines()
+                self.assertEqual([line for line in lines if line.startswith("검증:")], [no_checks])
+                self.assertFalse([line for line in lines if "P/state.json" in line or "publish-1" in line])
+        # A failure word in what the evidence describes is not a failed check.
+        self.assertEqual(self._result("## 근거\n- 이전 시도는 실패했고 그 로그는 P/run.log\n\n## 남은 것\n- 없음\n"), "결과: 완료")
+        # A section the report itself calls its checks is still read, next to an evidence section.
+        both = "## 검증\npython3 tools/check.py 통과\n\n## 근거\nP/state.json\n"
+        self.assertEqual(WI.report_sections(both), {"verified": ["python3 tools/check.py 통과"]})
+        self.assertEqual(WI.report_sections("## 실행한 것\nobserved PASS\n## 근거\nP/run.log\n"), {"verified": ["observed PASS"]})
+        self.assertEqual(WI.report_sections("## 검증 근거\nobserved PASS\n"), {"verified": ["observed PASS"]})
+
     def test_fenced_headings_and_unrecognized_subsections_do_not_leak_into_checks(self):
         text = '## 시험\nobserved PASS\n```md\n## 미검증\nnot a report section\n```\n#### File inventory\na.py\n'
         sections = WI.report_sections(text, numbered=True)
