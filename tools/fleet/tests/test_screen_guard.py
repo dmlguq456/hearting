@@ -280,6 +280,30 @@ class ScreenGuardTest(unittest.TestCase):
         self.assertTrue(select.select((), (slave,), (), 0)[1], "room for the restore")
         guard.close()
 
+    def test_a_frame_not_taken_for_the_grace_no_longer_holds_input(self):
+        """12-01: a key waits for the frame in flight until the terminal has not taken it for
+        QUIT_GRACE; then the key is read past curses, so q quits a terminal that stopped reading."""
+        keys, typed = os.pipe()
+        self.addCleanup(os.close, keys)
+        self.addCleanup(os.close, typed)
+        clock = [0.0]
+        screen = FakeScreen()
+        screen.gate = threading.Event()
+        guard = screen_guard.ScreenGuard(budget=0.05, writable=lambda: True,
+                                         clock=lambda: clock[0]).attach(screen, fd=-1, input_fd=keys)
+        self.addCleanup(guard.close)
+        self.addCleanup(screen.gate.set)   # runs first: the write ends, then close settles
+        guard.timeout(0)
+        first_frame(guard, screen)
+        frame(guard)                       # blocked: nobody reads the terminal
+        before = list(screen.calls)
+        os.write(typed, b"q")
+        self.assertEqual(guard.getch(), -1, "a key still waits for a frame in flight")
+        clock[0] += screen_guard.QUIT_GRACE
+        self.assertEqual(guard.getch(), ord("q"))
+        self.assertEqual(guard.getch(), -1)
+        self.assertEqual(screen.calls, before, "no curses call may race the pending write")
+
     def test_first_frame_is_written_in_full(self):
         """Render's raw mouse-mode write follows the first paint; it must not split it."""
         screen = FakeScreen()
@@ -533,8 +557,14 @@ def _explorer_child(directory, old, data, state):
             _append_event(directory, event="restart", target=str(target), hold=self.hold())
             return super().restart(target, argv, viewer_state, stderr_fd=stderr_fd)
 
+    class Guard(screen_guard.ScreenGuard):
+        def _write(self):
+            super()._write()
+            if not self._done.is_set():    # the frame is still in flight past its budget
+                _append_event(directory, event="write-pending")
+
     follower = Follower(Path(old), env={"HARNESS_DATA_ROOT": data, "HARNESS_STATE_ROOT": state})
-    guard = screen_guard.ScreenGuard(repaint_after=0.5)
+    guard = Guard(repaint_after=0.5)
     return fleet_main._run_live(render, collect, None, "both", 0.2, follower=follower, guard=guard)
 
 
@@ -575,6 +605,13 @@ class Terminal:
                 continue
             self.received.extend(data)
         return until() if until is not None else True
+
+    def take(self, size):
+        """Read at most ``size`` bytes once: a terminal that takes a little, then nothing."""
+        try:
+            self.received.extend(os.read(self.master, size))
+        except (BlockingIOError, OSError):
+            pass
 
     def fill(self):
         """Leave the output queue as full as a terminal that stopped reading would.
@@ -696,6 +733,7 @@ class RealTerminalTest(unittest.TestCase):
 
         started = terminal.read_for(45, ready)
         self.assertTrue(started, self.stderr_log())
+        self.events_before_fill = len(self.events())
         terminal.fill()                    # the terminal stops reading
         first = self.progress()["collects"]
         self.assertTrue(_wait(lambda: self.progress()["collects"] >= first + 2, 10),
@@ -706,12 +744,26 @@ class RealTerminalTest(unittest.TestCase):
         """RV-1042 S1: mouse reporting goes off after the frame in flight, and the quit
         does not wait for the terminal to read again."""
         terminal = self.stalled_explorer(wait_for_input_modes=True)
+        # 12-01: q comes while a frame is in flight. The terminal takes a few bytes once the
+        # stall is past the repaint threshold, the guard starts a full repaint larger than that
+        # room, and its write stays blocked on a terminal that reads no more.
+        pending = lambda: any(event.get("event") == "write-pending"  # noqa: E731
+                              for event in self.events()[self.events_before_fill:])
+        time.sleep(0.6)                    # longer than the fixture's repaint threshold
+        for _ in range(16):
+            if pending():
+                break
+            terminal.take(256)
+            _wait(pending, 0.6)
+        self.assertTrue(pending(), self.stderr_log())
+        before = self.progress().get("collects")
         deadline = time.monotonic() + 15
         os.write(terminal.master, b"q")
         try:
             terminal.child.wait(timeout=deadline - time.monotonic())
         except subprocess.TimeoutExpired:
-            self.fail("explorer did not exit within 15 seconds of q\n" + self.stderr_log())
+            self.fail("explorer did not exit within 15 seconds of q (collects %s -> %s)\n%s"
+                      % (before, self.progress().get("collects"), self.stderr_log()))
         self.assertEqual(terminal.child.returncode, 0)
         terminal.read_for(1.0)
         self.assertIn(b"\x1b[?1006l\x1b[?1002l", bytes(terminal.received).rsplit(b"~", 1)[-1])

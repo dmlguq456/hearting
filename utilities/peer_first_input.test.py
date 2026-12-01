@@ -256,6 +256,21 @@ class RetainedIntentTest(Fixture):
         self.assertNotEqual(ref2, ref)
         self.assertEqual(self.adds[before:], [("A", OTHER_SID, "delivery-peer-" + ref2)])
 
+    def test_07_resent_first_input_says_whether_it_was_already_received(self):
+        body = "same first prompt sent twice"
+        ref = self.prompt(body)
+        before = len(self.adds)
+        status, waiting = self.command("prompt", PANE, body)
+        self.assertEqual((status, REF.search(waiting)[1], len(self.adds)), (0, ref, before), waiting)
+        self.assertIn("prompted=queued", waiting)
+        self.assertIn("reason=awaiting-native-receiver", waiting)
+        self.mark_first(ref, received=True)
+        status, again = self.command("prompt", PANE, body)
+        self.assertEqual((status, REF.search(again)[1], len(self.adds)), (0, ref, before), again)
+        self.assertIn("prompted=true", again)
+        self.assertIn("reason=already-received", again)
+        self.assertEqual(self.records[-1]["receipt"], "native-process:already-received")
+
     def test_07_same_recipient_at_another_address_and_same_address_on_another_server(self):
         ref = self.prompt("same prompt after a window move")
         self.mark_first(ref, received=True)

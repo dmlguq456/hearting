@@ -576,7 +576,7 @@ def completion_marker_gate(
                     raise DispatchContractError("saved-resource-output-changed", dep)
                 continue
             missing.append(dep)
-            _resource_predecessor_action(route, dep, resource_actions, route_file)
+            _resource_predecessor_action(route, dep, resource_actions, route_file, jobs)
             continue
         try:
             marker = json.loads(marker_path.read_text(encoding="utf-8"))
@@ -1494,12 +1494,12 @@ RESOURCE_STAGE_UNSETTLED = "resource-stage-unsettled"
 RESOURCE_STAGE_UNOBSERVABLE = "resource-stage-unobservable"
 
 
-def _resource_predecessor_action(route, dep: str, actions: dict, route_file=None) -> None:
+def _resource_predecessor_action(route, dep: str, actions: dict, route_file=None, jobs=None) -> None:
     """A resource predecessor with no current marker is continued, never waited on."""
     node = next((row for row in route.get("nodes", []) if row.get("id") == dep), None)
     try:
         import worker_bootstrap as wb
-        step = wb.human_run_step(route, route_file, node) if route_file else ""
+        step = wb.human_run_step(route, route_file, node, jobs) if route_file else ""
     except Exception:  # advisory text only: the refusal itself is unchanged
         step = ""
     if node is not None and node.get("kind") == "resource-runner":

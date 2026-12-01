@@ -207,6 +207,23 @@ class CodexDispatchModelEligibilityTest(unittest.TestCase):
         result = WRAPPER.resolve_model_settings(selection(profile="deep"))
         self.assertEqual((result["source"], result["model"]), ("profile", shipped_policy()["CFG_TIER_DEEP_MODEL"]))
 
+    def test_a_codex_leg_started_by_a_claude_worker_selects_from_the_codex_user_table(self):
+        # 2026-12-01: the wrapper selects the model before it builds its own worker home, in
+        # the Claude worker's environment, whose pin names the Claude user home. A Claude table
+        # carrying every Codex shipped key was read as Codex's, and the leg launched as `opus`.
+        shipped, deep = SHIPPED_CONF.read_text(encoding="utf-8"), shipped_policy()["CFG_TIER_DEEP_MODEL"]
+        mask, claude, codex = (self.tmp / name for name in ("mask", "claude", "codex"))
+        for home, model in ((claude, "opus"), (codex, "user-codex-deep")):
+            (home / "agent-config").mkdir(parents=True)
+            (home / "agent-config/models.conf").write_text(
+                shipped.replace(f"CFG_TIER_DEEP_MODEL={deep}", f"CFG_TIER_DEEP_MODEL={model}"), encoding="utf-8")
+        mask.mkdir()
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(mask), "HEARTING_WORKER_HOME": str(mask),
+                                          "HEARTING_MODEL_CONFIG_HOME": str(claude), "CODEX_HOME": str(codex)}):
+            result = WRAPPER.resolve_model_settings(
+                selection(profile="deep", role="deep maker", dispatch_depth=2, worker_type="stage"))
+        self.assertEqual((result["source"], result["model"]), ("profile", "user-codex-deep"))
+
     def _stage_args(self, route, node, worker_type="stage", **over):
         args = selection(profile="top", route_file=route, dispatch_depth=2, worker_type=worker_type,
                          role="deep reviewer", **over)

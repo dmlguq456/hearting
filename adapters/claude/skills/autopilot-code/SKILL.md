@@ -1,13 +1,13 @@
 ---
 # GENERATED METADATA — edit harness-manifest.json, then run tools/generate.py.
 description: "Use when source code must be implemented, debugged, refactored, or code-audited through a plan, execution, test, and report loop. Owns source changes; default preset. Not for requirements-only changes, new empirical experiments, or document-only editing."
-argument-hint: "--mode dev|debug <task/plan/error description> [--from <step>] [--intensity direct|quick|standard|strong|thorough|adversarial] [--user-refine]"
+argument-hint: "<task/plan/error description> [--from <step>] [--intensity direct|quick|standard|strong|thorough|adversarial] [--user-refine]"
 disable-model-invocation: true
 metadata:
   group: entry
   fam: code
   invocation_class: entry-router
-  modes: ["dev", "debug", "audit"]
+  modes: ["dev"]
   blurb: "Code-work entrypoint that detects spec context and closes the plan→execute→test→report loop."
   use_when: "Use when source code must be implemented, debugged, refactored, or code-audited through a plan, execution, test, and report loop. Owns source changes; default preset."
   not_for: "Not for requirements-only changes, new empirical experiments, or document-only editing."
@@ -42,7 +42,6 @@ Read the complete portable procedure files listed here when they apply; this log
 
 - `capabilities/autopilot-code/references/arguments-and-decisions.md`
 - `capabilities/autopilot-code/references/context-and-guards.md`
-- `capabilities/autopilot-code/references/debug-audit.md`
 - `capabilities/autopilot-code/references/dev-pipeline.md`
 - `capabilities/autopilot-code/references/owner-execution.md`
 - `capabilities/autopilot-code/references/pipeline-summary-safety.md`

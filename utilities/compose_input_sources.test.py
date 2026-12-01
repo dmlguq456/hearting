@@ -10,10 +10,10 @@ import json
 import importlib.util
 import io
 import os
+import random
 import shutil
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -371,14 +371,17 @@ class ParentOutputEnvTest(SourceBase):
                          str(P.cycle_dir(self.root, record["campaign_id"], record["cycle_id"], record) / "artifacts"))
         self.assertEqual(env, self.env(route_file, start=False))
 
-    def test_a163_5b_campaign_previous_cycle_else_no_variable(self):
+    def test_a163_5b_no_parent_and_no_sealed_input_sources_means_no_variable(self):
+        """The campaign's previous cycle may be unrelated work, so it is never named as the source."""
         first = self.cycle()
         _route, route_file = self.route("direct", slug="second", campaign_key="k163")
         fresh_file = self.route("direct", slug="first-of-fresh", campaign_key="fresh")[1]
         self.assertNotIn(PARENT_VAR, self.env(fresh_file))
-        second = self.env(route_file)
-        self.assertEqual(second[PARENT_VAR], str((Path(first["cycle_dir"]) / "artifacts").resolve()))
-        # The campaign's first cycle has no predecessor.
+        with mock.patch.object(P, "same_flow_source_cycle", wraps=P.same_flow_source_cycle) as guess:
+            second = self.env(route_file)
+            self.assertNotIn(PARENT_VAR, self.env(route_file, start=False))
+        self.assertNotIn(PARENT_VAR, second)
+        guess.assert_not_called()  # no campaign cycle record is read for it either
         record = P.read_cycle_record(self.root, first["cycle_id"])
         self.assertNotIn(PARENT_VAR, P._env_for(self.root, record))
         # The degraded `_unassigned` container asserts no shared goal.
@@ -386,15 +389,17 @@ class ParentOutputEnvTest(SourceBase):
             env = self.env(self.route("direct", slug=slug)[1])
             self.assertNotIn(PARENT_VAR, env)
 
-    def test_a163_5c_priority_parent_then_input_sources_then_campaign(self):
+    def test_a163_5c_priority_parent_then_input_sources_else_none(self):
         c1, c2 = self.cycle(), self.cycle()
         c3 = self.cycle()
         record = P.read_cycle_record(self.root, c3["cycle_id"])
         artifacts = lambda cycle: str((Path(cycle["cycle_dir"]) / "artifacts").resolve())
         sealed = {"nodes": [{"input_sources": {"plan.md": {"cycle_id": c1["cycle_id"], "path": "x"}}}]}
-        self.assertEqual(P._env_for(self.root, record)[PARENT_VAR], artifacts(c2))
+        self.assertNotIn(PARENT_VAR, P._env_for(self.root, record))
+        self.assertNotIn(PARENT_VAR, P._env_for(self.root, record, {"nodes": [{"id": "execute", "inputs": ["task"]}]}))
         self.assertEqual(P._env_for(self.root, record, sealed)[PARENT_VAR], artifacts(c1))
         with_parent = {**record, "parent_cycle_id": c2["cycle_id"]}
+        self.assertEqual(P._env_for(self.root, with_parent)[PARENT_VAR], artifacts(c2))
         self.assertEqual(P._env_for(self.root, with_parent, sealed)[PARENT_VAR], artifacts(c2))
 
     def test_a163_5d_staged_owner_launch_env_has_the_variable(self):
@@ -443,6 +448,154 @@ class ParentOutputEnvTest(SourceBase):
         self.assertEqual(len(dispatch_calls), 1, [cmd for cmd, _env in seen])
         self.assertEqual(len(seen), len(version_probes) + 1, [cmd for cmd, _env in seen])
         self.assertNotIn(PARENT_VAR, dispatch_calls[0][1])
+
+
+def _read_every_record_source_cycle(root, campaign_id, *, capability, route_chain_identity=None):
+    """The selection as it was before it read newest first: every record of the campaign, then two passes."""
+    campaign = P.read_campaign(root, campaign_id)
+    cycles = (campaign or {}).get("cycles")
+    if (not campaign or campaign.get("degraded") is True or campaign.get("key") == P.UNASSIGNED_KEY
+            or not isinstance(cycles, list) or not cycles):
+        return None
+    records = {}
+    for cycle_id in dict.fromkeys(cycles):
+        row = P.read_cycle_record(root, cycle_id) if isinstance(cycle_id, str) else None
+        if row is not None and row.get("campaign_id") == campaign_id:
+            records[cycle_id] = row
+    begin_cycle = {rec["route_id"]: cycle_id for cycle_id, rec in records.items() if rec.get("route_id")}
+    session_cycles = set()
+    for route_id in (P._session_route_ids(root, campaign, route_chain_identity) if route_chain_identity else ()):
+        found = begin_cycle.get(route_id)
+        if found is None:
+            try:
+                for ancestor in P._route_lineage(root, route_id):
+                    found = found or begin_cycle.get(ancestor["route_id"])
+            except Exception:
+                continue
+        if found is not None:
+            session_cycles.add(found)
+    for cycle_id in reversed(cycles):
+        if cycle_id in session_cycles:
+            return cycle_id
+    for cycle_id in reversed(cycles):
+        rec = records.get(cycle_id)
+        route_capability = rec.get("route_capability") if rec else None
+        if not route_capability and rec and rec.get("route_file"):
+            try:
+                route_file = Path(rec["route_file"]).resolve(strict=True)
+                if route_file.is_relative_to(Path(root).resolve()):
+                    route_capability = (P._read_json(route_file) or {}).get("capability")
+            except Exception:
+                pass
+        if route_capability == capability:
+            return cycle_id
+    return None
+
+
+class SameFlowNewestFirstTest(unittest.TestCase):
+    """The compose-time source reads a campaign's records newest first and stops at the answer, which
+    is the answer reading every record gave (fabricated records; no producer state)."""
+
+    CAPABILITIES = ("autopilot-code", "autopilot-refine", "research")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.reads = []
+
+    @contextlib.contextmanager
+    def fabricated(self, cycles, records, composed=(), lineage=None):
+        campaign = {"campaign_id": "cmp-x", "key": "mixed", "cycles": cycles}
+        lineage = lineage or {}
+
+        def read_record(_root, cycle_id):
+            self.reads.append(cycle_id)
+            return dict(records[cycle_id]) if cycle_id in records else None
+
+        def route_lineage(_root, route_id):
+            if lineage.get(route_id) is None:
+                raise ValueError("route-unreadable")
+            return [{"route_id": ancestor} for ancestor in lineage[route_id]]
+
+        with mock.patch.object(P, "read_campaign", side_effect=lambda _root, _id: campaign), \
+                mock.patch.object(P, "read_cycle_record", side_effect=read_record), \
+                mock.patch.object(P, "_session_route_ids", return_value=set(composed)), \
+                mock.patch.object(P, "_route_lineage", side_effect=route_lineage):
+            yield
+
+    def both(self, capability, identity=("claude", "sess-A")):
+        """(answer reading every record, answer newest first, records read by each)."""
+        self.reads.clear()
+        every = _read_every_record_source_cycle(self.root, "cmp-x", capability=capability,
+                                                route_chain_identity=identity)
+        every_reads = len(self.reads)
+        self.reads.clear()
+        newest = P.same_flow_source_cycle(self.root, "cmp-x", capability=capability, route_chain_identity=identity)
+        return every, newest, every_reads, len(self.reads)
+
+    def scenario(self, rng):
+        routes = [f"rt-{n:03d}" for n in range(rng.randint(2, 20))]
+        cycles = [f"cyc_{n:032x}" for n in range(rng.randint(0, 40))]
+        if cycles and rng.random() < 0.1:
+            cycles.append(rng.choice(cycles))
+        records = {}
+        for cycle_id in cycles:
+            roll = rng.random()
+            if roll < 0.05:
+                continue  # a record that cannot be read
+            record = {"cycle_id": cycle_id, "campaign_id": "cmp-other" if roll < 0.1 else "cmp-x",
+                      "route_id": rng.choice(routes)}
+            if rng.random() < 0.85:
+                record["route_capability"] = rng.choice(self.CAPABILITIES)
+            else:  # an older record names only its route file
+                route_file = self.root / f"{cycle_id}.json"
+                route_file.write_text(json.dumps({"capability": rng.choice(self.CAPABILITIES)}), encoding="utf-8")
+                record["route_file"] = str(route_file)
+            records[cycle_id] = record
+        continuations = [f"rt-c{n}" for n in range(rng.randint(0, 3))]
+        lineage = {}
+        for route_id in routes + continuations:
+            roll = rng.random()
+            if roll < 0.1:
+                lineage[route_id] = None
+            elif route_id in continuations or roll < 0.3:
+                lineage[route_id] = [route_id, *rng.sample(routes, rng.randint(1, 2))]
+            else:
+                lineage[route_id] = [route_id]
+        composed = set(rng.sample(routes, rng.randint(0, min(5, len(routes))))) | set(continuations)
+        return cycles, records, composed, lineage
+
+    def test_newest_first_gives_the_answer_reading_every_record_gave(self):
+        rng = random.Random(1201)
+        for trial in range(300):
+            cycles, records, composed, lineage = self.scenario(rng)
+            identity = None if trial % 5 == 0 else ("claude", "sess-A")
+            capability = rng.choice(self.CAPABILITIES)
+            with self.subTest(trial=trial), self.fabricated(cycles, records, composed, lineage):
+                every, newest, every_reads, newest_reads = self.both(capability, identity)
+                self.assertEqual(newest, every)
+                self.assertLessEqual(newest_reads, every_reads)
+
+    def test_a_2435_cycle_campaign_is_read_back_only_to_the_answer(self):
+        cycles = [f"cyc_{n:032x}" for n in range(2435)]
+        records = {cycle_id: {"cycle_id": cycle_id, "campaign_id": "cmp-x", "route_id": f"rt-{n}",
+                              "route_capability": "research"} for n, cycle_id in enumerate(cycles)}
+        records[cycles[-3]]["route_capability"] = "autopilot-code"
+        # No composed route of this session: the newest code cycle, 3 records instead of 2,435.
+        with self.fabricated(cycles, records):
+            self.assertEqual(self.both("autopilot-code"), (cycles[-3], cycles[-3], 2435, 3))
+        # The session's newest composed route began the fifth newest cycle: 5 records.
+        records[cycles[-5]]["route_id"] = "rt-own"
+        lineage = {"rt-own": ["rt-own"], "rt-7": ["rt-7"], "rt-cont": ["rt-cont", "rt-2433"]}
+        with self.fabricated(cycles, records, composed={"rt-own", "rt-7"}, lineage=lineage):
+            self.assertEqual(self.both("autopilot-code"), (cycles[-5], cycles[-5], 2435, 5))
+        # A composed continuation whose lineage names a newer cycle's route: every record, the same answer.
+        with self.fabricated(cycles, records, composed={"rt-own", "rt-cont"}, lineage=lineage):
+            self.assertEqual(self.both("autopilot-code"), (cycles[-2], cycles[-2], 2435, 2435))
+        # A campaign that lists a cycle twice is read whole, as before.
+        with self.fabricated(cycles + [cycles[0]], records, composed={"rt-own"}, lineage=lineage):
+            self.assertEqual(self.both("autopilot-code"), (cycles[-5], cycles[-5], 2435, 2435))
 
 
 NATIVE_ENV = ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
@@ -598,30 +751,27 @@ class SameFlowLedgerTest(SourceBase):
             route = self.compose(parent_cycle_id=x["cycle_id"])
         self.assertEqual(self.source_cycle(route), {x["cycle_id"]})
 
-    def test_a163f_4_the_parent_output_env_follows_the_same_rule_at_start(self):
-        y = self.flow_cycle("sess-A")
-        x = self.flow_cycle("sess-B")
-        with self.session("sess-A"):
-            route, route_file = self.route("direct", slug="next-a", campaign_key="mixed")
-            R._record_route_chain(route, str(route_file), "compose")
-            env = P.prepare_route_artifact_env(route_file, start=True, jobs=self.jobs)
-        self.assertEqual(env[PARENT_VAR], str((Path(y["cycle_dir"]) / "artifacts").resolve()))
-        # a route composed by nobody we can see falls to the capability rule: the newest code
-        # cycle before it, which is now sess-A's `next-a` -- not sess-A's older Y by session
-        with self.session("sess-C"):
-            other, other_file = self.route("direct", slug="next-c", campaign_key="mixed")
-            env = P.prepare_route_artifact_env(other_file, start=True, jobs=self.jobs)
-        record = P.read_cycle_record(self.root, env["AGENT_ARTIFACT_CYCLE_ID"])
-        previous = P.read_campaign(self.root, record["campaign_id"])["cycles"][-2]
-        self.assertNotIn(previous, (y["cycle_id"], x["cycle_id"]))
-        self.assertEqual(env[PARENT_VAR], str(P._cycle_artifacts_dir(self.root, previous)))
+    def test_a163f_4_a_route_with_no_sealed_source_gets_no_parent_output_env(self):
+        """The session's latest cycle (here a refine cycle) or the newest code cycle may be unrelated work:
+        a route with neither a parent nor sealed input_sources gets no variable, whoever composed it."""
+        self.flow_cycle("sess-A")
+        self.flow_cycle("sess-B")
+        self.flow_cycle("sess-A", capability="autopilot-refine", mode="default")
+        for sid, slug in (("sess-A", "next-a"), ("sess-C", "next-c"), (None, "next-none")):
+            with self.session(sid):
+                route, route_file = self.route("direct", slug=slug, campaign_key="mixed")
+                if sid:
+                    R._record_route_chain(route, str(route_file), "compose")
+                env = P.prepare_route_artifact_env(route_file, start=True, jobs=self.jobs)
+            self.assertNotIn(PARENT_VAR, env, slug)
+            self.assertEqual(env, P.prepare_route_artifact_env(route_file, start=False, jobs=self.jobs), slug)
 
-    def test_a163f_4b_the_composing_anchor_is_the_same_whichever_process_prepares_the_env(self):
-        """Start (depth 0), an owner launch, a worker and a bare supervisor all read the composing session."""
+    def test_a163f_4b_a_sealed_source_is_the_same_whichever_process_prepares_the_env(self):
+        """Start (depth 0), an owner launch, a worker and a bare supervisor all read the route's own parent."""
         y = self.flow_cycle("sess-A")
         self.flow_cycle("sess-B")
         with self.session("sess-A"):
-            route, route_file = self.route("direct", slug="next-a", campaign_key="mixed")
+            route, route_file = self.route("direct", slug="next-a", parent_cycle_id=y["cycle_id"])
             R._record_route_chain(route, str(route_file), "compose")
         expected = str((Path(y["cycle_dir"]) / "artifacts").resolve())
         seen = {}
@@ -629,47 +779,8 @@ class SameFlowLedgerTest(SourceBase):
                                   ("worker-session", "worker-D", 1), ("bare-supervisor", None, None),
                                   ("other-session", "sess-B", None)):
             with self.session(sid, depth):
-                seen[label] = P.prepare_route_artifact_env(route_file, start=True, jobs=self.jobs)[PARENT_VAR]
+                seen[label] = P.prepare_route_artifact_env(route_file, start=True, jobs=self.jobs).get(PARENT_VAR)
         self.assertEqual(seen, {label: expected for label in seen})
-        with self.session("worker-D", 1):
-            self.assertIsNone(self.chain.writer_identity())
-            self.assertEqual(self.chain.composing_anchor(route["route_id"]), ("claude", "sess-A"))
-
-    def test_a163f_4d_an_older_composing_ledger_is_found_past_more_than_sixty_four_newer_unrelated_ones(self):
-        """The composing session is found by the route's own creation time, not by how many ledgers are newer."""
-        y = self.flow_cycle("sess-A")
-        self.flow_cycle("sess-B")                      # a newer same-capability cycle: the wrong answer if the anchor is missed
-        with self.session("sess-A"):
-            route, route_file = self.route("direct", slug="next-a", campaign_key="mixed")
-            R._record_route_chain(route, str(route_file), "compose")
-        now = time.time()
-        os.utime(route_file, (now - 2000, now - 2000))                         # the route was written long ago
-        with self.session("sess-A"):
-            os.utime(self.chain.ledger_path("claude", "sess-A"), (now - 1000, now - 1000))
-        unrelated = {"route_id": "rt-" + "9" * 32, "artifact_root": str(self.root), "campaign_key": "mixed"}
-        for n in range(self.chain.ANCHOR_SCAN_FILES + 6):
-            sid = f"busy-{n}"
-            with self.session(sid):
-                self.assertTrue(self.chain.append("claude", sid, self.chain.build_line(
-                    unrelated, event="compose", harness="claude", session_id=sid, route_file="/x/route.json")))
-        expected = str((Path(y["cycle_dir"]) / "artifacts").resolve())
-        with self.session(None):
-            self.assertEqual(P.prepare_route_artifact_env(route_file, start=True, jobs=self.jobs)[PARENT_VAR], expected)
-
-    def test_a163f_4c_two_sessions_claiming_one_route_and_a_start_only_line_give_no_anchor(self):
-        route = {"route_id": "rt-" + "1" * 32, "artifact_root": str(self.root), "campaign_key": "mixed"}
-        for sid, event in (("sess-A", "compose"), ("sess-B", "compose"), ("sess-C", "start")):
-            with self.session(sid):
-                line = self.chain.build_line(route, event=event, harness="claude", session_id=sid,
-                                             route_file="/x/route.json")
-                self.assertTrue(self.chain.append("claude", sid, line))
-        with self.session("sess-C"):
-            self.assertIsNone(self.chain.composing_anchor(route["route_id"]))
-        lone = {**route, "route_id": "rt-" + "2" * 32}
-        with self.session("sess-A"):
-            self.assertTrue(self.chain.append("claude", "sess-A", self.chain.build_line(
-                lone, event="start", harness="claude", session_id="sess-A", route_file="/x/route.json")))
-            self.assertIsNone(self.chain.composing_anchor(lone["route_id"]))
 
 
 if __name__ == "__main__":

@@ -185,6 +185,10 @@ def _mark_dispatch_child_sessions(sessions, jobs):
         # unrelated interactive session as that job's child (misattribution, not enrichment).
         if getattr(j, 'source', None) == 'plugin-queue':
             continue
+        # A proc-scanned loop is a script, not a harness session; its cwd (often $HOME
+        # after `cd "$AGENT_SCAN_ROOT"`) proves nothing about a session sitting there.
+        if getattr(j, 'source', None) == 'proc' and str(getattr(j, 'mode', '') or '').startswith('loop/'):
+            continue
         if not (getattr(j, 'is_child', False) or getattr(j, 'parent_sid', None)
                 or getattr(j, 'parent_cwd', None) or getattr(j, 'parent_slug', None)):
             continue

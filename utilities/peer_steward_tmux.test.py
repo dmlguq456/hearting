@@ -618,6 +618,66 @@ class TmuxPeerStewardTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         return rows[0]["observation"].get("phase", "waiting")
 
+    def rows(self, layout):
+        ys = sorted({p["rect"]["y"] for p in layout["panes"]})
+        return [sum(p["rect"]["y"] == y for p in layout["panes"]) for y in ys]
+
+    def test_a_retire_arranges_the_window_it_leaves_once(self):
+        # The supervisor and a helper beside it, a plain pane under each: two columns of two.
+        new = self._started_helper()
+        bare = peer_steward.terminal_surface.tmux_address(new)[0]
+        for target in (self.pane, bare):
+            self.assertEqual(self.tmux("split-window", "-d", "-v", "-t", target, "sleep 600").returncode, 0)
+        rest = [p for p in self.panes() if p != bare]
+        self.assertEqual(len(rest), 3)
+        with mock.patch("session_tidy.is_worker", return_value=False):
+            rc, out = self.steward("retire", "helper")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("retired=true", out)
+            surface = peer_steward.terminal_surface.TmuxSurface(socket=str(self.socket))
+            layout = surface.layout(self.pane)
+            # Two on top (the supervisor first), the third across the whole bottom row.
+            self.assertEqual(sorted(p["pane_id"] for p in layout["panes"]), sorted(rest))
+            self.assertEqual(self.rows(layout), [2, 1])
+            bottom = max(layout["panes"], key=lambda p: p["rect"]["y"])
+            self.assertEqual(bottom["rect"]["width"], layout["area"]["width"])
+            self.assertEqual(min(layout["panes"], key=lambda p: (p["rect"]["y"], p["rect"]["x"]))["pane_id"],
+                             self.pane)
+            again = peer_steward.terminal_surface.tidy_panes(
+                near=peer_steward.terminal_surface.Near(surface, pane=self.pane))
+            self.assertEqual((again.notes, again.changed), ([], False), again)
+
+    def test_a_retired_pane_is_read_and_arranged_on_its_own_server_never_the_default_one(self):
+        os.environ.pop("TMUX", None)
+        os.environ["TMUX_TMPDIR"] = str(self.root / "d")  # tmux's default server, private to this test
+        (self.root / "d").mkdir()
+        env = dict(self.env, TMUX_TMPDIR=os.environ["TMUX_TMPDIR"])
+
+        def default(*args):
+            return subprocess.run(["tmux", *args], capture_output=True, text=True, env=env, timeout=10,
+                                  check=False)
+        self.assertEqual(default("-f", "/dev/null", "new-session", "-d", "-s", "a1", "-x", "160", "-y", "40",
+                                 "sleep 600").returncode, 0)
+        self.addCleanup(default, "kill-server")
+        for server in (default, self.tmux):
+            for _ in range(2):
+                self.assertEqual(server("split-window", "-d", "-v", "-t", self.pane, "sleep 600").returncode, 0)
+        geometry = "#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height}"
+        before = default("list-panes", "-t", "a1", "-F", geometry).stdout
+        panes = self.panes()
+        self.assertEqual(sorted(default("list-panes", "-t", "a1", "-F", "#{pane_id}").stdout.split()),
+                         sorted(panes))  # the same bare ids on both servers
+        gone = panes[1]
+        plan = peer_steward._tidy_plan(f"{gone}@{os.path.realpath(self.socket)}")
+        self.assertEqual((plan[0].socket, sorted(plan[3])),
+                         (os.path.realpath(self.socket), sorted(p for p in panes if p != gone)))
+        self.assertEqual(self.tmux("kill-pane", "-t", gone).returncode, 0)  # the retire's close
+        with mock.patch("session_tidy.is_worker", return_value=False):
+            peer_steward._tidy_closed(plan)
+        surface = peer_steward.terminal_surface.TmuxSurface(socket=str(self.socket))
+        self.assertEqual(self.rows(surface.layout(self.pane)), [2])  # its own window, side by side
+        self.assertEqual(default("list-panes", "-t", "a1", "-F", geometry).stdout, before)
+
     def test_a_retire_into_copy_mode_waits_and_finishes_once_the_pane_takes_keys(self):
         new = self._started_helper()
         bare = peer_steward.terminal_surface.tmux_address(new)[0]

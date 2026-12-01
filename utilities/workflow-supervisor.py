@@ -4855,7 +4855,7 @@ def cmd_status(args):
         payload["tier_notes"] = tier_notes
     try:  # what the owner types for a next step it runs itself, or what that command still lacks
         import worker_bootstrap as WB
-        steps = {node["id"]: WB.human_run_step(route, route_file, node)
+        steps = {node["id"]: WB.human_run_step(route, route_file, node, jobs)
                  for node in route.get("nodes") or () if node.get("id") in next_stage}
     except Exception:
         steps = {}

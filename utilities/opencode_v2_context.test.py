@@ -327,6 +327,51 @@ class OpenCodeV2ContextTest(unittest.TestCase):
                     command="opencode-fixture",
                 )
 
+    # -- a runtime that gives no answer is not a model without a limit (2026-12-01) -------------------
+    def fake_opencode(self, *, version="exec sleep 5", api="exec sleep 5", debug="echo '{}'"):
+        """An `opencode` stand-in that records each call and answers by subcommand."""
+        calls = self.cwd / "calls"
+        executable = self.cwd / "opencode-fixture"
+        executable.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{calls}"\n'
+            'case "$1" in\n'
+            f"  --version) {version} ;;\n"
+            f"  api) {api} ;;\n"
+            f"  debug) {debug} ;;\n"
+            "esac\n", encoding="utf-8")
+        executable.chmod(0o755)
+        return str(executable), calls
+
+    def prepare(self, executable, environ):
+        return context.prepare_launch_context(
+            model="fixture/catalog-name", context_window="800000", config_content="{}",
+            cwd=str(self.cwd), environ=environ, command=executable)
+
+    def test_a_model_api_that_does_not_answer_in_time_is_an_unavailable_runtime(self):
+        executable, calls = self.fake_opencode()
+        with mock.patch.object(context, "INSPECTION_TIMEOUT_SECONDS", 0.3):
+            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "timed out"):
+                self.prepare(executable, {"OPENCODE_RUNTIME_VERSION": "2.0.32"})
+        self.assertEqual(calls.read_text().splitlines(), ["api --standalone GET /api/model"])
+
+    def test_a_model_api_that_fails_is_an_unavailable_runtime_and_a_missing_model_is_not(self):
+        executable, _calls = self.fake_opencode(api="exit 3")
+        with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "exited 3"):
+            self.prepare(executable, {"OPENCODE_RUNTIME_VERSION": "2.0.32"})
+        answer = json.dumps({"location": self.location, "data": [model_info(model_id="other")]})
+        executable, _calls = self.fake_opencode(api=f"echo '{answer}'")
+        with self.assertRaisesRegex(context.OpenCodeContextError, "missing or ambiguous") as raised:
+            self.prepare(executable, {"OPENCODE_RUNTIME_VERSION": "2.0.32"})
+        self.assertNotIsInstance(raised.exception, context.OpenCodeInspectionUnavailable)
+
+    def test_an_unread_version_does_not_take_the_v1_path(self):
+        executable, calls = self.fake_opencode()
+        with mock.patch.object(context, "VERSION_TIMEOUT_SECONDS", 0.3):
+            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "did not report its version"):
+                self.prepare(executable, {})
+        self.assertEqual(calls.read_text().splitlines(), ["--version"])   # no `debug config`
+
     def test_version_probe_uses_shared_parser_for_v_prefixed_output(self):
         completed = subprocess.CompletedProcess(
             ["opencode-fixture", "--version"], 0, "opencode v2.0.32\n", "",
