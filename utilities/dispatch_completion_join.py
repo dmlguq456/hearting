@@ -1381,7 +1381,7 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
                                          "Act on its verdict as your task describes, then return your final handoff.")
                     elif worker_bootstrap._dispatchable_stage(node):
                         lines.append("Next ready: " + worker_bootstrap.route_start_command(route_file, node["id"]))
-                    elif step := worker_bootstrap.human_run_step(route, route_file, node, jobs):
+                    elif step := worker_bootstrap.human_run_step(route, route_file, node, jobs, owner=True):
                         lines.append(f"Next ready: {step}")
                     else:
                         lines.append(f"Next ready: run {node['id']} yourself (per your Route steps).")
