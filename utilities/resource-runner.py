@@ -2292,6 +2292,21 @@ def verify_launch_input(command, **kwargs):
         print(result.stderr, file=sys.stderr, end="")
 
 
+def config_manifest_refusal(attestation, manifest):
+    """`start`'s refusal when this smoke attestation does not bind this verified config manifest, else None."""
+    if attestation is not None and attestation.get("config_sha256") != manifest.get("snapshot_sha256"):
+        return "config provenance does not match smoke attestation"
+    if attestation is not None and attestation.get("config_source_sha256") != manifest.get("source_sha256"):
+        return "config source provenance does not match smoke attestation"
+    try:
+        attested_source = Path(attestation.get("config_source_path", "")).resolve(strict=False) if attestation else None
+    except (OSError, ValueError):
+        attested_source = None
+    if attestation is not None and attested_source != Path(manifest["source_path"]).resolve(strict=False):
+        return "config source path does not match smoke attestation"
+    return None
+
+
 def read_smoke_attestation(launch_inputs):
     """Read the identity from the exact smoke bytes bound to this launch."""
     attestation_path = launch_inputs.get("smoke_attestation")
@@ -2650,16 +2665,8 @@ def _main(argv=None, *, controller=None):
                 if not (m and m["base"] == manifest_run_id):
                     fail("run id does not match sealed manifest")
             attestation = json.loads(Path(args.smoke_attestation).read_text()) if args.smoke_attestation else None
-            if attestation is not None and attestation.get("config_sha256") != manifest.get("snapshot_sha256"):
-                fail("config provenance does not match smoke attestation")
-            if attestation is not None and attestation.get("config_source_sha256") != manifest.get("source_sha256"):
-                fail("config source provenance does not match smoke attestation")
-            try:
-                attested_source = Path(attestation.get("config_source_path", "")).resolve(strict=False) if attestation else None
-            except (OSError, ValueError):
-                attested_source = None
-            if attestation is not None and attested_source != Path(manifest["source_path"]).resolve(strict=False):
-                fail("config source path does not match smoke attestation")
+            if refusal := config_manifest_refusal(attestation, manifest):
+                fail(refusal)
             provenance = {"config_ref": manifest["config_ref"], "config_sha256": manifest["snapshot_sha256"],
                           "source_commit": manifest["source_commit"], "source_dirty": manifest["source_dirty"],
                           "source_git_state": manifest.get("source_git_state", "unknown-no-git"),

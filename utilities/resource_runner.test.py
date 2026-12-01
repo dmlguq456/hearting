@@ -3231,6 +3231,24 @@ class TestRunner(unittest.TestCase):
         self.assertIn(attempt_run_id, data["runs"])
         self.assertEqual(data["runs"][attempt_run_id]["run_id"], attempt_run_id)
 
+    # `start`'s own manifest check, which the owner's start guidance also calls: the first mismatch in the start
+    # order is its refusal text; a source path is compared resolved; no attestation checks nothing.
+    def test_config_manifest_refusal_names_the_first_mismatch_in_start_order(self):
+        manifest = {"snapshot_sha256": "a" * 64, "source_sha256": "a" * 64, "source_path": str(self.repo / "config")}
+        bound = {"config_sha256": "a" * 64, "config_source_sha256": "a" * 64,
+                 "config_source_path": str(self.repo / "config")}
+        self.assertIsNone(R.config_manifest_refusal(bound, manifest))
+        self.assertIsNone(R.config_manifest_refusal(None, manifest))
+        for changed, refusal in (
+                ({"config_sha256": "b" * 64, "config_source_sha256": "b" * 64, "config_source_path": "/elsewhere"},
+                 "config provenance does not match smoke attestation"),
+                ({"config_source_sha256": "b" * 64, "config_source_path": "/elsewhere"},
+                 "config source provenance does not match smoke attestation"),
+                ({"config_source_path": "/elsewhere"}, "config source path does not match smoke attestation"),
+                ({"config_source_path": str(self.repo / "." / "x" / ".." / "config")}, None)):
+            with self.subTest(changed=changed):
+                self.assertEqual(R.config_manifest_refusal({**bound, **changed}, manifest), refusal)
+
     # T-F3-5 (A9): every one of these must be rejected before Popen, whether
     # by safe_run_id() or by the exact-match-then-regex attempt policy.
     def test_T_F3_5_unsafe_or_invalid_run_ids_are_rejected(self):

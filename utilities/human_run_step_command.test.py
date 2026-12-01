@@ -3,9 +3,9 @@
 line says what is missing. A resource start is printed only when the route's own cycle is bound, its declared smoke
 attestation passes the runner's `verify` and records its execution environment, no `<slug>/_internal/configs` is one
 level below a fixed seal path (the cycle's `experiments`, or where `config-seal` writes for a node of the route; smoke
-outputs beside it change nothing), and the registry holds no run of that
-route node (the runner's route file and node match); a sealed config that may exist is named in the order the runner
-accepts. A GPU-free host payload node keeps main's wording. An owner-run stage's completion runs as printed in the
+outputs beside it change nothing) or exactly one sealed manifest there passes the runner's own checks for the
+attestation, and the registry holds no run of that route node (the runner's route file and node match); a sealed
+config that may exist is named in the order the runner accepts. A GPU-free host payload node keeps main's wording. An owner-run stage's completion runs as printed in the
 owner's environment; the parent session still passes `--attempt-id` and a route file, as before.
 
 Fabricated staged routes of the real recipes, no model: a measurement route (`smoke` then a `resource-runner`
@@ -371,10 +371,10 @@ class HumanRunStepCommandTest(unittest.TestCase):
                          f"eval-run has no start command yet: it needs a verified smoke attestation — "
                          f"{Path(argv[argv.index('--smoke-attestation') + 1])}")
 
-    def seal(self, route, path):
+    def seal(self, route, path, config="configs/train.yaml", slug="fixture-run"):
         """The existing `config-seal` run from this route's smoke node; returns the manifest and its path."""
         sealed = subprocess.run([sys.executable, str(ROOT / "tools/lab-config-provenance.py"), "seal", "--repo",
-                                 str(self.repo), "--config", "configs/train.yaml", "--slug", "fixture-run", "--artifact-root",
+                                 str(self.repo), "--config", config, "--slug", slug, "--artifact-root",
                                  str(self.art)], text=True, capture_output=True, cwd=self.repo,
                                 env={**self.env, **self.cycle_env, "AGENT_ROUTE_FILE": str(path),
                                      "AGENT_ROUTE_ID": route["route_id"], "AGENT_ROUTE_NODE": "smoke"})
@@ -496,15 +496,57 @@ class HumanRunStepCommandTest(unittest.TestCase):
         refused = self.run_printed(start, self.owner_env(route, path), **{"<approved command>": shlex.join(PAYLOAD)})
         self.assertEqual(refused.returncode, 65, refused.stdout + refused.stderr)
         self.assertIn("config provenance does not match smoke attestation", refused.stderr)
-        # In the line's order: the smoke again bound to the manifest, then its run id and `--config-manifest`.
+        # In the line's order: the smoke again bound to the manifest. The one manifest the runner accepts with it is
+        # named: its run id, its log and `--config-manifest`, and the start runs as printed.
         self.attest(attestation, manifest_path)
         self.assertEqual(json.loads(attestation.read_text())["config_sha256"], manifest["snapshot_sha256"])
-        self.assertEqual(W.human_run_step(route, path, node),
-                         "full-run has no start command yet: a sealed config manifest may exist — if so, pass its run id "
-                         "as `--run-id` and add `--config-manifest <that manifest>`")
-        row = self.run_to_end(start, self.owner_env(route, path), registry, run_id, log)
+        line = W.human_run_step(route, path, node)
+        self.assertEqual(line, f"start full-run yourself: `{self.command_in(line)}` ({REPLACE})")
+        self.assert_argv(self.command_in(line), self.expected_argv(route, path, out, run_id, attestation), str(manifest_path))
+        row = self.run_to_end(self.command_in(line), self.owner_env(route, path), registry, run_id, log)
         self.assertEqual((row["config_sha256"], row["config_ref"], row["source_commit"]),
                          (manifest["snapshot_sha256"], manifest["config_ref"], manifest["source_commit"]))
+
+    def test_only_the_one_manifest_the_runner_accepts_with_the_smoke_is_named(self):
+        route, path = self.compose("autopilot-lab", "setup")
+        out, node = self.cycle_output(route), self.node(route, "full-run")
+        # The same config bytes at another source path: the same hashes, another source.
+        shutil.copy(self.repo / "configs" / "train.yaml", self.repo / "configs" / "copy.yaml")
+        subprocess.run(["git", "-C", str(self.repo), "add", "configs"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "copy"], check=True)
+        copy, copy_path = self.seal(route, path, config="configs/copy.yaml")
+        manifest, manifest_path = self.seal(route, path)
+        self.assertEqual(copy["snapshot_sha256"], manifest["snapshot_sha256"])
+        registry, attestation = out / "resource-runs.json", out / "reviews" / "smoke-attestation.json"
+        self.attest(attestation, manifest_path)
+
+        def start(sealed, sealed_path):
+            return shlex.join([sys.executable, str(ROOT / "utilities/resource-runner.py"), "--registry", str(registry),
+                               "start", "--run-id", sealed["run_id"], "--cwd", str(self.repo.resolve()), "--log",
+                               str(out / "logs" / f"{sealed['run_id']}.log"), "--route", str(path), "--node",
+                               "full-run", "--smoke-attestation", str(attestation), "--config-manifest",
+                               str(sealed_path)]) + " -- <approved command>"
+        bound = ("full-run has no start command yet: a sealed config manifest may exist — if so, pass its run id as "
+                 "`--run-id` and add `--config-manifest <that manifest>`")
+        self.assert_argv(self.command_in(W.human_run_step(route, path, node)),
+                         self.expected_argv(route, path, out, manifest["run_id"], attestation), str(manifest_path))
+        # Another manifest the runner would accept with the same smoke (another slug): no one manifest, one line.
+        other, _ = self.seal(route, path, slug="fixture-run-b")
+        self.assertNotEqual(other["run_id"], manifest["run_id"])
+        self.assertEqual(W.human_run_step(route, path, node), bound)
+        shutil.rmtree(manifest_path.parents[2].with_name("fixture-run-b"))
+        # Only the same-hash manifest from the other source: the runner refuses it, so it is never named.
+        aside = self.base / "aside.manifest.json"
+        manifest_path.rename(aside)
+        self.assertEqual(W.human_run_step(route, path, node), bound)
+        refused = self.run_printed(start(copy, copy_path), self.owner_env(route, path),
+                                   **{"<approved command>": shlex.join(PAYLOAD)})
+        self.assertEqual(refused.returncode, 65, refused.stdout + refused.stderr)
+        self.assertIn("config source path does not match smoke attestation", refused.stderr)
+        aside.rename(manifest_path)
+        row = self.run_to_end(self.command_in(W.human_run_step(route, path, node)), self.owner_env(route, path),
+                              registry, manifest["run_id"], out / "logs" / f"{manifest['run_id']}.log")
+        self.assertEqual((row["config_sha256"], row["config_ref"]), (manifest["snapshot_sha256"], manifest["config_ref"]))
 
     def test_a_host_payload_node_keeps_main_wording(self):
         route, path = self.compose_graph("host-run,metrics,report", "host-eval")

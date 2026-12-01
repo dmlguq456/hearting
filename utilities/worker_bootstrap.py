@@ -1537,15 +1537,14 @@ def owner_run_stage(node) -> bool:
             and node.get("completion_gate") != "ship-deploy")
 
 
-def sealed_config_may_exist(route, route_file, output_dir) -> bool:
-    """False only when no `<slug>/_internal/configs` (file, directory or link), where the existing `config-seal`
-    writes its manifests, is one level below the cycle's `experiments` or the `experiments` it computes for a node of
-    this route; a missing `experiments` and a file beside the slugs hold none, and any other error while listing or
-    checking means it may."""
+def sealed_config_paths(route, route_file, output_dir) -> list[str] | None:
+    """Every `<slug>/_internal/configs` (file, directory or link), where the existing `config-seal` writes its
+    manifests, one level below the cycle's `experiments` or the `experiments` it computes for a node of this route; a
+    missing `experiments` and a file beside the slugs hold none. None when listing or checking fails."""
     try:
         import artifact_context, contextlib, dataclasses, stat  # noqa: E401
         context = artifact_context.resolve_context(environ={}, route=route, route_file=route_file)
-        paths = [Path(output_dir) / "experiments"]
+        paths, found = [Path(output_dir) / "experiments"], []
         for item in route["nodes"]:
             with contextlib.suppress(artifact_context.ArtifactContextError):
                 paths.append(dataclasses.replace(context, node=item).resolve_output("config-seal", leaf="experiments").path)
@@ -1555,16 +1554,18 @@ def sealed_config_may_exist(route, route_file, output_dir) -> bool:
                     with contextlib.suppress(FileNotFoundError):  # none in this slug
                         if not stat.S_ISDIR(os.stat(os.path.join(path, slug)).st_mode):
                             continue  # a file beside the slugs (`_RUNLOG.md`), not a slug
-                        return os.lstat(os.path.join(path, slug, "_internal", "configs")) is not None  # link not followed
-        return False
+                        os.lstat(configs := os.path.join(path, slug, "_internal", "configs"))  # link not followed
+                        found.append(configs)
+        return found
     except Exception:
-        return True
+        return None
 
 
 def resource_start_command(route, route_file, node, output_dir) -> tuple[str, str]:
     """`(command, note)`: the exact `resource-runner.py start`, only `<approved command>` left, when this route's
     cycle is bound, its declared smoke attestation passes the runner's `verify` with an execution environment, no
-    sealed config may exist, and the registry holds no run of this node as the runner matches it; else `("", why)`."""
+    sealed config may exist (or exactly one sealed manifest passes the runner's own checks for that attestation), and
+    the registry holds no run of this node as the runner matches it; else `("", why)`."""
     import importlib.util
     from resource_run_registry import route_registry_path
     if not output_dir or not route.get("cwd"):
@@ -1586,13 +1587,30 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
             return "", f"it needs a new smoke — {attestation} records no execution environment"
     except Exception:
         return "", f"it needs a verified smoke attestation — {attestation}"
+    configs, run_id, bound = (sealed_config_paths(route, route_file, output_dir),
+                              f"{route['route_id']}-{node['id']}", {})
     if "config_sha256" in data:
-        return "", ("a sealed config manifest may exist — if so, pass its run id as `--run-id` and add "
-                    "`--config-manifest <that manifest>`")
-    if sealed_config_may_exist(route, route_file, output_dir):
+        try:  # the runner's own checks, in its order: the manifest verifies, then binds this attestation
+            spec = importlib.util.spec_from_file_location("worker_resource_runner", _REPO_ROOT / "utilities/resource-runner.py")
+            checks = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(checks)
+            for found in (os.path.join(c, entry) for c in configs for entry in sorted(os.listdir(c))):
+                if found.endswith(".manifest.json") and subprocess.run(
+                        [sys.executable, str(_REPO_ROOT / "tools/lab-config-provenance.py"), "verify", "--manifest",
+                         found], capture_output=True).returncode == 0:
+                    manifest = json.loads(Path(found).read_text(encoding="utf-8"))
+                    if checks.config_manifest_refusal(data, manifest) is None:
+                        bound.setdefault(os.path.realpath(found), (found, manifest["run_id"]))
+        except Exception:  # undecidable: no manifest is named
+            bound = {}
+        if len(bound) != 1:
+            return "", ("a sealed config manifest may exist — if so, pass its run id as `--run-id` and add "
+                        "`--config-manifest <that manifest>`")
+        (manifest_path, run_id), = bound.values()
+    elif configs is None or configs:
         return "", ("if a sealed config manifest exists, make the smoke again bound to that manifest, then start "
                     "with its run id as `--run-id` and `--config-manifest <that manifest>`")
-    registry, run_id = route_registry_path(output_dir), f"{route['route_id']}-{node['id']}"
+    registry = route_registry_path(output_dir)
     runner = ["python3", entrypoint(_REPO_ROOT, "utilities/resource-runner.py"), "--registry", str(registry)]
     try:
         runs = json.loads(registry.read_text(encoding="utf-8"))["runs"] if registry.exists() else {}
@@ -1608,7 +1626,8 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
                     "start nothing new")
     return (shlex.join([*runner, "start", "--run-id", run_id, "--cwd", str(route["cwd"]), "--log",
                         str(Path(output_dir) / "logs" / f"{run_id}.log"), "--route", str(route_file), "--node",
-                        str(node["id"]), "--smoke-attestation", str(attestation)]) + " -- <approved command>",
+                        str(node["id"]), "--smoke-attestation", str(attestation),
+                        *(["--config-manifest", manifest_path] if bound else [])]) + " -- <approved command>",
             "replace only `<approved command>` with the approved payload command")
 
 
