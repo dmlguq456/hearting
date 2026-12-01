@@ -1995,7 +1995,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const words=(withKind?[mark,m.age,m.kind]:[mark,m.age]).filter(Boolean),key=withKind&&m.kind?m.group:'';
       return key?[text(words.slice(0,-1).join(' ')+' ','dim'),text(m.kind,key),text(' ','dim')]:[text(words.join(' ')+' ','dim')];
     };
-    const memKind=()=>memItems.every(m=>inner-size(memLead(m,true))>=14);
+    // (Only the rows shown count: a record folded away by a short panel does not take the kind word from the rows that stand.)
+    const memKind=()=>memItems.slice(0,take.MEM).every(m=>inner-size(memLead(m,true))>=14);
     const memLine=m=>itemIn(()=>cut([...memLead(m,memKind()),text(m.text,'loc_repo')],inner));
     const memRows=m=>[memLine(m)];
     // The sections in order, each with the most rows it takes and its rows at a given count.
@@ -2168,7 +2169,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // width, the label left-aligned, the use and the memory right-aligned, the session numbers left-aligned after them (blank where a GPU has none, so
     // the next group keeps its place; the last group of a row is not padded behind), two cells between groups; every row of every host takes as many
     // groups as the widest form lets in one row, so a group and its values stand on the same cells row over row. The form of the groups (the memory,
-    // then the use goes) and the stats' columns (MEM, then CPU) are chosen for the section, not per host; a name that must be cut is the step after.
+    // then the use goes) and the stats' columns (MEM, then CPU) are chosen for the section, not per host; the name is cut first (12 cells at least), then the stats go.
     const plainOf=parts=>parts.map(p=>String(p.text)).join('');
     const blank=n=>n>0?[text(' '.repeat(n))]:[];
     const leftIn=(parts,w)=>[...parts,...blank(w-size(parts))];

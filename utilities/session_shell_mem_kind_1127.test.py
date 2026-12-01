@@ -78,9 +78,9 @@ const styles=job.mono?{dim:{},loc_repo:{},zone_request:{},zone_dispatch:{}}:{dim
 const out={};
 for(const [name,set] of Object.entries(job.sets)){
   const items=set.map(([kind,tier,scope,age,text,group])=>({kind,tier,scope,age,text,body:text+' Check the example.',...(job.groups?{group}:{})}));
-  const model={styles,colors:256,no_color:job.mono===true,memory_items:items};
+  const model={styles,colors:256,no_color:job.mono===true,memory_items:items,...(job.messages?{messages:Array.from({length:job.messages},(_,i)=>({way:'←',who:'[7'+i+']',harness:'claude',when:'09:3'+i,kind:'reply',text:'note '+i,body:'note '+i,delivery:null}))}:{})};
   for(const width of job.widths){
-    const r=view.render({width,height:40,side:true,model,state:'idle',harness:'claude',frame:0,since:0,brief:()=>null,sent:()=>[],cellWidth:cells,configuration:{}});
+    const r=view.render({width,height:job.height||40,side:true,model,state:'idle',harness:'claude',frame:0,since:0,brief:()=>null,sent:()=>[],cellWidth:cells,configuration:{}});
     const lines=r.rows.map(row=>row.map(p=>p.text).join(''));
     const at=lines.findIndex(s=>/^│ MEM +› │$/.test(s));
     const rows=at<0?[]:r.rows.slice(at+1,at+4);
@@ -101,8 +101,8 @@ process.stdout.write(JSON.stringify(out));
 KEY = {"work": 43, "guide": 99}
 
 
-def render(sets, widths=(36, 44, 60), *, mono=False, groups=True):
-    job = {"sets": sets, "widths": list(widths), "mono": mono, "groups": groups}
+def render(sets, widths=(36, 44, 60), *, mono=False, groups=True, height=None, messages=0):
+    job = {"sets": sets, "widths": list(widths), "mono": mono, "groups": groups, "height": height, "messages": messages}
     done = subprocess.run(["node", "-e", NODE, str(SHELL)], input=json.dumps(job), capture_output=True, text=True, timeout=120)
     if done.returncode:
         raise AssertionError(done.stdout + done.stderr)
@@ -164,6 +164,15 @@ class MemKindColorTest(unittest.TestCase):
         self.assertEqual([text(row) for row in drawn["s:36"]["rows"]],
                          ["│  ◆ 5m preference Pure YAML conf… │", "│  ◆ 5m decision Never send mail … │", "│  ◆ 5m preference Pure YAML conf… │"])
         self.assertEqual([p["fg"] for row in drawn["s:36"]["rows"] for p in row if p["fg"] in (43, 99)], [99, 99, 99])
+
+    def test_only_the_rows_shown_decide_whether_the_kind_word_stays(self):
+        # 12-01: on a short panel the `2h 0m` record is folded away; the `5m` rows that stand keep their kind word and its color.
+        recs = [("preference", "durable", "global", "5m", "Pure YAML configs with anchors.", "guide"),
+                ("decision", "durable", "global", "5m", "Never send mail directly.", "guide"),
+                ("preference", "working", "project", "2h 0m", "Keep limits in the gateway.", "work")]
+        for height in (10, 12):
+            shown = [r for r in render({"s": recs}, widths=(36,), height=height, messages=6)["s:36"]["rows"] if text(r).startswith("│  ◆")]
+            self.assertTrue(shown and all(" preference " in text(r) or " decision " in text(r) for r in shown), (height, [text(r) for r in shown]))
 
     def test_a_colorless_terminal_and_an_older_backend_draw_the_same_cells_as_before(self):
         plain = render(SETS, mono=True)
