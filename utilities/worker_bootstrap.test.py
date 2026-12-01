@@ -1406,9 +1406,11 @@ class WorkerEndingPromptTest(unittest.TestCase):
                 self.assertNotIn(self.WAIT, prompt)
                 # The full bootstrap must keep the wait directive conditional,
                 # even when the adapter's trailing ending is correctly gated.
+                # The kernel's terminal contract carries it once for every owner.
                 compact = " ".join(prompt.split())
                 self.assertIn(
-                    "For a supervised owner, end a child-registration, resource-wait, or parent-deploy-request turn with only",
+                    "A supervised owner's intermediate child-registration, resource-wait, or "
+                    "parent-deploy-request turn instead ends with the standalone line",
                     compact,
                 )
                 self.assertIn("polling fallback waits synchronously in the current turn.", compact)
@@ -1826,7 +1828,7 @@ class LegPlanRoleTest(unittest.TestCase):
         stage = W.render_worker_bootstrap(ROOT, "stage")
         self.assertIn("A producing stage's handed-over check is not\none of its unfinished items.",
                       W.worker_terminal_contract(ROOT))
-        self.assertIn("is not part\n  of a producing stage's portion", stage)
+        self.assertIn("the leg's wider\nverification belong to the later verification stage or the owner", stage)
         self.assertIn("a check that ran and failed is a `FAIL`, not a handed-over check", stage)
         self.assertIn("A verification\nstage runs the checks handed over to it", stage)
         self.assertIn("one your environment cannot run is handed over the same way, not left unfinished", stage)
