@@ -74,6 +74,28 @@ def validated_pr_tree(repo, head, context, api):
     return None
 
 
+def release_request_on_main(context):
+    """True in the Checks that Release calls for a manual request on main.
+
+    A called workflow's github context is its caller's, so the workflow ref
+    there names release.yml. A manual Checks run, a tag and another branch
+    are not this request and stay explicit full validation.
+    """
+    repository = context.get("GITHUB_REPOSITORY", "")
+    return (bool(repository)
+            and context.get("GITHUB_REF") == "refs/heads/main"
+            and context.get("GITHUB_WORKFLOW_REF")
+            == f"{repository}/.github/workflows/release.yml@refs/heads/main")
+
+
+def proven_tree(repo, head, context, api):
+    """The validated tree of this checkout, or None on any doubt or failure."""
+    try:
+        return validated_pr_tree(repo, head, context, api)
+    except Exception:
+        return None
+
+
 def select(repo, event, context, *, released_tag=None, api=gh_api):
     kind = context.get("GITHUB_EVENT_NAME")
     head = context.get("GITHUB_SHA") or "HEAD"
@@ -93,7 +115,12 @@ def select(repo, event, context, *, released_tag=None, api=gh_api):
                 raise ValueError("invalid PR base")
             base = PLAN.git(repo, "merge-base", base, head).strip()
         else:
-            # Tags, manual runs and reusable release validation stay full.
+            # Tags and manual runs stay full. Release's validation of a manual
+            # request on main decides as the main push run of that commit
+            # does: only the exact tree a full PR run proved skips the suites.
+            tree = release_request_on_main(context) and proven_tree(repo, head, context, api)
+            if tree:
+                return False, f"validated-pr-tree:{tree}"
             return True, "explicit-full-validation"
         result = subprocess.run(
             ["git", "-C", str(repo), "diff", "--no-renames", "--name-only", "-z", base, head, "--"],
@@ -107,10 +134,7 @@ def select(repo, event, context, *, released_tag=None, api=gh_api):
             # a PR already ran this exact tree; any doubt keeps the full run.
             # Rebasing queued heads can change commit identity without changing
             # the integration's bytes. Use the same proven tree on PR and main.
-            try:
-                tree = validated_pr_tree(repo, head, context, api)
-            except Exception:
-                tree = None
+            tree = proven_tree(repo, head, context, api)
             if tree:
                 return False, f"validated-pr-tree:{tree}"
         return True, "runtime-test-or-unclassified-change"
