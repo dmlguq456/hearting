@@ -1247,7 +1247,8 @@ def _followup(root: Path, record: dict, *, include_provider_failure: bool = True
 # (`{name}: run … ended with exit …`); the name is optional here so a named notice is folded and
 # recognized like an unnamed one.  The observation summary `compute-hosts` appends (`; 마지막 …` with a metric,
 # `; 지표 없음 …` without) is skipped up to the closing `read it with` phrase, so a run that carries metrics
-# is named by its catalog name too, not by its run id.
+# is named by its catalog name too, not by its run id.  A notice with the `exit_code`/`host` fields is judged
+# by them; this pattern then only reads its name, and judges a notice written before the fields.
 _COMPUTE_RUN_NOTICE_RE = re.compile(
     r"^(?:(?P<name>[^\n]+?): )?run (?P<run_id>[A-Za-z0-9_-]+) on (?P<host>[A-Za-z0-9_.-]+) "
     r"ended with exit (?P<exit>[0-9]+)(?: \([^()\n]*\))?"
@@ -1258,7 +1259,13 @@ _COMPUTE_RUN_NOTICE_RE = re.compile(
 
 
 def _compute_run_notice(record: dict) -> dict | None:
-    """Classify only the canonical, fully self-identifying compute-run notice."""
+    """Classify only the canonical, fully self-identifying compute-run notice.
+
+    A notice that carries the `exit_code` field (`session_notice.RUN_FIELDS`) is judged by its
+    key and fields alone: the run from the key, how and where it ended from `exit_code` and `host`,
+    so its words may change and a field wins over the text it disagrees with. The text then only
+    gives the catalog name the notice leads with, when it still reads that way. An older notice
+    without the fields is read from its text exactly as before."""
     receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
     receipt_key = receipt.get("key")
     if (receipt.get("kind") != "notice" or not isinstance(receipt_key, str)
@@ -1266,9 +1273,18 @@ def _compute_run_notice(record: dict) -> dict | None:
             or receipt.get("subject") not in {"compute run", "compute run, quiet"}):
         return None
     match = _COMPUTE_RUN_NOTICE_RE.fullmatch(receipt.get("text", ""))
-    if not match or match.group("tail") != match.group("run_id"):
-        return None
-    original_key = f"compute-run:{match.group('run_id')}"
+    if "exit_code" in receipt:
+        run_id, host, code = (receipt_key.split(":") + [""])[1], receipt.get("host"), receipt["exit_code"]
+        if (not re.fullmatch(r"[A-Za-z0-9_-]+", run_id) or type(code) is not int
+                or not isinstance(host, str) or not host):
+            return None
+        catalog = (match.group("name") or "") if match and match.group("run_id") == run_id else ""
+    else:
+        if not match or match.group("tail") != match.group("run_id"):
+            return None
+        run_id, host, code = match.group("run_id"), match.group("host"), int(match.group("exit"))
+        catalog = match.group("name") or ""
+    original_key = f"compute-run:{run_id}"
     if receipt_key != original_key:
         from harness_capabilities import HARNESSES, parent_completion
         harness = next((name for name in HARNESSES
@@ -1281,13 +1297,12 @@ def _compute_run_notice(record: dict) -> dict | None:
             session_notice.pending_lineage(record, harness, storage)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             return None
-    run_id, host = match.group("run_id"), match.group("host")
     identity = re.fullmatch(r"(?P<host>.+)-(?P<stamp>[0-9]{8}-[0-9]{6})(?:-(?P<label>.*))?", run_id)
     if not identity or identity.group("host") != host:
         return None
     return {"host": host, "stamp": identity.group("stamp"),
-            "label": identity.group("label") or "", "exit": int(match.group("exit")),
-            "run_id": run_id, "name": match.group("name") or ""}
+            "label": identity.group("label") or "", "exit": code,
+            "run_id": run_id, "name": catalog}
 
 
 _EXPERIMENT_FINAL_KEY_RE = re.compile(r"^experiment:(?P<run_id>[^:]+):final(?::|$)")
