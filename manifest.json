@@ -352,6 +352,18 @@
       "argument_hint": "<mode> --inputs <comma-separated-paths> --output <artifact-dir> [--intensity direct|quick|standard|strong|thorough|adversarial] <task description>"
     },
     {
+      "slug": "skill__interview",
+      "name": "interview",
+      "group": "pre",
+      "fam": "pre",
+      "modes": [],
+      "blurb": "Ask one question at a time until what to make and what it is for are settled; write a task file a route can take as it is.",
+      "invocation_class": "model-support",
+      "use_when": "Use when the person asks to settle what a request is for by interview; offer it in one line, never start it, when multi-step or hard-to-undo work lacks a purpose.",
+      "not_for": "Not for primary routing, starting the work, frame direction research, outside research or specs.",
+      "argument_hint": "[<할 일 한 줄>]"
+    },
+    {
       "slug": "skill__session-tidy",
       "name": "session-tidy",
       "group": "ops",

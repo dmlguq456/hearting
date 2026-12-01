@@ -26,6 +26,7 @@ design-review	parent-invoked	Use only when autopilot-design dispatches design qu
 design-tokens	parent-invoked	Use only when autopilot-design dispatches design-token definition or revision. Not for top-level user requests or primary capability routing.
 draft-refine	parent-invoked	Use only when autopilot-draft or autopilot-refine dispatches an internal strategy or draft refinement stage. Not for top-level user requests or primary capability routing.
 draft-strategy	parent-invoked	Use only when autopilot-draft dispatches document strategy and evidence-plan creation. Not for top-level user requests or primary capability routing.
+interview	model-support	Use when the person asks to settle what a request is for by interview; offer it in one line, never start it, when multi-step or hard-to-undo work lacks a purpose. Not for primary routing, starting the work, frame direction research, outside research or specs.
 route-frame	compiler-internal	Use only through compose with shape omitted or explicitly framed; no person or model invokes it by name. Not for direct invocation, a user-facing Skill, a native command, or any owner persona.
 session-tidy	model-support	Use when context fills, before compact, on handoff to another session, after a large task, or on request. Not for primary routing or memory writes.
 unit	compiler-internal	Use only through compose --unit <family/name>; no person or model invokes it by name. Not for direct invocation, a user-facing Skill, a native command, or any owner persona.
