@@ -124,7 +124,7 @@
     "rule": "a kind of work one harness is clearly better at leans there; every other kind stays neutral",
     "weight": 0.85,
     "kinds": {
-      "debug": {"lean": "codex", "modes": ["autopilot-code:debug"], "units": ["qa/ml-debug", "qa/root-cause"]},
+      "debug": {"lean": "codex", "units": ["qa/ml-debug", "qa/root-cause"]},
       "supervise": {"lean": "claude", "owner_of": "team"}
     }
   },
@@ -325,8 +325,6 @@
       "capability": "autopilot-code",
       "field": "code",
       "modes": [
-        "audit",
-        "debug",
         "dev"
       ],
       "topology_class": "staged",

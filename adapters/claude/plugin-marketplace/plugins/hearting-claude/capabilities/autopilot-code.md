@@ -9,17 +9,17 @@ This is the portable capability contract for `autopilot-code`. It defines runtim
 |---|---|
 | Identifier | `autopilot-code` |
 | Group | `entry` |
-| Supported modes | `dev, debug, audit` |
+| Supported modes | `dev` |
 | Portable meaning | Code-work entrypoint that detects spec context and closes the plan→execute→test→report loop. |
-| Argument shape | `--mode dev\|debug <task/plan/error description> [--from <step>] [--intensity direct\|quick\|standard\|strong\|thorough\|adversarial] [--user-refine]` |
+| Argument shape | `<task/plan/error description> [--from <step>] [--intensity direct\|quick\|standard\|strong\|thorough\|adversarial] [--user-refine]` |
 | Execution topology | `staged`; registry `capabilities/topologies.json` |
 | Entry load phase | `post-approval`; owner contract `capabilities/autopilot-code.md` |
 
 ## Invocation Semantics
 
 General code-work entrypoint for libraries, research code, and applications,
-whether new or existing; it detects the cwd automatically. It supports `dev`
-(features/new work) and `debug` (diagnosis/fixes). When `spec/` exists, read it
+whether new or existing; it detects the cwd automatically. Its one mode, `dev`,
+covers new work and fixes alike. When `spec/` exists, read it
 and branch by spec mode: app adds design critique, migration safety, and
 push/deploy handling; library checks public API consistency; CLI checks command
 and option consistency; research checks reproducibility, configs, and metrics.
@@ -31,8 +31,19 @@ same-route spec transaction before implementation.
 Reusable evaluation drivers and HTML/report-generator bugs are code work.
 Experiment execution and result reporting belong to lab/eval, whose small
 support scripts do not automatically require a separate code cycle.
-Code review within implementation/debug work uses `--mode audit`; independent
-inspection of completed work uses `audit`. Both may inspect code.
+Review during implementation is the route's review node (`--intensity standard`
+or higher) or a `qa/code-review` unit; inspecting finished work is `audit`. Both
+may inspect code.
+
+## Weaving a cause or a wide check
+
+The owner weaves units rather than switching modes. A symptom whose cause is not
+yet clear calls `qa/root-cause` before any plan (`compose --start --unit
+qa/root-cause --prompt-file <symptom>`, `capabilities/unit.md`), fixes only what
+the narrowed fix names, and reproduces the original symptom again on the fixed
+source. A wide check first fans out read-only review units (`qa/code-review`,
+`design/verifier`), fixes the low-risk findings inside this route, and reports
+the rest for the person to decide.
 
 Adapters may expose this capability through native commands, skill files, prompt instructions, or explicit wrappers. The adapter must report unsupported runtime mechanics instead of silently treating another runtime's native file format as portable.
 
@@ -130,13 +141,13 @@ Minimum role mapping:
 - review: QA/reviewer role for plan, code, and test review;
 - app UI changes: design role as critic or handoff verifier when design artifacts exist.
 
-Pipeline intensity is the primary ceremony selector. `direct` is inline and `quick` is one registered `solo` owner (default `balanced` for dev; `balanced-deep` for debug and audit, whose result is itself the judgment; autopilot-research and autopilot-spec also stay at `balanced-deep`). `standard` through `adversarial` on the `solo` form (`--shape solo --intensity <standard|strong|thorough|adversarial>`, or a promotion signal on `--shape solo`) is `solo` with independent verification: the same one registered owner, which makes the work itself (default `balanced`) and then starts independent review of it with the command its task gives (no inline fallback). `standard` runs one review, the `impl-review` node (`qa/code-review`, default `deep`); `strong` runs the declared implementation-review group's two legs (`impl-review` `deep` and `impl-review-alternative` `light`, a different harness preferred) with the one same start command; `thorough` and `adversarial` add the declared `impl-review-failure-mode` leg (`deep`), and `adversarial` is the `thorough` nodes with `qa: adversarial`. The owner fixes every blocking finding of every blocking report in one pass and starts the closure checks with the same command, with the retry limit of the `team` route at that intensity (one correction through `strong`, two at `thorough` and `adversarial`), and cannot close any review itself. From `strong` an independent test follows the review legs (`test`, `qa/test`, default `light`): once every leg passes, the receipt's `Next ready:` line gives its start, and a failing test sends the fixed work through the reviews again, then the test, within the same retry limit per node. The route ends only when every review leg and, from `strong`, the test pass on the current source. A route whose entry path chose frame (the default; also a preset `quick` or `team` route) opens with a depth-0 frame pair, both legs `top`; a route made from a proposal has none (its frame ran), nor has a `compose --shape solo|team` unless its `--graph` names frame legs: only those run, one (`deep`) or two (`top`) (a pin with a profile or an explicit profile wins and is never lowered automatically; a frame-rule `top` that stops at a usage limit is retried once at `deep` and the lowering is recorded). A route made from an approved proposal (`compose --route-plan`) has no frame nodes; `core/WORKFLOW.md §0.2.1` owns the `framed` default. The `team` owner (a conductor) defaults to `deep`, a `solo` owner at `standard` or higher to `balanced`; an explicit profile such as `light` takes precedence, including through `compose --profile light`. On the code `team` graph, `strong` opens width-two plan (`deep + balanced-deep`), plan-check (`light + balanced-deep`) and implementation-review (`balanced-deep + light`) groups. `thorough|adversarial` add the declared light implementation-risk plan leg, the auxiliary light simplicity plan-check leg and the deep failure-mode review leg. Those groups are dispatch-depth-2 siblings with disjoint artifacts, exact all-join, and route-sealed role/profile/perspective; other stages remain sequential. The selected graph determines which stages run; intensity supplies their default review and verification rigor without a separate user-facing QA axis. Concrete models remain adapter-specific.
+Pipeline intensity is the primary ceremony selector. `direct` is inline and `quick` is one registered `solo` owner (default `balanced`; autopilot-research and autopilot-spec stay at `balanced-deep`). `standard` through `adversarial` on the `solo` form (`--shape solo --intensity <standard|strong|thorough|adversarial>`, or a promotion signal on `--shape solo`) is `solo` with independent verification: the same one registered owner, which makes the work itself (default `balanced`) and then starts independent review of it with the command its task gives (no inline fallback). `standard` runs one review, the `impl-review` node (`qa/code-review`, default `deep`); `strong` runs the declared implementation-review group's two legs (`impl-review` `deep` and `impl-review-alternative` `light`, a different harness preferred) with the one same start command; `thorough` and `adversarial` add the declared `impl-review-failure-mode` leg (`deep`), and `adversarial` is the `thorough` nodes with `qa: adversarial`. The owner fixes every blocking finding of every blocking report in one pass and starts the closure checks with the same command, with the retry limit of the `team` route at that intensity (one correction through `strong`, two at `thorough` and `adversarial`), and cannot close any review itself. From `strong` an independent test follows the review legs (`test`, `qa/test`, default `light`): once every leg passes, the receipt's `Next ready:` line gives its start, and a failing test sends the fixed work through the reviews again, then the test, within the same retry limit per node. The route ends only when every review leg and, from `strong`, the test pass on the current source. A route whose entry path chose frame (the default; also a preset `quick` or `team` route) opens with a depth-0 frame pair, both legs `top`; a route made from a proposal has none (its frame ran), nor has a `compose --shape solo|team` unless its `--graph` names frame legs: only those run, one (`deep`) or two (`top`) (a pin with a profile or an explicit profile wins and is never lowered automatically; a frame-rule `top` that stops at a usage limit is retried once at `deep` and the lowering is recorded). A route made from an approved proposal (`compose --route-plan`) has no frame nodes; `core/WORKFLOW.md §0.2.1` owns the `framed` default. The `team` owner (a conductor) defaults to `deep`, a `solo` owner at `standard` or higher to `balanced`; an explicit profile such as `light` takes precedence, including through `compose --profile light`. On the code `team` graph, `strong` opens width-two plan (`deep + balanced-deep`), plan-check (`light + balanced-deep`) and implementation-review (`balanced-deep + light`) groups. `thorough|adversarial` add the declared light implementation-risk plan leg, the auxiliary light simplicity plan-check leg and the deep failure-mode review leg. Those groups are dispatch-depth-2 siblings with disjoint artifacts, exact all-join, and route-sealed role/profile/perspective; other stages remain sequential. The selected graph determines which stages run; intensity supplies their default review and verification rigor without a separate user-facing QA axis. Concrete models remain adapter-specific.
 
 ## Stage Mapping
 
 | Common stage | `autopilot-code` realization |
 |---|---|
-| `intake` | parse `dev|debug|audit`, classify spec significance, choose intensity and QA override |
+| `intake` | parse the request, classify spec significance, choose intensity and QA override |
 | `orient` | read `spec/prd.md` and relevant source context; `orient-lite` reads only the touched area |
 | `plan` | none for `direct`; micro-plan by the registered-headless dispatch-depth-1 `solo` owner; `code-plan` durable artifact for a `team` route |
 | `plan-check` | none for `direct`; 3-4 question gate inside the registered-headless dispatch-depth-1 quick conductor; lightweight plan QA for `standard`; risk/adversarial critique only for `strong+` |
@@ -251,7 +262,7 @@ Additional code-entry gates:
 
 ## Portable Procedure
 
-1. Parse arguments and infer `dev`, `debug`, or `audit` when the adapter allows natural-language entry.
+1. Parse arguments when the adapter allows natural-language entry.
 2. Use the selected route node's declared outputs; standalone work keeps the `plans/<date>_<slug>/` default.
 3. Run git/worktree preflight and remember the starting `HEAD`.
 4. If `spec/` exists, read `spec/prd.md` plus relevant mode contracts before planning.

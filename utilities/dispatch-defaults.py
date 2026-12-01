@@ -1111,8 +1111,9 @@ def query_kind_lean(config, kinds, table, cells=("owner", "worker")):
     `kind_lean` names the kinds and the preferred cell each leans: `owner` and `worker`, or
     only `owner` for a kind that is the owner of a team route; a later kind wins a cell. The
     user's `depth_affinity.<kind>` replaces a kind's harness (`none` drops it), and a
-    disabled harness is not written. `weight` is the table's strength, sealed as
-    `depth_affinity_weight` only when the user did not write that key. Only strategies that
+    disabled harness is not written, nor a cell the user's `depth_affinity` already fills (it
+    is never read). `weight` is the table's strength, sealed as `depth_affinity_weight` only
+    when a cell is written and the user did not write that key. Only strategies that
     read the depth preference (`capacity-aware`, `balanced`) get one. `cells` limits the
     cells a route may lean (a route whose frame legs read the owner cell passes `worker`).
     """
@@ -1123,6 +1124,7 @@ def query_kind_lean(config, kinds, table, cells=("owner", "worker")):
         return None, None
     overrides = allocation.get("depth_affinity") if isinstance(allocation.get("depth_affinity"), dict) else {}
     enabled, lean, named = query_owners(config), {}, []
+    cells = [cell for cell in cells if not overrides.get(cell)]   # a cell the user wrote is the user's
     for kind in kinds:
         row = rows.get(kind) or {}
         harness = overrides.get(kind, row.get("lean"))

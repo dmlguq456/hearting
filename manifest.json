@@ -3,9 +3,9 @@
   "canonical_manifest": "harness-manifest.json",
   "topology_registry": {
     "source": "capabilities/topologies.json",
-    "digest": "sha256:539668c1d593f6dd17550cf93592991e3d2a9dae1f31f6b7b7a325c660377f90",
+    "digest": "sha256:0485b5c25f1da2452f764d03e8cd188185652532212ecfa5ed7ead4c17395842",
     "capabilities": 14,
-    "recipes": 31
+    "recipes": 29
   },
   "manifest_version": "2.0.0",
   "skills": [
@@ -70,15 +70,13 @@
       "group": "entry",
       "fam": "code",
       "modes": [
-        "dev",
-        "debug",
-        "audit"
+        "dev"
       ],
       "blurb": "Code-work entrypoint that detects spec context and closes the plan→execute→test→report loop.",
       "invocation_class": "entry-router",
       "use_when": "Use when source code must be implemented, debugged, refactored, or code-audited through a plan, execution, test, and report loop. Owns source changes; default preset.",
       "not_for": "Not for requirements-only changes, new empirical experiments, or document-only editing.",
-      "argument_hint": "--mode dev|debug <task/plan/error description> [--from <step>] [--intensity direct|quick|standard|strong|thorough|adversarial] [--user-refine]"
+      "argument_hint": "<task/plan/error description> [--from <step>] [--intensity direct|quick|standard|strong|thorough|adversarial] [--user-refine]"
     },
     {
       "slug": "skill__autopilot-design",
