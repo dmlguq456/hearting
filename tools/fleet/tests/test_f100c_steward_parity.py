@@ -435,21 +435,23 @@ class StewardCollectorTest(unittest.TestCase):
         self.assertEqual(local.steward_parents[0]["session_id"], "self")
         self.assertIsNone(foreign.steward_parents)
 
-    def test_foreign_only_holder_shows_no_flag_in_fleet_or_pane_title(self):
-        # W7 [b6]: a marker plus an unreleased holder relation whose targets all live in
-        # another repository is communication, not a role. Fleet and the pane title
-        # (live and runner-published reads) agree on no flag; a same-repository target
-        # in the same shape flags on both, so the agreement is not vacuous.
+    def test_foreign_only_holder_flags_alike_in_fleet_and_pane_title(self):
+        # W7 [b6], revised 12-01: a holder whose targets all live in another repository
+        # flags when it watched them (user: a steward's watched session belongs to it),
+        # and an explicit claim there stays communication. Fleet and the pane title
+        # (live and runner-published reads) agree in every case.
         for harness in ("claude", "codex", "opencode"):
-            for target_cwd, expected in (("/foreign", False), ("/x", True)):
-                with self.subTest(harness=harness, target_cwd=target_cwd):
+            for target_cwd, source, expected in (("/foreign", "watch", True),
+                                                 ("/foreign", "explicit", False),
+                                                 ("/x", "watch", True)):
+                with self.subTest(harness=harness, target_cwd=target_cwd, source=source):
                     holder = Session(harness=harness, pid=1, session_id="holder", cwd="/x")
                     targets = [Session(harness="claude", pid=2 + index, session_id=sid,
                                        cwd=target_cwd)
                                for index, sid in enumerate(("t1", "t2"))]
                     claims = {target.session_id: {
                         "harness": "claude", "session_id": target.session_id,
-                        "name": target.session_id, "kind": "watch", "source": "watch"}
+                        "name": target.session_id, "kind": source, "source": source}
                         for target in targets}
                     markers = {(harness, "holder"): {"session_id": "holder",
                                                      "targets": claims}}
@@ -544,8 +546,10 @@ class StewardCollectorTest(unittest.TestCase):
                 self.assertEqual([entry["session_id"] for entry in successor.steward_targets],
                                  ["target"])
                 self.assertEqual(target_session.steward_parents[0]["session_id"], "successor")
-                self.assertFalse(foreign_parent.steward)
-                self.assertIsNone(foreign_target.steward_parents)
+                # A holder elsewhere shows the exact session it watched (12-01 rule).
+                self.assertTrue(foreign_parent.steward)
+                self.assertEqual([parent["session_id"] for parent in foreign_target.steward_parents],
+                                 ["foreign-steward"])
                 self.assertTrue(all(not row.steward for row in fillers))
 
                 # Standalone helpers keep their documented fresh-read behavior.

@@ -604,11 +604,15 @@ class SameRepositoryRoleTest(unittest.TestCase):
                      mock.patch.object(steward, "read_markers", return_value=markers), \
                      mock.patch.object(herdr, "_clear_gpu_session_aliases", return_value=[]):
                     steward.enrich(rows)
-                    self.assertEqual([t["session_id"] for t in parent.steward_targets], ["local"])
+                    # 12-01: a watched exact session in another or an unknown repository shows too.
+                    self.assertEqual([t["session_id"] for t in parent.steward_targets],
+                                     ["foreign", "local", "unknown"])
                     self.assertTrue(herdr_projection.is_steward(harness, "parent"))
-                    self.assertIsNone(remote.steward_parents)
+                    self.assertEqual(remote.steward_parents[0]["session_id"], "parent")
                     self.assertEqual(local.steward_parents[0]["session_id"], "parent")
                     entries.pop("local")
+                    for entry in entries.values():  # a claim there that is no start/watch stays communication
+                        entry.update(source="explicit", kind="explicit")
                     steward.enrich(rows)
                     self.assertFalse(parent.steward)
                     self.assertIsNone(parent.steward_targets)
@@ -897,6 +901,9 @@ class SameRepositoryRoleTest(unittest.TestCase):
                     self.assertFalse(any("unrelated" in query or "communication-only" in query
                                          for query in queries))
                     rows.append(self.row(harness, "target-only", self.foreign))
+                    # An explicit claim keeps the role only in the same repository, so it
+                    # tells which metadata won (a watch would show in either).
+                    markers[("claude", "parent")]["targets"]["target"]["source"] = "explicit"
                     queries.clear()
                     steward.enrich(rows)
                     self.assertFalse(parent.steward)

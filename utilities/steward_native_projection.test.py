@@ -61,13 +61,17 @@ class NativeStewardProjectionTest(unittest.TestCase):
     def targets(self, actor='actor'):
         return [r['session_id'] for r in steward.role_targets('codex',actor)]
 
+    # 12-01: the same-repository target leads; the watched sessions of another or an
+    # unknown repository follow it, so the order shows which repository the actor has.
+    ALL = ['target','foreign','unknown']
+
     def test_actor_absent_from_snapshot_uses_its_own_native_repository(self):
-        self.assertEqual(self.targets(),['target'])
+        self.assertEqual(self.targets(),self.ALL)
         self.assertTrue(steward.role_flag('codex','actor'))
 
     def test_confirmed_relation_holder_is_a_named_native_actor_without_a_current_marker(self):
         self.markers = {}
-        self.assertEqual(self.targets(),['target'])
+        self.assertEqual(self.targets(),self.ALL)
 
     def test_actor_unknown_or_conflicting_repository_never_borrows_the_target_repository(self):
         with sqlite3.connect(self.db) as con:con.execute("DELETE FROM threads WHERE id='actor'")
@@ -77,7 +81,7 @@ class NativeStewardProjectionTest(unittest.TestCase):
 
     def test_authoritative_snapshot_repository_overrides_historical_native_metadata(self):
         self.rows.append(SimpleNamespace(harness='codex',session_id='actor',cwd=self.repos[1]))
-        self.assertEqual(self.targets(),['foreign'])
+        self.assertEqual(self.targets(),['foreign','target','unknown'])
 
     def test_current_actor_row_wins_over_historical_alias_metadata(self):
         self.rows.append(SimpleNamespace(harness='codex',session_id='actor',cwd=self.repos[0]))
@@ -85,12 +89,12 @@ class NativeStewardProjectionTest(unittest.TestCase):
         with sqlite3.connect(self.db) as con:
             con.execute('INSERT INTO threads VALUES(?,?)',('old-actor',self.repos[1]))
         targets=steward.role_targets('codex','actor',aliases=('old-actor',))
-        self.assertEqual([t['session_id'] for t in targets],['target'])
+        self.assertEqual([t['session_id'] for t in targets],self.ALL)
 
     def test_latest_same_repository_winner_stays_unique(self):
         self.relations.append(self.relation('newer','2026-01-02T00:00:00Z'))
         self.assertEqual(self.targets(),[])
-        self.assertEqual(self.targets('newer'),['target'])
+        self.assertEqual(self.targets('newer'),self.ALL)
 
     def test_existing_check_sees_targets_and_uses_the_existing_hourly_duty(self):
         store=peer_obligations.ObligationStore(self.root / 'duties')
@@ -105,10 +109,10 @@ class NativeStewardProjectionTest(unittest.TestCase):
              mock.patch.object(peer_obligations,'ensure_normal_runner',return_value=False), \
              mock.patch('session_notice.notify',return_value={'state':'pending'}) as notify:
             seen=check._observe_role('codex','actor')
-            self.assertEqual([r['session_id'] for r in seen['targets']],['target','unknown'])
-            self.assertEqual(seen['targets'][1]['liveness'], 'live')
-            self.assertTrue(seen['targets'][1]['unresolved'])
-            self.assertNotIn('foreign', [r['session_id'] for r in seen['targets']])
+            self.assertEqual([r['session_id'] for r in seen['targets']],self.ALL)
+            self.assertEqual(seen['targets'][2]['liveness'], 'live')
+            self.assertTrue(seen['targets'][2]['unresolved'])
+            self.assertNotIn('unresolved', seen['targets'][1])  # watched elsewhere: resolved (12-01)
             self.assertEqual(check._classify(seen),'run-steward-check')
             check.register('codex','actor',store=store,ensure_runner=False)
             duty=store.get(check.duty_id('codex','actor'))
