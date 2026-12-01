@@ -182,7 +182,7 @@ assert.equal(ctx.listCounts({counts:{fix:1,improve:2,note:3,tbd:0}}),null);     
 const view=require(path.join(process.argv[1],'panel-view.cjs')),cells=s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
 const t=(text,key='dim')=>({text,dim:key==='dim'});
 for(const width of [50,44,30]){
-  const v=view.render({width,height:30,side:true,model:{styles:{},colors:256,tag:'[e9]',repo_side:[t('repo')],selected:[t('model')],
+  const v=view.render({width,height:30,side:true,tab:'records',model:{styles:{},colors:256,tag:'[e9]',repo_side:[t('repo')],selected:[t('model')],
     backlog_doc:{word:'BACKLOG',has_doc:true,items:[{mark:'',text:'Sample one',key:'i:a',kind:'task'},{mark:'',text:'Sample two',key:'i:b',kind:'fix'}],total:9,counts:{fix:4,task:3,note:2,tbd:0,topics:4}}},
     state:'working',harness:'claude',frame:1000,since:990,sent:()=>[],cellWidth:cells,configuration:{side_width:width,rule_motion:'off',theme:'terminal',position:'right'}});
   const lines=v.rows.map(r=>r.map(p=>p.text).join(''));
@@ -191,7 +191,7 @@ for(const width of [50,44,30]){
   // (11-26, panel B: a row is state first, then the kind's word, the date, the title; the head `+N` the items not shown.)
   assert(lines.some(l=>/· —       TASK —     Sa/.test(l))&&lines.some(l=>/· —       FIX  —     Sa/.test(l)),lines.join('\n'));
   if(width>=44)assert(lines.some(l=>/TASK —     Sample one/.test(l)),lines.join('\n'));
-  assert(lines.some(l=>/^│  BACKLOG \+4 +› │$/.test(l)),lines.join('\n'));
+  assert(lines.some(l=>/^│ BACKLOG \+4 +› │$/.test(l)),lines.join('\n'));
 }
 """
         result = subprocess.run([NODE, "-e", script, str(SHELL)], capture_output=True, text=True, timeout=120)

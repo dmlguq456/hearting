@@ -51,13 +51,13 @@ function model(o={}){
 }
 // (11-28: each waiting question one row, `◑ 답 대기 · <its first line>`; no choices row.)
 const brief=()=>({count:1,answerable:true,label:'QUESTIONS',waits:[{word:'답 대기',answerable:true,open:'S4:t@r',line:[t('시험용 질문?','loc_repo')]}]});
-const draw=(o={})=>view.render({width:o.width??59,height:o.height??40,side:o.side??true,model:model(o),state:'working',harness:'claude',frame:1000,since:990,
+const draw=(o={})=>view.render({width:o.width??59,height:o.height??40,side:o.side??true,tab:o.tab,model:model(o),state:'working',harness:'claude',frame:1000,since:990,
   brief:o.question?brief:undefined,sent:()=>[],cellWidth:cells,configuration:{side_width:o.width??59,rule_motion:'off',theme:'terminal',position:'right'}});
 const lines=v=>v.rows.map(str);
 const inside=v=>lines(v).map(l=>l.slice(2,-2).trimEnd());
 const count=(v,re)=>inside(v).filter(l=>re.test(l)).length;
 
-const drawW=o=>view.render({width:o.width??44,height:o.height??52,side:o.side??true,model:{...model(o),messages:MSGS.slice(7-(o.messages??0)),...(o.usage?{usage:[{harness:'claude',parts:[t('5h ','dim'),t('23%','lvl_g')]},{harness:'codex',parts:[t('5h ','dim'),t('3%','lvl_g')]}]}:{})},
+const drawW=o=>view.render({width:o.width??44,height:o.height??52,side:o.side??true,tab:o.tab,model:{...model(o),messages:MSGS.slice(7-(o.messages??0)),...(o.usage?{usage:[{harness:'claude',parts:[t('5h ','dim'),t('23%','lvl_g')]},{harness:'codex',parts:[t('5h ','dim'),t('3%','lvl_g')]}]}:{})},
   state:o.state??'working',harness:'claude',frame:o.frame??1000,since:990,brief:o.question?brief:undefined,sent:()=>[],cellWidth:cells,
   configuration:{side_width:o.width??44,rule_motion:o.motion??'off',theme:'terminal',position:'right'}});
 """
@@ -72,72 +72,92 @@ class PanelTidyTest(unittest.TestCase):
 
     def test_the_picture_at_44_by_52_is_the_one_the_person_chose(self):
         self.node(r"""
-const v=drawW({question:true,routes:1,messages:1,mem:1,status:status(),backlog:backlog(),height:52}),ls=lines(v);
+// 12-01 (the tabs): beside the native area the middle is one of three tabs. STATUS, BACKLOG and MEM stand in the records tab, MESSAGES in the requests tab, the ROUTE box in the work tab;
+// the frame (REPO .. NOW, the tab row, the spacer, QUESTIONS) is the same rows in each.
+const o={question:true,routes:1,messages:1,mem:1,status:status(),backlog:backlog(),height:52};
+const v=drawW({...o,tab:'records'}),ls=lines(v);
 // 11-26 (panel B): REPO and GIT are one row, STATUS is its head alone, BACKLOG's items are the backend's chosen ones in the new item form, the SESSION head is a bare rule, a message is one row.
 const SHOWN=[
 '│  REPO   hearting (branch ✓)  wt 12       │',
 '│  PEERS  [e9] ⚑  ─ [d4]                   │',
-'│  STATUS 5                              › │',
-'│  BACKLOG +14                           › │',
-'│   · —       TBD  —     시험용 나중 일 …  │',
-'│   · —       TBD  —     시험용 나중 일 둘 │',
-'│   · —       TBD  —     시험용 나중 일 셋 │',
 '│ ──────────────────────────────────────── │',
 '│  MODEL  Opus 5.5 xhigh      ━━━━──── 41% │',
 '│  TITLE  시험용 세션                      │',
 '│  NOW    시험용 NOW 한 줄               › │',
+'│  작업 │ 요청 │ 기록                      │',
 '│                                          │',
-'│ ╭─ 1 QUESTIONS ───────────────────── ›─╮ │'];
+'│ ╭─ 1 QUESTIONS ───────────────────── ›─╮ │',
+'│ │ ◑ 답 대기 · 시험용 질문?    ↵ answer │ │',
+'│ ╰──────────────────────────────────────╯ │',
+'│ STATUS 5                               › │',
+'│ BACKLOG +14                            › │',
+'│   · —       TBD  —     시험용 나중 일 …  │',
+'│   · —       TBD  —     시험용 나중 일 둘 │',
+'│   · —       TBD  —     시험용 나중 일 셋 │',
+'│ MEM                                    › │',
+'│  ◆ 1m decision 시험용 기억 1 제목        │'];
 // 11-27 (the person: "패널에서 MODEL + CTX를 그냥 한줄로 고치자. CTX 단어도 필요 없을듯. 라우팅이랑 일관성을 맞추자는것", then
 // "게이지는 놔두고"): the gauge and percent end the MODEL row at the right edge; no CTX row.
-assert.deepEqual(ls.slice(1,14).map(l=>l.replace(/ +│$/,' │')),SHOWN.map(l=>l.replace(/ +│$/,' │')),ls.join('\n'));
+assert.deepEqual(ls.slice(1,1+SHOWN.length).map(l=>l.replace(/ +│$/,' │')),SHOWN.map(l=>l.replace(/ +│$/,' │')),ls.join('\n'));
 assert(ls.every(l=>cells(l)===44),ls.join('\n'));
-// The lower sections: the name and `›` at the right end, no rule; an item one cell in; the box's `›` at the end of its top line.
-const at=re=>ls.findIndex(l=>re.test(l));
-const m=at(/^│ MESSAGES +› │$/),e=at(/^│ MEM +› │$/),r=at(/^│ ╭─ 1 ROUTE ─+ ›─╮ │$/);
-assert(m>0&&e>m&&r>0&&r<m,ls.join('\n'));
-assert(/^│  ← \[77\] 시험용 메시지 7 +09:07 │$/.test(ls[m+1])&&e===m+2&&/^│  ◆ 1m decision 시험용 기억 1 제목 +│$/.test(ls[e+1]),ls.slice(m).join('\n'));  // 11-26 (panel B): the message is one row, time at the right end
-// The lines in the whole picture: the REPO and SESSION heads, the two boxes' lines, the rule over the last row. No other.
-const lined=ls.map((l,i)=>[i,l]).filter(([,l])=>/─{5}/.test(l)).map(([i,l])=>i);
-assert(lined.every(i=>/^│ (REPO|SESSION) |^│ [╭│╰]|^┌|^└|^│ ─+ │$/.test(ls[i])),lined.map(i=>ls[i]).join('\n'));
-// 11-26 (panel B): the one rule left over the rows is the SESSION rule right above MODEL; none between MODEL and TITLE (11-27: no CTX row).
-const rules=ls.map((l,i)=>/^│ ─+ │$/.test(l)?i:-1).filter(i=>i>=0);
-assert(rules.length===2&&/^│  MODEL /.test(ls[rules[0]+1])&&rules[1]>=ls.length-3&&at(/^│  MODEL /)+1===at(/^│  TITLE /)&&at(/^│  CTX /)<0,'no line between MODEL and TITLE\n'+ls.join('\n'));
+// The records tab has no route box, no MESSAGES; the sections' heads stand at the row's start (not one cell in).
+const at=(re,x=ls)=>x.findIndex(l=>re.test(l));
+assert(at(/ROUTE|MESSAGES/)<0&&at(/^│ STATUS 5 +› │$/)>0&&at(/^│ BACKLOG \+14 +› │$/)>0&&at(/^│ MEM +› │$/)>0,ls.join('\n'));
+// The requests tab: MESSAGES the name and `›` at the right end, no rule; a message one row, time at the right end. The work tab: the box's `›` at the end of its top line.
+const rq=lines(drawW({...o,tab:'requests'})),wk=lines(drawW({...o,tab:'work'}));
+const m=at(/^│ MESSAGES +› │$/,rq);
+assert(m>0&&/^│  ← \[77\] 시험용 메시지 7 +09:07 │$/.test(rq[m+1])&&at(/ROUTE|MEM|STATUS|BACKLOG/,rq)<0,rq.join('\n'));
+assert(at(/^│ ╭─ 1 ROUTE ─+ ›─╮ │$/,wk)>0&&at(/MESSAGES|MEM|STATUS|BACKLOG/,wk)<0,wk.join('\n'));
+// The lines in the whole picture: the SESSION rule, the boxes' lines, the rule over the last row. No other.
+for(const x of [ls,rq,wk]){
+ const lined=x.map((l,i)=>[i,l]).filter(([,l])=>/─{5}/.test(l)).map(([i,l])=>i);
+ assert(lined.every(i=>/^│ [╭│╰]|^┌|^└|^│ ─+ │$/.test(x[i])),lined.map(i=>x[i]).join('\n'));
+ // 11-26 (panel B): the one rule left over the rows is the SESSION rule right above MODEL; none between MODEL and TITLE (11-27: no CTX row).
+ const rules=x.map((l,i)=>/^│ ─+ │$/.test(l)?i:-1).filter(i=>i>=0);
+ assert(rules.length>=1&&/^│  MODEL /.test(x[rules[0]+1])&&(rules.length===1||rules[1]>=x.length-3)&&at(/^│  MODEL /,x)+1===at(/^│  TITLE /,x)&&at(/^│  CTX /,x)<0,'no line between MODEL and TITLE\n'+x.join('\n'));
+}
 """)
 
     def test_the_indent_is_one_cell_and_a_value_is_cut_by_the_old_rule_in_the_cells_left(self):
         self.node(r"""
 for(const width of [59,44,40,36,34,30,26]){
- const v=drawW({width,height:60,question:true,routes:1,messages:3,mem:2,status:status(),backlog:backlog()}),ins=lines(v).map(l=>l.slice(2,-2));
+ // 12-01 (the tabs): the parts STATUS, BACKLOG and MEM are drawn in the records tab, MESSAGES in the requests tab.
+ const v=drawW({width,height:60,question:true,routes:1,messages:3,mem:2,status:status(),backlog:backlog(),tab:'records'}),ins=lines(v).map(l=>l.slice(2,-2));
+ const rq=drawW({width,height:60,question:true,routes:1,messages:3,mem:2,status:status(),backlog:backlog(),tab:'requests'}),rins=lines(rq).map(l=>l.slice(2,-2));
  const lead=re=>{const l=ins.find(s=>re.test(s));assert(l,width+' '+re+'\n'+ins.join('\n'));return l.length-l.trimStart().length;};
  const label=width-4>=30;
  for(const re of label?[/^ *REPO /,/^ *PEERS /,/^ *MODEL /,/^ *TITLE /,/^ *NOW /]:[/^ *REPO /,/^ *\[e9\]/,/^ *Opus 5\.5/,/^ *시험용 세션/])assert.equal(lead(re),1,width+' '+re);
  // 11-27: the context reading ends the MODEL row (no CTX row, no `ctx` word of its own).
  assert(ins.some(s=>/^ (MODEL  )?Opus 5\.5.* 41%$/.test(s))&&!ins.some(s=>/^ *(CTX|ctx) /.test(s)),width+'\n'+ins.join('\n'));
- assert.equal(lead(/^ *STATUS/),1,String(width));assert.equal(lead(/^ *BACKLOG/),1,String(width));
+ // 12-01: the heads of the records tab stand at the row's start (no cell in), the items under them as before.
+ assert.equal(lead(/^ *STATUS/),0,String(width));assert.equal(lead(/^ *BACKLOG/),0,String(width));
  // 11-26 (panel B): STATUS lists no items (its head alone); BACKLOG's chosen items stand two cells in; the SESSION head is a bare rule with no indent (like the old head); REPO is a row one cell in.
  assert(!ins.some(s=>/^ *! 시험용|^ *· 시험용 (정할|하는)/.test(s)),'no STATUS item rows '+width);
  assert.equal(lead(/^ *· /),2,String(width));assert.equal(lead(/^ *─+$/),0,String(width));
  // The lower sections' heads: no indent; the items of MESSAGES and MEM one cell in.
- for(const re of [/^MESSAGES/,/^MEM /])assert(ins.some(s=>re.test(s)),width+' '+re);
- assert(ins.some(s=>/^ [←→] \[/.test(s))&&ins.some(s=>/^ ◆ /.test(s)),width+'\n'+ins.join('\n'));
- assert(lines(v).every(l=>cells(l)===width));
+ assert(ins.some(s=>/^MEM /.test(s))&&rins.some(s=>/^MESSAGES/.test(s)),width+'\n'+ins.join('\n')+'\n'+rins.join('\n'));
+ assert(rins.some(s=>/^ [←→] \[/.test(s))&&ins.some(s=>/^ ◆ /.test(s)),width+'\n'+ins.join('\n')+'\n'+rins.join('\n'));
+ assert(lines(v).every(l=>cells(l)===width)&&lines(rq).every(l=>cells(l)===width));
 }
 // A long text is cut with `…` by the rule it had, in the cells the indent leaves: a BACKLOG item's title at 44 (40 inside) ends in `…` and fills its row.
 // (11-26 panel B: it was a STATUS item; STATUS lists none now, so the same check runs on the BACKLOG item.)
-{const v=drawW({width:44,height:60,backlog:{...backlog(),items:[{mark:'',text:'시험용 아주 긴 제목이라서 잘려야 합니다 시험용 아주 긴 제목',key:'i:x'}]}}),a=lines(v).map(l=>l.slice(2,-2)),i=a.findIndex(s=>/^ BACKLOG/.test(s));
+{const v=drawW({width:44,height:60,tab:'records',backlog:{...backlog(),items:[{mark:'',text:'시험용 아주 긴 제목이라서 잘려야 합니다 시험용 아주 긴 제목',key:'i:x'}]}}),a=lines(v).map(l=>l.slice(2,-2)),i=a.findIndex(s=>/^BACKLOG/.test(s));
  assert(a[i+1].startsWith('  · ')&&a[i+1].includes('시험용')&&a[i+1].trimEnd().endsWith('…')&&cells(a[i+1].trimEnd())>=34,a[i+1]);}
 """)
 
     def test_a_row_a_press_opens_ends_in_one_arrow_at_the_right_end(self):
         self.node(r"""
-const v=drawW({question:true,routes:1,messages:1,mem:1,status:status(),backlog:backlog(),height:52}),ls=lines(v),inn=ls.map(l=>l.slice(2,-2));
-const endsIn=re=>{const l=inn.find(s=>re.test(s));assert(l,re+'\n'+ls.join('\n'));return l;};
-for(const re of [/^ STATUS/,/^ BACKLOG/,/^ NOW /,/^MESSAGES/,/^MEM /])assert(/ ›$/.test(endsIn(re))||/^ NOW .*›$/.test(endsIn(re)),re+' '+endsIn(re));
-for(const re of [/^ STATUS/,/^ BACKLOG/,/^ NOW /,/^MESSAGES/,/^MEM /])assert.equal([...endsIn(re)].filter(c=>c==='›').length,1,re);
-assert(/ ›─╮$/.test(endsIn(/^╭─ 1 QUESTIONS/))&&/ ›─╮$/.test(endsIn(/^╭─ 1 ROUTE/)));
+// 12-01 (the tabs): STATUS, BACKLOG and MEM stand in the records tab, MESSAGES in the requests tab, the ROUTE box in the work tab; NOW and QUESTIONS in all three.
+const o={question:true,routes:1,messages:1,mem:1,status:status(),backlog:backlog(),height:52};
+const inOf=tab=>lines(drawW({...o,tab})).map(l=>l.slice(2,-2));
+const rec=inOf('records'),req=inOf('requests'),wrk=inOf('work');
+const endsIn=(inn,re)=>{const l=inn.find(s=>re.test(s));assert(l,re+'\n'+inn.join('\n'));return l;};
+const ROWS=[[rec,/^STATUS/],[rec,/^BACKLOG/],[rec,/^ NOW /],[req,/^MESSAGES/],[rec,/^MEM /]];
+for(const [inn,re] of ROWS)assert(/ ›$/.test(endsIn(inn,re))||/^ NOW .*›$/.test(endsIn(inn,re)),re+' '+endsIn(inn,re));
+for(const [inn,re] of ROWS)assert.equal([...endsIn(inn,re)].filter(c=>c==='›').length,1,String(re));
+assert(/ ›─╮$/.test(endsIn(rec,/^╭─ 1 QUESTIONS/))&&/ ›─╮$/.test(endsIn(wrk,/^╭─ 1 ROUTE/)));
 // The mark stands in the last cell of the row where a press lands (the one a person finds it in), and nowhere else on the rows around it.
-for(const re of [/^ STATUS/,/^ BACKLOG/,/^ NOW /,/^MESSAGES/,/^MEM /])assert.equal(cells(endsIn(re)),40,String(re));
+for(const [inn,re] of ROWS)assert.equal(cells(endsIn(inn,re)),40,String(re));
 // A NOW on several rows ends its last row alone with `›`; where the last row is full the mark takes the row's last cell as `…›`.
 {const m=model({routes:0}),w=view.render({width:36,height:52,side:true,model:{...m,now:'가가가가 가가가가 가가가가 가가가가 가가가가 가가가가',status_doc:undefined,backlog_doc:undefined},state:'working',harness:'claude',frame:1000,since:990,sent:()=>[],cellWidth:cells,configuration:{side_width:36,rule_motion:'off'}}),a=lines(w).map(l=>l.slice(2,-2).trimEnd());
  const i=a.findIndex(s=>/^ NOW /.test(s));let k=i;while(k+1<a.length&&/^        \S/.test(a[k+1]))k++;
@@ -213,13 +233,17 @@ for(const w of [120,100,80,60])for(const now of NOWS)for(let h=6;h<=22;h++){
 const boldOf=(v,word)=>v.rows.flatMap(r=>r.filter(p=>p.text.trim()===word)).map(p=>p.bold===true);
 for(const [name,cfg,extra] of [['terminal',{theme:'terminal'},{}],['light',{theme:'light'},{}],['mono',{theme:'mono'},{}],['no_color',{theme:'terminal'},{no_color:true}]])
 for(const h of [60,12]){
- const v=view.render({width:44,height:h,side:true,model:{...model({routes:1,messages:1,mem:1,status:status(),backlog:backlog()}),...extra},state:'working',harness:'claude',frame:1000,since:990,sent:()=>[],cellWidth:cells,
-  configuration:{side_width:44,rule_motion:'off',position:'right',...cfg}}),tag=name+' '+h+'\n'+lines(v).join('\n');
- assert.deepEqual(boldOf(v,'REPO'),[false],'REPO '+tag);
- assert.deepEqual(boldOf(v,'SESSION'),[],'no SESSION word '+tag);assert.deepEqual(boldOf(v,'GIT'),[],'no GIT row '+tag);
- for(const w of ['REPO','PEERS','MESSAGES','MEM','STATUS','NOW','TITLE','MODEL','CTX'])assert(boldOf(v,w).every(b=>!b),w+' '+tag);
- // BACKLOG: bold when it is the row's head (tall); short of rows it is only a button on the REPO row and not bold.
- if(h===60)assert.deepEqual(boldOf(v,'BACKLOG'),[true],'BACKLOG '+tag);else assert(boldOf(v,'BACKLOG').every(b=>!b),'BACKLOG '+tag);
+ // 12-01 (the tabs): the words of the three tabs are drawn one tab at a time; the bold of each word is read over all of them.
+ const vs=['work','requests','records'].map(tab=>view.render({width:44,height:h,side:true,tab,model:{...model({routes:1,messages:1,mem:1,status:status(),backlog:backlog()}),...extra},state:'working',harness:'claude',frame:1000,since:990,sent:()=>[],cellWidth:cells,
+  configuration:{side_width:44,rule_motion:'off',position:'right',...cfg}})),tag=name+' '+h+'\n'+vs.map(v=>lines(v).join('\n')).join('\n');
+ const bold=word=>vs.flatMap(v=>boldOf(v,word));
+ assert.deepEqual(boldOf(vs[0],'REPO'),[false],'REPO '+tag);
+ assert.deepEqual(bold('SESSION'),[],'no SESSION word '+tag);assert.deepEqual(bold('GIT'),[],'no GIT row '+tag);
+ for(const w of ['REPO','PEERS','MESSAGES','MEM','STATUS','NOW','TITLE','MODEL','CTX'])assert(bold(w).every(b=>!b),w+' '+tag);
+ // BACKLOG: bold, as the head of the records tab (12-01: it is a head at every height now; the REPO row's buttons are gone).
+ assert.deepEqual(boldOf(vs[2],'BACKLOG'),[true],'BACKLOG '+tag);
+ // The head under REPO lists no BACKLOG any more (12-01): it stands once at most, in the records tab.
+ assert(boldOf(vs[0],'BACKLOG').length===0&&boldOf(vs[1],'BACKLOG').length===0,'BACKLOG only in the records tab '+tag);
 }
 // Short of rows there is no SESSION word at all (the rule over MODEL or MODEL alone).
 {const v=drawW({height:14,question:true,mem:3,status:status(),backlog:backlog()});assert(!lines(v).some(l=>/SESSION/.test(l)),lines(v).join('\n'));assert.deepEqual(boldOf(v,'SESSION'),[]);}
@@ -251,8 +275,8 @@ assert(ruled>0&&bare>0,ruled+' '+bare);
 
     def test_the_session_head_stays_and_the_rows_give_way_in_the_order_they_did(self):
         self.node(r"""
-// 11-26 (panel B): the SESSION head is a bare rule over MODEL's own row; no word, no merged row, no GIT row, no STATUS items. The order is: BACKLOG items, the two heads, then the rule over MODEL; the REPO row and TITLE stand to 12 rows.
-const o={question:true,routes:1,messages:3,mem:3,status:status(),backlog:backlog()};
+// 11-26 (panel B): the SESSION head is a bare rule over MODEL's own row; no word, no merged row, no GIT row, no STATUS items. 12-01 (the tabs): the rule over MODEL goes first, then the BACKLOG items; the two heads, the REPO row and TITLE stand to 12 rows.
+const o={question:true,routes:1,messages:3,mem:3,status:status(),backlog:backlog(),tab:'records'};   // 12-01: the heads and items are the records tab's
 const seen=[];
 for(let h=70;h>=12;h--){
  const v=drawW({...o,height:h}),ls=lines(v),a=ls.map(l=>l.slice(2,-2).trimEnd());
@@ -263,12 +287,13 @@ for(let h=70;h>=12;h--){
  // The only rules besides the one over MODEL are the one above the quota/USAGE row and the last row's: none between MODEL and TITLE (11-27: no CTX row).
  const ti=a.findIndex(s=>/^ TITLE /.test(s));assert(ti===mi+1&&!a.some(s=>/^ CTX /.test(s)),h+'\n'+ls.join('\n'));
  assert(!a.some(s=>/^ GIT |^ ! 시험용|^  [!·] 시험용 (정할|하는)/.test(s)),'no GIT row, no STATUS items '+h+'\n'+ls.join('\n'));
- seen.push({h,ruled,bItems:a.filter(s=>/^  · /.test(s)).length,heads:a.filter(s=>/^ (STATUS|BACKLOG)\b/.test(s)).length,repo:a.some(s=>/^ REPO /.test(s)),title:ti>0});
+ seen.push({h,ruled,bItems:a.filter(s=>/^  · /.test(s)).length,heads:a.filter(s=>/^(STATUS|BACKLOG)\b/.test(s)).length,repo:a.some(s=>/^ REPO /.test(s)),title:ti>0});
 }
 const first=f=>{const x=seen.find(f);return x?x.h:0;};
-const order=[first(r=>r.bItems<3),first(r=>!r.heads),first(r=>!r.ruled)];
-// BACKLOG items first, then the two heads (the REPO row takes the buttons), then the rule over MODEL: each strictly earlier than the next. REPO and TITLE stay to 12 rows.
-assert(seen.every(r=>r.title&&r.repo),'REPO and TITLE stand at every height');
+const order=[first(r=>!r.ruled),first(r=>r.bItems<3)];
+// 12-01 (the tabs): the two heads are the records tab's own and stand at every height down to 12 rows (the REPO row no longer carries their buttons); the order is
+// the rule over MODEL first, then the BACKLOG items: each strictly earlier than the next. REPO and TITLE stay to 12 rows.
+assert(seen.every(r=>r.title&&r.repo&&r.heads===2),'REPO, TITLE and the two heads stand at every height');
 assert(order.every((x,i)=>x>0&&(!i||x<order[i-1])),JSON.stringify(order));
 // The rule over MODEL costs a spare row only: the picture is as high as asked at any height.
 const tall=lines(drawW({...o,height:60})).length,short=lines(drawW({...o,height:30})).length;assert.equal(tall,60);assert.equal(short,30);
@@ -276,28 +301,29 @@ const tall=lines(drawW({...o,height:60})).length,short=lines(drawW({...o,height:
 
     def test_the_presses_are_where_they_were(self):
         self.node(r"""
-const v=drawW({question:true,routes:1,messages:3,mem:2,status:status(),backlog:backlog(),height:60}),ls=lines(v),a=ls.map(l=>l.slice(2,-2));
-const rowOf=re=>a.findIndex(s=>re.test(s));
-const act=i=>v.hits.filter(h=>h.row===i).map(h=>[h.left,h.right,h.action]);
+// 12-01 (the tabs): STATUS, BACKLOG and MEM stand in the records tab, MESSAGES in the requests tab, the ROUTE box in the work tab.
+const o={question:true,routes:1,messages:3,mem:2,status:status(),backlog:backlog(),height:60};
+const tabOf=tab=>{const v=drawW({...o,tab}),ls=lines(v),a=ls.map(l=>l.slice(2,-2));
+ return {v,ls,a,rowOf:re=>a.findIndex(s=>re.test(s)),act:i=>v.hits.filter(h=>h.row===i).map(h=>[h.left,h.right,h.action])};};
+const rec=tabOf('records'),req=tabOf('requests'),wrk=tabOf('work');
 // A whole row for a head, an item, NOW (every row of it), a box's top line, MESSAGES and MEM heads and each of their rows; none on the group heads, GIT, PEERS, MODEL, CTX or TITLE.
-const sh=rowOf(/^ STATUS/),bh=rowOf(/^ BACKLOG/);
+const sh=rec.rowOf(/^STATUS/),bh=rec.rowOf(/^BACKLOG/);
 // 11-26 (panel B): STATUS is its head alone (no item rows, no `popup:STATUS:<key>` press anywhere); BACKLOG's chosen items keep their `popup:BACKLOG:<key>` rows; no GIT row; the SESSION head is a bare rule.
-assert.deepEqual(act(sh),[[2,41,'popup:STATUS']]);assert(bh===sh+1&&!v.hits.some(h=>/^popup:STATUS:/.test(h.action)),'no STATUS item rows or presses');assert.deepEqual(act(bh+3),[[2,41,'popup:BACKLOG:i:b3']]);
-assert(!a.some(s=>/^ GIT /.test(s)),'no GIT row');
-for(const re of [/^ REPO /,/^ PEERS /,/^─+$/,/^ MODEL /,/^ CTX /,/^ TITLE /])assert.deepEqual(act(rowOf(re)),[],String(re));
-assert.deepEqual(act(rowOf(/^ NOW /)),[[2,41,'popup:NOW']]);
-assert.deepEqual(act(rowOf(/^╭─ 1 QUESTIONS/)),[[2,41,'question']]);assert.deepEqual(act(rowOf(/^╭─ 1 ROUTE/)),[[2,41,'popup:ROUTE']]);
-const mh=rowOf(/^MESSAGES/),eh=rowOf(/^MEM /);
-assert.deepEqual(act(mh),[[2,41,'popup:MESSAGES']]);assert.deepEqual(act(mh+1),[[2,41,'popup:MESSAGES']]);assert.deepEqual(act(mh+2),[[2,41,'popup:MESSAGES']]);assert.deepEqual(act(eh),[[2,41,'popup:MEM']]);assert.deepEqual(act(eh+1),[[2,41,'popup:MEM:0']]);assert.deepEqual(act(eh+2),[[2,41,'popup:MEM:1']]);
-// The REPO row where the heads go: the two buttons at its right end, STATUS's press from the row's first cell to BACKLOG's, BACKLOG's to the end.
-// 11-26 (panel B): the row's value now carries the Git words; it stays whole (its arrows and warning first, as B's rule says) and the buttons give
-// way to `›` where both do not fit (at 44 cells), as they did at narrower widths before; at 59 cells the counted buttons stand, `wt` gone first
-// (fix 1 of #1863: their numbers mean what the heads' do, `STATUS 5` and `BACKLOG +14`).
-for(const [width,re] of [[44,/^│  REPO   hearting \(branch ✓\)  wt 12  ›  › │$/],[59,/^│  REPO   hearting \(branch ✓\) +STATUS 5 ›  BACKLOG \+14 › │$/]]){
- const w=drawW({width,question:true,routes:3,messages:7,mem:5,height:14,status:status(3,5),backlog:backlog(3,14)}),l=lines(w);
+assert.deepEqual(rec.act(sh),[[2,41,'popup:STATUS']]);assert(bh===sh+1&&!rec.v.hits.some(h=>/^popup:STATUS:/.test(h.action)),'no STATUS item rows or presses');assert.deepEqual(rec.act(bh+3),[[2,41,'popup:BACKLOG:i:b3']]);
+assert(!rec.a.some(s=>/^ GIT /.test(s)),'no GIT row');
+for(const x of [rec,req,wrk])for(const re of [/^ REPO /,/^ PEERS /,/^─+$/,/^ MODEL /,/^ CTX /,/^ TITLE /])assert.deepEqual(x.act(x.rowOf(re)),[],String(re));
+for(const x of [rec,req,wrk])assert.deepEqual(x.act(x.rowOf(/^ NOW /)),[[2,41,'popup:NOW']]);
+for(const x of [rec,req,wrk])assert.deepEqual(x.act(x.rowOf(/^╭─ 1 QUESTIONS/)),[[2,41,'question']]);
+assert.deepEqual(wrk.act(wrk.rowOf(/^╭─ 1 ROUTE/)),[[2,41,'popup:ROUTE']]);
+const mh=req.rowOf(/^MESSAGES/),eh=rec.rowOf(/^MEM /);
+assert.deepEqual(req.act(mh),[[2,41,'popup:MESSAGES']]);assert.deepEqual(req.act(mh+1),[[2,41,'popup:MESSAGES']]);assert.deepEqual(req.act(mh+2),[[2,41,'popup:MESSAGES']]);
+assert.deepEqual(rec.act(eh),[[2,41,'popup:MEM']]);assert.deepEqual(rec.act(eh+1),[[2,41,'popup:MEM:0']]);assert.deepEqual(rec.act(eh+2),[[2,41,'popup:MEM:1']]);
+// The REPO row: the buttons that stood at its right end are gone (12-01; STATUS and BACKLOG are the records tab's heads); the row's value stands whole, its arrows and warning first,
+// and the row carries no press at either width and at any height.
+for(const [width,re] of [[44,/^│  REPO   hearting \(branch ✓\)  wt 12 +│$/],[59,/^│  REPO   hearting \(branch ✓\)  wt 12 +│$/]])for(const tab of ['work','requests','records']){
+ const w=drawW({width,question:true,routes:3,messages:7,mem:5,height:14,status:status(3,5),backlog:backlog(3,14),tab}),l=lines(w);
  assert(re.test(l[1]),width+' '+l[1]);
- const p=w.hits.filter(h=>h.row===1);assert.deepEqual(p.map(h=>h.action),['popup:STATUS','popup:BACKLOG']);assert.equal(p[0].left,2);assert.equal(p[1].right,width-3);assert.equal(p[0].right+1,p[1].left);
- assert.equal(l[1].slice(p[1].left).trimStart().slice(0,1)==='›'||l[1].slice(p[1].left).startsWith('BACKLOG'),true,l[1]);}
+ assert.deepEqual(w.hits.filter(h=>h.row===1),[],width+' no press on the REPO row');}
 """)
 
     def test_a_rule_gives_way_before_a_ranked_backlog_item(self):
@@ -305,11 +331,11 @@ for(const [width,re] of [[44,/^│  REPO   hearting \(branch ✓\)  wt 12  ›  
         # the equipment (a rule gives way before what is read, as the rule above the last row always did). At no height with the two heads up does that
         # rule stand while a ranked item is short; some height has an item standing and the rule gone.
         self.node(r"""
-const o={width:50,question:true,routes:1,messages:2,mem:2,usage:true,status:status(),backlog:backlog()};
+const o={width:50,question:true,routes:1,messages:2,mem:2,usage:true,status:status(),backlog:backlog(),tab:'records'};   // 12-01: the heads and items are the records tab's
 const seen=[];
 for(let h=60;h>=14;h--){
   const ls=inside(drawW({...o,height:h})),u=ls.findIndex(l=>/^USAGE$/.test(l));
-  const heads=ls.some(l=>/^ BACKLOG\b/.test(l)),items=ls.filter(l=>/^  · /.test(l)).length,rule=u>0&&/^─+$/.test(ls[u-1]);
+  const heads=ls.some(l=>/^BACKLOG\b/.test(l)),items=ls.filter(l=>/^  · /.test(l)).length,rule=u>0&&/^─+$/.test(ls[u-1]);
   seen.push({h,heads,items,rule});
   if(heads&&rule)assert.equal(items,3,h+'\n'+ls.join('\n'));
 }
@@ -317,7 +343,7 @@ const short=seen.find(r=>r.heads&&r.items>0&&r.items<3&&!r.rule);
 assert(short,JSON.stringify(seen));
 // The picture at that height: the head counts what is not drawn, one item stands, and the row over USAGE is no rule.
 {const ls=inside(drawW({...o,height:short.h})),u=ls.findIndex(l=>/^USAGE$/.test(l));
- assert(ls.some(l=>new RegExp('^ BACKLOG \\+'+14+' +›$').test(l))&&!/^─+$/.test(ls[u-1]),short.h+'\n'+ls.join('\n'));}
+ assert(ls.some(l=>new RegExp('^BACKLOG \\+'+14+' +›$').test(l))&&!/^─+$/.test(ls[u-1]),short.h+'\n'+ls.join('\n'));}
 """)
 
     def test_the_repo_row_keeps_its_arrows_and_warning_and_the_buttons_their_words_where_they_fit(self):
@@ -329,35 +355,36 @@ const git=(branch,...flags)=>[t(branch),...flags.map(f=>t(f,f.includes('↑')?'l
 const row=(width,height,name,parts,lists=true)=>{const v=view.render({width,height,side:true,model:{...model({messages:2,mem:2,routes:1,
   ...(lists?{status:status(),backlog:backlog()}:{})}),repo_side:[t(name,'loc_repo')],git_side:parts,worktrees:[t('wt 12')]},state:'working',harness:'claude',frame:1000,since:990,
   brief,sent:()=>[],cellWidth:cells,configuration:{side_width:width,rule_motion:'off',theme:'terminal',position:'right'}});return {line:lines(v)[1],hits:v.hits.filter(h=>h.row===1)};};
-const cases=[   // (the letters a cut leaves depend on the cells; what is pinned: which part is cut, the Git words whole, the buttons)
-  [40,24,'hearting',git('bl-git-index-lock-1…',' ↑2',' ↓5',' ⚠️merge'),/^│  REPO hea\S*… \(bl\S*… ↑2 ↓5 ⚠️merge\) ›  › │$/],
+const cases=[   // (the letters a cut leaves depend on the cells; what is pinned: which part is cut, the Git words whole)
+  // 12-01 (the tabs): the REPO row no longer carries the STATUS and BACKLOG buttons, so the row's value has the whole width and the same row stands at 52 and at 24.
+  [40,24,'hearting',git('bl-git-index-lock-1…',' ↑2',' ↓5',' ⚠️merge'),/^│  REPO hear\S*… \(bl\S*… ↑2 ↓5 ⚠️merge\) │$/],
   [36,52,'hearting',git('main',' ↑2',' ↓5',' ⚠️merge'),/^│  REPO hear\S*… \(main ↑2 ↓5 ⚠️merge\) │$/],   // (the name is the longer: it goes first)
   [30,52,'hearting',git('main',' ↑2',' ↓5'),/^│  REPO hear\S*… \(main ↑2 ↓5\) │$/],
-  [30,24,'trial',git('main',' ↑2',' ↓5'),/^│  REPO t\S*… \(m\S*… ↑2 ↓5\) ›  › │$/],
+  [30,24,'trial',git('main',' ↑2',' ↓5'),/^│  REPO   trial \(main ↑2 ↓5\) │$/],
   [40,52,'trial',git('feature/update-pane…',' ↑12',' ↓345',' ⚠️rebase'),/^│  REPO trial \(fea\S*… ↑12 ↓345 ⚠️rebase\) │$/],
-  // (the buttons fold to `›  ›` before a letter of the branch goes; `wt` stands again beside them where it fits)
-  [50,24,'hearting',git('main',' ↑2',' ↓5'),/^│  REPO   hearting \(main ↑2 ↓5\)  wt 12 +›  › │$/],
-  [50,24,'trial',git('main',' ↑2'),/^│  REPO   trial \(main ↑2\) +STATUS ›  BACKLOG › │$/],
+  // (`wt` stands again where it fits)
+  [50,24,'hearting',git('main',' ↑2',' ↓5'),/^│  REPO   hearting \(main ↑2 ↓5\)  wt 12 +│$/],
+  [50,24,'trial',git('main',' ↑2'),/^│  REPO   trial \(main ↑2\)  wt 12 +│$/],
   [40,52,'hearting',git('bl-git-index-lock-1…'),/^│  REPO hearting \(bl-git-index-lock-…\) │$/],
-  [44,24,'hearting',git('기능/패널-정리',' ✓'),/^│  REPO   hearting \(기능\/패널-정리 ✓\) ›  › │$/]];
+  [44,24,'hearting',git('기능/패널-정리',' ✓'),/^│  REPO   hearting \(기능\/패널-정리 ✓\) +│$/]];
 for(const [w,h,name,parts,re] of cases){const r=row(w,h,name,parts);
   assert(re.test(r.line)&&!r.line.includes('… …')&&cells(r.line)===w,w+'x'+h+' '+r.line);
-  if(h===24)assert(r.hits.length===2&&r.hits[0].action==='popup:STATUS'&&r.hits[1].action==='popup:BACKLOG'&&r.hits[1].right===w-3,JSON.stringify(r.hits));}
+  assert.deepEqual(r.hits,[],'no press on the REPO row, no buttons: '+JSON.stringify(r.hits));}
 // Every width from 30 to 60, both heights: the Git words are cut only where the name and the branch are already one letter and `…`, and then
 // the warning's letters go first (the arrows stand).
 let whole=0;
 for(let w=30;w<=60;w++)for(const h of [52,24]){const r=row(w,h,'hearting',git('main',' ↑2',' ↓5',' ⚠️merge'));
   if(r.line.includes('↑2 ↓5 ⚠️merge)'))whole++;
   else assert(/^│  REPO \S… \(m… ↑2 ↓5 \S*…\)/.test(r.line),w+'x'+h+' '+r.line);
-  assert(!r.line.includes('… …')&&cells(r.line)===w,r.line);}
-assert(whole>=55,String(whole));   // (of 62 rows the seven short ones are 30 × 52 and 30–35 × 24, beside the folded buttons: `⚠️mer…` … `…`)
-// Truly no room (30 × 24, the folded buttons beside): the warning's letters go first, the arrows stay.
-assert(/^│  REPO h… \(m… ↑2 ↓5 …\) ›  › │$/.test(row(30,24,'hearting',git('main',' ↑2',' ↓5',' ⚠️merge')).line),row(30,24,'hearting',git('main',' ↑2',' ↓5',' ⚠️merge')).line);
-// The folded buttons' numbers mean what the heads' do: `STATUS 5` (the board's whole count, no `+`; none for zero) and `BACKLOG +N` (every item, none drawn).
-{const v=drawW({width:60,height:24,question:true,routes:1,messages:2,mem:2,status:status(),backlog:backlog()});
- assert(/STATUS 5 ›  BACKLOG \+14 › │$/.test(lines(v)[1]),lines(v)[1]);}
-{const v=drawW({width:60,height:24,question:true,routes:1,messages:2,mem:2,status:status(0,0),backlog:backlog(0,0)});
- assert(/ STATUS ›  BACKLOG \+0 › │$/.test(lines(v)[1]),lines(v)[1]);}
+  assert(!r.line.includes('… …')&&cells(r.line)===w&&!/STATUS|BACKLOG/.test(r.line),r.line);}
+assert(whole>=55,String(whole));   // (of 62 rows the two short ones are 30 × 52 and 30 × 24: `⚠️mer…`)
+// Truly no room (30 wide): the warning's letters go first, the arrows stay.
+assert(/^│  REPO h… \(m… ↑2 ↓5 ⚠️mer…\) │$/.test(row(30,24,'hearting',git('main',' ↑2',' ↓5',' ⚠️merge')).line),row(30,24,'hearting',git('main',' ↑2',' ↓5',' ⚠️merge')).line);
+// The heads' numbers (the records tab's, where the buttons' numbers went): `STATUS 5` (the board's whole count, no `+`; none for zero) and `BACKLOG +N` (every item).
+{const v=drawW({width:60,height:24,question:true,routes:1,messages:2,mem:2,status:status(),backlog:backlog(),tab:'records'}),ls=inside(v);
+ assert(ls.some(l=>/^STATUS 5 +›$/.test(l)),ls.join('\n'));assert(ls.some(l=>/^BACKLOG \+14 +›$/.test(l)),ls.join('\n'));}
+{const v=drawW({width:60,height:24,question:true,routes:1,messages:2,mem:2,status:status(0,0),backlog:backlog(0,0),tab:'records'}),ls=inside(v);
+ assert(ls.some(l=>/^STATUS +›$/.test(l))&&ls.some(l=>/^BACKLOG \+0 +›$/.test(l)),ls.join('\n'));}
 // The bottom layout keeps its own buttons (`STATUS +5 ›  BACKLOG +14 ›`: the items not shown there are all of them).
 {const v=drawW({width:120,height:10,side:false,status:status(),backlog:backlog()});assert(lines(v).some(l=>/STATUS \+5 ›  BACKLOG \+14 ›/.test(l)),lines(v).join('\n'));}
 """)

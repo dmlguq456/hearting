@@ -46,13 +46,13 @@ function model(o={}){
 }
 // (11-28: each waiting question one row, `◑ 답 대기 · <its first line>`; no choices row.)
 const brief=()=>({count:1,answerable:true,label:'QUESTIONS',waits:[{word:'답 대기',answerable:true,open:'S4:t@r',line:[t('몇 건까지?','loc_repo')]}]});
-const draw=(o={})=>view.render({width:o.width??50,height:o.height??60,side:true,model:model(o),state:'working',harness:'claude',frame:1000,since:990,brief,sent:()=>[],
+const draw=(o={})=>view.render({width:o.width??50,height:o.height??60,side:true,tab:o.tab,model:model(o),state:'working',harness:'claude',frame:1000,since:990,brief,sent:()=>[],
   cellWidth:cells,configuration:{side_width:50,rule_motion:'rule',...(o.cfg||{})}});
 const lines=v=>v.rows.map(r=>r.map(p=>p.text).join(''));
 const mem=v=>{const ls=lines(v),i=ls.findIndex(s=>/^│ MEM +(› )?│$/.test(s));if(i<0)return null;const rows=[];
   for(let k=i+1;k<ls.length&&/^│  [◆◇·] /.test(ls[k]);k++)rows.push(ls[k]);return {at:i,head:ls[i],rows};};
 const msgs=v=>{const ls=lines(v),a=ls.findIndex(s=>s.startsWith('│ MESSAGES')),b=ls.findIndex(s=>/^│ MEM +(› )?│$/.test(s));
-  const rows=a<0?[]:ls.slice(a+1,b<0?ls.length-3:b);return {count:rows.filter(s=>/^│  [←→] /.test(s)).length,two:rows.some(s=>/^│   \S/.test(s))};};
+  const rows=a<0?[]:ls.slice(a+1,b<0?ls.length-2:b);return {count:rows.filter(s=>/^│  [←→] /.test(s)).length,two:rows.some(s=>/^│   \S/.test(s))};};
 """
 
 
@@ -64,7 +64,8 @@ class MemRowsTest(unittest.TestCase):
 
     def test_a_record_is_one_row_three_at_most_and_a_press_opens_the_popup(self):
         self.node(r"""
-const v=draw(),m=mem(v);
+// 12-01: MEM is the records tab's section (MESSAGES the requests tab's).
+const v=draw({tab:'records'}),m=mem(v);
 assert(m,lines(v).join('\n'));
 assert.match(m.head,/^│ MEM +› │$/,'the head ends in `›` now: a press opens the popup (11-22: no rule, one cell in for its records)');
 // One row a record, the newest first, the mark, the age and the kind, then the headline (`…` where it goes on).
@@ -80,39 +81,42 @@ assert(v.rows[y].filter(p=>/점멸/.test(p.text)).every(p=>p.foreground===253&&p
 // A press on the head or a record: the MEM popup, the record pressed named (`popup:MEM:<n>`).
 const act=i=>v.hits.filter(h=>h.row===i&&!['fold','settings'].includes(h.action)).map(h=>h.action);
 assert.deepEqual(act(m.at),['popup:MEM']);m.rows.forEach((_,k)=>assert.deepEqual(act(m.at+1+k),['popup:MEM:'+k]));
-// MEM stands under MESSAGES, its last row above the thin rule and the last row.
-const ls=lines(v);assert(m.at>ls.findIndex(s=>s.startsWith('│ MESSAGES'))&&ls.indexOf(m.rows.at(-1))===ls.length-4&&/^│ ─+ │$/.test(ls.at(-3)),ls.join('\n'));
+// MEM stands right under the QUESTIONS box (top-anchored, the head at the row's start), with no MESSAGES and no thin rule over the last row.
+const ls=lines(v);assert(m.at===ls.findIndex(s=>s.startsWith('│ ╰'))+1&&!ls.some(s=>s.startsWith('│ MESSAGES'))&&!/^│ ─+ │$/.test(ls.at(-3)),ls.join('\n'));
 // An older backend's painted record: its age, its headline on the one row.
-const old=draw({mem:[],model:{memory_items:undefined,memory:[t('3m '),t('decision '),t('예전 백엔드의 한 줄','loc_repo')]}}),om=mem(old);
+const old=draw({tab:'records',mem:[],model:{memory_items:undefined,memory:[t('3m '),t('decision '),t('예전 백엔드의 한 줄','loc_repo')]}}),om=mem(old);
 assert(om&&om.rows.length===1&&/^│  · 3m 예전 백엔드의 한 줄 +│$/.test(om.rows[0]),lines(old).join('\n'));
 """)
 
     def test_short_of_cells_the_kind_goes_first_and_the_mark_and_the_age_stay(self):
         self.node(r"""
 for(let w=60;w>=14;w--){
-  const m=mem(draw({width:w,mem:MEM.slice(0,1)})),h=m.rows[0],label=w+'\n'+m.rows.join('\n');
+  const m=mem(draw({tab:'records',width:w,mem:MEM.slice(0,1)})),h=m.rows[0],label=w+'\n'+m.rows.join('\n');
   assert(h.startsWith('│  ◆ 10m ')&&cells(h)===w,label);
   // The kind stands while the headline keeps 14 cells at least.
   if(w-5-cells('◆ 10m decision ')>=14)assert(h.includes('10m decision '),label);else assert(!h.includes('decision'),label);
 }
 // Mono and NO_COLOR keep the marks apart by shape.
-for(const o of [{cfg:{theme:'mono'}},{model:{no_color:true}}]){const m=mem(draw({...o,mem:[MEM[0],MEM[1],MEM[4]]}));assert(m.rows[0].startsWith('│  ◆ ')&&m.rows.some(r=>r.startsWith('│  ◇ '))&&m.rows.some(r=>r.startsWith('│  · ')),m.rows.join('\n'));}
+for(const o of [{cfg:{theme:'mono'}},{model:{no_color:true}}]){const m=mem(draw({...o,tab:'records',mem:[MEM[0],MEM[1],MEM[4]]}));assert(m.rows[0].startsWith('│  ◆ ')&&m.rows.some(r=>r.startsWith('│  ◇ '))&&m.rows.some(r=>r.startsWith('│  · ')),m.rows.join('\n'));}
 """)
 
     def test_short_of_rows_messages_fold_then_records_and_messages_show_fewer(self):
         out = self.node(r"""
+// 12-01: MEM (the records tab) and MESSAGES (the requests tab) no longer share a window; each goes down alone as the rows fall.
 const seen=[];
-for(let h=70;h>=14;h--){
-  const v=draw({height:h}),m=mem(v),g=msgs(v);
+for(let h=70;h>=12;h--){
+  const r=draw({height:h,tab:'records'}),q=draw({height:h,tab:'requests'}),m=mem(r),g=msgs(q);
+  assert(!lines(r).some(s=>s.startsWith('│ MESSAGES'))&&!lines(q).some(s=>/^│ MEM +(› )?│$/.test(s)),'the sections stand in their own tabs '+h);
   seen.push({h,records:m?m.rows.length:0,head:!!m,msg:g.count,two:g.two});
 }
 assert(seen[0].records===3&&seen[0].msg===3&&!seen[0].two,JSON.stringify(seen[0]));
-// 11-20: MESSAGES and MEM are the first sections to go down, together: MEM shows two records and MESSAGES two messages, then one of each; three messages at most.
-// 11-26 (panel B): a side panel message is one row at every height (the two-row form and its fold are the bottom layout's), so there is no fold step: MEM goes down first, then the messages.
+// 11-26 (panel B): a side panel message is one row at every height (the two-row form and its fold are the bottom layout's), so there is no fold step:
+// the records show fewer (three, two, one) and so do the messages, down to the newest.
 assert(seen.every(s=>!s.two),JSON.stringify(seen));
-const msgFewer=seen.find(s=>s.head&&s.msg<3),firstFewer=seen.find(s=>s.head&&s.records<3);
-assert(msgFewer&&firstFewer&&firstFewer.h>=msgFewer.h,JSON.stringify(seen));
-assert(seen.some(s=>s.records===1&&s.msg===1),JSON.stringify(seen));
+const msgFewer=seen.find(s=>s.msg<3),firstFewer=seen.find(s=>s.head&&s.records<3);
+assert(msgFewer&&firstFewer,JSON.stringify(seen));
+assert(seen.some(s=>s.head&&s.records===2)&&seen.some(s=>s.head&&s.records===1),JSON.stringify(seen));
+assert(seen.some(s=>s.msg===1),JSON.stringify(seen));
 console.log(JSON.stringify(seen.map(s=>[s.h,s.records,s.msg,s.two?2:1])));
 """)
         self.assertTrue(out.strip())

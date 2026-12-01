@@ -323,7 +323,8 @@ const unread=q('rq-6','→','[f4]','sent and not yet read by the other session',
 const sets=[[partial,open,final],[rejected,cancelled,unread]];   // (the received one to answer stands first)
 const model=(requests,o={})=>({styles,colors:256,tag:'[e9]',repo_side:[t('hearting','loc_repo')],selected:[t('Opus 5.5','loc_repo')],session_title:'panel',now:'x',
   route_count:0,route_total:0,routes:[],requests,messages:[],...o});
-const draw=(requests,width=50,height=60)=>view.render({width,height,side:true,model:model(requests),state:'working',frame:1000,since:990,cellWidth:cells,
+// 12-01 (the tabs): the full request list is the requests tab's (`N REQUESTS` box, every request, no `─ request ─` rule); the box's top line stands where the rule stood.
+const draw=(requests,width=50,height=60,tab='requests')=>view.render({width,height,side:true,tab,model:model(requests),state:'working',frame:1000,since:990,cellWidth:cells,
   configuration:{side_width:width},background:''});
 const lines=v=>v.rows.map(str);
 """
@@ -338,7 +339,7 @@ class RequestRowTest(unittest.TestCase):
         self.node(r"""
 for(const all of sets)for(const width of [32,36,50,60]){
  const v=draw(all,width),rows=lines(v);
- const rule=rows.findIndex(s=>/^│ │ ─ request ─+ │ │$/.test(s)),end=rows.findIndex((s,i)=>i>rule&&/^│ ╰/.test(s));
+ const rule=rows.findIndex(s=>/^│ ╭─ \d+ REQUESTS/.test(s)),end=rows.findIndex((s,i)=>i>rule&&/^│ ╰/.test(s));
  const label=width+'\n'+rows.join('\n');
  // Two rows each (the head, then the title with its status), no third: six requests, twelve rows.
  assert.equal(end-rule-1,2*all.length,label);
@@ -437,7 +438,7 @@ const rows=JSON.parse(process.argv[2]).map(r=>({...r,paint:{harness:t(r.harness)
             self.assertTrue(row["status"].startswith(row["status_head"]) and len(row["status"]) > len(row["status_head"]), row)
         self.draw_unread(r"""
 for(const width of [32,36,50]){
- const rule=s=>/^│ │ ─ request ─+ │ │$/.test(s),v=draw(rows,width,40),out=lines(v);
+ const rule=s=>/^│ ╭─ \d+ REQUESTS/.test(s),v=draw(rows,width,40),out=lines(v);
  const at=out.findIndex(rule),bodies=[out[at+2],out[at+4]];
  const label=width+'\n'+out.join('\n');
  rows.forEach((r,i)=>{
@@ -480,7 +481,7 @@ class UnreadTitlesAtTheSecondReviewsInputsTest(unittest.TestCase):
         rows = unread_requests(titles, reason=reason)
         script = r"""
 const rows=JSON.parse(process.argv[2]).map(r=>({...r,paint:{harness:t(r.harness),model_text:t(r.model_text||'Opus 5.5'),effort:t(r.effort||'xhigh')}}));
-const width=%d,v=draw(rows,width,%d),out=lines(v),at=out.findIndex(s=>/^│ │ ─ request ─+ │ │$/.test(s));
+const width=%d,v=draw(rows,width,%d),out=lines(v),at=out.findIndex(s=>/^│ ╭─ \d+ REQUESTS/.test(s));
 const label=width+'\n'+out.join('\n');
 for(const s of out)assert.equal(cells(s),width,label);
 const inner=s=>s.replace(/^│ │ ?/,'').replace(/ *│ │$/,'');
@@ -641,7 +642,8 @@ class UnitRowOrderTest(unittest.TestCase):
         # 49 -> 50 cells: the five-cell gauge appears; the name and the percent alone fit at 49, 50 and 51, so all three keep the percent
         # (the gauge gives way to the number, never the whole reading), at every height.
         name = "qa/compare-the-session-panel-layouts"
-        for height in (17, 20, 40, 60):
+        # (12-01, the tabs: the frame keeps rows as though the middle took 8, so no unit row stands in the box below 20 rows: the lowest height is 20, was 17.)
+        for height in (20, 24, 40, 60):
             with self.subTest(height=height):
                 got = {}
                 for width in range(46, 60):
@@ -744,23 +746,25 @@ class MixedHeightTest(unittest.TestCase):
                                                                                       "waits": [wait(1), wait(2), wait(3)]}}
 
     def test_what_the_box_gave_back_goes_where_the_panels_allocation_puts_it(self):
+        # 12-01 (the tabs): the frame (the head, NOW, the tab row, QUESTIONS, ...) gives way as though the middle took 8 rows, so QUESTIONS keeps every
+        # preview before the box's detail gets a row; BACKLOG is the records tab's, not the work tab's. At 40 rows every route stands (its title) and its
+        # request, three questions with them; the workers' rows come where the height has them (80 rows: all eight).
         panel = render_panels([self.scene()])[0]
         self.assertEqual(len(panel), 40)
         self.assertTrue(all(cell_width(line) == 32 for line in panel))
         text = "\n".join(panel)
         for word in ("ROUTE", "REPO", "QUESTIONS"):
             self.assertIn(word, text)
-        # every route and every worker the box holds stands (eight of them), and the open request with them
+        # every route the box holds stands, and the open request with them
         for title in ("Quiet the", "Fix the narrow", "Find where", "Review the panel"):
             self.assertIn(title, text)
-        self.assertEqual(sum(bool(re.search(r"⠹ (worker|explore|code-review)", line)) for line in panel), 8, text)
         self.assertIn("[c2]", text)
-        # The allocation the panel already had, measured here (11-30, review of #2028): a route's detail comes before a question's preview
-        # and before the backlog's list, so the rows the box gave back go to the workers; one question title stands (`+2` for the others)
-        # and BACKLOG is its button on the REPO row, not a list. (The old panel kept two backlog previews and three titles and showed no worker.)
-        self.assertEqual(sum("◑ answer" in line for line in panel), 1, text)
-        self.assertIn("+2", text)
+        # the questions are the frame's: all three previews stand, none is traded for a route's detail; no backlog list in this tab
+        self.assertEqual(sum("◑ answer" in line for line in panel), 3, text)
         self.assertEqual(sum("TASK" in line for line in panel), 0, text)
+        # where the height has the rows, the box's detail comes whole: every worker (eight of them)
+        tall = "\n".join(render_panels([self.scene(height=80)])[0])
+        self.assertEqual(sum(bool(re.search(r"⠹ (worker|explore|code-review)", line)) for line in tall.split("\n")), 8, tall)
 
     def test_lower_heights_never_show_more_than_a_taller_one(self):
         counts = []
@@ -772,9 +776,13 @@ class MixedHeightTest(unittest.TestCase):
         self.assertEqual(counts, sorted(counts, reverse=True))
 
     def test_a_roomier_panel_shows_the_questions_and_the_backlog_the_box_did_not_leave_room_for(self):
+        # 12-01 (the tabs): the questions stand in every tab; the backlog list stands in the records tab (the box is the work tab's).
         large = render_panels([self.scene(height=80)])[0]
         self.assertEqual(sum("◑ answer" in line for line in large), 3, "\n".join(large))
-        self.assertEqual(sum("TASK" in line for line in large), 3, "\n".join(large))
+        self.assertEqual(sum("TASK" in line for line in large), 0, "\n".join(large))
+        records = render_panels([{**self.scene(height=80), "tab": "records"}])[0]
+        self.assertEqual(sum("◑ answer" in line for line in records), 3, "\n".join(records))
+        self.assertEqual(sum("TASK" in line for line in records), 3, "\n".join(records))
 
 
 if __name__ == "__main__":

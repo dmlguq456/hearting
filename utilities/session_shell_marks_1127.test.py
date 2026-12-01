@@ -55,7 +55,8 @@ const want={
  44:['│ │ ✓ ← [b2] codex gpt-5.5 high       9m │ │','│ │ ✕ → [b2] codex gpt-5.5 high      19m │ │'],
  60:['│ │ ✓ ← [b2] codex gpt-5.5 high                       9m │ │','│ │ ✕ → [b2] codex gpt-5.5 high                      19m │ │']};
 for(const width of [36,44,60]){
- const v=draw(width,40,{requests:[req(),rejected]}),all=lines(v);
+ // 12-01: both closed requests stand in the requests tab (the work tab keeps one).
+ const v=draw(width,40,{requests:[req(),rejected]},{tab:'requests'}),all=lines(v);
  for(const row of want[width])assert(all.includes(row),width+'\n'+all.join('\n'));
  // The result and the direction are two parts: green or red, then the request color.
  const done=partsOf(v,'✓ ←'),refused=partsOf(v,'✕ →');
@@ -144,8 +145,9 @@ assert(all.includes('│ ╰── ↓ 23 more ─╯ │'),all.join('\n'));    
 const top=all.indexOf('│ ╭────── ↑100 ›─╮ │');
 assert.deepEqual(v.hits.filter(h=>h.row===top),[{row:top,left:2,right:17,action:'popup:ROUTE'}]);
 assert.deepEqual(v.hits.filter(h=>/^popup:ROUTE:/.test(h.action)).map(h=>h.row),[4,5,6,7,8,9,10]);
-// At 36 cells both whole notes stand at once, the title whole beside the upper one.
-for(const [side,height,n,scroll,upper,lower] of [[true,33,35,2,'│ ╭─ 35 ROUTE ─────── ↑ 2 more ›─╮ │','│ ╰─────────────────── ↓ 7 more ─╯ │'],
+// At 36 cells both whole notes stand at once, the title whole beside the upper one (12-01: beside the native area the tab row and its spacer
+// take two rows of the 33, so three more routes are below: `↓ 10 more`).
+for(const [side,height,n,scroll,upper,lower] of [[true,33,35,2,'│ ╭─ 35 ROUTE ─────── ↑ 2 more ›─╮ │','│ ╰────────────────── ↓ 10 more ─╯ │'],
   [false,14,130,100,'│ ╭─ route 130 ──── ↑ 100 more ›─╮ │','│ ╰────────────────── ↓ 23 more ─╯ │']]){
  const w=lines(draw(36,height,many(n),{side,routeScroll:scroll}));
  assert(w.includes(upper)&&w.includes(lower),w.join('\n'));

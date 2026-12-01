@@ -212,14 +212,14 @@ class RemovedNoticeKindsStayInThePanelTest(unittest.TestCase):
                 mock.patch.object(human_wait_state, "cached_statusline", return_value=((0, 0), label)):
             return shell.panel_projection("claude", SID, columns=40, rows=40, upgrade_note=upgrade_note)["panel"]
 
-    def render(self, panel, width, height):
+    def render(self, panel, width, height, tab="work"):
         script = r"""
-const view=require(process.argv[1]),model=JSON.parse(process.argv[2]),[width,height]=JSON.parse(process.argv[3]);
-const v=view.render({width,height,side:width<80,fill:width<80,configuration:{},model,questions:()=>[]});
+const view=require(process.argv[1]),model=JSON.parse(process.argv[2]),[width,height,tab]=JSON.parse(process.argv[3]);
+const v=view.render({width,height,side:width<80,fill:width<80,tab,configuration:{},model,questions:()=>[]});
 process.stdout.write(v.rows.map(r=>r.map(s=>s.text).join('')).join('\n'));
 """
         result = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell/panel-view.cjs"),
-                                 json.dumps(panel, ensure_ascii=False), json.dumps([width, height])],
+                                 json.dumps(panel, ensure_ascii=False), json.dumps([width, height, tab])],
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
@@ -239,8 +239,10 @@ process.stdout.write(v.rows.map(r=>r.map(s=>s.text).join('')).join('\n'));
         panel = self.project(routes=self.routes(), label="route 1")
         for width, height in ((40, 40), (80, 30)):
             with self.subTest(width=width):
+                # 12-01: beside the native area (width 40) MESSAGES is the requests tab's section and the ROUTE box the work tab's.
                 text = self.render(panel, width, height)
-                self.assertIn("#1445 merge ready", text, "the received report stays in MESSAGES")
+                messages = self.render(panel, width, height, "requests") if width < 80 else text
+                self.assertIn("#1445 merge ready", messages, "the received report stays in MESSAGES")
                 self.assertIn("Working route", text)
                 self.assertIn("Finished route", text, "the result stays in the ROUTE box beside a current route")
 

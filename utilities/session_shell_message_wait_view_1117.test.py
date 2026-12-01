@@ -28,7 +28,7 @@ const R={
 };
 const STYLES={dim:{dim:true},loc_repo:{foreground:253},stg2_on:{foreground:150,bold:true},g_dead:{foreground:196,bold:true},lvl_g:{foreground:114},lvl_r:{foreground:196,bold:true},g_spin:{foreground:150}};
 const base={repo:[P('hearting/')],messages:[],styles:STYLES};
-const render=(routes,width,height,{side=true,model={},configuration={},harness='claude'}={})=>view.render({width,height,side,fill:side,harness,
+const render=(routes,width,height,{side=true,model={},configuration={},harness='claude',tab}={})=>view.render({width,height,side,fill:side,harness,tab,
  model:{...base,routes,route_count:routes.length,route_total:routes.length,...model},state:'working',configuration,questions:()=>[]});
 const plain=v=>v.rows.map(r=>r.map(p=>p.text).join(''));
 const draw=(routes,width,height,o)=>plain(render(routes,width,height,o));
@@ -47,8 +47,9 @@ class MessageWaitViewTest(unittest.TestCase):
 const why='전달 대기 · 입력창에 글 있음 · 보내거나 지우면 받음';
 const message=(delivery,extra={})=>({way:'→',who:'[6c]',harness:'claude',when:'3m',kind:'steer',body:'검토 요청',text:'검토 요청',at:1,delivery,...extra});
 const sent=message(['보냄','dim']),waiting=message([why,'dim','전달 대기']),bare=message(['전달 대기','dim','전달 대기']);
-const top=(m,width,side=true)=>{const v=render([],width,30,{side,model:{messages:[m],route_count:0,route_total:0}});return plain(v).filter(s=>/→ \[6c\]/.test(s)).map(s=>s.replace(/^│ │? ?/,'').replace(/ *│$/,''));};
-const rowCount=(m,width,side)=>plain(render([],width,30,{side,model:{messages:[m]}})).length;
+const top=(m,width,side=true)=>{const v=render([],width,30,{side,tab:'requests',model:{messages:[m],route_count:0,route_total:0}});return plain(v).filter(s=>/→ \[6c\]/.test(s)).map(s=>s.replace(/^│ │? ?/,'').replace(/ *│$/,''));};
+const rowCount=(m,width,side)=>plain(render([],width,30,{side,tab:'requests',model:{messages:[m]}})).length;
+// (12-01: MESSAGES is the requests tab's section.)
 // 11-26 (panel B): beside the native area a message is one row (arrow, number, body, time at the right): the delivery word and its why are not on the row
 // (the MESSAGES popup has them), and no row is added.
 for(const width of [40,44,50]){
