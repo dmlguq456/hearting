@@ -1587,6 +1587,9 @@ def _node_groups(view_nodes, route, rid, legs, now, done, leg_status, borrowed_i
     if not view_nodes:
         return []
     detail = _parallel_stage_details(view_nodes, now)
+    from .pages import current_leg_values
+    at, _stage, _done, total, _box = current_leg_values(detail) if detail else (None,) * 5
+    count = f"{at + 1}/{total}" if detail else None    # the stage line's count (12-01), a parallel pair spread out (12-02)
     short, mode = route.get("capability"), route.get("mode")
     unit_route = short == "unit"         # no owner and no mode: its leg band names neither
     mode = None if unit_route else mode
@@ -1610,7 +1613,7 @@ def _node_groups(view_nodes, route, rid, legs, now, done, leg_status, borrowed_i
         role = "frame" if borrowed_identity else "owner"
         return [{
             "kind": "frame", "n": frame_name, "st": leg_status,
-            "verdict": f"{done}/{len(view_nodes)}", "lines": lines, "detail": detail,
+            "verdict": count, "lines": lines, "detail": detail,
             "title": [[frame_name, "head"]] + _route_title_line(rid, route, route.get("resume"), role),
             "loops": [],
         }]
@@ -1623,7 +1626,7 @@ def _node_groups(view_nodes, route, rid, legs, now, done, leg_status, borrowed_i
     if route.get("age"):
         owner_line.append([" · " + route["age"], "dim"])
     return [{
-        "kind": "leg", "n": name, "st": leg_status, "verdict": f"{done}/{len(view_nodes)}",
+        "kind": "leg", "n": name, "st": leg_status, "verdict": count,
         "lines": [] if unit_route else [owner_line], "detail": detail,
         "title": [[name, "head"]] + _route_title_line(rid, route, route.get("resume"), "worker" if unit_route else "owner"),
         "loops": [],
@@ -2101,7 +2104,7 @@ def _finish_peers(nodes, edges, session_rows, session_index, routes, handovers, 
         tag = route.get("session_tag")
         if tag in linked:
             cards.setdefault(tag, {"owners": []})["owners"].append({
-                "state": route.get("state"), "label": route.get("tree_label") or route.get("capability") or "·",
+                "state": route_marker_state(route), "label": route.get("tree_label") or route.get("capability") or "·",
                 "stages": [{"name": stage["name"], "state": stage["st"]} for stage in route.get("stages") or ()]})
     for tag, label, job in jobs:
         if tag in linked:
@@ -3936,6 +3939,11 @@ def route_marker_state(route):
         return "stale"
     if route.get("activity") == "running":
         return "working"
+    if state == "done" and route.get("outcome"):
+        # 12-01: a finished route whose result did not pass reads ✕ in every route display, as the shell panel's row does.
+        from ..session_panel import PASSED
+        if not PASSED.fullmatch(" ".join(str(route["outcome"]).split())):
+            return "dead"
     return state if state in ("working", "blocked", "dead", "done") else "idle"
 
 
@@ -4164,11 +4172,12 @@ def _panel_bands(groups):
                 "title": pieces(group.get("title"), 10)}
         detail = group.get("detail") if isinstance(group.get("detail"), (list, tuple)) else ()
         if detail and all(isinstance(item, Mapping) for item in detail):
-            at, stage, done, total = current_leg_values(detail)
-            # (Fleet's own words for it, `str(n or name)` (`None` for a parallel pair, as Fleet writes it); a value of another shape is none)
+            at, stage, done, total, box = current_leg_values(detail)
+            # (Fleet's own words for it, `str(n or name)`; a value of another shape is none. `box`: its box's place, the hue)
             name = stage.get("n") or stage.get("name")
             band["stage"] = {"n": (str(name) if name is None or isinstance(name, (str, int, float)) else "")[:64],
-                             "st": stage.get("st") if isinstance(stage.get("st"), str) else "", "at": at, "done": done, "of": total}
+                             "st": stage.get("st") if isinstance(stage.get("st"), str) else "", "at": at, "done": done, "of": total,
+                             "box": box}
         bands.append(band)
     return bands
 
