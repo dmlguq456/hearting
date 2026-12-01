@@ -1166,8 +1166,18 @@ class NodeScopeTest(unittest.TestCase):
             self.assertEqual(wrong_output.exception.reason, "review-binding-locator-mismatch")
 
     def test_code_one_shot_owns_approved_cycle_deliverables_and_source_is_not_an_artifact(self):
+        recipes = json.loads((ROOT / "capabilities" / "topologies.json").read_text(encoding="utf-8"))["recipes"]
+        sealed = next(recipe for recipe in recipes if recipe["capability"] == "autopilot-code")["quick"]["write_scope"]
+        # what a quick code route seals today (read from the recipe, so a change there is seen here),
+        # and the two entries routes sealed before the recipe also published its spec
+        for write_scope in (sealed, ["source-scoped", "plans/<cycle>/**"]):
+            with self.subTest(write_scope=write_scope):
+                self._assert_code_one_shot_scope(write_scope)
+
+    def _assert_code_one_shot_scope(self, write_scope):
+        declared = ["/primary/cycle/artifacts/" + entry for entry in write_scope if entry != "source-scoped"]
         node = {"id": "one-shot", "kind": "capability-owner", "unit": "_kernel/owner",
-                "write_scope": ["source-scoped", "plans/<cycle>/**"]}
+                "write_scope": list(write_scope)}
         route = {"capability": "autopilot-code", "effective_intensity": "quick",
                  "cwd": "/task/worktree", "nodes": [node]}
         before = json.dumps(route, sort_keys=True)
@@ -1180,14 +1190,18 @@ class NodeScopeTest(unittest.TestCase):
         self.assertEqual(json.dumps(route, sort_keys=True), before)
         for changed in ({"capability": "autopilot-lab"},):
             narrow = W.resolve_node_scope({**route, **changed}, "one-shot", env)
-            self.assertEqual(W._resolved_write_scopes(narrow)[0], ["/primary/cycle/artifacts/plans/<cycle>/**"])
+            self.assertEqual(W._resolved_write_scopes(narrow)[0], declared)
         # the owner is the one that makes the work (a `one-shot` node), at any intensity: the middle cell's
         # owner (standard) holds the same wide scope; a team owner (no `one-shot` node) keeps the narrow one
         wide = W.resolve_node_scope({**route, "effective_intensity": "standard"}, "one-shot", env)
         self.assertEqual(W._resolved_write_scopes(wide)[0], ["/primary/cycle/artifacts/**"])
         team = {**route, "effective_intensity": "standard", "nodes": [{**node, "id": "execute"}]}
         narrow = W.resolve_node_scope(team, "execute", env)
-        self.assertEqual(W._resolved_write_scopes(narrow)[0], ["/primary/cycle/artifacts/plans/<cycle>/**"])
+        self.assertEqual(W._resolved_write_scopes(narrow)[0], declared)
+        # a scope that names anything else is not the one-shot's reporting default and stays as sealed
+        other = {**route, "nodes": [{**node, "write_scope": [*write_scope, "reviews/**"]}]}
+        self.assertEqual(W._resolved_write_scopes(W.resolve_node_scope(other, "one-shot", env))[0],
+                         [*declared, "/primary/cycle/artifacts/reviews/**"])
         unbound = W.resolve_node_scope(route, "one-shot", {})
         self.assertIn("do not write durable artifacts", W.node_scope_prompt(unbound))
 

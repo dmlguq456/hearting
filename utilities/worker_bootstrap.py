@@ -678,6 +678,16 @@ class NodeScope(NamedTuple):
     source: str  # "env" | "producer-binding" | "unbound"
 
 
+# What a code route seals for its one-shot owner: its source, the cycle's plans and,
+# since the recipe also publishes its spec, the cycle's spec. Both sealed forms widen.
+_ONE_SHOT_REPORTING_SCOPE = frozenset({"source-scoped", "plans/<cycle>/**"})
+_ONE_SHOT_SEALED_SCOPE = _ONE_SHOT_REPORTING_SCOPE | {"spec/**"}
+
+
+def _one_shot_reporting_scope(write_scope) -> bool:
+    return _ONE_SHOT_REPORTING_SCOPE <= set(write_scope) <= _ONE_SHOT_SEALED_SCOPE
+
+
 def resolve_node_scope(
     route, node_id: str | None, environ, *, parent_attempt_id: str | None = None,
     route_file: str | Path | None = None, source_worktree: str | Path | None = None,
@@ -712,7 +722,7 @@ def resolve_node_scope(
                 and one_shot_owner(route) and node_id == "one-shot"
                 and (node or {}).get("kind") == "capability-owner"
                 and (node or {}).get("unit") == "_kernel/owner"
-                and set(write_scope) == {"source-scoped", "plans/<cycle>/**"}):
+                and _one_shot_reporting_scope(write_scope)):
             write_scope = ("source-scoped", "**")
         has_matching_env = bool(context.cycle_record and environ.get("AGENT_ARTIFACT_OUTPUT_DIR")) and all(
             not environ.get(key) or environ.get(key) == expected
@@ -739,7 +749,7 @@ def resolve_node_scope(
             and one_shot_owner(route)
             and node_id == "one-shot" and (node or {}).get("kind") == "capability-owner"
             and (node or {}).get("unit") == "_kernel/owner"
-            and set(write_scope) == {"source-scoped", "plans/<cycle>/**"}):
+            and _one_shot_reporting_scope(write_scope)):
         # The one-shot owns the approved deliverables in this cycle; plans is
         # its reporting default. Retain the sealed route's bytes and identity.
         write_scope = ("source-scoped", "**")
