@@ -3,8 +3,8 @@
 The projection's age counts from when a pass began; a pass of about 93 seconds put the cache past
 ``_DISPLAY_TTL`` (180 s) before the next write, ``cached_view`` read it as missing and the panel drew
 an empty ROUTE box every cycle. While a producer still holds ``.projection.lock`` the panel now keeps
-the last published route rows (``late_route_view``); without one, a clock gone back, and every
-question, count and answer reader stay as they were.
+the last published route rows (``late_route_view``) up to 600 seconds old, the producer's own idle
+cut; without one, a clock gone back, and every question, count and answer reader stay as they were.
 
 A private HOME holds a real projection file; the test itself holds the lock where a producer would,
 and ``_request_producer`` only records, so no producer process is ever started.
@@ -16,6 +16,7 @@ import fcntl
 import importlib.util
 import json
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -134,7 +135,7 @@ process.stdout.write(JSON.stringify(r.rows.map(row=>row.map(part=>part.text).joi
     def test_drawn_panel_keeps_the_route_box_with_a_live_producer(self):
         payload, rows = self.panel(live=True)
         self.assertEqual([row.get("title") for row in payload["panel"]["routes"]], [TITLE])
-        self.assertTrue(payload["panel"]["route_read_at"])   # the box still says as of when (the existing mark)
+        self.assertTrue(payload["panel"]["route_read_at"])   # only the route popup's first screen says as of when
         text = "\n".join(rows)
         self.assertRegex(text, r"ROUTE", text)
         self.assertIn("Keep the route", text, text)
@@ -145,6 +146,24 @@ process.stdout.write(JSON.stringify(r.rows.map(row=>row.map(part=>part.text).joi
         self.assertEqual(payload["panel"]["routes"], [])
         self.assertFalse(re.search(r"Keep the route", "\n".join(rows)))
         self.assertTrue(self.requests)
+
+    # ⑤ a resting producer keeps the lock over an hours-old cache: past 600 s the rows are not shown
+    def test_hours_old_cache_is_dropped_even_with_the_lock_held(self):
+        self.hold_lock()
+        self.publish(7200)
+        self.assertIsNone(waits.late_route_view())
+        self.publish(200)                               # a late pass (about 93 s) stays within the cap
+        self.assertEqual(waits.late_route_view()["route_panels"], {KEY: [ROUTE]})
+
+    # ⑥ a FIFO where the lock file would be: no producer, and the probe does not wait for a writer
+    def test_lock_path_that_is_not_a_file_is_no_producer(self):
+        self.publish(200)
+        os.mkfifo(waits.state_root() / ".projection.lock", 0o600)
+        signal.signal(signal.SIGALRM, lambda *_: self.fail("the probe waited on a FIFO"))
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.SIG_DFL)
+        signal.alarm(5)
+        self.addCleanup(signal.alarm, 0)
+        self.assertIsNone(waits.late_route_view())
 
 
 if __name__ == "__main__":

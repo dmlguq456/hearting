@@ -2042,10 +2042,13 @@ def _producer_running():
 
     A non-blocking shared probe, released at once; a missing lock file is no producer."""
     try:
-        fd = os.open(state_root() / ".projection.lock", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(state_root() / ".projection.lock",
+                     os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
         return False
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # a FIFO there would block a plain open
+            return False
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         return False
     except BlockingIOError:
@@ -2062,11 +2065,13 @@ def late_route_view(*, display_reads=None):
     A cache's age counts from when its pass began, so a pass longer than half of
     ``_DISPLAY_TTL`` lets ``cached_view`` expire before the next write and the panel's
     ROUTE box emptied every cycle. While the producer still holds its lock it is late, not
-    gone: the panel keeps its display-only rows (``route_read_at`` already says as of when).
+    gone: the panel keeps its display-only rows (only the route popup's first screen says as
+    of when; the box shows no time, hence the age cap below).
     The question fields stay out, so counts, waits and answers read exactly what they did.
     A clock that went back (negative age) is still refused by ``_read_cache``; the lock is
     probed only for a published cache, never while there is none."""
-    value = _read_cache(max_age=float("inf"), display_reads=display_reads)
+    # 600 s is the producer's own idle cut (_producer_loop): an older cache is a resting producer's.
+    value = _read_cache(max_age=600.0, display_reads=display_reads)
     if value is None or not _producer_running():
         return None
     return {"route_panels": value.get("route_panels", {}),
