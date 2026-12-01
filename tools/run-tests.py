@@ -409,7 +409,12 @@ def build_isolated_env(tmpdir: Path, repo_root: Path = ROOT) -> dict[str, str]:
     for key in _PASSTHROUGH_ENV_KEYS:
         if key in os.environ:
             env[key] = os.environ[key]
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # The Python processes a suite starts used to compile the same checkout
+    # modules again in every process: with no bytecode written, each child of
+    # utilities/inline_finish.test.py compiled 140-215 modules (0.7-0.95 s).
+    # A suite's processes share one cache in its own temp root instead; nothing
+    # is written beside a source and the cache goes with the temp root.
+    env["PYTHONPYCACHEPREFIX"] = str(tmpdir / "pycache")
     # A suite runs as `python3 <suite>`, so sys.path[0] is the suite's own
     # directory; suites that import `tools.fleet...` need the checkout root
     # (seven of them failed on import in every CI run until 2026-10-02).
