@@ -58,6 +58,12 @@ FORBIDDEN_TOKEN_RE = re.compile(
     r'|\bmemo\.md\b'
     r'|\.claude/agent-memory(?:/|\b)'
 )
+# Every FORBIDDEN_TOKEN_RE alternative contains one of these verbatim (keep the
+# two in step), and every line, assignment value or call argument searched below
+# is a slice of the file's text. A file holding none of them cannot produce a
+# finding, so it is not parsed (2026-12-01: 4 of ~1,800 scanned files hold one;
+# parsing the rest was ~80% of each `tools/generate.py` run).
+FORBIDDEN_LITERALS = ("_runtime/", "NOTES.md", "memo.md", ".claude/agent-memory")
 
 PY_SINK_METHODS = {"mkdir", "write_text", "write_bytes", "touch"}
 PY_SHUTIL_FUNCS = {"copy", "copy2", "copyfile", "copytree", "move"}
@@ -247,6 +253,8 @@ def _md_fenced_violations(rel: str, text: str) -> list[str]:
 
 def _violations_in_file(path: Path, rel: str) -> list[str]:
     text = path.read_text(encoding="utf-8", errors="replace")
+    if not any(literal in text for literal in FORBIDDEN_LITERALS):
+        return []
     if rel.startswith("skills/") and path.suffix == ".md":
         return _md_fenced_violations(rel, text)
     if path.suffix == ".py":

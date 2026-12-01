@@ -97,9 +97,7 @@
    "group": "entry",
    "family": "code",
    "modes": [
-    "dev",
-    "debug",
-    "audit"
+    "dev"
    ],
    "summary": "Code-work entrypoint that detects spec context and closes the plan→execute→test→report loop.",
    "invocation": {
@@ -107,7 +105,7 @@
     "use_when": "Use when source code must be implemented, debugged, refactored, or code-audited through a plan, execution, test, and report loop. Owns source changes; default preset.",
     "not_for": "Not for requirements-only changes, new empirical experiments, or document-only editing."
    },
-   "argument_shape": "--mode dev|debug <task/plan/error description> [--from <step>] [--intensity direct|quick|standard|strong|thorough|adversarial] [--user-refine]",
+   "argument_shape": "<task/plan/error description> [--from <step>] [--intensity direct|quick|standard|strong|thorough|adversarial] [--user-refine]",
    "requires": {
     "capabilities": [
      "code-plan",
@@ -619,7 +617,7 @@
    "group": "sub",
    "family": "sub",
    "modes": [],
-   "summary": "Compiler-internal one-unit route: one read-only unit runs as a single leg the depth-0 session launches itself, with no owner; its kind is `unit`, its field comes from the unit head or --field.",
+   "summary": "Compiler-internal one-unit route: one unit that writes nothing or only its own output folder runs as a single leg the depth-0 session launches itself, with no owner; its kind is `unit`, its field comes from the unit head or --field.",
    "invocation": {
     "class": "compiler-internal",
     "use_when": "Use only through compose --unit <family/name>; no person or model invokes it by name.",
@@ -807,6 +805,12 @@
    "worker_type": "review",
    "floor": "moderate"
   },
+  "qa/root-cause": {
+   "family": "qa",
+   "role": "deep reviewer",
+   "worker_type": "review",
+   "floor": "high"
+  },
   "qa/security-review": {
    "family": "qa",
    "role": "deep reviewer",
@@ -975,6 +979,10 @@
   },
   "qa/plan-review": {
    "unit": "qa/plan-review",
+   "status": "portable-persona"
+  },
+  "qa/root-cause": {
+   "unit": "qa/root-cause",
    "status": "portable-persona"
   },
   "qa/security-review": {

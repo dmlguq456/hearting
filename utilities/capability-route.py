@@ -865,7 +865,17 @@ def _note_warning(line):
         DISPATCH_DEFAULTS_WARNINGS.append(line)
 
 
-def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, field_table=None):
+def _route_kinds(table, unit, form):
+    """The kinds of work (`kind_harness_lean`) a route is, in table order, read only from
+    facts it already seals: a unit route's unit, a team route's owner."""
+    rows = (table or {}).get("kinds") if isinstance(table, dict) else None
+    return [name for name, row in (rows or {}).items() if isinstance(row, dict) and (
+        (unit is not None and unit in row.get("units", ()))
+        or (row.get("owner_of") is not None and ROUTE_FORM.SHAPE_ALIASES.get(row["owner_of"]) == form))]
+
+
+def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, field_table=None,
+                            kinds=(), kind_table=None):
     """Return defaults digest/allocation and stamp each dispatch-depth-2 node's
     harness_affinity, BEFORE route_hash is computed. Absent config -> all
     'unspecified' + digest None. Structurally corrupt config -> fail-loud
@@ -877,7 +887,9 @@ def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, f
     separate field and is never touched here. A route with a field seals that
     field's applied weight row beside the allocation (`field_weights`, from the
     registry's default table plus the user's override); a neutral row or no
-    field seals no key, so those routes keep their bytes."""
+    field seals no key, so those routes keep their bytes. A route of a kind
+    (`kind_harness_lean`) seals its preferred cells (`kind_lean`) the same way;
+    frame legs read the owner cell, so a route carrying them leans the worker only."""
     config_path = DEFAULTS.default_config_path()
     if not os.path.exists(config_path):
         for node in nodes:
@@ -909,6 +921,12 @@ def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, f
     field_weights = DEFAULTS.query_field_weights(cfg, field, field_table)
     if field_weights:
         allocation["field_weights"] = field_weights
+    kind_lean, kind_weight = DEFAULTS.query_kind_lean(
+        cfg, kinds, kind_table, ("worker",) if ROUTE_PLAN.frame_legs({"nodes": nodes}) else ("owner", "worker"))
+    if kind_lean:
+        allocation["kind_lean"] = kind_lean
+        if kind_weight is not None:
+            allocation["depth_affinity_weight"] = kind_weight
     return (
         "sha256:" + hashlib.sha256(canonical(cfg)).hexdigest(),
         allocation,
@@ -985,7 +1003,7 @@ def _compose_slug_field(a, shape, route_plan_binding=None):
                   and r["capability"] not in TOPO.COMPILER_INTERNAL_CAPABILITIES]
     if not candidates:
         return None
-    mode = a.capability_mode or _compose_default_mode(candidates)
+    mode = TOPO.current_mode(a.capability, a.capability_mode or _compose_default_mode(candidates))
     recipe = next((r for r in candidates if mode in r["modes"]), None)
     return TOPO.recipe_field(recipe, mode) if recipe is not None else None
 
@@ -995,8 +1013,9 @@ def _compose_unit_arguments(registry, unit, *, capability, capability_mode, shap
     """What `--unit <family/name>` means for compose: the kind `unit`, one quick solo leg, the unit's field.
 
     `--unit` names the kind itself, so nothing else has to be typed. An argument that contradicts it
-    is refused by name. A unit the catalog lacks, a unit that writes (v1 opens read-only units only)
-    and a unit with no default field (and no `--field`) are refused the same way."""
+    is refused by name. A unit the catalog lacks, a unit that writes the source (a unit route opens read-only
+    units and units that write only their own output folder, head `writes: output`) and a unit with no
+    default field (and no `--field`) are refused the same way."""
     given = [("--capability", capability, (None, TOPO.UNIT_CAPABILITY)),
              ("--capability-mode", capability_mode, (None, "default")),
              ("--shape", shape, (None, "solo")),
@@ -1018,9 +1037,10 @@ def _compose_unit_arguments(registry, unit, *, capability, capability_mode, shap
         head = None
     if head is None:
         raise ValueError(f"compose-unit-unknown:{unit} (units: {','.join(TOPO.unit_names())})")
-    if head["read_only"] != "true":
-        raise ValueError(f"compose-unit-writes:{unit} (this unit writes; a unit route opens read-only units "
-                         "only for now, and a writing unit runs inside a team route)")
+    if head["read_only"] != "true" and head.get("writes") != "output":
+        raise ValueError(f"compose-unit-writes:{unit} (this unit writes; a unit route opens read-only units and units "
+                         "that write only their own output folder, and this one writes the source: open it with "
+                         "--shape solo --capability <kind>)")
     if field is not None:
         return TOPO.UNIT_CAPABILITY, "default", "solo", field, "explicit"
     if head["field"] is None:
@@ -1127,7 +1147,7 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
                   and (capability != TOPO.UNIT_CAPABILITY or unit is not None)]
     if not candidates:
         raise ValueError(f"compose-capability-unknown:{capability}")
-    capability_mode = capability_mode or _compose_default_mode(candidates)
+    capability_mode = TOPO.current_mode(capability, capability_mode or _compose_default_mode(candidates))
     base = next((r for r in candidates if capability_mode in r["modes"]), None)
     if base is None:
         modes = sorted({mode for r in candidates for mode in r["modes"]})
@@ -1731,6 +1751,8 @@ def _compile_from_recipe(registry, recipe, capability, capability_mode, requeste
     dispatch_defaults_digest,dispatch_allocation,owner_harness_policy=_seal_dispatch_defaults(
         nodes, capability, owner_model_profile,
         field=route_field, field_table=registry.get("field_harness_weights"),
+        kinds=_route_kinds(registry.get("kind_harness_lean"), unit, form),
+        kind_table=registry.get("kind_harness_lean"),
     )
     spec_touch=any(_scope_touches_spec(scope) for node in nodes for scope in node["write_scope"])
     # Seal the same finite workload derivation used by legacy bound routes.
@@ -1914,7 +1936,7 @@ def main():
     cp.add_argument("--execution-scope", choices=("complete", "report"), default=None,
                     help="optional scope already selected in the existing start confirmation; it is not approval evidence")
     cp.add_argument("--capability",default=None,help="the kind (preset recipe); a direct, solo or team shape names it, --field, or both; a hint only when --shape is omitted"); cp.add_argument("--capability-mode",default=None)
-    cp.add_argument("--unit",default=None,metavar="FAMILY/NAME",help="open one read-only unit as a route of its own (the kind unit, one leg, no owner, no intensity); its field is the unit head's `field:`, or name --field; with --start --prompt-file the unit's one worker starts with the brief and its end closes the route")
+    cp.add_argument("--unit",default=None,metavar="FAMILY/NAME",help="open one unit that writes nothing or only its own output folder as a route of its own (the kind unit, one leg, no owner, no intensity); its field is the unit head's `field:`, or name --field; with --start --prompt-file the unit's one worker starts with the brief and its end closes the route")
     cp.add_argument("--ephemeral",action="store_true",help="with --unit: leave nothing in the project's artifact folder or campaign records; the route's files stay in a scratch root under the runtime directory and the worker's answer comes back with its completion")
     cp.add_argument("--field",default=None,help="the field of the work (plan, design, code, lab, research, docs, admin, other); alone it opens that field's default recipe, and admin or other also need --capability; a hint only when --shape is omitted")
     cp.add_argument("--intensity",default=None,help="default by shape: direct/quick/standard (direct, solo, team); with --shape omitted the frame legs propose it, and explicit quick/direct may use one frame leg for unprotected work; solo accepts standard and higher where the kind declares a one-shot review; team accepts standard and higher")

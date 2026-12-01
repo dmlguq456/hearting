@@ -1382,7 +1382,7 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
                                          "Act on its verdict as your task describes, then return your final handoff.")
                     elif worker_bootstrap._dispatchable_stage(node):
                         lines.append("Next ready: " + worker_bootstrap.route_start_command(route_file, node["id"]))
-                    elif step := worker_bootstrap.human_run_step(route, route_file, node, jobs):
+                    elif step := worker_bootstrap.human_run_step(route, route_file, node, jobs, owner=True):
                         lines.append(f"Next ready: {step}")
                     else:
                         lines.append(f"Next ready: run {node['id']} yourself (per your Route steps).")
@@ -1465,9 +1465,14 @@ def unit_leg_report_line(metadata, *, jobs=None) -> str:
 
 
 def unit_leg_reason_line(metadata) -> str:
-    """`Reason: <why>` for a continued unit turn (one that wakes an earlier session) that ended as an error,
-    from the reason the row already records (`app-server-request-failed:thread/resume` when Codex refused to
-    wake the thread). "" for a first turn, any other row, or an end that recorded none."""
+    """`Reason: <why>` from what the row already records: a leg its launcher closed before the worker
+    spawned (its note), or a continued unit turn (one that wakes an earlier session) that ended as an error
+    (`app-server-request-failed:thread/resume` when Codex refused to wake the thread). "" for a first turn
+    that ran, any other row, or an end that recorded none."""
+    if (metadata.get("launch_outcome") == "never-launched" and metadata.get("launch_started") != "1"
+            and metadata.get("failure_class") != "cancelled"):
+        note = str(metadata.get("note") or "").removeprefix("dead-").strip()
+        return f"Reason: the worker did not start ({note or 'no reason recorded'}); nothing ran."
     reason = str(metadata.get("reconcile_reason") or "").strip()
     if not metadata.get("continues_attempt_id") or not reason:
         return ""

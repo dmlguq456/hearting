@@ -23,6 +23,17 @@ class OpenCodeContextError(ValueError):
     """The selected OpenCode model's effective native limit cannot be verified."""
 
 
+class OpenCodeInspectionUnavailable(OpenCodeContextError):
+    """The installed OpenCode gave no answer to read: it did not finish in time, could not be run,
+    exited non-zero, or did not say its version. A busy or broken runtime, not a model whose limit
+    is unknown (2026-12-01: `api --standalone` passed its bound on a stalled NAS)."""
+
+
+# How long the installed runtime is given to answer each question before launch.
+VERSION_TIMEOUT_SECONDS = 5
+INSPECTION_TIMEOUT_SECONDS = 30
+
+
 def _integer_limit(limits: Mapping[str, object], key: str, *, required: bool) -> int | None:
     value = limits.get(key)
     if value is None and not required:
@@ -52,11 +63,11 @@ def _json_objects(output: str):
 def _run(command: list[str], *, cwd: str, env: Mapping[str, str]) -> str:
     try:
         result = subprocess.run(command, cwd=cwd, env=dict(env), text=True,
-                                capture_output=True, timeout=30, check=False)
+                                capture_output=True, timeout=INSPECTION_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise OpenCodeContextError(f"cannot inspect installed OpenCode model limits: {exc}") from exc
+        raise OpenCodeInspectionUnavailable(f"cannot inspect installed OpenCode model limits: {exc}") from exc
     if result.returncode != 0:
-        raise OpenCodeContextError(
+        raise OpenCodeInspectionUnavailable(
             f"installed OpenCode limit inspection exited {result.returncode}"
         )
     return result.stdout
@@ -72,8 +83,8 @@ def _installed_command(command: str | None = None,
 
 def _installed_version(command: str, *, cwd: str, env: Mapping[str, str]) -> str | None:
     try:
-        result = subprocess.run([command, "--version"], cwd=cwd, env=dict(env),
-                                text=True, capture_output=True, timeout=5, check=False)
+        result = subprocess.run([command, "--version"], cwd=cwd, env=dict(env), text=True,
+                                capture_output=True, timeout=VERSION_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     if result.returncode != 0:
@@ -538,6 +549,9 @@ def prepare_launch_context(*, model: str, context_window: str | int,
         runtime_version = ".".join(str(part) for part in parsed_version)
     else:
         runtime_version = _installed_version(native_command, cwd=cwd, env=env)
+        if runtime_version is None:
+            # An unread version is not a V1 install: the V1 path cannot read a V2 model's limit.
+            raise OpenCodeInspectionUnavailable("installed OpenCode did not report its version")
     version_parts = opencode_runtime.parse_version(runtime_version)
     is_v2 = bool(version_parts and opencode_runtime.is_v2(version=version_parts))
     if is_v2:

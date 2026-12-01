@@ -219,9 +219,9 @@ and the next action (`git init` and restart, or continue this session with `--sh
 The classification comes from the compiled write scope, not a capability-name list.
 A later compose in a Git repository follows the
 existing Git behavior.
-Likewise, code review within an implementation/debug cycle belongs to
-`autopilot-code --mode audit`; independent inspection of completed work belongs
-to `audit`. Both may inspect code; purpose, not file type, decides the owner.
+Likewise, review during implementation is the route's review node (`--intensity standard`
+or higher) or a `qa/code-review` unit; inspecting finished work belongs to `audit`.
+Both may inspect code; purpose, not file type, decides the owner.
 
 Collecting existing artifacts into a delivery archive uses
 `autopilot-ship --mode package`: reuse the delivery template, named model
@@ -292,7 +292,9 @@ A new file can belong to that unit. A small component's full suite can be a focu
 check. `fix`, `outcome` and `edit` follow the same scope judgment regardless of file, line
 or verb count. In the current Git worktree, read, edit, check and reply. Turn hooks record
 successive edits automatically. A new worktree or exploring several modules to find a cause
-uses an explicit route.
+uses an explicit route. When an error names the line to fix, the session fixes it; otherwise it
+hands the work over before reading: `--unit qa/root-cause` when only the cause is needed,
+`--shape solo --field code` for the cause and the fix together.
 
 Keep small document edits that fit this scope in the opening session's conversation.
 When a separate reading or writing task becomes clear, delegate only that task. In a
@@ -345,10 +347,10 @@ requested tests. An optional second look is a short check that keeps no record (
 | One reversible local completion unit in the current Git worktree, including a small feature with its tests and README | read → edit → check → reply | automatic record; no start/finish round trip |
 | Explicit direct source change needing preparation | `compose --start --shape direct --field <field> --prompt-file <task>` | isolated worktree, inline node, dispatch depth 0 |
 | One reversible local completion unit already made in place | `compose --shape direct --field <field>` | records the in-place change as an inline node |
-| New work whose direction is clear | `compose --start --shape solo\|team --capability <kind> --prompt-file <task>` | opened directly; a sign may add the one advice line below |
+| New work whose direction is clear | `compose --start --shape solo\|team --field <field> [--capability <kind>] --prompt-file <task>` | opened directly; a sign may add the one advice line below |
 | Other new work (more than one reading is plausible) | `compose --start --prompt-file <task>` | framed; frame proposes the smallest route and the existing interview confirms it |
 
-Handing one read-only job to another worker opens that unit as a route of its own, with no owner
+Handing one read-only job, or collecting material into its own folder (`material/*`), to another worker opens that unit as a route of its own, with no owner
 (decisions 2026-11-17 and 2026-11-26: every call to another agent is a route, and one that needs no record keeps none).
 A short check (a sentence, a term, whether a bounded finding was applied, a second look at a direct change) or
 gathering material (a lookup, many files to read) keeps none: `compose --start --unit editorial/review --ephemeral
@@ -1736,7 +1738,7 @@ under §0.4, and internal routing is automatic. Portable model roles come from
 | `analyze-project` | One capability analyzing code, paper, or document mode itself |
 | `autopilot-spec` | Planning role for PRD, material role for research import, and setup logic for hosting and CI/CD |
 | `autopilot-design` | Design maker and critic plus material web-image-search |
-| `autopilot-code` | Direct is dispatch-depth-0 inline. From `quick`, depth-0 first runs the two-leg frame bootstrap (see above). A `quick` owner defaults to `balanced` (dev) or `balanced-deep` (debug and audit, whose result is itself the judgment; research and spec stay at their recipe's `balanced-deep` too), a `team` conductor to `deep` and a `solo` owner at `standard` or higher to the `balanced` its recipe declares; explicit profile choices take precedence. Each uses one registered dispatch-depth-1 owner. On a `team` route at `strong+`, plan, plan-check and implementation-review open asymmetric declared groups; `thorough+` adds each group's declared third leg (implementation-risk, simplicity check, failure-mode). Planning, implementation, test, report, and task-aware review remain separate file-handoff stages. |
+| `autopilot-code` | Direct is dispatch-depth-0 inline. From `quick`, depth-0 first runs the two-leg frame bootstrap (see above). A `quick` owner defaults to `balanced` (research and spec stay at their recipe's `balanced-deep`), a `team` conductor to `deep` and a `solo` owner at `standard` or higher to the `balanced` its recipe declares; explicit profile choices take precedence. Each uses one registered dispatch-depth-1 owner. On a `team` route at `strong+`, plan, plan-check and implementation-review open asymmetric declared groups; `thorough+` adds each group's declared third leg (implementation-risk, simplicity check, failure-mode). Planning, implementation, test, report, and task-aware review remain separate file-handoff stages. |
 | `autopilot-code` in app mode | General code flow plus design critique at plan review and after render, DB migration safety, and automatic deploy after an authorized push |
 | `autopilot-draft` | Material figure/data/reference work, writing implementation, editorial polish, and research fact-check |
 | `autopilot-refine` | Reuse the draft roles plus editorial review |

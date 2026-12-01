@@ -35,6 +35,7 @@ class HarnessStateRootsTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.home = Path(self._tmp.name) / "home"
+        # A legacy release tree may still hold the retired core-read marker directory.
         (self.home / ".core-grounding").mkdir(parents=True)
         self.jobs = Path(self._tmp.name) / "state" / "jobs.log"
         self.state_root = Path(self._tmp.name) / "hearting-state"
@@ -57,7 +58,7 @@ class HarnessStateRootsTest(unittest.TestCase):
         self.assertEqual(H.progress_writable_dirs(plain), (root / "heartbeats", root / "watchdog"))
         self.assertEqual(H.progress_writable_dirs(self.args(jobs_path=None)), ())
         self.assertEqual(H.route_bound_worker_writable_dirs(plain), ())
-        self.assertEqual(H.route_bound_worker_writable_dirs(routed), ((self.home / ".core-grounding").resolve(),))
+        self.assertEqual(H.route_bound_worker_writable_dirs(routed), ())
         self.assertEqual([H.spec_read_marker_required(a) for a in (plain, routed, registered)], [False, True, True])
         self.assertEqual([H.registry_writable_launch(a) for a in (plain, routed, self.args(route_id="rt-1"))],
                          [False, True, False])
@@ -91,7 +92,6 @@ class HarnessStateRootsTest(unittest.TestCase):
                              ("spec_read_marker_required", H.spec_read_marker_required),
                              ("registry_writable_launch", H.registry_writable_launch),
                              ("_spec_grounding_dir", H.spec_grounding_dir),
-                             ("_core_grounding_dir", H.core_grounding_dir),
                              ("summary_writable_dirs", summary_writable_dirs)):
             with self.subTest(name=name):
                 self.assertIs(getattr(codex, name), shared)

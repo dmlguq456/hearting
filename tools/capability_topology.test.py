@@ -59,7 +59,8 @@ PRESERVED_FULL_FIELD_DIGESTS = {
         "a4bd104ec88edb946d93712b6342d64892f45635e51dccaa4a2d2d385a746896",
         "a9b802f929cb1efdf839e4bae6f9f7c03bad3466d6193b9ff23d22a4ba9faaa9",
     ),
-    ("autopilot-code", ('audit', 'debug', 'dev')): (
+    # 2026-12-02 code's `debug` and `audit` folded into `dev`: only the key's mode list moves.
+    ("autopilot-code", ('dev',)): (
         "f2860df23ae5f7d983d261d8dbdd8367df32499c428421bdf869f28a466c632e",
         "c04f23733b6f6ad650d53b8997143b735c771631b5eaa8fb8679bb2f38555cbc",
     ),
@@ -113,7 +114,7 @@ def full_field_digest(value):
 class TestTopology(unittest.TestCase):
     def setUp(self): self.r = T.load_registry()
     def test_exact_coverage_and_digest(self):
-        result = T.validate_registry(self.r); self.assertEqual((14, 31), (result["capabilities"], result["recipes"])); self.assertEqual(T.registry_digest(self.r), T.registry_digest(json.loads(json.dumps(self.r, sort_keys=True))))
+        result = T.validate_registry(self.r); self.assertEqual((14, 29), (result["capabilities"], result["recipes"])); self.assertEqual(T.registry_digest(self.r), T.registry_digest(json.loads(json.dumps(self.r, sort_keys=True))))
     def test_missing_coverage(self):
         r=copy.deepcopy(self.r); r["recipes"].pop(); self.assertRaises(T.TopologyError, T.validate_registry, r)
     def test_cycle(self):
@@ -187,7 +188,7 @@ class TestTopology(unittest.TestCase):
             self.assertRaisesRegex(T.TopologyError,"read-only",T.validate_registry,r)
     def test_conditional_artifact_sink_coverage(self):
         expected={
-            ("autopilot-code",("audit","debug","dev")):("report","report","final_report.md"),
+            ("autopilot-code",("dev",)):("report","report","final_report.md"),
             ("autopilot-draft",("doc","paper","presentation")):("finalize","finalize","final-artifact"),
             # The setup sink moved off the detached run: a training process exiting is
             # not a workflow completing, so the sink offer anchors on the handoff that

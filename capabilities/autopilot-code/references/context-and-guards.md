@@ -19,7 +19,7 @@ At invocation, inspect the current directory, artifact root, and spec. Read:
 | Condition | Action |
 |---|---|
 | `<artifact-root>/spec/pipeline_state.yaml` exists | Read spec and activate every mode named in its `mode` array. |
-| Absent | Use normal dev/debug behavior with lightweight inference from project files. |
+| Absent | Use normal behavior with lightweight inference from project files. |
 
 Standalone output remains `plans/<date>_<slug>/`; routed output follows the sealed node. Report spec detection and mode in one localized line.
 
@@ -39,7 +39,7 @@ Activate all matching logic for multimode specs.
 
 ### Intake Gate
 
-For new, underspecified dev work with irreversible decisions, run the one-round intake gate from [CONVENTIONS §6.6](../../../core/CONVENTIONS.md#66-autopilot-intake-gate). Skip it for debug, resumes, and work already governed by a complete spec.
+For new, underspecified dev work with irreversible decisions, run the one-round intake gate from [CONVENTIONS §6.6](../../../core/CONVENTIONS.md#66-autopilot-intake-gate). Skip it for a fix, resumes, and work already governed by a complete spec.
 
 ### 0a. Git Working State
 
@@ -134,9 +134,9 @@ The main agent infers options, summarizes them once where confirmation is requir
 
 Preserve these multilingual user-input examples as routing signals:
 
-- dev: `"X 기능 만들어줘"`, `"Y 추가해줘"`, `"Z 구현해줘"`, `"이 모듈 리팩토링"`, `"이어서 진행"`, `"다음 stage 부터"`;
-- debug: `"이 에러 디버그해봐"`, `"X 가 안 돌아"`, `"왜 안 되지"`, plus error logs and tracebacks.
+- new work: `"X 기능 만들어줘"`, `"Y 추가해줘"`, `"Z 구현해줘"`, `"이 모듈 리팩토링"`, `"이어서 진행"`, `"다음 stage 부터"`;
+- a defect: `"이 에러 디버그해봐"`, `"X 가 안 돌아"`, `"왜 안 되지"`, plus error logs and tracebacks; when its cause is not yet clear, the owner calls `qa/root-cause` first (owner-execution.md).
 
-Infer `--mode`, `--intensity`, and `--from` from scope and state. Keep `--user-refine` off unless the user explicitly requests a review pause. Direct slash invocation skips option confirmation.
+Infer `--intensity` and `--from` from scope and state. Keep `--user-refine` off unless the user explicitly requests a review pause. Direct slash invocation skips option confirmation.
 
 Bypass the full pipeline for one-line edits or renames and for a single static review; route those directly to the appropriate implementation or QA role.

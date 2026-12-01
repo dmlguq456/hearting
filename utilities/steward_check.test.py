@@ -1986,8 +1986,9 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
             ("r3", "feedback", '["backlog"]', "백로그는 기억에 항목별로 쓰고 정본 문서를 만들지 않는다"),
             ("r4", "unresolved-obligation", "[]", "사용자 결정 대기 묶음: D-5"))
 
-    def real_open_work(self, project="proj", env=(), rows=None):
-        """``_open_work`` through the real ``session_work.observe`` on a synthetic store."""
+    def real_open_work(self, project="proj", env=(), rows=None, observe_role=None):
+        """``_open_work`` through the real ``session_work.observe`` on a synthetic store; with
+        ``observe_role`` (more collector functions), the whole ``_observe_role`` instead."""
         import datetime
         import sqlite3
         from fleet.collectors import memory
@@ -2009,12 +2010,12 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         con.close()
         collector = SimpleNamespace(
             _registry_sessions=lambda: [SimpleNamespace(cwd=str(repo))],
-            _session_keys=lambda row: {(HARNESS, SID)})
+            _session_keys=lambda row: {(HARNESS, SID)}, **(observe_role or {}))
         memory._project_cache.clear()
         self.addCleanup(memory._project_cache.clear)
         with mock.patch.dict(os.environ, {"MEM_STORE": str(store), **dict(env)}), \
                 mock.patch.object(SC, "_collector", return_value=collector):
-            return SC._open_work(HARNESS, SID)
+            return REAL_OBSERVE(HARNESS, SID) if observe_role else SC._open_work(HARNESS, SID)
 
     ROUTE_RUNNING, ROUTE_FINISHED = "rt-" + "a" * 16, "rt-" + "b" * 16
     HANDED_ROWS = (
@@ -2040,7 +2041,7 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
             work, decisions = self.real_open_work(rows=self.HANDED_ROWS)
         self.assertEqual(sorted(work), sorted([f"완료를 받지 못한 일 {self.ROUTE_FINISHED}", "주인 없이 열린 일"]))
         self.assertEqual(decisions, [f"사용자 결정 대기: {self.ROUTE_RUNNING} 병합"])  # a person's decision stays
-        self.assertEqual(asked, [({self.ROUTE_RUNNING, self.ROUTE_FINISHED}, SID)])
+        self.assertEqual(asked, [({self.ROUTE_RUNNING, self.ROUTE_FINISHED}, {SID})])
 
     def test_a_record_stays_open_unless_every_route_it_names_is_this_sessions_running_route(self):
         """RV-PR1645-1115: another session's route, or a record that also names a finished route,
@@ -2049,6 +2050,28 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
                                lambda ids, sid: {self.ROUTE_RUNNING} & set(ids)):
             work, _ = self.real_open_work(rows=self.MIXED_ROWS)
         self.assertEqual(sorted(work), sorted(row[3] for row in self.MIXED_ROWS[:2]))
+
+    def test_work_a_target_handed_to_its_running_route_is_not_the_stewards_remaining_work(self):
+        """12-01 backlog "steward context cost": a steward hands work to its targets and they
+        launch the routes, so "work remains" kept counting it. A route the holder's own target
+        launched is the holder's hand-off; a route only a stranger session launched is not."""
+        import dispatch_supervision
+        launched_by = {self.ROUTE_RUNNING: "sid-target", self.ROUTE_OTHER: "sid-stranger"}
+
+        def running(_jobs, ids, parents):
+            parents = {parents} if isinstance(parents, str) else set(parents)
+            return {route for route in ids if launched_by.get(route) in parents}
+        rows = (("t1", "unresolved-obligation", "[]", f"[진행 중] 검토를 {self.ROUTE_RUNNING}에 맡김"),
+                ("t2", "unresolved-obligation", "[]", f"다른 세션 route {self.ROUTE_OTHER} 검토의 후속"))
+        target = {"name": "t", "harness": "codex", "session_id": "sid-target"}
+        with mock.patch.object(dispatch_supervision, "running_route_ids", running), \
+                mock.patch.object(SC, "_session_liveness", return_value="live"), \
+                mock.patch.object(SC, "_end_observation", return_value=None), \
+                mock.patch.object(SC, "_observe_lab", return_value={}):
+            seen = self.real_open_work(rows=rows, observe_role={
+                "role_targets": lambda *a, **k: [target], "role_flag": lambda *a, **k: False,
+                "_peer_message_module": lambda: None})
+        self.assertEqual(seen["open_work"], [rows[1][3]])
 
     def test_the_same_work_counts_again_once_its_routes_worker_is_gone(self):
         with mock.patch.object(SC, "_running_routes", lambda ids, sid: set()):

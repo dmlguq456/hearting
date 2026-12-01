@@ -2795,7 +2795,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                     return _capacity_pause(result, attention[0], resume)
                 return {**result, "state": "needs-attention", "reason": attention[0]["reason"],
                         "node": attention[0].get("node", ""),
-                        **{key: attention[0][key] for key in ("next_action", "retry_when") if attention[0].get(key)}}
+                        **{key: attention[0][key] for key in ("next_action", "retry_when", "detail") if attention[0].get(key)}}
         if joined["state"] != "ready":
             if wait:
                 return _wait_expired(result)
@@ -2973,6 +2973,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                         return _capacity_pause(result, replacement, resume)
                     return {**result, "state": "needs-attention", "reason": replacement["reason"],
                             "missing_terminal_gates": missing,
+                            **{key: replacement[key] for key in ("detail", "required_action", "launch_reason") if replacement.get(key)},
                             "next_action": replacement.get("next_action", "same-command"),
                             "retry_when": replacement.get("retry_when", ""),
                             "next_step": replacement.get("retry_when") or replacement.get(
@@ -3048,8 +3049,10 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         result["replacement_attention"] = [replacement]
         if replacement["reason"] == "replacement-capacity-wait":
             return _capacity_pause(result, replacement, resume)
+        # The wait's own record and cause, and an unstarted owner's start wait the automatic resume reads.
         attention = {**result, "state": "needs-attention", "reason": replacement["reason"],
                      "node": replacement.get("node", ""),
+                     **{key: replacement[key] for key in ("detail", "required_action", "launch_reason") if replacement.get(key)},
                      "next_action": replacement.get("next_action", "same-command"),
                      "retry_when": replacement.get("retry_when", ""),
                      "next_step": replacement.get("retry_when") or replacement.get("next_step", "Retry resume_command after the exact launch settles.")}
@@ -3096,9 +3099,12 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
 
 
 def _unit_stop(row, capacity=False) -> str:
-    """How a unit turn's capacity end reads, or "". Any recorded capacity evidence reads the same broad way:
-    none of it tells a usage limit from a provider at capacity. `dead-usage-limit` alone is no evidence: the
-    early-death watcher also writes it for any retry exhaustion (a 503, a reset connection, a 401)."""
+    """How a unit turn's capacity end or provider refusal reads, or "". Any recorded capacity evidence reads the
+    same broad way: none of it tells a usage limit from a provider at capacity. `dead-usage-limit` alone is no
+    evidence: the early-death watcher also writes it for any retry exhaustion (a 503, a reset connection, a 401)."""
+    from dispatch_attempt_policy import content_refusal
+    if content_refusal(kind := row.get("provider_failure_kind")):
+        return f"was refused by its provider ({kind})"
     from dispatch_capacity_evidence import _LEGACY_QUOTA_NOTES
     from dispatch_supervisor_terminal import _CODEX_CAPACITY_STRUCTURED_CODES as codes
     notes = {"dead-capacity", *_LEGACY_QUOTA_NOTES} - {"dead-usage-limit"}
@@ -3130,20 +3136,37 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
                     "launch_reason": reason, "unit_attempt_id": aid, "required_action": "resume-later",
                     "next_step": f"The unit worker did not start ({reason}); nothing ran. Run resume_command "
                         "again once the reason is cleared; it starts the same worker again."}
+    if _never_started(*rows[aid]) and rows[aid][1].get("failure_class") != "cancelled":
+        # Its launcher closed the row before the worker spawned (the owner's `owner-launch-not-started`):
+        # no worker will answer, so say so now instead of following it. A caller that started it through a
+        # subagent call then runs that call natively; the closed row's notice names the same reason.
+        # A leg someone stopped before it spawned is a stop, not a failed start: it keeps the cancelled receipt.
+        launch = result["launches"][-1] if result["launches"] else {}
+        reason = _launch_failure_reason(launch) if launch else "-"
+        if reason == "-":
+            reason = str(rows[aid][1].get("note") or "-").removeprefix("dead-")
+        return {**result, "state": "needs-attention", "reason": "unit-launch-not-started",
+                "launch_reason": reason, "unit_attempt_id": aid, "required_action": "compose-again",
+                "parent_next": "compose", "parent_next_command": _compose_again(route),
+                "next_step": f"The unit worker did not start ({reason}); nothing ran and nothing failed. To run "
+                    "the same unit, run parent_next_command (a new route; this one stays as it ended)."}
     attempts, caller = {aid}, rows[aid][1].get("caller_attempt_id")
     # A leg a Claude worker started: its wait is the string its refusal line gave (`native_subagent_redirect`).
     worker = bool(caller and os.environ.get("AGENT_HOME")) and rows.get(caller, ("", {}))[1].get("harness") == "claude"
     result.update(unit_attempt_id=aid, owner_started=False, **_wait_fields(attempts, rows, resume),
                   **_turn_fields(rows[aid][1], jobs))
-    from dispatch_replacement import advance, death_kind, _capacity_wait as replacement_capacity_wait
-    capacity = death_kind(["", rows[aid][0]], rows[aid][1], jobs=jobs) == "capacity"
+    from dispatch_replacement import (PROVIDER_REFUSAL_NO_ALTERNATIVE, SAME_PROVIDER_REFUSAL, advance, death_kind,
+                                      _capacity_wait as replacement_capacity_wait)
+    # A unit's `runtime` end is its provider's content refusal: the same explicit start replaces it.
+    replaced = {"capacity", "runtime"}
+    ends = {death_kind(["", rows[aid][0]], rows[aid][1], jobs=jobs)}
     joined = _timed_join(result, clock, jobs=jobs, expected_attempts=attempts,
-                         timeout=_wait_budget(result, worker) if wait and not capacity else 0,
-                         recover=True, observe_only=not wait or capacity)
+                         timeout=_wait_budget(result, worker) if wait and not ends & replaced else 0,
+                         recover=True, observe_only=not wait or bool(ends & replaced))
     result["observation"] = joined
     status, source = _rows(jobs).get(aid, rows[aid])
-    capacity = capacity or death_kind(["", status], source, jobs=jobs) == "capacity"
-    if joined["state"] == "ready" or capacity:
+    ends.add(death_kind(["", status], source, jobs=jobs))
+    if joined["state"] == "ready" or ends & replaced:
         outcome = _outcome(jobs, aid)
         if outcome.get("cancellation_requested") or outcome.get("stopped"):
             return {**result, "state": outcome.get("state", "cancelled"),
@@ -3154,9 +3177,9 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
             return {**result, "state": "completed", "result": outcome, **_unit_summary(jobs, aid, sleep=sleep),
                     **_turn_fields(_rows(jobs).get(aid, ("", {}))[1], jobs),
                     **({"parent_next_command": ""} if worker else {})}
-        if capacity:
+        if ends & replaced:
             step = (replacement_capacity_wait(jobs, aid, source)
-                    if resumed else advance(jobs, aid, run=run, resume_capacity=True))
+                    if resumed and "capacity" in ends else advance(jobs, aid, run=run, resume_capacity=True))
             if step.get("reason") == "replacement-capacity-wait" and wait and not resumed:
                 from capacity_auto_resume import _epoch
                 retry = _epoch(step.get("retry_at")) or clock() + CAPACITY_PROBE_SECONDS
@@ -3175,11 +3198,15 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
             if step.get("state") == "needs-attention":
                 # Only the turn's stop and the step's reason go before the step's own instruction: whether
                 # the continuation launched is not settled here, so nothing is promised about it.
+                # No other harness was free to take a refused review, or the route pins the refused one.
+                elsewhere = step["reason"] == PROVIDER_REFUSAL_NO_ALTERNATIVE and (
+                    f"{SAME_PROVIDER_REFUSAL} To run it on another harness, run resume_command with "
+                    "`--pin worker=<harness>`.")
                 return {**result, "state": "needs-attention", "reason": step["reason"],
                         "result": outcome, "replacement_attention": [step],
                         "parent_next": "inspect-receipt", "parent_next_command": "",
                         "next_step": f"The unit worker {_unit_stop(source, True)}; its recovery reported "
-                            f"{step['reason']}. " + (step.get("retry_when") or step.get("next_step")
+                            f"{step['reason']}. " + (elsewhere or step.get("retry_when") or step.get("next_step")
                             or "Inspect the unit recovery receipt before continuing this route.")}
         # Ordinary failed or missing results keep the existing inspection and compose path.
         command = _compose_again(route)
