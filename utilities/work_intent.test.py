@@ -38,6 +38,23 @@ class DraftTest(unittest.TestCase):
         self.assertEqual((english["intent"], english["scope"], english["not_doing"]),
                          ("Keep one row.", "utilities/", ["new flags"]))
 
+    def test_header_lines_are_kept_whole_and_every_not_doing_item_is_read(self):
+        # The 300-character and three-item caps bounded a record sealed into the route on 11-02 and
+        # dropped on 11-03; the reader kept them and cut the lines every worker received.
+        intent = "단계 작업자가 과제 글 전체를 받는다. " * 15 + "TAIL"
+        found = WI.draft(f"의도: {intent}\n안 할 것: 하나; 둘; 셋; 넷째 항목\n\nBody.")
+        self.assertEqual(found["intent"], " ".join(intent.split()))
+        self.assertGreater(len(found["intent"]), 300)
+        self.assertEqual(found["not_doing"], ["하나", "둘", "셋", "넷째 항목"])
+        route = {"route_id": "rt-cccccccccccccccc", "artifact_root": "/nonexistent",
+                 "work_request": {"text": f"의도: {intent}\n안 할 것: 하나; 둘; 셋; 넷째 항목\n\nBody.",
+                                  "owner_harness": None}}
+        card = WI.card_lines(route)
+        self.assertLessEqual(len(card[0]), len("  [의도] ") + 160)                # the card keeps its own caps
+        self.assertTrue(card[0].endswith("…"))
+        self.assertIn("넷째 항목", card[1])
+        self.assertIn("- Intent: " + " ".join(intent.split()) + "\n", WI.prompt_block(route))
+
     def test_a_why_line_is_read_between_the_other_lines_and_is_never_required(self):
         # A label the reader does not know ends the header, so `왜:` has to be one it knows: the
         # lines written after it still count.

@@ -932,7 +932,8 @@ def completion_scope_prompt() -> str:
 
 
 def sealed_intent_prompt(args) -> str:
-    """The route's start intent (prompt-file lines and the person's words), for routes without a frame release."""
+    """The route's start intent, for routes without a frame release: the owner, whose assignment is the
+    request, gets its lines; every other worker gets the request itself (WORKFLOW §0.4)."""
     binding = getattr(args, "owner_route_binding", None)
     route_file = getattr(args, "route_file", None) or getattr(binding, "route_file", None)
     if not route_file:
@@ -944,7 +945,9 @@ def sealed_intent_prompt(args) -> str:
     if route.get("route_id") != (getattr(args, "route_id", None) or getattr(binding, "route_id", None)):
         return ""
     import work_intent
-    return work_intent.prompt_block(route)
+    if getattr(args, "worker_type", None) == "owner":
+        return work_intent.prompt_block(route)
+    return work_intent.request_block(route)
 
 
 def released_task_prompt(args) -> str:

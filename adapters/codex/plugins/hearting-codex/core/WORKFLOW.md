@@ -919,8 +919,8 @@ Reconfirm only a material change to the primary capability, scope, completion
 criterion, destructive risk, or touched external system.
 
 **Sealed intent.** The prompt file's optional leading lines `의도:` /
-`Intent:`, `왜:` / `Why:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:` (up to three,
-`;`-separated) and `완료:` / `Done:` are the intent; they are read from the
+`Intent:`, `왜:` / `Why:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:` (`;`-separated)
+and `완료:` / `Done:` are the intent; they are read from the
 sealed request text whenever needed, and without an intent line the request's
 first sentence is a marked draft. When a route is first written, the runtime
 may keep the person's words explicitly quoted in its assignment in
@@ -929,7 +929,8 @@ credentials masked and the first write kept. A latest session utterance is not
 proof of this task's intent. Old unbound excerpts remain stored but are not
 displayed. Every leg uses its confirmed frame assignment, not the session. Nothing is
 required or refused. The `[경로]` notice shows these as `[의도]` lines, and a
-route without a frame-review release hands them to its owner and every worker.
+route without a frame-review release hands them to its owner and the whole request,
+credentials masked, to every other worker.
 Questions and gates are unchanged.
 
 Source work remains traceable through an explicit workflow or the §0.2.1

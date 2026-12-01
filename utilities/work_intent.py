@@ -35,8 +35,6 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 MAX_ORIGINAL_CHARS = 600
-MAX_LINE_CHARS = 300
-MAX_NOT_DOING = 3
 RECORD_SCHEMA = "work_intent_original_v1"
 _LABELS = {
     "intent": ("의도", "intent", "goal"),
@@ -89,9 +87,9 @@ _SECRET_ASSIGNMENT = re.compile(
     r"|((?:비밀번호|패스워드)\s*(?:는|은|:|=)\s*)[\x21-\x7e]{4,}")
 
 
-def _line(value, cap=MAX_LINE_CHARS) -> str:
+def _line(value, cap=None) -> str:
     text = " ".join(str(value or "").split())
-    return text if len(text) <= cap else text[:cap - 1].rstrip() + "…"
+    return text if cap is None or len(text) <= cap else text[:cap - 1].rstrip() + "…"
 
 
 def _label(raw: str) -> str | None:
@@ -130,7 +128,7 @@ def _split_header(text: str) -> tuple[dict, str]:
             continue
         if name == "not_doing":
             items = [_line(part) for part in re.split(r"\s*[;；]\s*", value) if part.strip()]
-            found["not_doing"] = (found.get("not_doing", []) + items)[:MAX_NOT_DOING]
+            found["not_doing"] = found.get("not_doing", []) + items
         elif name not in found:
             found[name] = _line(value)
     else:
@@ -478,6 +476,16 @@ def prompt_block(route) -> str:
         lines.append(f"- Done when: {value['done']}")
     lines.append("Stay within this intent; the assignment below says which part is yours.")
     return "\n".join(lines) + "\n\n" + frame_corrections_text(route)
+
+
+def request_block(route) -> str:
+    """The sealed request as written, credentials masked, for a worker other than the owner."""
+    request = route.get("work_request") if isinstance(route, dict) else None
+    text = request.get("text") if isinstance(request, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    return ("Work request as written (the whole task; the assignment below says which part is yours):\n"
+            f"{redact_secrets(text).rstrip()}\n\n" + frame_corrections_text(route))
 
 
 # ---------------------------------------------------------------------------

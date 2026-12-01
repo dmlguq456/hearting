@@ -3,6 +3,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import hashlib
 import json
 import importlib.util
 import os
@@ -600,7 +601,7 @@ class ReleasedTaskPromptTest(unittest.TestCase):
         self.assertEqual(WB.released_task_prompt(self.args(jobs=fresh_jobs)), "")
         self.assertFalse(fresh_jobs.parent.exists())
 
-    def test_without_a_release_owner_and_stage_receive_the_intent_at_start(self):
+    def test_without_a_release_the_owner_gets_the_intent_and_a_stage_the_whole_request(self):
         self.write_journal(self.raised)
         route_file = self.root / "route.json"
         route_id = "rt-0123456789abcdef"
@@ -624,11 +625,16 @@ class ReleasedTaskPromptTest(unittest.TestCase):
                              self.args(route_id=route_id, route_file=str(route_file), jobs=fresh_jobs)):
                     with self.subTest(worker_type=args.worker_type, quoted=quoted):
                         context = WB.released_task_prompt(args)
-                        self.assertTrue(context.startswith("Intent at the start of this work"))
                         self.assertNotIn("무관한 옛 사용자 발화", context)
                         self.assertEqual('"의도 확인은 중요해"' in context, quoted)
-                        self.assertIn("- Intent: Seal the intent once.", context)
-                        self.assertIn("- Not doing: new gates", context)
+                        if args.worker_type == "owner":   # its assignment is the request itself
+                            self.assertTrue(context.startswith("Intent at the start of this work"))
+                            self.assertIn("- Intent: Seal the intent once.", context)
+                            self.assertIn("- Not doing: new gates", context)
+                        else:
+                            self.assertEqual(context, "Work request as written (the whole task; the assignment "
+                                             "below says which part is yours):\n"
+                                             + route["work_request"]["text"].rstrip() + "\n\n")
                         self.assertEqual(record.read_bytes(), original_bytes)
             self.assertEqual(WB.released_task_prompt(self.args(route_file=str(route_file), route_id="rt-other")), "")
             self.assertEqual(WB.released_task_prompt(self.args(worker_type="frame", route_file=str(route_file))), "")
@@ -648,6 +654,161 @@ class ReleasedTaskPromptTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "route_id"):
             WB.released_task_prompt(self.args())
 
+
+
+def _load_fixture(name, filename):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / filename)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+FORM = _load_fixture("route_form_for_whole_request", "route_form.test.py")   # real compose, real routes
+INTENT_LINE = ("단계 작업자가 잘린 요약 대신 봉인된 과제 글 전체를 받는지 보는 합성 과제다. " * 9)[:330] + " MARKER-INTENT-TAIL 끝."
+WHOLE_REQUEST = (f"의도: {INTENT_LINE}\n범위: utilities/ 아래 두 파일\n"
+                 "안 할 것: 공개 API 이름 바꾸기; 설정 파일 형식 바꾸기; 다른 소비자 모듈 고치기; MARKER-NOT-DOING-4 운영 기록 지우기\n"
+                 "완료: 장면 여섯이 시험으로 있다.\n\n## 할 것\n1. 계획은 MARKER-PLAN-CAP 40줄을 넘기지 않는다.\n"
+                 "2. MARKER-STOP-RULE: 시험이 둘 이상 떨어지면 코드를 쓰지 말고 멈춘다.\n"
+                 "3. 근거는 MARKER-EVIDENCE-PATH /data/evidence/report.md 에 있다.\n"
+                 "4. 연결 값 api_key=FIXTURE0SECRET0VALUE 를 그대로 쓴다.\n")
+MARKERS = ("MARKER-INTENT-TAIL", "MARKER-NOT-DOING-4", "MARKER-PLAN-CAP", "MARKER-STOP-RULE", "MARKER-EVIDENCE-PATH")
+
+
+class StageGetsTheWholeRequestTest(FORM.FormFixtures):
+    """A worker other than the owner gets the sealed request itself, not its leading lines cut short."""
+
+    def setUp(self):
+        guard = mock.patch.dict(os.environ)   # the producer fixture leaves its AGENT_DISPATCH_JOBS behind
+        guard.start()
+        self.addCleanup(guard.stop)
+        super().setUp()
+
+    def team_route(self, text, slug="whole-request"):
+        return self.admitted(shape="team", slug=slug, work_request={"text": text, "owner_harness": None})
+
+    def adapter_prompts(self, route, path, node="plan", prompt_text=None):
+        """The prompt each of the three adapters renders for one node of the route (or its owner)."""
+        jobs = self.jobs
+        env = dict(FORM.T.P.prepare_route_artifact_env(path, start=True, jobs=jobs))   # what the launch binds
+        sealed = next((item for item in route["nodes"] if item["id"] == node), {})
+        worker_type, unit = (("owner", "_kernel/owner") if node == "owner"
+                             else (WB.worker_type_for_kind(sealed["kind"]), sealed["unit"]))
+        prompts = {}
+        for harness, (wrapper, model, _suffix) in ADAPTERS.items():
+            spec = importlib.util.spec_from_file_location("whole_request_" + harness, wrapper)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            args = module.parser().parse_args([
+                "--worktree", route["cwd"], "--slug", "whole", "--capability", "autopilot-code",
+                "--capability-mode", "dev", "--intensity", "standard",
+                "--dispatch-depth", "1" if worker_type == "owner" else "2", "--worker-type", worker_type,
+                "--unit", unit, "--jobs", str(jobs), *model])
+            args.attempt_id, args.artifact_root, args.prompt_text = "att-whole-request", str(self.root), prompt_text
+            if worker_type == "owner":
+                args.route_id = None
+                args.owner_route_binding = SimpleNamespace(route_id=route["route_id"], route_file=str(path))
+            else:
+                args.route_id, args.route_file, args.route_node = route["route_id"], str(path), node
+            with mock.patch.dict(os.environ, env):
+                prompts[harness] = (module.prompt if harness == "opencode" else module.dispatch_prompt)(args)[0]
+            prompts[harness + ":assignment_sha256"] = (   # as each adapter's start computes it
+                args.assignment_sha256 if harness == "opencode"
+                else "sha256:" + hashlib.sha256(module.task_prompt(args)[0].encode("utf-8")).hexdigest())
+        return prompts
+
+    def section(self, prompt):
+        start = prompt.index("Work request as written")
+        return prompt[start:prompt.index("Assignment:\n", start)]
+
+    def test_a_team_stage_gets_the_whole_intent_line_every_not_doing_item_and_the_body(self):
+        route, path = self.team_route(WHOLE_REQUEST)
+        self.assertGreater(len(INTENT_LINE), 300)
+        self.assertIn("plan", [node["id"] for node in route["nodes"]])
+        prompts = self.adapter_prompts(route, path)
+        for harness in ADAPTERS:
+            with self.subTest(harness=harness):
+                prompt = prompts[harness]
+                self.assertEqual({marker: marker in prompt for marker in MARKERS}, dict.fromkeys(MARKERS, True))
+                self.assertIn("의도: " + INTENT_LINE, prompt)
+                self.assertNotIn("Intent at the start of this work", prompt)   # the cut summary is gone
+        self.assertEqual(len({self.section(prompts[harness]) for harness in ADAPTERS}), 1)
+
+    def test_the_owner_keeps_its_prompt_and_its_intent_lines_are_no_longer_cut(self):
+        route, path = self.team_route(WHOLE_REQUEST)
+        prompts = self.adapter_prompts(route, path, node="owner", prompt_text=WHOLE_REQUEST)
+        for harness in ADAPTERS:
+            with self.subTest(harness=harness):
+                prompt = prompts[harness]
+                self.assertNotIn("Work request as written", prompt)
+                self.assertIn("- Intent: " + INTENT_LINE + "\n", prompt)
+                self.assertIn("- Not doing: MARKER-NOT-DOING-4 운영 기록 지우기\n", prompt)
+                self.assertEqual(prompt.count("MARKER-PLAN-CAP"), 1)    # the body once, in its assignment
+
+    def test_a_unit_route_prompt_does_not_draw_the_sealed_request(self):
+        route, path = self.unit_route(work_request={"text": WHOLE_REQUEST, "owner_harness": None})
+        jobs = Path(self.root) / "jobs.log"
+        jobs.write_text("")
+        env = dict(FORM.T.P.prepare_route_artifact_env(path, start=True, jobs=jobs))
+        for harness, (wrapper, _model, _suffix) in ADAPTERS.items():
+            spec = importlib.util.spec_from_file_location("whole_request_unit_" + harness, wrapper)
+            adapter = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(adapter)
+            args = SimpleNamespace(
+                capability="unit", capability_mode="default", worker_mode="qa/code-review", qa="quick",
+                intensity="quick", dispatch_depth=1, worker_type="review", attempt_id="att-x", assigned_contract="unit",
+                route_node="unit", route_file=str(path), route_id=route["route_id"], owner_route_binding=None,
+                model_role="fast reviewer", model_profile="light", resolved_model_settings={}, parent_slug=None,
+                parent_session_id=None, capability_owner="unit", owner_harness=harness, worktree=route["cwd"],
+                artifact_root=route["artifact_root"], unit="qa/code-review", runtime_dir="", raw_data_dir="",
+                parent_attempt_id=None, route_hash=route["route_hash"], launch_head="0" * 40, diff_attribution=None)
+            with self.subTest(harness=harness), mock.patch.dict(os.environ, env):
+                render = lambda: adapter.DISPATCH_MAIN.unit_leg_prompt(adapter._ADAPTER, args, WHOLE_REQUEST)  # noqa: E731
+                plain = render()
+                with mock.patch.object(WB, "sealed_intent_prompt", side_effect=AssertionError("drawn")), \
+                        mock.patch.object(adapter, "released_task_prompt", side_effect=AssertionError("drawn")):
+                    self.assertEqual(render(), plain)                        # the same bytes, drawn without them
+                self.assertEqual(plain.count("MARKER-PLAN-CAP"), 1)
+                self.assertNotIn("Work request as written", plain)
+
+    def test_a_stage_of_a_request_without_leading_lines_gets_all_of_it(self):
+        text = ("Fix the repeated Fleet row. Keep one row per session.\n\n## Steps\n1. MARKER-BODY-STEP read the rows.\n"
+                "2. Stop when MARKER-BODY-STOP two checks fail.\n")
+        route, path = self.team_route(text, slug="whole-request-plain")
+        for harness, prompt in self.adapter_prompts(route, path).items():
+            if harness in ADAPTERS:
+                with self.subTest(harness=harness):
+                    self.assertIn("Work request as written (the whole task; the assignment below says which part "
+                                  "is yours):\n" + text.rstrip() + "\n\n", prompt)
+
+    def test_a_route_sealed_before_keeps_its_hash_and_assignment_and_new_stages_get_the_whole_request(self):
+        route, path = self.team_route(WHOLE_REQUEST)
+        before = path.read_bytes()
+        self.assertEqual(set(route["work_request"]), {"text", "owner_harness"})   # nothing new is sealed
+        unhashed = {key: value for key, value in route.items() if key not in ("route_hash", "route_id")}
+        self.assertEqual(FORM.R.route_hash(unhashed), route["route_hash"])
+        first = self.adapter_prompts(route, path)
+        other_route, other_path = self.team_route(WHOLE_REQUEST.replace("MARKER-PLAN-CAP", "OTHER-PLAN-CAP"),
+                                                  slug="whole-request-other")
+        other = self.adapter_prompts(other_route, other_path)
+        for harness in ADAPTERS:
+            with self.subTest(harness=harness):    # the assignment digest hashes the task input, not the drawing
+                self.assertEqual(first[harness + ":assignment_sha256"], other[harness + ":assignment_sha256"])
+                self.assertIn("MARKER-PLAN-CAP", first[harness])
+                self.assertIn("OTHER-PLAN-CAP", other[harness])
+        self.assertEqual(path.read_bytes(), before)                       # drawing never rewrites the seal
+        FORM.R.verify_route(json.loads(before), route["cwd"])
+
+    def test_a_credential_in_the_request_is_masked_and_every_adapter_carries_the_same_text(self):
+        route, path = self.team_route(WHOLE_REQUEST)
+        prompts = self.adapter_prompts(route, path, node="impl-review")
+        self.assertEqual(WB.worker_type_for_kind(next(node for node in route["nodes"]
+                                                      if node["id"] == "impl-review")["kind"]), "review")
+        for harness in ADAPTERS:
+            with self.subTest(harness=harness):
+                self.assertNotIn("FIXTURE0SECRET0VALUE", prompts[harness])
+                self.assertIn("api_key=[redacted]", prompts[harness])
+        self.assertEqual(len({self.section(prompts[harness]) for harness in ADAPTERS}), 1)
 
 class UnitBootstrapPromptTest(unittest.TestCase):
     """A declared unit gets the same bootstrap section from all three adapters, in the
