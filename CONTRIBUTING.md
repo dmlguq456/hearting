@@ -51,11 +51,15 @@ python3 tools/generate.py --check
 ./tools/skill-conformance/check.sh
 ```
 
-Run only the tests that touch your change. Test files end in `.test.py` or
-`.test.sh`, or start with `test_`; the runner isolates the home directory and
-configuration for each suite:
+Run only the tests that touch your change. A test sits beside its source as
+`<name>.test.py`, `<name>.test.sh` or `test_<name>.py`; `--changed` runs the ones
+named after the files changed since `origin/main` (or `--changed <ref>`),
+uncommitted files included, prints why each runs, and lists changed files with no
+such test so you can `--select` one by path. The runner isolates the home
+directory and configuration for each suite:
 
 ```sh
+python3 tools/run-tests.py --changed
 python3 tools/run-tests.py --select tools/install/installer_runtime.test.py
 ```
 
