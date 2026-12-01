@@ -1029,6 +1029,7 @@ def assign_harnesses(
     recheck: bool = False,
     fixed: dict[str, tuple[str, str, int]] | None = None,
     excluded: dict[str, set[str]] | None = None,
+    closure_harnesses: dict[str, str] | None = None,
 ) -> tuple[list[tuple[dict[str, object], str, str, int]], str, dict[str, object]]:
     """Pick a harness per node. Side-effect free unless `recheck` (a launch that will start),
     which may send the usage gate's Claude probe; never writes the ledger.
@@ -1037,6 +1038,8 @@ def assign_harnesses(
     peer: no capacity probe, but it still takes part in the group's quality
     and diversity rules). `excluded` removes harnesses a node's previous
     attempts could not start on. Both default to the ordinary placement.
+    `closure_harnesses` names, per leg closing its own blocking review, that
+    reviewer's harness: preferred right after the usage gate, never required.
 
     A caller that realizes a new child launch may persist this function's
     returned diagnostics (`degradation_cause`/`degradation_detail`). Raised
@@ -1338,8 +1341,12 @@ def assign_harnesses(
         diversity_order = (0 if len(rows) == 2 and rows[0][0] != rows[1][0]
                            and not (worker_pin and pinned_legs) else
                            1 if len(rows) == 2 and not (worker_pin and pinned_legs) else 0)
+        # A leg closing its own blocking review goes back to that reviewer's harness (CONVENTIONS §1.1).
+        closure_misses = sum(1 for node, row in zip(nodes, rows)
+                             if (closure_harnesses or {}).get(str(node.get("id")), row[0]) != row[0])
         return (
             *gate_order,  # B-1: the balanced usage gate precedes quality band
+            closure_misses,
             sum(band_rank(node, row[0]) for node, row in zip(nodes, rows)),
             *within_band_gate,
             diversity_order,
@@ -3189,6 +3196,9 @@ def main(argv: list[str] | None = None) -> int:
             if resume_whole:
                 reusable_peers = {}
         round_admissions, round_errors = admit_pending(reusable_peers)
+        closure = {node_id: admission.closure_harness for node_id, admission in round_admissions.items()
+                   if getattr(admission, "closure_harness", None)}
+        closure_kw = {"closure_harnesses": closure} if closure else {}
         replay_budget_errors = []
         unfinished_input = unfinished_for(round_admissions, reusable_peers)
         for node_id, error in round_errors.items():
@@ -3279,7 +3289,7 @@ def main(argv: list[str] | None = None) -> int:
                             fixed={str(node["id"]): (adapter, hop, ordinal)
                                    for node, adapter, hop, ordinal in assignments
                                    if str(node["id"]) != gap_id},
-                            excluded={gap_id: set(partial_lineage["excluded"])})
+                            excluded={gap_id: set(partial_lineage["excluded"])}, **closure_kw)
                         placed = {gap_id: next((adapter, hop, ordinal)
                                   for node, adapter, hop, ordinal in chosen
                                   if str(node["id"]) == gap_id)}
@@ -3313,13 +3323,14 @@ def main(argv: list[str] | None = None) -> int:
             assignments, independence, diagnostics = assign_harnesses(
                 route, nodes, allow_degraded=args.allow_degraded_independence,
                 parent_identity=parent_identity, jobs=jobs, recheck=args.action == "start",
-                fixed=fixed,
+                fixed=fixed, **closure_kw,
             )
             diagnostics = {**diagnostics, "allocation_source": "current-completion-peer-reuse"}
         else:
             assignments, independence, diagnostics = assign_harnesses(
                 route, nodes, allow_degraded=args.allow_degraded_independence,
                 parent_identity=parent_identity, jobs=jobs, recheck=args.action == "start",
+                **closure_kw,
             )
         self_slug = os.environ.get("AGENT_DISPATCH_SELF_SLUG", "")
         parent_attempt = os.environ.get("AGENT_DISPATCH_ATTEMPT_ID", "")

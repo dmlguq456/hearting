@@ -64,6 +64,8 @@ gate must converge, not peel one layer per pass.
   Report each prior 🔴 as `closed` / `open` / `regressed` with evidence. A finding
   that is neither a prior 🔴 nor a defect introduced by the delta goes to 🟡 as
   `deferred` and cannot flip the verdict. Do not re-audit unchanged material.
+  The runtime starts this check on the prior reviewer's harness when it can, but as
+  a new session: read the prior review file; do not rely on remembering it.
 - **Verdict.** `✅` when all prior 🔴 are closed and the delta is clean; otherwise
   `🔴` listing only the open/regressed/new-delta items. Never fail a round on a
   gap that was visible and unreported in an earlier round you could have raised.

@@ -669,7 +669,7 @@ def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None
 
 def ordered_fallback_hops(
     route: dict, node: dict, jobs: Path, *, parent_identity: dict | None = None, recheck: bool = False,
-    handed_over: int = 0, prefer_unsandboxed: str | None = None,
+    handed_over: int = 0, prefer_unsandboxed: str | None = None, closure_harness: str | None = None,
 ) -> tuple[list[dict], dict | None]:
     """Rank the checked direct-headless band from the sealed allocation policy.
 
@@ -678,6 +678,7 @@ def ordered_fallback_hops(
     (``handed_over_count``). When it is positive and neither a pin nor an unsandboxed
     sealed affinity decides the head, the best-ranked harness without an OS sandbox
     takes the affinity slot under the same rules a sealed affinity follows.
+    `closure_harness` (a closure check's blocking reviewer) takes that slot first.
 
     Both paths end in ``apply_worker_pin``: a pinned step is never moved to
     another tool.
@@ -803,6 +804,10 @@ def ordered_fallback_hops(
             declared_order=allocation.get("harness_order") or ALLOCATION_HARNESSES,
         )
     sealed_affinity = affinity = node.get("harness_affinity")
+    # A closure check goes back to the harness whose review blocked (CONVENTIONS §1.1) while it is
+    # ranked; a pin still leads, and an unranked (limited, disabled, out-of-policy) one changes nothing.
+    if closure_harness in ranked:
+        affinity = closure_harness
     # SD-100's quality-peer sole-gate protection binds a review node launched under a known owner.
     owner_family = (parent_identity or {}).get("parent_harness")
     peer_node = node.get("kind") == "review-worker" or node.get("parent_cross_preference") is True
@@ -2638,6 +2643,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             handed_over=handed_over_count(route, node, args.route),
             **({"prefer_unsandboxed": "repeat-environment-failure"}
                if escalation and escalation["kind"] == "place" else {}),
+            **({"closure_harness": node_round_admission.closure_harness}
+               if getattr(node_round_admission, "closure_harness", None) else {}),
         )
         if escalation and escalation["kind"] == "owner-inline":
             fallback_hops = owner_inline_hops(fallback_hops)
