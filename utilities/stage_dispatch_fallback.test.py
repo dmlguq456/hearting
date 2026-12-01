@@ -3571,19 +3571,25 @@ class FallbackTest(unittest.TestCase):
   self.assertTrue(F.unsandboxed_harness(moved["rank"][0]),moved["rank"])
   self.assertEqual(moved["affinity_source"],"repeat-environment-failure")
   self.assertEqual(both["affinity_source"],"handed-over-checks")
- def _closure_node(self,primary=("claude","codex","opencode")):
+ def _closure_node(self,primary=("claude","codex","opencode"),last_resort=(),parent=None):
+  parent=parent or {}
   return {"kind":"review-worker","harness_affinity":"diverse","model_profile":"light",
-          "harness_policy":{"primary":list(primary),"relief":[],"last_resort":[],"promote_relief_below":0},
+          "harness_policy":{"primary":list(primary),"relief":[],"last_resort":list(last_resort),
+                            "promote_relief_below":0},
           "fallback_hops":[
            {"ordinal":1,"fallback_hop":"same-harness-headless","candidates":[
-            {"child_harness":"codex","status":"supported"}]},
+            {**parent,"child_harness":"codex","status":"supported"}]},
            {"ordinal":2,"fallback_hop":"cross-harness-headless","candidates":[
-            {"child_harness":"claude","status":"supported"},
-            {"child_harness":"opencode","status":"supported"}]},
+            {**parent,"child_harness":"claude","status":"supported"},
+            {**parent,"child_harness":"opencode","status":"supported"}]},
            {"ordinal":3,"fallback_hop":"native-subagent","candidates":[]},
            {"ordinal":4,"fallback_hop":"inline","candidates":[]}]}
- def _closure_rank(self,closure=None,*,leader,route=None,node=None,usage=None,scores=None,enabled=None):
+ def _closure_rank(self,closure=None,**kwargs):
   """(allocation rank, harnesses the launch loop would try in order) with the capacity bias on `leader`."""
+  context,tried=self._closure_context(closure,**kwargs)
+  return context["rank"],tried
+ def _closure_context(self,closure=None,*,leader,route=None,node=None,usage=None,scores=None,enabled=None,
+                      parent=None):
   with contextlib.ExitStack() as stack:
    stack.enter_context(mock.patch.dict(os.environ,{"HARNESS_CAPACITY_BIAS":leader}))
    stack.enter_context(mock.patch.object(F,"_usage_states",return_value={
@@ -3594,11 +3600,11 @@ class FallbackTest(unittest.TestCase):
     stack.enter_context(mock.patch.object(F.DISPATCH_NODE.ROUTE.DEFAULTS,"current_enabled_harnesses",
                                           return_value=list(enabled)))
    hops,context=F.ordered_fallback_hops(route or self._pinned_balanced_route(pin=None),
-                                        node or self._closure_node(),self.jobs,
+                                        node or self._closure_node(),self.jobs,parent_identity=parent,
                                         **({"closure_harness":closure} if closure else {}))
   tried=[row["child_harness"] for hop in hops if hop.get("fallback_hop") in F.HEADLESS_HOPS
          for row in hop["candidates"] if not (row.get("_allocation_skip") or row.get("_worker_pin_skip"))]
-  return context["rank"],tried
+  return context,tried
  def test_a_closure_check_leads_with_the_harness_whose_review_blocked(self):
   # CONVENTIONS §1.1: the closure check goes first to the harness of the review it closes; every
   # other candidate keeps its place. On each harness, against an allocation that leads with another.
@@ -3624,6 +3630,46 @@ class FallbackTest(unittest.TestCase):
   self.assertEqual(self._closure_rank("no-such-harness",leader=leader),self._closure_rank(leader=leader))
   rank,tried=self._closure_rank(prior,leader=leader,route=self._pinned_balanced_route(pin="codex"))
   self.assertEqual((rank[0],tried),("codex",["codex"]))
+ def test_a_closure_check_under_a_known_owner_stays_with_a_quality_peer(self):
+  # SD-100 precedes the closure harness: a review node under a known owner whose blocking review ran
+  # outside the quality peers (claude, codex) starts on a peer with sole_gate=ok, whether that harness
+  # sits in a lower band (the review's scene) or in the peers' own band. Without an owner it still leads.
+  owner={"parent_harness":"claude","parent_transport":"headless","parent_sandbox":"workspace-write"}
+  peers={"primary":["claude","codex"],"relief":[],"last_resort":["opencode"],"promote_relief_below":0}
+  route={**self._pinned_balanced_route(pin=None),"owner_harness_policy":dict(peers),
+         "nodes":[{"id":"plan","model_profile":"balanced-deep","harness_policy":dict(peers)}]}
+  for band,node in (("last_resort",self._closure_node(primary=("claude","codex"),last_resort=("opencode",),
+                                                      parent=owner)),
+                    ("primary",self._closure_node(parent=owner))):
+   with self.subTest(band=band):
+    context,tried=self._closure_context("opencode",leader="claude",route=route,node=node,parent=owner)
+    self.assertEqual((tried[0] in {"claude","codex"},context["sole_gate"],context["quality_peer_families"]),
+                     (True,"ok",["claude","codex"]),context["rank"])
+  context,tried=self._closure_context("opencode",leader="claude",route=route,node=self._closure_node())
+  self.assertEqual((tried[0],context["sole_gate"]),("opencode","ok"))
+ def test_a_closure_check_does_not_skip_a_healthy_higher_band(self):
+  # The user's bands precede the closure harness: a last_resort reviewer that blocked does not jump a
+  # healthy primary. Once every primary is past the usage gate or at its limit, it leads as before.
+  node=self._closure_node(primary=("claude","codex"),last_resort=("opencode",))
+  for leader in ("claude","codex"):
+   with self.subTest(leader=leader):
+    today=self._closure_rank(leader=leader,node=node)
+    self.assertEqual(self._closure_rank("opencode",leader=leader,node=node),today)
+    self.assertEqual(today[1][0],leader)
+  for case,kwargs in (("usage-gated",{"scores":{"claude":5,"codex":5,"opencode":80}}),
+                      ("limited",{"usage":{"claude":"limited","codex":"limited"}})):
+   with self.subTest(case=case):
+    self.assertEqual(self._closure_rank("opencode",leader="claude",node=node,**kwargs)[1][0],"opencode")
+ def test_a_closure_check_does_not_lift_a_gated_harness_over_a_healthy_one_in_capacity_aware(self):
+  # capacity-aware has no cross-band usage gate, so the closure rule keeps it inside the band: a
+  # reviewer past the usage gate does not move ahead of a healthy peer; a healthy one still leads.
+  route={"dispatch_allocation":{**self._pinned_balanced_route(pin=None)["dispatch_allocation"],
+                                "strategy":"capacity-aware"}}
+  gated={"claude":80,"codex":80,"opencode":5}
+  today=self._closure_rank(leader="claude",route=route,scores=gated)
+  self.assertEqual(self._closure_rank("opencode",leader="claude",route=route,scores=gated),today)
+  self.assertEqual(today[1][0],"claude")
+  self.assertEqual(self._closure_rank("opencode",leader="claude",route=route)[1][0],"opencode")
 
  def _repeat_launch(self,escalation,wrapper,patches=()):
   out=io.StringIO()

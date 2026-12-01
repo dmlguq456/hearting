@@ -1039,7 +1039,7 @@ def assign_harnesses(
     and diversity rules). `excluded` removes harnesses a node's previous
     attempts could not start on. Both default to the ordinary placement.
     `closure_harnesses` names, per leg closing its own blocking review, that
-    reviewer's harness: preferred right after the usage gate, never required.
+    reviewer's harness: preferred after the usage gate and quality band, never required.
 
     A caller that realizes a new child launch may persist this function's
     returned diagnostics (`degradation_cause`/`degradation_detail`). Raised
@@ -1346,9 +1346,9 @@ def assign_harnesses(
                              if (closure_harnesses or {}).get(str(node.get("id")), row[0]) != row[0])
         return (
             *gate_order,  # B-1: the balanced usage gate precedes quality band
-            closure_misses,
             sum(band_rank(node, row[0]) for node, row in zip(nodes, rows)),
             *within_band_gate,
+            closure_misses,  # inside the usage gate and band, ahead of diversity
             diversity_order,
             affinity_misses,
             depth_affinity_miss,

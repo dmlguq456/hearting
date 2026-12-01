@@ -2613,6 +2613,29 @@ class DispatchBatchTest(unittest.TestCase):
                                     "worker": {"harness": today["plan"], "model": None, "effort": None}}
         self.assertEqual(self._closure_place(route=pinned, **closure)["plan"], today["plan"])
 
+    def test_a_closure_leg_does_not_skip_a_healthy_higher_band(self):
+        # The user's bands precede the closure harness: a last_resort reviewer that blocked does not
+        # take a leg from a healthy primary. Once every primary is past the usage gate, it leads.
+        route = self._depth_affinity_route("balanced", affinity=False)
+        closure = {"closure_harnesses": {"plan": "opencode"}}
+        today = self._closure_place(route=route)
+        placed = self._closure_place(route=route, **closure)
+        self.assertEqual(placed, today)
+        self.assertIn(placed["plan"], {"claude", "codex"})
+        gated = {"scores": {"claude": 5, "codex": 5, "opencode": 80}}
+        self.assertEqual(self._closure_place(route=route, **gated, **closure)["plan"], "opencode")
+
+    def test_a_gated_closure_leg_does_not_lead_in_capacity_aware(self):
+        # capacity-aware keeps its band first and its usage gate inside the band: a reviewer past
+        # the gate does not take the leg from a healthy peer; a healthy reviewer still does.
+        route = self._depth_affinity_route("capacity-aware", same_band=True, affinity=False)
+        closure = {"closure_harnesses": {"plan": "opencode"}}
+        gated = {"scores": {"claude": 80, "codex": 80, "opencode": 5}}
+        placed = self._closure_place(route=route, **gated, **closure)
+        self.assertEqual(placed, self._closure_place(route=route, **gated))
+        self.assertNotEqual(placed["plan"], "opencode")
+        self.assertEqual(self._closure_place(route=route, **closure)["plan"], "opencode")
+
     def test_mixed_light_leg_uses_the_light_window_and_shares(self):
         route = self._depth_affinity_route("balanced", same_band=True, affinity=False)
         route["dispatch_allocation"].update(

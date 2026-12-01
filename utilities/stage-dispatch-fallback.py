@@ -678,7 +678,7 @@ def ordered_fallback_hops(
     (``handed_over_count``). When it is positive and neither a pin nor an unsandboxed
     sealed affinity decides the head, the best-ranked harness without an OS sandbox
     takes the affinity slot under the same rules a sealed affinity follows.
-    `closure_harness` (a closure check's blocking reviewer) takes that slot first.
+    `closure_harness` (a closure check's blocking reviewer) takes that slot first within the head's band.
 
     Both paths end in ``apply_worker_pin``: a pinned step is never moved to
     another tool.
@@ -804,15 +804,19 @@ def ordered_fallback_hops(
             declared_order=allocation.get("harness_order") or ALLOCATION_HARNESSES,
         )
     sealed_affinity = affinity = node.get("harness_affinity")
-    # A closure check goes back to the harness whose review blocked (CONVENTIONS §1.1) while it is
-    # ranked; a pin still leads, and an unranked (limited, disabled, out-of-policy) one changes nothing.
-    if closure_harness in ranked:
-        affinity = closure_harness
     # SD-100's quality-peer sole-gate protection binds a review node launched under a known owner.
     owner_family = (parent_identity or {}).get("parent_harness")
     peer_node = node.get("kind") == "review-worker" or node.get("parent_cross_preference") is True
     quality_peer = quality_peer_families(_policy_by_profile(route, node)) if peer_node else None
     peers_bind = quality_peer is not None and bool(owner_family)
+    # A closure check goes back to the harness whose review blocked (CONVENTIONS §1.1) only inside what
+    # the pin, limits, usage gate, band and quality peers leave: ranked, in the head's band, not gated
+    # where the head is not, and a quality peer where one binds. Otherwise the order stays as it is.
+    gated = lambda name: scores is not None and CAPACITY.is_gated(
+        scores, name, usage_gate_used_percent=allocation.get("usage_gate_used_percent", 90))
+    if (closure_harness in ranked and (quality_band is None or closure_harness in ranks[quality_band])
+            and gated(closure_harness) <= gated(ranked[0]) and (not peers_bind or closure_harness in quality_peer)):
+        affinity = closure_harness
     # A sealed `--pin worker=<harness>` leads the order (CONVENTIONS §2.1) while that harness is ranked,
     # i.e. outside a usage limit and the node's policy. The soft usage gate does not move it; a limited
     # pin is in `limited` and goes to the tail below, as before.
