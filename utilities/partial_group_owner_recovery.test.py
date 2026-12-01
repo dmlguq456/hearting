@@ -113,8 +113,7 @@ class PartialGroupOwnerRecoveryTest(unittest.TestCase):
                 "lifecycle_selector_source": "host-like", "lifecycle_nspid_width": "1",
                 "lifecycle_pid1_class": "system-init"}))
             for name, value in (("check_runtime_projection", 0),
-                                ("prepare_nested_codex_home", f.home / ".codex"),
-                                ("_core_grounding_dir", f.root / "bootstrap/core")):
+                                ("prepare_nested_codex_home", f.home / ".codex")):
                 if hasattr(wrapper, name):
                     stack.enter_context(mock.patch.object(wrapper, name, return_value=value))
             stack.enter_context(mock.patch.object(wrapper.shutil, "which", return_value=sys.executable))
