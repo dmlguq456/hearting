@@ -6578,6 +6578,55 @@ class NextReadyReceiptTest(unittest.TestCase):
         self.marker_dir.mkdir(parents=True, exist_ok=True)
         (self.marker_dir / "plan.json").write_text("{}")
 
+    def test_a_continuable_group_gap_shows_one_start_line_instead_of_its_inspection(self):
+        # The three supervisors render this one text. The group start's own discovery
+        # (`discover_unstarted_partial_group`) decides; the notice only names its start.
+        from route_identity import route_hash, route_id_from_hash
+        group = [{"id": leg, "kind": "review-worker", "depends_on": ["plan"], "outputs": [leg + ".md"],
+                  "dispatch_depth": 2, "parallel_group": "review", "parallel_leg_index": index,
+                  "parallel_leg_count": 2, "perspective": leg} for index, leg in enumerate(("review-a", "review-b"))]
+        route = {"nodes": [*self.route["nodes"], *group], "human_gates": []}
+        route["route_hash"] = route_hash(route)
+        route["route_id"] = route_id_from_hash(route["route_hash"])
+        self.path.write_text(json.dumps(route))
+        self.route = route
+        member = {"batch_group": "review", "batch_manifest_sha256": "sha256:" + "1" * 64}
+        self.jobs.write_text(self.stage_row("peer", "review-a", note="completed-marker", **member)
+                             + self.stage_row("gap", "review-b", note="dead-launch-exit-70", **member))
+        receipt = {"children": [{"attempt_id": "peer", "required_action": "advance-completed"},
+                                {"attempt_id": "gap", "required_action": "inspect-done-failure"}]}
+        if "_join_dispatch_batch" not in sys.modules:
+            spec = importlib.util.spec_from_file_location(
+                "_join_dispatch_batch", HERE / "dispatch-batch.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            sys.modules["_join_dispatch_batch"] = module
+            self.addCleanup(sys.modules.pop, "_join_dispatch_batch", None)
+        batch = sys.modules["_join_dispatch_batch"]
+
+        def render(discovered, *, sealed=None, refusal=None):
+            with mock.patch.object(batch, "discover_unstarted_partial_group",
+                                   side_effect=refusal, return_value=discovered) as discover, \
+                    mock.patch.object(batch, "partial_gap_lineage", return_value={"seal": sealed}):
+                text = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+            return text, discover
+
+        text, discover = render((None, {"gap_leg_id": "review-b"}))
+        discover.assert_called_once()  # once for the group, not once per child
+        starts = [line for line in text.splitlines() if line.startswith("Next ready:")]
+        self.assertEqual(len(starts), 1, text)
+        argv = shlex.split(starts[0][len("Next ready: "):])
+        self.assertEqual(argv[2:], ["--route", str(self.path), "--node", "review-b", "--start"])
+        self.assertNotIn("observed-status", text)
+        # A peer still settling, or a successor already sealed: the ordinary lines stay.
+        for kwargs in ({"refusal": batch.BatchError("partial-continuation-peer-unsettled")},
+                       {"sealed": {"replacement_attempt_id": "att-next"}}):
+            with self.subTest(**{key: str(value) for key, value in kwargs.items()}):
+                text, _discover = render((None, {"gap_leg_id": "review-b"}), **kwargs)
+                self.assertNotIn("--node review-b --start", text)
+                self.assertIn("observed-status", text)
+                self.assertIn("--attempt gap", text)
+
     def test_the_finished_plan_row_names_the_exact_plan_check_start(self):
         self.finish_plan()
         text = self.render()

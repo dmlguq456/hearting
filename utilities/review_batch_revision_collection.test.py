@@ -24,6 +24,7 @@ EXPECTED = Counter({
     "test_closure_capped_peer_pending_sibling": 1,
     "test_live_peer_preserved_and_unknown_unsettled_refused": 1,
     "test_death_partial_replacement_then_revision_and_cap_replay": 1,
+    "test_review_group_continues_once_then_stops_at_the_verdictless_bound": 1,
     "test_r2_unknown_deferred_and_verdictless_bound_are_atomic": 1,
     "test_mixed_pass_fail_revision_through_public_batch": 1,
     "test_mixed_one_sided_supersession_through_public_batch": 1,

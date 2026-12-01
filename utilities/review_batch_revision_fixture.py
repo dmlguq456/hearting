@@ -21,7 +21,6 @@ sys.path.insert(0, str(ROOT / "utilities"))
 import artifact_producer as PRODUCER
 import dispatch_contract as DC
 import dispatch_replacement as REPLACEMENT
-import dispatch_replacement_batch as REPLACEMENT_BATCH
 import dispatch_owner_input as OWNER_INPUT
 import review_source_subject as SUBJECT
 from split_module_fixture import patch_split
@@ -819,22 +818,24 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"),
             "reconcile", "--jobs", str(self.jobs), "--attempt", gap["attempt_id"],
             "--only-exact-dead", "--apply", "--agent-home", str(ROOT)])
+        # This fixture has one harness. A death on the leg's own harness would leave no
+        # candidate (`parallel-headless-unavailable`); one its parent caused keeps the
+        # harness, so the same group start launches the gap once more on it.
+        self.fixture_row(gap["attempt_id"], note="dead-parent-terminated")
         sibling_row = next(line for line in self.jobs.read_text().splitlines()
                            if "attempt_id=" + sibling["attempt_id"] + "," in line)
-        with mock.patch.dict(os.environ, self.env, clear=True):
-            record = REPLACEMENT.claim(self.jobs, gap["attempt_id"])
-            source = REPLACEMENT._rows(self.jobs.read_text().splitlines())[gap["attempt_id"]][1]
-            replay = REPLACEMENT.launch_input(self.jobs, gap["attempt_id"], source)
-            command = REPLACEMENT_BATCH.command(self.jobs, record, source, replay)
-        replaced = self.run_cmd(command)
-        receipt = json.loads(next(line for line in reversed(replaced.stdout.splitlines()) if line.startswith("{")))
+        receipt = self.launch()
         self.assertEqual((receipt["admitted"], receipt["newly_started"]), (1, 1), receipt)
         replacement = next(leg for leg in receipt["legs"] if leg["node"] == gap["node"])
-        self.assertEqual(replacement["attempt_id"], record["replacement_attempt_id"])
+        self.assertNotEqual(replacement["attempt_id"], gap["attempt_id"])
+        self.assertEqual(replacement["adapter"], gap["adapter"])
+        self.assertEqual(self.admission(gap["node"]).budget.verdictless_rounds, 1)
         self.settle({"legs": [replacement]})
         self.assertIn(sibling_row, self.jobs.read_text().splitlines())
         membership = self.admission(gap["node"])
-        self.assertEqual(membership.budget.verdict_rounds, 1)
+        # No SD-157 family folds the two: the launched original is its own
+        # verdict-less round and the successor holds the one verdict.
+        self.assertEqual((membership.budget.verdict_rounds, membership.budget.verdictless_rounds), (1, 1))
         self.assertEqual(membership.physical_attempt_ids, frozenset((gap["attempt_id"], replacement["attempt_id"])))
         original_rows = self.jobs.read_bytes()
         original = self.historical_bytes()
@@ -851,6 +852,30 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         self.assertTrue(self.jobs.read_bytes().startswith(original_rows))
         for path, data in original.items():
             self.assertEqual(path.read_bytes(), data, str(path))
+
+    def _case_test_review_group_continues_once_then_stops_at_the_verdictless_bound(self):
+        # A round-capped review group counts its launched original as a verdict-less round, so
+        # it continues at most once: a successor that also ends without a result binds the node.
+        once = self.base / "death-once"
+        self.env.update(FIXTURE_DEAD_NODE="impl-review", FIXTURE_DEATH_ONCE=str(once))
+        first = self.launch()
+        gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
+        sibling = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
+        self.settle({"legs": [sibling]})
+        reconcile = [sys.executable, str(ROOT / "utilities/dispatch-registry.py"), "reconcile",
+                     "--jobs", str(self.jobs), "--only-exact-dead", "--apply", "--agent-home", str(ROOT)]
+        self.run_cmd([*reconcile, "--attempt", gap["attempt_id"]])
+        self.fixture_row(gap["attempt_id"], note="dead-parent-terminated")  # one harness: keep it
+        once.unlink()  # the successor dies the same way
+        continued = self.launch()
+        self.assertEqual((continued["admitted"], continued["newly_started"]), (1, 1), continued)
+        successor = next(leg for leg in continued["legs"] if leg["node"] == gap["node"])
+        self.run_cmd([*reconcile, "--attempt", successor["attempt_id"]])
+        self.assertEqual(self.admission(gap["node"]).budget.state, "verdictless-bound")
+        seals = self.jobs.parent / "recovery" / "partial-group"
+        before = sorted(seals.glob("*.json"))
+        self.assert_atomic_refusal(reason="review-verdictless-bound")
+        self.assertEqual(sorted(seals.glob("*.json")), before)
 
     def atomic_state(self):
         return (self.jobs.read_bytes(), self.trace.read_bytes(),
