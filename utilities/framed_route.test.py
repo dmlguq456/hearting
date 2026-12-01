@@ -579,6 +579,10 @@ class RegistryRegistrationTest(unittest.TestCase):
         table = registry.pop("field_harness_weights")
         self.assertEqual(set(table), {"checked_on", "rule", "basis", "weights"})
         self.assertTrue(set(table["weights"]) <= set(CT.FIELDS))
+        # The kind-of-work lean table is the same sort of top-level default: sealed into each
+        # route's own allocation, outside every capability's registry digest.
+        lean = registry.pop("kind_harness_lean")
+        self.assertEqual(set(lean), {"rule", "weight", "kinds"})
         for recipe in registry["recipes"]:
             if recipe["capability"] in ("route-frame", "unit"):
                 self.assertNotIn("field", recipe)   # the frame proposes it; a unit's comes from its head
