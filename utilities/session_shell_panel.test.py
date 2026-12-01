@@ -502,7 +502,8 @@ const work=rows;rows=text(paint({state:'idle',height:35,tab:'requests'}));
 const m=rows.findIndex(s=>s.startsWith('│ MESSAGES'));
 assert(rows.at(-2).includes('7d 60%')&&/^│ MESSAGES +› │$/.test(rows[m])&&!rows.some(s=>s.includes('ROUTE')),rows.join('\n'));
 assert(rows[m+1].startsWith('│  ← [e7] MESSAGE_1')&&rows[m+2].startsWith('│  ← [e7] MESSAGE_2')&&rows[m+3].startsWith('│  ← [e7] MESSAGE_3'),rows.join('\n'));
-assert(m+4===rows.length-3&&/^│ ─+ │$/.test(rows[m+4])&&rows.slice(7,m).every(s=>/^│ +│$/.test(s)),'MESSAGES keeps to the bottom, the spare rows stand above it\n'+rows.join('\n'));
+// (12-02: with tabs no thin rule stands over the last row, so the RESOURCES and USAGE rows stand alike in every tab: the last message is right above it.)
+assert(m+4===rows.length-2&&rows.slice(7,m).every(s=>/^│ +│$/.test(s)),'MESSAGES keeps to the bottom, the spare rows stand above it\n'+rows.join('\n'));
 for(const s of rows)assert.equal(cells(s),40,s);
 rows=work;
 // The questions section sits first, above the route box (11-15; 11-16 a thin rounded box like the route's): its top
@@ -1887,9 +1888,9 @@ const full=paint(six,58),q0=first(full),rb=bottom(full);
 assert(q0>0&&blank(full[q0-1])&&/^│ 1 QUESTIONS +› │$/.test(full[q0])&&full[q0+1].startsWith('│ ╭─ 6 ROUTE ─')&&rb>q0+24&&rule(full)<0&&full.slice(rb+1,-3).every(blank)&&full.at(-2).includes('7d 66%'),full.join('\n'));
 const fullReq=paint(six,58,{tab:'requests'}),m=rule(fullReq),qr=first(fullReq);
 assert(qr>0&&blank(fullReq[qr-1])&&/^│ 1 QUESTIONS +› │$/.test(fullReq[qr])&&!fullReq.join('').includes('ROUTE')&&m>qr&&/^│ MESSAGES \+5 +› │$/.test(fullReq[m]),fullReq.join('\n'));   // 11-20: three at most, five of the eight left out
-// MESSAGES keeps to the panel's bottom (spec rule 14): its rows end above the thin rule and the 5h/7d row, the spare rows
+// MESSAGES keeps to the panel's bottom (spec rule 14): its rows end above the 5h/7d row (12-02: with tabs no thin rule stands over it), the spare rows
 // stand between QUESTIONS and it.
-assert([1,2,3].every(k=>/^│  [←→] \[/.test(fullReq[m+k]))&&m+4===fullReq.length-3&&/^│ ─+ │$/.test(fullReq.at(-3))&&fullReq.slice(qr+1,m).every(blank)&&fullReq.at(-2).includes('7d 66%'),fullReq.join('\n'));
+assert([1,2,3].every(k=>/^│  [←→] \[/.test(fullReq[m+k]))&&m+4===fullReq.length-2&&fullReq.slice(qr+1,m).every(blank)&&fullReq.at(-2).includes('7d 66%'),fullReq.join('\n'));
 // With a question the summary stands in the QUESTIONS box, between its top line and the route box (11-15: right above it).
 const asked=paint([oneShot,staged],44,{q:QUESTION,messages}),q=asked.findIndex(s=>s.includes('1 QUESTIONS '));
 assert(q>2&&blank(asked[q-1])&&asked[q+1].startsWith('│ │ ◑ answer below · Q_HEAD')&&/^│ ╰─+╯ │$/.test(asked[q+2])&&asked[q+3].startsWith('│ ╭─ 2 ROUTE ─')&&rule(asked)<0,asked.join('\n'));
@@ -2138,12 +2139,12 @@ for(const height of [50,70,90]){
  const rows=tall(height),r=rows.findIndex(s=>s.startsWith('│ ╭─ 2 ROUTE ')),rb=rows.findIndex((s,i)=>i>r&&s.startsWith('│ ╰'));
  // (11-16: with no row to show inside it, the section stays its head row: an empty box is no box.)
  assert(r>0&&/^│ 1 QUESTIONS /.test(rows[r-1])&&blank(rows[r-2]),height+'\n'+rows.join('\n'));
- // MESSAGES keeps its rows (three at most since 11-20; 11-26, panel B: one row each) above the thin rule and the 5h/7d row; the blank rows stand above its head.
+ // MESSAGES keeps its rows (three at most since 11-20; 11-26, panel B: one row each) above the 5h/7d row (12-02: with tabs no thin rule between); the blank rows stand above its head.
  // (11-18: the route box is its top line, the `dispatch` rule, the first route's title and who row, the second's title, who row and stage line, then its bottom: `r+7` (11-30: the CTX ends the who row, no row of its own); no NOW, no row.)
  assert(/⚙   ▾ │$/.test(rows.at(-2))&&rb===r+7&&!rows.some(s=>/MESSAGES|MEM/.test(s))&&rows.slice(rb+1,-2).every(blank)&&rows.slice(r+1,rb).every(s=>/^│ │ /.test(s)),height+'\n'+rows.join('\n'));
  const req=tall(height,{tab:'requests'}),q=req.findIndex(s=>/^│ 1 QUESTIONS /.test(s)),m=req.findIndex(s=>s.startsWith('│ MESSAGES'));
  const last=req.findLastIndex(s=>/^│  [←→] /.test(s));
- assert(q>0&&blank(req[q-1])&&!req.some(s=>/ROUTE/.test(s))&&last===req.length-4&&/^│ ─+ │$/.test(req.at(-3))&&/⚙   ▾ │$/.test(req.at(-2))&&m>q&&m+5===req.length-2,height+'\n'+req.join('\n'));
+ assert(q>0&&blank(req[q-1])&&!req.some(s=>/ROUTE/.test(s))&&last===req.length-3&&/⚙   ▾ │$/.test(req.at(-2))&&m>q&&m+4===req.length-2,height+'\n'+req.join('\n'));
  assert(blank(req[m-1])&&req.slice(q+1,m).every(blank),height+'\n'+req.join('\n'));
  // The press targets went with their rows.
  const v=view.render({width:40,height,side:true,fill:true,model:{...head,routes:[oneShot,staged],route_count:2},state:'idle',configuration:{},tab:'requests',questions:()=>[]});
@@ -2285,8 +2286,8 @@ for(const [tab,names,heights] of cases)for(const [height,questionRows,boxed] of 
   // (11-20: the newest three of the four.)
   assert.deepEqual([0,1,2].map(k=>sec.MESSAGES.rows[k].slice(3,9)),['→ [73]','← [12]','← [52]'],label);
   assert.deepEqual([0,1,2].map(k=>sec.MESSAGES.rows[k].slice(10,14)),['설치 확','답 기다','정리 끝'],label);
-  // MESSAGES keeps to the bottom: its last row, a thin rule, then the 5h/7d row; the spare rows stand above its head.
-  assert(/^│  [←→] /.test(rows.at(-4))&&/^│ ─+ │$/.test(rows.at(-3))&&rows.at(-2).includes('7d 64%'),label);
+  // MESSAGES keeps to the bottom: its last row, then the 5h/7d row (12-02: with tabs no thin rule between); the spare rows stand above its head.
+  assert(/^│  [←→] /.test(rows.at(-3))&&rows.at(-2).includes('7d 64%'),label);
  }
  if(tab==='records'){
   assert.equal(sec.MEM.rows.length,2,label);
@@ -2301,7 +2302,7 @@ for(const [tab,names,heights] of cases)for(const [height,questionRows,boxed] of 
 {const v=paint(52,'requests'),rows=v.rows.map(r=>r.map(x=>x.text).join('')),sec=sections(rows,['QUESTIONS','MESSAGES']),blank=s=>/^│ +│$/.test(s),label=rows.join('\n');
  const end=sec.QUESTIONS.head+sec.QUESTIONS.rows.length+1;
  assert(sec.MESSAGES.head-end>=1&&rows.slice(end,sec.MESSAGES.head).every(blank),label);
- assert(/^│  [←→] /.test(rows.at(-4))&&/^│ ─+ │$/.test(rows.at(-3))&&rows.at(-2).includes('7d 64%')&&sec.MESSAGES.rows.length===3,label);
+ assert(/^│  [←→] /.test(rows.at(-3))&&rows.at(-2).includes('7d 64%')&&sec.MESSAGES.rows.length===3,label);
  // The press targets of the moved rows moved with them.
  const act=i=>v.hits.filter(h=>h.row===i).map(h=>h.action).filter(a=>a!=='fold'&&a!=='settings'&&!a.startsWith('tab:'));
  assert.deepEqual(act(sec.MESSAGES.head),['popup:MESSAGES']);assert.deepEqual(act(sec.MESSAGES.from),['popup:MESSAGES']);

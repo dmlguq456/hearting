@@ -1,8 +1,9 @@
 """12-01: the side panel's middle is one of three tabs, `작업 │ 요청 N │ 기록`.
 
 * the tab row stands under NOW: the shown tab bright and bold, the others dim; `N` counts the received requests still open or partial;
-* the failure row, the tab row and QUESTIONS' first row stand on the same row in every tab (widths 36, 50, 69; heights 20 to 60), and a
-  30-row window leaves the middle eight rows at least, the question and the failure row shown;
+* the frame stands alike in every tab: every row from the head to QUESTIONS' end, and RESOURCES, USAGE and the last row on the same rows
+  (widths 36, 50, 69; heights 14 to 60; NOW and TITLE on several rows, a tidy notice, no question or three, a backend that sends no usage),
+  and a 30-row window leaves the middle eight rows at least, the question and the failure row shown;
 * the work tab folds the request zone to three rows at most (its rule with `+N`, one request); the requests tab shows every request in one
   `N REQUESTS` box that scrolls to the last; the records tab shows STATUS, BACKLOG and MEM under QUESTIONS; the head lists neither part;
 * a press on a tab's name or on `+N` carries `tab:<name>`, and the host holds the tab and changes it on that press alone;
@@ -40,18 +41,20 @@ const requests=(n,states)=>Array.from({length:n},(_,i)=>({id:'rq-'+String(i).pad
   title:i<2?'ans '+(i+1):'snd '+(i-1),status:'open',age:'2m',kind:i<2?'request-in':'request-out',paint:paint('codex','GPT')}));
 const doc=word=>({word,has_doc:true,total:3,counts:{topics:3},items:['one','two','three'].map((text,i)=>({key:'i:'+i,mark:'·',text,kind:'task',state:'discuss',date:'2026-11-30'}))});
 const model=c=>({styles,colors:256,tag:'[e9]',repo_side:[P('hearting')],repo:[P('hearting')],selected:[P('GPT high')],context_side:[P('52%')],
-  session_title:'Panel tabs',now:'Gathering the data and comparing the screens',route_count:2,route_total:2,routes,requests:requests(c.n??17,c.states),
+  session_title:c.title??'Panel tabs',now:c.now??'Gathering the data and comparing the screens',tidy_notice:c.tidy,route_count:2,route_total:2,routes,requests:requests(c.n??17,c.states),
   messages:['ready','waiting for review','started'].map(text=>({way:'←',who:'[b2]',harness:'codex',when:'09:01',kind:'notice',text,body:text})),
   status_doc:doc('STATUS'),backlog_doc:doc('BACKLOG'),
   memory_items:['first rule','second rule','third rule','fourth rule'].map((text,i)=>({text,kind:'decision',scope:'project',tier:'durable',age:i+'h'})),
   warning:'FAILED · check the review',resources:[{host:[P('atlas')],brief:[[P('CPU 34%')],[P('MEM 61%')]]}],
-  usage:['claude','codex','opencode'].map(harness=>({harness,parts:[P('7d 52%')]}))});
-const brief=()=>({count:1,answerable:true,label:'QUESTIONS',waits:[{word:'answer wait',answerable:true,open:'S4:0',line:[P('Which order?')]}]});
-const out=JSON.parse(process.argv[2]).map(c=>{
-  const args={width:c.width??36,height:c.height??50,side:c.side??true,fill:true,harness:'codex',model:model(c),state:'working',frame:1,brief,
+  ...(c.usage===false?{quota:[P('5h 12%'),P(' │ '),P('7d 52%')]}:{usage:['claude','codex','opencode'].map(harness=>({harness,parts:[P('7d 52%')]}))})});
+const briefOf=c=>()=>(c.questions??1)?{count:c.questions??1,answerable:true,label:'QUESTIONS',
+  waits:Array.from({length:c.questions??1},(_,i)=>({word:'answer wait',answerable:true,open:'S4:'+i,line:[P(i?'Which order '+i+'?':'Which order?')]}))}:null;
+const out=JSON.parse(require('fs').readFileSync(0,'utf8')).map(c=>{
+  const args={width:c.width??36,height:c.height??50,side:c.side??true,fill:true,harness:'codex',model:model(c),state:'working',frame:1,brief:briefOf(c),
     background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:c.folded??false,routeScroll:c.scroll??0};
   if(c.tab!==undefined)args.tab=c.tab;
   const v=pv.render(args);
+  if(c.lean)return {rows:v.rows.map(r=>r.map(p=>p.text).join(''))};
   return {rows:v.rows.map(r=>r.map(p=>p.text).join('')),parts:v.rows,hits:v.hits,routeArea:v.routeArea,json:JSON.stringify({rows:v.rows,hits:v.hits})};
 });
 process.stdout.write(JSON.stringify(out));
@@ -61,8 +64,8 @@ TABS = ("work", "requests", "records")
 
 
 def render(*cases):
-    done = subprocess.run(["node", "-e", SCRIPT, str(RENDERER), json.dumps(list(cases))],
-                          check=True, capture_output=True, text=True, timeout=120)
+    done = subprocess.run(["node", "-e", SCRIPT, str(RENDERER)], input=json.dumps(list(cases)),
+                          check=True, capture_output=True, text=True, timeout=300)
     return json.loads(done.stdout)
 
 
@@ -113,18 +116,36 @@ class TabRow(unittest.TestCase):
 
 
 class Frame(unittest.TestCase):
+    # 12-02 (review of the tabs): NOW and TITLE on several rows, a tidy notice or no question moved the frame at heights 20 to 33.
+    LONG = {"title": "Panel tabs and the frame rows that must stand still in every tab",
+            "now": "Gathering the data and comparing the screens across every width and height the person uses, then writing it down"}
+    TIDY = "Tidy: three worktrees are merged and can go"
+    INPUTS = ({}, LONG, {"tidy": TIDY, **LONG}, {"questions": 0, "tidy": TIDY}, {"questions": 0, **LONG}, {"questions": 3, **LONG},
+              {"usage": False})
+
+    @staticmethod
+    def frame(rows):
+        """The frame's rows: the head to QUESTIONS' end (to the tab row without a question), and the foot from RESOURCES or USAGE (or the
+        last row) down, with the row it starts on."""
+        q = find(rows, "QUESTIONS")
+        end = next((i for i in range(q, len(rows)) if "╰" in rows[i]), q) if q >= 0 and "╭" in rows[q] else q
+        if end < 0:
+            end = find(rows, "작업 │")
+        foot = next(i for i in range(end + 1, len(rows))
+                    if rows[i].strip("│ ").startswith(("RESOURCES", "USAGE", "atlas")) or "⚙" in rows[i])
+        return rows[:end + 1], foot, rows[foot:]
+
     def test_frame_rows_are_the_same_in_every_tab(self):
-        cases = [{"tab": tab, "width": width, "height": height, "n": n}
-                 for width in (36, 50, 69) for height in range(20, 61, 2) for n in (17, 2) for tab in TABS]
+        cases = [{"tab": tab, "width": width, "height": height, "n": n, "lean": True, **given}
+                 for given in self.INPUTS for width in (36, 50, 69) for height in range(14, 61) for n in (17, 2) for tab in TABS]
         views = render(*cases)
         for i in range(0, len(cases), 3):
-            places = []
-            for view in views[i:i + 3]:
-                rows = view["rows"]
-                places.append((find(rows, "FAILED"), find(rows, "작업 │"), find(rows, "QUESTIONS")))
-            self.assertTrue(all(x >= 0 for x in places[0]), cases[i])
-            self.assertEqual(places[0], places[1], cases[i])
-            self.assertEqual(places[0], places[2], cases[i])
+            frames = [self.frame(view["rows"]) for view in views[i:i + 3]]
+            self.assertGreaterEqual(find(views[i]["rows"], "작업 │"), 0, cases[i])
+            if cases[i].get("questions", 1):
+                self.assertGreaterEqual(find(views[i]["rows"], "QUESTIONS"), 0, cases[i])
+            for tab, other in zip(TABS[1:], frames[1:]):
+                self.assertEqual(frames[0], other, {**cases[i], "tab": tab})
 
     def test_thirty_rows_leave_the_middle_eight(self):
         for view, tab in zip(render(*({"tab": tab, "height": 30} for tab in TABS)), TABS):

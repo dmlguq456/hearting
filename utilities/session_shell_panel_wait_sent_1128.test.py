@@ -81,15 +81,28 @@ const model={tag:'[e9]',repo:[P('hearting')],selected:[P('Opus 5.5 xhigh')],sess
  memory_items:[{tier:'durable',kind:'decision',age:'10m',text:'패널 접힘은 아래 두 줄'}],quota:[P('5h 18%'),P(' │ '),P('7d 64%')]};
 const str=r=>r.map(p=>p.text).join('');
 // (a) No wait and no sent answer: every row, every press the same. The bottom layout is main's byte for byte (12-01: the tabs touch only the panel beside the
-// native area); the side panel has the tabs now, so it cannot be main's: its rows and presses, in each of the three tabs, are pinned as one digest (re-pinned 12-01).
-const crypto=require('node:crypto'),digest=crypto.createHash('sha256');
-for(const side of [true,false])for(const width of side?[36,44,50,60,69]:[100,140])for(const height of [8,12,18,24,30,40])for(const tab of side?['work','requests','records']:[undefined]){
+// native area). Beside it each tab is main's panel without the other tabs' sections (12-02, review of the tabs: said so, not pinned as a digest): the work tab
+// main's without MESSAGES and MEM, the requests tab without the route box and MEM, the records tab without the route box and MESSAGES; the tab row is one more
+// row, the empty rows stand where the tab leaves them, and with tabs no thin rule stands over the last row (it would move RESOURCES from tab to tab). Where main
+// folds its sections (8 and 12 rows) the tab's own sections have the rows the others leave: there the head and the last row are main's.
+const lines=v=>v.rows.map((r,i)=>({text:str(r),parts:r,hits:v.hits.filter(h=>h.row===i).map(({left,right,action})=>({left,right,action}))}));
+const block=(rows,head,end)=>{const i=rows.findIndex(l=>head.test(l.text));if(i<0)return [];let j=i+1;while(j<rows.length&&!end(rows[j],rows[j-1]))j++;return rows.slice(i,j);};
+const routeBox=rows=>block(rows,/╭─ 1 ROUTE/,(l,p)=>/^│ ╰/.test(p.text)),section=name=>rows=>block(rows,new RegExp('^│ '+name+' '),l=>/^│ (MESSAGES|MEM) |^│ ─+ │$|⚙/.test(l.text));
+const empty=l=>/^│ +│$/.test(l.text);
+for(const side of [true,false])for(const width of side?[36,44,50,60,69]:[100,140])for(const height of [8,12,18,24,30,40])for(const [tab,away] of side?[['work',[section('MESSAGES'),section('MEM')]],
+  ['requests',[routeBox,section('MEM')]],['records',[routeBox,section('MESSAGES')]]]:[[undefined,[]]]){
  const args={width,height,side,tab,model,state:'idle',harness:'claude',configuration:{},frame:0,brief:()=>null,sent:()=>[]};
- const a=now.render(args);
- if(side)digest.update(JSON.stringify([width,height,tab,a.rows,a.hits]));
- else{const b=was.render(args);assert.deepEqual(a.rows,b.rows,width+'x'+height+' '+side);assert.deepEqual(a.hits,b.hits,width+'x'+height+' '+side);}
+ const a=now.render(args),b=was.render(args),where=width+'x'+height+' '+(tab||'bottom');
+ if(!side){assert.deepEqual(a.rows,b.rows,where);assert.deepEqual(a.hits,b.hits,where);continue;}
+ const main=lines(b),gone=new Set(away.flatMap(f=>f(main)));
+ const want=main.filter((l,i)=>!gone.has(l)&&!empty(l)&&!(/^│ ─+ │$/.test(l.text)&&/⚙/.test(main[i+1].text)));
+ const got=lines(a).filter(l=>!empty(l)&&!/^│  작업 │ 요청 │ 기록/.test(l.text));
+ assert.equal(lines(a).filter(l=>/^│  작업 │ 요청 │ 기록/.test(l.text)).length,1,where);
+ if(height>=18)assert.deepEqual(got,want,where);
+ else{const head=got.findIndex(l=>/NOW/.test(l.text))+1;assert(head>0,where);
+  assert.deepEqual(got.slice(0,head),want.slice(0,head),where+' the head');assert.deepEqual(got.slice(-2),want.slice(-2),where+' the last row');
+  assert(!away.some(f=>f(lines(a)).length),where+' another tab\'s section');}
 }
-assert.equal(digest.digest('hex'),'5dc61549b8ba5f65b08f281f0ced3f78d5e68de6fa77a2b9c3e107733e22ac36','the side panel with no wait and no sent answer moved (re-pin only if the change is meant)');
 // (b) One sent answer and one wait, where nothing folds: the rows before the box, its top and bottom lines, and the
 // rows after it are main's (main draws the same wait with its choices' row, which this change takes out).
 // 12-01 (the tabs): the tab row is one more row above the box; below it the work tab holds the route box (main's, without MESSAGES and MEM) and the requests tab MESSAGES (main's block).
@@ -105,8 +118,8 @@ for(const width of [36,44,50,60,69]){
   const tabRow=rows.findIndex(s=>/^│  작업 │ 요청/.test(s)),keep=(x,i)=>i!==tabRow;
   return {top,end,above:v.rows.slice(0,top+1).filter(keep),bottom:v.rows[end],below:v.rows.slice(end+1).filter(r=>!/^│ +│$/.test(str(r))),rows};};
  const x=split(a),y=split(b),z=split(r);
- // a block of the old panel's sections: from its head to the row before the next head or the last rule
- const block=(s,head)=>{const i=s.below.findIndex(q=>head.test(str(q)));if(i<0)return [];let j=i+1;while(j<s.below.length&&!/^│ (MEM|MESSAGES)|^│ ─+ │$/.test(str(s.below[j])))j++;return s.below.slice(i,j);};
+ // a block of the old panel's sections: from its head to the row before the next head, the last rule or (12-02: with tabs no rule stands there) the last row
+ const block=(s,head)=>{const i=s.below.findIndex(q=>head.test(str(q)));if(i<0)return [];let j=i+1;while(j<s.below.length&&!/^│ (MEM|MESSAGES)|^│ ─+ │$|⚙/.test(str(s.below[j])))j++;return s.below.slice(i,j);};
  const rule=q=>/^│ ─+ │$/.test(str(q)),without=s=>s.below.filter(q=>!rule(q)&&!block(s,/^│ MESSAGES/).includes(q)&&!block(s,/^│ MEM/).includes(q));
  assert.deepEqual(x.above,y.above,width+' above');assert.deepEqual(x.bottom,y.bottom,width+' bottom line');
  assert.deepEqual(x.below.filter(q=>!rule(q)),without(y),width+' below (the route box and the rest, without the sections that live in the other tabs)');

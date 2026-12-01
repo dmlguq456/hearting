@@ -56,7 +56,7 @@ function model(o={}){
       paint:{glyph:t('⠏','g_spin'),harness:t('claude','hb_claude'),model_text:t('Opus 5.5','hb_claude'),effort:t('xhigh','dim'),ctx:t('52%','lvl_g'),gauge5:[t('━━━','lvl_g'),t('──'),t(' '),t('52%','lvl_g')]}}]:[],
     messages:o.messages===0?[]:MSG.slice(-(o.messages??7)),
     memory_items:o.mem===false?[]:[{kind:'decision',age:'10m',text:'접기 단추는 펼침 단추와 같은 자리',tier:'durable',scope:'project'},{kind:'lesson',age:'2h',text:'점멸은 1초 박자로',tier:'working',scope:'global'}],
-    tidy_notice:o.tidy||'',tidy_quiet:o.quiet===true};
+    tidy_notice:o.tidy||'',tidy_quiet:o.quiet===true,...(o.usage?{usage:['claude','codex'].map(harness=>({harness,parts:[t('7d ','dim'),t('61%','lvl_y')]}))}:{})};
 }
 // (11-28: each waiting question one row, `◑ 답 대기 · <its first line>`; no choices row.)
 const brief=()=>({count:1,answerable:true,label:'QUESTIONS',waits:[{word:'답 대기',answerable:true,open:'S4:t@r',line:[t('MESSAGES 몇 건까지 보일까요?','loc_repo')]}]});
@@ -130,7 +130,7 @@ console.log(JSON.stringify({rows:m.rows.length,bottom:rows.length}));
     def test_short_of_rows_a_message_folds_to_one_row_before_fewer_show(self):
         # 11-26 (panel B): beside the native area a message is always one row, so there is no fold: every height from the person's 46 rows down keeps all
         # three until the rule over the last row has gone, then fewer show down to the newest one; the newest stay. The fold (two rows to one, then fewer)
-        # is the bottom layout's: 100 columns, every height from 24 down.
+        # is the bottom layout's: 100 columns, every height from 24 down. (12-02: with tabs no rule stands over the last row at any height: test 6.)
         out = self.node(r"""
 const seen=[];
 for(let h=46;h>=12;h--){
@@ -147,7 +147,7 @@ for(const s of seen){
   if(s.count)assert.match(s.newest,/\[12\]/,JSON.stringify(s));
 }
 assert(sawFewer,JSON.stringify(seen));
-assert.deepEqual([seen[0].count,seen[0].rule],[3,true]);
+assert.deepEqual([seen[0].count,seen[0].rule],[3,false]);assert(seen.every(s=>!s.rule),JSON.stringify(seen));
 // The section stands at one row (the newest message) where rows are the shortest of these heights.
 assert.equal(seen.at(-1).count,1,JSON.stringify(seen.at(-1)));
 // The bottom layout: two rows each while they fit, then every message in the one-row form while all three stay, then fewer, down to the newest.
@@ -372,16 +372,21 @@ assert(lines(fl)[0].includes('⚠ [정리] 압축 실패'),lines(fl)[0]);
     def test_a_thin_rule_parts_the_bottom_sections_from_the_last_row(self):
         self.node(r"""
 // 12-01: the bottom sections now stand in tabs; MESSAGES is the requests tab's (it stands at the bottom), MEM the records tab's (top-anchored under
-// QUESTIONS), so the rule over the last row parts MESSAGES from it in the requests tab.
+// QUESTIONS). 12-02 (review of the tabs): a rule over the last row in the requests tab alone moved RESOURCES from tab to tab, so with tabs a backend that
+// sends no usage (5h/7d alone, as here) draws none; what parts the bottom from the last row is the USAGE head (the rule became it, 11-16), in every tab.
 {
   const v=draw({tab:'requests'}),ls=lines(v),n=ls.length;
   assert.match(ls[n-2],/5h 23% │ 7d 61%/,ls.join('\n'));
-  assert.match(ls[n-3],/^│ ─{46} │$/,ls.join('\n'));
-  // The section heads' rule: its look (dim, the messages role).
-  const rule=v.rows[n-3].find(p=>/^─+$/.test(p.text));assert(rule&&rule.dim===true,JSON.stringify(v.rows[n-3]));
-  assert.match(ls[n-4],/^│  → \[12\] 고맙습니다/,ls[n-4]);   // the newest message is the row over the rule
+  assert(!/^│ ─{46} │$/.test(ls[n-3]),ls.join('\n'));
+  assert.match(ls[n-3],/^│  → \[12\] 고맙습니다/,ls[n-3]);   // the newest message is the row over the last row
+  const usage=['work','requests','records'].map(tab=>draw({tab,usage:true})),uls=usage.map(lines);
+  const at=uls.map(ls=>ls.findIndex(l=>/^│ USAGE +│$/.test(l)));
+  assert(at[0]>0&&at.every(i=>i===at[0])&&uls.every(ls=>/^│ claude /.test(ls[at[0]+1])&&/^│ ─{46} │$/.test(ls[at[0]-1])&&/7d 61%/.test(ls.at(-2))),JSON.stringify(at)+'\n'+uls[1].join('\n'));
+  // The rule over USAGE: the section heads' rule, its look (dim, the messages role); in the requests tab the newest message is the row over it.
+  const rule=usage[1].rows[at[1]-1].find(p=>/^─+$/.test(p.text));assert(rule&&rule.dim===true&&rule.role==='messages',JSON.stringify(usage[1].rows[at[1]-1]));
+  assert.match(uls[1][at[1]-2],/^│  → \[12\] 고맙습니다/,uls[1].join('\n'));
 }
-// Where nothing stands at the bottom there is no rule: no message, the records tab (MEM top-anchored), the work tab.
+// Nor in any other tab: no message, the records tab (MEM top-anchored), the work tab.
 for(const o of [{tab:'requests',messages:0},{tab:'records'},{tab:'records',mem:false},{tab:'work'},{tab:'work',messages:0,mem:false}]){
   const none=lines(draw(o));assert(!/^│ ─{46} │$/.test(none.at(-3)),JSON.stringify(o)+'\n'+none.join('\n'));
 }

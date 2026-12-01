@@ -52,7 +52,7 @@ const lines=v=>v.rows.map(r=>r.map(p=>p.text).join(''));
 const mem=v=>{const ls=lines(v),i=ls.findIndex(s=>/^│ MEM +(› )?│$/.test(s));if(i<0)return null;const rows=[];
   for(let k=i+1;k<ls.length&&/^│  [◆◇·] /.test(ls[k]);k++)rows.push(ls[k]);return {at:i,head:ls[i],rows};};
 const msgs=v=>{const ls=lines(v),a=ls.findIndex(s=>s.startsWith('│ MESSAGES')),b=ls.findIndex(s=>/^│ MEM +(› )?│$/.test(s));
-  const rows=a<0?[]:ls.slice(a+1,b<0?ls.length-3:b);return {count:rows.filter(s=>/^│  [←→] /.test(s)).length,two:rows.some(s=>/^│   \S/.test(s))};};
+  const rows=a<0?[]:ls.slice(a+1,b<0?ls.length-2:b);return {count:rows.filter(s=>/^│  [←→] /.test(s)).length,two:rows.some(s=>/^│   \S/.test(s))};};
 """
 
 

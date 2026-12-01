@@ -2360,7 +2360,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const usageShared=u=>{if(!u)return false;const laid=usageLayout();return laid&&laid.has(u)?size(laid.get(u))<=quotaRoom:usageFit(u,quotaRoom).values;};
     const footBase=()=>{
       if(usageOn){const list=usageLines();return list.length?(keepUsageHead?1:0)+list.length-1+(usageShared(list.at(-1))?0:1):0;}
-      return side&&keepFootRule&&(kept.MESSAGES||kept.MEM)?1:0;
+      // (12-02: with tabs a backend that sends no usage draws no thin rule: MESSAGES and MEM stand in some tabs only, and the rule would move RESOURCES.)
+      return side&&keepFootRule&&!view.tabs&&(kept.MESSAGES||kept.MEM)?1:0;
     };
     const footRule=()=>footBase()+resourceCount();
     // 11-16 (the person: "MEM과 가장 하단을 구분하는 줄이 필요"): beside the native area a thin rule (a section
@@ -2385,17 +2386,19 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // `family`: steps given in a priority order and given back in it (review follow-up 1): once one of them cannot be given back the
     // ones less important than it stay given, so a taller panel never shows less of the more important one.
     // 12-01 (panel tabs): with tabs the frame (the head, QUESTIONS, the bottom) gives way as though the middle took `view.middle` rows,
-    // whatever the tab shows, so it stands on the same rows in every tab; a step that leaves the frame's rows as they are measures what the
-    // middle shows. (Which a step is, the step itself tells; one that folds both is the frame's.) Without tabs every step measures `need`.
-    const middleNeed=()=>listNeed()+SECTIONS.reduce((n,s)=>n+(s.name==='QUESTIONS'?0:sectionSize(s)),0)+(usageOn?0:footBase());
+    // whatever the tab shows, so it stands on the same rows in every tab; the middle's steps then fit what the tab shows in what is left.
+    // (Which a step is, the step itself tells: one that leaves the frame's rows as they are is the middle's.) 12-02 (review of
+    // the tabs: a frame step given back by `need` came back where the tab's middle was short and not where it was long): so with tabs the ladder
+    // runs twice, first the frame's steps, given and given back by `frameNeed` alone, then the middle's, by `need`. Without tabs it runs once.
+    const middleNeed=()=>listNeed()+SECTIONS.reduce((n,s)=>n+(s.name==='QUESTIONS'?0:sectionSize(s)),0);
     const frameNeed=()=>need()-middleNeed()+view.middle;
+    let overBudget=()=>need()>budget,middlePhase=false;
     const give=(can,apply,undo,family=null)=>{
       if(!view.tabs){while(need()>budget&&can()){apply();gave.push({undo,family});}return;}
-      while(can()){
-        const was=choices(),rows=need()-middleNeed(),frameOver=frameNeed()>budget,over=need()>budget;apply();
-        const middle=need()-middleNeed()===rows;
-        if(middle?!over:!frameOver){restore(was);break;}
-        gave.push({undo,family,middle});
+      while(overBudget()&&can()){
+        const was=choices(),rows=need()-middleNeed();apply();
+        if((need()-middleNeed()===rows)!==middlePhase){restore(was);break;}
+        gave.push({undo,family});
       }
     };
     const lowest=['MEM','MESSAGES','BACKLOG','STATUS'];
@@ -2406,6 +2409,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const restore=json=>{const v=JSON.parse(json);[keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent]=v;
       Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra]=v.slice(22,27);};
     resGpus=resourceGpuTotal();
+    const ladder=()=>{
     give(()=>side&&resHosts>0&&resGpus>0,()=>{resGpus--;},()=>{resGpus++;});
     give(()=>side&&resHosts>0,()=>{resHosts--;},()=>{resHosts++;});
     give(()=>keepSpacers,()=>{keepSpacers=false;},()=>{keepSpacers=true;});
@@ -2459,12 +2463,17 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>keepSent&&sentRows.length>0,()=>{keepSent=false;},()=>{keepSent=true;});
     // (11-16: this window's own usage row beside the buttons costs no row, so it stays while no other usage row is left to give.)
     give(()=>keepQuota&&(!usageOn||footRule()>0),()=>{keepQuota=false;},()=>{keepQuota=true;});
-    const stuck=new Set();
-    for(const {undo,family,middle} of gave.reverse()){
-      if(family&&stuck.has(family))continue;
-      const was=choices();undo();
-      if(need()>budget||view.tabs&&!middle&&frameNeed()>budget){if(family)stuck.add(family);restore(was);}
-    }
+    };
+    const giveBack=()=>{
+      const stuck=new Set();
+      for(const {undo,family} of gave.splice(0).reverse()){
+        if(family&&stuck.has(family))continue;
+        const was=choices();undo();
+        if(overBudget()){if(family)stuck.add(family);restore(was);}
+      }
+    };
+    if(view.tabs){overBudget=()=>frameNeed()>budget;ladder();giveBack();overBudget=()=>need()>budget;middlePhase=true;}
+    ladder();giveBack();
     // 11-22 (the person's STATUS and BACKLOG lists under REPO; one rule): the lists are the first to give way and nothing else gives way for them. The rest stands as it stands
     // in a window without them (the layout above); the lists take the empty rows and, short of those, rows MESSAGES and MEM fold (both keep their head and one row), in this order:
     // the empty rows, the BACKLOG items (3, 2, 1, none: only the empty rows are theirs), MESSAGES and MEM folding, the STATUS items (they may stand on what was folded), then the two heads
