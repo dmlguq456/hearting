@@ -48,7 +48,8 @@ SETS = {
 ROWS = {
     36: {"1": ["│  ◆ 2m preference Review one cha… │", "│  ◇ 8m decision Keep limits in t… │", "│  ◆ 14m reference See the quota … │"],
          "2": ["│  ◆ 2m feedback Lead with the te… │", "│  ◇ 8m convention Use UTC in rep… │", "│  ◆ 14m correction Keep the orig… │"],
-         "3": ["│  ◆ 2m fact The fixture has four… │", "│  ◇ 8m project Demo API migratio… │", "│  ◆ 14m Open the sample chart.    │"],
+         # 12-01: where one row must lose its kind word (`artifact-po…` leaves under 14 cells) every row loses it, so no row stands apart.
+         "3": ["│  ◆ 2m The fixture has four GPUs. │", "│  ◇ 8m Demo API migration.        │", "│  ◆ 14m Open the sample chart.    │"],
          "4": ["│  ◆ 2m preference Use short char… │", "│  ◇ 8m preference Prefer a short… │", "│  ◆ 14m lesson Pin the demo cloc… │"]},
     44: {"1": ["│  ◆ 2m preference Review one change per … │", "│  ◇ 8m decision Keep limits in the gatew… │", "│  ◆ 14m reference See the quota notes.    │"],
          "2": ["│  ◆ 2m feedback Lead with the test resul… │", "│  ◇ 8m convention Use UTC in reports.     │", "│  ◆ 14m correction Keep the original tit… │"],
@@ -149,6 +150,20 @@ class MemKindColorTest(unittest.TestCase):
                     self.assertEqual(colored, [(kind, KEY[group])] if group else [], (width, name, head))
                     # (scope `project` and kind `project`: the scope stays dim.)
                     self.assertTrue(all(p["dim"] for p in head if p["fg"] is None), head)
+
+    def test_a_long_age_takes_the_kind_word_from_every_row_not_from_its_row_alone(self):
+        # 12-01: at 36 a `2h 0m` row leaves its headline under 14 cells with `preference`; the word goes from all rows (no row with a color cue
+        # stands beside one without), and where every row keeps 14 cells the words and their colors are as they were.
+        mixed = [("preference", "durable", "global", "5m", "Pure YAML configs with anchors.", "guide"),
+                 ("preference", "working", "project", "2h 0m", "Keep limits in the gateway.", "work"),
+                 ("decision", "durable", "global", "5m", "Never send mail directly.", "guide")]
+        drawn = render({"m": mixed, "s": [mixed[0], mixed[2], mixed[0]]}, widths=(36,))
+        self.assertEqual([text(row) for row in drawn["m:36"]["rows"]],
+                         ["│  ◆ 5m Pure YAML configs with an… │", "│  ◇ 2h 0m Keep limits in the gat… │", "│  ◆ 5m Never send mail directly.  │"])
+        self.assertFalse(any(p["fg"] in (43, 99) for row in drawn["m:36"]["rows"] for p in row))
+        self.assertEqual([text(row) for row in drawn["s:36"]["rows"]],
+                         ["│  ◆ 5m preference Pure YAML conf… │", "│  ◆ 5m decision Never send mail … │", "│  ◆ 5m preference Pure YAML conf… │"])
+        self.assertEqual([p["fg"] for row in drawn["s:36"]["rows"] for p in row if p["fg"] in (43, 99)], [99, 99, 99])
 
     def test_a_colorless_terminal_and_an_older_backend_draw_the_same_cells_as_before(self):
         plain = render(SETS, mono=True)
