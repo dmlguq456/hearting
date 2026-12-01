@@ -1213,6 +1213,10 @@ def stall_observer_signature(jobs):
     from dispatch_contract import process_table_scan_scope
     values = []
     rows = _open_attempt_rows(jobs)
+    if not rows:
+        # The obligation runner asks on every pass; the scope walks all of /proc on
+        # entry, so a registry with no open attempt must not reach it.
+        return ()
     with process_table_scan_scope():
         for status, metadata in rows:
             attempt_id = metadata.get("attempt_id", "")
@@ -1229,8 +1233,11 @@ def update_open_attempt_stall_observations(jobs):
     from dispatch_contract import process_table_scan_scope
     jobs = Path(jobs).resolve(strict=True)
     records = []
+    rows = _open_attempt_rows(jobs)
+    if not rows:
+        return records  # as in `stall_observer_signature`: no /proc walk without a row
     with process_table_scan_scope():
-        for status, metadata in _open_attempt_rows(jobs):
+        for status, metadata in rows:
             attempt_id = metadata.get("attempt_id", "")
             observation = update_attempt_stall_observation(
                 jobs, attempt_id, persist=True, row=(status, metadata))
