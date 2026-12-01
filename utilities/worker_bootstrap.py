@@ -1520,7 +1520,7 @@ def continuation_followup_for_row(metadata, jobs, *, return_fields=False):
         return {} if return_fields else ""
 
 
-def inline_complete_command(node_id: str, evidence: str | None = None, route_file=None, *, jobs=None,
+def inline_complete_command(node_id: str, evidence: str | None = None, route_file=None,
                             attempt_id: str | None = None) -> str:
     """The exact command that publishes the completion marker of a stage the owner ran itself."""
     script = entrypoint(_REPO_ROOT, "utilities/capability-route.py")
@@ -1528,7 +1528,6 @@ def inline_complete_command(node_id: str, evidence: str | None = None, route_fil
             + (f" --route {shlex.quote(str(route_file))}" if route_file else "")
             + f" --inline --node {shlex.quote(str(node_id))}"
             + (f" --evidence {shlex.quote(str(evidence))}" if evidence else "")
-            + (f" --jobs {shlex.quote(str(jobs))}" if jobs else "")
             + (f" --attempt-id {shlex.quote(attempt_id)}" if attempt_id else "") + ' --reason "<one line>"')
 
 
@@ -1619,7 +1618,9 @@ def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
     A ship deploy with a parent deploy request beside `jobs` (the registry the caller resolved, else the one
     `complete` defaults to) points at that request's handback, which prints its completion.
     A stage completion read by whoever renders it, not only the owner (`owner=False`), in a session with no attempt
-    of its own (the parent) adds the `--attempt-id` that `complete --inline` needs there and that registry."""
+    of its own (the parent) adds the `--attempt-id` that `complete --inline` needs there. It adds no `--jobs`:
+    `complete --inline` writes its marker where its environment points whatever `--jobs` says, but checks a deploy
+    request beside `--jobs`."""
     try:
         from gpu_execution_sandbox import host_payload_nodes
         node_id, resource = node["id"], node.get("kind") == "resource-runner"
@@ -1639,9 +1640,9 @@ def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
         if not output_dir:
             return f"{node_id} has no completion command yet: its evidence needs this route's bound cycle"
         evidence = node_first_evidence(route, node_id, output_dir)
-        parent = {} if owner or os.environ.get("AGENT_DISPATCH_ATTEMPT_ID") else {
-            "jobs": jobs, "attempt_id": f"{route['route_id']}-{node_id}-inline"}  # the owner's id form, on the route
-        return (f"complete {node_id} yourself: `{inline_complete_command(node_id, evidence, route_file, **parent)}` "
+        attempt = (None if owner or os.environ.get("AGENT_DISPATCH_ATTEMPT_ID")
+                   else f"{route['route_id']}-{node_id}-inline")  # the owner's id form, on the route
+        return (f"complete {node_id} yourself: `{inline_complete_command(node_id, evidence, route_file, attempt)}` "
                 "(after you have done this stage's work" + (f" and written {evidence})" if evidence else ")"))
     except Exception:  # text only: an unreadable fact leaves the caller's own wording
         return ""
