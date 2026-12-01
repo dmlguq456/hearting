@@ -253,7 +253,12 @@ class Snapshot:
         try:
             st = os.fstat(fd)
             require(st.st_nlink == 1, 'input-drift', 'source-hardlink:' + path)
-            h, size, data = fd_content(fd, limit=MAX_JSON if json_data else None)
+            # A sealed manifest grows with its cycle's file count and its writer has no cap, so it
+            # is parsed under the one bound every manifest reader shares (read at call time).
+            limit = None if not json_data else (
+                M.MAX_MANIFEST_BYTES if role == 'manifest' else MAX_JSON)
+            require(limit is None or st.st_size <= limit, 'input-schema', 'oversize', 64)
+            h, size, data = fd_content(fd, limit=limit)
             row = dict(role=role, path=path, sha256=h, size=size, dev=st.st_dev, ino=st.st_ino)
             self.tree.named(path, fd)
             require(size == st.st_size, 'input-drift', path)

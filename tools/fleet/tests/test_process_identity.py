@@ -543,7 +543,8 @@ setInterval(() => {}, 1000);
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the TUI identity bridge")
     def test_pane_header_is_projected_once_per_selection_and_once_per_idle(self):
         # OpenCode 2's server plugin cannot prove its TUI, so this TUI asks the shared
-        # projector for its own header: when the selection moves and on idle, nothing else.
+        # projector for its own header: when the selection moves and when its turn ends
+        # (V1 session.idle, V2 the data stream's session.execution.* end), nothing else.
         source = ROOT / "adapters/opencode/tui/hearting-tui-identity.ts"
         script = r'''import { pathToFileURL } from "node:url";
 import { readFileSync, existsSync } from "node:fs";
@@ -554,10 +555,16 @@ const fire = (type, properties = {}) => (handlers[type] || []).forEach((fn) => f
 const lifecycle = { onDispose: () => {} };
 const route = { current: { name: "session", params: { sessionID: "ses_one" } } };
 const v2 = process.env.HEARTING_API === "v2";
+// OpenCode 2's TUI ends a turn on its data stream (2.0.32 carries no bus session.idle).
+const listeners = [];
+const data = { listen: (fn) => { listeners.push(fn); return () => {}; } };
+const emit = (type, payload) => listeners.forEach((fn) => fn({ details: { type, data: payload } }));
 const api = v2
   ? { ui: { router: { current: () => ({ type: "session", sessionID: route.current.params.sessionID }) } },
-      event: events, lifecycle }
+      event: events, data, lifecycle }
   : { route, event: events, lifecycle, slots: { register: () => {} } };
+const turnEnd = (sid, type = "session.execution.succeeded") =>
+  v2 ? emit(type, { sessionID: sid }) : fire("session.idle", { sessionID: sid });
 if (v2) plugin.default.setup(api); else await plugin.default.tui(api);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const calls = () => existsSync(process.env.HEARTING_PROJECTION_LOG)
@@ -567,13 +574,16 @@ const seen = [];
 seen.push(await settle(1));                                   // selection recorded
 fire("message.updated"); fire("session.status", { sessionID: "ses_one" }); await wait(300);
 seen.push(calls().length);                                    // same selection again: none
-fire("session.idle", { sessionID: "ses_other" });
-await wait(300); seen.push(calls().length);                  // another session's idle: none
-fire("session.idle", { sessionID: "ses_one" });
-seen.push(await settle(2));                                   // own idle: one
+turnEnd("ses_other");
+if (v2) { emit("session.execution.started", { sessionID: "ses_one" }); fire("session.idle", { sessionID: "ses_one" }); }
+await wait(300); seen.push(calls().length);                  // another session's turn end, a start: none
+turnEnd("ses_one");
+seen.push(await settle(2));                                   // own turn end: one
 route.current = { name: "session", params: { sessionID: "ses_two" } };
 fire("tui.session.select", { sessionID: "ses_two" });
 seen.push(await settle(3));                                   // selection moved: one more
+turnEnd("ses_two", "session.execution.interrupted");
+seen.push(await settle(4));                                   // an interrupted turn ends too: one
 route.current = { name: "home", params: {} };
 fire("session.deleted", { info: { id: "ses_two" } }); await wait(300);
 seen.push(calls().length);                                    // cleared selection: none
@@ -599,10 +609,10 @@ process.exit(0);
                          "HEARTING_PROJECTION_LOG": str(log)})
                 self.assertEqual(done.returncode, 0, done.stderr)
                 result = json.loads(done.stdout.strip().splitlines()[-1])
-                self.assertEqual(result["seen"], [1, 1, 1, 2, 3, 3], api)
+                self.assertEqual(result["seen"], [1, 1, 1, 2, 3, 4, 4], api)
                 self.assertEqual(result["calls"], [
                     ["--harness", "opencode", "--session-id", sid, "--no-report-session"]
-                    for sid in ("ses_one", "ses_one", "ses_two")], api)
+                    for sid in ("ses_one", "ses_one", "ses_two", "ses_two")], api)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the TUI identity bridge")
     def test_tui_teardown_clears_the_selected_sessions_wait_only(self):

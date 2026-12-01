@@ -1662,6 +1662,17 @@ class RegistryLineageTest(unittest.TestCase):
         self.assertEqual(CACHE.resolve_lineage(self.jobs, first, third), (2, "a" * 64))
         self.assertEqual(CACHE.resolve_lineage(self.jobs, second, third), (4, "b" * 64))
 
+    def test_retired_generation_cannot_prove_a_prefix(self):
+        first, second, third, fourth = [self._key(ino=i) for i in range(1, 5)]
+        CACHE.record_lineage(self.jobs, first, second, 4, "a" * 64)
+        CACHE.record_lineage(self.jobs, second, third, 2, "b" * 64)
+        # A reader can observe the replacement before its change fact is written.
+        self.assertIsNone(CACHE.resolve_lineage(self.jobs, first, second))
+        CACHE.record_lineage(self.jobs, third, second, 4, "c" * 64)
+        self.assertIsNone(CACHE.resolve_lineage(self.jobs, first, second))
+        CACHE.record_lineage(self.jobs, second, fourth, 4, "d" * 64)
+        self.assertIsNone(CACHE.resolve_lineage(self.jobs, first, fourth))
+
     def test_scoped_read_uses_proven_suffix_and_falls_back_on_missing_evidence(self):
         import dispatch_contract_registry as writer
         rows = [f"t\tdone\t/r\t/w\trow-{n}\tattempt_id=att-{n}" for n in range(300)]
@@ -1693,6 +1704,69 @@ class RegistryLineageTest(unittest.TestCase):
                 full.assert_called_once()
             self.assertEqual(fallback.lines, tuple(rows))
         CACHE.clear_cache()
+
+    def test_writer_protocol_reader_reuses_only_a_proven_settled_replacement(self):
+        import dispatch_contract_registry as writer
+
+        rows = [f"t\tdone\t/r\t/w\trow-{n}\tattempt_id=att-{n}" for n in range(300)]
+        # Keep the first match in the reused prefix and change the last one.
+        before = rows[:-1] + [rows[0].replace("\tdone\t", "\topen\t")]
+        after = rows[:-1] + [rows[0].replace("\tdone\t", "\trunning\t")]
+        self.addCleanup(CACHE.clear_cache)
+        for mode in ("proven", "unsettled", "untracked", "ordinary-reader", "racing"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                jobs = Path(directory) / "jobs.log"
+                jobs.write_text("\n".join(before) + "\n", encoding="utf-8")
+                CACHE.clear_cache()
+                with mock.patch.object(CACHE, "_PARSE_CHUNK_LINES", 10), \
+                     mock.patch.object(CACHE, "_settled_read", return_value=True):
+                    preceding = CACHE.registry_view(jobs, append_only=True)
+                    if mode == "untracked":
+                        swap = jobs.with_suffix(".new")
+                        swap.write_text("\n".join(after) + "\n", encoding="utf-8")
+                        swap.replace(jobs)
+                    else:
+                        writer._atomic_registry_replace(jobs, after)
+                    racer_rows = after[:-1] + [before[-1]]
+                    real_pread = CACHE.os.pread
+                    stable_read = CACHE._stable_read
+                    raced = False
+
+                    def replace_once():
+                        nonlocal raced
+                        if not raced:
+                            writer._atomic_registry_replace(jobs, racer_rows)
+                            raced = True
+
+                    def race(fd, length, offset):
+                        result = real_pread(fd, length, offset)
+                        replace_once()
+                        return result
+
+                    read_before = CACHE.metrics_snapshot()["bytes_read"]
+                    with mock.patch.object(CACHE, "_settled_read", return_value=mode != "unsettled"), \
+                         mock.patch.object(CACHE.os, "pread", side_effect=race if mode == "racing" else real_pread), \
+                         mock.patch.object(CACHE, "_stable_read", wraps=stable_read) as full:
+                        current = CACHE.registry_view(jobs, append_only=mode != "ordinary-reader")
+                    if mode == "racing":
+                        self.assertTrue(raced, "the range read must trigger the racing replacement")
+                    expected = racer_rows if mode == "racing" else after
+                    last = "open" if mode == "racing" else "running"
+                    self.assertEqual(current.lines, tuple(expected))
+                    self.assertEqual([r.status for r in current.completion_attempt_records("att-0")],
+                                     ["done", last])
+                    if mode == "proven":
+                        full.assert_not_called()
+                        self.assertLess(CACHE.metrics_snapshot()["bytes_read"] - read_before,
+                                        jobs.stat().st_size)
+                        self.assertIs(current._segments[0], preceding._segments[0])
+                    else:
+                        full.assert_called_once()
+                    with mock.patch.object(CACHE, "_stable_read", wraps=CACHE._stable_read) as full:
+                        jobs.unlink()
+                        with self.assertRaises(OSError):
+                            CACHE.registry_view(jobs, append_only=True)
+                    full.assert_not_called()
 
     def test_incomplete_suffix_and_racing_replacement_use_full_read(self):
         import dispatch_contract_registry as writer

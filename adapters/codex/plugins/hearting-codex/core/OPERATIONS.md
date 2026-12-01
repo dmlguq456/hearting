@@ -780,9 +780,8 @@ journals a versioned migration-alias record instead, and
 `revalidate_launch_compatibility` accepts the alias only at the resolver
 stage, once the record is `completed` and its digest verifies — this rescues
 a pre-start route too, since it does not depend on a completion marker
-existing. Until the legacy read window closes (two consecutive supported
-releases *and* zero legacy-bound open writers/delta/read-hits), readers
-consult up to three roots read-only, deduplicated:
+existing. Readers consult up to three roots read-only, deduplicated
+(`dispatch_state_roots()`):
 `(stable_state_root(), <active-release>/.dispatch, <agent_home>/.dispatch)`.
 The pre-SD-112 succession-carry mechanism — `_cleanup_releases`'s row-wise,
 terminal-precedence merge of a candidate release's registry into the live one
@@ -2994,7 +2993,10 @@ an unobserved session is not declared dead. It also matches waiting targets agai
 remaining work from existing sources only — the holder repository's open records
 (`fleet.session_work.observe`, the repo page's work source, kept only when the shared
 `memory.open_stage` classification calls them open; a record awaiting a user decision is
-shown as one to raise with the user, not one to assign), peer requests still queued for
+shown as one to raise with the user, not one to assign; a record handed off — every route
+it names is one the holder launched that still runs, or it names a peer request the holder
+or its confirmed predecessor sent that is still open and whose recipient has not ended — is
+neither offered nor counted as remaining work), peer requests still queued for
 delivery to the holder or a live target (an ended target's undeliverable rows are left
 out) — and prints each as a `next=` action (for example
 `next=[e7] waiting 42 min · #1425 review → assign now`); the wait time comes from the
@@ -3250,7 +3252,17 @@ arranges that tab once with the same `pane tidy` arrangement inside its own
 workspace claim (tidy re-enters it); an already matching grid moves nothing.
 Its outcome ends the same receipt line as `layout=tidied|unchanged|unconfirmed:<note>`,
 and a tidy that cannot run leaves the start result as it is. A start that opened
-its pane in another tab leaves the reference tab alone and prints no `layout=`. The new pane's
+its pane in another tab leaves the reference tab alone and prints no `layout=`.
+When `retire` closes a pane it arranges the tab it left once the same way, after
+the retire is recorded and its receipt printed, and only when that workspace
+claim is free at that moment: a busy claim, a registered worker, a failed close
+or a tab with nothing left skips it without waiting, so the retire's exit,
+receipt and the runner's next duty go on as before (`hearting run pane tidy`
+arranges it later). The tab is the one the pane was in before the close; inside
+the claim the first remaining pane a fresh read still places in that tab, in
+reading order, is the reference, so only a `⚑` pane moves. A pane then read in
+another workspace or tab ends the tidy before any other claim is taken, and a
+tmux pane is read on the server its own address names. The new pane's
 split-cwd and launcher preparation finish under one fixed
 five-minute monotonic deadline, including a stable foreground-shell snapshot after bootstrap,
 before its single start request; caller-provided panes keep their existing path.

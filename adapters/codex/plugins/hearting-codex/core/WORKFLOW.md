@@ -806,6 +806,7 @@ fields and this order. In Korean, the canonical card is:
 
 원문: "<compose가 붙인 사람 말 발췌>"
 의도: <무엇을 어떤 결과로 만들지>
+왜: <무엇을 위해 — 사람이 말한 목적, 읽어 낸 것이면 끝에 (짐작)>
 범위: <포함 범위 — 결과를 쓸 폴더는 경로로>
 안 할 것: <중요한 제외 대상 또는 없음>
 완료: <산출물과 검증 기준>
@@ -822,6 +823,7 @@ In English, the same fields in the same order are:
 
 Original: "<the excerpt of the person's words compose kept>"
 Intent: <what to produce, and the expected result>
+Why: <what it is for — the purpose the person gave, or your reading ending in (assumed)>
 Scope: <what is included — name the folder the result is written to as a path>
 Not doing: <the important exclusions, or none>
 Done: <deliverables and verification criteria>
@@ -837,6 +839,10 @@ the `[경로]` notice, whose marker prints as `[Route]` in English.
 
 `원문` (Original) appears only when the task explicitly quotes the person's words;
 an absent or uncertain quotation is omitted, including old unbound excerpts.
+`왜` (Why) is the purpose the result serves: what the person said, or your
+reading ending in `(짐작)` / `(assumed)`, so a wrong one is corrected at this card
+(`roles/response-policy.md`, Ask when the outcome changes). The `[의도]` notice
+prints the line only when the task file has it.
 `경로` (Route) is
 information, not a second question. `범위` (Scope) stays the approved scope that
 execution access reads for an owner's write roots (`OPERATIONS` execution
@@ -911,7 +917,7 @@ Reconfirm only a material change to the primary capability, scope, completion
 criterion, destructive risk, or touched external system.
 
 **Sealed intent.** The prompt file's optional leading lines `의도:` /
-`Intent:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:` (up to three,
+`Intent:`, `왜:` / `Why:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:` (up to three,
 `;`-separated) and `완료:` / `Done:` are the intent; they are read from the
 sealed request text whenever needed, and without an intent line the request's
 first sentence is a marked draft. When a route is first written, the runtime

@@ -28,7 +28,7 @@ roles/units/
 ```yaml
 ---
 unit: qa/code-review          # id = <family>/<name>; unique across the catalog
-family: qa                    # grouping LABEL (the former "team" name-space); never a runtime agent
+family: qa                    # grouping LABEL; never a runtime agent
 role: fast reviewer           # PORTABLE role name only — concrete model resolves via the
                               # per-adapter models.conf; a model literal here is a guard violation
 worker_type: review           # owner | stage | review | support | frame → dispatch lifecycle overlay

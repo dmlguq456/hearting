@@ -200,6 +200,8 @@ class CapacityResumeTest(unittest.TestCase):
             "replacement_attempt_id", "replacement_claim_digest", "replacement_original_attempt_id",
             "replacement_ordinal", "automatic_retry_of", "log_file", "cleanup_receipt_digest"}}
         meta.update(attempt_id=aid, automatic_retry_of=prior, launch_claimed="1", log_file=str(self.root / (aid + ".log")))
+        if getattr(self, "target_harness", None):
+            meta.update(harness=candidate_harness)   # the selector placed the successor on another harness
         if unit:
             meta.update(harness=candidate_harness, continues_attempt_id=prior, turn=value("--turn"))
         meta.update(D.parse_registry_metadata(R.seal_launch_input(args, candidate_harness, task)))
@@ -1032,6 +1034,87 @@ class CapacityResumeTest(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertIsNone(R.death_kind(fields, {**capacity, **changes}, jobs=self.jobs))
         self.assertEqual(R.death_kind(fields, capacity, jobs=self.jobs), "capacity")
+
+    # -- a review leg whose provider refused its content (no report, the kind on the row) ----------
+    REFUSED = {"note": "dead-missing-result", "failure_class": "protocol",
+               "terminal_event": "dispatch-reap-missing-result", "provider_failure_kind": "cyberPolicy"}
+
+    def seed_refused_unit(self, harness="codex"):
+        aid = self.seed_unit(harness, model="fixture-model")
+        self.set_status(aid, "done", **self.REFUSED)
+        return aid
+
+    def test_a_refused_unit_review_moves_to_another_harness_through_the_ordinary_selector(self):
+        original = self.seed_refused_unit("codex")
+        self.target_harness = "claude"   # what the ordinary selector picks once the refused pair is left out
+        receipt = self.start()
+        self.assertEqual(receipt["state"], "running", receipt)
+        successor = self.replacement_id(original)
+        self.assertEqual(receipt["unit_attempt_id"], successor)
+        command = self.calls[0]
+        # The route's selector, not a replay of the refused adapter's own command.
+        self.assertEqual(Path(command[1]).name, "dispatch-owner.py", command)
+        self.assertEqual(command[command.index("--automatic-retry-of") + 1], original)
+        self.assertNotIn("--adapter", command)
+        self.assertEqual(self.rows()[successor][1]["harness"], "claude")
+        # The selector reads its predecessor from the exact claim and leaves the refused pair out.
+        source = R.replacement_source(self.jobs, original, successor)
+        self.assertEqual(source.get("provider_failure_kind"), "cyberPolicy")
+        with mock.patch("model_profile.resolve_runtime_profile", return_value=({"model": "fixture-model"}, {})):
+            self.assertEqual(R.refused_profile_harness(source, "deep"), "codex")
+        self.assertEqual((self.start()["unit_attempt_id"], len(self.calls)), (successor, 1))
+
+    def test_a_pinned_refused_unit_review_is_not_sent_to_the_same_harness_again(self):
+        original = self.seed_refused_unit("codex")
+        self.route["selection_pins"] = {"contract_version": 1, "worker": {"harness": "codex"}}
+
+        def selector_keeps_the_pin(command, **kwargs):
+            # dispatch-owner does not move a pinned pair the provider refused; nothing registers.
+            self.calls.append(command)
+            return subprocess.CompletedProcess(command, 65, "check=failed\nreason=provider-refusal-no-alternative\n"
+                                               "child_spawned=0\nhint=" + R.SAME_PROVIDER_REFUSAL + "\n", "")
+        receipt = self.start(run=selector_keeps_the_pin)
+        self.assertEqual((receipt["state"], receipt["reason"]),
+                         ("needs-attention", "provider-refusal-no-alternative"), receipt)
+        self.assertIn("refused by its provider (cyberPolicy)", receipt["next_step"])
+        self.assertIn(R.SAME_PROVIDER_REFUSAL, receipt["next_step"])
+        self.assertIn("--pin worker=", receipt["next_step"])
+        self.assertNotIn("compose-again", json.dumps(receipt))
+        self.assertFalse([a for a, (_, m) in self.rows().items() if m.get("automatic_retry_of") == original])
+        # The parent moves the route's worker pin; the same start then runs the review there.
+        self.route["selection_pins"] = {"contract_version": 1, "worker": {"harness": "claude"}}
+        self.target_harness = "claude"
+        receipt = self.start()
+        self.assertEqual(receipt["state"], "running", receipt)
+        self.assertEqual(self.rows()[self.replacement_id(original)][1]["harness"], "claude")
+
+    def test_a_pinned_refused_owner_runs_again_after_its_pin_moves(self):
+        # The same settled no-alternative refusal: the adapter's registration admits the exact claim again.
+        self.reseed(note="dead-runtime-error", failure_class="runtime", provider_failure_kind="cyberPolicy",
+                    model="fixture-model", harness="codex")
+        self.route["selection_pins"] = {"contract_version": 1, "owner": {"harness": "codex"}}
+        refused = subprocess.CompletedProcess([], 65, "check=failed\nreason=provider-refusal-no-alternative\n", "")
+        self.assertEqual(self.start(run=lambda command, **_: self.calls.append(command) or refused)["reason"],
+                         "provider-refusal-no-alternative")
+        self.route["selection_pins"] = {"contract_version": 1, "owner": {"harness": "claude"}}
+        self.target_harness = "claude"
+        result = self.start()
+        self.assertEqual(result["state"], "running", result)
+        self.assertEqual(self.rows()[self.replacement_id()][1]["harness"], "claude")
+
+    def test_a_second_refusal_in_a_row_returns_to_the_parent(self):
+        original = self.seed_refused_unit("codex")
+        self.target_harness = "claude"
+        self.assertEqual(self.start()["state"], "running")
+        successor = self.replacement_id(original)
+        self.set_status(successor, "done", **{**self.REFUSED, "provider_failure_kind": "refusal",
+                                              "model": "fixture-claude", "launch_started": "1"})
+        self.statuses[successor] = dict(verdict="FAIL", completion_proven=False, marker=None, marker_digest=None)
+        receipt = self.start()
+        self.assertEqual(receipt["state"], "needs-attention", receipt)
+        self.assertIn("automatic-replacement-exhausted", json.dumps(receipt))
+        self.assertIn("refused by its provider (refusal)", receipt["next_step"])
+        self.assertEqual(len(self.calls), 1)   # never back to the first refused harness
 
     def test_nested_unit_wait_returns_only_to_live_caller(self):
         aid = self.seed_unit(caller_attempt_id="att-caller")

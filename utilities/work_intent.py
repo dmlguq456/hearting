@@ -6,10 +6,12 @@ person's own words and the one-line goal it was cut from reached no owner or
 worker unless a frame-review answer happened to sit on that same route. Two
 values now travel with every route, neither of them part of its identity:
 
-- `intent`, `scope`, `not_doing`, `done`: the agent's leading `의도:` / `범위:` /
-  `안 할 것:` / `완료:` lines (or `Intent:` / `Scope:` / `Not doing:` / `Done:`)
-  of the prompt file, read again from the sealed `work_request.text` whenever
-  needed. With no intent line the request's first sentence is a marked draft.
+- `intent`, `why`, `scope`, `not_doing`, `done`: the agent's leading `의도:` /
+  `왜:` / `범위:` / `안 할 것:` / `완료:` lines (or `Intent:` / `Why:` / `Scope:` /
+  `Not doing:` / `Done:`) of the prompt file, read again from the sealed
+  `work_request.text` whenever needed. With no intent line the request's first
+  sentence is a marked draft. `why` is what the result is for; the agent marks
+  it `(짐작)` / `(assumed)` when it is a reading and not the person's words.
 - `original`: the person's words explicitly quoted in this route's task, with
   credentials masked. A recent session utterance alone cannot establish that
   it belongs to this task. The optional quotation is stored once in
@@ -38,6 +40,7 @@ MAX_NOT_DOING = 3
 RECORD_SCHEMA = "work_intent_original_v1"
 _LABELS = {
     "intent": ("의도", "intent", "goal"),
+    "why": ("왜", "이유", "목적", "why", "purpose"),
     "scope": ("범위", "scope"),
     "not_doing": ("안 할 것", "하지 않을 것", "not doing", "non-goals", "out of scope"),
     "done": ("완료", "done", "done when"),
@@ -418,6 +421,7 @@ def route_intent(route, *, original=None) -> dict:
 _KO_LABELS = {
     "route.intent.line": "[의도] {intent}",
     "route.intent.drafted": " (요청 첫 문장)",
+    "route.intent.why": "왜 {why}",
     "route.intent.scope": "범위 {scope}",
     "route.intent.not_doing": "안 할 것 {items}",
     "route.intent.done": "완료 {done}",
@@ -426,16 +430,19 @@ _KO_LABELS = {
 
 
 def card_lines(route, *, original=None, t=None) -> list[str]:
-    """Two or three lines under compose's `[경로]` notice; `t` is the route card's UI-text
+    """Up to four lines under compose's `[경로]` notice; `t` is the route card's UI-text
     translator (Korean labels without one). The person's words and the intent stay as written."""
     value = route_intent(route, original=original)
-    if not value.get("intent") and not value.get("original"):
+    if not any(value.get(key) for key in ("intent", "why", "original")):
         return []
     label = t or (lambda key, **fields: _KO_LABELS[key].format(**fields))
     lines = []
     if value.get("intent"):
         drafted = label("route.intent.drafted") if value.get("basis") == "first-sentence" else ""
         lines.append("  " + label("route.intent.line", intent=_line(value["intent"], 160)) + drafted)
+    if value.get("why"):                                          # alone, it takes the `[의도]` line
+        why = label("route.intent.why", why=_line(value["why"], 160))
+        lines.append("    " + why if lines else "  " + label("route.intent.line", intent=why))
     extra = []
     if value.get("scope"):
         extra.append(label("route.intent.scope", scope=_line(value["scope"], 80)))
@@ -453,7 +460,7 @@ def card_lines(route, *, original=None, t=None) -> list[str]:
 def prompt_block(route) -> str:
     """The route's intent as an owner/worker prompt section; empty when there is none."""
     value = route_intent(route)
-    if not value.get("intent") and not value.get("original"):
+    if not any(value.get(key) for key in ("intent", "why", "original")):
         return ""
     lines = ["Intent at the start of this work (scope reference, not a new task):"]
     if value.get("original"):
@@ -461,6 +468,8 @@ def prompt_block(route) -> str:
     if value.get("intent"):
         drafted = " (drafted from the request's first sentence)" if value.get("basis") == "first-sentence" else ""
         lines.append(f"- Intent: {value['intent']}{drafted}")
+    if value.get("why"):
+        lines.append(f"- Why: {value['why']}")
     if value.get("scope"):
         lines.append(f"- Scope: {value['scope']}")
     for item in value.get("not_doing") or []:
@@ -611,9 +620,11 @@ _SECTION_FIELDS = (
     ("limits", (), ("한계", "limitation", "limits", "open risk")),
     # "하지 않은 것" lists what the work left to others on purpose (install, merge): follow-ups.
     ("follow_up", ("6",), ("후속", "하지", "follow-up", "follow up", "follow-ups", "not done")),
-    # "근거" and "실행한 것" are where review reports list what they ran and observed.
-    ("verified", ("4",), ("검증", "시험", "검사", "명령", "근거", "qa", "verification", "validation", "checks", "tests",
-                          "testing", "evidence")),
+    # Only a heading that says checks were run ("실행한 것" too, in `_section_field`). "근거" / "evidence"
+    # names what a conclusion rests on -- a file list, a path alias, a description -- so its lines are
+    # neither the checks nor a place a failure word is read from.
+    ("verified", ("4",), ("검증", "시험", "검사", "명령", "qa", "verification", "validation", "checks", "tests",
+                          "testing")),
     ("changed", ("1",), ("변경 개요", "변경 사항", "변경 내용", "수정 사항", "수정 내용", "변경 파일", "바뀐 것", "고친 것", "고친 행동", "사용자용",
                          "change overview", "changes", "what changed")),
 )

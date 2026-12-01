@@ -66,6 +66,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -1381,7 +1382,7 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
                                          "Act on its verdict as your task describes, then return your final handoff.")
                     elif worker_bootstrap._dispatchable_stage(node):
                         lines.append("Next ready: " + worker_bootstrap.route_start_command(route_file, node["id"]))
-                    elif step := worker_bootstrap.human_run_step(route, route_file, node):
+                    elif step := worker_bootstrap.human_run_step(route, route_file, node, jobs):
                         lines.append(f"Next ready: {step}")
                     else:
                         lines.append(f"Next ready: run {node['id']} yourself (per your Route steps).")
@@ -1464,9 +1465,14 @@ def unit_leg_report_line(metadata, *, jobs=None) -> str:
 
 
 def unit_leg_reason_line(metadata) -> str:
-    """`Reason: <why>` for a continued unit turn (one that wakes an earlier session) that ended as an error,
-    from the reason the row already records (`app-server-request-failed:thread/resume` when Codex refused to
-    wake the thread). "" for a first turn, any other row, or an end that recorded none."""
+    """`Reason: <why>` from what the row already records: a leg its launcher closed before the worker
+    spawned (its note), or a continued unit turn (one that wakes an earlier session) that ended as an error
+    (`app-server-request-failed:thread/resume` when Codex refused to wake the thread). "" for a first turn
+    that ran, any other row, or an end that recorded none."""
+    if (metadata.get("launch_outcome") == "never-launched" and metadata.get("launch_started") != "1"
+            and metadata.get("failure_class") != "cancelled"):
+        note = str(metadata.get("note") or "").removeprefix("dead-").strip()
+        return f"Reason: the worker did not start ({note or 'no reason recorded'}); nothing ran."
     reason = str(metadata.get("reconcile_reason") or "").strip()
     if not metadata.get("continues_attempt_id") or not reason:
         return ""
@@ -5722,7 +5728,8 @@ def close_reaped_child(
 
     reason = close_finished_child(row, jobs=jobs)
     if (reason.startswith("completion-") and row.status in OPEN_STATES
-            and (refused_before is True or (refused_before and refused_before == reason))):
+            and (refused_before is True or (refused_before and completion_reason_base(refused_before)
+                                            == completion_reason_base(reason)))):
         return _close_refused_completion(row, jobs=jobs, reason=reason)
     return reason
 
@@ -5843,6 +5850,35 @@ def _close_invalid_envelope_child(
     return closed
 
 
+COMPLETION_REJECTED = "completion-rejected"
+# `capability-route: <typed-reason>[:detail]` -- the hyphenated word only; never the detail, a path
+# or an id, and not the first word of a plain sentence.
+_REFUSAL_LINE = re.compile(r"capability-route: (?P<word>[a-z0-9]+(?:-[a-z0-9]+)+)(?=$|[\s:])")
+
+
+def _refusal_word(stderr: object) -> str:
+    """``:<typed reason>`` when the refusal's last ``capability-route:`` line is typed, else ``""``.
+
+    A diagnostic for the row's ``reconcile_reason`` and nothing else: every
+    decision reads ``completion_reason_base``. Only the last such line counts
+    (the ``next_action=`` line that can follow a typed wait is skipped): a
+    plain last line leaves no reason rather than an earlier warning's word.
+    """
+
+    for line in reversed(stderr.splitlines() if isinstance(stderr, str) else []):
+        line = line.strip()
+        if line.startswith("capability-route: ") and not line.startswith("capability-route: next_action="):
+            match = _REFUSAL_LINE.match(line)
+            return ":" + match["word"][:80] if match else ""
+    return ""
+
+
+def completion_reason_base(reason: str) -> str:
+    """``completion-rejected`` for a refusal that names its typed reason; any other reason as is."""
+
+    return COMPLETION_REJECTED if reason.startswith(COMPLETION_REJECTED + ":") else reason
+
+
 def run_route_completion(command: list[str], *, timeout: float = 60.0) -> str:
     """Named seam for the completion invocation — tests replace only this.
 
@@ -5858,7 +5894,7 @@ def run_route_completion(command: list[str], *, timeout: float = 60.0) -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return "completion-transient:%s" % type(exc).__name__
-    return "" if result.returncode == 0 else "completion-rejected"
+    return "" if result.returncode == 0 else COMPLETION_REJECTED + _refusal_word(result.stderr)
 
 
 COMPLETION_BUDGET_S = 600.0
@@ -5873,7 +5909,7 @@ def complete_route_with_budget(
 ) -> str:
     """Retry a completion command until it settles or the budget runs out.
 
-    ``""`` is success. ``"completion-rejected"`` is a genuine typed contract
+    ``""`` is success. ``"completion-rejected[:<typed reason>]"`` is a genuine typed contract
     refusal and gets exactly one immediate retry (recovers the ordinary
     marker-already-published race) before being returned as-is -- this is
     the pre-existing "one bounded retry" both former call sites did.
@@ -5895,7 +5931,7 @@ def complete_route_with_budget(
     reason = run(command)
     if not reason:
         return ""
-    if reason == "completion-rejected":
+    if completion_reason_base(reason) == COMPLETION_REJECTED:
         return run(command)
     if not reason.startswith("completion-transient:"):
         return reason
@@ -5910,7 +5946,7 @@ def complete_route_with_budget(
         reason = run(command, timeout=min(120.0, remaining))
         if not reason:
             return ""
-        if reason == "completion-rejected":
+        if completion_reason_base(reason) == COMPLETION_REJECTED:
             return run(command)
         if not reason.startswith("completion-transient:"):
             return reason

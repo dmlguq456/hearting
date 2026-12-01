@@ -5,7 +5,9 @@
 # Any missing file, tool or failure is silent and exits 0.
 set -u
 
-HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)"
+# This hook has a 5 s limit and runs on every prompt: no dirname/cd subshells.
+HOOK_DIR=${BASH_SOURCE[0]:-$0}
+case $HOOK_DIR in */*) HOOK_DIR=${HOOK_DIR%/*} ;; *) HOOK_DIR=. ;; esac
 AGENT_HOME="${AGENT_HOME:-$("$HOOK_DIR/../utilities/agent-home.sh" 2>/dev/null || true)}"
 
 if [ "${AGENT_SESSION_ROLE:-}" = worker ] \
@@ -19,7 +21,12 @@ if [ "${AGENT_SESSION_ROLE:-}" = worker ] \
 fi
 
 HOOK_DIR="$HOOK_DIR" AGENT_HOME="$AGENT_HOME" python3 -c '
-import json, os, sys, time
+import sys
+# -c puts the working directory (often a network project folder) first on
+# sys.path, so every module lookup would stat it; nothing is imported from it.
+if sys.path and sys.path[0] == "":
+    del sys.path[0]
+import json, os, time
 started = time.monotonic()
 try:
     payload = json.load(sys.stdin)

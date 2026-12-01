@@ -1,7 +1,6 @@
 # Shared Fragment: Cross-Project Profile Preload
 
-> Referenced by units that consume cross-project user profiles. Replaces the
-> near-identical preload paragraph previously restated across ~9 unit files.
+> Referenced by units that consume cross-project user profiles.
 > Each unit names its own aspect list inline; this fragment owns only the
 > shared mechanics.
 

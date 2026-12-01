@@ -13,6 +13,10 @@ import dispatch_pending_delivery as pending_delivery
 KIND = "notice"
 MAX_TEXT = 600
 KEYS = frozenset({"schema_version", "kind", "subject", "text", "required_action", "key"})
+# A compute run's end notice also states how and where the run ended (`compute-hosts`), so its
+# readers judge it by these fields instead of its words. Both are optional: a notice written
+# before them carries neither and is still read from its text (`compute_run_exit`).
+RUN_FIELDS = frozenset({"exit_code", "host"})
 LINEAGE_PREFIX = "session-notice-lineage-v1:"
 # The one existing key shape a finished experiment run writes
 # (``resource_progress.observe_experiment``). Classification and the send-time
@@ -42,12 +46,16 @@ def receipt_digest(receipt: dict) -> str:
 
 
 def validate(receipt: dict) -> dict:
-    if (not isinstance(receipt, dict) or set(receipt) not in (KEYS, KEYS | {"answer_binding"})
+    extra = set(receipt) - KEYS if isinstance(receipt, dict) else {""}
+    if (not isinstance(receipt, dict) or not KEYS <= set(receipt)
+            or not (extra <= {"answer_binding"} or extra <= RUN_FIELDS)
             or receipt.get("kind") != KIND
             or receipt.get("schema_version") != 1
             or any(not isinstance(receipt[key], str) or not receipt[key]
                    for key in ("subject", "text", "required_action", "key"))
-            or len(receipt["text"]) > MAX_TEXT):
+            or len(receipt["text"]) > MAX_TEXT
+            or ("exit_code" in receipt and type(receipt["exit_code"]) is not int)
+            or ("host" in receipt and (not isinstance(receipt["host"], str) or not receipt["host"]))):
         raise ValueError("notice-shape-invalid")
     if "answer_binding" in receipt:
         import human_wait_state as waits
@@ -142,8 +150,12 @@ def pending_lineage(record, harness, storage, jobs=None):
 
 def notify(harness: str, session_id: str, *, key: str, subject: str, text: str,
            required_action: str = "read-notice", route_id: str = "route-free", jobs=None,
-           lineage=None, exact_text=False, answer_binding=None) -> dict | None:
-    """Store one immutable notice and wake the existing normal runner."""
+           lineage=None, exact_text=False, answer_binding=None,
+           exit_code: int | None = None, host: str | None = None) -> dict | None:
+    """Store one immutable notice and wake the existing normal runner.
+
+    A compute run's end passes its `exit_code` and `host`; they ride the receipt as the
+    `RUN_FIELDS` its readers judge it by, the same shape for every harness's carrier."""
     from harness_capabilities import parent_completion
     carrier = parent_completion(harness).get("carrier")
     if not carrier or not session_id or carrier not in pending_delivery.RECIPIENT_KINDS:
@@ -168,6 +180,8 @@ def notify(harness: str, session_id: str, *, key: str, subject: str, text: str,
                "required_action": required_action, "key": key}
     if exact_text:
         receipt["answer_binding"] = dict(answer_binding)
+    receipt.update((name, value) for name, value in (("exit_code", exit_code), ("host", host))
+                   if value is not None)
     receipt = validate(receipt)
     digest = hashlib.sha256(f"{KIND}\0{key}".encode()).hexdigest()
     delivery_id = "delivery-" + digest
@@ -328,7 +342,8 @@ def classify(receipt: dict) -> str:
         run = _run_state({"receipt": receipt})
         return ROUTINE if isinstance(run, dict) and run.get("status") == "succeeded" else ATTENTION
     if key.startswith("compute-run:"):
-        # Only a run's own end phrase says how it ended; one that cannot be read is no normal end.
+        # Only the run's own `exit_code` field (or, in an older notice, its own end phrase) says
+        # how it ended; one that cannot be read is no normal end.
         return ROUTINE if compute_run_exit(receipt) == 0 else ATTENTION
     if EXPERIMENT_CHECKPOINT_KEY.match(key):
         return ROUTINE
@@ -353,15 +368,19 @@ WHOLE_INTEGER = re.compile(r"-?[0-9]+")
 def compute_run_exit(receipt: dict) -> int | None:
     """The exit code a compute run's end notice states for its own run, or ``None``.
 
-    Every token after the run's end phrase is collected. The code is returned only when there
-    is at least one, all are whole integers, and all have the same value; anything else
-    (no phrase, a token that is not an integer such as `None` or `0unknown`, differing values)
+    A notice that carries the `exit_code` field is judged by that field alone, whatever its
+    words say (a field that is not a whole integer is ``None``). An older notice without it is
+    read from its text: every token after the run's end phrase is collected. The code is returned
+    only when there is at least one, all are whole integers, and all have the same value; anything
+    else (no phrase, a token that is not an integer such as `None` or `0unknown`, differing values)
     is ``None``, so a name that repeats the phrase cannot pass for the real end. A signal end
     (`exit -9`) is read as the negative code it is.
     """
     parts = str(receipt.get("key") or "").split(":")
     if len(parts) < 2 or parts[0] != "compute-run" or not parts[1]:
         return None
+    if "exit_code" in receipt:
+        return receipt["exit_code"] if type(receipt["exit_code"]) is int else None
     pattern = re.compile(COMPUTE_RUN_EXIT.format(run_id=re.escape(parts[1])))
     tokens = [match.group("token") for match in pattern.finditer(str(receipt.get("text") or ""))]
     if not tokens or not all(WHOLE_INTEGER.fullmatch(token) for token in tokens):

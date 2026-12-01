@@ -399,14 +399,8 @@ def _scan_cycle_artifacts(artifacts: Path) -> Optional[List[Tuple[str, bool]]]:
     return found
 
 
-def _session_cycle_ids(root: Path, campaign: Mapping[str, Any], route_chain_identity,
-                       begin_cycle: Mapping[str, str]) -> set:
-    """Cycles of the routes this session composed for the campaign, read from its route-chain ledger.
-
-    A ledger line names a route, never a cycle. A cycle record names its begin route, so a line
-    maps to a cycle directly when that route began one, and through its verified lineage when it is
-    a continuation of a route that did. The cycle's own audit copy of rebound routes is not read.
-    """
+def _session_route_ids(root: Path, campaign: Mapping[str, Any], route_chain_identity) -> set:
+    """Routes this session composed for the campaign, read from its route-chain ledger."""
     try:
         harness, session_id = route_chain_identity[:2]
         tools_dir = Path(__file__).resolve().parents[1] / "tools"
@@ -416,20 +410,34 @@ def _session_cycle_ids(root: Path, campaign: Mapping[str, Any], route_chain_iden
         if route_chain.WRITER_SUPPORT.get(harness) != "env":
             return set()
         resolved = Path(root).resolve()
-        composed = {line["route_id"]
-                    for line in route_chain.read_tail(harness, session_id, max_bytes=1024 * 1024)
-                    if line.get("event") in route_chain.COMPOSING_EVENTS
-                    and line.get("campaign_key") == campaign.get("key")
-                    and Path(str(line.get("artifact_root") or "")).resolve() == resolved}
+        return {line["route_id"]
+                for line in route_chain.read_tail(harness, session_id, max_bytes=1024 * 1024)
+                if line.get("event") in route_chain.COMPOSING_EVENTS
+                and line.get("campaign_key") == campaign.get("key")
+                and Path(str(line.get("artifact_root") or "")).resolve() == resolved}
     except Exception:
         return set()
+
+
+def _route_lineage(root: Path, route_id: str) -> List[Dict[str, Any]]:
+    """The verified lineage of a stored route, nearest first: [route, parent, ..., begin route]."""
+    route = load_route(root, route_lineage.canonical_route_path(root, route_id))
+    return route_lineage.verified_route_lineage(route, artifact_root=root)
+
+
+def _session_cycle_ids(composed: set, begin_cycle: Mapping[str, str], lineage) -> set:
+    """Cycles of the routes this session composed (``lineage(route_id)`` is None when unreadable).
+
+    A ledger line names a route, never a cycle. A cycle record names its begin route, so a line
+    maps to a cycle directly when that route began one, and through its verified lineage when it is
+    a continuation of a route that did. The cycle's own audit copy of rebound routes is not read.
+    """
     cycles = set()
     for route_id in composed:
         found = begin_cycle.get(route_id)
         if found is None:
             try:
-                route = load_route(root, route_lineage.canonical_route_path(root, route_id))
-                for ancestor in route_lineage.verified_route_lineage(route, artifact_root=root):
+                for ancestor in lineage(route_id) or ():
                     found = found or begin_cycle.get(ancestor["route_id"])
             except Exception:
                 continue
@@ -438,38 +446,75 @@ def _session_cycle_ids(root: Path, campaign: Mapping[str, Any], route_chain_iden
     return cycles
 
 
+def _newest_session_cycle(cycles: Sequence[Any], unique: Sequence[Any], composed: set,
+                          record, lineage) -> Optional[str]:
+    """The newest of the cycles `_session_cycle_ids` names, reading records newest first.
+
+    The newest cycle begun by a composed route is that route's own cycle, and no newer cycle was
+    begun by a composed route. A newer one could only be reached through a composed route's
+    lineage; when no such lineage names the begin route of a newer cycle, the answer is found.
+    Otherwise, and when the campaign lists a cycle twice, every record is read and mapped whole.
+    """
+    if len(unique) == len(cycles):
+        newer = set()  # begin routes of the cycles newer than the one being read
+        for cycle_id in reversed(cycles):
+            route_id = (record(cycle_id) or {}).get("route_id")
+            if route_id and route_id in composed:
+                if not newer or not any(isinstance(ancestor, Mapping) and ancestor.get("route_id") in newer
+                                        for other in composed - {route_id}
+                                        for ancestor in lineage(other) or ()):
+                    return cycle_id
+                break
+            if route_id:
+                newer.add(route_id)
+    begin_cycle = {}
+    for cycle_id in unique:
+        rec = record(cycle_id)
+        if rec and rec.get("route_id"):
+            begin_cycle[rec["route_id"]] = cycle_id
+    session_cycles = _session_cycle_ids(composed, begin_cycle, lineage)
+    return next((cycle_id for cycle_id in reversed(cycles) if cycle_id in session_cycles), None)
+
+
 def same_flow_source_cycle(root: Path, campaign_id: str, *, capability: str,
-                           route_chain_identity=None, before: Optional[str] = None) -> Optional[str]:
+                           route_chain_identity=None) -> Optional[str]:
     """The most recent cycle of the same flow, or None; never another flow's cycle.
 
     Order: the composing session's own route cycle in this campaign, then the
-    latest cycle whose route capability is ``capability``. ``before`` keeps only
-    cycles that started earlier than that cycle.
+    latest cycle whose route capability is ``capability``. Records are read newest
+    first and only until the answer is known.
     """
     campaign = read_campaign(root, campaign_id)
     cycles = (campaign or {}).get("cycles")
     if (not campaign or campaign.get("degraded") is True or campaign.get("key") == UNASSIGNED_KEY
             or not isinstance(cycles, list) or not cycles):
         return None
-    if before is not None:
-        if before not in cycles:
-            return None
-        cycles = cycles[:cycles.index(before)]
+    unique = list(dict.fromkeys(cycles))
     # Only the campaign's own cycles can answer, so only their records are read (not every
     # record of the root); `read_cycle_record` recovers a removed record as the listing does.
-    records = {}
-    for cycle_id in dict.fromkeys(cycles):
-        row = read_cycle_record(root, cycle_id) if isinstance(cycle_id, str) else None
-        if row is not None and row.get("campaign_id") == campaign_id:
-            records[cycle_id] = row
-    begin_cycle = {rec["route_id"]: cycle_id for cycle_id, rec in records.items() if rec.get("route_id")}
-    session_cycles = (_session_cycle_ids(root, campaign, route_chain_identity, begin_cycle)
-                      if route_chain_identity else set())
+    records: Dict[Any, Optional[Mapping[str, Any]]] = {}
+    lineages: Dict[Any, Optional[List[Dict[str, Any]]]] = {}
+
+    def record(cycle_id):
+        if cycle_id not in records:
+            row = read_cycle_record(root, cycle_id) if isinstance(cycle_id, str) else None
+            records[cycle_id] = row if row is not None and row.get("campaign_id") == campaign_id else None
+        return records[cycle_id]
+
+    def lineage(route_id):
+        if route_id not in lineages:
+            try:
+                lineages[route_id] = _route_lineage(root, route_id)
+            except Exception:
+                lineages[route_id] = None
+        return lineages[route_id]
+
+    composed = _session_route_ids(root, campaign, route_chain_identity) if route_chain_identity else set()
+    session_cycle = _newest_session_cycle(cycles, unique, composed, record, lineage) if composed else None
+    if session_cycle is not None:
+        return session_cycle
     for cycle_id in reversed(cycles):
-        if cycle_id in session_cycles:
-            return cycle_id
-    for cycle_id in reversed(cycles):
-        rec = records.get(cycle_id)
+        rec = record(cycle_id)
         route_capability = rec.get("route_capability") if rec else None
         if not route_capability and rec and rec.get("route_file"):
             try:
@@ -543,29 +588,12 @@ def input_source_finder(root: Path, *, parent_cycle_id: Optional[str] = None,
     return find
 
 
-def _composing_anchor(route_id, root=None):
-    """The depth-0 session whose route-chain ledger says it composed ``route_id``, else None.
+def _parent_output_dir(root: Path, record: Mapping[str, Any], route: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Absolute artifacts/ of the sealed source cycle: the parent, else the route's sealed input_sources.
 
-    A route file is written once, so its mtime bounds the ledgers that can hold the compose line.
+    With neither there is no source and nothing is guessed: a recent cycle of the campaign or of
+    the composing session may be unrelated work, so the variable stays unset.
     """
-    try:
-        created = None
-        try:
-            created = (Path(root) / ".runtime" / "routes" / f"{route_id}.json").stat().st_mtime if root else None
-        except OSError:
-            pass
-        tools_dir = Path(__file__).resolve().parents[1] / "tools"
-        if str(tools_dir) not in sys.path:
-            sys.path.insert(0, str(tools_dir))
-        from fleet import route_chain
-        return route_chain.composing_anchor(route_id, not_before=created)
-    except Exception:
-        return None
-
-
-def _parent_output_dir(root: Path, record: Mapping[str, Any], route: Optional[Mapping[str, Any]],
-                       route_chain_identity=None) -> Optional[str]:
-    """Absolute artifacts/ of the source cycle: parent, else sealed input_sources, else the campaign's previous cycle."""
     try:
         cycle_id = record.get("parent_cycle_id")
         for node in (route or {}).get("nodes") or []:
@@ -574,17 +602,13 @@ def _parent_output_dir(root: Path, record: Mapping[str, Any], route: Optional[Ma
             sources = node.get("input_sources") if isinstance(node, Mapping) else None
             for source in (sources.values() if isinstance(sources, Mapping) else ()):
                 cycle_id = cycle_id or (source.get("cycle_id") if isinstance(source, Mapping) else None)
-        cycle_id = cycle_id or same_flow_source_cycle(
-            root, record["campaign_id"], capability=(route or {}).get("capability") or record.get("route_capability"),
-            route_chain_identity=route_chain_identity, before=record["cycle_id"])
         directory = _cycle_artifacts_dir(root, cycle_id) if cycle_id and cycle_id != record["cycle_id"] else None
         return str(directory) if directory else None
     except Exception:  # SD-163: every lookup failure is "not found"
         return None
 
 
-def _env_for(root: Path, record: Mapping[str, Any], route: Optional[Mapping[str, Any]] = None,
-             route_chain_identity=None) -> Dict[str, str]:
+def _env_for(root: Path, record: Mapping[str, Any], route: Optional[Mapping[str, Any]] = None) -> Dict[str, str]:
     directory = cycle_dir(root, record["campaign_id"], record["cycle_id"], record)
     env = {
         "AGENT_ARTIFACT_ROOT": str(root),
@@ -612,9 +636,7 @@ def _env_for(root: Path, record: Mapping[str, Any], route: Optional[Mapping[str,
     group_id = artifact_workflow_groups.group_for_cycle(root, record["campaign_id"], record["cycle_id"])
     if group_id:
         env["AGENT_ARTIFACT_WORKFLOW_GROUP_ID"] = group_id
-    if route_chain_identity is None and route:
-        route_chain_identity = _composing_anchor(route.get("route_id"), root)
-    parent_output = _parent_output_dir(root, record, route, route_chain_identity)
+    parent_output = _parent_output_dir(root, record, route)
     if parent_output:
         env["AGENT_ARTIFACT_PARENT_OUTPUT_DIR"] = parent_output
     return env

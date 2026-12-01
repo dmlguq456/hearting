@@ -889,6 +889,17 @@ class F100cSenderAndStewardTest(unittest.TestCase):
                                     "since": updated, "updated": updated, "targets": targets}))
         return path
 
+    def test_marker_scan_does_not_open_runner_duty_records(self):
+        target = {"self": {"harness": "unknown", "name": "-", "kind": "explicit", "source": "explicit"}}
+        marker = self._write_marker("claude", "steward-1", target)
+        runner_file = marker.parent.parent / "runner-duties" / "settled-owners.json"
+        runner_file.parent.mkdir()
+        runner_file.write_text("{}")
+        with mock.patch.object(peer_message, "open", create=True, wraps=open) as reads:
+            markers = peer_message.read_steward_markers([marker.parent.parent.parent])
+        self.assertEqual(set(markers), {("claude", "steward-1")})
+        self.assertNotIn(runner_file, [call.args[0] for call in reads.call_args_list])
+
     def test_legacy_markers_are_judged_by_kind_and_handoff_only_ones_are_ignored(self):
         """Markers the old rule left behind carry no `source`: a wait/watch entry (kind=watch)
         and the old `steward on` placeholder (kind=watch, name '-') still count; entries from
