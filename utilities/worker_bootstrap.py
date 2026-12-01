@@ -1530,13 +1530,15 @@ def continuation_followup_for_row(metadata, jobs, *, return_fields=False):
         return {} if return_fields else ""
 
 
-def inline_complete_command(node_id: str, evidence: str | None = None, route_file=None) -> str:
+def inline_complete_command(node_id: str, evidence: str | None = None, route_file=None,
+                            attempt_id: str | None = None) -> str:
     """The exact command that publishes the completion marker of a stage the owner ran itself."""
     script = entrypoint(_REPO_ROOT, "utilities/capability-route.py")
     return (f"python3 {shlex.quote(str(script))} complete"
             + (f" --route {shlex.quote(str(route_file))}" if route_file else "")
             + f" --inline --node {shlex.quote(str(node_id))}"
-            + (f" --evidence {shlex.quote(str(evidence))}" if evidence else "") + ' --reason "<one line>"')
+            + (f" --evidence {shlex.quote(str(evidence))}" if evidence else "")
+            + (f" --attempt-id {shlex.quote(attempt_id)}" if attempt_id else "") + ' --reason "<one line>"')
 
 
 def owner_run_stage(node) -> bool:
@@ -1620,11 +1622,15 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
             "replace only `<approved command>` with the approved payload command")
 
 
-def human_run_step(route, route_file, node, jobs=None) -> str:
+def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
     """One line for a step the owner runs itself (a resource start, a stage it closes): its exact command when this
     route's own context fixes every argument, else what is missing; "" for any other node and a GPU-free host node.
     A ship deploy with a parent deploy request beside `jobs` (the registry the caller resolved, else the one
-    `complete` defaults to) points at that request's handback, which prints its completion."""
+    `complete` defaults to) points at that request's handback, which prints its completion.
+    A stage completion read by whoever renders it, not only the owner (`owner=False`), in a session with no attempt
+    of its own (the parent) adds the `--attempt-id` that `complete --inline` needs there. It adds no `--jobs`:
+    `complete --inline` writes its marker where its environment points whatever `--jobs` says, but checks a deploy
+    request beside `--jobs`."""
     try:
         from gpu_execution_sandbox import host_payload_nodes
         node_id, resource = node["id"], node.get("kind") == "resource-runner"
@@ -1644,8 +1650,10 @@ def human_run_step(route, route_file, node, jobs=None) -> str:
         if not output_dir:
             return f"{node_id} has no completion command yet: its evidence needs this route's bound cycle"
         evidence = node_first_evidence(route, node_id, output_dir)
-        return (f"complete {node_id} yourself: `{inline_complete_command(node_id, evidence, route_file)}` (after "
-                "you have done this stage's work" + (f" and written {evidence})" if evidence else ")"))
+        attempt = (None if owner or os.environ.get("AGENT_DISPATCH_ATTEMPT_ID")
+                   else f"{route['route_id']}-{node_id}-inline")  # the owner's id form, on the route
+        return (f"complete {node_id} yourself: `{inline_complete_command(node_id, evidence, route_file, attempt)}` "
+                "(after you have done this stage's work" + (f" and written {evidence})" if evidence else ")"))
     except Exception:  # text only: an unreadable fact leaves the caller's own wording
         return ""
 
@@ -1758,7 +1766,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         tags += "" if _dispatchable_stage(node) else " [you run it yourself]"
         outs = ", ".join(str(o) for o in node.get("outputs") or ()) or "-"
         lines.append(f"{number}. {node['id']}{tags} → {outs}")
-        step = human_run_step(route, route_file, node, getattr(args, "jobs_path", None))
+        step = human_run_step(route, route_file, node, getattr(args, "jobs_path", None), owner=True)
         if step:
             lines.append(f"   {step}")
         if _owner_spec_transaction(node) and route.get("artifact_root") and worktree:
