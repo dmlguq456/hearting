@@ -1,0 +1,94 @@
+# One-off measurement, never merged: each long suite alone on its own runner,
+# with per-test timings, to compare with its time beside three others in a shard.
+name: Measure long suites
+
+on:
+  push:
+    branches:
+      - "ci-measure-**"
+
+permissions:
+  contents: read
+
+jobs:
+  alone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        suite:
+          - utilities/inline_finish.test.py
+          - utilities/session_shell_answer_followup_1126.test.py
+          - utilities/artifact_campaign_scale.test.py
+          - utilities/framed_start.test.py
+          - utilities/recovery_lineage.test.py
+          - utilities/peer_steward.test.py
+          - utilities/capability_route.test.py
+          - utilities/opencode_v2_plugin.test.py
+          - tools/install/runtime_activation.test.py
+          - utilities/peer_obligations.test.py
+          - tools/memory/tests/test_session_tidy.py
+          - utilities/stage_dispatch_fallback.test.py
+          - utilities/execution_access_owner_replacement_start.test.py
+          - utilities/session_shell_route_popup_first_1118.test.py
+          - utilities/incremental_equivalence.test.py
+          - tools/install/release-lifecycle.test.sh
+          - utilities/session_shell_answer_multiline_1126.test.py
+          - utilities/route_parent_close.test.py
+          - hooks/portable-guards.test.sh
+          - utilities/session_shell_table_popup_pty.test.py
+          - utilities/dispatch_adapters_v11.test.py
+          - utilities/dispatch_session_sweep.test.py
+          - tools/memory/tests/test_tidy_runner.py
+          - utilities/dispatch_completion_marker.test.py
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install full-suite tracing fixtures
+        run: bash tools/release/install-ci-fixtures.sh ripgrep strace
+
+      - name: Run the suite alone
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          grep -m1 '^model name' /proc/cpuinfo | tee "$out/cpu.txt"
+          nproc | tee -a "$out/cpu.txt"
+          began=$(date +%s.%N)
+          status=0
+          case "$SUITE" in
+            *.sh)
+              python3 tools/run-tests.py --direct-run env "PS4=+	\${EPOCHREALTIME}	" \
+                bash -x "$SUITE" > "$out/stdout.txt" 2> "$out/stderr.txt" || status=$?
+              ;;
+            *)
+              python3 tools/run-tests.py --direct-run python3 .github/measure/suite_timing.py "$SUITE" \
+                > "$out/stdout.txt" 2> "$out/stderr.txt" || status=$?
+              ;;
+          esac
+          ended=$(date +%s.%N)
+          printf 'suite=%s\nstatus=%s\nwall_s=%s\n' "$SUITE" "$status" \
+            "$(awk -v a="$began" -v b="$ended" 'BEGIN{printf "%.1f", b-a}')" | tee "$out/summary.txt"
+          grep -a '^TIMING' "$out/stderr.txt" | sort -t "$(printf '\t')" -k2,2nr | head -40 || true
+          tail -5 "$out/stderr.txt" | cut -c1-300 || true
+
+      - name: Name the artifact
+        id: name
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: echo "name=$(printf '%s' "$SUITE" | tr '/' '_')" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the timings
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alone-${{ steps.name.outputs.name }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore
