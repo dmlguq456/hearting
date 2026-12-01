@@ -124,11 +124,13 @@ from codex_dispatch_terminal import (  # noqa: E402
     REVIEW_BLOCKING_NOTE,
     review_blocking_handoff,
     inspect_terminal_attempt,
+    inspect_terminal_log,
     terminal_envelope_observed,
+    _escape_and_bound,
 )
 from dispatch_degradation import record_degradation  # noqa: E402
 from dispatch_attempt_policy import (  # noqa: E402
-    SAME_PROVIDER_REFUSAL, content_refusal, provider_failure_kind,
+    SAME_PROVIDER_REFUSAL, content_refusal, provider_failure_kind, readable_result,
 )
 from dispatch_supervisor_terminal import (  # noqa: E402
     classify_supervisor_log, missing_result_terminal,
@@ -1325,6 +1327,20 @@ def _child_note(jobs: str, child, key: str = "note") -> str | None:
         return None
 
 
+def _child_blocker_line(jobs: str, child) -> str:
+    """`Blocker reported by <attempt>: <why>`, the blocker line of a BLOCKED child's own final handoff, read
+    from its log as the next round's worker reads it and escaped/bounded like a PASS note; "" when none or unreadable."""
+    try:
+        meta = exact_attempt_row(Path(jobs), child["attempt_id"]).metadata
+        view = (inspect_terminal_log(meta.get("log_file")) or {}) if readable_result(meta) == "BLOCKED" else {}
+        blocker = str(view.get("blocker") or "").strip()
+        if view.get("verdict") != "BLOCKED" or blocker in {"", "-", "none"}:
+            return ""
+        return f"Blocker reported by {child['attempt_id']}: {_escape_and_bound(blocker)[0]}"
+    except Exception:  # advisory text only: an unreadable row or log keeps the notice as it was
+        return ""
+
+
 def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
     """`Next ready:` lines for an owner's depth-2 stage/review row that just finished; [] when unsure.
 
@@ -1484,6 +1500,8 @@ def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failu
             if kind := provider_failure_kind(_child_note(jobs, child, "provider_failure_kind")):
                 lines.append(f"Provider failure for {child['attempt_id']} was {kind}.")
                 refused = refused or content_refusal(kind)
+            elif blocker := _child_blocker_line(jobs, child):
+                lines.append(blocker)
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)
     lines.append(_completion_work_followup(receipt, jobs=jobs))
