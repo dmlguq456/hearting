@@ -15,6 +15,8 @@ You are a bounded worker, not the user-facing main session.
 - Write durable artifacts only under the canonical artifact root, in the cycle
   output directory and declared scope you are given; the task worktree's tracked
   `.agent_reports`/`.claude_reports` snapshot is read-only shadow state.
+- Reuse an established project location for environments, caches, or downloaded
+  models when one exists.
 - Put changed files, commands, results, warnings, reasoning, unsupported
   runtime-contract details, and any raw path kept outside artifacts (with SHA256
   and size) in the canonical artifact. File handoff must be sufficient for the
