@@ -48,7 +48,8 @@ SETS = {
 ROWS = {
     36: {"1": ["│  ◆ 2m preference Review one cha… │", "│  ◇ 8m decision Keep limits in t… │", "│  ◆ 14m reference See the quota … │"],
          "2": ["│  ◆ 2m feedback Lead with the te… │", "│  ◇ 8m convention Use UTC in rep… │", "│  ◆ 14m correction Keep the orig… │"],
-         "3": ["│  ◆ 2m fact The fixture has four… │", "│  ◇ 8m project Demo API migratio… │", "│  ◆ 14m Open the sample chart.    │"],
+         # 12-01: where one row must lose its kind word (`artifact-po…` leaves under 14 cells) every row loses it, so no row stands apart.
+         "3": ["│  ◆ 2m The fixture has four GPUs. │", "│  ◇ 8m Demo API migration.        │", "│  ◆ 14m Open the sample chart.    │"],
          "4": ["│  ◆ 2m preference Use short char… │", "│  ◇ 8m preference Prefer a short… │", "│  ◆ 14m lesson Pin the demo cloc… │"]},
     44: {"1": ["│  ◆ 2m preference Review one change per … │", "│  ◇ 8m decision Keep limits in the gatew… │", "│  ◆ 14m reference See the quota notes.    │"],
          "2": ["│  ◆ 2m feedback Lead with the test resul… │", "│  ◇ 8m convention Use UTC in reports.     │", "│  ◆ 14m correction Keep the original tit… │"],
@@ -77,9 +78,10 @@ const styles=job.mono?{dim:{},loc_repo:{},zone_request:{},zone_dispatch:{}}:{dim
 const out={};
 for(const [name,set] of Object.entries(job.sets)){
   const items=set.map(([kind,tier,scope,age,text,group])=>({kind,tier,scope,age,text,body:text+' Check the example.',...(job.groups?{group}:{})}));
-  const model={styles,colors:256,no_color:job.mono===true,memory_items:items};
+  const model={styles,colors:256,no_color:job.mono===true,memory_items:items,...(job.messages?{messages:Array.from({length:job.messages},(_,i)=>({way:'←',who:'[7'+i+']',harness:'claude',when:'09:3'+i,kind:'reply',text:'note '+i,body:'note '+i,delivery:null}))}:{}),
+    ...(job.backlog?{backlog_doc:{word:'BACKLOG',has_doc:true,total:3,counts:{topics:3},items:['a','b','c'].map((t,i)=>({key:'i:'+i,text:'item '+t,kind:'task',state:'ready'}))}}:{})};
   for(const width of job.widths){
-    const r=view.render({width,height:40,side:true,tab:'records',model,state:'idle',harness:'claude',frame:0,since:0,brief:()=>null,sent:()=>[],cellWidth:cells,configuration:{}});
+    const r=view.render({width,height:job.height||40,side:true,tab:'records',model,state:'idle',harness:'claude',frame:0,since:0,brief:()=>null,sent:()=>[],cellWidth:cells,configuration:{}});
     const lines=r.rows.map(row=>row.map(p=>p.text).join(''));
     const at=lines.findIndex(s=>/^│ MEM +› │$/.test(s));
     const rows=at<0?[]:r.rows.slice(at+1,at+4);
@@ -100,8 +102,8 @@ process.stdout.write(JSON.stringify(out));
 KEY = {"work": 43, "guide": 99}
 
 
-def render(sets, widths=(36, 44, 60), *, mono=False, groups=True):
-    job = {"sets": sets, "widths": list(widths), "mono": mono, "groups": groups}
+def render(sets, widths=(36, 44, 60), *, mono=False, groups=True, height=None, messages=0, backlog=False):
+    job = {"sets": sets, "widths": list(widths), "mono": mono, "groups": groups, "height": height, "messages": messages, "backlog": backlog}
     done = subprocess.run(["node", "-e", NODE, str(SHELL)], input=json.dumps(job), capture_output=True, text=True, timeout=120)
     if done.returncode:
         raise AssertionError(done.stdout + done.stderr)
@@ -149,6 +151,30 @@ class MemKindColorTest(unittest.TestCase):
                     self.assertEqual(colored, [(kind, KEY[group])] if group else [], (width, name, head))
                     # (scope `project` and kind `project`: the scope stays dim.)
                     self.assertTrue(all(p["dim"] for p in head if p["fg"] is None), head)
+
+    def test_a_long_age_takes_the_kind_word_from_every_row_not_from_its_row_alone(self):
+        # 12-01: at 36 a `2h 0m` row leaves its headline under 14 cells with `preference`; the word goes from all rows (no row with a color cue
+        # stands beside one without), and where every row keeps 14 cells the words and their colors are as they were.
+        mixed = [("preference", "durable", "global", "5m", "Pure YAML configs with anchors.", "guide"),
+                 ("preference", "working", "project", "2h 0m", "Keep limits in the gateway.", "work"),
+                 ("decision", "durable", "global", "5m", "Never send mail directly.", "guide")]
+        drawn = render({"m": mixed, "s": [mixed[0], mixed[2], mixed[0]]}, widths=(36,))
+        self.assertEqual([text(row) for row in drawn["m:36"]["rows"]],
+                         ["│  ◆ 5m Pure YAML configs with an… │", "│  ◇ 2h 0m Keep limits in the gat… │", "│  ◆ 5m Never send mail directly.  │"])
+        self.assertFalse(any(p["fg"] in (43, 99) for row in drawn["m:36"]["rows"] for p in row))
+        self.assertEqual([text(row) for row in drawn["s:36"]["rows"]],
+                         ["│  ◆ 5m preference Pure YAML conf… │", "│  ◆ 5m decision Never send mail … │", "│  ◆ 5m preference Pure YAML conf… │"])
+        self.assertEqual([p["fg"] for row in drawn["s:36"]["rows"] for p in row if p["fg"] in (43, 99)], [99, 99, 99])
+
+    def test_only_the_rows_shown_decide_whether_the_kind_word_stays(self):
+        # 12-01: on a short panel the `2h 0m` record is folded away; the `5m` rows that stand keep their kind word and its color.
+        # (12-01, the tabs: MEM stands in the records tab, where MESSAGES does not; there the BACKLOG part shares the middle and MEM folds first.)
+        recs = [("preference", "durable", "global", "5m", "Pure YAML configs with anchors.", "guide"),
+                ("decision", "durable", "global", "5m", "Never send mail directly.", "guide"),
+                ("preference", "working", "project", "2h 0m", "Keep limits in the gateway.", "work")]
+        for height in (11, 12):
+            shown = [r for r in render({"s": recs}, widths=(36,), height=height, backlog=True)["s:36"]["rows"] if text(r).startswith("│  ◆")]
+            self.assertTrue(shown and all(" preference " in text(r) or " decision " in text(r) for r in shown), (height, [text(r) for r in shown]))
 
     def test_a_colorless_terminal_and_an_older_backend_draw_the_same_cells_as_before(self):
         plain = render(SETS, mono=True)

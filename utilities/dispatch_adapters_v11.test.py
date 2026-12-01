@@ -870,6 +870,26 @@ class AdapterV11Test(unittest.TestCase):
     self.assertEqual(sorted(key for key in child if key.startswith("HEARTING_SHELL_")),[])
     self.assertEqual({key:caller.get(key) for key in window},window)
 
+ def test_registered_children_never_inherit_the_callers_window_connection(self):
+  # A Claude window's own messaging socket, token and connection port stay with that
+  # window, as its session shell does: no worker of any harness carries them. The
+  # caller's session id and process id are not connection values and are left alone.
+  # Made-up values.
+  connection={"CLAUDE_CODE_MESSAGING_SOCKET":"/nonexistent/fixture-window/messaging.sock",
+              "CLAUDE_CODE_MESSAGING_TOKEN":"f"*64,
+              "CLAUDE_CODE_SSE_PORT":"1"}
+  for harness in ADAPTERS:
+   with self.subTest(harness=harness), tempfile.TemporaryDirectory() as td:
+    child,caller,_home=self.start_stage_recording_child_env(
+     harness,td,{**connection,"CLAUDE_PID":"1","CLAUDE_CODE_SESSION_ID":"fixture-session",
+                 "FIXTURE_CARRIED":"1"})
+    self.assertEqual(child.get("FIXTURE_CARRIED"),"1")
+    self.assertEqual(child.get("CLAUDE_PID"),"1")
+    self.assertEqual(child.get("CLAUDE_CODE_SESSION_ID"),"fixture-session")
+    self.assertEqual(sorted(key for key in child
+                            if key.startswith(("CLAUDE_CODE_MESSAGING_","CLAUDE_CODE_SSE_"))),[])
+    self.assertEqual({key:caller.get(key) for key in connection},connection)
+
  def test_launch_home_row_field_is_the_resolved_release_never_the_current_symlink(self):
   # SD-115 axis 4 (a): a wrapper launched under a mutable pointer (the real
   # shape is `<share>/hearting/current`, mirrored here as a plain symlink to

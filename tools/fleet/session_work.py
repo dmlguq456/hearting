@@ -50,15 +50,32 @@ def route_ids(row):
     return {found for text in texts for found in _ROUTE_ID.findall(text)}
 
 
-def delegated(rows, running_routes):
+_REQUEST_ID = re.compile(r"(?<![A-Za-z0-9])rq-[0-9a-f]{6}(?![A-Za-z0-9])")
+
+
+def request_ids(row):
+    """The peer request ids a record names in its headline, links, artifact refs or entities."""
+    row = row if isinstance(row, dict) else {}
+    texts = [str(row.get("headline") or ""), *map(str, row.get("links") or ()),
+             *map(str, row.get("artifact_refs") or ()), *map(str, row.get("entities") or ())]
+    return {found for text in texts for found in _REQUEST_ID.findall(text)}
+
+
+def delegated(rows, running_routes, open_requests=None):
     """Rows whose work sits wholly with routes that run now (a hand-off, not this session's
     remaining work): ``running_routes(ids)`` names which of the ids are this session's running
     routes. A record naming a route that is not running (a finished route's unreceived result,
-    another session's route), or no route at all, stays open work."""
+    another session's route), or no route at all, stays open work. A record naming a peer
+    request this session sent that is still open (``open_requests(ids)``) is handed off too:
+    the recipient works it, whatever routes it runs, and its final report comes back."""
     named = {id(row): route_ids(row) for row in rows}
     candidates = set().union(*named.values()) if named else set()
     live = set(running_routes(candidates)) if candidates else set()
-    return [row for row in rows if named[id(row)] and named[id(row)] <= live]
+    asked = {id(row): request_ids(row) for row in rows} if open_requests else {}
+    wanted = set().union(*asked.values()) if asked else set()
+    sent = set(open_requests(wanted)) if wanted else set()
+    return [row for row in rows if (named[id(row)] and named[id(row)] <= live)
+            or asked.get(id(row), set()) & sent]
 
 
 def recent_memory(cwd, limit=2):

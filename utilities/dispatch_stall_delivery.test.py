@@ -487,5 +487,90 @@ class StallDeliveryLoopTest(unittest.TestCase):
         self.assertEqual(store.get(duty["id"])["state"], "complete")
 
 
+class StartGapNoticeTest(unittest.TestCase):
+    """Backlog 11-17/11-29: routes started together got "no exact runtime/command process is
+    present" before their first turn. The observer saw a registered owner row whose launcher
+    had not recorded a process yet. Only a recorded launch makes an absent process a stall."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="stall-start-gap-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.jobs = self.root / "jobs.log"
+        self.attempt = "att-start-gap-owner"
+        self.parent = "start-gap-parent"
+        self.env = {"XDG_STATE_HOME": str(self.root / "xdg-state"),
+                    "AGENT_PEER_LEDGER_ROOT": str(self.root / "peer-state")}
+
+    def _owner_row(self, **launch):
+        metadata = {
+            "attempt_schema_version": "2", "dispatch_depth": "1",
+            "transport": "headless", "execution_surface": "registered-headless",
+            "registered_worker": "1", "fallback_hop": "same-harness-headless",
+            "worker_type": "owner", "harness": "claude",
+            "route_id": "rt-start-gap", "route_hash": "sha256:" + "c" * 64,
+            "route_node": "one-shot", "attempt_id": self.attempt,
+            "parent_sid": self.parent, "parent_harness": "claude",
+            "parent_completion_delivery": parent_completion("claude")["carrier"],
+            "managed_sealed_batch_id": "", **launch,
+        }
+        self.jobs.write_text("2026-11-29T16:11:00Z\topen\t/repo\t" + str(self.root)
+            + "\tone-shot\t" + ",".join(f"{key}={value}" for key, value in metadata.items()) + "\n",
+            encoding="utf-8")
+        return metadata
+
+    def _observer_pass(self):
+        census = dispatch_contract.AttemptExecutionObservation("absent", "attempt-tag-census-empty")
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(dispatch_contract, "attempt_execution_observation", return_value=census), \
+             mock.patch.object(supervision, "_attempt_human_wait", return_value=False), \
+             mock.patch("peer_obligations.ensure_normal_runner"):
+            records = supervision.update_open_attempt_stall_observations(self.jobs)
+            observation = supervision.update_attempt_stall_observation(
+                self.jobs, self.attempt, persist=False)
+            signature = supervision.stall_observer_signature(self.jobs)
+            bodies = [supervision.render_text(record["receipt"]) for record in records]
+        return records, observation, signature, bodies
+
+    def test_a_registered_owner_before_its_launch_gets_no_stall_notice(self):
+        for launch in ({"launch_claimed": "0"}, {"launch_claimed": "1"}):
+            with self.subTest(**launch):
+                self._owner_row(**launch)
+                records, observation, signature, _bodies = self._observer_pass()
+                self.assertEqual(records, [])
+                self.assertEqual(observation["state"], "observing")
+                self.assertNotEqual(observation["reason"], "execution-absent")
+                self.assertEqual(signature, ())
+                self.assertEqual(peer_obligations.ObligationStore(self.jobs.parent).list(
+                    states={"pending"}, kinds={"registered-batch"}), [])
+
+    def test_a_launched_owner_whose_process_is_gone_still_gets_the_notice(self):
+        self._owner_row(launch_claimed="1", launch_started="1", pid="4242", pid_start="777",
+                        pid_ns=dispatch_contract.process_namespace_identity() or "pid:[1]")
+        records, observation, _signature, bodies = self._observer_pass()
+        self.assertEqual((observation["state"], observation["reason"]), ("stalled", "execution-absent"))
+        self.assertEqual(len(records), 1)
+        self.assertIn("no exact runtime/command process", bodies[0])
+
+    def test_a_registered_owner_that_never_launches_is_still_noticed_after_the_windows(self):
+        metadata = self._owner_row(launch_claimed="1")
+        census = dispatch_contract.AttemptExecutionObservation("absent", "attempt-tag-census-empty")
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(dispatch_contract, "attempt_execution_observation", return_value=census), \
+             mock.patch.object(supervision, "_attempt_human_wait", return_value=False), \
+             mock.patch("peer_obligations.ensure_normal_runner"):
+            first = supervision.update_attempt_stall_observation(
+                self.jobs, self.attempt, now=100.0, row=("open", metadata))
+            later = supervision.update_attempt_stall_observation(
+                self.jobs, self.attempt, now=100.0 + 2 * 300.0 + 1, row=("open", metadata))
+            with mock.patch.object(supervision.time, "time", return_value=100.0 + 2 * 300.0 + 2):
+                records = supervision.materialize(self.jobs, {self.attempt}, reason="attempt-stalled")
+                body = supervision.render_text(records[0]["receipt"]) if records else ""
+        self.assertEqual(first["state"], "observing")
+        self.assertEqual(later["state"], "unknown")
+        self.assertEqual(len(records), 1)
+        self.assertIn("execution or progress is unverified", body)
+
+
 if __name__ == "__main__":
     unittest.main()

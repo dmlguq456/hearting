@@ -6,7 +6,9 @@ level below a fixed seal path (the cycle's `experiments`, or where `config-seal`
 outputs beside it change nothing), and the registry holds no run of that
 route node (the runner's route file and node match); a sealed config that may exist is named in the order the runner
 accepts. A GPU-free host payload node keeps main's wording. An owner-run stage's completion runs as printed in the
-owner's environment; the parent session still passes `--attempt-id` and a route file, as before.
+owner's environment; the parent session still passes `--attempt-id` and a route file, as before. A ship `deploy`
+points at its parent deploy handback when a request is beside the registry its caller resolved (an explicit one or
+the inherited one), else at its owner completion.
 
 Fabricated staged routes of the real recipes, no model: a measurement route (`smoke` then a `resource-runner`
 node), lab eval graphs, a ship route whose owner-run setup stage is followed by dispatched reviews, and the parent
@@ -549,9 +551,8 @@ class HumanRunStepCommandTest(unittest.TestCase):
         command = self.command_in(line)
         self.assertEqual(command, W.inline_complete_command("release-setup", None, path))
         self.assertEqual(shlex.split(command)[2:6], ["complete", "--route", str(path), "--inline"])
-        # Deploy keeps its own path (parent deploy handback, deploy record): no line is printed for it.
-        self.assertIsNone(self.step_line(text, "deploy"))
-        self.assertEqual(W.human_run_step(route, path, self.node(route, "deploy")), "")
+        # Deploy with no parent deploy request: the owner completes it with the cycle's deploy record.
+        self.assertEqual(self.step_line(text, "deploy"), self.owner_deploy_line(route, path))
         with self.assertRaises(ValueError) as refused:
             F.load_node(path, "release-setup", "start")
         self.assertEqual(str(refused.exception), f"route node release-setup is not a dispatched stage; {line}")
@@ -565,6 +566,106 @@ class HumanRunStepCommandTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(json.loads(done.stdout.splitlines()[1])["status"], "unregistered-complete")
         GATES.completion_marker_gate(str(path), "security-review", "dry-run", ROOT, self.jobs)
+
+    def owner_deploy_line(self, route, path):
+        """`deploy` with no parent deploy request: its owner completion with the cycle's deploy record."""
+        record = self.cycle_output(route) / "deploy-record.json"
+        return (f"complete deploy yourself: `{W.inline_complete_command('deploy', str(record), path)}` "
+                f"(after you have done this stage's work and written {record})")
+
+    def deploy_request(self, route, jobs):
+        """Where `ship-parent-deploy prepare` keeps this route's request (beside the registry it used), and the line."""
+        request = Path(jobs).resolve().parent / "ship-parent-deploy" / f"{route['route_id']}.json"
+        return request, f"complete deploy with the command its parent deploy handback prints (beside {request})"
+
+    def test_deploy_reads_the_parent_deploy_request_beside_the_registry_its_caller_resolved(self):
+        route, path = self.compose("autopilot-ship", "default", key="deploy-registry")
+        node, owner = self.node(route, "deploy"), self.owner_deploy_line(route, path)
+        explicit, inherited = self.jobs, self.base / "inherited" / "jobs.log"
+        inherited.parent.mkdir()
+        inherited.write_text("")
+        ledger = WS.WorkflowLedger(route["route_id"], route["route_hash"], jobs=str(explicit))
+        for node_id in node["depends_on"]:
+            ledger.record(node_id, "RUNNING")
+            ledger.record(node_id, "STAGE_SUCCEEDED")
+
+        def environment(jobs):
+            """This test's environment with `AGENT_DISPATCH_JOBS` naming `jobs`, or unset for None."""
+            env = {k: v for k, v in self.env.items() if k != "AGENT_DISPATCH_JOBS"}
+            return {**env, "AGENT_DISPATCH_JOBS": str(jobs)} if jobs else env
+
+        def next_steps(env, *argv):
+            result = subprocess.run([sys.executable, str(ROOT / "utilities/workflow-supervisor.py"), "status", "--route",
+                                     str(path), *argv], text=True, capture_output=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout if "--json" not in argv else json.loads(result.stdout)["next_steps"]
+
+        def place(jobs):
+            """A parent deploy request beside `jobs` only; its handback line."""
+            for registry in (explicit, inherited):
+                self.deploy_request(route, registry)[0].unlink(missing_ok=True)
+            request, line = self.deploy_request(route, jobs)
+            request.parent.mkdir(exist_ok=True)
+            request.write_text("{}\n")
+            return line
+        # Only an explicit registry, none inherited: every surface that prints the step looks beside it.
+        handback = place(explicit)
+        with mock.patch.dict(os.environ, environment(None), clear=True):
+            self.assertEqual(W.human_run_step(route, path, node, explicit), handback)
+            args = SimpleNamespace(worker_type="owner", route_file=str(path), route_node=None, jobs_path=str(explicit))
+            self.assertEqual(self.step_line(W.owner_route_steps_prompt(args, {"AGENT_ARTIFACT_OUTPUT_DIR": self.output}),
+                                            "deploy"), handback)
+            self.assertEqual(self.next_ready(route, path, "release-review", "deploy"), [f"Next ready: {handback}"])
+            with self.assertRaises(GATES.DispatchContractError) as missing:
+                GATES.completion_marker_gate(str(path), "post-deploy-verify", "dry-run", ROOT, explicit)
+            self.assertIn(f"deploy is run by the route owner itself: {handback}; then retry this launch",
+                          missing.exception.next_action)
+            with self.assertRaises(ValueError) as refused:
+                F.load_node(path, "deploy", "start", explicit)
+            self.assertEqual(str(refused.exception), f"route node deploy is not a dispatched stage; {handback}")
+        self.assertIn(f"\nnext step  {handback}\n", next_steps(environment(None), "--jobs", str(explicit)))
+        # Only the inherited one: the same request and the same line.
+        with mock.patch.dict(os.environ, environment(explicit), clear=True):
+            self.assertEqual(W.human_run_step(route, path, node), handback)
+        self.assertEqual(next_steps(environment(explicit), "--json"), {"deploy": handback})
+        # An explicit registry that differs from the inherited one is the one read, whichever of the two holds a request.
+        with mock.patch.dict(os.environ, environment(inherited), clear=True):
+            self.assertEqual(W.human_run_step(route, path, node, explicit), handback)
+            beside_inherited = place(inherited)
+            self.assertEqual(W.human_run_step(route, path, node, explicit), owner)
+            self.assertEqual(W.human_run_step(route, path, node), beside_inherited)
+        self.assertEqual(next_steps(environment(inherited), "--jobs", str(explicit), "--json"), {"deploy": owner})
+        place(explicit)
+        self.assertEqual(next_steps(environment(inherited), "--jobs", str(explicit), "--json"), {"deploy": handback})
+
+    def test_the_printed_deploy_completion_runs_as_printed_once_no_parent_deploy_request_holds_it(self):
+        route, path = self.compose("autopilot-ship", "default", key="deploy-run")
+        node, record = self.node(route, "deploy"), self.cycle_output(route) / "deploy-record.json"
+        record.write_text('{"deployed": "fixture"}\n')
+        owner_env, completion = self.owner_env(route, path), W.inline_complete_command("deploy", str(record), path)
+        # A request beside the owner's registry whose parent deploy is still running: the line is its handback, and the
+        # owner completion is refused until the handback's successful result exists.
+        request, handback = self.deploy_request(route, self.jobs)
+        value = {"schema": "ship-parent-deploy/v1", "jobs": str(self.jobs.resolve()), "route_id": route["route_id"],
+                 "route_hash": route["route_hash"], "route_file": str(path.resolve()), "node_id": "deploy",
+                 "deploy_record": str(record.resolve())}
+        value["request_digest"] = hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        request.parent.mkdir()
+        request.write_text(json.dumps(value))
+        request.with_name(f"{route['route_id']}.result.json").write_text(
+            json.dumps({"state": "running", "request_digest": value["request_digest"]}))
+        self.assertEqual(W.human_run_step(route, path, node, self.jobs), handback)
+        held = self.run_printed(completion, owner_env, **{"<one line>": "deployed"})
+        self.assertNotEqual(held.returncode, 0, held.stdout)
+        self.assertIn("parent-deploy-successful-result-required", held.stdout + held.stderr)
+        # With no request the line is the owner completion: it runs as printed and releases post-deploy-verify.
+        shutil.rmtree(request.parent)
+        line = W.human_run_step(route, path, node, self.jobs)
+        self.assertEqual(line, self.owner_deploy_line(route, path))
+        done = self.run_printed(self.command_in(line), owner_env, **{"<one line>": "deployed"})
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(json.loads(done.stdout.splitlines()[1])["status"], "unregistered-complete")
+        GATES.completion_marker_gate(str(path), "post-deploy-verify", "dry-run", ROOT, self.jobs)
 
     def test_the_receipt_after_a_dispatched_stage_names_the_owner_stage_completion(self):
         route, path = self.compose("autopilot-lab", "eval")

@@ -1303,7 +1303,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const room=avail-(3+widths[level]);
         if(room>=Math.min(longest,10))return {level,width:widths[level],title:Math.min(longest,room),kinds,top:level===order[0]};
       }
-      return {level:''};
+      // No stage form fits: `folded` shares the title and the stage text by these two widths, made once for the box (each row measured every route again).
+      return {level:'',longest,stage:C.width(third)};
     };
     // The bottom rows' columns are one set for the box. The doer column is as wide as the routes' harness, model and effort (a
     // unit's name counted only where every route of the box is a unit route). Where a unit route is drawn among other routes its
@@ -1359,7 +1360,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         // The time of a called row is cut to the width the routes' times leave.
         const stamp=r.elapsed?calledRow&&measure(r.elapsed)>C.elapsed?fit([text(r.elapsed)],C.elapsed):[text(r.elapsed)]:[];
         // The title column is as wide as the routes' make it; a called row's two cells in are never wider than it (the bars stay).
-        const avail=inner-(2+3+ow+3+gw+3+1+C.elapsed),titleWidth=plan.level?plan.title:Math.min(C.width(titleCols),Math.max(6,avail-C.width(third),Math.floor(avail/2)));
+        const avail=inner-(2+3+ow+3+gw+3+1+C.elapsed),titleWidth=plan.level?plan.title:Math.min(plan.longest,Math.max(6,avail-plan.stage,Math.floor(avail/2)));
         const shift=calledRow?Math.min(ind,titleWidth):ind,row=calledRow?[text(' '.repeat(shift)),routeGlyph(r,p.harness),text(' ')]:lead;
         if(plan.level){
           const at=C.set.indexOf(r),kind=at>=0?plan.kinds[at]:kindCell(r),cell=kind?kind[plan.level]:[],name=fit(titleOf(r),plan.title-shift);
@@ -1889,12 +1890,25 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // first routes in their own order, and a taller window took a head row's place).
     const rank={working:0,blocked:1,idle:2,dead:3,done:4,stale:4};
     // Rank routes within their zone when scrolling. Requests already have their own order.
-    const routeOrder=()=>routeLimit<routeRows.length?[...routeRows].sort((a,b)=>
-      zoneIndex(a)-zoneIndex(b)||(a.zone==='request'?0:(rank[a.kind]??2)-(rank[b.kind]??2))):routeRows;
+    // (The routes stay the same while the panel lays out, so they are ranked once.)
+    let ranked=null;
+    const routeOrder=()=>routeLimit<routeRows.length?(ranked||=[...routeRows].sort((a,b)=>
+      zoneIndex(a)-zoneIndex(b)||(a.zone==='request'?0:(rank[a.kind]??2)-(rank[b.kind]??2)))):routeRows;
     // (A window's rows count the named rule of each zone it shows a row of: `routeRule` below.)
-    const routeWindows=()=>{const list=routeOrder(),n=Math.max(1,list.length-routeLimit+1);
-      return Math.max(...Array.from({length:n},(_,at)=>{const view=list.slice(at,at+routeLimit);
-        return view.reduce((a,x)=>a+routeSize(x),0)+(routeRule()?new Set(view.map(x=>x.zone)).size:0);}));};
+    // 12-01 (1,300 routes took 7.5–8.5 s, each window measuring its routes again): every route is measured once, and the
+    // window's rows and its zones slide one route at a time. The same windows, so the same rows.
+    // A route's rows hang on these choices alone (`routeForm` and the rows it draws): its size is measured again when one changes.
+    let sized=null;
+    const routeSizes=list=>{const key=[list===routeRows,twoRows,keepNow,keepCalled,keepMulti,keepWorkers,keepPlace,keepBoxEnd,inner].join();
+      if(sized?.key!==key)sized={key,sizes:list.map(routeSize)};return sized.sizes;};
+    const routeWindows=()=>{const list=routeOrder(),sizes=routeSizes(list),rule=routeRule(),zones=new Map();
+      let sum=0,most=0;
+      const move=(i,d)=>{sum+=d*sizes[i];const c=(zones.get(list[i].zone)||0)+d;if(c)zones.set(list[i].zone,c);else zones.delete(list[i].zone);};
+      for(let i=0;i<list.length;i++){
+        move(i,1);if(i>=routeLimit)move(i-routeLimit,-1);
+        if(i>=routeLimit-1)most=Math.max(most,sum+(rule?zones.size:0));
+      }
+      return most;};
     // 11-17 (route zones, the person: "나로 하고 direct / 그 아래는 dispatch 라고 쓰고, 다시 그 아래에 request"): a named rule
     // (`─ direct ───`) opens each zone that has rows, in the zone's own color; a zone with no row has no rule. Short of rows the
     // content rows give way first (the steps below); a zone's rule stays as long as one row of that zone shows, in a box
@@ -2012,14 +2026,16 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // headline would be left under 14 cells). A press on it opens the MEM popup (below, `memoryBody`: the record whole).
     // 11-27 (the person: "그 앞의 종류가 중요한데 그거 에따라서 컬러를 부여해주고"): the kind word alone takes its group's color (`memGroupKey`); the
     // mark, the age, the cells and the order are as they were.
-    const memLine=m=>itemIn(()=>{
+    // 12-01: the kind word stays on every row or goes from every row (it goes when any row would leave its headline under 14 cells), so the rows
+    // with a color cue and the rows without do not mix.
+    const memLead=(m,withKind)=>{
       const mark=m.tier==='durable'?'◆':m.tier==='working'?'◇':'·';
-      for(const lead of [[mark,m.age,m.kind],[mark,m.age]]){
-        const words=lead.filter(Boolean),key=lead.length===3&&m.kind?m.group:'';
-        const head=key?[text(words.slice(0,-1).join(' ')+' ','dim'),text(m.kind,key),text(' ','dim')]:[text(words.join(' ')+' ','dim')];
-        if(inner-size(head)>=14||lead.length===2)return cut([...head,text(m.text,'loc_repo')],inner);
-      }
-    });
+      const words=(withKind?[mark,m.age,m.kind]:[mark,m.age]).filter(Boolean),key=withKind&&m.kind?m.group:'';
+      return key?[text(words.slice(0,-1).join(' ')+' ','dim'),text(m.kind,key),text(' ','dim')]:[text(words.join(' ')+' ','dim')];
+    };
+    // (Only the rows shown count: a record folded away by a short panel does not take the kind word from the rows that stand.)
+    const memKind=()=>memItems.slice(0,take.MEM).every(m=>inner-size(memLead(m,true))>=14);
+    const memLine=m=>itemIn(()=>cut([...memLead(m,memKind()),text(m.text,'loc_repo')],inner));
     const memRows=m=>[memLine(m)];
     // 12-01 (panel tabs): the records tab's STATUS and BACKLOG, as the head listed them (STATUS its head alone, BACKLOG its head and the
     // items the backend ranked, three at most), each a section under QUESTIONS (then MEM); a press opens its popup.
@@ -2217,7 +2233,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // between rows. The use is its number, in the level's color. 11-19 (the person: "빈 GPU도 일관성있게 표시해줘. 그냥 0% 0/48GB
     // 이런식으로 해놔. 컬러만 좀 어둡게 하면 되잖아. 0%에"): a GPU nothing runs on has the same group with the sample's own values and no session
     // number, all of it `dim` (the producer paints it so; the host row no longer counts them). The values are the sample the shared producer
-    // already took. Short of cells on a host row the values go in this order: MEM, then CPU, then the name is cut with `…` (12 cells at least);
+    // already took. Short of cells on a host row the name is cut with `…` first (12 cells at least; 12-01, the values stand before the name does), then the values go: MEM, then CPU;
     // short of cells for one GPU's group the memory goes first, then the use, and the session's number stays (who holds the GPU is what the
     // section is for). Short of rows it gives way before everything else: the GPU rows (from the last), the host rows (from the last; the name
     // row goes with the last of them), so USAGE and the sections above it stand as they did without it.
@@ -2235,7 +2251,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // width, the label left-aligned, the use and the memory right-aligned, the session numbers left-aligned after them (blank where a GPU has none, so
     // the next group keeps its place; the last group of a row is not padded behind), two cells between groups; every row of every host takes as many
     // groups as the widest form lets in one row, so a group and its values stand on the same cells row over row. The form of the groups (the memory,
-    // then the use goes) and the stats' columns (MEM, then CPU) are chosen for the section, not per host; a name that must be cut is the step after.
+    // then the use goes) and the stats' columns (MEM, then CPU) are chosen for the section, not per host; the name is cut first (12 cells at least), then the stats go.
     const plainOf=parts=>parts.map(p=>String(p.text)).join('');
     const blank=n=>n>0?[text(' '.repeat(n))]:[];
     const leftIn=(parts,w)=>[...parts,...blank(w-size(parts))];
@@ -2251,8 +2267,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         c.labelW=Math.max(c.labelW,size([st[0]]));c.valueW=Math.max(c.valueW,size(st.slice(1)));
       }
       // The stats kept: the most whose aligned row fits; none left, the names alone (each cut to the row where it is longer).
+      // 12-01: the values go before the name does: a name is cut with `…` (to 12 cells at least) before a stat is dropped.
+      const statsW=k=>cols.slice(0,k).reduce((n,c)=>n+2+c.labelW+c.valueW,0);
       let kept=cols.length;
-      while(kept>0&&nameW+cols.slice(0,kept).reduce((n,c)=>n+2+c.labelW+c.valueW,0)>inner)kept--;
+      while(kept>0&&Math.min(nameW,12)+statsW(kept)>inner)kept--;
+      const nameCol=kept?Math.min(nameW,inner-statsW(kept)):nameW;
       const cells=resourceData.flatMap(h=>painted(h.gpus)).map(g=>({label:painted(g.label),pct:painted(g.pct),mem:painted(g.mem),users:painted(g.users)}));
       const width=k=>Math.max(0,...cells.map(c=>size(c[k])));
       const w={label:width('label'),pct:width('pct'),mem:width('mem'),users:width('users')};
@@ -2275,7 +2294,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       }
       if(gauge){w.gauge=gauge;}
       const order=gauge?['label','pct','gauge','mem','users'].filter(k=>w[k]):parts(form);
-      return {hosts,nameW,cols,kept,w,form,gauge,parts:order,perRow:across};
+      return {hosts,nameW:nameCol,cols,kept,w,form,gauge,parts:order,perRow:across};
     })();
     const resourceHostRow=h=>{
       const at=resourceData.indexOf(h),{name,stats}=grid.hosts[at];
@@ -2285,7 +2304,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       });
       let last=cells.length;while(last>0&&!cells[last-1])last--;
       if(!last)return cut(name,inner);   // (no stat to give, or none kept: the name alone, cut to the row)
-      return [...leftIn(name,grid.nameW),...cells.slice(0,last).flatMap((x,i)=>[text('  '),...(x||blank(grid.cols[i].labelW+grid.cols[i].valueW))])];
+      return [...leftIn(cut(name,grid.nameW),grid.nameW),...cells.slice(0,last).flatMap((x,i)=>[text('  '),...(x||blank(grid.cols[i].labelW+grid.cols[i].valueW))])];
     };
     // One GPU's group: the same columns for every GPU (see above); `end` leaves a group last on its row without its trailing blanks.
     const resourceGpuGroup=(g,end)=>{

@@ -46,6 +46,74 @@ def _resting_claude_shell():
     return stack
 
 
+class _TabAfterClose:
+    """A herdr tab of ``panes`` side by side; once ``w1:pOld`` is closed it is no longer listed.
+
+    ``events`` orders the close, the retire's receipt and the tidy; the tidy itself is recorded,
+    so these tests are about when it runs and what it is given, not the arrangement."""
+
+    def __init__(self, panes=("w1:pOld", "w1:pSib", "w1:pOther")):
+        self.panes, self.closed, self.tidies, self.tabs, self.events = list(panes), False, [], [], []
+        self.on_read = None
+
+    def layout(self):
+        if self.on_read:
+            self.on_read()
+        live = [p for p in self.panes if not (self.closed and p == "w1:pOld")]
+        return {"workspace_id": "w1", "tab_id": "w1:t1",
+                "area": {"x": 0, "y": 0, "width": 10 * len(live), "height": 20},
+                "panes": [{"pane_id": p, "rect": {"x": 10 * i, "y": 0, "width": 10, "height": 20}}
+                          for i, p in enumerate(live)]}
+
+    def wrap(self, run):
+        def wrapped(argv, **kwargs):
+            if argv[:3] == ["herdr", "pane", "layout"]:
+                return _herdr_json({"result": {"layout": self.layout()}})
+            result = run(argv, **kwargs)
+            if argv[:3] == ["herdr", "pane", "close"] and "error" not in result.stdout:
+                self.closed = True
+                self.events.append("close")
+            return result
+        return wrapped
+
+    def record(self):
+        def tidy_panes(*, near=None, tab=None):
+            self.events.append("tidy")
+            self.tidies.append(near.pane)
+            self.tabs.append(tab)
+            return terminal_surface.TidyResult("herdr", tab="w1:t1")
+
+        def receipt(*args, **kwargs):
+            if kwargs.get("receipt") == "normal-exit":
+                self.events.append("receipt")
+            return original(*args, **kwargs)
+        original = peer_steward._record
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch("session_tidy.is_worker", return_value=False))
+        stack.enter_context(mock.patch.object(terminal_surface, "tidy_panes", side_effect=tidy_panes))
+        stack.enter_context(mock.patch.object(peer_steward, "_record", side_effect=receipt))
+        return stack
+
+
+def _held_tab_claim():
+    """The workspace claim of w1 on the default Herdr server, held by another start (its own file)."""
+    path = (terminal_surface._peer_message().peer_state_root() / "peer-starts"
+            / f"{terminal_surface.HerdrSurface().lock_key('w1')}.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    return handle
+
+
+def _within(seconds, call):
+    """``call()`` in a thread: (finished, value). A call still waiting is not left hanging the suite."""
+    box = []
+    worker = threading.Thread(target=lambda: box.append(call()), daemon=True)
+    worker.start()
+    worker.join(seconds)
+    return not worker.is_alive(), (box[0] if box else None)
+
+
 class GridStartTest(_TmpRootMixin, unittest.TestCase):
     """Start through the shared pane opener; its placement cases live in terminal_surface.test.py."""
     FULL = [(10, 2, 200, 100)]
@@ -1369,6 +1437,114 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
         with patch_split(peer_steward, "_retire_process_record", return_value=None), \
              patch_split(peer_steward, "_retire_zombie_matches", return_value=True):
             self.assertEqual(peer_steward._retire_subject_state(duty), "gone")
+
+    RETIRED = "retired=true reason=normal-exit agent=codex name=old pane=w1:pOld"
+
+    def retire_duty(self):
+        rows = peer_steward.peer_obligations.ObligationStore().list(
+            states=peer_steward.peer_obligations._PENDING_STATES | {"complete"}, kinds={"retire"})
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def test_a_retire_arranges_the_tab_it_leaves_once_after_its_receipt(self):
+        tab, world = _TabAfterClose(), _RetireWorld()
+        world.run = tab.wrap(world.run)
+        with tab.record():
+            rc, line = self.retire(world)
+        self.assertEqual((rc, line), (0, self.RETIRED))
+        # The tab the pane was in, by its first remaining pane in reading order; nothing else moves first.
+        self.assertEqual((tab.events, tab.tidies, tab.tabs), (["close", "receipt", "tidy"], ["w1:pSib"],
+                                                              [("w1", "w1:t1")]))
+        self.assertEqual((self.retire_duty()["state"], self.retire_duty()["result"]), ("complete", "normal-exit"))
+
+    def test_a_busy_tab_claim_never_holds_back_the_retire_its_exit_or_its_receipt(self):
+        for busy in (True, False):
+            with self.subTest(busy=busy):
+                tab, world = _TabAfterClose(), _RetireWorld()
+                world.run = tab.wrap(world.run)
+                held = _held_tab_claim() if busy else None  # another start is placing a pane here
+                try:
+                    with tab.record():
+                        finished, value = _within(10, lambda: self.retire(world))
+                finally:
+                    if held:
+                        held.close()
+                self.assertTrue(finished, "the retire waited for the tab's claim")
+                self.assertEqual(value, (0, self.RETIRED))
+                # A busy claim skips the tidy; a free one takes it once, after the receipt.
+                self.assertEqual(tab.events, ["close", "receipt"] + ([] if busy else ["tidy"]))
+                duty = self.retire_duty()
+                self.assertEqual((duty["state"], duty["result"], duty["cleanup"]),
+                                 ("complete", "normal-exit", "complete"))
+
+    def test_an_interrupt_in_the_tidy_changes_nothing_of_the_finished_retire(self):
+        tab, world, interrupted = _TabAfterClose(), _RetireWorld(), []
+        world.run = tab.wrap(world.run)
+
+        def interrupt():
+            if tab.closed:  # the tidy's own read of the tab, after the close
+                interrupted.append(1)
+                raise KeyboardInterrupt
+        tab.on_read = interrupt
+        with tab.record():
+            rc, line = self.retire(world)
+        self.assertEqual((rc, line, interrupted), (0, self.RETIRED, [1]))
+        self.assertEqual((tab.events, len([a for a in world.actions() if a[:3] == ["herdr", "pane", "close"]])),
+                         (["close", "receipt"], 1))
+
+    DIALOG = ("Background work is running\n❯ 1. Exit and stop tasks\n"
+              "2. Move to background and exit\n3. Stay\nEnter to confirm · Esc to cancel\n")
+
+    def late_dialog(self, tab):
+        """A Claude retire waiting at its background dialog; answering it makes the shell return."""
+        world = _RetireWorld(harness="claude", exits=False)
+        self.retire(world)
+        world.screen = self.DIALOG
+        inner = tab.wrap(world.run)
+
+        def run(argv, **kwargs):
+            if argv[:3] == ["herdr", "pane", "send-keys"]:
+                world.exits = True
+            return inner(argv, **kwargs)
+        world.run = run
+        return world
+
+    def test_the_runner_finishes_a_claude_retire_and_its_next_duty_while_the_tab_claim_is_busy(self):
+        for busy in (True, False):
+            with self.subTest(busy=busy):
+                tab = _TabAfterClose()
+                world, advanced = self.late_dialog(tab), []
+                following = {"id": "steward-check-next", "state": "pending", "intent": {"kind": "steward-check"}}
+                select = peer_steward._runner_duties
+                held = _held_tab_claim() if busy else None
+                try:
+                    with tab.record(), \
+                         mock.patch.object(peer_steward, "_runner_duties",
+                                           side_effect=lambda store, rows=None: select(store, rows) + [following]), \
+                         mock.patch.object(peer_steward, "_round_end_observation", return_value=None), \
+                         mock.patch.object(peer_steward, "_steward_check_module", return_value=SimpleNamespace(
+                             advance=lambda duty, store, **kw: advanced.append(duty["id"]))):
+                        finished, _ = _within(10, lambda: self._run_retire_runner(world, once=True))
+                finally:
+                    if held:
+                        held.close()
+                self.assertTrue(finished, "the runner waited for the tab's claim")
+                duty = self.retire_duty()
+                self.assertEqual((duty["state"], duty["result"]), ("complete", "normal-exit"))
+                self.assertEqual(advanced, ["steward-check-next"])  # the duty after it ran in the same pass
+                self.assertEqual(tab.events, ["close", "receipt"] + ([] if busy else ["tidy"]))
+
+    def test_a_foreground_that_changes_while_the_tab_is_read_keeps_the_pane_open(self):
+        tab = _TabAfterClose()
+        world = self.late_dialog(tab)
+
+        def nvim():  # `nvim` takes the pane's foreground during the read, before the close
+            world.bad_process = {"foreground_process_group_id": 999}
+        tab.on_read = nvim
+        with tab.record():
+            self._run_retire_runner(world, once=True)
+        self.assertNotEqual(self.retire_duty()["state"], "complete")
+        self.assertEqual((tab.closed, tab.events), (False, []))
 
     def test_exact_opencode_native_status_overrides_stale_herdr_state(self):
         world = _RetireWorld(harness="opencode", status="working")

@@ -3531,13 +3531,19 @@ def _advance_plan(route, jobs, result, *, run, sleep, clock):
                                          "route_file": str(leg_path), **published}}
 
 
-def _compose_again(route) -> str:
-    """The compose command that starts an automatically closed route's work again: the same shape,
-    stages, intensity, pins and plan reference the closed route was sealed with."""
+def _saved_task(route) -> Path:
+    """The route's brief in a file a compose command can read again (written once, beside its closures)."""
     task = Path(route["artifact_root"]) / ".runtime" / "route-autoclose" / f"{route['route_id']}.task.md"
     if not task.is_file():
         task.parent.mkdir(parents=True, exist_ok=True)
         task.write_text(str((route.get("work_request") or {}).get("text") or ""), encoding="utf-8")
+    return task
+
+
+def _compose_again(route) -> str:
+    """The compose command that starts an automatically closed route's work again: the same shape,
+    stages, intensity, pins and plan reference the closed route was sealed with."""
+    task = _saved_task(route)
     selection = route.get("selection") if isinstance(route.get("selection"), dict) else {}
     shape = selection.get("shape") or ("direct" if route.get("effective_intensity") == "direct" else "staged")
     # The form is read from the nodes, not the recorded word: `compose --shape solo --signal ...` sealed a
@@ -3587,8 +3593,51 @@ def _compose_again(route) -> str:
     return shlex.join(argv)
 
 
+def _compose_as_given(route, argv) -> str:
+    """The compose a record-free start was given, run again: its own arguments (`--ephemeral`, profile, pins,
+    `--jobs`), with `--prompt-file` naming the brief it read (standard input is read once)."""
+    task, given = str(_saved_task(route)), list(argv)
+    for index, arg in enumerate(given):
+        if arg == "--prompt-file" and index + 1 < len(given):
+            given[index + 1] = task
+        elif arg.startswith("--prompt-file="):
+            given[index] = "--prompt-file=" + task
+    return shlex.join([sys.executable, entrypoint(ROOT, "utilities/capability-route.py"), *given])
+
+
+def _close_unstarted_record_free(route, path, jobs, result, compose_argv):
+    """A record-free route a worker composed and the start refused (the governor's wait, or a root the governor
+    does not accept) has a route file and an open cycle; nothing will start it (no resume is armed for a
+    worker, which is told not to ask again). Close it the way the runtime closes any route nobody works on, so
+    none is left open in the scratch root.
+
+    A closed route's start or wait leads nowhere, so a start refused before anything was registered names the
+    compose it was given instead. That command is made before the close: a brief that cannot be kept leaves
+    the route open with its own receipt. A registered leg (ended at once, or at a usage limit) keeps its own."""
+    if (result.get("state") not in ("waiting-capacity", "needs-attention") or result.get("registered_attempts")
+            or result.get("auto_resume") or os.environ.get("AGENT_DISPATCH_CHILD") != "1"):
+        return result
+    try:
+        registered = any(route["route_id"] in {meta.get("route_id"), meta.get("owner_route_id")}
+                         for _, meta in _rows(Path(jobs)).values())
+        command = None if registered else _compose_as_given(route, compose_argv)
+        import route_autoclose
+        route_autoclose.close_one(Path(route["artifact_root"]), Path(path), route, "start-refused",
+                                  _route_module(), trigger="compose", now=time.time())
+    except Exception as exc:  # noqa: BLE001
+        print(f"route_close_unstarted error={type(exc).__name__}", file=sys.stderr)
+        return result
+    if command is None:
+        return result
+    kept = {key: value for key, value in result.items() if key not in ("parent_next", "parent_next_command")}
+    return {**kept, "required_action": "compose-again", "resume_command": command,
+            "next_step": "Nothing ran, and this record-free route is closed: a start refused inside a worker is "
+                         "not resumed. Do that work yourself or put the reason in your report; once the reason "
+                         "is cleared, resume_command composes the same unit again."}
+
+
 def start_work(route, path, jobs, *, wait=False, interview=None, answers=None,
-               decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time):
+               decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time, compose_argv=None):
     import route_parent_close
     closing = route_parent_close.intent(route, jobs)
     if not closing:
@@ -3693,7 +3742,10 @@ def start_work(route, path, jobs, *, wait=False, interview=None, answers=None,
             result["frame_closure"] = closure
             result["next_step"] = (str(result.get("next_step") or "") + " " + closure["next_step"]).strip()
     from start_receipt import save
-    return save(_arm_capacity_resume(result, path, jobs), jobs)
+    result = _arm_capacity_resume(result, path, jobs)
+    if compose_argv is not None:   # `compose --ephemeral`: settled here, so the saved receipt is the printed one
+        result = _close_unstarted_record_free(route, path, jobs, result, compose_argv)
+    return save(result, jobs)
 
 
 UNIT_SUMMARY_READS = 10          # the seal follows the route close by well under a second

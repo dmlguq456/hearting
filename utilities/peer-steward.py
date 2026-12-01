@@ -1158,6 +1158,34 @@ def _close_pane(pane):
         return False
 
 
+def _tidy_plan(pane):
+    """The tab `pane` is in and its other panes, read before the last safety check.
+
+    A tmux pane is read on the server its own address names (`_tmux_surface`), by the
+    bare id that server lists. Unreadable or nothing left means no tidy."""
+    try:
+        bare = terminal_surface.tmux_address(pane)[0]
+        surface = _tmux_surface(pane) if bare else _herdr_surface()
+        layout = surface.layout(bare or pane)
+        rest = [p["pane_id"] for p in layout["panes"] if p["pane_id"] != (bare or pane)]
+        return (surface, layout["workspace_id"], layout["tab_id"], rest) if rest else None
+    except Exception:  # noqa: BLE001 - reading is only for the tidy
+        return None
+
+
+def _tidy_closed(plan):
+    """Arrange the tab a retired pane left, once, after the retire is recorded and printed.
+
+    The tidy runs only on a claim free right now (`tidy_tab`); a busy one skips it, so
+    nothing here holds back the retire's exit, receipt or the runner's next duty."""
+    if plan:
+        try:
+            sys.stdout.flush()  # the receipt line reaches its reader before any tidy work
+            terminal_surface.tidy_tab(*plan)
+        except (Exception, KeyboardInterrupt):  # noqa: BLE001 - the pane is closed and recorded
+            pass
+
+
 def _start_pane_screen(pane):
     """Return the visible screen verbatim; never interpret it as a prompt."""
     try:
@@ -2741,6 +2769,7 @@ def _finish_retire_cleanup(store, duty, ident, foreground):
             store.update(duty["id"], state="cleanup-pending", observation=observation,
                          cleanup="pending")
             return 1
+        plan = _tidy_plan(pane)  # read before the last shell check, never between it and the close
         final_info = _retire_pane_info(pane)
         if (not final_info or final_info.get("shell_pid") != foreground.get("shell_pid")
                 or _proc_start_ticks(foreground.get("shell_pid")) != foreground.get("shell_start")
@@ -2769,6 +2798,7 @@ def _finish_retire_cleanup(store, duty, ident, foreground):
         print(f"retired=true reason=normal-exit agent={ident['harness']} "
               f"name={ident['name']} pane={pane}"
               + (f" handover={handover}" if handover else ""))
+        _tidy_closed(plan)
         return 0
     finally:
         _HERDR_SESSION = old_server
@@ -3337,13 +3367,16 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
         if info is None:
             return finish("shell-return-unverified", pending=True)
         if _retire_shell_returned(info, identity):
+            plan = _tidy_plan(pane)  # read before the last shell check, never between it and the close
             if not _retire_shell_returned(_retire_pane_info(pane), identity):
                 return finish("shell-changed", pending=True)
             handover = _retire_handover(duty) if duty is not None else _seat_handover(ident, own_sid, own_harness)
             if not _close_pane(pane):
                 return finish("pane-close-failed", handover=handover, pending=True)
-            return finish("normal-exit", True, handover=handover,
+            done = finish("normal-exit", True, handover=handover,
                           detail=(f"background-stopped:{stopped.strip()}") if stopped else None)
+            _tidy_closed(plan)
+            return done
         time.sleep(min(.1, max(0, deadline - time.monotonic())))
     current_tasks, screen_block = observed_dialog()
     if current_tasks is None:
@@ -8584,7 +8617,9 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         return 5
     try:
         if row.get("state") == "received":
-            result = {"ok": True, "state": "received"}
+            # An earlier send of this exact intent was received (a resent first input):
+            # nothing is sent again, and the line says so instead of reading as a wait.
+            result = {"ok": True, "state": "received", "reason": "already-received"}
         elif row.get("state") != "pending" or args.no_trailer:
             result = {"ok": False, "reason": "awaiting-native-receiver"}
         elif binding is not None and _current_shell_binding(harness, sid)[0] != binding:

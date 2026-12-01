@@ -1231,22 +1231,30 @@ def _peer_message():
 
 
 @contextmanager
-def workspace_lock(surface, workspace):
+def workspace_lock(surface, workspace, *, wait=True):
     """Serialize openings in one workspace; a process already holding it re-enters.
 
     The file is the peer-start claim (`peer-starts/<key>.lock`), so peer starts, plain
     command panes and older pinned releases all wait for the same layout read.
+    ``wait=False`` never waits: it yields False while another holder has the claim.
     """
     path = _peer_message().peer_state_root() / "peer-starts" / f"{surface.lock_key(workspace)}.lock"
     if path in _HELD:
-        yield
+        yield True
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            held = True
+        except BlockingIOError:
+            held = False
+        if not held:
+            yield False
+            return
         _HELD.add(path)
         try:
-            yield
+            yield True
         finally:
             _HELD.discard(path)
 
@@ -1718,8 +1726,11 @@ def _tidy_tmux(surface, base, desired, cells, result):
         raise
 
 
-def tidy_panes(*, near=None):
-    """Rearrange only the caller's existing panes, once, with no typed input."""
+def tidy_panes(*, near=None, tab=None):
+    """Rearrange only the caller's existing panes, once, with no typed input.
+
+    ``tab`` is ``(workspace, tab)`` of a claim the caller already holds: a pane read
+    anywhere else stops the tidy before it asks for a second claim."""
     from session_tidy import is_worker
     if is_worker():
         return TidyResult("none", notes=["worker-refused"])
@@ -1736,6 +1747,8 @@ def tidy_panes(*, near=None):
             workspace = surface.workspace_of(near.pane)
             if not workspace:
                 raise _TidyError("pane-layout-unavailable")
+            if tab and workspace != tab[0]:
+                raise _TidyError("pane-tab-changed")
             with workspace_lock(surface, workspace):
                 if not checked:
                     fresh = _tidy_caller()
@@ -1745,6 +1758,8 @@ def tidy_panes(*, near=None):
                         raise _TidyError("pane-caller-unconfirmed")
                 base = surface.tidy_snapshot(near.pane)
                 result.tab = base["tab_id"]
+                if tab and (base["workspace_id"], base["tab_id"]) != tuple(tab):
+                    raise _TidyError("pane-tab-changed")
                 if base.get("zoomed"):
                     raise _TidyError("pane-tab-zoomed")
                 result.panes = [p["pane_id"] for p in _reading(base)]
@@ -1776,6 +1791,25 @@ def tidy_panes(*, near=None):
             if not result.panes:
                 result.notes.append("pane-layout-unconfirmed")
     return result
+
+
+def tidy_tab(surface, workspace, tab, candidates):
+    """Tidy ``tab`` once after a close, only if its workspace claim is free right now.
+
+    ``candidates`` are its other panes as read before the close. Inside the claim the
+    first one a fresh read still places in that tab gives the reference, its first pane
+    in reading order, so only a ``⚑`` pane moves. A worker, a busy claim or a tab with
+    none of them left is skipped (None): nothing waits, and no other claim is taken."""
+    from session_tidy import is_worker
+    if is_worker():
+        return None
+    with workspace_lock(surface, workspace, wait=False) as held:
+        for pane in candidates if held else ():
+            layout = surface.layout(pane)
+            if layout and (layout["workspace_id"], layout["tab_id"]) == (workspace, tab):
+                first = _reading(layout)[0]["pane_id"]
+                return tidy_panes(near=Near(surface, pane=first, same_tab=True), tab=(workspace, tab))
+    return None
 
 
 def _labels(labels, group):

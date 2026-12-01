@@ -6015,8 +6015,8 @@ def _iter_marker_files(base):
     except OSError:
         return
     for hdir in harness_dirs:
-        # `obligations/` is the duty store that shares this directory, not a harness.
-        if not hdir.is_dir() or hdir.name == "obligations":
+        # Duty stores share the marker root but contain no harness markers.
+        if hdir.name in {"obligations", "runner-duties"} or not hdir.is_dir():
             continue
         for f in sorted(hdir.glob("*.json")):
             try:
