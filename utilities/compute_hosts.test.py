@@ -3425,9 +3425,10 @@ class CompletionWatchTest(unittest.TestCase):
             "observation": {"source_bindings": [binding]}}
         with mock.patch.object(resource_progress, "_observation_state_path", return_value=state), \
                 mock.patch("session_notice.notify", return_value={"state": "pending"}):
-            attached = module._observe_compute_experiment(self.meta, self.run_dir, 1000)
+            # A binding attached later is judged at the next minute look, like any other source.
+            attached = module._observe_compute_experiment(self.meta, self.run_dir, 1060)
             self.meta["provenance"]["resource"].pop("observation")
-            reattached = module._observe_compute_experiment(self.meta, self.run_dir, 1061)
+            reattached = module._observe_compute_experiment(self.meta, self.run_dir, 1121)
         self.assertEqual(attached["observation"]["source_observations"][0]["value"], 21)
         self.assertEqual(reattached["observation"]["source_observations"][0]["writer_run_id"],
                          "writer-1")
