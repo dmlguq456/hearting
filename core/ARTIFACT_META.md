@@ -469,6 +469,11 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 - **Who and when.** The session that puts a job off adds one line, at that moment, under its campaign
   (and refreshes `갱신`), with its `date:` line and its `kind:` line then, and an `area:` and a
   `state:` line where they are known (each left out when it is not known). A person writes it by hand.
+  A session writes through `hearting run backlog_write add|note|close` (`utilities/backlog_write.py`): each
+  call changes one job block and nothing else, keeps a copy of the file as it was in
+  `<artifact root>/.backlog-snapshots/` first, and run again after an interruption finishes without a
+  second copy of the job. An edit tool's write to either file also leaves that copy first
+  (`hooks/core-write-guard.py`). Restoring is copying a kept copy back.
   A new request first looks for the topic of the same result, then:
   - another case of a job already written → one indented line under that job
     (`noteN: [MM-DD] … — source …`, the file's own habit), the job's other lines unchanged;
@@ -476,7 +481,8 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   - another result → a new `###` topic under the campaign;
   - not sure which → a new topic (names are never merged for looking alike, and a wrong pairing is
     worse than a second topic).
-- **Done.** A finished job is not deleted. Take the job's block — its `- ` line and every indented line
+- **Done.** A finished job is not deleted (`hearting run backlog_write close <title> <decision and
+  evidence>` does all of this). Take the job's block — its `- ` line and every indented line
   under it, up to the next line at the left edge (never a text replacement) — and append it at the end
   of `<artifact root>/backlog-closed.md`, under a `## <campaign>` and `### <the same topic>` heading
   when the last thing written there is not already those headings; and add one indented line under the
@@ -495,7 +501,8 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   `###` topic, the job's block as it was, then `closed:`), append only — never inserted in the middle,
   never rewritten. It is read as one history together with the older `backlog-closed-*.md` files, which
   are never written; only the open `backlog.md` decides what is still open.
-- **Readers.** The panel's BACKLOG part, its board and the entrance only read it; no code writes it.
+- **Readers.** The panel's BACKLOG part, its board and the entrance only read it; the one code that writes
+  it is `utilities/backlog_write.py`, on a session's call.
   All three read the jobs, their lines and their topics by this one rule (`utilities/backlog_items.py`)
   and count each kind (`FIX`, `TASK`, `NOTE`, `TBD`) and state the same. With a topic in the document
   the board opens grouped by topic (`o`; `k`, `a`, `d` the other groupings), an opened job's lines carry

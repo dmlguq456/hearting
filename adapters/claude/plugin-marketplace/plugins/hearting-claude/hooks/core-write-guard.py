@@ -14,6 +14,10 @@ Each refusal is one line naming the path to use instead. Anything this cannot
 judge — an unparsable payload, a path outside both rules, an unexpected error — is
 allowed. Shell commands are not inspected.
 
+An edit it lets through to an artifact root's ``backlog.md`` or ``backlog-closed.md``
+first leaves a copy of that document in ``<artifact root>/.backlog-snapshots/``
+(``utilities/backlog_write.py``); the copy never refuses or delays the edit.
+
 Modes: no argument = Claude PreToolUse (exit 2, reason on stderr);
 ``--codex`` = Codex PreToolUse (``{"decision": "block"}`` on stdout);
 ``--check FILE [--cwd DIR]`` = one path (exit 1, reason on stdout; OpenCode).
@@ -208,6 +212,24 @@ def _first_violation(payload: dict) -> str:
     return ""
 
 
+def keep_backlog_copies(targets: list[str], cwd: str) -> None:
+    """Before an allowed edit, a copy of each root backlog document it names (utilities/backlog_write.py)."""
+    try:
+        wanted = [target for target in targets
+                  if os.path.basename(target.rstrip("/")) in ("backlog.md", "backlog-closed.md")]
+        if not wanted:
+            return
+        # (this tree's utilities first; a plugin copy without them falls back to AGENT_HOME's)
+        sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "utilities")] + (
+            [os.path.join(os.environ["AGENT_HOME"], "utilities")] if os.environ.get("AGENT_HOME") else [])
+        import backlog_write
+        for target in wanted:
+            path = Path(target).expanduser()
+            backlog_write.snapshot_before_edit(str(path if path.is_absolute() else Path(cwd) / path))
+    except Exception:  # noqa: BLE001 -- a copy never stands in the way of an edit
+        pass
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] == ["--check"] and len(argv) >= 2:
         cwd = argv[argv.index("--cwd") + 1] if "--cwd" in argv[:-1] else os.getcwd()
@@ -215,6 +237,7 @@ def main(argv: list[str]) -> int:
         if reason:
             print(reason)
             return 1
+        keep_backlog_copies([argv[1]], cwd)
         return 0
     try:
         payload = json.load(sys.stdin)
@@ -222,6 +245,8 @@ def main(argv: list[str]) -> int:
         return 0
     reason = _first_violation(payload) if isinstance(payload, dict) else ""
     if not reason:
+        if isinstance(payload, dict):
+            keep_backlog_copies(_targets(payload), str(payload.get("cwd") or payload.get("working_directory") or os.getcwd()))
         return 0
     if argv[:1] == ["--codex"]:
         print(json.dumps({"decision": "block", "reason": reason}))

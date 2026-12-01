@@ -187,5 +187,51 @@ class CoreWriteGuardTest(unittest.TestCase):
         self.assertEqual(garbage.returncode, 0)
 
 
+    def test_an_allowed_backlog_edit_leaves_a_copy_first(self):
+        """12-01: an edit tool's write to an artifact root's backlog document leaves a copy in `.backlog-snapshots/` first
+        (utilities/backlog_write.py), in all three hook modes; any other file, or a backlog.md outside an artifact root, gets none."""
+        artifact = self.primary / ".agent_reports"
+        artifact.mkdir()
+        (artifact / "backlog.md").write_text("# B\n## C\n- job\n  kind: fix\n", encoding="utf-8")
+        (artifact / "backlog-closed.md").write_text("# Closed\n", encoding="utf-8")
+        (self.worktree / "docs").mkdir()
+        (self.worktree / "docs/backlog.md").write_text("project notes\n", encoding="utf-8")
+        copies = artifact / ".backlog-snapshots"
+        env = {**os.environ}
+        edit = {"tool_name": "Edit", "cwd": str(self.worktree),
+                "tool_input": {"file_path": str(artifact / "backlog.md")}}
+        claude = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(edit), text=True, capture_output=True, env=env)
+        self.assertEqual((claude.returncode, claude.stderr), (0, ""))
+        kept = sorted(path.name for path in copies.iterdir() if not path.name.startswith("."))
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0].endswith(".backlog.md"))
+        self.assertEqual((copies / kept[0]).read_text(encoding="utf-8"), "# B\n## C\n- job\n  kind: fix\n")
+        patch = {"tool_name": "apply_patch", "cwd": str(self.primary),
+                 "tool_input": {"input": "*** Begin Patch\n*** Update File: .agent_reports/backlog-closed.md\n*** End Patch\n"}}
+        codex = subprocess.run([sys.executable, str(HOOK), "--codex"], input=json.dumps(patch), text=True, capture_output=True, env=env)
+        self.assertEqual((codex.returncode, codex.stdout), (0, ""))
+        self.assertEqual(len([path for path in copies.iterdir() if path.name.endswith(".backlog-closed.md")]), 1)
+        (artifact / "backlog.md").write_text("# B\n## C\n- job\n  kind: task\n", encoding="utf-8")
+        check = subprocess.run([sys.executable, str(HOOK), "--check", str(artifact / "backlog.md"), "--cwd", str(self.worktree)],
+                               text=True, capture_output=True, env=env)
+        self.assertEqual(check.returncode, 0)
+        self.assertEqual(len([path for path in copies.iterdir() if path.name.endswith(".backlog.md")]), 2)
+        # the same bytes again: no second copy
+        subprocess.run([sys.executable, str(HOOK)], input=json.dumps(edit), text=True, capture_output=True, env=env)
+        self.assertEqual(len([path for path in copies.iterdir() if path.name.endswith(".backlog.md")]), 2)
+        other = {"tool_name": "Write", "cwd": str(self.worktree),
+                 "tool_input": {"file_path": str(self.worktree / "docs/backlog.md")}}
+        self.assertEqual(subprocess.run([sys.executable, str(HOOK)], input=json.dumps(other), text=True,
+                                        capture_output=True, env=env).returncode, 0)
+        self.assertFalse((self.worktree / "docs/.backlog-snapshots").exists())
+        # a refused edit is refused as before and leaves no copy
+        refused = {"tool_name": "Edit", "cwd": str(self.worktree),
+                   "tool_input": {"file_path": str(self.primary / "backlog.md")}}
+        (self.primary / "backlog.md").write_text("x\n", encoding="utf-8")
+        self.assertEqual(subprocess.run([sys.executable, str(HOOK)], input=json.dumps(refused), text=True,
+                                        capture_output=True, env=env).returncode, 2)
+        self.assertFalse((self.primary / ".backlog-snapshots").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
