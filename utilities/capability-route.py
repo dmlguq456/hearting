@@ -865,7 +865,17 @@ def _note_warning(line):
         DISPATCH_DEFAULTS_WARNINGS.append(line)
 
 
-def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, field_table=None):
+def _route_kinds(table, capability, capability_mode, unit, form):
+    """The kinds of work (`kind_harness_lean`) a route is, in table order, read only from
+    facts it already seals: its `capability:mode`, a unit route's unit, a team route's owner."""
+    rows = (table or {}).get("kinds") if isinstance(table, dict) else None
+    return [name for name, row in (rows or {}).items() if isinstance(row, dict) and (
+        f"{capability}:{capability_mode}" in row.get("modes", ()) or (unit is not None and unit in row.get("units", ()))
+        or (row.get("owner_of") is not None and ROUTE_FORM.SHAPE_ALIASES.get(row["owner_of"]) == form))]
+
+
+def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, field_table=None,
+                            kinds=(), kind_table=None):
     """Return defaults digest/allocation and stamp each dispatch-depth-2 node's
     harness_affinity, BEFORE route_hash is computed. Absent config -> all
     'unspecified' + digest None. Structurally corrupt config -> fail-loud
@@ -877,7 +887,9 @@ def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, f
     separate field and is never touched here. A route with a field seals that
     field's applied weight row beside the allocation (`field_weights`, from the
     registry's default table plus the user's override); a neutral row or no
-    field seals no key, so those routes keep their bytes."""
+    field seals no key, so those routes keep their bytes. A route of a kind
+    (`kind_harness_lean`) seals its preferred cells (`kind_lean`) the same way;
+    frame legs read the owner cell, so a route carrying them leans the worker only."""
     config_path = DEFAULTS.default_config_path()
     if not os.path.exists(config_path):
         for node in nodes:
@@ -909,6 +921,12 @@ def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, f
     field_weights = DEFAULTS.query_field_weights(cfg, field, field_table)
     if field_weights:
         allocation["field_weights"] = field_weights
+    kind_lean, kind_weight = DEFAULTS.query_kind_lean(
+        cfg, kinds, kind_table, ("worker",) if ROUTE_PLAN.frame_legs({"nodes": nodes}) else ("owner", "worker"))
+    if kind_lean:
+        allocation["kind_lean"] = kind_lean
+        if kind_weight is not None:
+            allocation["depth_affinity_weight"] = kind_weight
     return (
         "sha256:" + hashlib.sha256(canonical(cfg)).hexdigest(),
         allocation,
@@ -1731,6 +1749,8 @@ def _compile_from_recipe(registry, recipe, capability, capability_mode, requeste
     dispatch_defaults_digest,dispatch_allocation,owner_harness_policy=_seal_dispatch_defaults(
         nodes, capability, owner_model_profile,
         field=route_field, field_table=registry.get("field_harness_weights"),
+        kinds=_route_kinds(registry.get("kind_harness_lean"), capability, capability_mode, unit, form),
+        kind_table=registry.get("kind_harness_lean"),
     )
     spec_touch=any(_scope_touches_spec(scope) for node in nodes for scope in node["write_scope"])
     # Seal the same finite workload derivation used by legacy bound routes.

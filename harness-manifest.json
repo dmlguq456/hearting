@@ -791,6 +791,12 @@
    "worker_type": "review",
    "floor": "moderate"
   },
+  "qa/root-cause": {
+   "family": "qa",
+   "role": "deep reviewer",
+   "worker_type": "review",
+   "floor": "high"
+  },
   "qa/security-review": {
    "family": "qa",
    "role": "deep reviewer",
@@ -959,6 +965,10 @@
   },
   "qa/plan-review": {
    "unit": "qa/plan-review",
+   "status": "portable-persona"
+  },
+  "qa/root-cause": {
+   "unit": "qa/root-cause",
    "status": "portable-persona"
   },
   "qa/security-review": {

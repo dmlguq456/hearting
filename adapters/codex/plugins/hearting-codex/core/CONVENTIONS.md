@@ -210,7 +210,7 @@ this profile" (the shipped `deep` omits OpenCode). Every enabled harness is a
 worker candidate; the optional `allocation.harness_weights` block scales a harness's
 target share of default placements in the `balanced` strategy (the shipped default
 gives the slower OpenCode `0.3`) and does not override explicit selection, a pin or
-hard eligibility. A field name inside that block (`design: {codex: 1.0}` or `docs: 1.0`) overrides that field's row of the registry's default `field_harness_weights` (core/OPERATIONS.md §5.10).
+hard eligibility. A field name inside that block (`design: {codex: 1.0}` or `docs: 1.0`) overrides that field's row of the registry's default `field_harness_weights` (core/OPERATIONS.md §5.10). A kind name inside `allocation.depth_affinity` (`debug: claude`, `supervise: none`) changes or drops that kind's default lean (`kind_harness_lean`, same section).
 
 New routes using the `balanced` allocation strategy count registered `light`
 attempts in their own rolling window. Light peers are sized by remaining

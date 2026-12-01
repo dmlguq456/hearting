@@ -785,6 +785,9 @@ def _audit(
         lines.append("harness_weights=" + (",".join(f"{key}:{flat[key]}" for key in sorted(flat)) or "none"))
         lines.append(f"field={field or '-'}")
         lines.append("field_weights=" + (",".join(f"{key}:{row[key]}" for key in sorted(row)) or "none"))
+        lean = allocation.get("kind_lean") or {}
+        lines.append("kind_lean=" + (" ".join([lean["kind"], *(f"{c}:{lean[c]}" for c in ("owner", "worker") if c in lean)])
+                                     if lean else "none"))
     for harness in _allocation.HARNESSES:
         if counts is not None:
             lines.append(f"attempt_count.{harness}={counts.get(harness, 0)}")
