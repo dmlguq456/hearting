@@ -3062,6 +3062,10 @@
    "en": "Scope {scope}",
    "ko": "범위 {scope}"
   },
+  "route.intent.why": {
+   "en": "Why {why}",
+   "ko": "왜 {why}"
+  },
   "route.none": {
    "en": "none",
    "ko": "없음"

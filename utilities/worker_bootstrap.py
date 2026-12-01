@@ -678,6 +678,16 @@ class NodeScope(NamedTuple):
     source: str  # "env" | "producer-binding" | "unbound"
 
 
+# What a code route seals for its one-shot owner: its source, the cycle's plans and,
+# since the recipe also publishes its spec, the cycle's spec. Both sealed forms widen.
+_ONE_SHOT_REPORTING_SCOPE = frozenset({"source-scoped", "plans/<cycle>/**"})
+_ONE_SHOT_SEALED_SCOPE = _ONE_SHOT_REPORTING_SCOPE | {"spec/**"}
+
+
+def _one_shot_reporting_scope(write_scope) -> bool:
+    return _ONE_SHOT_REPORTING_SCOPE <= set(write_scope) <= _ONE_SHOT_SEALED_SCOPE
+
+
 def resolve_node_scope(
     route, node_id: str | None, environ, *, parent_attempt_id: str | None = None,
     route_file: str | Path | None = None, source_worktree: str | Path | None = None,
@@ -712,7 +722,7 @@ def resolve_node_scope(
                 and one_shot_owner(route) and node_id == "one-shot"
                 and (node or {}).get("kind") == "capability-owner"
                 and (node or {}).get("unit") == "_kernel/owner"
-                and set(write_scope) == {"source-scoped", "plans/<cycle>/**"}):
+                and _one_shot_reporting_scope(write_scope)):
             write_scope = ("source-scoped", "**")
         has_matching_env = bool(context.cycle_record and environ.get("AGENT_ARTIFACT_OUTPUT_DIR")) and all(
             not environ.get(key) or environ.get(key) == expected
@@ -739,7 +749,7 @@ def resolve_node_scope(
             and one_shot_owner(route)
             and node_id == "one-shot" and (node or {}).get("kind") == "capability-owner"
             and (node or {}).get("unit") == "_kernel/owner"
-            and set(write_scope) == {"source-scoped", "plans/<cycle>/**"}):
+            and _one_shot_reporting_scope(write_scope)):
         # The one-shot owns the approved deliverables in this cycle; plans is
         # its reporting default. Retain the sealed route's bytes and identity.
         write_scope = ("source-scoped", "**")
@@ -2710,6 +2720,27 @@ def unit_safety_prompt(worker_type: str) -> str:
                      "says otherwise. Record prioritized findings, locations, checks and uncertainty in the review "
                      "artifact. Do not implement fixes or widen the review.")
     return "\n".join(lines) + "\n"
+
+
+_WRITES_LINE_RE = re.compile(r"^writes:[ \t]*(\S+?)[ \t]*(?:#.*)?$", re.MULTILINE)
+
+
+def unit_output_folder_prompt(root: Path, unit: str | None, scope: "NodeScope") -> str:
+    """One line naming a unit route leg's own output folder, only for a unit whose head says `writes: output`.
+
+    Such a unit's text names its place as `{output_dir}`, `{out_dir}` or the assigned artifact path; in a unit
+    route that is the leg's folder. Any other leg (a read-only one) gets "", so its instruction is unchanged."""
+    path = unit_persona_path(root, unit)
+    front = _FRONTMATTER_RE.match(path.read_text(encoding="utf-8")) if path else None
+    found = _WRITES_LINE_RE.search(front.group(0)) if front else None
+    if not found or found.group(1) != "output":
+        return ""
+    folder = next((value[:-3] for value in _resolved_write_scopes(scope)[0]
+                   if value.endswith("/**") and Path(value).is_absolute()), None)
+    if folder is None:
+        return ""
+    return (f"Your output folder is {folder}/: the unit text's `{{output_dir}}`, `{{out_dir}}` and assigned artifact "
+            "path all mean it. Name each file you made by its path in your report.\n")
 
 
 def unit_call_prompt(root: Path) -> str:

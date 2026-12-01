@@ -24,6 +24,7 @@ import dispatch_summary as S  # noqa: E402
 import dispatch_contract as D  # noqa: E402
 from fleet import titles  # noqa: E402
 from split_module_fixture import patch_split  # noqa: E402
+import fixture_processes  # noqa: E402
 
 warnings.filterwarnings("ignore", category=ResourceWarning)
 
@@ -56,6 +57,10 @@ class DispatchSummaryTest(unittest.TestCase):
     def tearDown(self):
         os.environ.clear()
         os.environ.update(self.old_env)
+        # A summary owner and the title worker it starts are detached: each is its own
+        # session, so ending the owner's group leaves the worker writing title and
+        # governor state under the temp dir. Settle them all before the dir goes.
+        fixture_processes.reap(self.tmp.name)
         self.tmp.cleanup()
 
     def test_home_consumer_uses_recorded_state_root_and_provider_lock(self):

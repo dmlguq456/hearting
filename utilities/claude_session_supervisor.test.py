@@ -3660,5 +3660,16 @@ class TurnTokenUsageTest(unittest.TestCase):
             args, 2, "resume-process", {"usage": {"input_tokens": True, "output_tokens": -1}}))
 
 
+# These subclasses reuse the parent's fixture for their own tests and override none of its
+# setUp, tearDown, class attributes or helpers: the inherited tests would only run again.
+for _klass, _parent in (
+    (EscapedTerminalCommitRegistryRegressionTest, ClaudeSessionSupervisorTest),
+):
+    for _name in dir(_parent):
+        if _name.startswith("test") and callable(getattr(_parent, _name)) and _name not in _klass.__dict__:
+            setattr(_klass, _name, None)
+del _klass, _parent, _name  # a module-level class alias would be collected again
+
+
 if __name__ == "__main__":
     unittest.main()

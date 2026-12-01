@@ -1986,34 +1986,36 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
             ("r3", "feedback", '["backlog"]', "백로그는 기억에 항목별로 쓰고 정본 문서를 만들지 않는다"),
             ("r4", "unresolved-obligation", "[]", "사용자 결정 대기 묶음: D-5"))
 
-    def real_open_work(self, project="proj", env=(), rows=None):
-        """``_open_work`` through the real ``session_work.observe`` on a synthetic store."""
+    def real_open_work(self, project="proj", env=(), rows=None, observe_role=None):
+        """``_open_work`` through the real ``session_work.observe`` on a synthetic store; with
+        ``observe_role`` (more collector functions), the whole ``_observe_role`` instead."""
         import datetime
         import sqlite3
         from fleet.collectors import memory
-        store, repo = self.tmp / "mem", self.tmp / project
+        store, repo = self.tmp / f"mem-{project}", self.tmp / project
         store.mkdir()
         (repo / ".git").mkdir(parents=True)
         (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         con = sqlite3.connect(store / "memory.db")
         con.execute("CREATE TABLE records(id TEXT, canonical_id TEXT, scope TEXT, cwd_origin TEXT,"
-                    " type TEXT, tags TEXT, links TEXT, artifact_refs TEXT, headline TEXT,"
-                    " updated TEXT, created TEXT, status TEXT)")
+                    " type TEXT, tags TEXT, links TEXT, artifact_refs TEXT, entities TEXT,"
+                    " headline TEXT, updated TEXT, created TEXT, status TEXT)")
         today = datetime.date.today().isoformat()
-        for rid, rtype, tags, headline in rows or self.ROWS:
-            con.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (rid, rid, "project", str(repo), rtype, tags, "[]", "[]", headline,
+        for rid, rtype, tags, headline, *entities in rows or self.ROWS:
+            con.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (rid, rid, "project", str(repo), rtype, tags, "[]", "[]",
+                         json.dumps(entities[0] if entities else []), headline,
                          today, today, "active"))
         con.commit()
         con.close()
         collector = SimpleNamespace(
             _registry_sessions=lambda: [SimpleNamespace(cwd=str(repo))],
-            _session_keys=lambda row: {(HARNESS, SID)})
+            _session_keys=lambda row: {(HARNESS, SID)}, **(observe_role or {}))
         memory._project_cache.clear()
         self.addCleanup(memory._project_cache.clear)
         with mock.patch.dict(os.environ, {"MEM_STORE": str(store), **dict(env)}), \
                 mock.patch.object(SC, "_collector", return_value=collector):
-            return SC._open_work(HARNESS, SID)
+            return REAL_OBSERVE(HARNESS, SID) if observe_role else SC._open_work(HARNESS, SID)
 
     ROUTE_RUNNING, ROUTE_FINISHED = "rt-" + "a" * 16, "rt-" + "b" * 16
     HANDED_ROWS = (
@@ -2039,7 +2041,7 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
             work, decisions = self.real_open_work(rows=self.HANDED_ROWS)
         self.assertEqual(sorted(work), sorted([f"완료를 받지 못한 일 {self.ROUTE_FINISHED}", "주인 없이 열린 일"]))
         self.assertEqual(decisions, [f"사용자 결정 대기: {self.ROUTE_RUNNING} 병합"])  # a person's decision stays
-        self.assertEqual(asked, [({self.ROUTE_RUNNING, self.ROUTE_FINISHED}, SID)])
+        self.assertEqual(asked, [({self.ROUTE_RUNNING, self.ROUTE_FINISHED}, {SID})])
 
     def test_a_record_stays_open_unless_every_route_it_names_is_this_sessions_running_route(self):
         """RV-PR1645-1115: another session's route, or a record that also names a finished route,
@@ -2048,6 +2050,28 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
                                lambda ids, sid: {self.ROUTE_RUNNING} & set(ids)):
             work, _ = self.real_open_work(rows=self.MIXED_ROWS)
         self.assertEqual(sorted(work), sorted(row[3] for row in self.MIXED_ROWS[:2]))
+
+    def test_work_a_target_handed_to_its_running_route_is_not_the_stewards_remaining_work(self):
+        """12-01 backlog "steward context cost": a steward hands work to its targets and they
+        launch the routes, so "work remains" kept counting it. A route the holder's own target
+        launched is the holder's hand-off; a route only a stranger session launched is not."""
+        import dispatch_supervision
+        launched_by = {self.ROUTE_RUNNING: "sid-target", self.ROUTE_OTHER: "sid-stranger"}
+
+        def running(_jobs, ids, parents):
+            parents = {parents} if isinstance(parents, str) else set(parents)
+            return {route for route in ids if launched_by.get(route) in parents}
+        rows = (("t1", "unresolved-obligation", "[]", f"[진행 중] 검토를 {self.ROUTE_RUNNING}에 맡김"),
+                ("t2", "unresolved-obligation", "[]", f"다른 세션 route {self.ROUTE_OTHER} 검토의 후속"))
+        target = {"name": "t", "harness": "codex", "session_id": "sid-target"}
+        with mock.patch.object(dispatch_supervision, "running_route_ids", running), \
+                mock.patch.object(SC, "_session_liveness", return_value="live"), \
+                mock.patch.object(SC, "_end_observation", return_value=None), \
+                mock.patch.object(SC, "_observe_lab", return_value={}):
+            seen = self.real_open_work(rows=rows, observe_role={
+                "role_targets": lambda *a, **k: [target], "role_flag": lambda *a, **k: False,
+                "_peer_message_module": lambda: None})
+        self.assertEqual(seen["open_work"], [rows[1][3]])
 
     def test_the_same_work_counts_again_once_its_routes_worker_is_gone(self):
         with mock.patch.object(SC, "_running_routes", lambda ids, sid: set()):
@@ -2058,6 +2082,88 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         with mock.patch.object(SC, "_running_routes", side_effect=OSError("no registry")):
             work, _ = self.real_open_work(rows=self.HANDED_ROWS)
         self.assertEqual(len(work), 3)
+
+    REQUEST = "rq-f814e2"
+    REQUEST_ROWS = (
+        # 11-30 steward [74]: a progress record whose work the flow session runs for the request.
+        ("q1", "unresolved-obligation", "[]", f"백로그 묶음 진행 — {ROUTE_OTHER} 등에서 도는 중",
+         [REQUEST]),)
+
+    def write_request(self, request_id, state, requester=SID, recipient="sid-flow"):
+        folder = self.tmp / "peer-messages" / "requests"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{request_id}.json"
+        path.write_text(json.dumps({
+            "schema": "peer-request-v1", "id": request_id, "state": state, "revisions": [],
+            "reports": [], "sending": [],
+            "requester": {"harness": HARNESS, "session_id": requester},
+            "recipient": {"harness": "claude", "session_id": recipient}}), encoding="utf-8")
+        path.chmod(0o600)
+
+    def request_scene(self, rows, targets=None, ended=(), successors=None):
+        """The idle discussion session beside the holder's open records, through one due check;
+        ``ended`` sessions read as ended, ``successors`` maps a session to its confirmed one."""
+        def liveness(harness, sid, agents=None, observation=None):
+            return "ended" if sid in ended else self.liveness
+
+        def successor(sid, harness=None, read_context=None):
+            return (successors or {}).get(sid, ("", ""))
+        with mock.patch.object(SC, "_running_routes", lambda ids, sid: set()), \
+                mock.patch.object(SC, "_session_liveness", side_effect=liveness), \
+                mock.patch("dispatch_seat_handover.session_successor", side_effect=successor):
+            work, decisions = self.real_open_work(rows=rows)
+        self.seen = {"targets": targets or [target("dd", state="idle")], "pending_messages": 0,
+                     "open_work": work, "user_decisions": decisions}
+        self.register()
+        self.step(T0 + INTERVAL)
+        return work, self.notice()
+
+    def test_work_running_under_an_open_request_this_steward_sent_is_not_assigned_again(self):
+        """Backlog 2026-11-30: a record bound to the holder's open request was offered to an
+        idle session as "assign now" every interval while the recipient's routes ran it."""
+        self.write_request(self.REQUEST, "partial")
+        work, sent = self.request_scene(self.REQUEST_ROWS)
+        self.assertNotIn("assign now", sent["text"])
+        self.assertNotEqual(sent["required_action"], "assign-next")
+        self.assertEqual(work, [])
+
+    def test_assignable_work_beside_a_handed_request_is_still_assigned(self):
+        self.write_request(self.REQUEST, "open")
+        rows = (*self.REQUEST_ROWS, ("q2", "unresolved-obligation", "[]", "주인 없이 열린 일"))
+        work, sent = self.request_scene(rows)
+        self.assertEqual(work, ["주인 없이 열린 일"])
+        self.assertEqual(sent["required_action"], "assign-next")
+        self.assertIn("[dd] waiting · 주인 없이 열린 일 → assign now", sent["text"])
+        self.assertNotIn("백로그 묶음", sent["text"])
+
+    def test_a_request_whose_recipient_ended_is_open_work_again(self):
+        """RV-PR2076 r1: a recipient that ended without a final report leaves the request open
+        forever; its record must come back, not advise "nothing remains, release the role"."""
+        self.write_request(self.REQUEST, "open", recipient="sid-gone")
+        work, sent = self.request_scene(
+            self.REQUEST_ROWS, targets=[target("gone", liveness="ended", sid="sid-gone")],
+            ended={"sid-gone"})
+        self.assertEqual(work, [self.REQUEST_ROWS[0][3]])
+        self.assertNotEqual(sent["required_action"], "tidy-and-release")
+        self.assertIn("백로그 묶음", sent["text"])
+
+    def test_a_request_the_stewards_confirmed_predecessor_sent_is_still_handed_off(self):
+        """RV-PR2076 r1: the requester is followed to its confirmed successor, as delivery does."""
+        self.write_request(self.REQUEST, "partial", requester="sid-steward-old")
+        work, sent = self.request_scene(
+            self.REQUEST_ROWS, successors={"sid-steward-old": (SID, HARNESS)})
+        self.assertEqual(work, [])
+        self.assertNotIn("assign now", sent["text"])
+
+    def test_a_request_record_hands_off_only_while_open_and_sent_by_this_session(self):
+        for state, requester in (("final", SID), ("cancelled", SID), ("open", "sid-other")):
+            with self.subTest(state=state, requester=requester):
+                self.write_request(self.REQUEST, state, requester=requester)
+                with mock.patch.object(SC, "_running_routes", lambda ids, sid: set()), \
+                        mock.patch("dispatch_seat_handover.session_successor", return_value=("", "")):
+                    work, _ = self.real_open_work(project=f"proj-{state}-{requester}",
+                                                  rows=self.REQUEST_ROWS)
+                self.assertEqual(work, [self.REQUEST_ROWS[0][3]])
 
     def test_parity_register_rows_are_not_steward_work(self):
         """PR #1443 review P1: register rows stay on the Fleet screen, not in every check."""

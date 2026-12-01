@@ -45,7 +45,8 @@ from fleet.token_budget import opencode_context_tokens  # noqa: E402
 _UTILITIES = Path(__file__).resolve().parents[2] / "utilities"
 if str(_UTILITIES) not in sys.path:
     sys.path.insert(0, str(_UTILITIES))
-from dispatch_contract import dispatch_state_roots  # noqa: E402
+# dispatch_contract (about 45 modules) is imported where it is used: the session
+# card hook loads this module on every prompt only for `_human_language_text`.
 import opencode_runtime  # noqa: E402
 try:  # ends a detached child with the test that started it; no-op outside tests
     from detached_lifetime import bind as end_with_test  # noqa: E402
@@ -1639,6 +1640,7 @@ def selected_providers(profile="mini", pin_env="FLEET_TITLE_PROVIDER"):
         )
         policy = defaults.query_profile_policy(config, profile)
         allocation = defaults.query_allocation(config)
+        from dispatch_contract import dispatch_state_roots
         jobs = (Path(os.environ["AGENT_DISPATCH_JOBS"])
                 if os.environ.get("AGENT_DISPATCH_JOBS")
                 else dispatch_state_roots(home)[0] / "jobs.log")

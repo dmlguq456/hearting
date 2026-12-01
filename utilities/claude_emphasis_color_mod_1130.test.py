@@ -12,9 +12,12 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import json
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
+import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 MOD = ROOT / "adapters/claude/mods/emphasis-color"
@@ -312,10 +315,101 @@ class GeneratorTest(unittest.TestCase):
             self.assertTrue(self.stale(module))
             (plugin / "hooks").unlink(); moved.rename(plugin / "hooks")
             self.assertEqual(self.stale(module), [])
+            # a link named like the bytecode cache and a FIFO are stale too
+            (plugin / "hooks/__pycache__").rename(base / "cache"); (plugin / "hooks/__pycache__").symlink_to(base / "cache")
+            self.assertTrue(any(item.endswith("hooks/__pycache__") for item in self.stale(module)))
+            (plugin / "hooks/__pycache__").unlink()
+            os.mkfifo(plugin / "hooks/pipe")
+            self.assertTrue(any(item.endswith("hooks/pipe") for item in self.stale(module)))
+            (plugin / "hooks/pipe").unlink()
             listing = module.MOD_MARKETPLACE
             saved = listing.read_bytes()
             listing.unlink(); listing.symlink_to(base / "list.json"); (base / "list.json").write_bytes(saved)
             self.assertTrue(any(item.endswith("marketplace.json") for item in self.stale(module)))
+            listing.unlink(); listing.mkdir()
+            self.assertTrue(any(item.endswith("marketplace.json") for item in self.stale(module)), "a folder in the list's place is stale, not an error")
+
+    def files(self, module):
+        """Every file under the marketplace, with the `.new.`/`.old.` folders' names, so a leftover shows."""
+        listed = {str(p.relative_to(module.MOD_MARKET_ROOT)): p.read_bytes() for p in module.MOD_MARKET_ROOT.rglob("*") if p.is_file()}
+        return listed, sorted(p.name for p in module.MOD_ROOT.parent.iterdir())
+
+    def failing_move_into_place(self, module, restore_too):
+        real = os.replace
+        def replace(src, dst):
+            if Path(dst) == module.MOD_ROOT and (restore_too or ".new." in Path(src).name):
+                raise PermissionError("read-only folder")
+            return real(src, dst)
+        return mock.patch.object(module.os, "replace", replace)
+
+    def test_a_linked_marketplace_folder_is_refused_before_anything_is_written(self):
+        for folder in ("", ".claude-plugin", "plugins"):
+            with self.subTest(folder=folder or "root"), tempfile.TemporaryDirectory(prefix="emph-gen-") as td:
+                base = Path(td)
+                module = self.load(base)
+                other = base / "other"
+                other.mkdir(); (other / "theirs.json").write_text("theirs\n")
+                link = module.MOD_MARKET_ROOT / folder
+                link.parent.mkdir(parents=True, exist_ok=True); link.symlink_to(other)
+                with self.assertRaises(SystemExit):
+                    module.sync_mod()
+                self.assertEqual([(p.name, p.read_text()) for p in other.iterdir()], [("theirs.json", "theirs\n")])
+
+    def test_a_failed_last_move_puts_the_old_plugin_back_and_a_failed_restore_keeps_it_for_the_next_run(self):
+        with tempfile.TemporaryDirectory(prefix="emph-gen-") as td:
+            module = self.load(Path(td))
+            module.sync_mod()
+            old = self.files(module)
+            (module.MOD_SOURCE / "hooks/register.js").write_text("changed\n")
+            with self.failing_move_into_place(module, restore_too=False), self.assertRaises(PermissionError):
+                module.sync_mod()
+            self.assertEqual(self.files(module), old, "the old plugin is back in place; no .new./.old. folder is left")
+            with self.failing_move_into_place(module, restore_too=True), self.assertRaises(PermissionError), \
+                    mock.patch("sys.stderr"):
+                module.sync_mod()
+            self.assertFalse(module.MOD_ROOT.exists())
+            kept = [name for name in self.files(module)[1] if ".old." in name]
+            self.assertEqual(len(kept), 1, "the old copy stays in its .old. folder when it cannot go back")
+            self.assertEqual((module.MOD_ROOT.parent / kept[0] / module.MOD_NAME / "hooks/register.js").read_bytes(),
+                             old[0]["plugins/hearting-emphasis-color/hooks/register.js"])
+            module.sync_mod()
+            self.assertEqual(self.stale(module), [])
+            self.assertEqual(self.files(module)[1], [module.MOD_NAME])
+
+    def test_a_run_killed_between_the_two_moves_is_taken_back_by_the_next_run(self):
+        child = textwrap.dedent("""
+            import importlib.util, os, signal, sys
+            from pathlib import Path
+            base, generator = Path(sys.argv[1]), sys.argv[2]
+            spec = importlib.util.spec_from_file_location("g", generator)
+            g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+            g.ROOT, g.MOD_SOURCE, g.MOD_MARKET_ROOT = base, base / "adapters/claude/mods/emphasis-color", base / "adapters/claude/mods-marketplace"
+            g.MOD_MARKETPLACE, g.MOD_ROOT = g.MOD_MARKET_ROOT / ".claude-plugin/marketplace.json", g.MOD_MARKET_ROOT / "plugins" / g.MOD_NAME
+            real = os.replace
+            def replace(src, dst):
+                if Path(dst) == g.MOD_ROOT:
+                    os.kill(os.getpid(), signal.SIGKILL)
+                return real(src, dst)
+            os.replace = replace
+            g.sync_mod()
+        """)
+        with tempfile.TemporaryDirectory(prefix="emph-gen-") as td:
+            base = Path(td)
+            module = self.load(base)
+            module.sync_mod()
+            old = self.files(module)
+            (module.MOD_SOURCE / "hooks/register.js").write_text("changed\n")
+            killed = subprocess.run([sys.executable, "-B", "-c", child, str(base), str(self.GENERATOR)], capture_output=True, timeout=60)
+            self.assertEqual(killed.returncode, -signal.SIGKILL, killed.stderr)
+            self.assertFalse(module.MOD_ROOT.exists())
+            self.assertEqual(sorted(name.split(".")[2] for name in self.files(module)[1]), ["new", "old"])
+            # the next run puts the old copy back before anything else, so its own failure still leaves it
+            with mock.patch.object(module.shutil, "copy2", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                module.sync_mod()
+            self.assertEqual(self.files(module), old)
+            module.sync_mod()
+            self.assertEqual(self.stale(module), [])
+            self.assertEqual(self.files(module)[1], [module.MOD_NAME])
 
     def test_a_failed_copy_leaves_the_old_plugin_and_the_list_alone(self):
         with tempfile.TemporaryDirectory(prefix="emph-gen-") as td:
