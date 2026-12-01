@@ -286,8 +286,6 @@ class OwnerGrantStartFixture(unittest.TestCase):
                 nested_codex_home.mkdir(parents=True, exist_ok=True)
                 stack.enter_context(mock.patch.object(wrapper, "prepare_nested_codex_home",
                                                       return_value=nested_codex_home))
-                stack.enter_context(mock.patch.object(wrapper, "_core_grounding_dir",
-                                                      return_value=self.root / "bootstrap/core"))
             stack.enter_context(mock.patch.object(wrapper.shutil, "which", return_value=sys.executable))
             stack.enter_context(mock.patch.object(wrapper, "resolve_artifact_root", return_value=str(self.artifacts)))
             build_native_command = wrapper.shell_command

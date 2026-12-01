@@ -979,8 +979,8 @@ class AdapterV11Test(unittest.TestCase):
    canonical_state_root=DC.dispatch_state_root(jobs)
    self.assertIn(f"--writable-root {canonical_state_root}",result.stdout)
    self.assertNotIn(f"--writable-root {ROOT / '.dispatch'}",result.stdout)
-   if (ROOT/".core-grounding").is_dir():
-    self.assertIn(f"--writable-root {ROOT / '.core-grounding'}",result.stdout)
+   # A legacy `.core-grounding` left in the release tree is never reopened.
+   self.assertNotIn(f"--writable-root {ROOT / '.core-grounding'}",result.stdout)
    self.assertIn(f"--writable-root {claude_config / 'session-env'}",result.stdout)
    self.assertIn("nested_owner_writable_dirs=",result.stdout)
    self.assertIn("nested_codex_home=",result.stdout)
