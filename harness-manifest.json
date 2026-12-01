@@ -570,10 +570,10 @@
    "summary": "Ask one question at a time until what to make and what it is for are settled; write a task file a route can take as it is.",
    "invocation": {
     "class": "model-support",
-    "use_when": "Use when the person asks to settle what a request is for by interview; offer it in one line, never start it, when multi-step or hard-to-undo work lacks a purpose.",
+    "use_when": "Use when the person asks to settle what a request is for by interview. If multi-step or hard-to-undo work lacks a purpose one or two questions cannot supply, only suggest it in one line; never start it.",
     "not_for": "Not for primary routing, starting the work, frame direction research, outside research or specs."
    },
-   "argument_shape": "[<할 일 한 줄>]",
+   "argument_shape": "[<task in one line>]",
    "requires": {
     "capabilities": [],
     "units": []

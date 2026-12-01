@@ -11,7 +11,7 @@ This is the portable capability contract for `interview`: the opening session th
 | Group | `pre` |
 | Supported modes | `none` |
 | Portable meaning | Ask one question at a time until what to make and what it is for are settled; write a task file a route can take as it is. |
-| Argument shape | `[<할 일 한 줄>]` |
+| Argument shape | `[<task in one line>]` |
 
 ## Invocation Semantics
 
@@ -24,7 +24,7 @@ The person starts it. When multi-step or hard-to-undo work arrives without its p
 3. **One question at a time**, registered with `hearting run questions ask`: choices and one recommendation when there is something to pick, a free answer always open. Use the person's everyday words, not harness terms.
 4. **Limit.** About five questions by default. When the person says that is enough, settle with what is known. An unanswered question waits; elapsed time is not an answer (`roles/response-policy.md`, No answer is not a decision).
 5. **Check the understanding once at the end.** Say it back in one sentence with one edge case that follows from it ("in this case I would do this") and ask once whether it is right. If it is not, correct it and ask once more.
-6. **Write one task file** and show the person its path. Its first five lines, in the person's language: `의도:` / `Intent:`, `왜:` / `Why:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:`, and `완료:` / `Done:` with the check that will show it (`core/WORKFLOW.md §0.4`, Sealed intent). A line the person did not confirm ends with `(짐작)` / `(assumed)`. Below them: what was decided and why; the assumptions not yet confirmed, kept apart from the decisions; and the person's words, quoted.
+6. **Write one task file** and show the person its path. Its first five lines, in the person's language: `의도:` / `Intent:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:`, `완료:` / `Done:` with the check that will show it, and `왜:` / `Why:` (`core/WORKFLOW.md §0.4`, Sealed intent). A line the person did not confirm ends with `(짐작)` / `(assumed)`, and so does each unconfirmed `안 할 것` item. Below them: what was decided and why; the assumptions not yet confirmed, kept apart from the decisions; and the person's words as `원문: "…"` / `Original: "…"` lines.
 7. **Hand on; do not build.** Whether a new session builds it through `compose --start --prompt-file <task file>` or, for small work, this session does it now is the next step, and the existing intent card (`core/WORKFLOW.md §0.4`) confirms it.
 
 ## Artifact Ownership

@@ -15,7 +15,7 @@ This is adapter-owned output generated from `capabilities/interview.md`, not a r
 3. Before spec-changing work, run
    `adapters/opencode/bin/preflight.sh capability interview [cwd] [session-id]`.
 4. If the command receives arguments, map them to the portable argument shape:
-   `[<할 일 한 줄>]`.
+   `[<task in one line>]`.
 
 Portable contract excerpt:
 
