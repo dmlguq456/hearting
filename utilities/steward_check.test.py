@@ -2077,12 +2077,19 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
             "recipient": {"harness": "claude", "session_id": recipient}}), encoding="utf-8")
         path.chmod(0o600)
 
-    def request_scene(self, rows):
-        """The idle discussion session beside the holder's open records, through one due check."""
+    def request_scene(self, rows, targets=None, ended=(), successors=None):
+        """The idle discussion session beside the holder's open records, through one due check;
+        ``ended`` sessions read as ended, ``successors`` maps a session to its confirmed one."""
+        def liveness(harness, sid, agents=None, observation=None):
+            return "ended" if sid in ended else self.liveness
+
+        def successor(sid, harness=None, read_context=None):
+            return (successors or {}).get(sid, ("", ""))
         with mock.patch.object(SC, "_running_routes", lambda ids, sid: set()), \
-                mock.patch("dispatch_seat_handover.session_successor", return_value=("", "")):
+                mock.patch.object(SC, "_session_liveness", side_effect=liveness), \
+                mock.patch("dispatch_seat_handover.session_successor", side_effect=successor):
             work, decisions = self.real_open_work(rows=rows)
-        self.seen = {"targets": [target("dd", state="idle")], "pending_messages": 0,
+        self.seen = {"targets": targets or [target("dd", state="idle")], "pending_messages": 0,
                      "open_work": work, "user_decisions": decisions}
         self.register()
         self.step(T0 + INTERVAL)
@@ -2105,6 +2112,25 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         self.assertEqual(sent["required_action"], "assign-next")
         self.assertIn("[dd] waiting · 주인 없이 열린 일 → assign now", sent["text"])
         self.assertNotIn("백로그 묶음", sent["text"])
+
+    def test_a_request_whose_recipient_ended_is_open_work_again(self):
+        """RV-PR2076 r1: a recipient that ended without a final report leaves the request open
+        forever; its record must come back, not advise "nothing remains, release the role"."""
+        self.write_request(self.REQUEST, "open", recipient="sid-gone")
+        work, sent = self.request_scene(
+            self.REQUEST_ROWS, targets=[target("gone", liveness="ended", sid="sid-gone")],
+            ended={"sid-gone"})
+        self.assertEqual(work, [self.REQUEST_ROWS[0][3]])
+        self.assertNotEqual(sent["required_action"], "tidy-and-release")
+        self.assertIn("백로그 묶음", sent["text"])
+
+    def test_a_request_the_stewards_confirmed_predecessor_sent_is_still_handed_off(self):
+        """RV-PR2076 r1: the requester is followed to its confirmed successor, as delivery does."""
+        self.write_request(self.REQUEST, "partial", requester="sid-steward-old")
+        work, sent = self.request_scene(
+            self.REQUEST_ROWS, successors={"sid-steward-old": (SID, HARNESS)})
+        self.assertEqual(work, [])
+        self.assertNotIn("assign now", sent["text"])
 
     def test_a_request_record_hands_off_only_while_open_and_sent_by_this_session(self):
         for state, requester in (("final", SID), ("cancelled", SID), ("open", "sid-other")):

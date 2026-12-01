@@ -442,9 +442,10 @@ def _is_user_decision(row: dict, headline: str) -> bool:
     return bool(tags & _USER_DECISION_TAGS) or any(word in text for word in _USER_DECISION_WORDS)
 
 
-def _open_work(harness: str, session_id: str) -> tuple[list[str], list[str]]:
+def _open_work(harness: str, session_id: str, observation=None) -> tuple[list[str], list[str]]:
     """``(open work, awaiting the user)`` headlines for the holder's repository from the
-    existing Fleet work source (``fleet.session_work.observe``); ([], []) when unknown."""
+    existing Fleet work source (``fleet.session_work.observe``); ([], []) when unknown.
+    ``observation`` is the pass's shared liveness reading, reused for request recipients."""
     cwd = _holder_cwd(harness, session_id)
     if not cwd:
         return [], []
@@ -473,12 +474,12 @@ def _open_work(harness: str, session_id: str) -> tuple[list[str], list[str]]:
     # it comes back as the route's own completion. A finished route's unreceived result and
     # a record with no running route, or one that also names another session's or a finished
     # route, stay open work. Work named by a peer request this session sent and still open is
-    # the recipient's until its final report.
+    # the recipient's until its final report, unless that recipient has ended.
     try:
         from fleet.session_work import delegated
         handed = {id(row) for row in delegated(
             [row for row, _ in open_rows], lambda ids: _running_routes(ids, session_id),
-            lambda ids: _sent_open_requests(ids, harness, session_id))}
+            lambda ids: _sent_open_requests(ids, harness, session_id, observation))}
     except Exception:  # noqa: BLE001
         handed = set()
     work, decisions = [], []
@@ -490,9 +491,10 @@ def _open_work(harness: str, session_id: str) -> tuple[list[str], list[str]]:
     return work, decisions
 
 
-def _sent_open_requests(request_ids, harness, session_id) -> set:
+def _sent_open_requests(request_ids, harness, session_id, observation=None) -> set:
     """Which of these peer request ids this session sent (or its confirmed predecessor) and
-    are still open, from the request records alone; an unreadable record is not one."""
+    are still open to a recipient that has not ended, from the request records and the
+    existing liveness reading; an unreadable record is not one, an unknown recipient is."""
     import peer_request
     me = {"harness": harness, "session_id": session_id}
     sent = set()
@@ -500,7 +502,10 @@ def _sent_open_requests(request_ids, harness, session_id) -> set:
         record = peer_request.load(request_id)
         if (record is not None and record["state"] in peer_request._OPEN_STATES
                 and peer_request._same(peer_request.current_requester(record), me)):
-            sent.add(request_id)
+            recipient = peer_request.current_recipient(record)
+            if _session_liveness(recipient["harness"], recipient["session_id"],
+                                 observation=observation) != "ended":
+                sent.add(request_id)
     return sent
 
 
@@ -695,7 +700,7 @@ def _observe_role(harness: str, session_id: str) -> dict:
         if view is not None and _waiting(target) and target.get("session_id"):
             target["open_routes"] = count(view, target["session_id"])
     pending = _pending_count(module, harness, session_id)
-    work, decisions = _open_work(harness, session_id)
+    work, decisions = _open_work(harness, session_id, observation)
     lab = _observe_lab(cwds)
     return {"targets": targets, "pending_messages": pending,
             "open_work": work, "user_decisions": decisions, "lab": lab,
