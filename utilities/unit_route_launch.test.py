@@ -361,6 +361,54 @@ class UnitNeverStartedLegTest(UnitLegBase):
         row = W._rows(self.jobs)[W.attempt_id(self.route, "unit")][1]
         self.assertEqual(JOIN.unit_leg_reason_line(row),
                          f"Reason: the worker did not start ({self.REASON}); nothing ran.")
+        # Only that row gets the line: not a leg that ran, nor one somebody stopped.
+        self.assertEqual(JOIN.unit_leg_reason_line({k: v for k, v in row.items() if k != "launch_outcome"}), "")
+        self.assertEqual(JOIN.unit_leg_reason_line({**row, "failure_class": "cancelled"}), "")
+
+    def test_a_leg_stopped_before_its_worker_spawned_stays_a_stop(self):
+        # A person's stop can land while the launcher is still before spawn (the same slow check); the
+        # launcher then marks its own failure on the already closed row. That is a stop, not a failed
+        # start: the receipt stays `cancelled`, a subagent call is held, and nothing is offered to run again.
+        import native_subagent_redirect as redirect
+        import route_parent_close
+
+        def stopped_launch(metadata):
+            def launch(command, **kwargs):
+                self.commands.append(command)
+                aid = command[command.index("--attempt-id") + 1]
+                with self.jobs.open("a") as stream:
+                    stream.write(self.leg_row(self.route, self.path, status="done", harness="opencode",
+                                              launch_claimed="0", launch_outcome="never-launched", **metadata))
+                return subprocess.CompletedProcess(
+                    command, 69, f"check=failed\nreason={self.REASON}\nattempt_id={aid}\nchild_spawned=0\n", "")
+            return launch
+
+        cancelled = JOIN.CurrentDeliveryState(None, "", "", "", "done", "CANCELLED", True, 0, False,
+                                              cancelled=True, cancellation_requested=True)
+        stopped = JOIN.CurrentDeliveryState(None, "", "", "", "done", "", True, 0, False)
+        for end, state, metadata in (
+            ("parent close", cancelled, {"note": "cancelled-by-parent", "failure_class": "cancelled",
+                                         "parent_close_requested": "1", "parent_close_settled": "1"}),
+            ("Fleet stop", stopped, {"note": route_parent_close.STOP_NOTE, **route_parent_close.STOP_EVIDENCE}),
+        ):
+            with self.subTest(end=end):
+                self.jobs.write_text("")
+                self.commands.clear()
+                run = stopped_launch(metadata)
+                with mock.patch.object(W, "default_parent_session_id", return_value="parent"), \
+                        mock.patch.object(W, "prepare_task_request", return_value=None), \
+                        mock.patch.object(W, "join_selected_attempts", return_value={"state": "ready"}), \
+                        mock.patch.object(W, "current_delivery_state", return_value=state):
+                    first = W.start_work(self.route, self.path, self.jobs, run=run)
+                    again = W.start_work(self.route, self.path, self.jobs, run=run)
+                for receipt in (first, again):
+                    self.assertEqual((receipt["state"], receipt["parent_next"]), ("cancelled", "inspect-receipt"),
+                                     receipt)
+                    self.assertTrue(redirect.registered(receipt))
+                    self.assertTrue(redirect.registered(receipt, worker=True))
+                self.assertEqual(len(self.commands), 1)
+                row = W._rows(self.jobs)[W.attempt_id(self.route, "unit")][1]
+                self.assertEqual(JOIN.unit_leg_reason_line(row), "")
 
 
 class UnitTupleTest(UnitLegBase):

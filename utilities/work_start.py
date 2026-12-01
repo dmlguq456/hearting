@@ -3133,10 +3133,11 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
                     "launch_reason": reason, "unit_attempt_id": aid, "required_action": "resume-later",
                     "next_step": f"The unit worker did not start ({reason}); nothing ran. Run resume_command "
                         "again once the reason is cleared; it starts the same worker again."}
-    if _never_started(*rows[aid]):
+    if _never_started(*rows[aid]) and rows[aid][1].get("failure_class") != "cancelled":
         # Its launcher closed the row before the worker spawned (the owner's `owner-launch-not-started`):
         # no worker will answer, so say so now instead of following it. A caller that started it through a
         # subagent call then runs that call natively; the closed row's notice names the same reason.
+        # A leg someone stopped before it spawned is a stop, not a failed start: it keeps the cancelled receipt.
         launch = result["launches"][-1] if result["launches"] else {}
         reason = _launch_failure_reason(launch) if launch else "-"
         if reason == "-":
