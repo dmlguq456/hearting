@@ -145,7 +145,10 @@ def recorded_leg(meta) -> bool:
 
 def capacity_turn_options(source, argv) -> dict:
     """A replacement finishes the same logical turn, carrying its original request text."""
-    text = "Continue the unfinished work after the usage limit. Preserve any earlier completed findings."
+    from dispatch_attempt_policy import content_refusal
+    text = ("Do the requested work. Preserve any earlier completed findings."
+            if content_refusal(source.get("provider_failure_kind")) else
+            "Continue the unfinished work after the usage limit. Preserve any earlier completed findings.")
     for index, token in enumerate(argv[:-1]):
         if token == "--continuation-text":
             text = argv[index + 1]       # The interrupted turn's own request, even across another capacity stop.
@@ -472,6 +475,16 @@ def previous_result(jobs, prev_attempt_id, *, after_capacity=False) -> str:
     return ""
 
 
+def _refused_turn(jobs, prev_attempt_id) -> bool:
+    """Whether the interrupted turn ended on its provider's content refusal rather than a usage limit."""
+    from dispatch_attempt_policy import content_refusal
+    from dispatch_completion_join import exact_attempt_row
+    try:
+        return content_refusal(exact_attempt_row(Path(jobs), prev_attempt_id).metadata.get("provider_failure_kind"))
+    except Exception:  # noqa: BLE001 -- an unreadable row keeps the usage-limit wording
+        return False
+
+
 def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
     """What the continued turn is told. A woken session already holds the brief and the kernel's rules:
     it gets this turn's dispatch facts and text. A capacity retry finishes the existing report.
@@ -482,7 +495,9 @@ def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
     previous = previous_result(jobs, args.continues_attempt_id, after_capacity=after_capacity)
     carried = f"Previous turn's result (turn {number - 1}):\n{previous}\n\n" if previous else ""
     if after_capacity:
-        opening = "The worker stopped at a usage limit. Resume the interrupted turn"
+        opening = ("The earlier attempt ended without a result. Resume the interrupted turn"
+                   if _refused_turn(jobs, args.continues_attempt_id) else
+                   "The worker stopped at a usage limit. Resume the interrupted turn")
         report = ("Finish the interrupted turn's report under artifact_output_dir. "
                   "If that file already exists, continue from what is there. Keep earlier findings.")
         request = f"{carried}Request for the interrupted turn:\n{text.rstrip()}\n"

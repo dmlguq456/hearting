@@ -349,6 +349,21 @@ class TurnPromptTest(unittest.TestCase):
                         self.assertIn("Previous turn's result (turn 1)", text)
                         self.assertIn(prior, text)
 
+    def test_a_retry_after_a_provider_refusal_is_not_told_it_stopped_at_a_usage_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = Path(tmp) / "jobs.log"
+            jobs.write_text(f"2026-12-01T00:00:00Z\tdone\t1\tparent\ttask\tattempt_id={FIRST},attempt_schema_version=2,"
+                            "harness=codex,capability=unit,note=dead-missing-result,provider_failure_kind=cyberPolicy\n")
+            args = types.SimpleNamespace(**{**vars(self.args), "automatic_retry_of": FIRST})
+            with mock.patch.object(UC, "previous_result", return_value=""):
+                text = UC.turn_prompt(args, UC.SessionPlan("fresh", "harness-changed", "", ""), "", "THE BRIEF",
+                                      str(jobs))
+        self.assertIn("The earlier attempt ended without a result", text)
+        self.assertNotIn("usage limit", text)
+        refused = UC.capacity_turn_options({"attempt_id": FIRST, "provider_failure_kind": "cyberPolicy"}, [])
+        self.assertNotIn("usage limit", refused["--continuation-text"])
+        self.assertIn("usage limit", UC.capacity_turn_options({"attempt_id": FIRST}, [])["--continuation-text"])
+
 
 class KeepWindowTest(unittest.TestCase):
     DEFAULT = 3600
