@@ -3278,8 +3278,9 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
             return exhausted_attention(jobs, aid, source, family_record=family_record)
         result = {'state':'needs-attention','reason':reason,'source_attempt_id':aid,
                   'node': source.get('route_node') or '__owner__'}
-        if (reason.startswith('replacement-') or reason == 'pin-ignored-for-replacement') and getattr(exc,'detail',reason) != reason:
-            result['detail'] = str(exc.detail)[:240]
+        if ((reason.startswith('replacement-') or reason == 'pin-ignored-for-replacement'
+                or getattr(exc, 'retry_when', '')) and getattr(exc,'detail',reason) != reason):
+            result['detail'] = str(exc.detail)[:240]  # a typed wait names its record and cause
         elif not isinstance(exc, DC.DispatchContractError):
             result['detail'] = f'{type(exc).__name__}: {exc}'[:240]
         result.update(getattr(exc,'live',None) or {})

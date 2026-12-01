@@ -1122,6 +1122,33 @@ class ReplacementTest(unittest.TestCase):
                 self.assertNotIn(record['replacement_attempt_id'], R._rows(self.jobs.read_text().splitlines()))
                 self.assertEqual(R.recovery_delivery_state(self.jobs, 'att-source'), 'accepted')
 
+    def test_a_typed_wait_keeps_the_detail_its_error_already_carries(self):
+        # An unreadable seat lineage names its record and cause; the receipt used to drop that detail.
+        import dispatch_seat_handover as H
+        self.claim()
+
+        def unreadable(jobs, _aid, source):
+            with mock.patch.object(H, '_readable_lineage_signature',
+                                   side_effect=OSError('lineage-directory-changed')):
+                return R.route_authority.require_known(None, source, jobs)
+        result = R.advance(self.jobs, 'att-source', authority_check=unreadable,
+                           run=lambda *_args, **_kwargs: self.fail('launched'))
+        wait = R.route_authority.LINEAGE_UNREADABLE_WAIT
+        self.assertEqual((result['state'], result['reason'], result['next_action'], result['retry_when']),
+                         ('needs-attention', wait.reason, 'same-command', wait.retry_when), result)
+        self.assertEqual(result['detail'], 'handover-unreadable:attempt att-source, registered parent parent: '
+                                           'lineage-directory-changed')
+        # A replacement wait that already carried its detail keeps that one value.
+        waiting = R._completion_unobservable({'id': 'eval-spec'}, 'once the completion records read again')
+
+        def unobservable(*_args):
+            raise waiting
+        result = R.advance(self.jobs, 'att-source', authority_check=unobservable,
+                           run=lambda *_args, **_kwargs: self.fail('launched'))
+        self.assertEqual((result['reason'], result['detail'], result['next_action'], result['retry_when']),
+                         ('replacement-completion-unobservable', 'eval-spec', 'same-command',
+                          'once the completion records read again'))
+
     def test_registered_successor_wins_over_launcher_refusal(self):
         record = self.claim()
         def register_then_refuse(command, **_kwargs):

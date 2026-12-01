@@ -1136,6 +1136,17 @@ class WorkStartTest(unittest.TestCase):
         self.assertEqual((result['state'],result['reason']),('waiting-capacity','owner-capacity-wait'))
         self.assertEqual(result['retry_at'],'2099-01-01T00:00:00Z')
 
+    def test_a_frame_replacement_wait_keeps_its_detail_in_the_start_receipt(self):
+        self.start();self.ready=True
+        frame=W.attempt_id(self.route,'frame')
+        wait={'state':'needs-attention','reason':'handover-unreadable','source_attempt_id':frame,'node':'frame',
+              'next_action':'same-command','retry_when':'The seat lineage can be read again.',
+              'detail':'handover-unreadable:attempt '+frame+', registered parent parent: lineage-directory-changed'}
+        with mock.patch('dispatch_replacement.advance_batch',side_effect=lambda jobs,attempts,**kwargs:(set(attempts),[],[wait])):
+            result=self.start()
+        self.assertEqual((result['state'],result['reason'],result['next_action'],result['retry_when'],result['detail']),
+                         ('needs-attention','handover-unreadable','same-command',wait['retry_when'],wait['detail']),result)
+
     # -- an owner its launcher closed before spawning: nothing ran, so say "start again later" ----
     def _never_started_meta(self, aid):
         return {"attempt_id": aid, "parent_sid": "parent", "worker_type": "owner", "dispatch_depth": "1",
@@ -4575,6 +4586,37 @@ class NeverStartedReplacementNormalStartTest(unittest.TestCase):
         # Once the lineage reads again, the same command launches the replacement.
         again = self._cli_start()
         self.assertEqual(again.get("state"), "running", again)
+        self.assertEqual(len(self.launches), 1)
+
+    def test_unreadable_lineage_wait_names_its_record_and_cause_in_the_start_receipt(self):
+        # The first start after a handover meets an unreadable lineage: the receipt names the record and
+        # the cause the typed wait already carried (it arrived without `detail`); the next start runs.
+        import dispatch_seat_handover as handover
+        import route_authority
+        owner = self._seed_initial_owner()
+        self._finish_blocked(owner)
+        self._store(owner, "continue the host runs", "input-unreadable-detail")
+        self._handover(owner, "successor")
+        W.default_parent_session_id.return_value = "successor"
+        check = route_authority.require_replacement_parent
+
+        def unreadable(*args, **kwargs):
+            with mock.patch.object(handover, "_readable_lineage_signature",
+                                   side_effect=OSError("lineage-directory-changed")):
+                return check(*args, **kwargs)
+
+        with mock.patch.object(route_authority, "require_replacement_parent", unreadable):
+            result = self._cli_start()
+        self.assertEqual((result.get("reason"), result.get("next_action"), result.get("retry_when")),
+                         ("handover-unreadable", "same-command",
+                          route_authority.LINEAGE_UNREADABLE_WAIT.retry_when), result)
+        self.assertEqual(result.get("detail"), "handover-unreadable:attempt " + owner
+                         + ", registered parent parent: lineage-directory-changed", result)
+        self.assertEqual(result["replacement_attention"][0]["detail"], result["detail"])
+        self.assertEqual(self.launches, [])
+        again = self._cli_start()
+        self.assertEqual(again.get("state"), "running", again)
+        self.assertNotIn("detail", again)
         self.assertEqual(len(self.launches), 1)
 
     def test_off_chair_start_retains_correction_without_launching(self):
