@@ -3458,9 +3458,16 @@ def _bound_delivery_source(prompt_text: str, sid: str) -> str:
         return ""
 
 
+# Each envelope form peer-message's ``prompt_origin`` accepts contains one of these
+# literals: the `(peer-from:` / `(runtime-from:` trailer, a form-2 display text's
+# `↳ ` line or `— ` tail, Claude's `<cross-session-message`. A prompt with none of
+# them has no origin, so the reader (about 45 modules) is not loaded for it.
+_TRANSFER_PROMPT_MARKS = ("-from:", "↳ ", "— ", "<cross-session-message")
+
+
 def _current_request_origin(prompt_text: str, harness: str, sid: str) -> Optional[dict]:
     """Use the common transfer reader on this prompt only; never search nearby receipts."""
-    if not prompt_text:
+    if not isinstance(prompt_text, str) or not any(mark in prompt_text for mark in _TRANSFER_PROMPT_MARKS):
         return None
     try:
         import importlib.util
