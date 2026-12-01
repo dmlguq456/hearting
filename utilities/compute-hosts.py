@@ -3780,7 +3780,6 @@ def _report_run_end(run_dir, code, last_observation, now):
         import session_notice
         notify = session_notice.notify
         subject = "compute run, quiet" if quiet else "compute run"
-        host = meta.get("host") if isinstance(meta.get("host"), str) and meta.get("host") else None
         for target in notice_targets:
             if isinstance(target, dict):
                 harness, session_id = target.get("harness"), target.get("session_id")
@@ -3788,12 +3787,10 @@ def _report_run_end(run_dir, code, last_observation, now):
             else:
                 harness, session_id = target
                 lineage = None
-            # The end's code and host ride the receipt as fields, so the notice is judged by them
-            # and not by its words (`session_notice.RUN_FIELDS`).
             notify(harness, session_id,
                    key=f"compute-run:{run_id}:{harness}:{session_id}",
                    subject=subject, text=text, route_id=route.get("route_id") or "route-free",
-                   required_action="report-to-user", lineage=lineage, exit_code=code, host=host)
+                   required_action="report-to-user", lineage=lineage)
     except Exception:  # noqa: BLE001 -- the run and its exit code are already recorded
         return 0
     return 0
