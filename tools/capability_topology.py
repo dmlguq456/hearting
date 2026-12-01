@@ -693,7 +693,7 @@ def _parse_unit_frontmatter(unit, text):
         found = re.search(rf"^{name}:\s*([^#\n]+?)\s*(?:#.*)?$", block, re.MULTILINE)
         return found.group(1).strip() if found else None
 
-    fields = {name: scalar(name) for name in ("unit", "role", "worker_type", "read_only", "floor", "field")}
+    fields = {name: scalar(name) for name in ("unit", "role", "worker_type", "read_only", "floor", "field", "writes")}
     if fields["unit"] != unit:
         raise TopologyError(f"unit {unit}: frontmatter unit id mismatch ({fields['unit']!r})")
     if not fields["role"]:
@@ -702,6 +702,8 @@ def _parse_unit_frontmatter(unit, text):
         raise TopologyError(f"unit {unit}: invalid worker_type {fields['worker_type']!r}")
     if fields["read_only"] not in ("true", "false"):
         raise TopologyError(f"unit {unit}: read_only must be true or false")
+    if fields["writes"] is not None and (fields["writes"] != "output" or fields["read_only"] != "false"):
+        raise TopologyError(f"unit {unit}: writes is only `output`, and only with read_only: false")
     if fields["field"] is not None and fields["field"] not in FIELDS:
         raise TopologyError(f"unit {unit}: field must be one of {','.join(FIELDS)}")
     verdict = re.search(r"^io:\s*\n\s+verdict:\s*\[([^\]]*)\]", block, re.MULTILINE)

@@ -44,6 +44,10 @@ field: code                   # OPTIONAL default field (plan|design|code|lab|res
                               # common or ambiguous units leave it out and `compose --unit` then needs --field.
                               # The one home of this pairing (the `unit` route reads it).
 read_only: true               # the unit's NATURE; the concrete write_scope stays NODE-owned
+writes: output                # OPTIONAL, only with read_only: false: the body names no place of its own
+                              # and writes only the output folder its node gives it; only the `unit`
+                              # route reads it (it opens such a unit too). Absent = the unit may write
+                              # the source, and a unit route refuses it.
 stance: _shared/stance.md     # ref, or `none` for non-review units
 io:
   verdict: [PASS, FAIL, BLOCKED]   # verdict SEMANTICS; each surface renders its own syntax

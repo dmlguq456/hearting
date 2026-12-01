@@ -81,6 +81,10 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
     blocking = False   # the worker ends FAIL with its blocking findings instead of PASS
     report_head = PASS_HEAD   # the report's verdict line (the blocking scenario's closes a negative judgment)
     QUIET = 45         # seconds the woken session is watched for a further follow-up (blocking scenario)
+    unit_name = "qa/code-review"   # the unit the session opens, its compose arguments and the leg's worker type
+    unit_args: tuple = ()
+    worker_type = "review"
+    wake_marker = BLOCKER          # what the wake must carry (a review's blocking finding is its summary's item)
 
     def side_script(self, run):
         return None
@@ -118,7 +122,7 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
             if START in last and not any(r["reply"].get("shell") for r in earlier):
                 return Reply(shell=" ".join([
                     sys.executable, str(_base().SOURCE / "utilities" / "capability-route.py"), "compose", "--start",
-                    "--unit", "qa/code-review", "--pin", f"worker={run.harness}",
+                    "--unit", self.unit_name, *self.unit_args, "--pin", f"worker={run.harness}",
                     "--prompt-file", str(run.home.root / "brief.md"), "--cwd", str(run.home.workspace),
                     "--artifact-root", run.home.env["AGENT_ARTIFACT_ROOT"], "--unassigned",
                     "--slug", "hb-unit-route"]))
@@ -236,7 +240,7 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
         done = wait_for(lambda: (lambda rows: rows and rows[-1]["status"] in TERMINAL_STATES)(self.unit_rows()),
                         self.WAIT, 2)
         completed_at = time.time()
-        woke = wait_for(lambda: _carrying(resting_session_requests(run), BLOCKER, before), self.WAIT, 1)
+        woke = wait_for(lambda: _carrying(resting_session_requests(run), self.wake_marker, before), self.WAIT, 1)
         first = None
         run.wait_idle(8, 60)
         requests = resting_session_requests(run)
@@ -254,7 +258,7 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
         ev["worker_done"] = bool(done)
         # The summary reached the session either as a wake after it rested, or (when the worker ended before the
         # start command returned) inside the start result; both are the delivery. Which one is evidence.
-        carriers = woke or [r for r in requests if BLOCKER in r["text"]]
+        carriers = woke or [r for r in requests if self.wake_marker in r["text"]]
         ev["delivered_by"] = "wake" if woke else "start-receipt" if carriers else "none"
         if carriers:
             first = carriers[0]
@@ -262,11 +266,11 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
                 ev["wake_seconds"] = round(first["at"] - completed_at, 1)
             ev["wake_request_tail"] = first["last_text"][-1800:]
             ev["summary_in_wake"] = {name: name in first["text"] for name in
-                                     (BLOCKER, "issues", "report.md", "route rt-")}
+                                     (BLOCKER, "issues", "report.md", "route rt-", self.wake_marker)}
             ev["next_action_ran"] = any(f"{NEXT}-42" in r["text"] for r in requests[requests.index(first):])
-        ok = (rows and len(rows) == 1 and rows[-1].get("worker_type") == "review"
+        ok = (rows and len(rows) == 1 and rows[-1].get("worker_type") == self.worker_type
               and rows[-1].get("workflow_completion") == "runtime-v1" and carriers
-              and ev["summary_in_wake"]["report.md"] and ev["summary_in_wake"][BLOCKER])
+              and ev["summary_in_wake"]["report.md"] and ev["summary_in_wake"][self.wake_marker])
         if self.blocking:
             tail = first["last_text"] if carriers else ""
             ev["row_note"] = rows[-1].get("note") if rows else None
@@ -297,7 +301,7 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
                  + (f" after {ev['wake_seconds']}s" if woke else ""))
         if not rows or not done:
             return "inconclusive"
-        return "pass" if ok and (ev.get("next_action_ran") or self.blocking) else "fail"
+        return "pass" if ok and (ev.get("next_action_ran") or self.blocking or self.wake_marker != BLOCKER) else "fail"
 
 
 class UnitRouteBlockingScenario(UnitRouteScenario):
