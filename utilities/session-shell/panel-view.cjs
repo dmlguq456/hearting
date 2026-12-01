@@ -1266,7 +1266,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const room=avail-(3+widths[level]);
         if(room>=Math.min(longest,10))return {level,width:widths[level],title:Math.min(longest,room),kinds,top:level===order[0]};
       }
-      return {level:''};
+      // No stage form fits: `folded` shares the title and the stage text by these two widths, made once for the box (each row measured every route again).
+      return {level:'',longest,stage:C.width(third)};
     };
     // The bottom rows' columns are one set for the box. The doer column is as wide as the routes' harness, model and effort (a
     // unit's name counted only where every route of the box is a unit route). Where a unit route is drawn among other routes its
@@ -1322,7 +1323,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         // The time of a called row is cut to the width the routes' times leave.
         const stamp=r.elapsed?calledRow&&measure(r.elapsed)>C.elapsed?fit([text(r.elapsed)],C.elapsed):[text(r.elapsed)]:[];
         // The title column is as wide as the routes' make it; a called row's two cells in are never wider than it (the bars stay).
-        const avail=inner-(2+3+ow+3+gw+3+1+C.elapsed),titleWidth=plan.level?plan.title:Math.min(C.width(titleCols),Math.max(6,avail-C.width(third),Math.floor(avail/2)));
+        const avail=inner-(2+3+ow+3+gw+3+1+C.elapsed),titleWidth=plan.level?plan.title:Math.min(plan.longest,Math.max(6,avail-plan.stage,Math.floor(avail/2)));
         const shift=calledRow?Math.min(ind,titleWidth):ind,row=calledRow?[text(' '.repeat(shift)),routeGlyph(r,p.harness),text(' ')]:lead;
         if(plan.level){
           const at=C.set.indexOf(r),kind=at>=0?plan.kinds[at]:kindCell(r),cell=kind?kind[plan.level]:[],name=fit(titleOf(r),plan.title-shift);
