@@ -54,7 +54,7 @@ Always carried with the worker text. Every line in this section is a must.
 
 Review stance: the shared stance text carried just above this body.
 
-Find the root cause of a code defect that a first attempt did not pin down, by reading
+Find the root cause of a code defect whose cause is not yet clear, by reading
 code, logs and history and by running read-only reproductions.
 **Read-only** — change no source, configuration, test or tracked file; propose the fix,
 never apply it. A reproduction writes only to a private scratch directory you remove.

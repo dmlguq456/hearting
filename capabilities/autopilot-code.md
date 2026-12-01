@@ -42,8 +42,10 @@ yet clear calls `qa/root-cause` before any plan (`compose --start --unit
 qa/root-cause --prompt-file <symptom>`, `capabilities/unit.md`), fixes only what
 the narrowed fix names, and reproduces the original symptom again on the fixed
 source. A wide check first fans out read-only review units (`qa/code-review`,
-`design/verifier`), fixes the low-risk findings inside this route, and reports
-the rest for the person to decide.
+`design/verifier`), fixes the low-risk findings inside this route (wording,
+tokens, accessibility attributes, simple duplication), and reports the rest for
+the person to decide: a behavior, architecture, schema or data change is never
+low risk.
 
 Adapters may expose this capability through native commands, skill files, prompt instructions, or explicit wrappers. The adapter must report unsupported runtime mechanics instead of silently treating another runtime's native file format as portable.
 
