@@ -1439,6 +1439,14 @@ def _fixed_provider_refusal(kind, source):
             and refused_candidate(source) is not None)
 
 
+def _refusal_reselect(jobs, aid, source):
+    """A settled no-alternative refusal: the parent's next explicit start may run its exact claim
+    again with a new pin or model (the selector still leaves the refused pair out)."""
+    attention = _read(_directory(jobs) / "attention/by-source" / (_id(aid) + ".json")) or {}
+    return (refused_candidate(source) is not None
+            and (attention.get("attention") or {}).get("reason") == PROVIDER_REFUSAL_NO_ALTERNATIVE)
+
+
 def _provider_refusal_attention(source):
     return {"state": "needs-attention", "reason": PROVIDER_REFUSAL_NO_ALTERNATIVE,
             "source_attempt_id": source["attempt_id"], "node": source.get("route_node") or "__owner__",
@@ -2415,6 +2423,7 @@ def validate_claim_source(jobs, lines, record, *, owned_launch=None):
         raise DC.DispatchContractError('replacement-claim-drift')
     rows = _rows(lines); prior = record['original_attempt_id']
     if (recovery_delivery_state(jobs, prior) == 'settled'
+            and not (prior in rows and _refusal_reselect(jobs, prior, rows[prior][1]))
             and not _identity_refusal_reentry(jobs, lines, prior, record, allow_registered=True,
                                               allow_launch_claimed=True, owned_launch=owned_launch)):
         raise DC.DispatchContractError('replacement-duty-settled')
@@ -2761,10 +2770,11 @@ def _command(jobs, record, source, replay):
     if prompt.is_symlink() or (not _write_once(prompt.parent,prompt,raw) and prompt.read_bytes()!=raw):
         raise DC.DispatchContractError('replacement-task-conflict')
     unit = source.get('capability') == 'unit'
-    if ((source.get('worker_type') == 'frame' or unit)
-            and (record.get('proof') or {}).get('death_kind') == 'capacity'):
+    kind = (record.get('proof') or {}).get('death_kind')
+    if (source.get('worker_type') == 'frame' or unit) and kind == 'capacity' or unit and kind == 'runtime':
         # Use the route's ordinary selector and the node's sealed profile, scope and role.
-        # A unit also uses the normal continuation session decision and the unfinished cycle.
+        # A unit also uses the normal continuation session decision and the unfinished cycle;
+        # after a provider refusal (its only `runtime` end) the selector leaves the refused pair out.
         command = [sys.executable, str(root/'utilities/dispatch-owner.py'), '--start',
                    '--route-evidence', record['route_file'], '--route-node', source['route_node'],
                    '--jobs', str(Path(jobs).resolve()), '--worktree', replay['worktree'],
@@ -3069,10 +3079,8 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
     if recovery_delivery_state(jobs, aid) == "settled":
         if not resume_capacity:
             return {"state": "not-applicable"}
-        attention = _read(_directory(jobs) / "attention/by-source" / (_id(aid) + ".json")) or {}
-        can_reselect = (refused_candidate(source) is not None
-                        and (attention.get("attention") or {}).get("reason") == PROVIDER_REFUSAL_NO_ALTERNATIVE)
-        if not can_reselect and not _identity_refusal_reentry(jobs, lines, aid, allow_registered=True):
+        if not _refusal_reselect(jobs, aid, source) and not _identity_refusal_reentry(
+                jobs, lines, aid, allow_registered=True):
             return {"state": "not-applicable"}
     unit = source.get('capability') == 'unit'
     if unit and not resume_capacity:
@@ -3119,7 +3127,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
             moved = (route_authority.moved_owner_harness(current_route, launch_input(jobs, aid, source).get('harness'))
                      if source.get('worker_type') == 'owner' else None)
             hold_source = {**source, 'harness': moved, 'model': None} if moved else source
-            hold = None if refused and source.get("worker_type") == "owner" else _capacity_hold(
+            hold = None if refused and (unit or source.get("worker_type") == "owner") else _capacity_hold(
                 jobs, hold_source, None if moved else _retry_model(source, kind),
                 allow_frame_peer=(kind == "capacity" and source.get("worker_type") == "frame"))
             if unit:
@@ -3236,7 +3244,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                 'attempt_id':replacement,'record':record,'launcher_exit':completed.returncode,
                 'launcher_diagnostic':'\n'.join(output.splitlines()[-20:]),
                 'source_attempt_id':aid,'node':source.get('route_node') or '__owner__'}
-        if completed.returncode == 64 and reason == 'replacement-launch-pending':
+        if completed.returncode in {64, 73} and reason == 'replacement-launch-pending':
             # Only the final structured check can establish this returned refusal;
             # selection traces and an earlier failed check are not its result.
             final_check = {}
@@ -3244,9 +3252,20 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                 key, separator, value = line.partition('=')
                 if separator and key == 'check':
                     final_check = {'check': value}
-                elif separator and final_check and key in {'reason', 'detail'}:
+                elif separator and final_check and key in {'reason', 'detail', 'attempt_id'}:
                     final_check[key] = value
-            if (final_check.get('check') == 'failed'
+            # A refusal before this exact attempt started (its own row closed never-launched,
+            # the same parent) keeps the existing wait its reason names; anything else stays pending.
+            proven = (completed.returncode == 73 and final_check.get('check') == 'failed'
+                      and final_check.get('reason') in {'admission-busy', 'handover-unreadable'}
+                      and final_check.get('attempt_id', replacement) == replacement
+                      and current and never_started(current[0][1], current[1]))
+            try:
+                proven = proven and route_authority.replacement_parent_matches(source, current[1], jobs, lineage=True)
+            except DC.DispatchContractError:
+                proven = False  # the parent cannot be read now: the current judgment (launch pending) waits
+            refusal = final_check.get('reason') if proven else None
+            if (completed.returncode == 64 and final_check.get('check') == 'failed'
                     and final_check.get('reason') == 'headless-main-session-only-model'):
                 result.update(
                     reason=final_check['reason'],
@@ -3256,6 +3275,15 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                         'before resuming the same replacement claim.')
                 if 'detail' in final_check:
                     result['detail'] = final_check['detail'][:240]
+            elif refusal == 'handover-unreadable':
+                wait = route_authority.lineage_unreadable_wait(current[1], jobs)
+                result.update(reason=wait.reason, next_action=wait.next_action,
+                              retry_when=wait.retry_when, detail=wait.detail[:240])
+            elif refusal == 'admission-busy' and source.get('worker_type') == 'owner':
+                result.update(reason='owner-launch-not-started', required_action='resume-later',
+                              launch_reason=refusal, next_step='The owner did not start (admission-busy); '
+                              'nothing ran and nothing failed. Run resume_command again later (after about '
+                              'a minute); it starts the owner again.')
         return result
     except (DC.DispatchContractError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         reason = getattr(exc,'reason','replacement-observation-unavailable')
@@ -3278,8 +3306,9 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
             return exhausted_attention(jobs, aid, source, family_record=family_record)
         result = {'state':'needs-attention','reason':reason,'source_attempt_id':aid,
                   'node': source.get('route_node') or '__owner__'}
-        if (reason.startswith('replacement-') or reason == 'pin-ignored-for-replacement') and getattr(exc,'detail',reason) != reason:
-            result['detail'] = str(exc.detail)[:240]
+        if ((reason.startswith('replacement-') or reason == 'pin-ignored-for-replacement'
+                or getattr(exc, 'retry_when', '')) and getattr(exc,'detail',reason) != reason):
+            result['detail'] = str(exc.detail)[:240]  # a typed wait names its record and cause
         elif not isinstance(exc, DC.DispatchContractError):
             result['detail'] = f'{type(exc).__name__}: {exc}'[:240]
         result.update(getattr(exc,'live',None) or {})

@@ -522,7 +522,7 @@ def compact_diagnostic(output: str, limit: int = 1000) -> str:
     return value[:limit] or "-"
 
 
-def load_node(route_path: Path, node_id: str, launch_phase: str) -> tuple[dict, dict]:
+def load_node(route_path: Path, node_id: str, launch_phase: str, jobs=None) -> tuple[dict, dict]:
     route = json.loads(route_path.read_text(encoding="utf-8"))
     verify = subprocess.run(
         [sys.executable, str(ROOT / "utilities/capability-route.py"), "verify", "--route", str(route_path),
@@ -548,7 +548,7 @@ def load_node(route_path: Path, node_id: str, launch_phase: str) -> tuple[dict, 
                              "no stage fallback chain; follow your Route steps")
         try:
             import worker_bootstrap as wb
-            step = wb.human_run_step(route, route_path, node)
+            step = wb.human_run_step(route, route_path, node, jobs)
         except Exception:  # the refusal stands without its advisory command
             step = ""
         if step:
@@ -2420,7 +2420,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 "legacy-broker-route-read-only",76,
                 contract_version=str(raw_contract or 1),child_spawned="0",
             )
-        route, node = load_node(args.route, args.node, args.action)
+        route, node = load_node(args.route, args.node, args.action, args.jobs)
         args.reviewed_evidence = drop_inapplicable(node, args.reviewed_evidence)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         detail = str(exc)

@@ -10,7 +10,8 @@ no collection, no install follow, until someone read the terminal again.
 * a frame's write runs on one helper thread and the loop waits at most ``WRITE_BUDGET``
   for it; a write still blocked after that finishes by itself once the terminal reads;
 * while that write is pending, or the terminal says it cannot take a byte, frames are
-  skipped without touching curses (curses is not thread-safe) and input reads wait;
+  skipped without touching curses (curses is not thread-safe) and input reads wait; once
+  the terminal has not taken the frame for ``QUIT_GRACE``, keys are read past curses;
 * when output comes back after a stall of ``REPAINT_AFTER`` or more, the next frame
   repaints every line without first clearing the terminal;
 * ``hold_reason`` lets install follow wait instead of exec'ing a new release into a
@@ -27,11 +28,12 @@ Quitting is the one exception to keeping every byte: ``settle`` waits for the fr
 flight before anything is written past curses or curses restores the terminal, and a
 terminal that has not taken that frame within ``QUIT_GRACE`` (or a second Ctrl-C) gets the
 unread frame dropped from its output queue, so q or Ctrl-C never waits on a terminal that
-stopped reading. Nothing here closes the window or signals a process. A hangup still ends
-Fleet exactly as before.
+stopped reading (a q typed while such a frame is in flight is read past curses). Nothing
+here closes the window or signals a process. A hangup still ends Fleet exactly as before.
 """
 from contextlib import contextmanager
 import functools
+import os
 import select
 import sys
 import threading
@@ -69,6 +71,13 @@ def _cells(text):
                for char in text)
 
 
+def _fileno(stream):
+    try:
+        return stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def _span(seconds):
     seconds = max(0, int(seconds))
     count, unit = ((seconds, "second") if seconds < 60 else (seconds // 60, "minute") if seconds < 3600
@@ -89,7 +98,7 @@ class ScreenGuard:
         self._probe = writable
         self._clock = clock
         self._screen = None
-        self._fd = None
+        self._fd = self._input_fd = None
         self._request = threading.Event()
         self._done = threading.Event()
         self._done.set()
@@ -109,14 +118,13 @@ class ScreenGuard:
 
     # -- wiring ---------------------------------------------------------------------------------
 
-    def attach(self, screen, fd=None):
+    def attach(self, screen, fd=None, input_fd=None):
         self._screen = screen
         if fd is None:
-            try:
-                fd = sys.stdout.fileno()
-            except (AttributeError, OSError, ValueError):
-                fd = None
+            fd = _fileno(sys.stdout)
+            input_fd = _fileno(sys.stdin) if input_fd is None else input_fd
         self._fd = fd
+        self._input_fd = input_fd
         return self
 
     @contextmanager
@@ -334,7 +342,21 @@ class ScreenGuard:
     def getch(self, *args):
         if not self._done.is_set():
             delay = self._delay_ms
-            self._done.wait(self._budget if delay is None or delay < 0 else delay / 1000.0)
+            wait = self._budget if delay is None or delay < 0 else delay / 1000.0
+            stalled = self._stalled_since
+            if self._input_fd is None or stalled is None or self._clock() - stalled < QUIT_GRACE:
+                self._done.wait(wait)
+                return -1
+            # The terminal has not taken this frame for QUIT_GRACE: it is not reading, and the
+            # write may never end. With keypad off curses reads one byte per key read, so
+            # reading that byte here keeps the order and leaves curses to the writer; q quits.
+            try:
+                if select.select((self._input_fd,), (), (), wait)[0]:
+                    key = os.read(self._input_fd, 1)
+                    if key:
+                        return key[0]
+            except (OSError, ValueError):
+                pass
             return -1
         return self._screen.getch(*args)
 

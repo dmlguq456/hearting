@@ -238,6 +238,56 @@ class SessionNoticeTest(unittest.TestCase):
                     self.assertEqual(N.compute_run_exit(receipt(text, key)), 0)
         self.assertIsNone(N.compute_run_exit(receipt(ended.format(0) + tail, key="compute-run:")))
 
+    def test_a_compute_runs_end_is_judged_by_its_fields_and_an_older_one_by_its_words(self):
+        run = "h-20261114-101010-x"
+        tail = f"; read it with: compute-hosts tail {run}"
+        old = {"schema_version": 1, "kind": "notice", "subject": "compute run", "required_action": "report-to-user",
+               "key": f"compute-run:{run}:claude:sid-1", "text": f"run {run} on h ended with exit 6" + tail}
+        # A notice written before the fields is read from its words, as before.
+        self.assertEqual((N.compute_run_exit(old), N.classify(old)), (6, N.ATTENTION))
+        self.assertEqual(N.compute_run_exit({**old, "host": "h"}), 6)   # a host alone does not decide the end
+        # A notice with the fields is judged by them, whatever its words say (a later catalog wording).
+        reworded = {**old, "text": f"{run} finished; see compute-hosts tail {run}"}
+        self.assertIsNone(N.compute_run_exit(reworded))
+        for code, kind in ((0, N.ROUTINE), (6, N.ATTENTION), (-9, N.ATTENTION)):
+            with self.subTest(code=code):
+                receipt = {**reworded, "exit_code": code, "host": "h"}
+                self.assertEqual(N.validate(receipt), receipt)
+                self.assertEqual((N.compute_run_exit(receipt), N.classify(receipt)), (code, kind))
+        # When the field and the words disagree, the field wins.
+        normal = {**old, "text": f"run {run} on h ended with exit 0" + tail}
+        self.assertEqual(N.classify(normal), N.ROUTINE)
+        self.assertEqual(N.classify({**old, "exit_code": 0, "host": "h"}), N.ROUTINE)
+        self.assertEqual(N.classify({**normal, "exit_code": 3, "host": "h"}), N.ATTENTION)
+        self.assertTrue(N.wakes_resting_recipient({"receipt": {**normal, "exit_code": 3, "host": "h"}}))
+        quiet = {**normal, "subject": "compute run, quiet"}
+        self.assertTrue(N.is_quiet({**quiet, "exit_code": 0, "host": "h"}))
+        self.assertFalse(N.is_quiet({**quiet, "exit_code": 3, "host": "h"}))
+        # The fields are optional and typed; a receipt with anything else is no notice.
+        for bad in ({"exit_code": True}, {"exit_code": "0"}, {"exit_code": None}, {"exit_code": 0.0},
+                    {"host": ""}, {"host": 7}, {"exit_code": 0, "other": 1}):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "notice-shape-invalid"):
+                    N.validate({**normal, **bad})
+                self.assertEqual(N.classify({**normal, **bad}), N.PROGRESS)
+
+    def test_every_harness_stores_a_runs_exit_code_and_host_in_one_receipt_shape(self):
+        run = "h-20261114-101010-x"
+        receipts = {}
+        for harness in ("claude", "codex", "opencode"):
+            with mock.patch("peer_obligations.ensure_normal_runner", return_value=False), \
+                 mock.patch("peer_obligations.request_dispatch_reconciliation", return_value=False):
+                record = N.notify(harness, "sid-" + harness, key=f"compute-run:{run}", subject="compute run",
+                                  text=f"run {run} on h ended with exit 0; read it with: compute-hosts tail {run}",
+                                  required_action="report-to-user", jobs=self.jobs, exit_code=0, host="h")
+            self.assertEqual(N.validate_pending_record(record), record["receipt"])
+            receipts[harness] = record["receipt"]
+        self.assertEqual(receipts["claude"], receipts["codex"])
+        self.assertEqual(receipts["claude"], receipts["opencode"])
+        self.assertEqual(set(receipts["claude"]), N.KEYS | N.RUN_FIELDS)
+        self.assertEqual((receipts["claude"]["exit_code"], receipts["claude"]["host"]), (0, "h"))
+        self.assertEqual(set(self.notify()["receipt"]), N.KEYS)   # any other notice keeps its shape
+
 
 class MessageNoticeBoundaryTests(unittest.TestCase):
     def test_context_sweep_cannot_claim_or_ack_the_peer_couriers_message_answer(self):

@@ -75,7 +75,7 @@ def _relations_generation():
             continue
         paths.append((os.fspath(directory), dispatch._stat_stamp(directory)))
         for child in directories:
-            if child.name == 'obligations' or not child.is_dir():
+            if child.name in {'obligations', 'runner-duties'} or not child.is_dir():
                 continue
             paths.append((os.fspath(child), dispatch._stat_stamp(child)))
             paths.extend((os.fspath(path), dispatch._stat_stamp(path))

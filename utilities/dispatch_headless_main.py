@@ -253,6 +253,16 @@ def assignment_prompt_tail(h, args, task: str, *, heartbeat: str, commit_clause:
     )
 
 
+def unit_leg_ending(h, worker_type) -> str:
+    """How a unit route's worker ends: the kernel's closing contract, without the paragraph that only a
+    supervised owner reads, how a review opens its report, and the one ending rule. The terminal reader
+    takes only that three-line end, so every turn of the leg is told it."""
+    import worker_bootstrap as wb
+    contract = "\n\n".join(paragraph for paragraph in wb.worker_terminal_contract(h.ROOT).split("\n\n")
+                            if "supervised owner" not in paragraph)
+    return f"{contract}\n\n{wb.unit_verdict_prompt(worker_type)}{wb.worker_ending_prompt()}"
+
+
 def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | None:
     """The whole first instruction of a unit route's worker, or None when this launch is not one.
 
@@ -275,16 +285,17 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
         if unit_continue.is_review_reply(route, args) or unit_continue.frame_reply_origin(args, route):
             task = unit_continue.review_reply_prompt(plan, task)
         elif plan is not None and plan.kind == "resumed":
-            # The woken session holds the brief and the kernel's rules already: only this turn's facts and text.
-            return unit_continue.turn_prompt(args, plan, dispatch_metadata_prompt(h, args), task, args.jobs_path)
+            # The woken session holds the brief and the kernel's rules already: only this turn's facts and text,
+            # and how to end, which a long or compacted session no longer reliably holds (11-21: a closure check
+            # told only "End as before" wrote its report and ended on `artifact:` and `verdict: PASS` without
+            # `blocker:`, so its success read as a malformed handoff and came as an attention notice).
+            return (unit_continue.turn_prompt(args, plan, dispatch_metadata_prompt(h, args), task, args.jobs_path)
+                    + "\n" + unit_leg_ending(h, args.worker_type))
         else:
             task = unit_continue.turn_prompt(args, plan, "", task, args.jobs_path)
     persona = wb.unit_persona_body(h.ROOT, args.unit, wb.unit_route_field(args)) or ""
     stance = wb.unit_stance_text(h.ROOT, args.unit)
     unit_text = "\n\n".join(part for part in (stance if stance and stance not in persona else "", persona) if part)
-    # The kernel's closing contract, without the paragraph that only a supervised owner reads.
-    contract = "\n\n".join(paragraph for paragraph in wb.worker_terminal_contract(h.ROOT).split("\n\n")
-                            if "supervised owner" not in paragraph)
     # A support leg (a lookup) starts no other worker, as `roles/worker-types/support.md` says: it is not told how.
     call = "" if args.worker_type == "support" else f"{wb.unit_call_prompt(h.ROOT)}\n"
     return (f"{unit_text}\n\n"
@@ -295,9 +306,7 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
             f"{wb.unit_bootstrap_prompt(args, task, os.environ)}"
             f"Assignment:\n{task.rstrip()}\n\n"
             f"{wb.node_scope_prompt(scope)}\n"
-            f"{contract}\n\n"
-            f"{wb.unit_verdict_prompt(args.worker_type)}"
-            f"{wb.worker_ending_prompt()}")
+            f"{unit_leg_ending(h, args.worker_type)}")
 
 
 def registry_gates(h, args, action: str, *, agent_home: Path, jobs: Path) -> int | None:

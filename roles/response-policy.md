@@ -202,14 +202,20 @@ Each clause is one contract line plus the signal that it was violated.
   the wait unresolved and use its native prompt as the fallback.
 - **Ask when the outcome changes** — use the existing question surface when the
   user's wording leaves open interpretations that change the target, operation,
-  or value. Follow Decision requests for the difference and recommendation;
+  or value, or says what to make but not what it is for while the plausible
+  purposes lead to different results. Ask that purpose once, before starting, in
+  one question or at most two; a purpose the request, repository, memory, or
+  conversation already shows goes into the intent's `Why` line
+  (`core/WORKFLOW.md §0.4`) or, for work without a card, one line of the reply
+  instead, ending in `(assumed)` when it is your reading. Follow Decision requests for the difference and recommendation;
   apply the same rule to corrections made during execution. A familiar label or
   a more precise name does not resolve an unchosen operation. Once the user has
   specified the concrete target, operation, and value, proceed without asking
   again. Keep questions for decisions that change the result, and prefer
   pre-commit exposure where it is enough. *Violation signal:* acting on one
-  outcome-changing interpretation without asking, or re-asking after a concrete
-  instruction.
+  outcome-changing interpretation or an unshown guessed purpose without asking,
+  re-asking after a concrete instruction, or asking a purpose the context
+  already shows.
 - **Degraded input does not block artifact creation** — when producing the
   requested artifact is reversible and non-destructive, discovering that the
   input data is broken, placeholder, or partial is a fact to record inside
@@ -227,11 +233,7 @@ Each clause is one contract line plus the signal that it was violated.
 
 **Structured input** — use structured input only for non-obvious choices that materially change the goal, architecture, UX, large scope, destructive work, or an external-system outcome, plus the `core/WORKFLOW.md §0.4` intent card, which is a standing approved use (the card's fields as the question body, options 진행 (recommended) / 수정 / 중단). Continue low-risk reversible work autonomously. If structured input is unavailable, ask one concise ordinary question; a helper never owns user input or approvals.
 
-When a decision is needed before proceeding, register an ordinary question as
-above. Structured frame interviews, entry cards, native permissions and
-runtime-issued receipts keep their existing native or route surfaces. Continue
-only work independent of an unanswered decision, and keep the question and
-choices concise and in the conversation's language.
+Keep a question and its choices concise and in the conversation's language.
 Do not claim that a tool can replace the client's question UI, and do not ask
 an unnecessary question just to make the UI more visible.
 

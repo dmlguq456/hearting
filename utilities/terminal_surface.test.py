@@ -12,6 +12,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 
 import hashlib
 import copy
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -1074,6 +1076,116 @@ class TidyCallerTest(_IsolatedMixin, unittest.TestCase):
             self.assertEqual(fake.mutations(), [])
 
 
+def _hold_claim(surface, workspace):
+    """Another holder's workspace claim: its own open file, as another process holds it."""
+    path = ts._peer_message().peer_state_root() / "peer-starts" / f"{surface.lock_key(workspace)}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    return handle
+
+
+def _within(seconds, call):
+    """``call()`` in a thread: (finished, value). A call still waiting is not left hanging the suite."""
+    box = []
+    worker = threading.Thread(target=lambda: box.append(call()), daemon=True)
+    worker.start()
+    worker.join(seconds)
+    return not worker.is_alive(), (box[0] if box else None)
+
+
+class TidyTabTest(_IsolatedMixin, unittest.TestCase):
+    """The tab a closed pane left is arranged once, and only on a claim free right now."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch("session_tidy.is_worker", return_value=False)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def retired(before, gone="w1:p0"):
+        """A canonical tab of ``before`` panes after Herdr closed ``gone``: its sibling takes its place."""
+        fake = FakeTidyHerdr(before)
+        fake.canonical()
+        fake.trees["w1:t1"] = fake.remove(fake.trees["w1:t1"], gone)
+        del fake.panes[gone]
+        return fake
+
+    @staticmethod
+    def rows(fake):
+        layout = fake.layout_snapshot("w1:t1")
+        return [sum(p["rect"]["y"] == y for p in layout["panes"])
+                for y in sorted({p["rect"]["y"] for p in layout["panes"]})]
+
+    @staticmethod
+    def move_to_another_tab(fake, pane):
+        """The person drags ``pane`` into a tab of their own (an editor tab)."""
+        fake.trees["w1:t1"] = fake.remove(fake.trees["w1:t1"], pane)
+        fake.trees["w1:t2"] = pane
+        fake.panes[pane]["tab_id"] = "w1:t2"
+        fake.tabs.append({"tab_id": "w1:t2", "workspace_id": "w1", "number": 2, "label": "editor"})
+
+    def test_a_close_leaves_a_tab_uneven_that_one_tidy_evens_keeping_order_focus_and_terminals(self):
+        for before, uneven, even in ((3, [1, 1], [2]), (4, [1, 2], [2, 1]), (6, [2, 3], [3, 2])):
+            with self.subTest(before=before):
+                fake = self.retired(before)
+                self.assertEqual(self.rows(fake), uneven)
+                order = [p["pane_id"] for p in ts._reading(fake.layout_snapshot("w1:t1"))]
+                identity = {p: (v["terminal_id"], v["shell_pid"]) for p, v in fake.panes.items()}
+                focus = (fake.focused_pane, fake.focused_tab)
+                result = ts.tidy_tab(ts.HerdrSurface(fake), "w1", "w1:t1", list(fake.panes))
+                self.assertEqual((result.notes, result.changed), ([], True), result)
+                self.assertEqual(self.rows(fake), even)
+                self.assertEqual(result.panes, order)  # reading order kept: nobody is sent to the front
+                self.assertEqual((fake.focused_pane, fake.focused_tab), focus)
+                self.assertEqual(identity, {p: (v["terminal_id"], v["shell_pid"]) for p, v in fake.panes.items()})
+                self.assertEqual([t["tab_id"] for t in fake.tabs], ["w1:t1"])
+                fake.calls.clear()
+                again = ts.tidy_tab(ts.HerdrSurface(fake), "w1", "w1:t1", list(fake.panes))
+                self.assertEqual((again.notes, again.changed, fake.mutations()), ([], False, []))
+
+    def test_a_busy_claim_or_a_worker_skips_the_tidy_at_once_and_reads_nothing(self):
+        fake = self.retired(4)
+        surface = ts.HerdrSurface(fake)
+        held = _hold_claim(surface, "w1")
+        try:
+            finished, result = _within(5, lambda: ts.tidy_tab(surface, "w1", "w1:t1", ["w1:p1"]))
+            self.assertTrue(finished, "the tidy waited for a claim another holder has")
+            self.assertIsNone(result)
+        finally:
+            held.close()
+        self.assertEqual((fake.calls, ts._HELD), ([], set()))
+        with mock.patch("session_tidy.is_worker", return_value=True):
+            self.assertIsNone(ts.tidy_tab(surface, "w1", "w1:t1", ["w1:p1"]))
+        self.assertEqual(fake.calls, [])
+        # The same tab is evened once the claim is free.
+        self.assertEqual(ts.tidy_tab(surface, "w1", "w1:t1", ["w1:p1"]).notes, [])
+        self.assertEqual(self.rows(fake), [2, 1])
+
+    def test_a_candidate_moved_away_is_passed_over_and_a_move_after_the_read_ends_the_tidy(self):
+        fake = self.retired(5)  # w1:p0 closed; w1:p1..p4 left
+        self.move_to_another_tab(fake, "w1:p1")
+        result = ts.tidy_tab(ts.HerdrSurface(fake), "w1", "w1:t1", ["w1:p1", "w1:p2", "w1:p3", "w1:p4"])
+        self.assertEqual((result.tab, result.notes), ("w1:t1", []), result)
+        self.assertNotIn("w1:p1", {a[2] for a in fake.mutations()})
+        self.assertEqual(fake.layout_snapshot("w1:t2")["panes"][0]["rect"], fake.area)  # the editor is whole
+        fake, reads = self.retired(5), []
+
+        def run(argv):
+            out = fake(argv)
+            if fake.calls[-1][:2] == ["pane", "layout"] and not reads:
+                reads.append(1)  # answered for the first candidate, then it is dragged away
+                self.move_to_another_tab(fake, "w1:p1")
+            return out
+        result = ts.tidy_tab(ts.HerdrSurface(run), "w1", "w1:t1", ["w1:p1", "w1:p2"])
+        self.assertEqual(result.notes[:1], ["pane-tab-changed"], result)
+        self.assertEqual(fake.mutations(), [])
+        self.assertIsNone(ts.tidy_tab(ts.HerdrSurface(fake), "w1", "w1:t1", ["w1:p1"]))  # none left there
+        self.assertIsNone(ts.tidy_tab(ts.HerdrSurface(fake), "w1", "w1:t1", []))
+        self.assertEqual(fake.mutations(), [])
+
+
 @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
 class OpenPaneTmuxTest(_IsolatedMixin, unittest.TestCase):
     """A private tmux server per test: its socket is in the test directory, never $TMUX."""
@@ -1235,6 +1347,96 @@ class TidyTmuxTest(_IsolatedMixin, unittest.TestCase):
                     self.assertEqual(again.notes, [], again)
                     self.assertFalse(again.changed)
                     self.assertFalse(any("select-layout" in a or "swap-pane" in a for a in calls))
+
+    windows = OpenPaneTmuxTest.windows
+
+    def test_a_window_moved_to_another_session_ends_the_tidy_without_a_second_claim(self):
+        # The window leaves session d1 right after the candidate read, or right after the tidy's
+        # own workspace read. tmux keeps the window id across sessions, so only the session tells.
+        for moved_after in ("list-panes", "#{pane_id}\t#{session_id}"):
+            with self.subTest(moved_after=moved_after):
+                near, ids = self.make_panes(3)
+                self.tmux("new-window", "-d", "-t", "d1:", "sleep 600")  # d1 stays after the move
+                self.tmux("new-session", "-d", "-s", "d2", "-x", "200", "-y", "60", "sleep 600")
+                other = self.tmux("display-message", "-p", "-t", "d2", "#{session_id}").stdout.strip()
+                layout = near.surface.layout(ids[1])
+                session, window = layout["workspace_id"], layout["tab_id"]
+                self.tmux("kill-pane", "-t", ids[0])  # the retired pane
+                calls, moved = [], []
+
+                def record(argv, run=near.surface.runner):
+                    calls.append(argv)
+                    out = run(argv)
+                    if not moved and moved_after in argv:
+                        moved.append(self.tmux("move-window", "-d", "-s", window, "-t", "d2:").returncode)
+                    return out
+                surface = ts.TmuxSurface(record, str(self.socket))
+                held = _hold_claim(surface, other)  # the session the window went to is busy
+                try:
+                    finished, result = _within(5, lambda: ts.tidy_tab(surface, session, window, [ids[1]]))
+                finally:
+                    held.close()
+                self.assertTrue(finished, "the tidy asked for the claim of the session the window went to")
+                self.assertEqual(moved, [0])
+                self.assertEqual(result.notes[:1], ["pane-tab-changed"], result)
+                changes = {"select-layout", "swap-pane", "resize-pane", "move-pane", "join-pane", "break-pane"}
+                self.assertEqual([a for a in calls if changes & set(a)], [])
+                self.assertEqual(ts._HELD, set())
+
+    def test_an_older_release_holding_the_claim_by_its_own_key_keeps_the_window_at_four(self):
+        near, ids = self.make_panes(3)
+        alias = self.root / "alias.sock"  # the same server through another path
+        alias.symlink_to(self.socket)
+        surface = ts.TmuxSurface(near.surface.runner, str(alias))
+        session = surface.workspace_of(ids[0])
+        window = surface.layout(ids[0])["tab_id"]
+        # The key a pinned older release takes for this path, byte for byte (no path resolution).
+        key = hashlib.sha256(f"tmux:{alias}:{session}".encode()).hexdigest()
+        self.assertEqual(surface.lock_key(session), key)
+        older = (Path(os.environ["AGENT_PEER_LEDGER_ROOT"]) / "peer-starts" / f"{key}.lock")
+        older.parent.mkdir(parents=True, exist_ok=True)
+        with older.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)  # the older release is placing its pane
+            self.assertEqual(_within(5, lambda: ts.tidy_tab(surface, session, window, [ids[1]])), (True, None))
+            box = []
+            start = threading.Thread(target=lambda: box.append(ts.open_pane(
+                ["sleep", "300"], near=ts.Near(surface, pane=ids[0], same_tab=True), cwd=str(self.root))))
+            start.start()
+            start.join(.5)
+            self.assertTrue(start.is_alive(), "the new start did not wait for the older release")
+            self.assertEqual(self.windows(), [3])
+            self.assertEqual(self.tmux("split-window", "-d", "-t", ids[0], "sleep 600").returncode, 0)
+        start.join(10)
+        self.assertEqual((box[0].placement, self.windows()), ("tab", [4, 1]), box)
+
+    def test_the_default_server_never_takes_another_servers_address(self):
+        near, ids = self.make_panes(3)  # server B, its own socket
+        env = dict(self.env, TMUX_TMPDIR=str(self.root / "d"))
+        (self.root / "d").mkdir()
+
+        def default(*args):
+            return subprocess.run(["tmux", *args], capture_output=True, text=True, env=env, timeout=10, check=False)
+        self.assertEqual(default("-f", "/dev/null", "new-session", "-d", "-s", "a1", "-x", "200", "-y", "60",
+                                 "sleep 600").returncode, 0)
+        self.addCleanup(default, "kill-server")
+        for _ in range(2):
+            default("split-window", "-d", "-v", "-t", "a1", "sleep 600")
+        mine = default("list-panes", "-t", "a1", "-F", "#{pane_id}").stdout.split()
+        self.assertEqual(sorted(mine), sorted(ids))  # the same bare ids on both servers
+        surface = ts.TmuxSurface(lambda argv: subprocess.run(argv, capture_output=True, text=True, env=env,
+                                                             timeout=10, check=False))
+        before = default("list-panes", "-t", "a1", "-F", "#{pane_id} #{pane_left} #{pane_top} #{pane_width} "
+                         "#{pane_height}").stdout
+        session = default("display-message", "-p", "-t", "a1", "#{session_id}").stdout.strip()
+        window = default("display-message", "-p", "-t", "a1", "#{window_id}").stdout.strip()
+        other = f"{ids[1]}@{self.socket}"
+        self.assertIsNone(surface.layout(other))
+        self.assertIsNone(ts.tidy_tab(surface, session, window, [other]))
+        opened = ts.open_pane(["sleep", "300"], near=ts.Near(surface, pane=other, same_tab=True), cwd=str(self.root))
+        self.assertEqual((opened.pane, opened.notes), (None, ["pane-layout-unavailable"]), opened)
+        self.assertEqual(default("list-panes", "-t", "a1", "-F", "#{pane_id} #{pane_left} #{pane_top} "
+                                 "#{pane_width} #{pane_height}").stdout, before)
+        self.assertEqual(len(self.tmux("list-panes", "-t", ids[0], "-F", "#{pane_id}").stdout.split()), 3)
 
     def test_zoom_is_unchanged_and_operation_failure_restores_only_known_cells(self):
         near, ids = self.make_panes(6)

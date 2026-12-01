@@ -1371,5 +1371,18 @@ class D5CurrentEnabledTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"DISPATCH_DEFAULTS_CONFIG": str(path)}), self.assertRaises(D.DefaultsConfigError):
                     D.current_enabled_harnesses()
 
+
+# These subclasses reuse the parent's fixture for their own tests and override none of its
+# setUp, tearDown, class attributes or helpers: the inherited tests would only run again.
+for _klass, _parent in (
+    (TopExceptionPolicyTest, DispatchDefaultsV3Tests),
+    (NoProgressDefaultsTests, DispatchDefaultsV3Tests),
+):
+    for _name in dir(_parent):
+        if _name.startswith("test") and callable(getattr(_parent, _name)) and _name not in _klass.__dict__:
+            setattr(_klass, _name, None)
+del _klass, _parent, _name  # a module-level class alias would be collected again
+
+
 if __name__ == "__main__":
     unittest.main()

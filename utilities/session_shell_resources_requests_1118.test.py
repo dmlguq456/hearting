@@ -214,8 +214,9 @@ assert.equal(idleParts.length,parts.length-1);
 assert(!body(100,[two,one]).some(s=>/[━─]/.test(s)));
 """)
 
-    def test_a_host_row_gives_way_mem_then_cpu_then_the_name_is_cut(self):
-        # 11-19: the row no longer ends in an `idle GPU N` count (every GPU has its own group); the order of leaving is as it was.
+    def test_a_host_row_cuts_the_name_before_it_gives_up_a_value(self):
+        # 11-19: the row no longer ends in an `idle GPU N` count (every GPU has its own group). 12-01: the order of leaving is the name's cut
+        # (down to 12 cells), then MEM, then CPU; a value is given up only where even the 12-cell name leaves it no room.
         self.node(r"""
 const cells=s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
 const LONG='gpu-box-with-a-rather-long-hostname';
@@ -225,20 +226,23 @@ for(const name of ['devbox','gpu-box',LONG]){
  const h=host(name,31,39,[]);
  for(let width=18;width<=64;width++){
   const r=rowOf(width,h),has=x=>r.includes(x);
-  // The order of leaving: MEM first, CPU next, then the name's cut; what stays is what the later ones need.
-  if(has('MEM'))assert(has('CPU')&&!r.includes('…'),name+' '+width+': '+r);
-  if(has('CPU'))assert(!r.includes('…'),name+' '+width+': '+r);
+  // The order of leaving: the name's cut first, MEM next, CPU last.
+  if(has('MEM'))assert(has('CPU'),name+' '+width+': '+r);
+  if(has('CPU')){const shown=r.split('  CPU')[0].trimEnd();assert(cells(shown)>=Math.min(cells(name),12),name+' '+width+': '+r);}
   assert(!has('idle'),r);
   // The order on the row is still the name, CPU, MEM.
   const at=['CPU','MEM'].map(x=>r.indexOf(x)).filter(i=>i>=0);
   assert.deepEqual(at,[...at].sort((a,b)=>a-b),r);
  }
 }
-// The widths the person looks at: the long name is cut to the row; with room it is whole with CPU.
-assert.equal(rowOf(32,host(LONG,12,8,[])),'gpu-box-with-a-rather-long-…');
+// The widths the person looks at: the long name is cut so that both values stay; with room it is whole.
+assert.equal(rowOf(32,host(LONG,12,8,[])),'gpu-box-with-a-rat…  CPU 12%');   // 12 cells of name and both values need 34
+assert.equal(rowOf(34,host(LONG,12,8,[])),'gpu-box-with…  CPU 12%  MEM 8%');
 assert.equal(rowOf(44,host('gpu-box',12,38,[])),'gpu-box  CPU 12%  MEM 38%');
-assert.equal(rowOf(28,host('gpu-box',12,38,[])),'gpu-box  CPU 12%');   // 24 inside 25: MEM goes first
+assert.equal(rowOf(28,host('gpu-box',12,38,[])),'gpu-box  CPU 12%');   // 24 inside 25: MEM goes
 assert.equal(rowOf(60,host(LONG,12,8,[])),LONG+'  CPU 12%  MEM 8%');
+// Short of room for a 12-cell name beside CPU too, the name alone is cut to the row.
+assert.equal(rowOf(20,host(LONG,12,8,[])),'gpu-box-with-a-…');
 """)
 
     def test_short_of_rows_it_gives_way_first_gpu_rows_then_host_rows_and_the_rest_stands_as_without_it(self):
