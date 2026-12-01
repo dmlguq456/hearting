@@ -2714,6 +2714,27 @@ def unit_safety_prompt(worker_type: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+_WRITES_LINE_RE = re.compile(r"^writes:[ \t]*(\S+?)[ \t]*(?:#.*)?$", re.MULTILINE)
+
+
+def unit_output_folder_prompt(root: Path, unit: str | None, scope: "NodeScope") -> str:
+    """One line naming a unit route leg's own output folder, only for a unit whose head says `writes: output`.
+
+    Such a unit's text names its place as `{output_dir}`, `{out_dir}` or the assigned artifact path; in a unit
+    route that is the leg's folder. Any other leg (a read-only one) gets "", so its instruction is unchanged."""
+    path = unit_persona_path(root, unit)
+    front = _FRONTMATTER_RE.match(path.read_text(encoding="utf-8")) if path else None
+    found = _WRITES_LINE_RE.search(front.group(0)) if front else None
+    if not found or found.group(1) != "output":
+        return ""
+    folder = next((value[:-3] for value in _resolved_write_scopes(scope)[0]
+                   if value.endswith("/**") and Path(value).is_absolute()), None)
+    if folder is None:
+        return ""
+    return (f"Your output folder is {folder}/: the unit text's `{{output_dir}}`, `{{out_dir}}` and assigned artifact "
+            "path all mean it. Name each file you made by its path in your report.\n")
+
+
 def unit_call_prompt(root: Path) -> str:
     """How a unit route's worker hands a lookup to another worker (the one way a worker starts another).
 
