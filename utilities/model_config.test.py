@@ -6,6 +6,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 
 import json
 import importlib.util
+import itertools
 import re
 from pathlib import Path
 import shlex
@@ -95,6 +96,58 @@ class ModelConfigTest(unittest.TestCase):
                 self.assertEqual(Path(receipt.selected_path), canonical_user)
                 self.assertEqual(values["CFG_TIER_DEEP_MODEL"], "canonical-user-model")
                 self.assertEqual(config.resolve_context_window(values), ("600000", "configured"))
+
+    def test_a_worker_pin_is_read_only_for_the_harness_whose_home_it_masked(self):
+        # 2026-12-01: a Claude worker's pin (its user home `~/.claude`) reached the Codex
+        # wrapper it started, which read that Claude table as Codex's own; a table carrying
+        # every Codex shipped key was taken whole and Codex launched with Claude model names.
+        # For every worker harness x selecting harness pair, the selecting harness reads its
+        # own user table; same-harness pairs read the pin as before. Every table here
+        # carries every shipped key, so a wrong table is never refused as incomplete.
+        masks = {"claude": {"CLAUDE_CONFIG_DIR": ""}, "codex": {"CODEX_HOME": ""},
+                 "opencode": {"OPENCODE_CONFIG_DIR": "", "XDG_CONFIG_HOME": "runtime/config"}}
+        for worker, selecting, named in itertools.product(config.ADAPTERS, config.ADAPTERS, (True, False)):
+            with self.subTest(worker=worker, selecting=selecting, named_homes=named), \
+                    tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                mask, source = root / "mask", root / "source"
+                homes = {"claude": root / "home/.claude", "codex": root / "home/.codex",
+                         "opencode": root / "home/.config/opencode", "masked": mask}
+                for name, home in homes.items():
+                    (home / "agent-config").mkdir(parents=True)
+                    (home / "agent-config/models.conf").write_text(
+                        BASE.replace("shipped-model", f"user-{name}"), encoding="utf-8")
+                for adapter in config.ADAPTERS:
+                    config.shipped_path(adapter, source_root=source).parent.mkdir(parents=True)
+                    config.shipped_path(adapter, source_root=source).write_text(BASE, encoding="utf-8")
+                env = {"HOME": str(root / "home")}
+                if named:
+                    env.update(CLAUDE_CONFIG_DIR=str(homes["claude"]), CODEX_HOME=str(homes["codex"]),
+                               XDG_CONFIG_HOME=str(root / "home/.config"))
+                env.update({name: str(mask / below) for name, below in masks[worker].items()},
+                           HEARTING_WORKER_HOME=str(mask), HEARTING_MODEL_CONFIG_HOME=str(homes[worker]))
+                values, receipt = config.resolve_config(selecting, environ=env, source_root=source)
+                self.assertEqual((values["CFG_TIER_DEEP_MODEL"], receipt.reason), (f"user-{selecting}", "user-valid"))
+                self.assertEqual(Path(receipt.selected_path), homes[selecting] / "agent-config/models.conf")
+
+    def test_a_pin_without_a_worker_home_is_read_for_every_harness_as_before(self):
+        # A person's session or an explicit pin carries no HEARTING_WORKER_HOME: the pin wins.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pinned = root / "pinned/agent-config/models.conf"
+            pinned.parent.mkdir(parents=True)
+            pinned.write_text(BASE.replace("shipped-model", "pinned-model"), encoding="utf-8")
+            env = {"HOME": str(root / "home"), "CLAUDE_CONFIG_DIR": str(root / "claude"),
+                   "CODEX_HOME": str(root / "codex"), "XDG_CONFIG_HOME": str(root / "config"),
+                   "HEARTING_MODEL_CONFIG_HOME": str(root / "pinned")}
+            for adapter in config.ADAPTERS:
+                with self.subTest(adapter=adapter):
+                    source = self.make_root(adapter)
+                    values, receipt = config.resolve_config(adapter, environ=env, source_root=source)
+                    self.assertEqual(Path(receipt.selected_path), pinned)
+                    self.assertEqual(values["CFG_TIER_DEEP_MODEL"], "pinned-model")
+                    self.assertEqual(config.user_path(adapter, runtime=root / "explicit", environ=env),
+                                     root / "explicit/agent-config/models.conf")
 
     def test_valid_user_file_wins_as_a_complete_file(self):
         root = self.make_root()
