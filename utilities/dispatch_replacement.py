@@ -3236,7 +3236,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                 'attempt_id':replacement,'record':record,'launcher_exit':completed.returncode,
                 'launcher_diagnostic':'\n'.join(output.splitlines()[-20:]),
                 'source_attempt_id':aid,'node':source.get('route_node') or '__owner__'}
-        if completed.returncode == 64 and reason == 'replacement-launch-pending':
+        if completed.returncode in {64, 73} and reason == 'replacement-launch-pending':
             # Only the final structured check can establish this returned refusal;
             # selection traces and an earlier failed check are not its result.
             final_check = {}
@@ -3244,9 +3244,17 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                 key, separator, value = line.partition('=')
                 if separator and key == 'check':
                     final_check = {'check': value}
-                elif separator and final_check and key in {'reason', 'detail'}:
+                elif separator and final_check and key in {'reason', 'detail', 'attempt_id'}:
                     final_check[key] = value
-            if (final_check.get('check') == 'failed'
+            # A refusal before this exact attempt started (its own row closed never-launched,
+            # the same parent) keeps the existing wait its reason names; anything else stays pending.
+            refusal = final_check.get('reason') if (
+                completed.returncode == 73 and final_check.get('check') == 'failed'
+                and final_check.get('reason') in {'admission-busy', 'handover-unreadable'}
+                and final_check.get('attempt_id', replacement) == replacement
+                and current and never_started(current[0][1], current[1])
+                and route_authority.replacement_parent_matches(source, current[1], jobs, lineage=True)) else None
+            if (completed.returncode == 64 and final_check.get('check') == 'failed'
                     and final_check.get('reason') == 'headless-main-session-only-model'):
                 result.update(
                     reason=final_check['reason'],
@@ -3256,6 +3264,15 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                         'before resuming the same replacement claim.')
                 if 'detail' in final_check:
                     result['detail'] = final_check['detail'][:240]
+            elif refusal == 'handover-unreadable':
+                wait = route_authority.lineage_unreadable_wait(current[1], jobs)
+                result.update(reason=wait.reason, next_action=wait.next_action,
+                              retry_when=wait.retry_when, detail=wait.detail[:240])
+            elif refusal == 'admission-busy' and source.get('worker_type') == 'owner':
+                result.update(reason='owner-launch-not-started', required_action='resume-later',
+                              launch_reason=refusal, next_step='The owner did not start (admission-busy); '
+                              'nothing ran and nothing failed. Run resume_command again later (after about '
+                              'a minute); it starts the owner again.')
         return result
     except (DC.DispatchContractError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         reason = getattr(exc,'reason','replacement-observation-unavailable')

@@ -38,6 +38,20 @@ HEADLESS_MODEL_REFUSAL = (
     'reason=headless-main-session-only-model\n'
     'detail=model selected by profile:deep is interactive dispatch-depth-0 main-session only\n'
 )
+# The final blocks of the two exit-73 refusals a launcher returns before the payload starts.
+ADMISSION_BUSY_REFUSAL = (
+    'check=failed\n'
+    'reason=admission-busy\n'
+    'detail=admission lock held past 120s; nothing started; run start again later\n'
+    'child_spawned=0\n'
+)
+HANDOVER_UNREADABLE_REFUSAL = (
+    'check=failed\n'
+    'reason=handover-unreadable\n'
+    'detail=handover-unreadable:registered parent parent: lineage-observation-changed\n'
+    'attempt_id={attempt_id}\n'
+    'child_spawned=0\n'
+)
 
 
 _STATE_TMP = None
@@ -2916,6 +2930,113 @@ class ReplacementTest(unittest.TestCase):
         second=R.claim(self.jobs,one['attempt_id'])
         self.assertNotEqual(second['family_id'],first['family_id'])
         self.assertEqual(second['logical_node']['after_capacity'],one['attempt_id'])
+
+    # -- a replacement launch refused before its payload started keeps the wait its refusal names ------
+    def _claimed_owner(self):
+        """A dead owner's replacement claim, and the registry as it stands before that replacement launches."""
+        self._owner(note='dead-exact-pid')
+        return self.claim(), self.jobs.read_text()
+
+    def _closed_before_start(self, record, before, **row):
+        """The row the launcher of `record` closes before spawning (`done / never-launched / launch_claimed=0`);
+        the registry is left as `before` until that launch writes the row."""
+        self.jobs.write_text(before)
+        self._successor(record, self.meta | {'worker_type': 'owner'}, 'done',
+                        **{'note': 'dead-launch-error', 'launch_outcome': 'never-launched',
+                           'launch_claimed': '0', **row})
+        closed = self.jobs.read_text()[len(before):]
+        self.jobs.write_text(before)
+        return closed
+
+    def _launch_refused(self, record, closed, output, code=73, after_launch=None):
+        """One start of that replacement: the launcher writes `closed`, then returns `output` and `code`."""
+        def launcher(command, **_kwargs):
+            self.assertEqual(command[command.index('--attempt-id') + 1], record['replacement_attempt_id'])
+            with self.jobs.open('a') as handle:
+                handle.write(closed)
+            if after_launch:
+                after_launch()
+            return subprocess.CompletedProcess(command, code, output, '')
+        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None), \
+                mock.patch('dispatch_replacement_batch.command', return_value=None):
+            return R.advance(self.jobs, 'att-source', authority_check=lambda *_: True,
+                             resume_capacity=True, run=launcher)
+
+    def test_replacement_refused_admission_busy_before_start_is_the_owner_start_wait(self):
+        import capacity_auto_resume as CAP
+        record, before = self._claimed_owner()
+        closed = self._closed_before_start(record, before)
+        result = self._launch_refused(record, closed, ADMISSION_BUSY_REFUSAL)
+        self.assertEqual((result['state'], result['reason'], result['required_action'], result['launch_reason']),
+                         ('needs-attention', 'owner-launch-not-started', 'resume-later', 'admission-busy'), result)
+        self.assertEqual((result['attempt_id'], result['source_attempt_id'], result['launcher_exit']),
+                         (record['replacement_attempt_id'], 'att-source', 73))
+        self.assertIn('did not start (admission-busy); nothing ran', result['next_step'])
+        self.assertIn('reason=admission-busy', result['launcher_diagnostic'])
+        self.assertNotIn('retry_when', result)
+        # The automatic resume reads it as the existing "the owner did not start" wait.
+        self.assertEqual(CAP._pause(result, lambda: 0.0)[1], 'launch-not-started')
+
+    def test_replacement_refused_handover_unreadable_with_a_stable_lineage_is_the_lineage_wait(self):
+        record, before = self._claimed_owner()
+        closed = self._closed_before_start(record, before)
+        aid = record['replacement_attempt_id']
+        result = self._launch_refused(record, closed, HANDOVER_UNREADABLE_REFUSAL.format(attempt_id=aid))
+        wait = R.route_authority.LINEAGE_UNREADABLE_WAIT
+        self.assertEqual((result['state'], result['reason'], result['next_action'], result['retry_when']),
+                         ('needs-attention', 'handover-unreadable', 'same-command', wait.retry_when), result)
+        # Judged again after the launch: the lineage reads now, so the same command is the way on.
+        self.assertEqual(result['detail'], f'attempt {aid}, registered parent parent: readable again on a second look')
+        self.assertEqual((result['attempt_id'], result['launcher_exit']), (aid, 73))
+        self.assertIn('lineage-observation-changed', result['launcher_diagnostic'])
+        self.assertNotIn('required_action', result)
+
+    def test_replacement_refused_handover_unreadable_while_the_lineage_stays_unclear_names_why(self):
+        import dispatch_seat_handover as H
+        record, before = self._claimed_owner()
+        closed = self._closed_before_start(record, before)
+        aid = record['replacement_attempt_id']
+        unreadable = mock.patch.object(H, '_readable_lineage_signature',
+                                       side_effect=OSError('lineage-directory-changed'))
+        try:
+            result = self._launch_refused(record, closed, HANDOVER_UNREADABLE_REFUSAL.format(attempt_id=aid),
+                                          after_launch=unreadable.start)
+        finally:
+            unreadable.stop()
+        self.assertEqual((result['state'], result['reason'], result['next_action']),
+                         ('needs-attention', 'handover-unreadable', 'same-command'), result)
+        self.assertEqual(result['retry_when'], R.route_authority.LINEAGE_UNREADABLE_WAIT.retry_when)
+        self.assertEqual(result['detail'], f'attempt {aid}, registered parent parent: lineage-directory-changed')
+        self.assertNotIn('required_action', result)
+
+    def test_a_refusal_not_proven_for_this_attempt_and_parent_stays_launch_pending(self):
+        handover = HANDOVER_UNREADABLE_REFUSAL
+        cases = [  # (name, launcher output, exit, closed-row changes, the launcher closes a row)
+            ('missing-reason', 'check=failed\ndetail=x\nchild_spawned=0\n', 73, {}, True),
+            ('other-shape', ADMISSION_BUSY_REFUSAL.replace('=admission-busy', '=admission-busy:held'), 73, {}, True),
+            ('other-reason', ADMISSION_BUSY_REFUSAL.replace('admission-busy', 'producer-binding-mismatch'),
+             73, {}, True),
+            ('unstructured', 'admission-busy\nhandover-unreadable\n', 73, {}, True),
+            ('later-check', ADMISSION_BUSY_REFUSAL + 'check=ok\n', 73, {}, True),
+            ('exit-code-alone', 'check=failed\nreason=launch-error\n', 73, {}, True),
+            ('other-exit', ADMISSION_BUSY_REFUSAL, 75, {}, True),
+            ('exit-64', ADMISSION_BUSY_REFUSAL, 64, {}, True),
+            ('other-attempt', handover.format(attempt_id='att-another-launch'), 73, {}, True),
+            ('no-row', ADMISSION_BUSY_REFUSAL, 73, {}, False),
+            ('row-not-closed-before-start', ADMISSION_BUSY_REFUSAL, 73, {'launch_outcome': 'spawned'}, True),
+            ('parent-attempt-changed', ADMISSION_BUSY_REFUSAL, 73, {'parent_attempt_id': 'att-other-parent'}, True),
+            ('parent-session-changed', handover, 73, {'parent_sid': 'foreign'}, True),
+        ]
+        record, before = self._claimed_owner()
+        for name, output, code, changes, closes in cases:
+            with self.subTest(name=name):
+                closed = self._closed_before_start(record, before, **changes)
+                output = output.replace('{attempt_id}', record['replacement_attempt_id'])
+                result = self._launch_refused(record, closed if closes else '', output, code)
+                self.assertEqual((result['state'], result['reason'], result['launcher_exit']),
+                                 ('needs-attention', 'replacement-launch-pending', code), result)
+                for key in ('required_action', 'launch_reason', 'retry_when', 'detail'):
+                    self.assertNotIn(key, result)
 
     def test_launched_owner_rows_are_never_unlaunched(self):
         base={**self.meta,'worker_type':'owner','note':'dead-producer-binding-failed',

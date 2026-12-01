@@ -1147,6 +1147,35 @@ class WorkStartTest(unittest.TestCase):
         self.assertEqual((result['state'],result['reason'],result['next_action'],result['retry_when'],result['detail']),
                          ('needs-attention','handover-unreadable','same-command',wait['retry_when'],wait['detail']),result)
 
+    def test_owner_replacement_refused_admission_busy_is_started_again_by_the_runtime(self):
+        import capacity_auto_resume as CAP
+        self.start();self.ready=self.released=True;self.start()
+        owner=W.attempt_id(self.route,'owner')
+        row=next(line for line in self.jobs.read_text().splitlines() if 'attempt_id='+owner+',' in line)
+        self.jobs.write_text(self.jobs.read_text().replace(row,row.replace('\topen\t','\tdone\t')+',note=dead-exact-pid'))
+        launches=len(self.calls)
+        # What the replacement controller returns when that replacement was refused admission-busy before it started.
+        refused={'state':'needs-attention','reason':'owner-launch-not-started','required_action':'resume-later',
+                 'launch_reason':'admission-busy','attempt_id':'att-owner-replacement','source_attempt_id':owner,
+                 'node':'__owner__','launcher_exit':73,'launcher_diagnostic':'check=failed\nreason=admission-busy',
+                 'next_step':'The owner did not start (admission-busy); nothing ran and nothing failed. '
+                             'Run resume_command again later (after about a minute); it starts the owner again.'}
+        picked=[]
+        def arm(result,route_file,jobs,**kwargs):   # the real wake condition, without a detached process
+            pause=CAP._pause(result,lambda:0.0)
+            picked.append((result['reason'],pause and pause[1]))
+            return pause and {'record':'/x.json','resume_at':'2026-10-07T12:01:00Z','state':'armed','cause':pause[1]}
+        with mock.patch('dispatch_replacement.advance',return_value=refused), \
+             mock.patch('capacity_auto_resume.arm',side_effect=arm):
+            result=self.start()
+        self.assertEqual(picked,[('owner-launch-not-started','launch-not-started')])
+        self.assertEqual((result['state'],result['reason'],result['required_action'],result['parent_next']),
+                         ('waiting-capacity','owner-launch-not-started','wait-for-auto-resume','end-turn'),result)
+        self.assertEqual((result['launch_reason'],result['retry_at']),('admission-busy','2026-10-07T12:01:00Z'))
+        self.assertIn('did not start and nothing ran',result['next_step'])
+        self.assertNotIn('retry_when',result)
+        self.assertEqual(len(self.calls),launches)
+
     # -- an owner its launcher closed before spawning: nothing ran, so say "start again later" ----
     def _never_started_meta(self, aid):
         return {"attempt_id": aid, "parent_sid": "parent", "worker_type": "owner", "dispatch_depth": "1",
