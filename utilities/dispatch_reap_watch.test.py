@@ -266,6 +266,41 @@ class DispatchReapWatchTest(unittest.TestCase):
             )
             self.assertFalse((base / "degradations").exists())
 
+    def test_a_watcher_ending_on_a_changed_binding_leaves_one_degradation_line(self):
+        """Its output is discarded, so the quiet 65 says where it ended; the row and the code stay as they were."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            jobs = base / "jobs.log"
+            attempt = unique_attempt_id("att-quiet-end")
+            worker = subprocess.Popen(["sleep", "30"], start_new_session=True)
+            self.addCleanup(worker.wait, 5)
+            self.addCleanup(worker.kill)
+            identity = D.process_launch_identity(worker.pid)
+            metadata = ",".join(f"{key}={value}" for key, value in {
+                **identity, "attempt_id": attempt, "launch_lifecycle": "detached",
+                "route_id": "rt-quiet-end", "route_hash": "sha256:quiet-end",
+                "route_node": "review", "harness": "codex"}.items())
+            row = f"2026-08-09T00:00:00Z\topen\t/repo\t/wt\tworker\t{CURRENT},{metadata}\n"
+            jobs.write_text(row, encoding="utf-8")
+            watcher = subprocess.run(
+                [sys.executable, str(WATCH), "--jobs", str(jobs), "--attempt-id", attempt,
+                 "--pid", str(worker.pid), "--pid-start", "1", "--pgid", identity["pgid"],
+                 "--interval", "0.02"],
+                check=False, timeout=60)
+            self.assertEqual(watcher.returncode, 65)
+            self.assertEqual(jobs.read_text(encoding="utf-8"), row)
+            ledger = (base / "degradations" / "rt-quiet-end.jsonl").read_text(encoding="utf-8")
+            events = [json.loads(line) for line in ledger.splitlines()]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(
+                {key: events[0].get(key) for key in (
+                    "kind", "writer", "route_id", "route_hash", "route_node", "dispatch_depth",
+                    "execution_surface", "attempt_id", "harness", "exit_code", "reason")},
+                {"kind": "degradation", "writer": "dispatch-reap-watch.py", "route_id": "rt-quiet-end",
+                 "route_hash": "sha256:quiet-end", "route_node": "review", "dispatch_depth": 2,
+                 "execution_surface": "registered-headless", "attempt_id": attempt, "harness": "codex",
+                 "exit_code": 65, "reason": "reap-watch-quiet-end:watch"})
+
     def _tagged_residue_worker(self, attempt, residue_seconds="30", *, resource=False, ignore_term=False):
         """Spawn a worker that leaves one tagged, re-setsid'd survivor behind."""
 
@@ -1041,7 +1076,7 @@ class DrainScanRetryTest(unittest.TestCase):
         self.watcher = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.watcher)
 
-    def watch(self, scans, grace, metadata=None):
+    def watch(self, scans, grace, metadata=None, argv=None):
         from contextlib import ExitStack
         from types import SimpleNamespace
         metadata = metadata or {"attempt_id": "att-drain-retry", "pid_observer_ns": "pid:[1]"}
@@ -1066,6 +1101,8 @@ class DrainScanRetryTest(unittest.TestCase):
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(self.watcher, name, value))
             stack.enter_context(mock.patch.object(self.watcher.time, "sleep", lambda seconds: None))
+            if argv is not None:   # the whole watcher process, as the launcher runs it
+                return self.watcher.main(argv), annotated
             return self.watcher.watch(args), annotated
 
     def test_a_transient_unverifiable_scan_still_seals_the_drain_receipt(self):
@@ -1080,6 +1117,38 @@ class DrainScanRetryTest(unittest.TestCase):
         denied = D.ProcessGroupObservation("unverifiable", reason="procfs-environ:4242:same-uid-unobservable")
         code, annotated = self.watch([denied], grace=0.0)
         self.assertEqual((code, annotated), (69, []))
+
+    def quiet_end(self, scans):
+        """Run the watcher's entry point over a lasting drain failure; return its outcome and ledger lines."""
+        with tempfile.TemporaryDirectory() as td:
+            jobs = Path(td) / "jobs.log"
+            jobs.touch()
+            metadata = {"attempt_id": "att-drain-retry", "pid_observer_ns": "pid:[1]",
+                        "route_id": "rt-drain-retry", "route_node": "review", "dispatch_depth": "1"}
+            argv = ["--jobs", str(jobs), "--attempt-id", "att-drain-retry", "--pid", "1",
+                    "--pid-start", "1", "--pgid", "1", "--interval", "0.01",
+                    "--drain-interval-max", "0.02", "--residue-grace", "0"]
+            try:
+                outcome = self.watch(scans, grace=0.0, metadata=metadata, argv=argv)
+            except RuntimeError as error:
+                outcome = error
+            ledger = Path(td) / "degradations" / "rt-drain-retry.jsonl"
+            lines = ledger.read_text(encoding="utf-8").splitlines() if ledger.exists() else []
+            return outcome, [json.loads(line) for line in lines]
+
+    def test_a_lasting_unverifiable_scan_says_where_the_watcher_ended(self):
+        denied = D.ProcessGroupObservation("unverifiable", reason="procfs-environ:4242:same-uid-unobservable")
+        outcome, events = self.quiet_end([denied])
+        self.assertEqual(outcome, (69, []))   # the exit code and the missing receipt are unchanged
+        self.assertEqual([(event["writer"], event["kind"], event["dispatch_depth"], event["exit_code"],
+                           event["reason"]) for event in events],
+                         [("dispatch-reap-watch.py", "degradation", 1, 69, "reap-watch-quiet-end:drain")])
+
+    def test_an_uncaught_watcher_error_is_traced_and_still_raised(self):
+        outcome, events = self.quiet_end(RuntimeError("scan-crashed"))
+        self.assertIsInstance(outcome, RuntimeError)
+        self.assertEqual([(event["exit_code"] if "exit_code" in event else None, event["reason"])
+                          for event in events], [(None, "reap-watch-quiet-end:drain:RuntimeError")])
 
     def test_an_unreadable_session_across_a_uid_boundary_lets_the_drain_seal(self):
         """A process the attempt cannot have made (forked by a live parent under another UID, e.g.

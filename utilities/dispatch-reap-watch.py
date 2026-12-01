@@ -160,6 +160,20 @@ def record_missing_result_degradation(
         return
 
 
+def record_quiet_end(args: argparse.Namespace, code: int | None, where: str) -> None:
+    """Best-effort trace of a watcher that ends without its receipt or close; its output is discarded."""
+    try:
+        meta = attempt_metadata(args.jobs, args.attempt_id)
+        record_degradation(
+            route_id=meta.get("route_id") or meta.get("batch_route_id"),
+            route_node=meta.get("route_node") or meta.get("batch_route_node"), route_hash=meta.get("route_hash"),
+            dispatch_depth=1 if meta.get("dispatch_depth") == "1" else 2, execution_surface="registered-headless",
+            writer="dispatch-reap-watch.py", jobs=args.jobs, attempt_id=args.attempt_id,
+            harness=meta.get("harness"), exit_code=code, reason="reap-watch-quiet-end:" + where)
+    except BaseException:  # observability never changes the watcher's outcome
+        return
+
+
 def residue_terminal_basis(fields: list[str], metadata: dict[str, str]) -> str:
     """Name the semantic terminal evidence that makes tagged survivors residue.
 
@@ -235,6 +249,7 @@ def watch(args: argparse.Namespace) -> int:
 
     # The worker has ended: a unit worker it started that still runs would report to no one.
     stop_called_workers(args.jobs, args.attempt_id)
+    args.stage = "drain"
 
     # SD-OPEN-47 (H7-a): the post-exit drain loop used to rescan every
     # `/proc/<pid>/environ` at the launch interval (0.2 s) for as long as any
@@ -328,6 +343,7 @@ def watch(args: argparse.Namespace) -> int:
     )
     if not annotated:
         return 65
+    args.stage = "close"
     row = exact_attempt_row(args.jobs, args.attempt_id)
     if _route_free_support_row(row):
         try:
@@ -522,7 +538,14 @@ def main(argv=None) -> int:
             "--drain-interval-max must be >= --interval and --residue-grace >= 0"
         )
     args.jobs = args.jobs.resolve()
-    result = watch(args)
+    args.stage = "watch"  # then "drain" once the worker ends, "close" once the drain receipt is written
+    try:
+        result = watch(args)
+    except BaseException as exc:
+        record_quiet_end(args, None, f"{args.stage}:{type(exc).__name__}")
+        raise
+    if result in (65, 69):
+        record_quiet_end(args, result, args.stage)
     # Every drain, receipt and delivery obligation of this attempt is settled by
     # now. The tail is where an expired per-attempt home is retired, so no user
     # command is needed; it can never change this watcher's own outcome.
