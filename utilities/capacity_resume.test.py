@@ -752,6 +752,7 @@ class CapacityResumeTest(unittest.TestCase):
                 receipt = self.start()
                 self.assertEqual((receipt["state"], receipt["reason"], receipt["harness"]),
                                  ("waiting-capacity", "unit-capacity-wait", harness), receipt)
+                self.assertTrue(receipt["next_step"].startswith("The unit worker stopped at a usage limit. "), receipt)
                 self.assertEqual(self.calls, [])
                 hold.return_value = None
                 receipt = self.start()
@@ -1081,8 +1082,14 @@ class CapacityResumeTest(unittest.TestCase):
         self.assertIn("--pin worker=", receipt["next_step"])
         self.assertNotIn("compose-again", json.dumps(receipt))
         self.assertFalse([a for a, (_, m) in self.rows().items() if m.get("automatic_retry_of") == original])
-        # The parent moves the route's worker pin; the same start then runs the review there.
-        self.route["selection_pins"] = {"contract_version": 1, "worker": {"harness": "claude"}}
+        # The parent moves the route's worker pin as `start --route <id> --pin worker=claude` does (a recorded
+        # change beside the sealed route); the same start then runs the review there.
+        import capability_route_compose as COMPOSE
+        import route_authority as RA
+        with mock.patch.object(RA, "caller_identity", return_value=("claude", "parent")):
+            self.assertTrue(COMPOSE._change_pins(self.route, self.jobs, ["worker=claude"])["changed"])
+        self.assertEqual(self.route["selection_pins"]["worker"]["harness"], "codex")   # sealed bytes kept
+        self.assertEqual(RA.sealed_pin_harness(self.route, worker_type="review"), "claude")
         self.target_harness = "claude"
         receipt = self.start()
         self.assertEqual(receipt["state"], "running", receipt)
@@ -1115,6 +1122,41 @@ class CapacityResumeTest(unittest.TestCase):
         self.assertIn("automatic-replacement-exhausted", json.dumps(receipt))
         self.assertIn("refused by its provider (refusal)", receipt["next_step"])
         self.assertEqual(len(self.calls), 1)   # never back to the first refused harness
+
+    RESET = {"label": "fixture-reset", "until_epoch": 4070908800}
+
+    def test_a_refused_unit_review_does_not_wait_for_the_refused_harness_to_reset(self):
+        # Codex refused the review and is at a usage limit too: its reset would only bring the same refusal back.
+        import shutil
+        refused = subprocess.CompletedProcess([], 65, "check=failed\nreason=provider-refusal-no-alternative\n", "")
+        for pin in ("", "codex"):
+            with self.subTest(pin=pin), mock.patch("dispatch_capacity_evidence.harness_hold",
+                                                   side_effect=lambda jobs, harness, **_: self.RESET if harness == "codex" else None):
+                shutil.rmtree(R._directory(self.jobs), ignore_errors=True)
+                original = self.seed_refused_unit("codex")
+                self.route["selection_pins"] = {"contract_version": 1, "worker": {"harness": pin}} if pin else {}
+                self.target_harness = "claude"
+                receipt = self.start(run=(lambda command, **_: refused) if pin else None)
+                if pin:   # a pinned refused pair is not moved: the parent is told how to move the pin, not to wait
+                    self.assertEqual((receipt["state"], receipt["reason"]),
+                                     ("needs-attention", "provider-refusal-no-alternative"), receipt)
+                    self.assertIn("--pin worker=", receipt["next_step"])
+                else:
+                    self.assertEqual(receipt["state"], "running", receipt)
+                    self.assertEqual(self.rows()[self.replacement_id(original)][1]["harness"], "claude")
+
+    def test_a_refused_unit_review_waiting_for_its_replacements_harness_says_it_was_refused(self):
+        self.seed_refused_unit("codex")
+        none_free = subprocess.CompletedProcess([], 64, "check=failed\nreason=no-eligible-candidate\n"
+                                                "configured_candidates=claude\n", "")
+        with mock.patch("dispatch_capacity_evidence.harness_hold",
+                        side_effect=lambda jobs, harness, **_: self.RESET if harness == "claude" else None):
+            receipt = self.start(run=lambda command, **_: self.calls.append(command) or none_free)
+        self.assertEqual((receipt["state"], receipt["reason"], receipt["harness"]),
+                         ("waiting-capacity", "unit-capacity-wait", "claude"), receipt)
+        self.assertTrue(receipt["next_step"].startswith(
+            "The unit worker was refused by its provider (cyberPolicy); the harness for its replacement is at a "
+            "usage limit. The same route can continue"), receipt)
 
     def test_nested_unit_wait_returns_only_to_live_caller(self):
         aid = self.seed_unit(caller_attempt_id="att-caller")

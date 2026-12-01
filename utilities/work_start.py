@@ -1186,8 +1186,8 @@ def _capacity_wait(result, aid, node, refusal, resume, clock):
     return waiting
 
 
-def _capacity_pause(result, attention, resume, *, unit=False):
-    """The same route waits for its harness capacity before it can continue."""
+def _capacity_pause(result, attention, resume, *, unit=False, refused=""):
+    """The same route waits for its harness capacity before it can continue (`refused`: a unit's `_unit_stop`)."""
     waiting = {**result, "state": "waiting-capacity", "reason": UNIT_CAPACITY_PAUSE if unit else "owner-capacity-wait",
                "required_action": "resume-after-capacity", "harness": attention.get("harness", ""),
                "source_attempt_id": attention.get("source_attempt_id", ""),
@@ -1207,8 +1207,9 @@ def _capacity_pause(result, attention, resume, *, unit=False):
     waiting.pop("parent_next", None)
     waiting.pop("parent_next_command", None)
     if unit:
+        stop = f"{refused}; the harness for its replacement is" if refused else "stopped"
         waiting.update(parent_next="bounded-wait", parent_next_command=resume + " --wait",
-                       next_step="The unit worker stopped at a usage limit. The same route can continue "
+                       next_step=f"The unit worker {stop} at a usage limit. The same route can continue "
                            "when capacity returns. Use parent_next_command to follow that route.")
     return waiting
 
@@ -3177,7 +3178,8 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
                 return _advance_unit(route, path, jobs, result, leg, wait=wait, run=run, sleep=sleep,
                                      clock=clock, resumed=True)
             if step.get("reason") == "replacement-capacity-wait":
-                return _capacity_pause({**result, "result": outcome}, step, resume, unit=True)
+                return _capacity_pause({**result, "result": outcome}, step, resume, unit=True,
+                                       refused="runtime" in ends and _unit_stop(source))
             if step.get("state") == "needs-attention":
                 # Only the turn's stop and the step's reason go before the step's own instruction: whether
                 # the continuation launched is not settled here, so nothing is promised about it.

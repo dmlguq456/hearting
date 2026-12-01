@@ -1486,11 +1486,11 @@ def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failu
                 refused = refused or content_refusal(kind)
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)
-    lines.append(_completion_work_followup(receipt, jobs=jobs))
+    lines.append(_completion_work_followup(receipt, jobs=jobs, refused=refused))
     return "\n".join(lines)
 
 
-def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
+def _completion_work_followup(receipt: dict, *, jobs: str, refused: bool = False) -> str:
     if settled_parent_close(receipt.get("children")):
         return ("Parent-requested close has settled. No harvest, next-stage launch, "
                 "route restart, or manual finalization is required.")
@@ -1576,7 +1576,10 @@ def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
                 + "Continue the existing work with its exact handle:\n"
                 + "\n".join(dict.fromkeys(command for command in commands if command))
                 + "\nThis reuses registered attempts and the shared outcome/cleanup controller. "
-                  "No replacement launch or manual workflow/cycle finalization is implied.")
+                + ("The handle runs this review once more on this route without the refused harness and model, "
+                   "or its receipt says why not and what to run (for a route pinned to that harness, how to move "
+                   "the pin). No manual workflow/cycle finalization is implied." if refused else
+                   "No replacement launch or manual workflow/cycle finalization is implied."))
     if work_commands:
         text = "\n".join(dict.fromkeys(command for command in commands if command))
         return ("\n".join(parked_notes) + ("\n" if parked_notes else "")

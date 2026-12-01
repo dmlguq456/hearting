@@ -645,6 +645,20 @@ class UnitFinishTest(UnitLegBase):
         text = JOIN.completion_followup_text(
             {"children": [{"attempt_id": attempt, "required_action": "inspect-done-failure"}]}, jobs=str(jobs))
         self.assertNotIn("Verdict", text)
+        self.assertIn("No replacement launch", text)
+        # A provider refusal: the same handle now runs the review once more without the refused pair.
+        jobs.write_text(self.leg_row(route, path, status="done", note="dead-missing-result",
+                                     provider_failure_kind="cyberPolicy"))
+        refused = JOIN.completion_followup_text(
+            {"children": [{"attempt_id": attempt, "required_action": "inspect-done-failure"}]}, jobs=str(jobs))
+        self.assertIn("Continue the existing work with its exact handle", refused)
+        self.assertIn("runs this review once more on this route without the refused harness and model", refused)
+        self.assertIn("pinned to that harness, how to move the pin", refused)
+        self.assertNotIn("No replacement launch", refused)
+        # The body a notice had before its row recorded the kind is rendered as it was (queue retirement).
+        self.assertEqual(JOIN.completion_followup_text(
+            {"children": [{"attempt_id": attempt, "required_action": "inspect-done-failure"}]}, jobs=str(jobs),
+            include_provider_failure=False), text)
 
 
 class ReviewSectionTest(unittest.TestCase):
