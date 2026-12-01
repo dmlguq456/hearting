@@ -66,6 +66,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -5722,7 +5723,8 @@ def close_reaped_child(
 
     reason = close_finished_child(row, jobs=jobs)
     if (reason.startswith("completion-") and row.status in OPEN_STATES
-            and (refused_before is True or (refused_before and refused_before == reason))):
+            and (refused_before is True or (refused_before and completion_reason_base(refused_before)
+                                            == completion_reason_base(reason)))):
         return _close_refused_completion(row, jobs=jobs, reason=reason)
     return reason
 
@@ -5843,6 +5845,33 @@ def _close_invalid_envelope_child(
     return closed
 
 
+COMPLETION_REJECTED = "completion-rejected"
+# `capability-route: <typed-reason>[:detail]` -- the hyphenated word only; never the detail, a path
+# or an id, and not the first word of a plain sentence.
+_REFUSAL_LINE = re.compile(r"capability-route: (?P<word>[a-z0-9]+(?:-[a-z0-9]+)+)(?=$|[\s:])")
+
+
+def _refusal_word(stderr: object) -> str:
+    """``:<typed reason>`` of the refusal's last typed line, else ``""``.
+
+    A diagnostic for the row's ``reconcile_reason`` and nothing else: every
+    decision reads ``completion_reason_base``. The ``next_action=`` line that
+    can follow a typed wait is not a reason and does not match.
+    """
+
+    for line in reversed(stderr.splitlines() if isinstance(stderr, str) else []):
+        match = _REFUSAL_LINE.match(line.strip())
+        if match:
+            return ":" + match["word"][:80]
+    return ""
+
+
+def completion_reason_base(reason: str) -> str:
+    """``completion-rejected`` for a refusal that names its typed reason; any other reason as is."""
+
+    return COMPLETION_REJECTED if reason.startswith(COMPLETION_REJECTED + ":") else reason
+
+
 def run_route_completion(command: list[str], *, timeout: float = 60.0) -> str:
     """Named seam for the completion invocation — tests replace only this.
 
@@ -5858,7 +5887,7 @@ def run_route_completion(command: list[str], *, timeout: float = 60.0) -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return "completion-transient:%s" % type(exc).__name__
-    return "" if result.returncode == 0 else "completion-rejected"
+    return "" if result.returncode == 0 else COMPLETION_REJECTED + _refusal_word(result.stderr)
 
 
 COMPLETION_BUDGET_S = 600.0
@@ -5895,7 +5924,7 @@ def complete_route_with_budget(
     reason = run(command)
     if not reason:
         return ""
-    if reason == "completion-rejected":
+    if completion_reason_base(reason) == COMPLETION_REJECTED:
         return run(command)
     if not reason.startswith("completion-transient:"):
         return reason
@@ -5910,7 +5939,7 @@ def complete_route_with_budget(
         reason = run(command, timeout=min(120.0, remaining))
         if not reason:
             return ""
-        if reason == "completion-rejected":
+        if completion_reason_base(reason) == COMPLETION_REJECTED:
             return run(command)
         if not reason.startswith("completion-transient:"):
             return reason

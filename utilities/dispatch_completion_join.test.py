@@ -4352,6 +4352,61 @@ class RefusedCompletionHandOverTest(FinishedChildClosure):
         self.assertEqual((current.status, current.metadata.get("note")), ("done", "completed"))
         self.assertEqual(len(calls), 3, calls)
 
+    def test_a_refusal_keeps_its_typed_reason_and_closes_exactly_as_a_bare_one_does(self):
+        # The typed word is a diagnostic: it may differ pass by pass, and the row still closes
+        # on the pass that repeats a refusal, after the same four calls a bare refusal takes.
+        child = self.harness_child("codex")
+        late = "completion-rejected:review-source-subject-changed-before-completion"
+        calls, stub = self.completion_sequence(
+            child, "completion-rejected:route-busy", "completion-rejected:route-busy", late)
+        with stub:
+            first = JOIN.settle_finished_attempt(self.jobs, child)
+            self.assertEqual((first["closed"], first["reason"]), (False, "completion-rejected:route-busy"))
+            self.assertEqual(JOIN.exact_attempt_row(self.jobs, child.attempt_id).status, "open")
+            self.assertEqual(len(calls), 2, calls)
+            second = JOIN.settle_finished_attempt(self.jobs, child, (first["closed"], first["reason"]))
+        current = JOIN.exact_attempt_row(self.jobs, child.attempt_id)
+        self.assertEqual((second["closed"], second["reason"]), (True, late))
+        self.assertEqual((current.status, current.metadata.get("note"), current.metadata.get("failure_class")),
+                         ("done", "dead-route-completion-rejected", "contract"))
+        self.assertEqual(current.metadata.get("reconcile_reason"), late)
+        self.assertEqual(len(calls), 4, calls)
+        # A typed refusal after a different earlier outcome stays open, as a bare one does.
+        for previous in (None, (False, "completion-transient:TimeoutExpired"), (True, late)):
+            with self.subTest(previous=previous):
+                child = self.harness_child("codex")
+                _calls, stub = self.completion_sequence(child, late)
+                with stub:
+                    outcome = JOIN.settle_finished_attempt(self.jobs, child, previous)
+                self.assertFalse(outcome["closed"], outcome)
+
+    def test_the_typed_reason_is_the_refusals_last_typed_line_or_nothing(self):
+        def refused(stderr, code=64):
+            return JOIN.subprocess.CompletedProcess(["complete"], code, "", stderr)
+
+        for stderr, expected in (
+                ("capability-route: review-source-subject-changed-before-completion:att-1\n",
+                 "completion-rejected:review-source-subject-changed-before-completion"),
+                ("capability-route: route-state-busy\ncapability-route: next_action=same-command retry_when=idle\n",
+                 "completion-rejected:route-state-busy"),
+                ("warning: slow read\ncapability-route: terminal-gate-unproven route_id=rt-1 reasons={}\n",
+                 "completion-rejected:terminal-gate-unproven"),
+                ("capability-route: " + "a-" * 60 + "z\n", "completion-rejected:" + ("a-" * 60 + "z")[:80]),
+                # No typed line: a sentence, a traceback, nothing at all.
+                ("capability-route: complete requires --route and --evidence\n", "completion-rejected"),
+                ("capability-route: route already closed\n", "completion-rejected"),
+                ("Traceback (most recent call last):\n  File x\nValueError: boom\n", "completion-rejected"),
+                ("", "completion-rejected"), (None, "completion-rejected")):
+            with self.subTest(stderr=stderr), \
+                 mock.patch.object(JOIN.subprocess, "run", return_value=refused(stderr)):
+                reason = JOIN.run_route_completion(["complete"])
+                self.assertEqual(reason, expected)
+                self.assertEqual(JOIN.completion_reason_base(reason), "completion-rejected")
+        with mock.patch.object(JOIN.subprocess, "run", return_value=refused("capability-route: late-note\n", 0)):
+            self.assertEqual(JOIN.run_route_completion(["complete"]), "")
+        for other in ("", "completion-transient:OSError", "completion-subsession-close-refused", "evidence-absent"):
+            self.assertEqual(JOIN.completion_reason_base(other), other)
+
     def test_a_different_earlier_outcome_does_not_close_the_refusal(self):
         child = self.harness_child("codex")
         for previous in (None, (False, "completion-transient:TimeoutExpired"),
