@@ -313,6 +313,56 @@ class UnitCapacityStartTest(UnitLegBase):
         advance.assert_called_once()
 
 
+class UnitNeverStartedLegTest(UnitLegBase):
+    """2026-12-01: read-only legs went to OpenCode workers whose launcher closed them before the worker
+    spawned (its limit check got no answer from the runtime on a stalled NAS). Each start still said
+    `running`, so the calling session waited for an answer that could not come and closed the route by hand."""
+    REASON = "opencode-runtime-inspection-failed"
+
+    def setUp(self):
+        super().setUp()
+        self.route, self.path = self.unit_route()
+        self.jobs = Path(self.root) / "jobs.log"
+        self.jobs.write_text("")
+        self.commands = []
+
+    def closing_launch(self, command, **kwargs):
+        """The launcher registers the leg, then closes it before spawning (exit 69, as the OpenCode one does)."""
+        self.commands.append(command)
+        aid = command[command.index("--attempt-id") + 1]
+        with self.jobs.open("a") as stream:
+            stream.write(self.leg_row(self.route, self.path, status="done", harness="opencode",
+                                      launch_claimed="0", launch_outcome="never-launched",
+                                      note="dead-" + self.REASON))
+        return subprocess.CompletedProcess(command, 69, f"check=failed\nreason={self.REASON}\n"
+            "detail=cannot inspect installed OpenCode model limits: timed out after 30 seconds\n"
+            f"attempt_id={aid}\nchild_spawned=0\n", "")
+
+    def test_a_leg_closed_before_its_worker_spawned_is_reported_now_not_followed(self):
+        import native_subagent_redirect as redirect
+        join = mock.Mock(return_value={"state": "pending", "children": []})   # what the start saw that day
+        with mock.patch.object(W, "default_parent_session_id", return_value="parent"), \
+                mock.patch.object(W, "prepare_task_request", return_value=None), \
+                mock.patch.object(W, "join_selected_attempts", join):
+            first = W.start_work(self.route, self.path, self.jobs, run=self.closing_launch)
+            again = W.start_work(self.route, self.path, self.jobs, run=self.closing_launch)
+        for receipt in (first, again):
+            self.assertEqual((receipt["state"], receipt.get("reason"), receipt.get("launch_reason")),
+                             ("needs-attention", "unit-launch-not-started", self.REASON), receipt)
+            self.assertEqual((receipt["required_action"], receipt["parent_next"]), ("compose-again", "compose"))
+            self.assertIn("--unit qa/code-review", receipt["parent_next_command"])
+            self.assertIn("nothing ran", receipt["next_step"])
+            # A subagent call that started it is not held: it runs natively, for a person or a worker.
+            self.assertFalse(redirect.registered(receipt))
+            self.assertFalse(redirect.registered(receipt, worker=True))
+        self.assertEqual(len(self.commands), 1)          # the later start launches nothing
+        join.assert_not_called()
+        # The closed row's own notice names the same reason (the shared follow-up line, all three carriers).
+        row = W._rows(self.jobs)[W.attempt_id(self.route, "unit")][1]
+        self.assertEqual(JOIN.unit_leg_reason_line(row),
+                         f"Reason: the worker did not start ({self.REASON}); nothing ran.")
+
+
 class UnitTupleTest(UnitLegBase):
     def test_the_binding_takes_its_axes_from_the_recipe_and_the_unit_head(self):
         route, path = self.unit_route()
