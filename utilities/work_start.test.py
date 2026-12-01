@@ -1136,6 +1136,46 @@ class WorkStartTest(unittest.TestCase):
         self.assertEqual((result['state'],result['reason']),('waiting-capacity','owner-capacity-wait'))
         self.assertEqual(result['retry_at'],'2099-01-01T00:00:00Z')
 
+    def test_a_frame_replacement_wait_keeps_its_detail_in_the_start_receipt(self):
+        self.start();self.ready=True
+        frame=W.attempt_id(self.route,'frame')
+        wait={'state':'needs-attention','reason':'handover-unreadable','source_attempt_id':frame,'node':'frame',
+              'next_action':'same-command','retry_when':'The seat lineage can be read again.',
+              'detail':'handover-unreadable:attempt '+frame+', registered parent parent: lineage-directory-changed'}
+        with mock.patch('dispatch_replacement.advance_batch',side_effect=lambda jobs,attempts,**kwargs:(set(attempts),[],[wait])):
+            result=self.start()
+        self.assertEqual((result['state'],result['reason'],result['next_action'],result['retry_when'],result['detail']),
+                         ('needs-attention','handover-unreadable','same-command',wait['retry_when'],wait['detail']),result)
+
+    def test_owner_replacement_refused_admission_busy_is_started_again_by_the_runtime(self):
+        import capacity_auto_resume as CAP
+        self.start();self.ready=self.released=True;self.start()
+        owner=W.attempt_id(self.route,'owner')
+        row=next(line for line in self.jobs.read_text().splitlines() if 'attempt_id='+owner+',' in line)
+        self.jobs.write_text(self.jobs.read_text().replace(row,row.replace('\topen\t','\tdone\t')+',note=dead-exact-pid'))
+        launches=len(self.calls)
+        # What the replacement controller returns when that replacement was refused admission-busy before it started.
+        refused={'state':'needs-attention','reason':'owner-launch-not-started','required_action':'resume-later',
+                 'launch_reason':'admission-busy','attempt_id':'att-owner-replacement','source_attempt_id':owner,
+                 'node':'__owner__','launcher_exit':73,'launcher_diagnostic':'check=failed\nreason=admission-busy',
+                 'next_step':'The owner did not start (admission-busy); nothing ran and nothing failed. '
+                             'Run resume_command again later (after about a minute); it starts the owner again.'}
+        picked=[]
+        def arm(result,route_file,jobs,**kwargs):   # the real wake condition, without a detached process
+            pause=CAP._pause(result,lambda:0.0)
+            picked.append((result['reason'],pause and pause[1]))
+            return pause and {'record':'/x.json','resume_at':'2026-10-07T12:01:00Z','state':'armed','cause':pause[1]}
+        with mock.patch('dispatch_replacement.advance',return_value=refused), \
+             mock.patch('capacity_auto_resume.arm',side_effect=arm):
+            result=self.start()
+        self.assertEqual(picked,[('owner-launch-not-started','launch-not-started')])
+        self.assertEqual((result['state'],result['reason'],result['required_action'],result['parent_next']),
+                         ('waiting-capacity','owner-launch-not-started','wait-for-auto-resume','end-turn'),result)
+        self.assertEqual((result['launch_reason'],result['retry_at']),('admission-busy','2026-10-07T12:01:00Z'))
+        self.assertIn('did not start and nothing ran',result['next_step'])
+        self.assertNotIn('retry_when',result)
+        self.assertEqual(len(self.calls),launches)
+
     # -- an owner its launcher closed before spawning: nothing ran, so say "start again later" ----
     def _never_started_meta(self, aid):
         return {"attempt_id": aid, "parent_sid": "parent", "worker_type": "owner", "dispatch_depth": "1",
@@ -4575,6 +4615,37 @@ class NeverStartedReplacementNormalStartTest(unittest.TestCase):
         # Once the lineage reads again, the same command launches the replacement.
         again = self._cli_start()
         self.assertEqual(again.get("state"), "running", again)
+        self.assertEqual(len(self.launches), 1)
+
+    def test_unreadable_lineage_wait_names_its_record_and_cause_in_the_start_receipt(self):
+        # The first start after a handover meets an unreadable lineage: the receipt names the record and
+        # the cause the typed wait already carried (it arrived without `detail`); the next start runs.
+        import dispatch_seat_handover as handover
+        import route_authority
+        owner = self._seed_initial_owner()
+        self._finish_blocked(owner)
+        self._store(owner, "continue the host runs", "input-unreadable-detail")
+        self._handover(owner, "successor")
+        W.default_parent_session_id.return_value = "successor"
+        check = route_authority.require_replacement_parent
+
+        def unreadable(*args, **kwargs):
+            with mock.patch.object(handover, "_readable_lineage_signature",
+                                   side_effect=OSError("lineage-directory-changed")):
+                return check(*args, **kwargs)
+
+        with mock.patch.object(route_authority, "require_replacement_parent", unreadable):
+            result = self._cli_start()
+        self.assertEqual((result.get("reason"), result.get("next_action"), result.get("retry_when")),
+                         ("handover-unreadable", "same-command",
+                          route_authority.LINEAGE_UNREADABLE_WAIT.retry_when), result)
+        self.assertEqual(result.get("detail"), "handover-unreadable:attempt " + owner
+                         + ", registered parent parent: lineage-directory-changed", result)
+        self.assertEqual(result["replacement_attention"][0]["detail"], result["detail"])
+        self.assertEqual(self.launches, [])
+        again = self._cli_start()
+        self.assertEqual(again.get("state"), "running", again)
+        self.assertNotIn("detail", again)
         self.assertEqual(len(self.launches), 1)
 
     def test_off_chair_start_retains_correction_without_launching(self):
