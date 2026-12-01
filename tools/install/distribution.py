@@ -93,8 +93,8 @@ class _LeafState(NamedTuple):
     target: str | None = None
 
 
-def _env_path(name: str, default: Path) -> Path:
-    value = os.environ.get(name)
+def _env_path(name: str, default: Path, environ=None) -> Path:
+    value = (os.environ if environ is None else environ).get(name)
     path = Path(value).expanduser() if value else default.expanduser()
     if not path.is_absolute():
         raise DistributionError(f"{name} must be an absolute path: {path}")
@@ -1129,6 +1129,75 @@ def _repair_managed_pointers(state: dict) -> bool:
     return changed
 
 
+# A registered worker runs under a private config home that its builder
+# (`tools/profile/build-home.py`) marks with `worker-home.json`, naming the
+# home it replaced. Update and its scheduler are the user's own operations, so
+# they read and activate the user's homes behind that mask, followed through
+# nested workers, as the shared runner does (`utilities/peer_obligations.py`).
+# A home the user chose (a custom or isolated config dir) is kept.
+_WORKER_MASKED_HOMES = (("CLAUDE_CONFIG_DIR", ".claude"), ("CODEX_HOME", ".codex"))
+
+
+def _home_behind_worker(value: str) -> Optional[Path]:
+    current = Path(value).expanduser()
+    for _hop in range(8):
+        manifest = current / "worker-home.json"
+        if not os.path.isfile(manifest):
+            return current
+        try:
+            recorded = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        step = (
+            recorded.get("model_config_home") or recorded.get("codex_config_home")
+            if isinstance(recorded, dict) else None
+        )
+        if not isinstance(step, str) or not Path(step).is_absolute():
+            return None
+        current = Path(step)
+    return None
+
+
+def _user_environment(environ) -> dict:
+    """`environ` with each worker-built config home replaced by the user's own."""
+    env = dict(environ)
+    home = Path(env.get("HOME") or Path.home()).expanduser()
+    for name, default in _WORKER_MASKED_HOMES:
+        value = env.get(name)
+        if not value or not os.path.isfile(Path(value).expanduser() / "worker-home.json"):
+            continue
+        restored = _home_behind_worker(value)
+        if restored is None or restored.resolve(strict=False) == (home / default).resolve(strict=False):
+            env.pop(name)
+        else:
+            env[name] = str(restored)
+    if env.pop("HEARTING_WORKER_HOME", None):
+        # The worker's model-home pin names one harness's home for every harness.
+        env.pop("HEARTING_MODEL_CONFIG_HOME", None)
+    return env
+
+
+@contextlib.contextmanager
+def _as_user_environment():
+    names = (*(name for name, _ in _WORKER_MASKED_HOMES),
+             "HEARTING_WORKER_HOME", "HEARTING_MODEL_CONFIG_HOME")
+    saved = {name: os.environ.get(name) for name in names}
+    user = _user_environment(os.environ)
+    for name in names:
+        if name in user:
+            os.environ[name] = user[name]
+        else:
+            os.environ.pop(name, None)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def _runtime_home(runtime: str) -> Path:
     if runtime == "claude":
         return _env_path("CLAUDE_CONFIG_DIR", _home() / ".claude")
@@ -1150,8 +1219,18 @@ def _activation_state(runtime: str) -> Optional[dict]:
     return value if isinstance(value, dict) else None
 
 
+def _activation_source(runtime: str) -> Optional[Path]:
+    activation = _activation_state(runtime)
+    value = activation.get("source_root") if activation else None
+    return Path(value).resolve(strict=False) if value else None
+
+
 def _selected_update_runtimes(state: dict, requested: Iterable[str]) -> tuple[list[str], dict]:
     old_root = Path(state["release_root"]).resolve(strict=False)
+    # An earlier release of this managed install is still its own: a runtime an
+    # earlier update skipped (it read another config home, or ran with a
+    # `--runtime` subset) catches up instead of staying behind as foreign.
+    releases = (data_root() / "releases").resolve(strict=False)
     selected = []
     skipped = {}
     for runtime in requested:
@@ -1164,7 +1243,9 @@ def _selected_update_runtimes(state: dict, requested: Iterable[str]) -> tuple[li
         source = Path(source_value).resolve(strict=False) if source_value else None
         if mode == "linked":
             skipped[runtime] = "linked"
-        elif mode != "packaged" or source != old_root:
+        elif mode != "packaged" or source is None or (
+            source != old_root and source.parent != releases
+        ):
             skipped[runtime] = "foreign"
         else:
             selected.append(runtime)
@@ -5676,6 +5757,17 @@ def _install_or_update(
                 repaired = _repair_managed_pointers(previous_state)
                 launcher_result = _reconcile_codex_launcher()
                 adopted, _ = _selected_update_runtimes(previous_state, requested)
+                # A runtime still on an earlier managed release catches up now,
+                # not only when the next version is published.
+                current_root = Path(previous_state["release_root"])
+                behind = [
+                    runtime for runtime in adopted
+                    if _activation_source(runtime) != current_root.resolve(strict=False)
+                ]
+                caught_up = (
+                    _activate_release(current_root, behind) if behind
+                    else {"runtimes": [], "session_action": {}}
+                )
                 previous_state["runtimes"] = _ordered_runtimes(
                     previous_state.get("runtimes", []), adopted
                 )
@@ -5715,16 +5807,21 @@ def _install_or_update(
                     {Path(previous_state["release_root"])},
                     force_prune_unproven=True,
                 )
-            return {
-                "status": "repaired" if repaired else "up-to-date",
+            result = {
+                "status": "repaired" if repaired or caught_up["runtimes"] else "up-to-date",
                 "version": release["version"],
                 "release_root": previous_state["release_root"],
                 "archive_sha256": checksum,
-                "runtimes": [],
+                "runtimes": caught_up["runtimes"],
                 "skipped": {},
-                "session_action": {},
+                "session_action": caught_up["session_action"],
                 "launcher": launcher_result,
             }
+            if caught_up["runtimes"]:
+                result["preserved"], result["report_lines"] = _activation_report_lines(
+                    caught_up.get("report")
+                )
+            return result
 
         if bootstrap:
             selected = requested
@@ -6109,19 +6206,20 @@ def update(
     automatic: bool = False,
     force_prune_unproven: bool = False,
 ) -> dict:
-    handled = _handled_runtimes(runtimes)
-    token = _list_refresh_begin(handled)
-    try:
-        result = _update_release(version, runtimes, automatic, force_prune_unproven)
-        lines, written = _model_follow_pass(handled)
-        if written and isinstance(result, dict):
-            try:
-                root = Path(result.get("release_root") or _load_state()["release_root"])
-                lines = [*lines, *_redraw_agent_definitions(root, written)]
-            except Exception:
-                pass
-    finally:
-        _list_refresh_end(token)
+    with _as_user_environment():
+        handled = _handled_runtimes(runtimes)
+        token = _list_refresh_begin(handled)
+        try:
+            result = _update_release(version, runtimes, automatic, force_prune_unproven)
+            lines, written = _model_follow_pass(handled)
+            if written and isinstance(result, dict):
+                try:
+                    root = Path(result.get("release_root") or _load_state()["release_root"])
+                    lines = [*lines, *_redraw_agent_definitions(root, written)]
+                except Exception:
+                    pass
+        finally:
+            _list_refresh_end(token)
     if lines and isinstance(result, dict):
         result["report_lines"] = list(dict.fromkeys([*result.get("report_lines", []), *lines]))
     return result
@@ -6203,14 +6301,15 @@ def _scheduler_environment() -> dict[str, str]:
         "XDG_STATE_HOME": str(_xdg_state_home()),
         "HARNESS_BIN_DIR": str(bin_dir()),
     }
+    user = _user_environment(os.environ)
     for name in (
         "HARNESS_DATA_ROOT",
         "HARNESS_STATE_ROOT",
         "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
     ):
-        if os.environ.get(name):
-            values[name] = str(_env_path(name, Path("/unused")))
+        if user.get(name):
+            values[name] = str(_env_path(name, Path("/unused"), user))
     # A named memory store: a scheduled update has to see it too, or activation would
     # take the machine for a first install and create an empty default store.
     store = Path(os.environ.get("MEM_STORE") or ".").expanduser()

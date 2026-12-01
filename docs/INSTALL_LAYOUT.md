@@ -153,7 +153,12 @@ activation record carrying a retired `profile*` field is read but ignored.
 
 - Managed `packaged` releases are the general-user default. The release
   updater verifies an archive in staging, activates only runtimes still bound
-  to the previous managed release, then atomically switches `current`.
+  to a managed release (`releases/*`, the previous one or an earlier one a
+  skipped update left behind), then atomically switches `current`. Rerunning
+  it on the same release brings those left behind up to date. It reads the
+  user's runtime homes: a worker's private config home (one with
+  `worker-home.json`) leads back to the home it replaced, while a config
+  directory the user set stays as set.
 - The SHA-256 sidecar is an integrity/corruption check. Authenticity remains
   anchored to the repository's GitHub Release and HTTPS publisher account; the
   sidecar is not an independent signature.
