@@ -2795,7 +2795,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                     return _capacity_pause(result, attention[0], resume)
                 return {**result, "state": "needs-attention", "reason": attention[0]["reason"],
                         "node": attention[0].get("node", ""),
-                        **{key: attention[0][key] for key in ("next_action", "retry_when") if attention[0].get(key)}}
+                        **{key: attention[0][key] for key in ("next_action", "retry_when", "detail") if attention[0].get(key)}}
         if joined["state"] != "ready":
             if wait:
                 return _wait_expired(result)
@@ -2973,6 +2973,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                         return _capacity_pause(result, replacement, resume)
                     return {**result, "state": "needs-attention", "reason": replacement["reason"],
                             "missing_terminal_gates": missing,
+                            **{key: replacement[key] for key in ("detail", "required_action", "launch_reason") if replacement.get(key)},
                             "next_action": replacement.get("next_action", "same-command"),
                             "retry_when": replacement.get("retry_when", ""),
                             "next_step": replacement.get("retry_when") or replacement.get(
@@ -3048,8 +3049,10 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         result["replacement_attention"] = [replacement]
         if replacement["reason"] == "replacement-capacity-wait":
             return _capacity_pause(result, replacement, resume)
+        # The wait's own record and cause, and an unstarted owner's start wait the automatic resume reads.
         attention = {**result, "state": "needs-attention", "reason": replacement["reason"],
                      "node": replacement.get("node", ""),
+                     **{key: replacement[key] for key in ("detail", "required_action", "launch_reason") if replacement.get(key)},
                      "next_action": replacement.get("next_action", "same-command"),
                      "retry_when": replacement.get("retry_when", ""),
                      "next_step": replacement.get("retry_when") or replacement.get("next_step", "Retry resume_command after the exact launch settles.")}
