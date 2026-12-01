@@ -1013,8 +1013,9 @@ def _compose_unit_arguments(registry, unit, *, capability, capability_mode, shap
     """What `--unit <family/name>` means for compose: the kind `unit`, one quick solo leg, the unit's field.
 
     `--unit` names the kind itself, so nothing else has to be typed. An argument that contradicts it
-    is refused by name. A unit the catalog lacks, a unit that writes (v1 opens read-only units only)
-    and a unit with no default field (and no `--field`) are refused the same way."""
+    is refused by name. A unit the catalog lacks, a unit that writes the source (a unit route opens read-only
+    units and units that write only their own output folder, head `writes: output`) and a unit with no
+    default field (and no `--field`) are refused the same way."""
     given = [("--capability", capability, (None, TOPO.UNIT_CAPABILITY)),
              ("--capability-mode", capability_mode, (None, "default")),
              ("--shape", shape, (None, "solo")),
@@ -1036,9 +1037,10 @@ def _compose_unit_arguments(registry, unit, *, capability, capability_mode, shap
         head = None
     if head is None:
         raise ValueError(f"compose-unit-unknown:{unit} (units: {','.join(TOPO.unit_names())})")
-    if head["read_only"] != "true":
-        raise ValueError(f"compose-unit-writes:{unit} (this unit writes; a unit route opens read-only units "
-                         "only for now, and a writing unit runs inside a team route)")
+    if head["read_only"] != "true" and head.get("writes") != "output":
+        raise ValueError(f"compose-unit-writes:{unit} (this unit writes; a unit route opens read-only units and units "
+                         "that write only their own output folder, and this one writes the source: open it with "
+                         "--shape solo --capability <kind>)")
     if field is not None:
         return TOPO.UNIT_CAPABILITY, "default", "solo", field, "explicit"
     if head["field"] is None:
@@ -1934,7 +1936,7 @@ def main():
     cp.add_argument("--execution-scope", choices=("complete", "report"), default=None,
                     help="optional scope already selected in the existing start confirmation; it is not approval evidence")
     cp.add_argument("--capability",default=None,help="the kind (preset recipe); a direct, solo or team shape names it, --field, or both; a hint only when --shape is omitted"); cp.add_argument("--capability-mode",default=None)
-    cp.add_argument("--unit",default=None,metavar="FAMILY/NAME",help="open one read-only unit as a route of its own (the kind unit, one leg, no owner, no intensity); its field is the unit head's `field:`, or name --field; with --start --prompt-file the unit's one worker starts with the brief and its end closes the route")
+    cp.add_argument("--unit",default=None,metavar="FAMILY/NAME",help="open one unit that writes nothing or only its own output folder as a route of its own (the kind unit, one leg, no owner, no intensity); its field is the unit head's `field:`, or name --field; with --start --prompt-file the unit's one worker starts with the brief and its end closes the route")
     cp.add_argument("--ephemeral",action="store_true",help="with --unit: leave nothing in the project's artifact folder or campaign records; the route's files stay in a scratch root under the runtime directory and the worker's answer comes back with its completion")
     cp.add_argument("--field",default=None,help="the field of the work (plan, design, code, lab, research, docs, admin, other); alone it opens that field's default recipe, and admin or other also need --capability; a hint only when --shape is omitted")
     cp.add_argument("--intensity",default=None,help="default by shape: direct/quick/standard (direct, solo, team); with --shape omitted the frame legs propose it, and explicit quick/direct may use one frame leg for unprotected work; solo accepts standard and higher where the kind declares a one-shot review; team accepts standard and higher")
