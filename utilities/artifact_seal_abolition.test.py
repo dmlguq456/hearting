@@ -3872,12 +3872,13 @@ class Gap2LocksTest(C1ChangesBase):
     def test_gap2_first_finalize_keeps_its_refusals(self):
         # A path the manifest cannot name still fails the close, as it did before the read moved out of the lock.
         result = self.first_close("gap2-first-bad", extra=1)
-        stray = Path(result["cycle_dir"]) / "stray.md"
+        stray = Path(result["cycle_dir"]) / "logs" / "stray.md"
+        stray.parent.mkdir()
         stray.write_text("x", encoding="utf-8")
         with self.assertRaises(P.ProducerError) as caught:
             P.finalize(self.root, cycle_id=result["cycle_id"])
         self.assertEqual(caught.exception.code, "output-invalid")
-        self.assertIn("file-outside-artifacts:stray.md", caught.exception.detail)
+        self.assertIn("file-outside-artifacts:logs/stray.md", caught.exception.detail)
         self.assertEqual(self.record(result)["state"], "open")
         stray.unlink()
         self.assertEqual(P.finalize(self.root, cycle_id=result["cycle_id"])["status"], "sealed")

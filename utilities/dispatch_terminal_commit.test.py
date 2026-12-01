@@ -2088,6 +2088,65 @@ class OwnerTerminalPlacementReplayTest(unittest.TestCase):
         meta = exact_attempt_row(jobs, owner).metadata
         return fixture, terminal, route, path, jobs, owner, report, meta
 
+    def test_quick_owner_report_left_in_the_cycle_folder_settles_once(self):
+        # Backlog (11-21): a quick owner's PASS named a report in the cycle folder itself. The route
+        # closed, but the seal refused `file-outside-artifacts` and the owner stayed closure-pending.
+        import uuid
+        from dispatch_completion_join import exact_attempt_row
+        R, L = PRODUCER_FIXTURE.R, PRODUCER_FIXTURE.L
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                f = PRODUCER_FIXTURE.TerminalTransactionIntegrationTest()
+                f.setUp()
+                self.addCleanup(f.doCleanups)
+                f.activate()
+                owner = "att-" + uuid.uuid4().hex
+                route = R.compose_route(capability="autopilot-code", capability_mode="dev", shape="solo",
+                    graph=None, slug="root-report-fixture", cwd=R.ROOT, artifact_root=f.root,
+                    intensity="quick", unassigned=True, work_request={"text": owner, "owner_harness": harness},
+                    registered_headless_evidence=PRODUCER_FIXTURE.registered_headless())
+                path = Path(L.admit_runtime_route(f.root, route).route_file)
+                node = route["nodes"][0]
+                metadata = dict(attempt_id=owner, worker_type="owner", unit="_kernel/owner",
+                    dispatch_depth="1", registered_worker="1", harness=harness,
+                    capability="autopilot-code", capability_mode="dev", intensity="quick",
+                    route_file=str(path), route_id=route["route_id"], route_hash=route["route_hash"],
+                    route_node=node["id"], registry_digest=route["registry_digest"],
+                    write_scope=";".join(node["write_scope"]), completion_gate=node["completion_gate"])
+                with f.jobs.open("a") as stream:
+                    stream.write(f"2026-12-01T00:00:00Z\topen\t{R.ROOT}\t{R.ROOT}\towner\t"
+                                 + ",".join(f"{k}={v}" for k, v in metadata.items()) + "\n")
+                cycle = artifact_producer.begin(f.root, route_file=path, capability="autopilot-code",
+                                                intensity="quick", jobs=f.jobs, owner_attempt_id=owner)
+                report = Path(cycle["cycle_dir"]) / "REPORT-1121.md"
+                report.write_bytes(b"# Result\nverified\n")
+                text = f"artifact: {report}\nverdict: PASS\nblocker: none"
+                log = f.jobs.parent / (owner + ".jsonl")
+                log.write_text("\n".join(json.dumps(r) for r in self.NATIVE[harness](text)) + "\n")
+                f.jobs.write_text(f.jobs.read_text().replace(f"attempt_id={owner},worker_type=owner",
+                    f"attempt_id={owner},attempt_schema_version=2,worker_type=owner,log_file={log},"
+                    "workflow_completion=runtime-v1"))
+                f._closed_owner(f.jobs, owner)
+                meta = exact_attempt_row(f.jobs, owner).metadata
+                moved = Path(cycle["cycle_dir"]) / "artifacts" / "REPORT-1121.md"
+                with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(f.jobs),
+                                                  "AGENT_ARTIFACT_ROOT": str(f.root)}):
+                    before = R.terminal_gate_observation(route, jobs=f.jobs, exact_terminal=True)
+                    settled = T.settle_owner_completion(f.jobs, "done", meta)
+                    self.assertEqual(settled.result, "completed", settled)
+                    self.assertEqual(artifact_producer.read_cycle_record(f.root, cycle["cycle_id"])["state"],
+                                     "sealed")
+                    self.assertFalse(report.exists())
+                    self.assertEqual(moved.read_bytes(), b"# Result\nverified\n")
+                    self.assertIn(f"artifact: {moved}\n", settled.envelope_text)
+                    # The terminal still names the path the owner wrote, with the same evidence digest.
+                    after = R.terminal_gate_observation(route, jobs=f.jobs, exact_terminal=True)
+                    self.assertEqual(after[node["id"]]["evidence"], str(report))
+                    self.assertEqual(T.terminal_marker_digest(list(after.values())),
+                                     T.terminal_marker_digest(list(before.values())))
+                    self.assertEqual(T.settle_owner_completion(f.jobs, "done", meta).result, "completed")
+                    self.assertEqual(T.owner_completion_state(f.jobs, "done", meta).state, "complete")
+
     def test_first_finalize_refusal_reaches_inspect_and_late_completion_notice(self):
         import dispatch_supervision as supervision
         from dispatch_completion_join import exact_attempt_row

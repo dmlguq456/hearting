@@ -307,7 +307,10 @@ folders, `outputs` folders in the `experiments` bucket) go under `raw_data_dir` 
 figures, summary numbers, configs and records such as `run.json`. A payload name keeps UTF-8, spaces and the ASCII punctuation
 `_ . - ~ + ( ) @ , =` up to 255 bytes; other ASCII punctuation (quotes, `$`,
 backquotes, `;`, `|`, `&`, `<`/`>` and glob characters among them) makes it
-invalid. Absolute/escaping paths and out-of-payload files remain invalid. Cycle controls and legacy relocation/exclusion retain their contracts.
+invalid. Absolute/escaping paths and out-of-payload files remain invalid, except that when plain files
+left directly in the cycle folder are a first completed close's only refusal, it records and then makes
+their moves into `artifacts/` (`<stem>.cycle-root<suffix>` when the name is taken), so a handoff naming
+the old path still finds the same bytes. Cycle controls and legacy relocation/exclusion retain their contracts.
 Invalid paths identify the locator and reason before payload reads or manifest
 publication.
 
