@@ -4395,6 +4395,15 @@ class RefusedCompletionHandOverTest(FinishedChildClosure):
                 # No typed line: a sentence, a traceback, nothing at all.
                 ("capability-route: complete requires --route and --evidence\n", "completion-rejected"),
                 ("capability-route: route already closed\n", "completion-rejected"),
+                # A path or a dotted id is not a typed word, even where it starts like one.
+                ("capability-route: att-1a2b.json unreadable\n", "completion-rejected"),
+                ("capability-route: some-dir/x missing\n", "completion-rejected"),
+                # Only the last line counts: a later typed line wins, and a plain last line is
+                # no reason at all -- never the word of a warning printed before it.
+                ("capability-route: first-word\ncapability-route: second-word\n",
+                 "completion-rejected:second-word"),
+                ("capability-route: review-self-disposition-original-claim-unverified\n"
+                 "capability-route: [Errno 2] No such file or directory: '/x'\n", "completion-rejected"),
                 ("Traceback (most recent call last):\n  File x\nValueError: boom\n", "completion-rejected"),
                 ("", "completion-rejected"), (None, "completion-rejected")):
             with self.subTest(stderr=stderr), \

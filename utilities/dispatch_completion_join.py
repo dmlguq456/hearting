@@ -5852,17 +5852,19 @@ _REFUSAL_LINE = re.compile(r"capability-route: (?P<word>[a-z0-9]+(?:-[a-z0-9]+)+
 
 
 def _refusal_word(stderr: object) -> str:
-    """``:<typed reason>`` of the refusal's last typed line, else ``""``.
+    """``:<typed reason>`` when the refusal's last ``capability-route:`` line is typed, else ``""``.
 
     A diagnostic for the row's ``reconcile_reason`` and nothing else: every
-    decision reads ``completion_reason_base``. The ``next_action=`` line that
-    can follow a typed wait is not a reason and does not match.
+    decision reads ``completion_reason_base``. Only the last such line counts
+    (the ``next_action=`` line that can follow a typed wait is skipped): a
+    plain last line leaves no reason rather than an earlier warning's word.
     """
 
     for line in reversed(stderr.splitlines() if isinstance(stderr, str) else []):
-        match = _REFUSAL_LINE.match(line.strip())
-        if match:
-            return ":" + match["word"][:80]
+        line = line.strip()
+        if line.startswith("capability-route: ") and not line.startswith("capability-route: next_action="):
+            match = _REFUSAL_LINE.match(line)
+            return ":" + match["word"][:80] if match else ""
     return ""
 
 
@@ -5902,7 +5904,7 @@ def complete_route_with_budget(
 ) -> str:
     """Retry a completion command until it settles or the budget runs out.
 
-    ``""`` is success. ``"completion-rejected"`` is a genuine typed contract
+    ``""`` is success. ``"completion-rejected[:<typed reason>]"`` is a genuine typed contract
     refusal and gets exactly one immediate retry (recovers the ordinary
     marker-already-published race) before being returned as-is -- this is
     the pre-existing "one bounded retry" both former call sites did.
