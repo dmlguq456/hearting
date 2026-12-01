@@ -3250,7 +3250,17 @@ arranges that tab once with the same `pane tidy` arrangement inside its own
 workspace claim (tidy re-enters it); an already matching grid moves nothing.
 Its outcome ends the same receipt line as `layout=tidied|unchanged|unconfirmed:<note>`,
 and a tidy that cannot run leaves the start result as it is. A start that opened
-its pane in another tab leaves the reference tab alone and prints no `layout=`. The new pane's
+its pane in another tab leaves the reference tab alone and prints no `layout=`.
+When `retire` closes a pane it arranges the tab it left once the same way, after
+the retire is recorded and its receipt printed, and only when that workspace
+claim is free at that moment: a busy claim, a registered worker, a failed close
+or a tab with nothing left skips it without waiting, so the retire's exit,
+receipt and the runner's next duty go on as before (`hearting run pane tidy`
+arranges it later). The tab is the one the pane was in before the close; inside
+the claim the first remaining pane a fresh read still places in that tab, in
+reading order, is the reference, so only a `⚑` pane moves. A pane then read in
+another workspace or tab ends the tidy before any other claim is taken, and a
+tmux pane is read on the server its own address names. The new pane's
 split-cwd and launcher preparation finish under one fixed
 five-minute monotonic deadline, including a stable foreground-shell snapshot after bootstrap,
 before its single start request; caller-provided panes keep their existing path.
