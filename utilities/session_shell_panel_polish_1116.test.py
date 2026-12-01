@@ -60,12 +60,13 @@ function model(o={}){
 }
 // (11-28: each waiting question one row, `◑ 답 대기 · <its first line>`; no choices row.)
 const brief=()=>({count:1,answerable:true,label:'QUESTIONS',waits:[{word:'답 대기',answerable:true,open:'S4:t@r',line:[t('MESSAGES 몇 건까지 보일까요?','loc_repo')]}]});
-const draw=(o={})=>view.render({width:o.width??50,height:o.height??46,side:o.side??true,model:model(o),state:o.state||'working',harness:'claude',
+const draw=(o={})=>view.render({width:o.width??50,height:o.height??46,side:o.side??true,tab:o.tab,model:model(o),state:o.state||'working',harness:'claude',
   frame:o.frame??1000,since:o.since??990,brief:o.question===false?undefined:brief,sent:()=>[],cellWidth:cells,
   configuration:{side_width:50,rule_motion:o.motion||'rule',theme:o.theme||'terminal',position:o.position||'right'},folded:!!o.folded});
 const lines=v=>v.rows.map(str);
-// The rows between the MESSAGES head and the MEM head (inside the frame).
-function section(v){const ls=lines(v).map(l=>l.slice(2,-2)),a=ls.findIndex(l=>l.startsWith('MESSAGES')),b=ls.findIndex(l=>l.startsWith('MEM'));
+// The rows between the MESSAGES head and the MEM head (inside the frame). 12-01: MESSAGES stands in the requests tab (MEM in the records tab), so it
+// ends at the thin rule over the last row when no MEM follows.
+function section(v){const ls=lines(v).map(l=>l.slice(2,-2)),a=ls.findIndex(l=>l.startsWith('MESSAGES')),b=ls.findIndex((l,i)=>i>a&&i<ls.length-2&&(l.startsWith('MEM')||/^─+$/.test(l)));
   return a<0?null:{head:ls[a],rows:ls.slice(a+1,b<0?ls.length-2:b),at:a};}
 // 11-26 (panel B): the bottom layout keeps the two-row message; its rows between the `messages` head and the quota row.
 function bsection(v){const ls=lines(v).map(l=>l.slice(2,-2)),a=ls.findIndex(l=>l.startsWith('messages'));
@@ -95,7 +96,7 @@ class PanelPolish1116Test(unittest.TestCase):
     def test_messages_take_two_rows_each_three_at_most(self):
         # 11-26 (panel B): the side panel's message is one row (arrow, number, body, time at the right); the two-row form (head, then the first line two cells in) is the bottom layout's.
         out = self.node(r"""
-const v=draw(),m=section(v);
+const v=draw({tab:'requests'}),m=section(v);
 assert(m,lines(v).join('\n'));
 assert.match(m.head,/^MESSAGES \+4 +›$/,m.head);
 // Three messages (11-20: three at most, the person: "MESSAGE도 최대 3개 정도로 다시 줄이고"), one row each, the newest last; no harness, kind or delivery word on the row.
@@ -132,8 +133,8 @@ console.log(JSON.stringify({rows:m.rows.length,bottom:rows.length}));
         # is the bottom layout's: 100 columns, every height from 24 down.
         out = self.node(r"""
 const seen=[];
-for(let h=46;h>=18;h--){
-  const v=draw({height:h}),m=section(v),ls=lines(v),rule=/^│ ─+ │$/.test(ls[ls.length-3]);
+for(let h=46;h>=12;h--){
+  const v=draw({height:h,tab:'requests'}),m=section(v),ls=lines(v),rule=/^│ ─+ │$/.test(ls[ls.length-3]);
   if(!m){seen.push({h,count:0,rule});continue;}
   assert(m.rows.every(x=>!/^  \S/.test(x)&&/^ [←→] \[/.test(x)),'one-row form '+h+'\n'+m.rows.join('\n'));
   seen.push({h,count:m.rows.length,rule,newest:m.rows.at(-1)});
@@ -168,7 +169,7 @@ console.log(JSON.stringify(seen.map(s=>[s.h,s.count,s.rule?1:0])));
 
     def test_three_messages_and_none_hidden_read_whole(self):
         self.node(r"""
-const v=draw({messages:3}),m=section(v);
+const v=draw({messages:3,tab:'requests'}),m=section(v);
 assert.match(m.head,/^MESSAGES +›$/,m.head);
 // 11-26 (panel B): one row each.
 assert.equal(m.rows.length,3,m.rows.join('\n'));
@@ -370,16 +371,20 @@ assert(lines(fl)[0].includes('⚠ [정리] 압축 실패'),lines(fl)[0]);
     # 6 ---------------------------------------------------------------------------------------------------------
     def test_a_thin_rule_parts_the_bottom_sections_from_the_last_row(self):
         self.node(r"""
-for(const o of [{},{messages:0},{mem:false}]){
-  const v=draw(o),ls=lines(v),n=ls.length;
+// 12-01: the bottom sections now stand in tabs; MESSAGES is the requests tab's (it stands at the bottom), MEM the records tab's (top-anchored under
+// QUESTIONS), so the rule over the last row parts MESSAGES from it in the requests tab.
+{
+  const v=draw({tab:'requests'}),ls=lines(v),n=ls.length;
   assert.match(ls[n-2],/5h 23% │ 7d 61%/,ls.join('\n'));
   assert.match(ls[n-3],/^│ ─{46} │$/,ls.join('\n'));
   // The section heads' rule: its look (dim, the messages role).
   const rule=v.rows[n-3].find(p=>/^─+$/.test(p.text));assert(rule&&rule.dim===true,JSON.stringify(v.rows[n-3]));
-  assert.match(ls[n-4],o.mem===false?/[^─]/:/^│  ◇ 2h lesson 점멸은 1초 박자로/,ls[n-4]);   // 11-20: a record is one row
+  assert.match(ls[n-4],/^│  → \[12\] 고맙습니다/,ls[n-4]);   // the newest message is the row over the rule
 }
-// Without MESSAGES and MEM nothing stands to part; under the native area there is no MEM and no rule.
-const none=lines(draw({messages:0,mem:false}));assert(!/^│ ─{46} │$/.test(none.at(-3)),none.join('\n'));
+// Where nothing stands at the bottom there is no rule: no message, the records tab (MEM top-anchored), the work tab.
+for(const o of [{tab:'requests',messages:0},{tab:'records'},{tab:'records',mem:false},{tab:'work'},{tab:'work',messages:0,mem:false}]){
+  const none=lines(draw(o));assert(!/^│ ─{46} │$/.test(none.at(-3)),JSON.stringify(o)+'\n'+none.join('\n'));
+}
 const bottom=lines(draw({side:false,width:120,height:14}));assert(!bottom.some(l=>/^│ ─{116} │$/.test(l)),bottom.join('\n'));
 """)
 

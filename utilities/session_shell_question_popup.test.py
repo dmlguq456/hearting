@@ -150,9 +150,11 @@ for(const [width,side] of [[52,true],[40,true],[90,false]]){
   lab:{key:'lab:grp_1',head:[P('4 LAB')],right:[P('실패 1 대기 1')],rows:[],strip:[P('!1')]},
   messages:[1,2,3].map(at=>({way:'←',who:'[e7]',text:'MESSAGE_'+at,at}))};
  // Both inputs a host ever gave: the editor's rows (before 11-15) and the summary (now).
- const r=v.render({width,height:20,side,model,state:'idle',harness:'claude',configuration:{},questions:o=>b.detail(o),brief:()=>b.summary(),sent:()=>b.sent()});
+ // 12-01 (the tabs): beside the native area the routes stand in the work tab and the messages in the requests tab, the summary (QUESTIONS) in both; the bottom layout has them all in one.
+ for(const [tab,wants] of side?[['work',['4 ROUTE','ROUTE_0']],['requests',['MESSAGE_3']]]:[[undefined,['route 4','ROUTE_0','MESSAGE_3']]]){
+ const r=v.render({width,height:20,side,tab,model,state:'idle',harness:'claude',configuration:{},questions:o=>b.detail(o),brief:()=>b.summary(),sent:()=>b.sent()});
  const rows=r.rows.map(row=>row.map(p=>p.text).join('')),all=rows.join('\n');
- for(const want of [side?'4 ROUTE':'route 4','ROUTE_0','MESSAGE_3',side?'╭─ 3 QUESTIONS ─':'3 QUESTIONS','◑ to answer · 패널을'])assert(all.includes(want),width+' lost '+want+'\n'+all);
+ for(const want of [...wants,side?'╭─ 3 QUESTIONS ─':'3 QUESTIONS','◑ to answer · 패널을'])assert(all.includes(want),width+' '+tab+' lost '+want+'\n'+all);
  assert(!/\bLAB\b/.test(all),all);
  assert(!/╭─ ▶ ◑|╭─ ◑/.test(all),'no question box in the panel\n'+all);
  assert(rows.filter(s=>/패널을|아래 두 줄|넓힌|지금 그대로|21칸/.test(s)).length<=2,all);
@@ -165,6 +167,7 @@ for(const [width,side] of [[52,true],[40,true],[90,false]]){
  // (11-28: a wait's row opens on that wait, `question:<id@revision>`; the rest of the box as before.)
  for(let i=q;i<=last;i++)assert(r.hits.filter(h=>/^question(:|$)/.test(h.action)).some(h=>h.row===i),i+JSON.stringify(r.hits));
  assert(r.hits.some(h=>h.action==='question:q1@'+'a'.repeat(64)),JSON.stringify(r.hits));
+ }
 }
 console.log('ok');
 """, json.dumps(presented(76, 52), ensure_ascii=False), json.dumps(presented(76, 40), ensure_ascii=False),

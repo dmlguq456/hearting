@@ -314,7 +314,8 @@ class HostRunR2Test(ScriptedModelTest):
 
 
 # The panel the session shell draws (`panel-view.cjs`), for the reader below: a request, a message with the
-# same title and a route, at the sizes a scenario's terminal gives the panel.
+# same title and a route, at the sizes a scenario's terminal gives the panel. (12-01: beside the native area the panel is one of three
+# tabs: a case's last item names its tab, `work` (the route box, one request in its zone) or `requests` (every request in one box, then MESSAGES).)
 PANEL_SCRIPT = r"""
 const path=require('node:path'),view=require(process.argv[1]);
 const cells=s=>[...s].reduce((n,c)=>n+(/[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]/u.test(c)?2:1),0);
@@ -330,15 +331,16 @@ const message={way:'←',who:'[b2]',harness:'codex',when:'09:01',kind:'reply',te
 const quoting=['│ ╭─ ROUTE ─────────── ›─╮ │','│ │ ← [b2] '+title+' · open │ │','│ ╰────────────────────╯ │']
   .map((text,i)=>({...message,when:'09:0'+i,text}));
 const cases={
- 'message-only':[44,40,true,[],[message],[]],
- 'message-quotes-a-box':[72,40,true,[],quoting,[]],
+ 'message-only':[44,40,true,[],[message],[],'requests'],
+ 'message-quotes-a-box':[72,40,true,[],quoting,[],'requests'],
  'request-and-message':[44,40,true,[req('←','request-in','open')],[message],[]],
  'request-40':[40,40,true,[req('←','request-in','open')],[message],[]],
- 'short-no-rule':[38,7,true,[req('←','request-in','open')],[message],[]],
- 'narrow':[32,7,true,[req('←','request-in','open')],[message],[]],
+ 'short-no-rule':[38,8,true,[req('←','request-in','open')],[message],[]],
+ 'narrow':[32,8,true,[req('←','request-in','open')],[message],[]],
  'bottom':[80,24,false,[req('←','request-in','open')],[message],[]],
  'requester':[44,40,true,[req('→','request-out','partial answer'),req('✓','request-done','final answer','rq-bbbbbb','→')],
    [{...message,way:'→'}],[route('done','✓')]],
+ 'requester-closed':[44,40,true,[req('✓','request-done','final answer','rq-bbbbbb','→')],[{...message,way:'→'}],[route('done','✓')]],
  'requester-no-request':[44,40,true,[],[{...message,way:'→'}],[route('done','✓')]],
  // (11-27, review of #1905: a closed request whose title begins with an arrow, an older record with no tag and no direction,
  // and a newer one that carries its direction; the bottom layout at 44 cells.)
@@ -353,8 +355,8 @@ const cases={
  'done-age-66':[66,14,false,[done(title,'','3m',opus)],[],[]],
 };
 const out={};
-for(const [name,[width,height,side,requests,messages,routes]] of Object.entries(cases)){
- const v=view.render({width,height,side,model:{route_count:routes.length,routes,requests,messages,styles:{}},state:'working',
+for(const [name,[width,height,side,requests,messages,routes,tab]] of Object.entries(cases)){
+ const v=view.render({width,height,side,tab,model:{route_count:routes.length,routes,requests,messages,styles:{}},state:'working',
    frame:1000,since:990,cellWidth:cells,configuration:{side_width:width},background:''});
  out[name]=v.rows.map(r=>r.map(p=>p.text).join(''));
 }
@@ -549,8 +551,10 @@ class PanelRequestLinesTest(unittest.TestCase):
                 scenario.panel_layout(run, SimpleNamespace(), "sid-a")
 
     def test_a_finished_route_with_the_same_title_is_not_a_closed_request(self):
-        self.assertEqual(self.lines("requester", "→✓✕"),
-                         [f"→ [b2] {self.TITLE} · partial answer", f"✓ → [b2] {self.TITLE}"])   # (11-30: a finished request has `✓` alone)
+        # (12-01: the work tab's request zone keeps the one request that comes first, the open one; the closed one is read where it is the one
+        # the zone shows. The requests tab's `N REQUESTS` box is no route box to the reader, so every request stands in the work tab's one.)
+        self.assertEqual(self.lines("requester", "→✓✕"), [f"→ [b2] {self.TITLE} · partial answer"])
+        self.assertEqual(self.lines("requester-closed", "→✓✕"), [f"✓ → [b2] {self.TITLE}"])   # (11-30: a finished request has `✓` alone)
         rows = self.panels["requester-no-request"]
         self.assertTrue(any(row.startswith("│ │ ✓ ") for row in rows), "\n".join(rows))
         self.assertEqual(self.lines("requester-no-request", "→✓✕"), [])

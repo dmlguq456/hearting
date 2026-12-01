@@ -46,7 +46,7 @@ const usage=[{harness:'claude',parts:[P('5h 12%')]},{harness:'codex',parts:[P('5
 const six=at=>['plan','plan-check','execute','impl-review','test','report'].map((name,i)=>i<at?{name,mark:'✓'}:i===at?{name,mark:'●',current:true}:{name,mark:''});
 const route={id:'a',zone:'dispatch',title:'갈래를 route에 기록',kind:'working',state:'working',elapsed:'1h 52m',shape:'staged',stages:six(2),kind_word:'code',intensity:'standard',role:'owner',
   paint:{glyph:P('⠸'),harness:P('claude'),model_text:P('Opus 5.5'),ctx:P('41%'),now:'검토 지적 둘을 고치는 중'},workers_live:[]};
-const render=(width,height,model={},{side=true,configuration={}}={})=>view.render({width,height,side,fill:side,harness:'claude',frame:0,
+const render=(width,height,model={},{side=true,configuration={},tab}={})=>view.render({width,height,side,tab,fill:side,harness:'claude',frame:0,
  model:{repo:[P('hearting/')],repo_side:[P('hearting')],git_side:[P('main ✓')],tag:'[c7]',messages:[],styles:STYLES,routes:[route],route_count:1,route_total:1,usage,...model},
  state:'working',configuration,questions:()=>[]});
 const plain=v=>v.rows.map(text);
@@ -416,7 +416,8 @@ class RequestRepoPanelTest(unittest.TestCase):
 const reqs=[{id:'q1',kind:'request-out',way:'→',who:'[c2]',repo:'other-repo',title:'현황 문서 만들기',status:'open',paint:{harness:P('claude'),model_text:P('Opus 5.5')},age:'2m'},
  {id:'q2',kind:'request-in',way:'←',who:'[6c]',repo:'data-tools',title:'원시 데이터 옮기기',status:'partial'},
  {id:'q3',kind:'request-out',way:'→',who:'[7d]',title:'같은 저장소의 요청',status:'open'}];
-const r=(w,h,o)=>plain(render(w,h,{requests:reqs,...o},o?.opts));
+// 12-01 (the tabs): beside the native area the whole request list is the requests tab's.
+const r=(w,h,o)=>plain(render(w,h,{requests:reqs,...o},{...o?.opts,tab:'requests'}));
 const side=r(44,40).map(s=>s.slice(2,-2).trimEnd());
 assert(side.some(s=>/│ → \[c2\] other-repo claude Opus 5\.5 +2m/.test(s)),side.join('\n'));
 assert(side.some(s=>/│ ← \[6c\] data-tools\s*│?$/.test(s)||/← \[6c\] data-tools/.test(s)),side.join('\n'));

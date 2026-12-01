@@ -79,7 +79,7 @@ for(const [name,set] of Object.entries(job.sets)){
   const items=set.map(([kind,tier,scope,age,text,group])=>({kind,tier,scope,age,text,body:text+' Check the example.',...(job.groups?{group}:{})}));
   const model={styles,colors:256,no_color:job.mono===true,memory_items:items};
   for(const width of job.widths){
-    const r=view.render({width,height:40,side:true,model,state:'idle',harness:'claude',frame:0,since:0,brief:()=>null,sent:()=>[],cellWidth:cells,configuration:{}});
+    const r=view.render({width,height:40,side:true,tab:'records',model,state:'idle',harness:'claude',frame:0,since:0,brief:()=>null,sent:()=>[],cellWidth:cells,configuration:{}});
     const lines=r.rows.map(row=>row.map(p=>p.text).join(''));
     const at=lines.findIndex(s=>/^│ MEM +› │$/.test(s));
     const rows=at<0?[]:r.rows.slice(at+1,at+4);

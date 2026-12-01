@@ -80,25 +80,38 @@ const model={tag:'[e9]',repo:[P('hearting')],selected:[P('Opus 5.5 xhigh')],sess
  messages:[{way:'←',who:'[e7]',text:'지도 초안을 올렸습니다',at:1},{way:'→',who:'[73]',text:'설치 확인 부탁',at:2}],
  memory_items:[{tier:'durable',kind:'decision',age:'10m',text:'패널 접힘은 아래 두 줄'}],quota:[P('5h 18%'),P(' │ '),P('7d 64%')]};
 const str=r=>r.map(p=>p.text).join('');
-// (a) No wait and no sent answer: every row, every press the same.
-for(const side of [true,false])for(const width of side?[36,44,50,60,69]:[100,140])for(const height of [8,12,18,24,30,40]){
- const args={width,height,side,model,state:'idle',harness:'claude',configuration:{},frame:0,brief:()=>null,sent:()=>[]};
- const a=now.render(args),b=was.render(args);
- assert.deepEqual(a.rows,b.rows,width+'x'+height+' '+side);assert.deepEqual(a.hits,b.hits,width+'x'+height+' '+side);
+// (a) No wait and no sent answer: every row, every press the same. The bottom layout is main's byte for byte (12-01: the tabs touch only the panel beside the
+// native area); the side panel has the tabs now, so it cannot be main's: its rows and presses, in each of the three tabs, are pinned as one digest (re-pinned 12-01).
+const crypto=require('node:crypto'),digest=crypto.createHash('sha256');
+for(const side of [true,false])for(const width of side?[36,44,50,60,69]:[100,140])for(const height of [8,12,18,24,30,40])for(const tab of side?['work','requests','records']:[undefined]){
+ const args={width,height,side,tab,model,state:'idle',harness:'claude',configuration:{},frame:0,brief:()=>null,sent:()=>[]};
+ const a=now.render(args);
+ if(side)digest.update(JSON.stringify([width,height,tab,a.rows,a.hits]));
+ else{const b=was.render(args);assert.deepEqual(a.rows,b.rows,width+'x'+height+' '+side);assert.deepEqual(a.hits,b.hits,width+'x'+height+' '+side);}
 }
+assert.equal(digest.digest('hex'),'5dc61549b8ba5f65b08f281f0ced3f78d5e68de6fa77a2b9c3e107733e22ac36','the side panel with no wait and no sent answer moved (re-pin only if the change is meant)');
 // (b) One sent answer and one wait, where nothing folds: the rows before the box, its top and bottom lines, and the
 // rows after it are main's (main draws the same wait with its choices' row, which this change takes out).
+// 12-01 (the tabs): the tab row is one more row above the box; below it the work tab holds the route box (main's, without MESSAGES and MEM) and the requests tab MESSAGES (main's block).
 const sent=()=>[Object.assign([P('✓ 답 보냄'),P(' · ','dim'),P('쉬는 때에만 넘김')],{open:'S4:s@r'})];
 const fresh={count:1,label:'QUESTIONS',answerable:true,waits:[{word:'답 대기',answerable:true,open:'S4:w@r',line:[P('도감 표지에 어떤 이름을 붙일까요?')]}]};
 const before={count:1,label:'QUESTIONS',answerable:true,choices:2,rows:[[P('◑ ','red'),P('도감 표지에 어떤 이름을 붙일까요?')],[P('  ','dim'),P('1 ','dim'),P('Dogwood'),P(' · ','dim'),P('2 ','dim'),P('들꽃')]],
  one:[[P('◑ ','red'),P('도감 표지에 어떤 이름을 붙일까요?')]],line:[P('도감 표지에 어떤 이름을 붙일까요?')]};
 for(const width of [36,44,50,60,69]){
  const args=q=>({width,height:44,side:true,model:{...model,wait:'◑답 대기 1'},state:'idle',harness:'claude',configuration:{},frame:0,brief:()=>q,sent});
- const a=now.render(args(fresh)),b=was.render(args(before));
+ const a=now.render({...args(fresh),tab:'work'}),r=now.render({...args(fresh),tab:'requests'}),b=was.render(args(before));
  const split=v=>{const rows=v.rows.map(str),top=rows.findIndex(s=>/╭─ 1 QUESTIONS/.test(s)),end=rows.findIndex((s,i)=>i>top&&/^│ ╰/.test(s));
-  assert(top>0&&end>top,rows.join('\n'));return {top,end,above:v.rows.slice(0,top+1),bottom:v.rows[end],below:v.rows.slice(end+1).filter(r=>!/^│ +│$/.test(str(r)))};};
- const x=split(a),y=split(b);
- assert.deepEqual(x.above,y.above,width+' above');assert.deepEqual(x.bottom,y.bottom,width+' bottom line');assert.deepEqual(x.below,y.below,width+' below');
+  assert(top>0&&end>top,rows.join('\n'));
+  const tabRow=rows.findIndex(s=>/^│  작업 │ 요청/.test(s)),keep=(x,i)=>i!==tabRow;
+  return {top,end,above:v.rows.slice(0,top+1).filter(keep),bottom:v.rows[end],below:v.rows.slice(end+1).filter(r=>!/^│ +│$/.test(str(r))),rows};};
+ const x=split(a),y=split(b),z=split(r);
+ // a block of the old panel's sections: from its head to the row before the next head or the last rule
+ const block=(s,head)=>{const i=s.below.findIndex(q=>head.test(str(q)));if(i<0)return [];let j=i+1;while(j<s.below.length&&!/^│ (MEM|MESSAGES)|^│ ─+ │$/.test(str(s.below[j])))j++;return s.below.slice(i,j);};
+ const rule=q=>/^│ ─+ │$/.test(str(q)),without=s=>s.below.filter(q=>!rule(q)&&!block(s,/^│ MESSAGES/).includes(q)&&!block(s,/^│ MEM/).includes(q));
+ assert.deepEqual(x.above,y.above,width+' above');assert.deepEqual(x.bottom,y.bottom,width+' bottom line');
+ assert.deepEqual(x.below.filter(q=>!rule(q)),without(y),width+' below (the route box and the rest, without the sections that live in the other tabs)');
+ assert.deepEqual(z.above,y.above,width+' above (requests)');assert.deepEqual(z.bottom,y.bottom,width+' bottom line (requests)');
+ assert.deepEqual(block(z,/^│ MESSAGES/),block(y,/^│ MESSAGES/),width+' the messages as they were');assert(block(z,/^│ MESSAGES/).length>0,width);
  // The box is two rows shorter (no choices row, and 11-30 no row of its own for the action: it ends the wait's row); the rest of it: the sent line as it was, then the wait's row.
  assert.equal(x.end-x.top,y.end-y.top-2,width);
  assert.deepEqual(a.rows[x.top+1],b.rows[y.top+1],width+' the sent line as it was');
