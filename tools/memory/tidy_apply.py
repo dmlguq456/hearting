@@ -66,6 +66,10 @@ ALLOWED_KINDS = ("add", "supersede", "reinforce")
 FORBIDDEN_KINDS = ("delete", "prune", "merge", "graduate", "reattribute", "restore", "activate", "force")
 FORBIDDEN_TYPES = ("profile", "handoff")
 TYPE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+ROW_RE = re.compile(r"^\[([a-z-]+)\] ", re.M)
+QUOTE_MIN, QUOTE_MAX = 4, 500
+AUDIENCE_RE = re.compile(r"^(?:field:(?:plan|design|code|lab|research|docs|admin|other)"
+                         r"|unit:[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_.-]*|audience:(?:all|main))$")
 BATCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 APPLY_LOCK_WAIT_SEC = 1800.0
 
@@ -300,11 +304,35 @@ def _validate_static(index: int, action, seen_sources: set, groups: list) -> Opt
     return None
 
 
+def _user_said(input_doc: dict, ref) -> str:
+    """``<harness>:<sid>#<hash>`` when ``ref`` (``{"session", "quote"}``) quotes the user's own words in
+    this batch's input: a ``[user]`` row of that session (never ``[peer]`` or an agent's row) or an
+    answer the user chose there. Else ""."""
+    if not isinstance(ref, dict) or not isinstance(ref.get("session"), str) or not isinstance(ref.get("quote"), str):
+        return ""
+    quote = " ".join(ref["quote"].split()).casefold()
+    if not QUOTE_MIN <= len(quote) <= QUOTE_MAX:
+        return ""
+    for entry in input_doc.get("sessions") or []:
+        if not isinstance(entry, dict) or entry.get("sid") != ref["session"]:
+            continue
+        text = str(entry.get("text") or "")
+        marks = list(ROW_RE.finditer(text))
+        said = [text[m.end():marks[i + 1].start() if i + 1 < len(marks) else len(text)]
+                for i, m in enumerate(marks) if m.group(1) == "user"]
+        said += [" ".join(map(str, c.get("answers") or [])) + " " + str(c.get("note") or "")
+                 for c in input_doc.get("user_choices") or [] if isinstance(c, dict) and c.get("session") == ref["session"]]
+        if any(quote in " ".join(row.split()).casefold() for row in said):
+            return f"{entry.get('harness')}:{ref['session']}#{_sha(quote)[:12]}"
+    return ""
+
+
 class Batch:
     """One apply run: state, counters and the result document."""
 
     def __init__(self, mem, batch_id: str, cwd: str, pkey: str, directory: Path):
         self.mem, self.batch_id, self.cwd, self.pkey, self.dir = mem, batch_id, cwd, pkey, directory
+        self.input_doc: dict = {}
         self.journal = Journal(directory, batch_id, pkey, cwd)
         self.result = {
             "schema_version": SCHEMA, "batch_id": batch_id, "cwd": cwd, "project_key": pkey,
@@ -343,25 +371,55 @@ class Batch:
 
     # -- model actions ----------------------------------------------------
 
-    def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str):
+    def _preference(self, action: dict):
+        """A durable preference's fields for ``mem.write_preference``, its origin confirmed in this
+        batch's input: ``(fields, "")``, else ``(None, reason)``."""
+        origin = action.get("origin")
+        if origin not in ("direct", "observed"):
+            return None, "preference-origin-missing"
+        links = []
+        for name in ("evidence", "approval"):
+            if action.get(name) is not None:
+                where = _user_said(self.input_doc, action[name])
+                if not where:
+                    return None, f"preference-{name}-unconfirmed"
+                links.append(f"{name}:{where}")
+        need = "evidence" if origin == "direct" else "approval"  # the same ground mem.write_preference keeps
+        if not any(item.startswith(need + ":") for item in links):
+            return None, f"preference-{need}-unconfirmed"
+        topics = action.get("topics") or []
+        if not isinstance(topics, list) or len(topics) > 8 or not all(
+                isinstance(t, str) and AUDIENCE_RE.match(t) for t in topics):
+            return None, "topics-invalid"
+        subject = action.get("source_key") or action["body"]
+        return {"tags": ["preference-origin:" + origin], "links": links, "topics": topics, "subject": subject,
+                "source": self.mem.preference_source("project", self.pkey, topics, subject)}, ""
+
+    def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str, pref=None):
         mem = self.mem
         con = mem.get_con()
         try:
             if mem.find_by_source(tier, "project", rtype, source, self.pkey, con):
                 return None, "source-exists"
             body = action["body"]
-            if mem.find_dup(tier, "project", mem.sanitize(body)[0], self.pkey, con=con):
+            if pref is None and mem.find_dup(tier, "project", mem.sanitize(body)[0], self.pkey, con=con):
                 return None, "duplicate"
         finally:
             con.close()
         op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label)
-        rid = mem.write_record(
-            tier, "project", rtype, body, cwd_origin=self.pkey, source=source, quiet=True,
-            journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
-            journal_cwd=self.cwd, headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
-        if not rid:
+        common = dict(quiet=True, journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
+                      journal_cwd=self.cwd,
+                      headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
+        if pref is not None:  # the one preference write; an existing rule is never changed here
+            rid, outcome = mem.write_preference("project", body, cwd_origin=self.pkey, tags=pref["tags"],
+                                                links=pref["links"], topics=pref["topics"],
+                                                subject=pref["subject"], create_only=True, **common)
+        else:
+            rid, outcome = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source,
+                                            **common), "written"
+        if not rid or outcome != "written":
             self.journal.drop(op)
-            return None, "quality"
+            return None, "source-exists" if rid else "quality"
         con = mem.get_con()
         try:
             self.journal.done(op, id=rid, after=_digest(con, rid))
@@ -422,8 +480,15 @@ class Batch:
                 if rtype in FORBIDDEN_TYPES:
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": "type-invalid"})
                     continue
-            source = action.get("source_key") or "tidy-add:" + _sha(" ".join(action["body"].split()).lower())[:24]
-            made, why = self._new_record(action, tier, rtype, source, kind)
+            pref = None
+            if tier == "durable" and rtype == "preference":
+                pref, why = self._preference(action)
+                if pref is None:
+                    self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
+                    continue
+            source = ((pref or {}).get("source") or action.get("source_key")
+                      or "tidy-add:" + _sha(" ".join(action["body"].split()).lower())[:24])
+            made, why = self._new_record(action, tier, rtype, source, kind, pref)
             if made is None:
                 self.result["skipped"].append({"kind": kind, "reason": why, "index": index})
                 continue
@@ -547,6 +612,7 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
 
     pkey = td.project_origin(mem, cwd)
     batch = Batch(mem, batch_id, cwd, pkey, directory)
+    batch.input_doc = input_doc if isinstance(input_doc, dict) else {}
     batch.result["before"] = _counts(mem)
     block_reason = None
     declared = doc.get("input_digest")
