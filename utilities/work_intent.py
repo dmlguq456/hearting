@@ -433,15 +433,16 @@ def card_lines(route, *, original=None, t=None) -> list[str]:
     """Up to four lines under compose's `[경로]` notice; `t` is the route card's UI-text
     translator (Korean labels without one). The person's words and the intent stay as written."""
     value = route_intent(route, original=original)
-    if not value.get("intent") and not value.get("original"):
+    if not any(value.get(key) for key in ("intent", "why", "original")):
         return []
     label = t or (lambda key, **fields: _KO_LABELS[key].format(**fields))
     lines = []
     if value.get("intent"):
         drafted = label("route.intent.drafted") if value.get("basis") == "first-sentence" else ""
         lines.append("  " + label("route.intent.line", intent=_line(value["intent"], 160)) + drafted)
-    if value.get("why"):
-        lines.append("    " + label("route.intent.why", why=_line(value["why"], 160)))
+    if value.get("why"):                                          # alone, it takes the `[의도]` line
+        why = label("route.intent.why", why=_line(value["why"], 160))
+        lines.append("    " + why if lines else "  " + label("route.intent.line", intent=why))
     extra = []
     if value.get("scope"):
         extra.append(label("route.intent.scope", scope=_line(value["scope"], 80)))
@@ -459,7 +460,7 @@ def card_lines(route, *, original=None, t=None) -> list[str]:
 def prompt_block(route) -> str:
     """The route's intent as an owner/worker prompt section; empty when there is none."""
     value = route_intent(route)
-    if not value.get("intent") and not value.get("original"):
+    if not any(value.get(key) for key in ("intent", "why", "original")):
         return ""
     lines = ["Intent at the start of this work (scope reference, not a new task):"]
     if value.get("original"):

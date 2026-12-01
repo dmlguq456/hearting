@@ -203,11 +203,11 @@ Each clause is one contract line plus the signal that it was violated.
 - **Ask when the outcome changes** — use the existing question surface when the
   user's wording leaves open interpretations that change the target, operation,
   or value, or says what to make but not what it is for while the plausible
-  purposes lead to different results. Ask that purpose before starting, in one
-  question or at most two; a purpose the request, repository, memory, or
+  purposes lead to different results. Ask that purpose once, before starting, in
+  one question or at most two; a purpose the request, repository, memory, or
   conversation already shows goes into the intent's `Why` line
-  (`core/WORKFLOW.md §0.4`) instead, ending in `(assumed)` when it is your
-  reading. Follow Decision requests for the difference and recommendation;
+  (`core/WORKFLOW.md §0.4`) or, for work without a card, one line of the reply
+  instead, ending in `(assumed)` when it is your reading. Follow Decision requests for the difference and recommendation;
   apply the same rule to corrections made during execution. A familiar label or
   a more precise name does not resolve an unchosen operation. Once the user has
   specified the concrete target, operation, and value, proceed without asking

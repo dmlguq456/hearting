@@ -18,9 +18,9 @@ harness root above. Read documents only as needed.
 
 - Consult existing artifacts, code and memory first. When answering from
   memory alone, say so and flag uncertain specifics, even in explanations.
-- Stay inside the user's intent and the existing flow. When the request does
-  not say what it is for and that would change the result, ask first (one or
-  two questions). Otherwise ask only for genuinely
+- Stay inside the user's intent and the existing flow. When neither the
+  request nor its context shows what it is for and that would change the
+  result, ask first (one or two questions). Otherwise ask only for genuinely
   non-obvious or destructive choices, and use structured input only when the
   choice changes the goal, architecture, UX, large scope, destructive work,
   or an external-system outcome. In an active "do X" flow, continue low-risk
@@ -55,8 +55,9 @@ solo|team --capability <kind>` (§0.2.1). Other work starts with:
 hearting run capability-route compose --start --prompt-file <task>
 ```
 
-Head `<task>` with `Intent:`, `Why:`, `Scope:`, `Not doing:` and `Done:` lines
-(§0.4; `Done:` names its check) and leave the method to the worker.
+Head `<task>` with the `Intent:`, `Why:`, `Scope:`, `Not doing:` and `Done:`
+lines that apply (§0.4; `Done:` names its check) and leave the method to the
+worker unless the person set it.
 Choose purpose and sequence in every folder; Git status only changes placement.
 Small non-Git document corrections use direct in place; multi-step document
 work uses the frame, retaining known deadlines and writer responsibilities.

@@ -259,6 +259,10 @@ class ReadersTest(unittest.TestCase):
         self.assertEqual(block[block.index("- Intent: 시작 때 의도를 한 번 고정한다.") + 1],
                          "- Why: 워커가 목적을 모르고 방법을 고르지 않게 (짐작)")
         self.assertNotIn("- Why:", WI.prompt_block(full))
+        for label in ("목적", "Purpose", "Why", "이유"):               # a task that is one Why line
+            alone = self.route(f"{label}: 로그인 버그를 고친다.")
+            self.assertEqual(WI.card_lines(alone), ["  [의도] 왜 로그인 버그를 고친다."], label)
+            self.assertEqual(WI.prompt_block(alone).splitlines()[1], "- Why: 로그인 버그를 고친다.", label)
         ui_text = WI._ui_text()
         self.assertEqual(WI.card_lines(why, t=ui_text.translator("en"))[1],
                          "    Why 워커가 목적을 모르고 방법을 고르지 않게 (짐작)")

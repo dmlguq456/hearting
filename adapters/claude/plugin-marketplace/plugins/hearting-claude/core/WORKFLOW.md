@@ -839,9 +839,10 @@ the `[경로]` notice, whose marker prints as `[Route]` in English.
 
 `원문` (Original) appears only when the task explicitly quotes the person's words;
 an absent or uncertain quotation is omitted, including old unbound excerpts.
-`왜` (Why) is the purpose the result serves. A reading the person did not state
-ends in `(짐작)` / `(assumed)`, so a wrong one is corrected at this card
-(`roles/response-policy.md`, Ask when the outcome changes).
+`왜` (Why) is the purpose the result serves: what the person said, or your
+reading ending in `(짐작)` / `(assumed)`, so a wrong one is corrected at this card
+(`roles/response-policy.md`, Ask when the outcome changes). The `[의도]` notice
+prints the line only when the task file has it.
 `경로` (Route) is
 information, not a second question. `범위` (Scope) stays the approved scope that
 execution access reads for an owner's write roots (`OPERATIONS` execution
