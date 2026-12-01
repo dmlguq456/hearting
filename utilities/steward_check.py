@@ -472,11 +472,13 @@ def _open_work(harness: str, session_id: str) -> tuple[list[str], list[str]]:
     # Work handed to a route whose worker runs now is the route's, not this session's to do:
     # it comes back as the route's own completion. A finished route's unreceived result and
     # a record with no running route, or one that also names another session's or a finished
-    # route, stay open work.
+    # route, stay open work. Work named by a peer request this session sent and still open is
+    # the recipient's until its final report.
     try:
         from fleet.session_work import delegated
         handed = {id(row) for row in delegated(
-            [row for row, _ in open_rows], lambda ids: _running_routes(ids, session_id))}
+            [row for row, _ in open_rows], lambda ids: _running_routes(ids, session_id),
+            lambda ids: _sent_open_requests(ids, harness, session_id))}
     except Exception:  # noqa: BLE001
         handed = set()
     work, decisions = [], []
@@ -486,6 +488,20 @@ def _open_work(harness: str, session_id: str) -> tuple[list[str], list[str]]:
         elif id(row) not in handed:
             work.append(headline)
     return work, decisions
+
+
+def _sent_open_requests(request_ids, harness, session_id) -> set:
+    """Which of these peer request ids this session sent (or its confirmed predecessor) and
+    are still open, from the request records alone; an unreadable record is not one."""
+    import peer_request
+    me = {"harness": harness, "session_id": session_id}
+    sent = set()
+    for request_id in request_ids:
+        record = peer_request.load(request_id)
+        if (record is not None and record["state"] in peer_request._OPEN_STATES
+                and peer_request._same(peer_request.current_requester(record), me)):
+            sent.add(request_id)
+    return sent
 
 
 def _running_routes(route_ids, session_id) -> set:

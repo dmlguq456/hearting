@@ -1991,18 +1991,19 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         import datetime
         import sqlite3
         from fleet.collectors import memory
-        store, repo = self.tmp / "mem", self.tmp / project
+        store, repo = self.tmp / f"mem-{project}", self.tmp / project
         store.mkdir()
         (repo / ".git").mkdir(parents=True)
         (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         con = sqlite3.connect(store / "memory.db")
         con.execute("CREATE TABLE records(id TEXT, canonical_id TEXT, scope TEXT, cwd_origin TEXT,"
-                    " type TEXT, tags TEXT, links TEXT, artifact_refs TEXT, headline TEXT,"
-                    " updated TEXT, created TEXT, status TEXT)")
+                    " type TEXT, tags TEXT, links TEXT, artifact_refs TEXT, entities TEXT,"
+                    " headline TEXT, updated TEXT, created TEXT, status TEXT)")
         today = datetime.date.today().isoformat()
-        for rid, rtype, tags, headline in rows or self.ROWS:
-            con.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (rid, rid, "project", str(repo), rtype, tags, "[]", "[]", headline,
+        for rid, rtype, tags, headline, *entities in rows or self.ROWS:
+            con.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (rid, rid, "project", str(repo), rtype, tags, "[]", "[]",
+                         json.dumps(entities[0] if entities else []), headline,
                          today, today, "active"))
         con.commit()
         con.close()
@@ -2058,6 +2059,62 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         with mock.patch.object(SC, "_running_routes", side_effect=OSError("no registry")):
             work, _ = self.real_open_work(rows=self.HANDED_ROWS)
         self.assertEqual(len(work), 3)
+
+    REQUEST = "rq-f814e2"
+    REQUEST_ROWS = (
+        # 11-30 steward [74]: a progress record whose work the flow session runs for the request.
+        ("q1", "unresolved-obligation", "[]", f"백로그 묶음 진행 — {ROUTE_OTHER} 등에서 도는 중",
+         [REQUEST]),)
+
+    def write_request(self, request_id, state, requester=SID, recipient="sid-flow"):
+        folder = self.tmp / "peer-messages" / "requests"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{request_id}.json"
+        path.write_text(json.dumps({
+            "schema": "peer-request-v1", "id": request_id, "state": state, "revisions": [],
+            "reports": [], "sending": [],
+            "requester": {"harness": HARNESS, "session_id": requester},
+            "recipient": {"harness": "claude", "session_id": recipient}}), encoding="utf-8")
+        path.chmod(0o600)
+
+    def request_scene(self, rows):
+        """The idle discussion session beside the holder's open records, through one due check."""
+        with mock.patch.object(SC, "_running_routes", lambda ids, sid: set()), \
+                mock.patch("dispatch_seat_handover.session_successor", return_value=("", "")):
+            work, decisions = self.real_open_work(rows=rows)
+        self.seen = {"targets": [target("dd", state="idle")], "pending_messages": 0,
+                     "open_work": work, "user_decisions": decisions}
+        self.register()
+        self.step(T0 + INTERVAL)
+        return work, self.notice()
+
+    def test_work_running_under_an_open_request_this_steward_sent_is_not_assigned_again(self):
+        """Backlog 2026-11-30: a record bound to the holder's open request was offered to an
+        idle session as "assign now" every interval while the recipient's routes ran it."""
+        self.write_request(self.REQUEST, "partial")
+        work, sent = self.request_scene(self.REQUEST_ROWS)
+        self.assertNotIn("assign now", sent["text"])
+        self.assertNotEqual(sent["required_action"], "assign-next")
+        self.assertEqual(work, [])
+
+    def test_assignable_work_beside_a_handed_request_is_still_assigned(self):
+        self.write_request(self.REQUEST, "open")
+        rows = (*self.REQUEST_ROWS, ("q2", "unresolved-obligation", "[]", "주인 없이 열린 일"))
+        work, sent = self.request_scene(rows)
+        self.assertEqual(work, ["주인 없이 열린 일"])
+        self.assertEqual(sent["required_action"], "assign-next")
+        self.assertIn("[dd] waiting · 주인 없이 열린 일 → assign now", sent["text"])
+        self.assertNotIn("백로그 묶음", sent["text"])
+
+    def test_a_request_record_hands_off_only_while_open_and_sent_by_this_session(self):
+        for state, requester in (("final", SID), ("cancelled", SID), ("open", "sid-other")):
+            with self.subTest(state=state, requester=requester):
+                self.write_request(self.REQUEST, state, requester=requester)
+                with mock.patch.object(SC, "_running_routes", lambda ids, sid: set()), \
+                        mock.patch("dispatch_seat_handover.session_successor", return_value=("", "")):
+                    work, _ = self.real_open_work(project=f"proj-{state}-{requester}",
+                                                  rows=self.REQUEST_ROWS)
+                self.assertEqual(work, [self.REQUEST_ROWS[0][3]])
 
     def test_parity_register_rows_are_not_steward_work(self):
         """PR #1443 review P1: register rows stay on the Fleet screen, not in every check."""
