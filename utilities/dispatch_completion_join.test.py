@@ -740,6 +740,20 @@ class DispatchCompletionJoinTest(unittest.TestCase):
                 self.assertFalse(recovery.get("changed"), recovery)
                 self.assertEqual(self.jobs.read_bytes(), original)
 
+    def test_readiness_leaves_a_namespace_local_lost_watcher_to_the_recovering_join(self):
+        # Its drain must be repeated from the recording namespace first; a read-only
+        # wait neither repeats it nor commits anything (the recovering join above does).
+        self.jobs.write_text(self.missing_watcher_row())
+        before = self.jobs.read_bytes()
+        with mock.patch.object(JOIN, "run_route_completion") as complete, \
+                mock.patch.object(JOIN, "resolve_residue_drain") as drain:
+            receipt = JOIN.join_selected_attempts(
+                jobs=self.jobs, expected_attempts={MISSING_WATCHER_ATTEMPT}, recover=False)
+        complete.assert_not_called()
+        drain.assert_not_called()
+        self.assertNotEqual(receipt["state"], "ready", receipt)
+        self.assertEqual(self.jobs.read_bytes(), before)
+
     def test_join_proceeds_after_residue_drain_refresh(self):
         self.jobs.write_text(self.residue_row(with_envelope=True))
         before = JOIN.current_attempt_row(self.jobs, "att-residue")
@@ -4413,6 +4427,67 @@ class RefusedCompletionHandOverTest(FinishedChildClosure):
         # Closed on the second settlement pass, not retried pass after pass.
         self.assertEqual(len(calls), 4, calls)
         notice.assert_not_called()
+
+    def lost_watcher_child(self, harness: str) -> JOIN.ChildRow:
+        """`harness_child`, launched detached, whose post-exit watcher has already ended."""
+        child = self.harness_child(harness)
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        ended.wait(timeout=10)
+        fields = child.raw.split("\t")
+        fields[5] += (f",launch_lifecycle=detached,reap_watch=post-exit,reap_watch_pid={ended.pid}"
+                      f",route_id=rt-readiness,route_hash=sha256:readiness,parent_attempt_id=att-parent"
+                      f",parent_completion_delivery=claude-parent-runtime,parent_sid=sess-{harness}")
+        self.jobs.write_text("\t".join(fields) + "\n", encoding="utf-8")
+        return JOIN.exact_attempt_row(self.jobs, child.attempt_id)
+
+    def test_readiness_closes_a_lost_watchers_refused_pass_typed_in_one_wait(self):
+        # Nothing carries a readiness pass's earlier refusal to the next one (a steward pass
+        # and a hook's process each start fresh), so the wait repeats it at once, as the
+        # watcher does with its second attempt, and the parent is told of the typed close.
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                child = self.lost_watcher_child(harness)
+                calls, stub = self.completion_sequence(child, "completion-rejected")
+                with stub:
+                    receipt = JOIN.join_selected_attempts(
+                        jobs=self.jobs, expected_attempts={child.attempt_id}, recover=False)
+                current = JOIN.exact_attempt_row(self.jobs, child.attempt_id)
+                self.assertEqual((current.status, current.metadata.get("note")),
+                                 ("done", "dead-route-completion-rejected"))
+                self.assertEqual(receipt["children"][0]["status"], "done", receipt)
+                self.assertEqual(len(calls), 4, calls)
+                records = list(JOIN.pending_delivery.record_directory(self.base, f"sess-{harness}")
+                               .glob("delivery-*.json"))
+                self.assertEqual(len(records), 1, records)
+
+    def test_a_codex_parents_settling_join_already_closes_a_lost_watchers_pass(self):
+        # A Codex parent's completion sidecar (`codex-managed-completion.py`) joins its
+        # session's children with settlement; that path takes the same row unchanged.
+        child = self.lost_watcher_child("codex")
+        fields = child.raw.split("\t")
+        fields[5] = (fields[5].replace("dispatch_depth=2", "dispatch_depth=1")
+                     .replace("parent_completion_delivery=claude-parent-runtime",
+                              "parent_completion_delivery=codex-native-queue") + ",launch_claimed=1")
+        self.jobs.write_text("\t".join(fields) + "\n", encoding="utf-8")
+        calls, stub = self.completion_sequence(child, "")
+        with stub:
+            receipt = JOIN.join_session_batch(
+                jobs=self.jobs, parent_session_id="sess-codex", expected_attempts={child.attempt_id},
+                parent_completion_delivery="codex-native-queue", recover_receiptless=True,
+                interval=0.05, timeout=5)
+        self.assertEqual(receipt["children"][0]["status"], "done", receipt)
+        self.assertEqual(len(calls), 1, calls)
+
+    def test_readiness_writes_nothing_for_a_row_without_a_recorded_watcher(self):
+        # A foreground or older row: its own writer closes it; the read-only wait stays read-only.
+        child = self.harness_child("codex")
+        before = self.jobs.read_bytes()
+        with mock.patch.object(JOIN, "run_route_completion") as complete:
+            receipt = JOIN.join_selected_attempts(
+                jobs=self.jobs, expected_attempts={child.attempt_id}, recover=False)
+        complete.assert_not_called()
+        self.assertEqual(receipt["children"][0]["status"], "open", receipt)
+        self.assertEqual(self.jobs.read_bytes(), before)
 
     def test_a_reason_other_than_a_completion_refusal_keeps_the_row_open(self):
         child = self.harness_child("codex")

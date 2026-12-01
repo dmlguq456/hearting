@@ -253,7 +253,7 @@ from dispatch_contract_rows import (  # noqa: F401
     attempt_row_withdrawn_before_launch, close_attempt_row, close_attempt_row_if,
     close_refused_chain_rows, existing_attempt_launch_state, finishes_route, is_runtime_owner_launch,
     launch_orphan_watch, launch_reap_watch, probe_owner_supervision,
-    reconcile_attempt_terminal, reconcile_local_registry, RefusedChainClose,
+    reap_watcher_state, reconcile_attempt_terminal, reconcile_local_registry, RefusedChainClose,
     resolve_attempt_cleanup, resolve_residue_drain, resolve_terminal_conflict,
     SupervisionProbe, terminal_attempt_never_started, workflow_completion_receipt, caller_attempt_receipt, unit_continue_receipt,
 )

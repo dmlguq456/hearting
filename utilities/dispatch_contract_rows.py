@@ -124,6 +124,19 @@ def _resolve_attempt_cleanup(jobs: Path, attempt_id: str, *, apply: bool = False
             "proof_source": proof.source, "receipt_digest": digest if changed else ""}
 
 
+def reap_watcher_state(metadata: Mapping[str, str]) -> str:
+    """A detached attempt's recorded post-exit watcher before its drain receipt: "" when the row
+    records none or holds the receipt, else "live", "unverifiable" or "lost" (gone or a zombie)."""
+    if not (metadata.get("registered_worker") == "1" and metadata.get("launch_lifecycle") == "detached"
+            and metadata.get("reap_watch") == "post-exit"
+            and str(metadata.get("reap_watch_pid", "")).isdecimal() and int(metadata["reap_watch_pid"]) > 0
+            and not _detached_group_drain_receipt(metadata)):
+        return ""
+    visibility, _start, state = process_observation(int(metadata["reap_watch_pid"]))
+    return ("unverifiable" if visibility == "inaccessible"
+            else "live" if visibility == "present" and state != "Z" else "lost")
+
+
 def resolve_residue_drain(jobs: Path, attempt_id: str, *, apply: bool = False) -> dict[str, object]:
     """Repeat the existing drain observation after residue or a lost reap watcher."""
     try:
@@ -159,13 +172,8 @@ def _resolve_residue_drain(jobs: Path, attempt_id: str, *, apply: bool = False) 
         return {**result, "reason": "residue-open-row-required"}
     validate_attempt_metadata(metadata)
     residue = _tagged_residue_receipt(metadata)
-    lost_watcher = (metadata.get("registered_worker") == "1"
-                    and metadata.get("pid_scope") == "namespace-local"
-                    and metadata.get("launch_lifecycle") == "detached"
-                    and metadata.get("reap_watch") == "post-exit"
-                    and str(metadata.get("reap_watch_pid", "")).isdecimal()
-                    and int(metadata["reap_watch_pid"]) > 0
-                    and not _detached_group_drain_receipt(metadata))
+    watcher = reap_watcher_state(metadata) if metadata.get("pid_scope") == "namespace-local" else ""
+    lost_watcher = bool(watcher)
     if not residue and not lost_watcher:
         return {**result, "reason": "residue-receipt-absent"}
     if not residue:
@@ -192,10 +200,9 @@ def _resolve_residue_drain(jobs: Path, attempt_id: str, *, apply: bool = False) 
         if visibility == "present" and observed_start == start and process_state != "Z":
             return {**result, "state": "live", "reason": "governed-leader-live"}
     if lost_watcher and not residue:
-        watcher_visibility, _watcher_start, watcher_state = process_observation(int(metadata["reap_watch_pid"]))
-        if watcher_visibility == "inaccessible":
+        if watcher == "unverifiable":
             return {**result, "state": "unverifiable", "reason": "reap-watcher-unverifiable"}
-        if watcher_visibility == "present" and watcher_state != "Z":
+        if watcher == "live":
             return {**result, "state": "live", "reason": "reap-watcher-live"}
     group = process_group_observation(int(pgid))
     descendants = attempt_tagged_descendants(metadata)
