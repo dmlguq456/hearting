@@ -57,7 +57,11 @@ or execute candidate code.
 
 If no trusted result exists, or the Actions API is missing, malformed, or
 unavailable, the request runs the existing reusable Checks workflow on the
-same requested SHA. Invalid repository, event, ref, or SHA identity is denied
+same requested SHA. For a manual request on `main`, that called run selects
+its expensive suites as the `main` push run of the commit does: they are
+skipped only when a successful same-repository pull request run already
+validated the identical tree in full, and any doubt runs them. Invalid
+repository, event, ref, or SHA identity is denied
 before lookup. Tag pushes and manual runs on `v*` tag refs always run the full
 reusable Checks workflow; tag runs never reuse main Checks. The admission job
 has only `contents: read` and `actions: read`; write access stays in the
