@@ -1915,6 +1915,11 @@ class OwnerProgressAlarmTest(unittest.TestCase):
                             self.jobs, {route}, "parent-test"), {route})
                         self.assertEqual(supervision.running_route_ids(
                             self.jobs, {route}, "other-session"), set())
+                        # A steward asks for itself and its targets at once.
+                        self.assertEqual(supervision.running_route_ids(
+                            self.jobs, {route}, {"other-session", "parent-test"}), {route})
+                        self.assertEqual(supervision.running_route_ids(
+                            self.jobs, {route}, {"other-session"}), set())
                         self.assertEqual(supervision.running_route_ids(self.jobs, {route}, ""), set())
                         self.assertEqual(supervision.running_route_ids(self.jobs, {"rt-other"}), set())
                     # Alive but silent past the windows is the stalled case: not running.

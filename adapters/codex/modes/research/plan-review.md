@@ -91,15 +91,14 @@ sources, then continue without waiting for confirmation.
      option flag) collide with an existing one? Grep portable capability specs,
      adapter skill frontmatter `name:` fields, argument-hint flags, and
      pipeline mode definitions. Same for agents.
-   - **Scope overlap** with an existing skill (e.g. a new `audit` skill vs an
-     existing `autopilot-code --mode audit` — two things sharing one name is a
-     drift surface).
+   - **Scope overlap** with an existing skill (two things sharing one name is a
+     drift surface, as code's old `audit` mode beside the `audit` kind was).
    - **Downstream sync:** any new portable source or adapter projection file
      can trigger manifest/projection-guard drift; the plan must address it.
    - **Mermaid diagrams updated:** README and SKILL.md mermaid blocks must
      reflect the new entry.
-   - **Existing callers keep working** (e.g. removing a mode breaks anyone
-     scripting `--mode X`).
+   - **Existing callers keep working** (a removed mode is still accepted, as
+     code's folded `debug` reads as `dev`).
    - **Frontmatter format:** name lowercase / description quoted /
      argument-hint quoted / no extra blank lines / closing `---` on its own
      line, consistent with existing siblings.

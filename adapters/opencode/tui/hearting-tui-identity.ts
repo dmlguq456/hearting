@@ -30,6 +30,8 @@ const RECORD_SUBDIR = ["hearting", "tui-identity"]
 // runs synchronously with the mounted route.
 const REFRESH_EVENTS = ["session.created", "session.deleted", "tui.session.select",
   "session.next.prompted", "message.updated", "session.status", "session.idle"]
+const V2_TURN_ENDS = ["session.execution.succeeded", "session.execution.failed",
+  "session.execution.interrupted"]
 
 function cleanSid(value) {
   if (typeof value !== "string" || !value || value.length > 256 || /[\x00-\x1f\x7f]/.test(value)) return null
@@ -348,11 +350,22 @@ function setup(api) {
         const sid = selectedSid(api)
         if (type === "session.deleted" && deletedSid(event) === sid) clearRecord()
         syncRecord(api, mem, lifecycleSource(type, event, sid))
-        projectOnIdle(type, event, sid)
       }))
     }
   } catch {
     // A partial event bus is repaired by the route poll below.
+  }
+  try {
+    // OpenCode 2 ends a turn on the data stream, never as a bus `session.idle`
+    // (2.0.32); these three are the ones the server plugin also reads as idle.
+    unsubs.push(api.data.listen((message) => {
+      const event = message && message.details
+      if (event && V2_TURN_ENDS.includes(event.type)) {
+        projectOnIdle("session.idle", { properties: event.data }, selectedSid(api))
+      }
+    }))
+  } catch {
+    // Without the data stream only a selection move projects the header.
   }
   const poll = setInterval(refresh, 100)
   poll.unref?.()

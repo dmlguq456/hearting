@@ -69,7 +69,8 @@ def producer_lifecycle_applies(route: Mapping[str, Any]) -> bool:
             return False
         _TOPOLOGY = importlib.util.module_from_spec(topology_spec)
         topology_spec.loader.exec_module(_TOPOLOGY)
-    capability, mode = route.get("capability"), route.get("capability_mode", "default")
+    capability = route.get("capability")
+    mode = _TOPOLOGY.current_mode(capability, route.get("capability_mode", "default"))
     registry = _TOPOLOGY.load_registry(Path(__file__).resolve().parents[1] / "capabilities" / "topologies.json")
     manifest = json.loads((Path(__file__).resolve().parents[1] / "harness-manifest.json").read_text(encoding="utf-8"))
     known = ((capability, mode) in _TOPOLOGY.recipe_keys(registry)

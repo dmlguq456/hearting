@@ -219,9 +219,9 @@ and the next action (`git init` and restart, or continue this session with `--sh
 The classification comes from the compiled write scope, not a capability-name list.
 A later compose in a Git repository follows the
 existing Git behavior.
-Likewise, code review within an implementation/debug cycle belongs to
-`autopilot-code --mode audit`; independent inspection of completed work belongs
-to `audit`. Both may inspect code; purpose, not file type, decides the owner.
+Likewise, review during implementation is the route's review node (`--intensity standard`
+or higher) or a `qa/code-review` unit; inspecting finished work belongs to `audit`.
+Both may inspect code; purpose, not file type, decides the owner.
 
 Collecting existing artifacts into a delivery archive uses
 `autopilot-ship --mode package`: reuse the delivery template, named model
@@ -292,7 +292,9 @@ A new file can belong to that unit. A small component's full suite can be a focu
 check. `fix`, `outcome` and `edit` follow the same scope judgment regardless of file, line
 or verb count. In the current Git worktree, read, edit, check and reply. Turn hooks record
 successive edits automatically. A new worktree or exploring several modules to find a cause
-uses an explicit route.
+uses an explicit route. When an error names the line to fix, the session fixes it; otherwise it
+hands the work over before reading: `--unit qa/root-cause` when only the cause is needed,
+`--shape solo --field code` for the cause and the fix together.
 
 Keep small document edits that fit this scope in the opening session's conversation.
 When a separate reading or writing task becomes clear, delegate only that task. In a
@@ -345,10 +347,10 @@ requested tests. An optional second look is a short check that keeps no record (
 | One reversible local completion unit in the current Git worktree, including a small feature with its tests and README | read → edit → check → reply | automatic record; no start/finish round trip |
 | Explicit direct source change needing preparation | `compose --start --shape direct --field <field> --prompt-file <task>` | isolated worktree, inline node, dispatch depth 0 |
 | One reversible local completion unit already made in place | `compose --shape direct --field <field>` | records the in-place change as an inline node |
-| New work whose direction is clear | `compose --start --shape solo\|team --capability <kind> --prompt-file <task>` | opened directly; a sign may add the one advice line below |
+| New work whose direction is clear | `compose --start --shape solo\|team --field <field> [--capability <kind>] --prompt-file <task>` | opened directly; a sign may add the one advice line below |
 | Other new work (more than one reading is plausible) | `compose --start --prompt-file <task>` | framed; frame proposes the smallest route and the existing interview confirms it |
 
-Handing one read-only job to another worker opens that unit as a route of its own, with no owner
+Handing one read-only job, or collecting material into its own folder (`material/*`), to another worker opens that unit as a route of its own, with no owner
 (decisions 2026-11-17 and 2026-11-26: every call to another agent is a route, and one that needs no record keeps none).
 A short check (a sentence, a term, whether a bounded finding was applied, a second look at a direct change) or
 gathering material (a lookup, many files to read) keeps none: `compose --start --unit editorial/review --ephemeral
@@ -806,6 +808,7 @@ fields and this order. In Korean, the canonical card is:
 
 원문: "<compose가 붙인 사람 말 발췌>"
 의도: <무엇을 어떤 결과로 만들지>
+왜: <무엇을 위해 — 사람이 말한 목적, 읽어 낸 것이면 끝에 (짐작)>
 범위: <포함 범위 — 결과를 쓸 폴더는 경로로>
 안 할 것: <중요한 제외 대상 또는 없음>
 완료: <산출물과 검증 기준>
@@ -822,6 +825,7 @@ In English, the same fields in the same order are:
 
 Original: "<the excerpt of the person's words compose kept>"
 Intent: <what to produce, and the expected result>
+Why: <what it is for — the purpose the person gave, or your reading ending in (assumed)>
 Scope: <what is included — name the folder the result is written to as a path>
 Not doing: <the important exclusions, or none>
 Done: <deliverables and verification criteria>
@@ -837,6 +841,10 @@ the `[경로]` notice, whose marker prints as `[Route]` in English.
 
 `원문` (Original) appears only when the task explicitly quotes the person's words;
 an absent or uncertain quotation is omitted, including old unbound excerpts.
+`왜` (Why) is the purpose the result serves: what the person said, or your
+reading ending in `(짐작)` / `(assumed)`, so a wrong one is corrected at this card
+(`roles/response-policy.md`, Ask when the outcome changes). The `[의도]` notice
+prints the line only when the task file has it.
 `경로` (Route) is
 information, not a second question. `범위` (Scope) stays the approved scope that
 execution access reads for an owner's write roots (`OPERATIONS` execution
@@ -911,7 +919,7 @@ Reconfirm only a material change to the primary capability, scope, completion
 criterion, destructive risk, or touched external system.
 
 **Sealed intent.** The prompt file's optional leading lines `의도:` /
-`Intent:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:` (up to three,
+`Intent:`, `왜:` / `Why:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:` (up to three,
 `;`-separated) and `완료:` / `Done:` are the intent; they are read from the
 sealed request text whenever needed, and without an intent line the request's
 first sentence is a marked draft. When a route is first written, the runtime
@@ -1730,7 +1738,7 @@ under §0.4, and internal routing is automatic. Portable model roles come from
 | `analyze-project` | One capability analyzing code, paper, or document mode itself |
 | `autopilot-spec` | Planning role for PRD, material role for research import, and setup logic for hosting and CI/CD |
 | `autopilot-design` | Design maker and critic plus material web-image-search |
-| `autopilot-code` | Direct is dispatch-depth-0 inline. From `quick`, depth-0 first runs the two-leg frame bootstrap (see above). A `quick` owner defaults to `balanced` (dev) or `balanced-deep` (debug and audit, whose result is itself the judgment; research and spec stay at their recipe's `balanced-deep` too), a `team` conductor to `deep` and a `solo` owner at `standard` or higher to the `balanced` its recipe declares; explicit profile choices take precedence. Each uses one registered dispatch-depth-1 owner. On a `team` route at `strong+`, plan, plan-check and implementation-review open asymmetric declared groups; `thorough+` adds each group's declared third leg (implementation-risk, simplicity check, failure-mode). Planning, implementation, test, report, and task-aware review remain separate file-handoff stages. |
+| `autopilot-code` | Direct is dispatch-depth-0 inline. From `quick`, depth-0 first runs the two-leg frame bootstrap (see above). A `quick` owner defaults to `balanced` (research and spec stay at their recipe's `balanced-deep`), a `team` conductor to `deep` and a `solo` owner at `standard` or higher to the `balanced` its recipe declares; explicit profile choices take precedence. Each uses one registered dispatch-depth-1 owner. On a `team` route at `strong+`, plan, plan-check and implementation-review open asymmetric declared groups; `thorough+` adds each group's declared third leg (implementation-risk, simplicity check, failure-mode). Planning, implementation, test, report, and task-aware review remain separate file-handoff stages. |
 | `autopilot-code` in app mode | General code flow plus design critique at plan review and after render, DB migration safety, and automatic deploy after an authorized push |
 | `autopilot-draft` | Material figure/data/reference work, writing implementation, editorial polish, and research fact-check |
 | `autopilot-refine` | Reuse the draft roles plus editorial review |

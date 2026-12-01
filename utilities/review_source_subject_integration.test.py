@@ -1244,6 +1244,47 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         self.assertEqual((again.budget.state, again.budget.verdict_rounds, again.budget.round_kind),
                          ("admit", 0, "closure-check"))
 
+    def test_a_closure_check_names_the_harness_of_the_review_it_closes(self):
+        # The closure round goes back to the harness whose review blocked, read from that attempt's own
+        # row. A first review, a death without a verdict and a fresh judgment after a pass name none,
+        # so their placement stays the allocation's.
+        self.current_smoke_markers("A1")
+        self.assertIsNone(self.admission().closure_harness)
+        self.prepare_review("att-review-A-dead", note="dead-capacity",
+                            extra={"failure_class": "capacity", "harness": "codex"})
+        self.assertIsNone(self.admission().closure_harness)
+        self.prepare_review("att-review-A-blocked", note="completed-review-blocking",
+                            extra={"failure_class": "fail", "harness": "opencode"})
+        (self.repo / "engine.py").write_text("value = 'B'\n", encoding="utf-8")
+        self.current_smoke_markers("B1")
+        closure = self.admission()
+        self.assertEqual((closure.budget.round_kind, closure.closure_harness), ("closure-check", "opencode"))
+        self.prepare_review("att-review-B-pass", extra={"harness": "claude"})
+        (self.repo / "engine.py").write_text("value = 'C'\n", encoding="utf-8")
+        self.current_smoke_markers("C1")
+        fresh = self.admission()
+        self.assertEqual((fresh.budget.round_kind, fresh.closure_harness), ("first", None))
+
+    def test_each_blocked_leg_of_a_solo_group_names_its_own_reviewer(self):
+        # Two review legs of the middle cell: the leg that blocked closes on its reviewer's harness; the
+        # leg that passed is judged again on the corrected source wherever the allocation puts it.
+        self.solo_strong()
+
+        def judged(node_id, attempt_id, harness, note, failure_class):
+            node = self.get_node(node_id)
+            metadata = self._metadata(node, attempt_id, "review")
+            metadata.update(SUBJECT.seal_attempt(self.jobs, self.route, node, attempt_id, worktree=self.repo))
+            self._row(metadata, note=note, extra={"failure_class": failure_class, "harness": harness})
+
+        judged("impl-review", "att-leg-blocked", "codex", "completed-review-blocking", "fail")
+        judged("impl-review-alternative", "att-leg-passed", "claude", "completed-marker", "pass")
+        self.commit("B")
+        blocked, passed = (DISPATCH_NODE.admit_round(self.route, self.get_node(node_id), self.jobs,
+                                                     record_auto_revisions=False)
+                           for node_id in ("impl-review", "impl-review-alternative"))
+        self.assertEqual((blocked.budget.round_kind, blocked.closure_harness), ("closure-check", "codex"))
+        self.assertIsNone(passed.closure_harness)
+
     def _row_metadata(self, attempt_id):
         for line in self.jobs.read_text(encoding="utf-8").splitlines():
             fields = line.split("\t")

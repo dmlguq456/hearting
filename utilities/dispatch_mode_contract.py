@@ -18,6 +18,15 @@ from typing import Any, Mapping
 _SCALAR = re.compile(r"^[a-z][a-z0-9-]*$")
 _WORKER_MODE = re.compile(r"^[a-z][a-z0-9-]*/[a-z][a-z0-9-]*$")
 RESERVED_UNITS = frozenset({"_kernel/owner", "_kernel/resource"})
+# Code's `debug` and `audit` were folded into `dev` (2026-12-02): a cause is the `qa/root-cause` unit and
+# a wide check is review units, both woven by the one code owner. An old command, frame proposal or
+# sealed route that names one reads as `dev` everywhere a mode is matched, and is never refused.
+FOLDED_CAPABILITY_MODES = {("autopilot-code", "debug"): "dev", ("autopilot-code", "audit"): "dev"}
+
+
+def current_capability_mode(capability: str, capability_mode: str) -> str:
+    """The mode the registry declares for `capability_mode`: a folded one reads as its successor."""
+    return FOLDED_CAPABILITY_MODES.get((capability, capability_mode), capability_mode)
 
 # Single source for the qa axis (CONVENTIONS §1.1 mapping table). `--qa` is not
 # a user-facing flag; every caller derives it from `--intensity` here, and an
@@ -89,7 +98,7 @@ def capability_modes_from_info(output: str) -> tuple[str, ...]:
 
 def validate_capability_mode(capability: str, capability_mode: str, info: str) -> None:
     allowed = capability_modes_from_info(info)
-    if capability_mode not in allowed:
+    if current_capability_mode(capability, capability_mode) not in allowed:
         raise _error(
             "invalid-dispatch-capability-mode",
             capability=capability,

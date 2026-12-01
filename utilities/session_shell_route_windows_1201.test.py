@@ -8,6 +8,7 @@ to fit (1,300 routes took 7.5-8.5 s; 3,000 took 85 s). Now each route is measure
    before, beside the native area and under it, with and without requests (a second zone). The table was drawn by main
    (fda108ac6) before the change.
 2. 5,000 routes beside the native area draw within the node time limit (main: minutes).
+3. Under the native area a row no longer measures every route's title again (the follow-up: the two widths made once).
 Everything is synthetic.
 """
 import os, sys  # noqa: E401
@@ -82,6 +83,21 @@ const n=5000,routes=Array.from({length:n},(_,i)=>({id:'rt-'+String(i).padStart(1
 const rows=draw(36,33,true,{routes,route_count:n,route_total:n,route_label:'route '+n});
 assert.equal(rows.length,33);
 assert(rows.some(s=>/╭─ 5000 ROUTE/.test(s))&&rows.some(s=>/↓ \d+ more ─╯/.test(s)),rows.join('\n'));
+""")
+
+    def test_under_the_native_area_each_title_is_measured_as_often_whatever_the_number_of_routes(self):
+        node(self, r"""
+// Under the native area, where no stage form fits, each row shared the title and the stage text by the widest of every route,
+// measured again for each row (a title read n+3 times a draw). The two widths are made once for the box.
+const reads=n=>{let count=0;
+  const routes=Array.from({length:n},(_,i)=>Object.defineProperty({id:'rt-'+String(i).padStart(16,'0'),state:'idle',kind:'idle',paint:{glyph:P('●')}},
+    'title',{enumerable:true,get(){count++;return 'Route '+i;}}));
+  const rows=draw(60,14,false,{routes,route_count:n,route_total:n,route_label:'route '+n});
+  assert(rows.some(s=>s.includes('route '+n)),rows.join('\n'));
+  return count/n;};
+const few=reads(100),many=reads(400);
+assert.equal(many,few,`a title is read ${few} times among 100 routes and ${many} among 400`);
+assert(few<=8,String(few));
 """)
 
 

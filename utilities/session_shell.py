@@ -1328,7 +1328,9 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     elsewhere, request_errors = [], []
     with display_reads.lineage.pinned_lineage():
         counts, route = human_wait_state.cached_statusline(harness, read_sid, display_reads=display_reads)
-        view = human_wait_state.cached_view(request=False, display_reads=display_reads) or {}
+        # 12-01: a live producer only late keeps the last route rows (no question fields).
+        view = (human_wait_state.cached_view(request=False, display_reads=display_reads)
+                or human_wait_state.late_route_view(display_reads=display_reads) or {})
         board = session_questions(harness, sid, view=view, retained=retained_questions, elsewhere=elsewhere,
                                   display_reads=display_reads)
         request_views, request_paths = _request_views(harness, read_sid, time.time(), request_errors,

@@ -2564,6 +2564,78 @@ class DispatchBatchTest(unittest.TestCase):
                 route, route["nodes"], allow_degraded=False, jobs=self.jobs
             )
 
+    def _closure_place(self, *, route=None, scores=None, enabled=None, limited=(), **kwargs):
+        """Each leg's harness for one placement over the three-family fixture (all in one band)."""
+        route = route or self._depth_affinity_route("balanced", same_band=True, affinity=False)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(
+                BATCH.DISPATCH_NODE, "resolve_checked_tuple", side_effect=resolve_side_effect))
+            stack.enter_context(mock.patch.object(BATCH.CAPACITY, "capacity_scores", return_value=(
+                scores or {"claude": 80, "codex": 80, "opencode": 80})))
+            stack.enter_context(mock.patch("dispatch_capacity_evidence.active_limits", return_value={
+                harness: {"reset_epoch": 4102444800} for harness in limited}))
+            if enabled is not None:
+                stack.enter_context(mock.patch.object(
+                    BATCH.ROUTE_MODULE.DEFAULTS, "current_enabled_harnesses", return_value=list(enabled)))
+            rows, _independence, _diagnostics = BATCH.assign_harnesses(
+                route, route["nodes"], allow_degraded=False, jobs=self.jobs, **kwargs)
+        return {str(node["id"]): adapter for node, adapter, _hop, _ordinal in rows}
+
+    def test_a_closure_leg_is_placed_on_the_harness_whose_review_blocked(self):
+        # CONVENTIONS §1.1: the leg that closes its own blocking review goes back to that reviewer's
+        # harness; the other leg keeps the usual placement rules. On each harness in turn.
+        today = self._closure_place()
+        for prior in ("claude", "codex", "opencode"):
+            with self.subTest(prior=prior):
+                leg = "plan" if today["plan"] != prior else "plan-replica"
+                other = "plan-replica" if leg == "plan" else "plan"
+                placed = self._closure_place(closure_harnesses={leg: prior})
+                self.assertEqual(placed[leg], prior)
+                self.assertNotEqual(placed[other], prior)
+
+    def test_a_closure_leg_keeps_todays_placement_when_that_harness_cannot_take_it(self):
+        # Limited, disabled, outside the leg's policy, past the usage gate: today's placement, never a
+        # refusal. A sealed `--pin worker=` still decides the leg.
+        families = ("claude", "codex", "opencode")
+        today = self._closure_place()
+        prior = next(harness for harness in families if harness not in today.values())
+        closure = {"closure_harnesses": {"plan": prior}}
+        outside = self._depth_affinity_route("balanced", same_band=True, affinity=False)
+        outside["nodes"][0]["harness_policy"]["primary"] = [h for h in families if h != prior]
+        for case, kwargs in (("limited", {"limited": (prior,)}),
+                             ("disabled", {"enabled": [h for h in families if h != prior]}),
+                             ("outside-policy", {"route": outside}),
+                             ("usage-gated", {"scores": {"claude": 80, "codex": 80, "opencode": 80, prior: 5}})):
+            with self.subTest(case=case):
+                self.assertEqual(self._closure_place(**kwargs, **closure), self._closure_place(**kwargs))
+        pinned = self._depth_affinity_route("balanced", same_band=True, affinity=False)
+        pinned["selection_pins"] = {"contract_version": 1,
+                                    "worker": {"harness": today["plan"], "model": None, "effort": None}}
+        self.assertEqual(self._closure_place(route=pinned, **closure)["plan"], today["plan"])
+
+    def test_a_closure_leg_does_not_skip_a_healthy_higher_band(self):
+        # The user's bands precede the closure harness: a last_resort reviewer that blocked does not
+        # take a leg from a healthy primary. Once every primary is past the usage gate, it leads.
+        route = self._depth_affinity_route("balanced", affinity=False)
+        closure = {"closure_harnesses": {"plan": "opencode"}}
+        today = self._closure_place(route=route)
+        placed = self._closure_place(route=route, **closure)
+        self.assertEqual(placed, today)
+        self.assertIn(placed["plan"], {"claude", "codex"})
+        gated = {"scores": {"claude": 5, "codex": 5, "opencode": 80}}
+        self.assertEqual(self._closure_place(route=route, **gated, **closure)["plan"], "opencode")
+
+    def test_a_gated_closure_leg_does_not_lead_in_capacity_aware(self):
+        # capacity-aware keeps its band first and its usage gate inside the band: a reviewer past
+        # the gate does not take the leg from a healthy peer; a healthy reviewer still does.
+        route = self._depth_affinity_route("capacity-aware", same_band=True, affinity=False)
+        closure = {"closure_harnesses": {"plan": "opencode"}}
+        gated = {"scores": {"claude": 80, "codex": 80, "opencode": 5}}
+        placed = self._closure_place(route=route, **gated, **closure)
+        self.assertEqual(placed, self._closure_place(route=route, **gated))
+        self.assertNotEqual(placed["plan"], "opencode")
+        self.assertEqual(self._closure_place(route=route, **closure)["plan"], "opencode")
+
     def test_mixed_light_leg_uses_the_light_window_and_shares(self):
         route = self._depth_affinity_route("balanced", same_band=True, affinity=False)
         route["dispatch_allocation"].update(
@@ -5791,7 +5863,8 @@ class GroupLegReviewRoundCapTest(unittest.TestCase):
             for i in range(1, n + 1)
         )
 
-    def _run(self, route, prior_rows, *, probe_message="assignment must not run once the group round cap is exceeded"):
+    def _run(self, route, prior_rows, *, probe_message="assignment must not run once the group round cap is exceeded",
+             assign=None):
         self.jobs.write_text(prior_rows, encoding="utf-8")
         argv = [
             "--route", str(self.route_path), "--replica-group", "impl-review",
@@ -5804,7 +5877,7 @@ class GroupLegReviewRoundCapTest(unittest.TestCase):
              mock.patch.object(BATCH, "resolve_global_registry", return_value=SimpleNamespace(path=self.jobs)), \
              mock.patch.object(
                  BATCH, "assign_harnesses",
-                 side_effect=AssertionError(probe_message),
+                 side_effect=assign or AssertionError(probe_message),
              ), \
              mock.patch.dict(os.environ, {
                  "AGENT_DISPATCH_SELF_SLUG": "owner",
@@ -5843,6 +5916,28 @@ class GroupLegReviewRoundCapTest(unittest.TestCase):
             AssertionError, "assignment must not run once the group round cap is exceeded",
         ):
             self._run(route, self._rows("impl-review", 1))
+
+    def test_a_leg_closing_its_blocking_review_asks_the_placement_for_that_reviewer(self):
+        # The shared round admission names the harness whose review the leg closes; the group's
+        # placement receives it for that leg only. The other leg places as today.
+        route = self._route("standard")
+        real = BATCH.DISPATCH_NODE.admit_round
+
+        def admission(route_, node, jobs, **kwargs):
+            admitted = real(route_, node, jobs, **kwargs)
+            return SimpleNamespace(**{**vars(admitted),
+                                      "closure_harness": "claude" if node["id"] == "impl-review" else None})
+
+        asked = []
+
+        def placement(_route, _nodes, **kwargs):
+            asked.append(kwargs.get("closure_harnesses"))
+            raise AssertionError("placement reached")
+
+        with mock.patch.object(BATCH.DISPATCH_NODE, "admit_round", side_effect=admission), \
+             self.assertRaisesRegex(AssertionError, "placement reached"):
+            self._run(route, self._rows("impl-review", 1), assign=placement)
+        self.assertEqual(asked, [{"impl-review": "claude"}])
 
     def test_direct_group_leg_is_refused_at_the_second_round(self):
         route = self._route("direct")

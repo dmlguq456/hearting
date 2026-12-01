@@ -42,8 +42,8 @@ CLI_REPLAY=unique_attempt_id("att-cli-replay")
 import dispatch_runtime_support as RUNTIME_SUPPORT
 from split_module_fixture import patch_split, set_split
 # What a quick owner starts at when nothing says the work is easy or hard: `balanced`, except the
-# owners whose own artifact is the judgment (a verdict, a root cause). Written out here, not read from the compiler.
-JUDGMENT_FIRST_QUICK_OWNERS={("autopilot-code","debug"),("autopilot-code","audit"),("audit","default"),
+# owners whose own artifact is the judgment (a verdict). Written out here, not read from the compiler.
+JUDGMENT_FIRST_QUICK_OWNERS={("audit","default"),
  *(("autopilot-research",m) for m in ("academic","market","technology")),
  *(("autopilot-spec",m) for m in ("api","app","cli","library","research","update"))}
 def quick_owner_default(capability,mode):
@@ -406,7 +406,7 @@ class TestRoute(unittest.TestCase):
        ]
       self.assertEqual(stable(route["nodes"]),stable(expected))
       R.verify_route(route,R.ROOT); compiled+=1
-  self.assertEqual(compiled,174)  # 29 capability/mode pairs x 6 intensities
+  self.assertEqual(compiled,162)  # 27 capability/mode pairs x 6 intensities (29 before code's debug and audit folded into dev)
  def test_verify_rejects_rehashed_executable_owner_profile_drift(self):
   quick=R.compile_route(**self.args(
    requested_intensity="quick",predicates=[],transport=None,inline_reason=None,
@@ -10855,6 +10855,17 @@ class RouteChainWriterTest(ComposeRouteTest):
    identity=R._route_chain_identity("continuation",{"source_route_id":"rt-x"})
    self.assertEqual(identity,("claude","sid-depth0",0,None))
 
+
+# A subclass above borrows its parent's fixtures. Where it changes none of them, the
+# parent's cases only ran a second time under the same conditions: the parent runs them.
+# RouteChainWriterTest changes setUp, so it keeps every case it inherited so far.
+for _name in [name for name in dir(TestRoute) if name.startswith("test")]:
+ if _name not in vars(ComposeRouteTest):
+  if _name not in vars(RouteChainWriterTest): setattr(RouteChainWriterTest,_name,getattr(TestRoute,_name))
+  setattr(ComposeRouteTest,_name,None)
+for _name in [name for name in dir(TestContinuation) if name.startswith("test")]:
+ if _name not in vars(VerifiedRouteLineageTest): setattr(VerifiedRouteLineageTest,_name,None)
+del _name
 
 class CompletionLockKilledHolderTest(unittest.TestCase):
  """6번 잠금 회귀: a killed lock holder must never require the lock file's

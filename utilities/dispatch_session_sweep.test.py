@@ -2443,6 +2443,41 @@ class OpenCodeTurnCarrierTest(IsolatedRootMixin, unittest.TestCase):
         self.assertIsNone(SWEEP._COMPUTE_RUN_NOTICE_RE.fullmatch("line one\n잔향: " + tail))   # one line only
         self.assertIsNone(SWEEP._COMPUTE_RUN_NOTICE_RE.fullmatch("잔향 줄임 " + tail))          # the name needs its colon
 
+    def test_a_compute_run_notice_with_fields_is_judged_by_them_and_an_older_one_by_its_words(self):
+        import session_notice
+
+        def notice(run_id, text, **fields):
+            row = session_notice.notify("opencode", self.SID, key=f"compute-run:{run_id}", subject="compute run",
+                                        text=text, required_action="report-to-user", jobs=self.root / "jobs.log",
+                                        **fields)
+            return {**row, SWEEP.STORAGE_KEY: self.SID}
+
+        def ended(run_id, code, name=None):
+            return ((f"{name}: " if name else "")
+                    + f"run {run_id} on gpu-a ended with exit {code}; read it with: compute-hosts tail {run_id}")
+        runs = [f"gpu-a-20261024-12000{i}-fit" for i in range(1, 7)]
+        # Reworded ends (as a later catalog wording may put them) are judged by their fields.
+        reworded = [notice(run_id, f"{run_id} finished normally", exit_code=0, host="gpu-a") for run_id in runs[:2]]
+        for record, run_id in zip(reworded, runs):
+            run = SWEEP._compute_run_notice(record)
+            self.assertEqual((run["run_id"], run["host"], run["exit"], run["label"], run["name"]),
+                             (run_id, "gpu-a", 0, "fit", ""))
+        # The same words without the fields are an older notice: read from its words, not recognized.
+        self.assertIsNone(SWEEP._compute_run_notice(notice(runs[2], f"{runs[2]} finished normally")))
+        older = SWEEP._compute_run_notice(notice(runs[3], ended(runs[3], 4, name="잔향 줄임")))
+        self.assertEqual((older["exit"], older["host"], older["name"]), (4, "gpu-a", "잔향 줄임"))
+        # A field that disagrees with the words wins: the words say exit 0, the run ended with 2.
+        failed = notice(runs[4], ended(runs[4], 0, name="잔향 줄임"), exit_code=2, host="gpu-a")
+        self.assertEqual((SWEEP._compute_run_notice(failed)["exit"], SWEEP._notice_run(failed)),
+                         (2, (runs[4], "잔향 줄임")))
+        # A host field that is not the run's own host makes it no canonical notice, whatever the words say.
+        self.assertIsNone(SWEEP._compute_run_notice(notice(runs[5], ended(runs[5], 0), exit_code=0, host="gpu-b")))
+        lines = SWEEP.delivery_context([(self.root, reworded + [failed])]).splitlines()
+        self.assertEqual(lines[1], "Needs attention (1), shown first:")
+        self.assertIn(runs[4], lines[2])
+        self.assertIn(f"- Routine, nothing to do (2 runs): 2 ended normally -- {runs[0]}, {runs[1]}",
+                      "\n".join(lines))
+
     def test_idle_opencode_finds_and_acks_notice_under_lineage_predecessor(self):
         predecessor = "ses-oc-before-clear"
         record = self._compute_notice("gpu-a-20261024-130000-resnet-e4", "gpu-a",

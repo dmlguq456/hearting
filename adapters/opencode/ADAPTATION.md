@@ -238,7 +238,8 @@ owned regular file importing the activated bundle's
 `tui/hearting-tui-identity.ts`; the V1 file entry stays for V1 clients.
 That TUI entry also projects the pane header (number and title) through the shared
 `tools/fleet/herdr_projection.py`: once when its selection moves and once per
-`session.idle`; the V2 server plugin skips `projectPane`, which it cannot prove.
+turn end (V1 `session.idle`; V2 the data stream's `session.execution.*` end, as
+its bus carries no `session.idle`); the V2 server plugin skips `projectPane`, which it cannot prove.
 The current adapter does not port external Herdr TUI code to that API. V2
 session/environment forwarding and native permission enforcement still need
 same-head verification by the supervisor; fixture registration is not native
