@@ -1530,11 +1530,9 @@ def inline_complete_command(node_id: str, evidence: str | None = None, route_fil
 
 
 def owner_run_stage(node) -> bool:
-    """A non-terminal stage the route owner runs itself and closes with `inline_complete_command`; a ship deploy
-    keeps its own deploy handback."""
+    """A non-terminal stage the route owner runs itself and closes with `inline_complete_command` (text only)."""
     return (isinstance(node, dict) and node.get("kind") == "capability-owner" and node.get("unit") == "_kernel/owner"
-            and node.get("dispatch_depth") == 1 and node.get("terminal") is not True
-            and node.get("completion_gate") != "ship-deploy")
+            and node.get("dispatch_depth") == 1 and node.get("terminal") is not True)
 
 
 def sealed_config_may_exist(route, route_file, output_dir) -> bool:
@@ -1612,9 +1610,11 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
             "replace only `<approved command>` with the approved payload command")
 
 
-def human_run_step(route, route_file, node) -> str:
+def human_run_step(route, route_file, node, jobs=None) -> str:
     """One line for a step the owner runs itself (a resource start, a stage it closes): its exact command when this
-    route's own context fixes every argument, else what is missing; "" for any other node and a GPU-free host node."""
+    route's own context fixes every argument, else what is missing; "" for any other node and a GPU-free host node.
+    A ship deploy with a parent deploy request beside `jobs` (the registry the caller resolved, else the one
+    `complete` defaults to) points at that request's handback, which prints its completion."""
     try:
         from gpu_execution_sandbox import host_payload_nodes
         node_id, resource = node["id"], node.get("kind") == "resource-runner"
@@ -1625,6 +1625,12 @@ def human_run_step(route, route_file, node) -> str:
         if resource:
             command, note = resource_start_command(route, route_file, node, output_dir)
             return f"start {node_id} yourself: `{command}` ({note})" if command else f"{node_id} has no start command yet: {note}"
+        if node.get("completion_gate") == "ship-deploy":
+            import ship_parent_deploy
+            from capability_route_compose import _compose_default_jobs
+            request = ship_parent_deploy.paths(jobs or _compose_default_jobs(), route["route_id"])[0]
+            if request.exists():
+                return f"complete {node_id} with the command its parent deploy handback prints (beside {request})"
         if not output_dir:
             return f"{node_id} has no completion command yet: its evidence needs this route's bound cycle"
         evidence = node_first_evidence(route, node_id, output_dir)
@@ -1742,7 +1748,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         tags += "" if _dispatchable_stage(node) else " [you run it yourself]"
         outs = ", ".join(str(o) for o in node.get("outputs") or ()) or "-"
         lines.append(f"{number}. {node['id']}{tags} → {outs}")
-        step = human_run_step(route, route_file, node)
+        step = human_run_step(route, route_file, node, getattr(args, "jobs_path", None))
         if step:
             lines.append(f"   {step}")
         if _owner_spec_transaction(node) and route.get("artifact_root") and worktree:
