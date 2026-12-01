@@ -780,9 +780,8 @@ journals a versioned migration-alias record instead, and
 `revalidate_launch_compatibility` accepts the alias only at the resolver
 stage, once the record is `completed` and its digest verifies — this rescues
 a pre-start route too, since it does not depend on a completion marker
-existing. Until the legacy read window closes (two consecutive supported
-releases *and* zero legacy-bound open writers/delta/read-hits), readers
-consult up to three roots read-only, deduplicated:
+existing. Readers consult up to three roots read-only, deduplicated
+(`dispatch_state_roots()`):
 `(stable_state_root(), <active-release>/.dispatch, <agent_home>/.dispatch)`.
 The pre-SD-112 succession-carry mechanism — `_cleanup_releases`'s row-wise,
 terminal-precedence merge of a candidate release's registry into the live one
