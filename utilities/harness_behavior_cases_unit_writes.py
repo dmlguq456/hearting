@@ -83,7 +83,7 @@ class UnitRouteWritesEphemeralScenario(EphemeralScenario):
         return answer
 
     def drive(self, run):
-        status = lambda: subprocess.run(["git", "-C", str(run.home.workspace), "status", "--porcelain"],  # noqa: E731
+        status = lambda: subprocess.run(["git", "--no-optional-locks", "-C", str(run.home.workspace), "status", "--porcelain"],  # noqa: E731
                                         text=True, capture_output=True, env=run.home.env).stdout
         self.git_before = status()
         verdict = super().drive(run)
