@@ -194,17 +194,20 @@ def _finish_recovery(args, *, clock=time.monotonic, sleep=time.sleep) -> bool:
     A failed cleanup hands the exact obligation to the existing parent queue;
     preserving supervisor state makes a failed handback recoverable on restart.
 
-    When every owned attempt ended normally with PASS and only Hearting's own
-    settlement remains, the notice waits for the same settling ceiling the join
+    When the owner ended normally with PASS and only settlement remains -- Hearting's
+    own, a process it started that is still running (its session-end helpers keep
+    the attempt tag a few seconds past the supervisor), or earlier-round children
+    that already ended -- the notice waits for the same settling ceiling the join
     uses (SETTLING_NOTICE_SECONDS), is never recorded when settlement finishes
-    first, and past that ceiling is the ordinary attention notice. Anything else -- an open row, a live or unknown process --
-    is noticed at once, as before.
+    first, and past that ceiling is the ordinary notice. Anything else -- an open
+    row, a failed owner, an unfinished child, an unknown process -- is noticed at
+    once, as before.
     """
     from dispatch_completion_join import SETTLING_NOTICE_SECONDS
     from dispatch_supervision import materialize, settlement_only
     owned, pending = _owned_pending(args)
     settling_since = None
-    while pending and settlement_only(Path(args.jobs), sorted(owned)):
+    while pending and settlement_only(Path(args.jobs), sorted(owned), args.attempt_id):
         settling_since = clock() if settling_since is None else settling_since
         if clock() - settling_since >= SETTLING_NOTICE_SECONDS:
             break

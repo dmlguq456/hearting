@@ -2063,14 +2063,20 @@ def _settling_action(status: str, meta: dict) -> str | None:
     return None
 
 
-def settlement_only(jobs: Path, attempts) -> bool:
-    """True when every attempt ended normally with PASS and only Hearting's own settlement
-    (cleanup proof, completion summary or delivery) remains. A running process (`wait`), an
-    open row, or anything unreadable is not settlement-only."""
+def settlement_only(jobs: Path, attempts, owner: str) -> bool:
+    """True when ``owner`` ended normally with a committed PASS and every owned attempt is
+    either the same (only its settlement or a process it started is left) or an earlier round
+    that already ended quietly, which the owner's PASS consumed. A process still running at
+    the supervisor's exit is usually Hearting's own session-end helper carrying the attempt
+    tag for a few seconds. An open row, a failed owner, a live or unverifiable process of an
+    unfinished attempt, or anything unreadable is not settlement-only."""
     try:
         rows = _rows(Path(jobs), set(attempts))
-        return bool(attempts) and all(
-            _settling_action(*rows[aid]) in {"advance", "complete", SETTLING_PROOF}
+        if owner not in attempts or _settling_action(*rows[owner]) is None:
+            return False
+        return all(_settling_action(*rows[aid]) is not None or (
+            aid != owner and _settlement_decision(*rows[aid])[1].action
+            not in {"wait", "recover", "reconcile", "inspect-conflict"})   # _pending's unsettled verdicts
             for aid in attempts)
     except Exception:  # noqa: BLE001 -- unknown evidence is noticed at once, as before
         return False

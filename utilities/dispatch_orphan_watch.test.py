@@ -17,6 +17,8 @@ from route_identity import route_hash
 
 ROOT = Path(__file__).resolve().parents[1]
 WATCH = ROOT / "utilities" / "dispatch-orphan-watch.py"
+sys.path.insert(0, str(ROOT / "tools"))
+from fixture_processes import unique_attempt_id  # noqa: E402
 
 
 class OrphanWatchTest(unittest.TestCase):
@@ -721,6 +723,8 @@ class SettlingSupervisorExitNoticeTest(unittest.TestCase):
         with self.subTest(reason="route-completion-pending"):   # quiescent, completion not delivered yet
             self.assertEqual(self.finish("quiescent", "governed-process-group-drained", settled_after=150),
                              (True, [], 1))
+        with self.subTest(reason="attempt-descendant-live"):   # a helper still carries the attempt tag
+            self.assertEqual(self.finish("live", "attempt-descendant-live", settled_after=150), (True, [], 1))
 
     def test_settlement_that_never_finishes_is_noticed_once_at_the_ceiling(self):
         from dispatch_completion_join import SETTLING_NOTICE_SECONDS
@@ -732,14 +736,13 @@ class SettlingSupervisorExitNoticeTest(unittest.TestCase):
         self.assertGreaterEqual(notices[0], SETTLING_NOTICE_SECONDS)
         self.assertLess(notices[0], SETTLING_NOTICE_SECONDS + max(self.sleeps))
 
-    def test_a_real_loss_or_running_process_is_noticed_at_once(self):
+    def test_a_real_loss_or_unknown_process_is_noticed_at_once(self):
         cases = {
             "no-terminal-signal": ("open", {"failure_class": "", "note": ""}, "unverifiable",
                                    "post-exit-receipt-incomplete"),
             "owner-alive-supervisor-gone": ("open", {"failure_class": "", "note": ""}, "live", "process-alive"),
             "failed-owner": ("done", {"failure_class": "fail", "note": "dead-runtime"}, "unverifiable",
                              "post-exit-receipt-incomplete"),
-            "pass-with-running-process": ("done", {}, "live", "attempt-descendant-live"),
             "pass-other-unknown": ("done", {}, "unverifiable", "process-boot-unverifiable"),
         }
         for name, (status, extra, state, reason) in cases.items():
@@ -747,6 +750,127 @@ class SettlingSupervisorExitNoticeTest(unittest.TestCase):
                 self.sleeps.clear()
                 self.write(status, **extra)
                 self.assertEqual(self.finish(state, reason), (False, [0.0], 0))
+                self.assertEqual(self.sleeps, [])
+
+
+class PassOwnerExitBeforeSettlementTest(unittest.TestCase):
+    """BC-PUBLISH-EXIT-NOTICE-1201: a PASS owner's supervisor exits while Hearting's own
+    session-end helpers (an async hook, the session-summary refresh) still carry the attempt
+    tag for a few seconds, and earlier rounds may have left FAIL or review-blocking children.
+    Real exited and tagged processes and the real settlement verdict; only the completion
+    controller's state and the notice store are stand-ins."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.jobs = Path(self.temp.name) / "jobs.log"
+        self.watch = load_watch_module()
+        self.owner = unique_attempt_id("att-pass-exit")
+        self.args = SimpleNamespace(jobs=self.jobs, attempt_id=self.owner, pid=4242,
+                                    pid_start="1", interval=2.0)
+        self.namespace = Path("/proc/self/ns/pid").readlink()
+        self.now = [1000.0]
+        self.sleeps = []
+        self.events = {}
+        self.helpers = []
+        self.addCleanup(self.stop_helpers)
+
+    def stop_helpers(self):
+        for helper in self.helpers:
+            if helper.poll() is None:
+                helper.kill()
+            helper.wait()
+
+    def exited(self):
+        """The exact identity of a process (a supervisor) that has already exited."""
+        process = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        start = OrphanWatchTest.proc_start(process.pid)
+        process.kill()
+        process.wait()
+        return (f"pid={process.pid},pid_start={start},pgid={process.pid},"
+                f"pid_observer_ns={self.namespace},pid_ns={self.namespace}")
+
+    def helper(self):
+        """A session-end helper in its own session that inherited the owner's attempt tag."""
+        process = subprocess.Popen(["sleep", "60"], start_new_session=True,
+                                   env={**os.environ, "AGENT_DISPATCH_ATTEMPT_ID": self.owner})
+        self.helpers.append(process)
+        return process
+
+    def write(self, owner_status="done", owner_result="failure_class=pass,note=completed-supervisor",
+              children=()):
+        rows = [f"2026-12-01T00:00:00Z\t{owner_status}\t/r\t/w\towner\tattempt_schema_version=2,"
+                f"dispatch_depth=1,worker_type=owner,attempt_id={self.owner},workflow_completion=runtime-v1,"
+                f"parent_sid=parent,parent_completion_delivery=claude-parent-runtime,{owner_result},"
+                f"{self.exited()}\n"]
+        for index, (status, result) in enumerate(children):
+            rows.append(f"2026-12-01T00:00:0{index + 1}Z\t{status}\t/r\t/w\tchild\tattempt_schema_version=2,"
+                        f"dispatch_depth=2,worker_type=review,attempt_id={self.owner}-c{index},"
+                        f"parent_attempt_id={self.owner},{result},{self.exited()}\n")
+        self.jobs.write_text("".join(rows), encoding="utf-8")
+
+    def clock(self):
+        return self.now[0]
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now[0] += seconds
+        for at, event in sorted(self.events.items()):
+            if self.now[0] - 1000.0 >= at:
+                event()
+                del self.events[at]
+
+    def finish(self, *, settled_after=None):
+        """Run _finish_recovery; the route's completion settles `settled_after` seconds in."""
+        import dispatch_supervision
+        import dispatch_terminal_commit
+        notices = []
+
+        def completion_pending(*_args, **_kwargs):
+            return settled_after is None or self.now[0] - 1000.0 < settled_after
+
+        with mock.patch.object(dispatch_terminal_commit, "owner_completion_pending",
+                               side_effect=completion_pending), \
+                mock.patch.object(dispatch_supervision, "materialize",
+                                  side_effect=lambda *a, **k: notices.append(self.now[0] - 1000.0)), \
+                mock.patch.object(self.watch, "_remove_supervisor_state") as removed:
+            finished = self.watch._finish_recovery(self.args, clock=self.clock, sleep=self.sleep)
+        return finished, notices, removed.call_count
+
+    def test_a_helper_outliving_the_supervisor_of_a_pass_owner_records_no_notice(self):
+        helper = self.helper()
+        self.write()
+        self.events = {30: helper.kill}   # the helper ends within seconds; settlement follows
+        self.assertEqual(self.finish(settled_after=90), (True, [], 1))
+        self.assertGreater(len(self.sleeps), 0)
+
+    def test_earlier_round_children_do_not_turn_a_settling_pass_owner_into_a_notice(self):
+        self.write(children=(("done", "failure_class=,note=completed-review-blocking"),
+                             ("done", "failure_class=fail,note=dead-worker-fail"),
+                             ("done", "failure_class=pass,note=completed-marker")))
+        self.assertEqual(self.finish(settled_after=90), (True, [], 1))
+
+    def test_a_helper_that_never_ends_is_noticed_once_at_the_ceiling(self):
+        from dispatch_completion_join import SETTLING_NOTICE_SECONDS
+        self.helper()
+        self.write()
+        finished, notices, removed = self.finish()
+        self.assertEqual((finished, removed, len(notices)), (False, 0, 1))
+        self.assertGreaterEqual(notices[0], SETTLING_NOTICE_SECONDS)
+        self.assertLess(notices[0], SETTLING_NOTICE_SECONDS + max(self.sleeps))
+
+    def test_an_end_without_a_pass_record_or_an_unfinished_child_is_noticed_at_once(self):
+        cases = {
+            "no-terminal-record": {"owner_status": "open", "owner_result": "failure_class=,note="},
+            "failed-owner": {"owner_result": "failure_class=fail,note=dead-worker-fail"},
+            "unfinished-child": {"children": (("open", "failure_class=,note="),)},
+        }
+        for name, rows in cases.items():
+            with self.subTest(case=name):
+                self.sleeps.clear()
+                self.helper()
+                self.write(**rows)
+                self.assertEqual(self.finish(settled_after=90), (False, [0.0], 0))
                 self.assertEqual(self.sleeps, [])
 
 
