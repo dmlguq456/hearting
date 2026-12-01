@@ -350,7 +350,7 @@ requested tests. An optional second look is a short check that keeps no record (
 | New work whose direction is clear | `compose --start --shape solo\|team --field <field> [--capability <kind>] --prompt-file <task>` | opened directly; a sign may add the one advice line below |
 | Other new work (more than one reading is plausible) | `compose --start --prompt-file <task>` | framed; frame proposes the smallest route and the existing interview confirms it |
 
-Handing one read-only job to another worker opens that unit as a route of its own, with no owner
+Handing one read-only job, or collecting material into its own folder (`material/*`), to another worker opens that unit as a route of its own, with no owner
 (decisions 2026-11-17 and 2026-11-26: every call to another agent is a route, and one that needs no record keeps none).
 A short check (a sentence, a term, whether a bounded finding was applied, a second look at a direct change) or
 gathering material (a lookup, many files to read) keeps none: `compose --start --unit editorial/review --ephemeral

@@ -617,7 +617,7 @@
    "group": "sub",
    "family": "sub",
    "modes": [],
-   "summary": "Compiler-internal one-unit route: one read-only unit runs as a single leg the depth-0 session launches itself, with no owner; its kind is `unit`, its field comes from the unit head or --field.",
+   "summary": "Compiler-internal one-unit route: one unit that writes nothing or only its own output folder runs as a single leg the depth-0 session launches itself, with no owner; its kind is `unit`, its field comes from the unit head or --field.",
    "invocation": {
     "class": "compiler-internal",
     "use_when": "Use only through compose --unit <family/name>; no person or model invokes it by name.",
