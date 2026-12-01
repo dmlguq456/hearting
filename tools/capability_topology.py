@@ -174,6 +174,30 @@ def _validate_field_harness_weights(registry):
                                 "and opencode a number above 0 and at most 1")
 
 
+def _validate_kind_harness_lean(registry):
+    """The default harness lean of a kind of work (core/OPERATIONS.md §5.10).
+
+    A kind is read from facts a route already seals: a `capability:mode` (`modes`), a
+    unit route's unit (`units`), or the owner of a team route (`owner_of: team`).
+    """
+    table = registry.get("kind_harness_lean")
+    if not isinstance(table, dict) or set(table) != {"rule", "weight", "kinds"} or not str(table["rule"]).strip():
+        raise TopologyError("kind_harness_lean must be {rule, weight, kinds}")
+    weight = table["weight"]
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not 0.5 < weight <= 1:
+        raise TopologyError("kind_harness_lean.weight must be a number above 0.5 and at most 1")
+    kinds, modes = table["kinds"], {f"{c}:{m}" for c, m in recipe_keys(registry)}
+    if not isinstance(kinds, dict) or not kinds or {"owner", "worker"} & set(kinds):
+        raise TopologyError("kind_harness_lean.kinds must name kinds (never owner or worker)")
+    for name, row in kinds.items():
+        if (not isinstance(row, dict) or row.get("lean") not in _FIELD_WEIGHT_HARNESSES
+                or not set(row) - {"lean"} or set(row) - {"lean", "modes", "units", "owner_of"}
+                or not set(row.get("modes", [])) <= modes or not set(row.get("units", [])) <= set(unit_names())
+                or row.get("owner_of", "team") != "team"):
+            raise TopologyError(f"kind_harness_lean.kinds[{name}] must lean to a harness and name declared "
+                                "modes, catalog units or owner_of: team")
+
+
 def load_registry(path: Path | str = REGISTRY):
     with open(path, encoding="utf-8") as fh:
         return json.load(fh)
@@ -228,12 +252,12 @@ def capability_registry_digest(registry, capability, extra_recipes=()):
     # The part catalog is never part of the shared projection: a route that uses
     # no catalog data keeps the digest it had before the catalog existed. Only
     # the rows a composed recipe actually used (`compose.parts`) are added.
-    # `field_harness_weights` is a default the route seals into its own allocation
-    # (`dispatch_allocation.field_weights`), like the user's dispatch defaults: editing the
-    # table does not make a sealed graph stale.
+    # `field_harness_weights` and `kind_harness_lean` are defaults the route seals into its
+    # own allocation (`dispatch_allocation.field_weights` / `.kind_lean`), like the user's
+    # dispatch defaults: editing a table does not make a sealed graph stale.
     projection = {k: v for k, v in registry.items()
                   if k not in ("recipes", "completion_gate_contracts", "part_catalog",
-                               "field_harness_weights")}
+                               "field_harness_weights", "kind_harness_lean")}
     projection["recipes"] = recipes
     projection["completion_gate_contracts"] = {k: v for k, v in contracts.items() if k in referenced}
     if used_parts:
@@ -2106,6 +2130,7 @@ def validate_registry(registry, manifest=None):
         raise TopologyError(f"coverage mismatch missing={sorted(expected-actual)} extra={sorted(actual-expected)}")
     _validate_fields(registry)
     _validate_field_harness_weights(registry)
+    _validate_kind_harness_lean(registry)
     for recipe in registry["recipes"]:
         _validate_recipe(recipe, registry, standard_plus_owner_profile)
         _validate_gate_contracts(recipe, registry)

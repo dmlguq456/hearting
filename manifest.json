@@ -3,7 +3,7 @@
   "canonical_manifest": "harness-manifest.json",
   "topology_registry": {
     "source": "capabilities/topologies.json",
-    "digest": "sha256:8ced4f3eef5e0dd6affc7beda30984216070fa41deb76e0728cc815960157713",
+    "digest": "sha256:539668c1d593f6dd17550cf93592991e3d2a9dae1f31f6b7b7a325c660377f90",
     "capabilities": 14,
     "recipes": 31
   },
@@ -552,6 +552,12 @@
       "worker_type": "review",
       "floor": "moderate"
     },
+    "qa/root-cause": {
+      "family": "qa",
+      "role": "deep reviewer",
+      "worker_type": "review",
+      "floor": "high"
+    },
     "qa/security-review": {
       "family": "qa",
       "role": "deep reviewer",
@@ -720,6 +726,10 @@
     },
     "qa/plan-review": {
       "unit": "qa/plan-review",
+      "status": "portable-persona"
+    },
+    "qa/root-cause": {
+      "unit": "qa/root-cause",
       "status": "portable-persona"
     },
     "qa/security-review": {

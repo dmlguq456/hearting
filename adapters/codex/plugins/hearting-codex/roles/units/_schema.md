@@ -105,7 +105,7 @@ such section renders as written.
 - `low`: dev/*, editorial/*, qa/data-curate.
 - `moderate`: qa/code-review, qa/plan-review, qa/security-review (confidence bar = 8;
   silence means "no HIGH/MEDIUM found", never "proven safe").
-- `high`/`highest`: qa/ml-debug, research/{research-survey,claim-verify,plan-review},
+- `high`/`highest`: qa/ml-debug, qa/root-cause, research/{research-survey,claim-verify,plan-review},
   design/{critic,maker} — the domain core is the value; do not thin it.
 
 ## Guard contract

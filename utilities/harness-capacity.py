@@ -574,12 +574,15 @@ ORDERING_NEUTRAL_SCORE = 50.0
 
 
 def preferred_for_depth(allocation, depth):
-    """Configured depth preference, or None when an explicit env bias overrides it."""
+    """Configured depth preference, or None when an explicit env bias overrides it.
+
+    The user's `depth_affinity` cell comes first; only an empty cell reads the route's
+    sealed kind lean (`kind_lean`, core/OPERATIONS.md §5.10) for the same cell."""
     bias = os.environ.get("HARNESS_CAPACITY_BIAS", "").strip().lower()
     if bias in HARNESSES:
         return None
-    affinity = allocation.get("depth_affinity") or {}
-    return affinity.get("owner" if depth == 1 else "worker")
+    cell = "owner" if depth == 1 else "worker"
+    return (allocation.get("depth_affinity") or {}).get(cell) or (allocation.get("kind_lean") or {}).get(cell)
 
 
 def affinity_margin(affinity_weight=0.5):

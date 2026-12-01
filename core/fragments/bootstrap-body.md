@@ -62,8 +62,9 @@ person or a frame already chose, using `--shape team --capability
 Before unapproved material work, present the §0.4 intent card (진행 / 수정 /
 중단). Peer requests need only compose's `[경로]` line and scope, except for
 destructive or external-facing work. Delegate a read-only job with `--unit <unit>`
-(`general/explore`); a short check or lookup adds `--ephemeral` (no record,
-§0.2.1). Claude/Codex start native subagent calls this way when sure.
+(`general/explore`; `qa/root-cause` for a defect one try did not explain); a short
+check or lookup adds `--ephemeral` (no record, §0.2.1). Claude/Codex start native
+subagent calls this way when sure.
 
 ## Following the runtime
 

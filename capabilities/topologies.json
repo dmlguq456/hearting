@@ -120,6 +120,14 @@
       "plan": {"claude": 0.9, "codex": 0.8, "opencode": 1.0}
     }
   },
+  "kind_harness_lean": {
+    "rule": "a kind of work one harness is clearly better at leans there; every other kind stays neutral",
+    "weight": 0.85,
+    "kinds": {
+      "debug": {"lean": "codex", "modes": ["autopilot-code:debug"], "units": ["qa/ml-debug", "qa/root-cause"]},
+      "supervise": {"lean": "claude", "owner_of": "team"}
+    }
+  },
   "recipes": [
     {
       "capability": "autopilot-apply",
