@@ -38,6 +38,23 @@ class DraftTest(unittest.TestCase):
         self.assertEqual((english["intent"], english["scope"], english["not_doing"]),
                          ("Keep one row.", "utilities/", ["new flags"]))
 
+    def test_a_why_line_is_read_between_the_other_lines_and_is_never_required(self):
+        # A label the reader does not know ends the header, so `왜:` has to be one it knows: the
+        # lines written after it still count.
+        found = WI.draft("의도: 한 줄만 남긴다.\n왜: 배포 전에 한 번 보려고 (짐작)\n범위: utilities/\n"
+                         "안 할 것: 새 게이트\n완료: 시험 통과\n\nBody.")
+        self.assertEqual(found, {"intent": "한 줄만 남긴다.", "why": "배포 전에 한 번 보려고 (짐작)",
+                                 "scope": "utilities/", "not_doing": ["새 게이트"], "done": "시험 통과",
+                                 "basis": "header"})
+        english = WI.draft("Intent: Keep one row.\nWhy: reviewers lose the second row\nPurpose: a later line\n"
+                           "Done: test passes\n\nBody.")
+        self.assertEqual((english["why"], english["done"]), ("reviewers lose the second row", "test passes"))
+        for label in ("이유", "목적", "Purpose", "**Why**"):
+            self.assertEqual(WI.draft(f"Intent: x\n{label}: for the release note\n\nBody.")["why"],
+                             "for the release note", label)
+        self.assertNotIn("why", WI.draft(HEADER))                      # absent stays absent
+        self.assertEqual(WI.draft("왜: 릴리스 노트용\n\nFix the row. More.")["intent"], "Fix the row.")
+
     def test_answer_first_leg_keeps_the_original_intent_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -233,6 +250,21 @@ class ReadersTest(unittest.TestCase):
         self.assertIn("Person's words (excerpt): \"체크해 줘\"", block)
         self.assertIn("- Scope: /data/out에 결과 쓰기", block)
         self.assertIn("- Not doing: 새 게이트", block)
+        why = self.route(HEADER.replace("범위:", "왜: 워커가 목적을 모르고 방법을 고르지 않게 (짐작)\n범위:", 1))
+        self.assertEqual(WI.card_lines(why)[:2], [
+            "  [의도] 시작 때 의도를 한 번 고정한다.",
+            "    왜 워커가 목적을 모르고 방법을 고르지 않게 (짐작)"])
+        self.assertEqual(len(WI.card_lines(why)), 3)                   # the other fields keep their one line
+        block = WI.prompt_block(why).splitlines()
+        self.assertEqual(block[block.index("- Intent: 시작 때 의도를 한 번 고정한다.") + 1],
+                         "- Why: 워커가 목적을 모르고 방법을 고르지 않게 (짐작)")
+        self.assertNotIn("- Why:", WI.prompt_block(full))
+        ui_text = WI._ui_text()
+        self.assertEqual(WI.card_lines(why, t=ui_text.translator("en"))[1],
+                         "    Why 워커가 목적을 모르고 방법을 고르지 않게 (짐작)")
+        self.assertEqual({key: ui_text.text(key, "ko", **{name: "{" + name + "}" for name in
+                                                          re.findall(r"\{(\w+)\}", label)})
+                          for key, label in WI._KO_LABELS.items()}, WI._KO_LABELS)
         drafted = self.route("first. second")
         self.assertEqual(WI.card_lines(drafted), ["  [의도] first. (요청 첫 문장)"])
         self.assertIn("drafted from the request's first sentence", WI.prompt_block(drafted))
