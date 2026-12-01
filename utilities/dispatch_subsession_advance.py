@@ -790,6 +790,7 @@ def drive_serial_chain(
     emit: Callable[[dict], None] | None = None,
     replacement_checkpoint: Callable | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    quiet_stop: Callable[[], Callable[..., str]] | None = None,
 ) -> ChainDriveResult:
     """Run every serial successor at one non-model supervisor checkpoint.
 
@@ -832,8 +833,9 @@ def drive_serial_chain(
         }
         if open_chain and reconcile(joined, open_chain):
             from dispatch_supervision import wait_for_batch
+            stop = quiet_stop() if quiet_stop else None
             receipt = wait_for_batch(join=join, attempts=set(attempts), jobs=Path(jobs),
-                parent_attempt_id=parent_attempt_id, emit=emit)
+                parent_attempt_id=parent_attempt_id, emit=emit, stop_check=stop, on_observer_error=stop)
             joined_rows = refresh(set(attempts))
             joined = {row.attempt_id: row for row in joined_rows}
         if allow_advance is not None and not allow_advance():
@@ -879,9 +881,10 @@ def drive_serial_chain(
         traversed.add(step.attempt_id or "")
         last = step.attempt_id
         from dispatch_supervision import wait_for_batch
+        stop = quiet_stop() if quiet_stop else None
         receipt = wait_for_batch(join=join, attempts=set(attempts), jobs=jobs,
                                  parent_attempt_id=parent_attempt_id, emit=emit,
-                                 on_timeout=on_timeout,
+                                 on_timeout=on_timeout, stop_check=stop, on_observer_error=stop,
                                  replacement_checkpoint=replacement_checkpoint)
         from dispatch_replacement import adopt_receipt
         attempts, replaced = adopt_receipt(jobs, set(attempts), receipt)
