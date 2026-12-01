@@ -991,7 +991,7 @@ The round:
 1. provides enumerated options for each question;
 2. always permits free-form input or proceeding with a recommended default;
 3. runs once at entry and never repeatedly;
-4. covers only expensive-to-change choices such as stack, public API, deployment target, tone, or brand—not reversible implementation details.
+4. covers only expensive-to-change choices such as stack, public API, deployment target, tone, or brand—not reversible implementation details—and opens with the purpose when the request leaves it out and it would change them (`roles/response-policy.md`, Ask when the outcome changes).
 
 Question banks:
 
