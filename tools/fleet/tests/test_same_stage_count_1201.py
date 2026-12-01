@@ -4,7 +4,9 @@ A route of five stages that failed at the second, and one running its third: the
 (``execute ✕ 2/5``), Fleet's ROUTES row and the popup table that reuses it, the route page's stage box and its
 band, the band the panel carries and draws, and the PEERS card all write the same ``n/5``
 (``session_line.stage_at``). A finished route whose result did not pass reads ``✕`` in Fleet's table and card
-too, as the panel's row does. Made-up values only.
+too, as the panel's row does. 12-02: a route whose two reviews run side by side counts its four stages
+(``4/4 · 2/4 · 3/4``) on every screen though its page merges the pair into one box; a result row that ended FAIL
+leaves the panel's route box line its own; a running route's title has no result word. Made-up values only.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -41,9 +43,28 @@ RUNNING = route("rt-running", "working", ("done", "done", "active", "todo", "tod
 COUNT = {"rt-failed": "2/5", "rt-running": "3/5"}
 
 
-def groups(item):
-    nodes = [{"id": stage["name"], "state": {"todo": "pending"}.get(stage["st"], stage["st"])} for stage in item["stages"]]
+def groups(item, graph=None):
+    nodes = [{"id": stage["name"], "state": {"todo": "pending"}.get(stage["st"], stage["st"]), **(graph or {}).get(stage["name"], {})}
+             for stage in item["stages"]]
     return live._node_groups(nodes, item, item["id"], item["legs"], 0.0, 0, item["legs"][0][1])
+
+
+# 12-02: two reviews run side by side (`plan → review-a ∥ review-b → report`); the route page merges the pair into one box,
+# and every display still counts the route's four stages.
+PAIR = {"plan": {"depends_on": ()}, "review-a": {"depends_on": ("plan",), "parallel_group": "review"},
+        "review-b": {"depends_on": ("plan",), "parallel_group": "review"}, "report": {"depends_on": ("review-a", "review-b")}}
+
+
+def paired(rid, state, states, outcome=None):
+    item = route(rid, state, states, outcome)
+    item["stages"] = [{"name": name, "st": st} for name, st in zip(PAIR, states)]
+    return item
+
+
+PAIRED = (paired("rt-pair-done", "done", ("done",) * 4, outcome="PASS"),
+          paired("rt-pair-running", "working", ("done", "active", "active", "todo")),
+          paired("rt-pair-failed", "done", ("done", "done", "failed", "todo"), outcome="FAIL"))
+COUNT.update({"rt-pair-done": "4/4", "rt-pair-running": "2/4", "rt-pair-failed": "3/4"})
 
 
 def text(grid):
@@ -82,6 +103,32 @@ class OneCountTest(unittest.TestCase):
                 carried = live._panel_bands([band])[0]["stage"]
                 self.assertEqual("%d/%d" % (carried["at"] + 1, carried["of"]), COUNT[item["id"]])
 
+    def test_a_route_with_a_parallel_pair_counts_its_stages_the_same_on_every_screen(self):
+        for item in PAIRED:
+            with self.subTest(route=item["id"]):
+                at = stage_at(item["stages"])
+                grid = CellGrid(120, 12)                                       # ROUTES
+                tables.draw_routes(grid, SimpleNamespace(routes=(item,), repos=(), nodes={}),
+                                   SimpleNamespace(view="ROUTES", no_repo_group=True,
+                                                   opened_for=lambda key, default="": default), x=1, y=1)
+                self.assertIn(COUNT[item["id"]] + ": " + item["stages"][at]["name"], text(grid))
+                band = groups(item, PAIR)[0]
+                self.assertTrue(any(stage.get("group") for stage in band["detail"]), band["detail"])   # the pair is one box
+                self.assertEqual(band["verdict"], COUNT[item["id"]])           # the band
+                name = item["stages"][at]["name"]
+                grid = CellGrid(60, 3)                                         # the route page's stage line
+                pages._current_leg(grid, 0, 0, band["detail"], 60)
+                self.assertIn(COUNT[item["id"]], grid.rows_text()[0])
+                self.assertTrue(grid.rows_text()[0].startswith(name), grid.rows_text()[0])
+                # Its rule keeps the hue of the box its stage sits in (the pair shares one box and one hue).
+                box = next(i for i, stage in enumerate(band["detail"]) if name in stage["members"])
+                hue = CellGrid(1, 1)
+                hue.put(0, 0, "━", (pages._STAGE_HUE[box % 5], 0, 0))
+                self.assertIn(hue.cells[0][0], grid.cells[0])
+                carried = live._panel_bands([band])[0]["stage"]               # the band the panel carries
+                self.assertEqual(("%d/%d" % (carried["at"] + 1, carried["of"]), carried["n"]), (COUNT[item["id"]], name))
+                self.assertEqual(session_panel.route_bands([{"n": "leg", "stage": carried}])[0]["stage"]["box"], box)
+
     def test_peers_card_writes_the_same_count_and_the_failure_mark(self):
         _nodes, edges = live._finish_peers([], {"cross": [], "side_lanes": [], "links": [[["a1"], ["b2"], "steer"]]},
                                            [{"tag": "a1", "repo": "r"}], {}, [FAILED, RUNNING], [])
@@ -114,14 +161,14 @@ def part(text, key="dim"):
     return {"text": text, **style_components(key)}
 
 
-def panel_model():
+def panel_model(items=(FAILED, RUNNING), graph=None):
     """The panel's model as the host hands it to the view: the producer's rows (the marker is Fleet's shared one) through
     ``session_panel.presentation``, their painted values as the host paints them."""
     rows = [{"id": item["id"], "title": item["title"], "state": item["state"], "shape": "staged",
              "capability": "autopilot-code", "field": "code", "intensity": "standard", "role": "owner",
-             "stages": [{"name": s["name"], "st": s["st"]} for s in item["stages"]], "bands": live._panel_bands(groups(item)),
+             "stages": [{"name": s["name"], "st": s["st"]} for s in item["stages"]], "bands": live._panel_bands(groups(item, graph)),
              "outcome": item["outcome"], "result_at": 990.0 if item["outcome"] else None,
-             "marker": live.route_marker_state(item), "elapsed_min": 3} for item in (FAILED, RUNNING)]
+             "marker": live.route_marker_state(item), "elapsed_min": 3} for item in items]
     values = {"harness": "claude", "model": "Opus 5.5", "effort": "high", "tag": "[a1]", "title": "t", "now": "n",
               "answer_wait": 0, "route_label": "route 2"}
     model = session_panel.presentation(values, {"route_panels": {"claude\0s": rows}}, "claude", "s", 69,
@@ -137,20 +184,30 @@ def panel_model():
 SCRIPT = r"""
 const fs=require('node:fs'),view=require(process.argv[1]);const model=JSON.parse(fs.readFileSync(0,'utf8'));
 const text=rows=>rows.map(row=>row.map(p=>p.text).join(''));
-const panel=view.render({width:69,height:40,side:true,fill:true,state:'working',harness:'claude',frame:2,model,
-  configuration:{side_width:69,rule_motion:'off',theme:'terminal',position:'right'}}).rows;
-console.log(JSON.stringify({panel:text(panel),pages:model.routes.map(r=>text(view.routePageFirst({model,id:r.id,columns:69}).rows))}));
+const args={width:69,height:40,side:true,fill:true,state:'working',harness:'claude',frame:2,
+  configuration:{side_width:69,rule_motion:'off',theme:'terminal',position:'right'}};
+const panel=view.render({...args,model}).rows;
+// The route box's top line as the panel paints it with its styles.
+const top=view.render({...args,model:{...model,styles:{g_dead:{foreground:217,bold:true}}}}).rows.flat()
+  .find(p=>/^route/.test(p.role||'')&&p.text.startsWith('╭'))||{};
+console.log(JSON.stringify({panel:text(panel),top:{role:top.role,foreground:top.foreground??null},
+  pages:model.routes.map(r=>Array.isArray(r.bands)?text(view.routePageFirst({model,id:r.id,columns:69}).rows):[])}));
 """
+
+
+def draw(model):
+    result = subprocess.run(["node", "-e", SCRIPT, str(ROOT / "utilities/session-shell/panel-view.cjs")],
+                            input=json.dumps(model), text=True, capture_output=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
 class PanelViewTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        result = subprocess.run(["node", "-e", SCRIPT, str(ROOT / "utilities/session-shell/panel-view.cjs")],
-                                input=json.dumps(panel_model()), text=True, capture_output=True, timeout=120)
-        assert result.returncode == 0, result.stderr
-        cls.drawn = json.loads(result.stdout)
+        cls.drawn = draw(panel_model())
+        cls.paired = draw(panel_model(PAIRED, PAIR))
 
     def test_the_panel_rows_write_the_count_and_the_failed_route_keeps_its_result_word(self):
         panel = "\n".join(self.drawn["panel"])
@@ -164,6 +221,28 @@ class PanelViewTest(unittest.TestCase):
             line = next((row for row in page if " stage " in row), None)
             self.assertIsNotNone(line, "\n".join(page))
             self.assertIn(COUNT[item["id"]], line, "\n".join(page))
+
+    def test_a_route_with_a_parallel_pair_writes_the_same_count_on_the_panel(self):
+        panel = "\n".join(self.paired["panel"])
+        for item, page in zip(PAIRED, self.paired["pages"]):
+            with self.subTest(route=item["id"]):
+                self.assertIn(COUNT[item["id"]] + ": " + item["stages"][stage_at(item["stages"])]["name"], panel)
+                line = next((row for row in page if " stage " in row), "")
+                self.assertIn(COUNT[item["id"]], line, "\n".join(page))
+
+    def test_a_finished_failed_result_row_leaves_the_route_box_line_its_own(self):
+        # A running route and a route that ended FAIL a minute ago (its result row): only a failed current route turns the
+        # box line to the failure color (spec rule 25), so the running route's box does not read failed.
+        self.assertIn("FAIL · synthetic rt-failed", "\n".join(self.drawn["panel"]))
+        self.assertEqual(self.drawn["top"]["role"], "route", self.drawn["top"])
+        self.assertNotEqual(self.drawn["top"]["foreground"], 217)
+
+    def test_a_running_route_with_a_result_has_no_result_word(self):
+        drawn = draw({"route_count": 1, "routes": [{"id": "w", "title": "still going", "kind": "working", "state": "done",
+                                                     "outcome": "PASS", "outcome_key": "lvl_g", "paint": {"glyph": part("·")}}]})
+        panel = "\n".join(drawn["panel"])
+        self.assertIn("still going", panel)
+        self.assertNotIn("PASS ·", panel)
 
 
 if __name__ == "__main__":

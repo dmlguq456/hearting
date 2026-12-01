@@ -632,7 +632,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // sent for it (`●`); every other state keeps the backend's glyph.
   const routeGlyph=(r,h)=>{const g0=r.paint?.glyph||text('·'),g=r.kind==='blocked'?{...g0,text:'◑'}:g0;if(live(r))return h&&Number.isInteger(h.foreground)?harnessSpin({...g,...spinGlyph},h):zonePaint(r,{...g,...spinGlyph,role:'state:working'});return zonePaint(r,{...g,role:'state:'+(r.kind==='done'&&r.outcome_key==='g_dead'?'dead':r.kind||'idle')});};
   // A finished route's row leads its title with the result word (`FAIL · title`), so a cut title keeps it.
-  const titleOf=(r,fallback='·')=>[...((r.kind==='done'||r.state==='done')&&r.outcome?[text(r.outcome,r.outcome_key||'lvl_g'),text(' · ','dim')]:[]),...line(r.title||fallback,'loc_repo')];
+  const titleOf=(r,fallback='·')=>[...((r.kind==='done'||r.kind==='dead')&&r.state==='done'&&r.outcome?[text(r.outcome,r.outcome_key||'lvl_g'),text(' · ','dim')]:[]),...line(r.title||fallback,'loc_repo')];
   const join=(groups,sep=' · ')=>groups.filter(g=>g&&g.length).flatMap((g,i)=>i?[text(sep),...g]:g);
   const asking=!!model.answerable;
   if(settings){
@@ -1356,7 +1356,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // Spec rule 22: each line keeps its own role, so a shade colors it without a dim on top.
     // Spec rule 25: a route's state stays inside the route box. A failed current route
     // turns the box line to the failure color; a running one pulses `route N` (below).
-    const failedRoute=!stale&&shown.some(r=>r.kind==='dead');
+    const failedRoute=!stale&&shown.some(r=>r.kind==='dead'&&r.state!=='done');
     const tone={route:failedRoute?{key:'g_dead',role:'route-dead'}:{key:'plain',role:'route'},messages:'dim'};
     const L=(v,k)=>typeof k==='object'?{...text(v,k.key),role:k.role,...(k.blink?{blink:true}:{})}:text(v,k);
     const box=4;
@@ -3094,7 +3094,7 @@ function routePageFirst({model={},id,columns=72,cellWidth,configuration,backgrou
     const stageOf=band=>{const at=band.stage;return at&&typeof at==='object'&&typeof at.n==='string'&&[at.at,at.done,at.of].every(Number.isInteger)
       &&at.at>=0&&at.at<at.of&&at.of>0&&at.done>=0&&at.done<=at.of?at:null;};
     const currentLeg=(x0,yy,room,at)=>{
-      const st=['done','active','failed'].includes(at.st)?at.st:'todo',hue='stg'+(at.at%5)+'_on',limit=x0+Math.max(0,room);
+      const st=['done','active','failed'].includes(at.st)?at.st:'todo',hue='stg'+((Number.isInteger(at.box)?at.box:at.at)%5)+'_on',limit=x0+Math.max(0,room);
       let xx=put(x0,yy,clip(at.n,Math.max(0,room)),st==='failed'?'lvl_r':ink(hue),limit);
       if(st!=='active')xx=put(xx+1,yy,MARK[st][0],MARK[st][1],limit);
       xx=put(xx+2,yy,(at.at+1)+'/'+at.of,'loc_repo',limit)+1;  // the route's count (`session_line.stage_at`), as every route display writes it

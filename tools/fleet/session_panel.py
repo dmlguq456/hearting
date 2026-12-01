@@ -1027,7 +1027,7 @@ def route_bands(items):
         if (isinstance(stage, dict) and isinstance(stage.get("n"), str) and all(count(stage.get(key)) for key in ("at", "done", "of"))
                 and 0 < stage["of"] and stage["done"] <= stage["of"] and stage["at"] < stage["of"]):
             band["stage"] = {"n": text(stage["n"], 64), "st": text(stage.get("st"), 16), "at": stage["at"], "done": stage["done"],
-                             "of": stage["of"]}
+                             "of": stage["of"], **({"box": stage["box"]} if count(stage.get("box")) else {})}
         bands.append(band)
     return bands
 

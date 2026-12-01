@@ -1074,19 +1074,21 @@ def _loop_lanes(grid, pos, w, bottoms, row, stages, loops):
 
 
 def current_leg_values(stages):
-    """``(index, stage, done, total)``: the stage of a leg that matters now (``session_line.stage_at``, the count every
-    route display writes as ``index + 1/total``) and how many of its stages are done (the progress rule's fill), as the
-    leg band's stage line reads them (the producer hands the panel these very values, `live._panel_bands`)."""
+    """``(index, stage, done, total, box)`` over a leg's stages with each parallel pair spread out: the stage that matters
+    now (``session_line.stage_at``, the count every route display writes as ``index + 1/total``), how many are done (the
+    progress rule's fill) and the place of its box in ``stages`` (its hue), as the leg band's stage line reads them (the
+    producer hands the panel these very values, `live._panel_bands`)."""
     from ..session_line import stage_at
-    cur = stage_at(stages)
-    return cur, stages[cur], sum(1 for item in stages if item.get("st") == "done"), len(stages)
+    flat = [(box, member) for box, item in enumerate(stages) for member in (item.get("group") or (item,))]
+    cur = stage_at([member for _box, member in flat])
+    return cur, flat[cur][1], sum(1 for _box, member in flat if member.get("st") == "done"), len(flat), flat[cur][0]
 
 
 def _current_leg(grid, x, y, stages, room):
     """The stage that matters now, in its stage hue, then n/m and a thin progress rule."""
     x0 = x
-    cur, stage, done, total = current_leg_values(stages)
-    hue = _STAGE_HUE[cur % 5]
+    cur, stage, done, total, box = current_leg_values(stages)
+    hue = _STAGE_HUE[box % 5]
     name_style = ("r", 1, 0) if stage.get("st") == "failed" else (hue, 1, 0)
     if stage.get("st") == "active" and not getattr(grid, "beat", 1):
         name_style = (hue, 0, 1)

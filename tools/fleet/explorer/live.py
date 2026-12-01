@@ -1587,8 +1587,9 @@ def _node_groups(view_nodes, route, rid, legs, now, done, leg_status, borrowed_i
     if not view_nodes:
         return []
     detail = _parallel_stage_details(view_nodes, now)
-    from ..session_line import stage_at
-    count = f"{stage_at(detail) + 1}/{len(detail)}" if detail else None    # the stage line's count (12-01)
+    from .pages import current_leg_values
+    at, _stage, _done, total, _box = current_leg_values(detail) if detail else (None,) * 5
+    count = f"{at + 1}/{total}" if detail else None    # the stage line's count (12-01), a parallel pair spread out (12-02)
     short, mode = route.get("capability"), route.get("mode")
     unit_route = short == "unit"         # no owner and no mode: its leg band names neither
     mode = None if unit_route else mode
@@ -4171,11 +4172,12 @@ def _panel_bands(groups):
                 "title": pieces(group.get("title"), 10)}
         detail = group.get("detail") if isinstance(group.get("detail"), (list, tuple)) else ()
         if detail and all(isinstance(item, Mapping) for item in detail):
-            at, stage, done, total = current_leg_values(detail)
-            # (Fleet's own words for it, `str(n or name)` (`None` for a parallel pair, as Fleet writes it); a value of another shape is none)
+            at, stage, done, total, box = current_leg_values(detail)
+            # (Fleet's own words for it, `str(n or name)`; a value of another shape is none. `box`: its box's place, the hue)
             name = stage.get("n") or stage.get("name")
             band["stage"] = {"n": (str(name) if name is None or isinstance(name, (str, int, float)) else "")[:64],
-                             "st": stage.get("st") if isinstance(stage.get("st"), str) else "", "at": at, "done": done, "of": total}
+                             "st": stage.get("st") if isinstance(stage.get("st"), str) else "", "at": at, "done": done, "of": total,
+                             "box": box}
         bands.append(band)
     return bands
 
