@@ -1102,6 +1102,17 @@ def stage_glyph(state):
             "done": "✓", "completed": "✓", "failed": "✕", "dead": "✕"}.get(str(state or ""), "")
 
 
+def stage_at(stages, key="st"):
+    """The one stage count every route display writes (12-01): the panel's ``execute ✕ 2/5``, Fleet's ROUTES row and its
+    popup table, the route page's stage box and the PEERS card. The stage that matters now is the first running or failed
+    one, else the first not done, else the last; ``index + 1`` of ``len(stages)`` is the count. None for no stages."""
+    marks = [stage_glyph(stage.get(key)) for stage in stages]
+    if not marks:
+        return None
+    return next((i for i, mark in enumerate(marks) if mark in ("●", "✕")),
+                next((i for i, mark in enumerate(marks) if mark != "✓"), len(marks) - 1))
+
+
 # -- messages: what this session and other sessions sent each other -----------------------
 
 _MESSAGE_FRAME = re.compile(r"^(?:\s*\[[^\]\n]{0,160}\]\s*|\s*#{1,6}\s+|\s+)")

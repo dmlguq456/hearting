@@ -1074,20 +1074,21 @@ def _loop_lanes(grid, pos, w, bottoms, row, stages, loops):
 
 
 def current_leg_values(stages):
-    """``(index, stage, done, total)``: the stage of a leg that matters now (an active or failed one, else the first not
-    done, else the last) and how many of its stages are done, as the leg band's stage line counts them (the producer hands
-    the panel these very values, `live._panel_bands`)."""
-    cur = next((i for i, item in enumerate(stages) if item.get("st") in ("active", "failed")), None)
-    if cur is None:
-        cur = next((i for i, item in enumerate(stages) if item.get("st") != "done"), len(stages) - 1)
-    return cur, stages[cur], sum(1 for item in stages if item.get("st") == "done"), len(stages)
+    """``(index, stage, done, total, box)`` over a leg's stages with each parallel pair spread out: the stage that matters
+    now (``session_line.stage_at``, the count every route display writes as ``index + 1/total``), how many are done (the
+    progress rule's fill) and the place of its box in ``stages`` (its hue), as the leg band's stage line reads them (the
+    producer hands the panel these very values, `live._panel_bands`)."""
+    from ..session_line import stage_at
+    flat = [(box, member) for box, item in enumerate(stages) for member in (item.get("group") or (item,))]
+    cur = stage_at([member for _box, member in flat])
+    return cur, flat[cur][1], sum(1 for _box, member in flat if member.get("st") == "done"), len(flat), flat[cur][0]
 
 
 def _current_leg(grid, x, y, stages, room):
     """The stage that matters now, in its stage hue, then n/m and a thin progress rule."""
     x0 = x
-    cur, stage, done, total = current_leg_values(stages)
-    hue = _STAGE_HUE[cur % 5]
+    cur, stage, done, total, box = current_leg_values(stages)
+    hue = _STAGE_HUE[box % 5]
     name_style = ("r", 1, 0) if stage.get("st") == "failed" else (hue, 1, 0)
     if stage.get("st") == "active" and not getattr(grid, "beat", 1):
         name_style = (hue, 0, 1)
@@ -1098,7 +1099,7 @@ def _current_leg(grid, x, y, stages, room):
         mark, key = _STATE_MARK.get(stage.get("st"), ("·", "dim"))
         x = grid.put(x + 1, y, mark, key, limit=limit)
     x += 2
-    x = grid.put(x, y, "%d/%d" % (done, total), "soft", limit=limit) + 1
+    x = grid.put(x, y, "%d/%d" % (cur + 1, total), "soft", limit=limit) + 1
     cells = max(0, min(12, limit - x))
     fill = round(cells * done / total)
     for i in range(cells):

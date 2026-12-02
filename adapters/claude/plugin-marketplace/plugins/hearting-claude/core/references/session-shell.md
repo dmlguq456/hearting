@@ -445,10 +445,11 @@ layout keeps the metadata row (or rows) first and one content row
 
 Two groups (11-20, the person: "REPO에 엮어서 구분을 하나 더 두는게 맞을듯" / "REPO ---- SESSION ----"; 11-26, panel B, the person: "차라리 REPO에 구분줄 없애고,
 Session 글자 없애고 그냥 구분선을 하나 두고 차라리 아래에 구분줄 하나 두는게 나을듯" and picked "B — 백로그는 상태 첫 열, 메시지는 본문과 시각을 한 줄에"), beside the
-native area. REPO is the repository's: the REPO row (above: `REPO   hearting (main ↑2 ↓5)  wt 12`, no rule; no button while the two heads below
-stand, the two buttons where they do not), then PEERS, then the **STATUS part** and the **BACKLOG part** (11-21, the person: "버튼을 REPO의 아래에 각각을
+native area. REPO is the repository's: the REPO row (above: `REPO   hearting (main ↑2 ↓5)  wt 12`, no rule; no button: since the tabs (12-01)
+the two buttons stand on the bottom layout's first row alone, wherever this section names them), then PEERS, then the **STATUS part** and the **BACKLOG part** (11-21, the person: "버튼을 REPO의 아래에 각각을
 두고 +? 숫자 띄우고 백로그랑 현황을 나열하자"; 11-26, the person: "STATUS는 그냥 버튼만 만들고 목록은 없애는게 좋겠어. 백로그는 사용자가 말한 우선순위로 최대 3개 정도만
-띄우고"), each a section head one cell in, no rule, the word in the title role, `›` at the row's right end, a press opening that popup:
+띄우고"), each a section head one cell in, no rule, the word in the title role, `›` at the row's right end, a press opening that popup
+(12-01: since the tabs the two parts stand in the records tab, as sections under QUESTIONS, and no longer under REPO: Tabs, below):
 - **STATUS** is its head alone at every size: ` STATUS 5                  ›`, the number the whole count the board shows (what is in progress,
   `session_status.panel_items`'s `total`; none for zero). No item row and no press on an item.
 - **BACKLOG** shows `+N` for all distinct named topics with open work. A readable document with no such topic shows `+0`. A partial read appends `+` to the observed count. With no topic count available the panel omits the number. The expanded head and both folded buttons use this same value.
@@ -497,6 +498,27 @@ BACKLOG head's word is. What is shown, the order of the sections, what a press o
 indent: a value cut with `…` is cut by the rule it was cut by, in the cells the indent leaves. RESOURCES and USAGE keep their own heads, place and
 shape at the panel's bottom (they read under SESSION; they belong to neither group). The bottom layout has no group heads: its first row carries
 the repository and the session together (and the two buttons), then GIT, PEERS, then the title and NOW row and the route box.
+
+**Tabs (12-01, the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures).** Beside the
+native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; one empty row then parts it from
+QUESTIONS): `작업 │ 요청 N │ 기록`, the shown tab bright and bold, the others dim; `N` counts the received requests still open or partial (the
+ones this session has to answer; none: no number).
+- **작업 (work)**, a new window's tab: the route box, its `direct` and `dispatch` zones whole and its `request` zone folded to the one request
+  that comes first (the order below) and `+N` on its rule (or the lower border), so the zone is three rows at most. A press on `+N` shows the
+  requests tab; a press on the request row still opens the MESSAGES popup.
+- **요청 (requests)**: one box of every request, `17 REQUESTS ›` on its top line as QUESTIONS' (no zone rule), in the zone's order (the ones to
+  answer first), each in its `requestForms` form (two rows or one, as the height gives); short of rows it scrolls in place under the wheel, as the
+  route box does. MESSAGES under it.
+- **기록 (records)**: STATUS, BACKLOG and MEM under QUESTIONS, one after another, each as a section (the name at the row's start, `›` at its end):
+  STATUS its head alone, BACKLOG its head and the ranked items (three at most), MEM its records. The head under REPO lists neither part in any
+  tab: they live here.
+
+The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
+gives way as though the middle took eight rows, whatever the tab shows (the middle's own steps then fit what it shows in what is left), so
+switching tabs moves no row of the frame and a 30-row window still leaves the middle eight rows at least. A tab is one projection of what the
+model passes on before the rows are laid out (one height ladder for every tab). The window holds its tab (`work` in a new one, never saved, not
+carried to a successor host); only a press on a tab's name or on `+N` changes it; a new question, a failure or a new request does not. The
+bottom layout and the folded strip have no tabs and are as they were.
 
 Under the head the panel is a few rows per section (11-15, popup design E), each
 a press away from its popup, where the section's own table reads whole: in order
@@ -685,10 +707,11 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   cells the age goes first, then the effort, then the model; then the title is cut with `…`
   (past that the harness goes, then the title); the other session and the status stay. Under
   the native area and in the MESSAGES popup's head a request takes that one-row form (one
-  drawing, `requestForms`). MESSAGES lists all requests delivered to the panel. The `request` zone shows three at most, in the
+  drawing, `requestForms`). MESSAGES lists all requests delivered to the panel. The `request` zone shows three at most (beside the
+  native area, in the work tab, one; the requests tab shows them all: Tabs, above), in the
   same order when scrolled. Received open or partial requests come first, then sent requests answered, refused or withdrawn in
   the last 15 minutes, then the rest in the backend's order. The rest count as `+N` on the zone rule or the ROUTE lower border
-  when the rule cannot show it. Press the count to open MESSAGES. A closed request stays 15 minutes after
+  when the rule cannot show it. Press the count to open MESSAGES (beside the native area, the requests tab). A closed request stays 15 minutes after
   it closed, sent or received (11-16, the person: "패널에 요청 받은 기록이 안뜨네?": the receiving
   window shows it answered, `✓`, dim); a sent one also until its last answer or cancel notice
   has been seen (at most 7 days), and then only `show` lists it; a request whose message is

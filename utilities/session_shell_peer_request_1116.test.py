@@ -47,13 +47,14 @@ const done=q('rq-cccccc','✓','[e1]','finished thing','final answer','request-d
 const base=(o={})=>({styles,colors:o.colors??256,no_color:o.no_color===true,tag:'[e9]',repo_side:[t('hearting','loc_repo')],selected:[t('Opus 5.5','hb_claude')],
   session_title:'panel',now:'x',route_count:o.routes===undefined?2:o.routes.length,route_total:o.routes===undefined?2:o.routes.length,routes:o.routes??routes,
   requests:o.requests??[sent,got],messages:o.messages??[{way:'←',who:'[e7]',harness:'claude',when:'09:31',kind:'steer',text:'MSG_KEPT'}],...(o.model||{})});
-const draw=(o={})=>view.render({width:o.width??40,height:o.height??50,side:o.side??true,model:base(o),state:'working',frame:1000,since:990,cellWidth:cells,
+const draw=(o={})=>view.render({width:o.width??40,height:o.height??50,side:o.side??true,tab:o.tab,model:base(o),state:'working',frame:1000,since:990,cellWidth:cells,
   configuration:{side_width:o.width??40,theme:o.theme||'terminal'},background:''});
 const lines=v=>v.rows.map(str);
 const boxOf=v=>{const rows=lines(v),a=rows.findIndex(s=>/^│ ╭─ (?:\d+ (ROUTE|PEER REQUEST|REQUEST)|ROUTE|route|peer request|request)/.test(s));if(a<0)return null;
   const b=rows.findIndex((s,i)=>i>a&&/^│ ╰/.test(s));return {a,b,rows};};
 // 11-17 (route zones): a zone's named rule inside the box (`│ │ ─ dispatch ──── │ │`); `zone` is its name or any.
-const zoneRule=(s,zone='(?:direct|dispatch|request)')=>new RegExp('^│ │ ─ '+zone+' ─+ │ │$').test(s);
+// (12-01: the work tab's request zone keeps one request, `+N` for the rest on its rule.)
+const zoneRule=(s,zone='(?:direct|dispatch|request)')=>new RegExp('^│ │ ─ '+zone+' ─+(?: \\+\\d+ ─)? │ │$').test(s);
 """
 
 
@@ -85,11 +86,20 @@ assert(/^│ ╭─ ROUTE ─+ ›─╮ │$/.test(lines(requestsOnly)[boxOf(re
 const zoned=draw({routes:[{...routes[1],id:'rt-d',zone:'direct'},...routes]}),zr=lines(zoned);
 const order=['direct','dispatch','request'].map(z=>zr.findIndex(s=>zoneRule(s,z)));
 assert(order.every(i=>i>0)&&order[0]<order[1]&&order[1]<order[2],zr.join('\n'));
-// No rule has a press; the rule is the box's own line in the zone's own name: the dashes dim on the `messages` role, the name `zone`.
+// No rule has a press but the request rule's `+N` (12-01: the work tab keeps one request, the first in the list, and `+1` shows the requests
+// tab); the rule is the box's own line in the zone's own name: the dashes dim on the `messages` role, the name `zone`.
 const v=draw(),row=v.rows[at],ln=row.find(p=>p.text.includes('─')&&!p.text.includes('request'));
 assert.deepEqual([ln.dim,ln.role],[true,'messages']);
 assert(row.some(p=>p.text==='request'&&p.role==='zone'),JSON.stringify(row));
-assert.equal(v.hits.filter(h=>h.row===at||h.row===d).length,0);
+assert.equal(v.hits.filter(h=>h.row===d).length,0);
+assert.deepEqual(v.hits.filter(h=>h.row===at).map(h=>h.action),['tab:requests']);
+assert(/ \+1 ─ │ │$/.test(rows[at])&&/^│ │ → \[6c\]/.test(rows[at+1])&&!rows.some(s=>s.includes('[a3]')),rows.join('\n'));
+assert.equal(draw({requests:[got]}).hits.filter(h=>h.row===at).length,0);
+// The requests tab: no routes, no zone rule, one box titled `2 REQUESTS` with both requests.
+const all=draw({tab:'requests'}),ar=lines(all),ab=boxOf(all);
+assert(ab&&/^│ ╭─ 2 REQUESTS ─+ ›─╮ │$/.test(ar[ab.a]),ar.join('\n'));
+assert(!ar.some(s=>zoneRule(s))&&!ar.some(s=>s.includes('route 1')),ar.join('\n'));
+assert(/\[6c\]/.test(ar[ab.a+1])&&ar.slice(ab.a,ab.b).some(s=>s.includes('[a3]')),ar.join('\n'));
 """)
 
     def test_short_of_rows_content_gives_way_first_and_a_zone_rule_stays_while_a_row_of_its_zone_shows(self):
@@ -99,9 +109,9 @@ assert.equal(v.hits.filter(h=>h.row===at||h.row===d).length,0);
 // is scrolled to fewer rows: never a rule over nothing, never a row of a zone without its rule.
 const zones=v=>{const b=boxOf(v);if(!b)return null;const out=[];
   // (The last step before the box itself would go: one route stands without any rule, a route without its name rather than no route.)
-  if(!b.rows.slice(b.a+1,b.b).some(s=>/^│ │ ─ (direct|dispatch|request) ─+ │ │$/.test(s)))return [];
+  if(!b.rows.slice(b.a+1,b.b).some(s=>/^│ │ ─ (direct|dispatch|request) ─+(?: \+\d+ ─)? │ │$/.test(s)))return [];
   for(const s of b.rows.slice(b.a+1,b.b)){
-    const m=/^│ │ ─ (direct|dispatch|request) ─+ │ │$/.exec(s);
+    const m=/^│ │ ─ (direct|dispatch|request) ─+(?: \+\d+ ─)? │ │$/.exec(s);
     if(m){out.push({zone:m[1],rows:[]});continue;}
     assert(out.length,'a row stands above every zone rule '+s+'\n'+b.rows.join('\n'));
     out[out.length-1].rows.push(s);
@@ -132,7 +142,8 @@ for(const width of [30,40,50,60]){
     # 2 --------------------------------------------------------------------------------------------------------
     def test_a_request_head_reads_as_a_route_doer_in_the_route_colors(self):
         _node(self, r"""
-const v=draw({width:60}),rows=lines(v);
+// 12-01: both requests stand in the requests tab (the work tab keeps one); the route row of the same form is the work tab's.
+const v=draw({width:60,tab:'requests'}),rows=lines(v);
 const head=rows.find(s=>/^│ │ → \[6c\] claude Opus 5\.5 xhigh +12m │ │$/.test(s));
 assert(head,rows.join('\n'));
 assert(rows.some(s=>/^│ │ ← \[a3\] codex GPT 5\.5 high +3m │ │$/.test(s)),rows.join('\n'));
@@ -141,13 +152,13 @@ const at=rows.indexOf(head),part=text=>v.rows[at].find(p=>p.text===text);
 assert.equal(part('claude').foreground,styles.hb_claude.foreground);
 assert.equal(part('Opus 5.5').foreground,styles.m_opus.foreground);
 assert.equal(part('xhigh').foreground,styles.eff_x.foreground);
-const route=v.rows.find(r=>/[⠀-⣿] owner claude Opus 5\.5 xhigh/.test(str(r)));
+const route=draw({width:60}).rows.find(r=>/[⠀-⣿] owner claude Opus 5\.5 xhigh/.test(str(r)));
 assert(route,'a route row of the same form');
 for(const w of ['claude','Opus 5.5','xhigh'])assert.equal(route.find(p=>p.text===w).foreground,part(w).foreground,w);
 // The title and the status follow on one row (11-30: the status takes no row of its own), the status dim; a closed one's mark is the success color.
 assert(/^│ │   review the popup keys · partial answer +│ │$/.test(rows[at+1]),rows.slice(at,at+3).join('\n'));
 // (11-27: and its direction after it, `✓ → [e1]`.)
-const closed=draw({width:60,requests:[done]}),rows2=lines(closed),c=rows2.findIndex(s=>s.includes('✓ → [e1] claude'));
+const closed=draw({width:60,tab:'requests',requests:[done]}),rows2=lines(closed),c=rows2.findIndex(s=>s.includes('✓ → [e1] claude'));
 assert(c>0,rows2.join('\n'));assert.equal(closed.rows[c].find(p=>p.text==='✓').foreground,styles.lvl_g.foreground);
 // (11-30, the person: "끝난 요청은 ✓만 남긴다": no `final answer` word on a finished request's rows; the `✓` says it.)
 assert(!rows2.some(s=>s.includes('final answer')),rows2.join('\n'));
@@ -215,7 +226,8 @@ for(const width of [30,31,33,36,40,45,50,55,60])for(let height=20;height<=60;hei
   for(let i=b.a+1;i<b.b;i++){
    assert(/^│ │ .* │ │$/.test(rows[i]),'a row outside the box line '+i+'\n'+label);
    const acts=v.hits.filter(h=>h.row===i);
-   if(zoneRule(rows[i])){assert.equal(acts.length,0,'the rule has no press '+label);continue;}
+   // (12-01: the request zone's rule has no press, but for its `+N`, which shows the requests tab.)
+   if(zoneRule(rows[i])){assert.deepEqual(acts.map(a=>a.action),/ \+\d+ ─ │ │$/.test(rows[i])?['tab:requests']:[],'the rule has no press but its count '+label);continue;}
    assert.equal(acts.length,1,'one press per row '+i+'\n'+label);
    assert(acts[0].left>=2&&acts[0].right<=width-3,JSON.stringify(acts[0])+label);
    if(/^│ │ [→←✓✕] \[/.test(rows[i]))assert.equal(acts[0].action,'popup:MESSAGES',rows[i]);

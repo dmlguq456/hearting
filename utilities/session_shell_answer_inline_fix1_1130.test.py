@@ -55,7 +55,7 @@ function fixture({width=44,height=50,side=true,lang='en',extra=false}={}){
   const panelModel={...base,labels,wait:'◑ waiting 4',...(extra?{wait_guide:'1 wait in another window'}:{})};
   const ctx={Buffer,block,panelModel,panelView:view,cellWidth:cells,SECTIONS:['QUESTIONS'],panelSections:null,
     settings:undefined,table:null,epoch:0,empty:false,actionLines:[],currentDelivery:null,expanded:true,relay:false,
-    fleetView:null,paste:false,keyTail:'',stale:null,displayValues:{},sid:'s',harness:'claude',routeScroll:0,
+    fleetView:null,paste:false,keyTail:'',stale:null,displayValues:{},sid:'s',harness:'claude',routeScroll:0,panelTab:'work',
     displayConfiguration:{rule_motion:'off'},terminalBackground:'',resourcesOpen:false,
     shownState:()=>'idle',motionSince:()=>0,spinFrame:()=>0,geometry:()=>({side}),
     panelColumns:()=>width,maxHeight:()=>height,process:{cwd:()=>dir},
@@ -85,7 +85,7 @@ const usage=[{harness:'claude',parts:[span('5h '),span('20%')]},
 const lower={wait:'◑ to answer 1',wait_guide:'1 wait in another window',
   messages:[{way:'←',who:'[d2]',body:'A fixture message'}],
   memory_items:[{tier:'durable',kind:'decision',age:'2m',text:'A fixture note'}],usage};
-const draw=({height=50,width=36,scroll=0,rs=routes,requests,extra={}})=>view.render({width,height,side:true,
+const draw=({height=50,width=36,scroll=0,rs=routes,requests,extra={},tab})=>view.render({width,height,side:true,tab,
   model:{...base,routes:rs,route_count:rs.length,route_total:rs.length,requests,...extra},
   routeScroll:scroll,state:'idle',harness:'claude',configuration:{rule_motion:'off'},cellWidth:cells});
 const keys=v=>lines(v).flatMap(line=>line.match(/\[k\d+\]/g)||[]);
@@ -175,32 +175,39 @@ assert.deepEqual(failures,[]);
 for(const state of ['open','partial']){
   const requests=[request(0,'in','preparing'),request(1,'in','open'),request(2,'in',state),request(3,'in','open')];
   const v=draw({requests,rs:[]});
-  assert.deepEqual(keys(v),['[k1]','[k2]','[k3]'],dump(v));
-  assert.match(dump(v),/─ request ─+ \+1 ─/);
+  // 12-01: the work tab's request zone keeps one request; the preparing one gives its slot to the first answerable.
+  assert.deepEqual(keys(v),['[k1]'],dump(v));
+  assert.match(dump(v),/─ request ─+ \+3 ─/);
+  const all=draw({requests,rs:[],tab:'requests'});
+  assert.deepEqual(keys(all),['[k1]','[k2]','[k3]','[k0]'],dump(all));
 }
 """)
 
     def test_news_stays_first_in_the_scrolling_request_window(self):
         self.node(ROUTES + r"""
-const requests=[1,2,3].map(n=>request(n,'out','open')).concat(request(4,'out','final',true));
+const requests=[1,2,3,4,5,6].map(n=>request(n,'out','open')).concat(request(7,'out','final',true));
 const extra={...lower,git_side:[span('main'),span(' ✓')],context_side:[span('━━━━──── 41%')],
   peers:{groups:[{steward:{tag:'e9',key:'hb_claude',me:true},members:[{tag:'d4',key:'hb_codex'}]}]},
   usage:[...usage,{harness:'opencode',parts:[span('5h '),span('30%')]}]};
 const failures=[];
+// 12-01: the work tab's one kept request is the news; the requests tab scrolls them all in place, the news first.
+assert.deepEqual(keys(draw({height:28,requests,extra})),['[k7]']);
 for(const height of [28,25]){
-  const start=draw({height,requests,extra});
+  const start=draw({height,requests,extra,tab:'requests',rs:[]});
   try{
-    assert.equal(start.routeArea.max>0,height===25,dump(start));
+    assert.equal(start.routeArea.max>0,true,dump(start));
     const encountered=new Set(),tail=[];
     for(let scroll=0;scroll<=start.routeArea.max;scroll++){
-      const v=draw({height,requests,scroll,extra});
+      const v=draw({height,requests,scroll,extra,tab:'requests',rs:[]});
       assert.deepEqual([v.routeArea.top,v.routeArea.step],[start.routeArea.top,start.routeArea.step],dump(v));
       assert(lines(v).length===height&&lines(v).every(l=>cells(l)===36),dump(v));
       keys(v).forEach(k=>encountered.add(k));
       if(scroll===start.routeArea.max)tail.push(...keys(v));
     }
-    assert.deepEqual([...encountered],['[k4]','[k1]','[k2]'],`height ${height}\n${dump(start)}`);
-    assert.deepEqual(tail,['[k4]','[k1]','[k2]'].slice(-tail.length),`height ${height}`);
+    const order=['[k7]','[k1]','[k2]','[k3]','[k4]','[k5]','[k6]'];
+    assert.deepEqual([...encountered],order,`height ${height}\n${dump(start)}`);
+    assert.deepEqual(keys(start)[0],'[k7]',`height ${height}`);
+    assert.deepEqual(tail,order.slice(-tail.length),`height ${height}`);
   }catch(error){failures.push(error.message);}
 }
 const rs=[route('dispatch-idle','dispatch','idle'),route('direct-working','direct'),route('dispatch-working')];
@@ -219,21 +226,28 @@ assert.deepEqual(failures,[]);
         self.node(ROUTES + r"""
 const requests=Array.from({length:12},(_,i)=>request(i+1,'out','open'));
 for(const rs of [routes,[]]){
+  // 12-01: the work tab keeps one request; the count `+11` stays on the zone rule (or the lower border) and presses to the requests tab.
   const start=draw({height:14,requests,extra:lower,rs});
-  assert(start.routeArea&&start.routeArea.max>0,dump(start));
+  assert(start.routeArea,dump(start));
+  assert.equal(start.routeArea.max>0,rs.length>0,dump(start));
   const end=draw({height:14,requests,extra:lower,rs,scroll:start.routeArea.max});
-  assert(keys(end).length>0,dump(end));
-  assert.equal(keys(start).length>0,rs.length===0,dump(start));
-  for(const v of [start,end]){
-    const rows=lines(v),count=rows.findIndex(l=>l.includes('+9')),top=v.routeArea.top,bottom=v.routeArea.bottom;
-    assert.equal(rows.some(l=>/─ request ─/.test(l)),false,dump(v));
-    assert(count>top&&count<=bottom,dump(v));
-    const startOfCount=cells(rows[count].split('+9')[0]);
+  for(const v of rs.length?[start,end]:[start]){
+    const rows=lines(v),count=rows.findIndex(l=>l.includes('+11')),top=v.routeArea.top,bottom=v.routeArea.bottom;
+    assert(count>top&&count<=bottom+1,dump(v));
+    const startOfCount=cells(rows[count].split('+11')[0]);
     const clicks=(y,x)=>v.hits.filter(h=>h.row===y&&h.left<=x&&h.right>=x).map(h=>h.action);
-    assert.deepEqual(clicks(count,startOfCount),['popup:MESSAGES'],dump(v));
+    assert.deepEqual(clicks(count,startOfCount),['tab:requests'],dump(v));
     assert.deepEqual(clicks(top,rows[top].indexOf('ROUTE')),['popup:ROUTE'],dump(v));
-    assert.match(rows[v===start?bottom:top],v===start?/↓\s*\d/:/↑\s*\d/,dump(v));
+    assert(!rows.some(l=>/MESSAGES|MEM /.test(l)),dump(v));
   }
+  if(rs.length){
+    assert.match(lines(start)[start.routeArea.bottom],/↓\s*\d/,dump(start));
+    assert(keys(end).length>0&&keys(start).length===0,dump(end));
+  }else assert.equal(keys(start).length,1,dump(start));
+  // The requests tab holds them all, scrolling in place at the same height.
+  const all=draw({height:14,requests,extra:lower,rs,tab:'requests'});
+  assert(all.routeArea&&all.routeArea.max>0&&lines(all).some(l=>l.includes('12 REQUESTS')),dump(all));
+  assert.match(lines(all)[all.routeArea.bottom],/↓\s*11 more/,dump(all));
 }
 const popup=view.messagesBody({model:{...base,requests},columns:72,cellWidth:cells}).map(r=>Array.isArray(r)?plain(r):r).join('\n');
 for(const q of requests)assert(popup.includes(q.who),q.id+'\n'+popup);

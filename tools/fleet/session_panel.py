@@ -371,7 +371,7 @@ def route_row(row, now=None, *, cells=None):
     """A route row's painted values (spec rules 5-7); an unreported value is left out."""
     import time
     from .session_line import (route_glyph, effort_label, gauge_parts, elapsed_text,
-                               stage_glyph, token_text, _number)
+                               stage_glyph, stage_at, token_text, _number)
     from .explorer.live import _short_capability
     now = time.time() if now is None else now
     # The producer's Fleet marker; an older cache row has only its state.
@@ -473,8 +473,8 @@ def route_row(row, now=None, *, cells=None):
             mark = stage_glyph(node.get("st"))
             flow.append(name + (" " + mark if mark else ""))
         shown["flow"] = " › ".join(flow)
-        current = next((i for i, node in enumerate(stages) if stage_glyph(node.get("st")) in {"●", "✕"}), None)
-        if current is not None:
+        current = stage_at(stages)
+        if stage_glyph(stages[current].get("st")) in {"●", "✕"}:
             shown["step"] = (sanitize_title(str(stages[current].get("name") or ""))[:32] + " "
                              + stage_glyph(stages[current].get("st")) + " " + str(current + 1) + "/" + str(len(stages)))
     return shown
@@ -1025,9 +1025,9 @@ def route_bands(items):
                 "title": pieces(item.get("title"), 10)}
         stage = item.get("stage")
         if (isinstance(stage, dict) and isinstance(stage.get("n"), str) and all(count(stage.get(key)) for key in ("at", "done", "of"))
-                and 0 < stage["of"] and stage["done"] <= stage["of"]):
+                and 0 < stage["of"] and stage["done"] <= stage["of"] and stage["at"] < stage["of"]):
             band["stage"] = {"n": text(stage["n"], 64), "st": text(stage.get("st"), 16), "at": stage["at"], "done": stage["done"],
-                             "of": stage["of"]}
+                             "of": stage["of"], **({"box": stage["box"]} if count(stage.get("box")) else {})}
         bands.append(band)
     return bands
 

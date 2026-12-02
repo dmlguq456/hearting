@@ -59,7 +59,7 @@ function model(o={}){
 }
 // Two waits in the question box, one row each.
 const brief=()=>({count:2,answerable:true,label:'QUESTIONS',waits:['시험용 질문?','시험용 둘째 질문?'].map((x,i)=>({word:'답 대기',answerable:true,open:'S4:t'+i+'@r',line:[t(x,'loc_repo')]}))});
-const draw=(o={})=>view.render({width:o.width??59,height:o.height??40,side:o.side??true,model:model(o),state:'working',harness:'claude',frame:1000,since:990,
+const draw=(o={})=>view.render({width:o.width??59,height:o.height??40,side:o.side??true,tab:o.tab,model:model(o),state:'working',harness:'claude',frame:1000,since:990,
   brief:o.question?brief:undefined,sent:()=>[],cellWidth:cells,configuration:{side_width:o.width??59,rule_motion:'off',theme:'terminal',position:'right'}});
 const lines=v=>v.rows.map(str);
 const inside=v=>lines(v).map(l=>l.slice(2,-2).trimEnd());
@@ -75,46 +75,47 @@ class PanelListsTest(unittest.TestCase):
         return result.stdout
 
     def test_the_picture_under_the_repo_group_and_the_count_of_what_is_not_shown(self):
-        # 11-26 (panel B; the person: "STATUS는 그냥 버튼만 만들고 목록은 없애는게 좋겠어. 백로그는 사용자가 말한 우선순위로 최대 3개 정도만 띄우고"):
-        # the repository is one row (its Git words in parentheses), STATUS its head alone with the board's whole count, BACKLOG its head
-        # (`+N` the items not shown) and the chosen items state first, then the SESSION rule without a word.
+        # 11-26 (panel B): STATUS its head alone with the board's whole count, BACKLOG its head (`+N` the items not shown) and the chosen items state first.
+        # 12-01 (the tabs): the parts stand in the records tab, right under QUESTIONS (top-anchored, the head at the row's start); the REPO group (one row, its Git words
+        # in parentheses) carries neither them nor a button.
         self.node(r"""
-const v=draw({status:status(),backlog:backlog(),routes:1,messages:3,mem:2,height:40}),ls=lines(v);
+const v=draw({status:status(),backlog:backlog(),routes:1,messages:3,mem:2,height:40,tab:'records'}),ls=lines(v);
+assert.equal(ls[1],'│  REPO   hearting (branch ✓)  wt 12                      │');
+assert.equal(ls[2],'│  PEERS  [e9] ⚑  ─ [d4]                                  │');
 const want=[
-'│  REPO   hearting (branch ✓)  wt 12                      │',
-'│  PEERS  [e9] ⚑  ─ [d4]                                  │',
-'│  STATUS 5                                             › │',
-'│  BACKLOG +14                                          › │',
+'│ STATUS 5                                              › │',
+'│ BACKLOG +14                                           › │',
 '│   · Ready   TASK 11-26    Panel    시험용 나중 일 하나  │',
 '│   · Discuss FIX  11-20    —        시험용 나중 일 둘    │',
-'│   · —       NOTE 25-12-01 —        시험용 나중 일 셋    │',
-'│ ─────────────────────────────────────────────────────── │'];
-assert.deepEqual(ls.slice(1,9),want,ls.join('\n'));
+'│   · —       NOTE 25-12-01 —        시험용 나중 일 셋    │'];
+assert.deepEqual(ls.slice(9,14),want,ls.join('\n'));
 assert(ls.every(l=>cells(l)===59));
 assert(!v.hits.some(h=>/^popup:STATUS:/.test(h.action)),'no STATUS item and no press on one');
 // The counts in the MESSAGES head's colour (`loc_repo`); the states the caution yellow, bold (Discuss, Waiting), Ready dim; the kinds the colour table's.
-{const st=v.rows[3].find(p=>p.text==='5'),bk=v.rows[4].find(p=>p.text===' +14');assert(st&&st.foreground===253&&bk&&bk.foreground===253,JSON.stringify([v.rows[3],v.rows[4]]));}
-{const ready=v.rows[5].find(p=>/^Ready/.test(p.text)),talk=v.rows[6].find(p=>/^Discuss/.test(p.text)),task=v.rows[5].find(p=>p.text==='TASK'),fix=v.rows[6].find(p=>p.text==='FIX ');
- assert(ready.dim===true&&talk.foreground===186&&talk.bold===true&&task.foreground===150&&fix.foreground===186,JSON.stringify([v.rows[5],v.rows[6]]));}
+{const st=v.rows[9].find(p=>p.text==='5'),bk=v.rows[10].find(p=>p.text===" +14");assert(st&&st.foreground===253&&bk&&bk.foreground===253,JSON.stringify([v.rows[9],v.rows[10]]));}
+{const ready=v.rows[11].find(p=>/^Ready/.test(p.text)),talk=v.rows[12].find(p=>/^Discuss/.test(p.text)),task=v.rows[11].find(p=>p.text==='TASK'),fix=v.rows[12].find(p=>p.text==='FIX ');
+ assert(ready.dim===true&&talk.foreground===186&&talk.bold===true&&task.foreground===150&&fix.foreground===186,JSON.stringify([v.rows[11],v.rows[12]]));}
 // No `+N` where every item shows (the total is the two), and STATUS's count is the whole one.
-{const a=inside(draw({status:status(3,3),backlog:backlog(2,2),height:40}));
- assert(a.some(l=>/^ STATUS 3 +›$/.test(l))&&a.some(l=>/^ BACKLOG \+2 +›$/.test(l))&&a.filter(l=>/^  · /.test(l)).length===2,a.join('\n'));}
+{const a=inside(draw({status:status(3,3),backlog:backlog(2,2),height:40,tab:'records'}));
+ assert(a.some(l=>/^STATUS 3 +›$/.test(l))&&a.some(l=>/^BACKLOG \+2 +›$/.test(l))&&a.filter(l=>/^  [!·] /.test(l)).length===2,a.join('\n'));}
 // A total that was not told: STATUS counts what came, BACKLOG has no item and no count.
-{const a=inside(draw({status:{word:'STATUS',has_doc:true,items:SI},backlog:{word:'BACKLOG',has_doc:true},height:40}));
- assert(a.some(l=>/^ STATUS 3 +›$/.test(l))&&a.some(l=>/^ BACKLOG +›$/.test(l))&&a.filter(l=>/^  [!·] /.test(l)).length===0,a.join('\n'));}
-// No item: the head alone (no empty row), then the SESSION rule. A total with no items shown says it.
-{const a=inside(draw({status:status(0,0),backlog:backlog(0,0),height:40}));
- const at=a.findIndex(l=>/^ STATUS/.test(l));assert(/^ STATUS +›$/.test(a[at])&&/^ BACKLOG \+0 +›$/.test(a[at+1])&&/^─+$/.test(a[at+2]),a.join('\n'));}
-{const a=inside(draw({status:status(0,7),backlog:backlog(0,9),height:40}));assert(a.some(l=>/^ STATUS 7 +›$/.test(l))&&a.some(l=>/^ BACKLOG \+9 +›$/.test(l)),a.join('\n'));}
-// The REPO row has no button, and the heads stand between PEERS and the SESSION rule.
-{const a=inside(draw({status:status(),backlog:backlog(),height:40}));assert(!a[1].includes('›')&&/^ REPO   hearting \(branch ✓\)  wt 12$/.test(a[1]),a[1]);
- const at=re=>a.findIndex(l=>re.test(l));assert(at(/^ PEERS/)<at(/^ STATUS/)&&at(/^ STATUS/)<at(/^ BACKLOG/)&&at(/^ BACKLOG/)<at(/^─+$/));}
+{const a=inside(draw({status:{word:'STATUS',has_doc:true,items:SI},backlog:{word:'BACKLOG',has_doc:true},height:40,tab:'records'}));
+ assert(a.some(l=>/^STATUS 3 +›$/.test(l))&&a.some(l=>/^BACKLOG +›$/.test(l))&&a.filter(l=>/^  [!·] /.test(l)).length===0,a.join('\n'));}
+// No item: the head alone (no empty row under it).
+{const a=inside(draw({status:status(0,0),backlog:backlog(0,0),height:40,tab:'records'}));
+ const at=a.findIndex(l=>/^STATUS/.test(l));assert(/^STATUS +›$/.test(a[at])&&/^BACKLOG \+0 +›$/.test(a[at+1])&&a[at+2]==='',a.join('\n'));}
+{const a=inside(draw({status:status(0,7),backlog:backlog(0,9),height:40,tab:'records'}));assert(a.some(l=>/^STATUS 7 +›$/.test(l))&&a.some(l=>/^BACKLOG \+9 +›$/.test(l)),a.join('\n'));}
+// The REPO row has no button (in any tab), and the heads stand after PEERS.
+for(const tab of ['work','records']){const a=inside(draw({status:status(),backlog:backlog(),height:40,tab}));assert(!a[1].includes('›')&&/^ REPO   hearting \(branch ✓\)  wt 12$/.test(a[1]),a[1]);
+ const at=re=>a.findIndex(l=>re.test(l));
+ if(tab==='records')assert(at(/^ PEERS/)<at(/^STATUS/)&&at(/^STATUS/)<at(/^BACKLOG/));
+ else assert(at(/^ ?STATUS/)<0&&at(/^ ?BACKLOG/)<0);}
 """)
 
     def test_a_missing_document_is_a_dim_word_and_no_root_has_no_part(self):
         self.node(r"""
-// No document: the word plain dim (not the title role), `›` dim, no item, and a press still opens the popup.
-{const v=draw({status:status(0,0,false),backlog:backlog(0,0,false),height:40}),a=inside(v);
+// 12-01 (the tabs): the parts are drawn in the records tab. No document: the word plain dim (not the title role), `›` dim, no item, and a press still opens the popup.
+{const v=draw({status:status(0,0,false),backlog:backlog(0,0,false),height:40,tab:'records'}),a=inside(v);
  for(const [word,action] of [['STATUS','popup:STATUS'],['BACKLOG','popup:BACKLOG']]){
   const at=a.findIndex(l=>l.trimStart().startsWith(word));assert(at>0);
   const w=v.rows[at].find(p=>p.text===word),arrow=v.rows[at].findLast(p=>p.text==='›');
@@ -122,18 +123,18 @@ assert(!v.hits.some(h=>/^popup:STATUS:/.test(h.action)),'no STATUS item and no p
   assert(v.hits.some(h=>h.row===at&&h.action===action));}
  assert(!a.some(l=>/^ *[!·] /.test(l)));}
 // With a document the word has the title role (as the other sections' heads).
-{const v=draw({status:status(),backlog:backlog(),height:40});const at=inside(v).findIndex(l=>l.trimStart().startsWith('STATUS'));assert.equal(v.rows[at].find(p=>p.text==='STATUS').role,'title');}
+{const v=draw({status:status(),backlog:backlog(),height:40,tab:'records'});const at=inside(v).findIndex(l=>l.trimStart().startsWith('STATUS'));assert.equal(v.rows[at].find(p=>p.text==='STATUS').role,'title');}
 // Only one of the two parts has a value: only that one stands. No value at all (no artifact root): nothing, no press.
-{const a=inside(draw({status:status(),height:40}));assert(a.some(l=>l.trimStart().startsWith('STATUS'))&&!a.some(l=>l.trimStart().startsWith('BACKLOG')));}
-for(const status_doc of [undefined,null,{word:'',has_doc:true}]){const v=draw({status:status_doc,backlog:status_doc,height:40}),a=inside(v);
+{const a=inside(draw({status:status(),height:40,tab:'records'}));assert(a.some(l=>l.trimStart().startsWith('STATUS'))&&!a.some(l=>l.trimStart().startsWith('BACKLOG')));}
+for(const status_doc of [undefined,null,{word:'',has_doc:true}]){const v=draw({status:status_doc,backlog:status_doc,height:40,tab:'records'}),a=inside(v);
  assert(!a.some(l=>/^ *(STATUS|BACKLOG)/.test(l)),JSON.stringify(status_doc));assert(!v.hits.some(h=>/STATUS|BACKLOG/.test(h.action)));}
 """)
 
     def test_presses_on_a_head_open_its_popup_and_on_an_item_open_it_standing_on_that_item(self):
         self.node(r"""
-const v=draw({status:status(),backlog:backlog(),height:40}),a=inside(v);
+const v=draw({status:status(),backlog:backlog(),height:40,tab:'records'}),a=inside(v);
 const at=re=>a.findIndex(l=>re.test(l));
-const sh=at(/^ STATUS/),bh=at(/^ BACKLOG/);
+const sh=at(/^STATUS/),bh=at(/^BACKLOG/);
 const acts=v.hits.filter(h=>/popup:(STATUS|BACKLOG)/.test(h.action)).map(h=>[h.row,h.action]);
 // 11-26 (panel B): STATUS is its head alone (no item, no press on one); BACKLOG's chosen items open the board standing on them.
 assert.deepEqual(acts,[[sh,'popup:STATUS'],[bh,'popup:BACKLOG'],[bh+1,'popup:BACKLOG:i:b1'],[bh+2,'popup:BACKLOG:i:b2'],[bh+3,'popup:BACKLOG:i:b3']],JSON.stringify(acts));
@@ -142,18 +143,18 @@ assert.equal(bh,sh+1);
 assert(v.hits.filter(h=>/popup:(STATUS|BACKLOG)/.test(h.action)).every(h=>h.left===2&&h.right===56));
 assert(!v.hits.some(h=>h.row<sh&&/STATUS|BACKLOG/.test(h.action)));
 // An item with no key opens the popup at its top: the head's own press.
-{const w=draw({status:status(),backlog:{...backlog(),items:[{mark:'',text:'시험용 키 없음'}]},height:40});
+{const w=draw({status:status(),backlog:{...backlog(),items:[{mark:'',text:'시험용 키 없음'}]},height:40,tab:'records'});
  assert(w.hits.some(h=>h.action==='popup:BACKLOG'&&/^  · —       TBD  —     —        시험용 키 없음$/.test(inside(w)[h.row])),JSON.stringify(w.hits)+'\n'+inside(w).join('\n'));}
 """)
 
     def test_narrow_panels_cut_the_head_and_the_items(self):
         self.node(r"""
 for(const width of [59,44,40,36,32,30]){
-  const v=draw({width,status:status(),backlog:backlog(),height:50}),ls=lines(v),a=inside(v);
+  const v=draw({width,status:status(),backlog:backlog(),height:50,tab:'records'}),ls=lines(v),a=inside(v);
   assert(ls.every(l=>cells(l)===width),width+'\n'+ls.join('\n'));
-  const sh=a.findIndex(l=>/^ STATUS/.test(l)),bh=a.findIndex(l=>/^ BACKLOG/.test(l));
+  const sh=a.findIndex(l=>/^STATUS/.test(l)),bh=a.findIndex(l=>/^BACKLOG/.test(l));
   assert(sh>0&&bh===sh+1,width+'\n'+ls.join('\n'));   // (11-26, panel B: STATUS lists nothing)
-  assert(/^ STATUS 5 +›$/.test(a[sh])&&/^ BACKLOG \+14 +›$/.test(a[bh]),a[sh]+'|'+a[bh]);
+  assert(/^STATUS 5 +›$/.test(a[sh])&&/^BACKLOG \+14 +›$/.test(a[bh]),a[sh]+'|'+a[bh]);
   // The items state first; the area from 55 cells inside; the title is cut at the width. The date column is as wide as the widest date shown (one of
   // another year here, eight cells), so under 36 cells it goes before the title is left under three cells (a date of this year alone stays at 30: below).
   if(width>=36)assert(/^  · Ready   TASK 11-26 /.test(a[bh+1])&&/^  · Discuss FIX  11-20 /.test(a[bh+2])&&/^  · —       NOTE 25-12-01 /.test(a[bh+3]),width+'\n'+a.join('\n'));
@@ -161,11 +162,11 @@ for(const width of [59,44,40,36,32,30]){
   assert.equal(a[bh+1].includes('Panel'),width>=59,a[bh+1]);
   if(width<=44)assert(a[bh+1].endsWith('…'),a[bh+1]);
 }
-{const a=inside(draw({width:30,status:status(),backlog:backlog(2,14),height:50}));assert(/^  · Ready   TASK 11-26 시…$/.test(a.find(l=>/^  · Ready/.test(l))),a.join('\n'));}
-// The least a head is: ` STATUS 5 ›` (the count gives way to nothing but a space and `›` before the word does).
-{const v=draw({width:24,status:status(),backlog:backlog(),height:50}),a=inside(v);assert(a.some(l=>/^ STATUS( 5)? *›$/.test(l))&&lines(v).every(l=>cells(l)===24),a.join('\n'));}
+{const a=inside(draw({width:30,status:status(),backlog:backlog(2,14),height:50,tab:'records'}));assert(/^  · Ready   TASK 11-26 시…$/.test(a.find(l=>/^  · Ready/.test(l))),a.join('\n'));}
+// The least a head is: `STATUS 5 ›` (the count gives way to nothing but a space and `›` before the word does).
+{const v=draw({width:24,status:status(),backlog:backlog(),height:50,tab:'records'}),a=inside(v);assert(a.some(l=>/^STATUS( 5)? *›$/.test(l))&&lines(v).every(l=>cells(l)===24),a.join('\n'));}
 // Hangul is two cells: a row never passes the panel.
-{const v=draw({width:30,status:status(),backlog:{...backlog(),items:[{...BI[0],text:'한글로만 이루어진 아주 긴 제목이라서 잘려야 합니다 한글로만',key:'i:x'}]},height:50});
+{const v=draw({width:30,status:status(),backlog:{...backlog(),items:[{...BI[0],text:'한글로만 이루어진 아주 긴 제목이라서 잘려야 합니다 한글로만',key:'i:x'}]},height:50,tab:'records'});
  assert(lines(v).every(l=>cells(l)===30));}
 """)
 
@@ -173,7 +174,7 @@ for(const width of [59,44,40,36,32,30]){
     # (messages 0 is none) and sorts its rows by what each is, from the rows' own presses: `list` (a head or an item of STATUS or BACKLOG), `blank`, `mm-head`, `mm-item`
     # (MESSAGES' and MEM's rows under their head), the REPO row, and any other row.
     SORT = r"""
-const drawN=o=>view.render({width:o.width,height:o.height,side:true,model:{...model(o),messages:MSGS.slice(7-(o.messages??0))},state:'working',harness:'claude',frame:1000,since:990,
+const drawN=o=>view.render({width:o.width,height:o.height,side:true,tab:o.tab,model:{...model(o),messages:MSGS.slice(7-(o.messages??0))},state:'working',harness:'claude',frame:1000,since:990,
   brief:o.question?brief:undefined,sent:()=>[],cellWidth:cells,configuration:{side_width:o.width,rule_motion:'off',theme:'terminal',position:'right'}});
 function sort(v){
   const ins=lines(v).map(l=>l.slice(2,-2)),act=new Map();
@@ -192,26 +193,28 @@ function sort(v){
 }
 // What the panel is apart from the lists, the empty rows and the rows under MESSAGES' and MEM's heads (their heads stand, their words are not compared: a count in them moves).
 const rest=p=>p.rows.filter(r=>!['list','blank','mm-item'].includes(r.k)).map(r=>r.k==='repo'?'REPO':r.k.startsWith('mm-head')?r.k:r.t);
-const items=(p,name)=>{let on=false,n=0;for(const r of p.rows){if(r.k==='list'){if(/^ (STATUS|BACKLOG)\b/.test(r.t))on=r.t.startsWith(' '+name);else if(on)n++;}else on=false;}return n;};
+const items=(p,name)=>{let on=false,n=0;for(const r of p.rows){if(r.k==='list'){if(/^(STATUS|BACKLOG)\b/.test(r.t))on=r.t.startsWith(name);else if(on)n++;}else on=false;}return n;};
 const mmRows=(p,name)=>{let on=false,n=0;for(const r of p.rows){if(r.k==='mm-head:'+name)on=true;else if(on&&r.k==='mm-item')n++;else on=false;}return n;};
 """
 
     def test_the_lists_never_move_the_rest_of_the_panel(self):
+        # 12-01 (the tabs): the lists stand in the records tab; there the REPO row has no button and every other row is as without them.
         # Every list state at every height from 6 to 60, at the four widths: with the lists up the panel, but for their rows, the empty rows and the rows under MESSAGES' and
-        # MEM's heads, is the panel without them; where the heads are not up the whole panel but its REPO row is, byte for byte, and the REPO row ends in the two buttons.
+        # MEM's heads, is the panel without them; where the heads are not up the whole panel is, byte for byte (the REPO row has no button).
         self.node(self.SORT + r"""
 const lists=[[status(3,5),backlog(3,14)],[status(1,1),backlog(1,1)],[status(0,0),backlog(0,0)],[status(0,0,false),backlog(0,0,false)],[status(3,5),undefined]];   // the last: no BACKLOG value at all (the older host)
+const frame=p=>rest(p).filter(r=>!r.startsWith('mm-head'));
 let cases=0,up=0,off=0,short=0;
 for(const width of [59,44,40,30])for(let height=6;height<=60;height++)for(const question of [false,true])for(const routes of [0,3])for(const messages of [0,7])for(const mem of [0,5]){
-  const peers=height%2===0,o={width,height,question,routes,messages,mem,peers},base=sort(drawN({...o,status:undefined,backlog:undefined}));
+  const peers=height%2===0,o={width,height,question,routes,messages,mem,peers,tab:'records'},base=sort(drawN({...o,status:undefined,backlog:undefined}));
   lists.forEach(([s,b],n)=>{
     if(n>=3&&(height%3||width!==44))return;   // the mixed document states: a third of the heights
     const v=drawN({...o,status:s,backlog:b}),p=sort(v),where=JSON.stringify(o)+n+'\n'+p.lines.join('\n')+'\n'+base.lines.join('\n');
     assert.equal(p.lines.length,height,where);assert(p.lines.every(l=>cells(l)===width),where);cases++;
-    const heads=p.rows.filter(r=>r.k==='list'&&/^ (STATUS|BACKLOG)\b/.test(r.t)).length;
+    const heads=p.rows.filter(r=>r.k==='list'&&/^(STATUS|BACKLOG)\b/.test(r.t)).length;
     if(heads){
-      up++;assert.equal(heads,n===4?1:2,where);
-      assert.deepEqual(rest(p),rest(base),where);
+      up++;assert(heads>=1&&heads<=(n===4?1:2),where);
+      assert.deepEqual(frame(p),frame(base),where);   // (MEM shares the tab's middle with the lists: its head may stand or give way)
       // The BACKLOG items are never short while an empty row is left (a fold that frees several rows at once leaves some: the items stand on them again), and the STATUS items come first.
       const have=[3,1,0,0,0][n],bItems=items(p,'BACKLOG'),sItems=items(p,'STATUS'),blank=p.rows.filter(r=>r.k==='blank').length;
       if(bItems<have)short++;
@@ -220,104 +223,89 @@ for(const width of [59,44,40,30])for(let height=6;height<=60;height++)for(const 
       assert(!v.hits.some(h=>h.row===1&&/^popup:(STATUS|BACKLOG)/.test(h.action)),'no buttons beside the heads\n'+where);
     }else{
       off++;
-      assert.deepEqual(p.lines.filter((_,i)=>i!==1),base.lines.filter((_,i)=>i!==1),where);
-      const press=new Set(v.hits.filter(h=>h.row===1).map(h=>h.action));
-      assert(press.has('popup:STATUS')&&(n===4?!press.has('popup:BACKLOG'):press.has('popup:BACKLOG')),JSON.stringify([...press])+'\n'+where);
-      assert(/›/.test(p.lines[1]),where);
+      assert.deepEqual(p.lines,base.lines,where);
+      assert(!v.hits.some(h=>h.row===1&&/^popup:(STATUS|BACKLOG)/.test(h.action)),where);
     }
   });
 }
-assert(up>1000&&off>1000&&short>100,[cases,up,off,short].join(' '));
+assert(up>1000&&off>500&&short>100,[cases,up,off,short].join(' '));
 """)
 
     def test_the_lists_give_way_first_and_in_their_order_as_the_height_falls(self):
-        # Height by height: the BACKLOG items, then MESSAGES and MEM fold (each keeps its head and one row; the rows a fold leaves empty are the BACKLOG items' again), then the STATUS items, then the two heads (the REPO row takes the buttons).
-        # 11-26 (panel B): STATUS lists nothing; the BACKLOG items the person ranked stand on the rows the STATUS items and the BACKLOG items held, so
-        # MESSAGES and MEM fold first, then the BACKLOG items go (the last first), then the two heads.
+        # 11-26 (panel B): STATUS lists nothing; the BACKLOG items the person ranked stand under their head.
+        # 12-01 (the tabs): the records tab holds STATUS, BACKLOG and MEM as peers under QUESTIONS, and the frame gives way as though the middle took 8 rows, so the frame
+        # rows are the same with and without the lists. Height by height: MEM's rows fold, then MEM's head, then the BACKLOG items (the last first), then the BACKLOG
+        # head, then the STATUS head. (MESSAGES lives in the requests tab and no longer folds here.)
         self.node(self.SORT + r"""
-const o={width:44,question:true,routes:3,messages:7,mem:5,peers:true};
+const o={width:44,question:true,routes:3,messages:7,mem:5,peers:true,tab:'records'};
 const seen=[];
 for(let h=70;h>=14;h--){
   const p=sort(drawN({...o,height:h,status:status(),backlog:backlog()})),base=sort(drawN({...o,height:h}));
-  const r={h,b:items(p,'BACKLOG'),s:items(p,'STATUS'),heads:p.rows.filter(x=>x.k==='list'&&/^ (STATUS|BACKLOG)\b/.test(x.t)).length,msg:mmRows(p,'MESSAGES'),mem:mmRows(p,'MEM'),
-    msg0:mmRows(base,'MESSAGES'),mem0:mmRows(base,'MEM'),gap:p.rows.filter(x=>x.k==='blank').length};
+  const kinds=p.rows.filter(x=>x.k==='list'&&/^(STATUS|BACKLOG)\b/.test(x.t)).map(x=>x.t.slice(0,3));
+  const r={h,b:items(p,'BACKLOG'),s:items(p,'STATUS'),heads:kinds.length,status:kinds.includes('STA'),backlog:kinds.includes('BAC'),mem:mmRows(p,'MEM'),
+    memHead:p.rows.some(x=>x.k==='mm-head:MEM'),mem0:mmRows(base,'MEM')};
   seen.push(r);const w=JSON.stringify(r)+'\n'+p.lines.join('\n');
-  assert.deepEqual(rest(p),rest(base),w);
-  if(r.heads){
-    // No STATUS item; the BACKLOG items give way only once MESSAGES and MEM are down to one row each.
-    assert.equal(r.s,0,w);
-    if(r.b<3)assert(r.msg<=1&&r.mem<=1,w);
-    // A BACKLOG item missing while a row is empty: never (a fold that frees several rows at once leaves some, and the BACKLOG items stand on them again).
-    if(r.b<3)assert.equal(r.gap,0,w);
-  }else{
-    // The heads gone: MESSAGES and MEM are what they are without the lists.
-    assert.deepEqual([r.b,r.s,r.msg,r.mem],[0,0,r.msg0,r.mem0],w);
-  }
+  assert.deepEqual(rest(p).filter(x=>!x.startsWith('mm-head')),rest(base).filter(x=>!x.startsWith('mm-head')),w);
+  assert.equal(r.s,0,'no STATUS item at any size (11-26, panel B)\n'+w);
+  assert(!r.memHead||r.heads===2,'MEM keeps its head only while both heads stand\n'+w);
+  // The BACKLOG items give way only once MEM has no row left; the BACKLOG head, only once no BACKLOG item is.
+  if(r.b<3)assert(r.mem===0,w);
+  if(!r.backlog)assert.equal(r.b,0,w);
+  if(!r.status)assert(!r.backlog,'the STATUS head is the last to go\n'+w);
 }
-// Falling, the STATUS items and the heads only go. A fold can free rows for BACKLOG items.
+// Falling, nothing comes back.
 for(let i=1;i<seen.length;i++){
   const a=seen[i-1],b=seen[i];
-  assert(b.s<=a.s&&b.heads<=a.heads,JSON.stringify([a,b]));
+  assert(b.b<=a.b&&b.heads<=a.heads&&b.mem<=a.mem&&(!b.memHead||a.memHead),JSON.stringify([a,b]));
 }
-assert(seen.some(r=>r.heads&&r.b>0&&(r.msg<r.msg0||r.mem<r.mem0)),'the BACKLOG items stand on the rows a fold left');
-// And the three steps all stand in this run, in this order.
+// And the steps all stand in this run, in this order: MEM's rows, MEM's head, the BACKLOG items, the BACKLOG head, the STATUS head (sampled to 6 rows).
+for(let h=13;h>=6;h--){const p=sort(drawN({...o,height:h,status:status(),backlog:backlog()})),k=p.rows.filter(x=>x.k==='list'&&/^(STATUS|BACKLOG)\b/.test(x.t)).map(x=>x.t.slice(0,3));
+  seen.push({h,b:items(p,'BACKLOG'),s:0,heads:k.length,status:k.includes('STA'),backlog:k.includes('BAC'),mem:mmRows(p,'MEM'),memHead:p.rows.some(x=>x.k==='mm-head:MEM')});}
 const first=f=>seen.findIndex(f);
-const at=[first(r=>r.heads&&(r.msg<r.msg0||r.mem<r.mem0)),first(r=>r.heads&&r.b<3),first(r=>!r.heads)];
-assert(at.every(x=>x>0)&&at[0]<at[1]&&at[1]<at[2],JSON.stringify({at,seen:seen.slice(0,3)}));
+const at=[first(r=>r.mem<r.mem0),first(r=>!r.memHead),first(r=>r.b<3),first(r=>!r.backlog),first(r=>!r.status)];
+assert(at.every(x=>x>0)&&at.every((x,i)=>i===0||at[i-1]<=x),JSON.stringify({at}));
+assert(at[0]<at[2]&&at[2]<at[3]&&at[3]<at[4],JSON.stringify({at}));
 // The full panel stands whole and the same at a height with room to spare.
 assert.deepEqual([seen[0].b,seen[0].s,seen[0].heads],[3,0,2]);
 """)
 
     def test_repo_buttons_and_message_count_at_the_question_box_transition(self):
+        # 12-01 (the tabs): the REPO row's two buttons are gone (STATUS and BACKLOG are the records tab's heads), so at the question box's transition the row carries no press;
+        # the count on MESSAGES' head (the requests tab's) still says what the rows do not show.
         self.node(self.SORT + r"""
 const o={width:44,question:true,routes:3,messages:7,mem:5,peers:true};
 const result=[];
 for(const height of [27,26,25]){
-  const v=drawN({...o,height,status:status(),backlog:backlog()}),p=sort(v);
-  const buttons=v.hits.filter(h=>/^popup:(STATUS|BACKLOG)$/.test(h.action));
+  const v=drawN({...o,height,status:status(),backlog:backlog(),tab:'requests'}),p=sort(v);
+  const buttons=v.hits.filter(h=>/^popup:(STATUS|BACKLOG)/.test(h.action)),repoPresses=v.hits.filter(h=>h.row===1);
   const messageHead=inside(v).find(l=>/^MESSAGES\b/.test(l));
-  result.push({height,rows:buttons.map(h=>h.row),actions:buttons.map(h=>h.action),
-    apart:buttons.length===2&&buttons[0].right<buttons[1].left,
+  result.push({height,buttons:buttons.length,repoPresses:repoPresses.length,
     messages:mmRows(p,'MESSAGES'),count:Number(/\+(\d+)/.exec(messageHead||'')?.[1])});
 }
-for(const {rows,actions,apart,messages,count} of result){
-  assert.deepEqual(rows,[1,1],JSON.stringify(result));
-  assert.deepEqual(actions,['popup:STATUS','popup:BACKLOG'],JSON.stringify(result));
-  assert(apart,JSON.stringify(result));
+for(const {buttons,repoPresses,messages,count} of result){
+  assert.equal(buttons,0,JSON.stringify(result));
+  assert.equal(repoPresses,0,JSON.stringify(result));
   assert.equal(count,7-messages,JSON.stringify(result));
 }
-assert.deepEqual([result[1].messages,result[1].count],[2,5],JSON.stringify(result));
+assert.deepEqual([result[1].messages,result[1].count],[3,4],JSON.stringify(result));
 """)
 
     def test_the_repo_row_ends_in_the_two_buttons_where_the_heads_go_and_gives_way_as_the_bottom_row_does(self):
+        # 11-26 (panel B): the row's value is the repository row's, its Git words in parentheses; it stays whole (`wt` and the label's column go first).
+        # 12-01 (the tabs): the two buttons are gone from the row in every tab and at every height (STATUS and BACKLOG are the records tab's heads, or nothing where
+        # it has no room): the row carries no press, and the bottom layout alone keeps the two buttons (next test).
         self.node(self.SORT + r"""
-const press=(v,a)=>v.hits.find(h=>h.row===1&&h.action===a);
-// 11-26 (panel B): the row's value is the repository row's, its Git words in parentheses; it stays whole (`wt` and the label's column go first; the
-// branch is cut only where the name and the Git status stay whole) and the buttons give way to `›` where both do not fit.
-// (fix 1 of #1863: the buttons' numbers mean what the heads' do, `STATUS 5` and `BACKLOG +14`; fix 2: the buttons fold before a letter of the
-// name or the branch goes, then the longer of the two goes first, the status last)
-for(const [w,want] of [[59,/^ REPO   hearting \(branch ✓\)   STATUS 5 ›  BACKLOG \+14 ›$/],[50,/^ REPO hearting \(branch ✓\)  STATUS ›  BACKLOG ›$/],[44,/^ REPO   hearting \(branch ✓\)  wt 12  ›  ›$/],
-  [40,/^ REPO   hearting \(branch ✓\) +›  ›$/],[30,/^ REPO hear… \(bran… ✓\) ›  ›$/]]){
-  const v=drawN({width:w,height:14,question:true,routes:3,messages:7,mem:5,peers:true,status:status(),backlog:backlog()}),p=sort(v);
-  assert(!p.rows.some(r=>r.k==='list'),w+'\n'+p.lines.join('\n'));
-  assert.match(p.rows[0].t.trimEnd(),want,w+' '+p.rows[0].t);
+for(const [w,want] of [[59,/^ REPO   hearting \(branch ✓\)  wt 12$/],[50,/^ REPO   hearting \(branch ✓\)  wt 12$/],[44,/^ REPO   hearting \(branch ✓\)  wt 12$/],
+  [40,/^ REPO   hearting \(branch ✓\)  wt 12$/],[30,/^ REPO hearting \(branch ✓\)$/]])for(const tab of ['work','requests','records'])for(const height of [14,24,40]){
+  const v=drawN({width:w,height,question:true,routes:3,messages:7,mem:5,peers:true,status:status(),backlog:backlog(),tab}),p=sort(v);
+  assert.match(p.rows[0].t.trimEnd(),want,w+' '+tab+' '+p.rows[0].t);
+  assert(!/›/.test(p.lines[1]),p.lines[1]);
   assert(p.lines.every(l=>cells(l)===w));
-  // A press on a button opens that popup; on the rest of the row, the status popup.
-  const a=press(v,'popup:STATUS'),b=press(v,'popup:BACKLOG');
-  assert(a&&b&&a.left===2&&b.right===w-3&&a.right+1===b.left,w+' '+JSON.stringify(v.hits.filter(h=>h.row===1)));
-  const row=p.lines[1],cell=x=>[...row].reduce((s,c)=>s+(s.n<x?(s.n+=cells(c),c):''),{n:0,toString(){return ''}});
-  assert(row.slice(0,2)==='│ '||true);
+  assert(!v.hits.some(h=>h.row===1),w+' '+tab+' '+JSON.stringify(v.hits.filter(h=>h.row===1)));
 }
-// The counts give way first, then the words, as the bottom layout's first row: the same pieces at widths that cut them.
-{const at=(w,s,b)=>sort(drawN({width:w,height:14,question:true,routes:3,messages:7,mem:5,peers:true,status:status(3,s),backlog:backlog(3,b)})).rows[0].t.trimEnd();
- assert.match(at(59,5,14),/STATUS 5 ›  BACKLOG \+14 ›$/);assert.match(at(54,5,14),/\(branch ✓\) +STATUS ›  BACKLOG ›$/);assert.match(at(50,5,14),/\(branch ✓\)  STATUS ›  BACKLOG ›$/);
- assert.match(at(44,5,14),/\(branch ✓\)  wt 12  ›  ›$/);assert.match(at(59,0,0),/ STATUS ›  BACKLOG \+0 › *$/);
- // Only the STATUS value (no backlog value): one button, the whole row is its press.
- const v=drawN({width:44,height:14,question:true,routes:3,messages:7,mem:5,peers:true,status:status(3,5)}),h=v.hits.filter(x=>x.row===1);
- assert.deepEqual(h.map(x=>x.action),['popup:STATUS']);assert.equal(h[0].right,44-3);}
-// Where the heads stand there is no button on the row.
-{const v=drawN({width:44,height:40,routes:1,messages:3,mem:2,peers:true,status:status(),backlog:backlog()});
- assert(!v.hits.some(h=>h.row===1),JSON.stringify(v.hits.filter(h=>h.row===1)));assert(!/›/.test(lines(v)[1]));}
+// Only the STATUS value (no backlog value): the row still carries no press.
+{const v=drawN({width:44,height:14,question:true,routes:3,messages:7,mem:5,peers:true,status:status(3,5),tab:'records'});
+ assert(!v.hits.some(h=>h.row===1));}
 """)
 
     def test_the_bottom_layout_has_two_buttons_and_no_list_and_is_no_taller(self):
@@ -343,15 +331,15 @@ assert.match(lines(two(120,8,0,0))[1],/ctx 41% +STATUS ›  BACKLOG \+0 › │$
     def test_a_backlog_longer_than_is_read_says_so_with_a_plus_after_its_count(self):
         self.node(r"""
 const more=(n,total,has=true)=>({...backlog(n,total,has),more:true});
-const heads=(b,o={})=>inside(draw({status:status(),backlog:b,height:40,...o})).filter(l=>/^ BACKLOG/.test(l));
+const heads=(b,o={})=>inside(draw({status:status(),backlog:b,height:40,tab:'records',...o})).filter(l=>/^BACKLOG/.test(l));
 // `+N` is what the rows do not show, and the `+` after it that the file has more than was read.
-assert(/^ BACKLOG \+3000\+ +›$/.test(heads(more(3,3000))[0]),heads(more(3,3000))[0]);
-assert(/^ BACKLOG \+3000 +›$/.test(heads(backlog(3,3000))[0]));
+assert(/^BACKLOG \+3000\+ +›$/.test(heads(more(3,3000))[0]),heads(more(3,3000))[0]);
+assert(/^BACKLOG \+3000 +›$/.test(heads(backlog(3,3000))[0]));
 // Nothing hidden by the rows and still more in the file: `+` alone.
-assert(/^ BACKLOG \+3\+ +›$/.test(heads(more(3,3))[0]),heads(more(3,3))[0]);
+assert(/^BACKLOG \+3\+ +›$/.test(heads(more(3,3))[0]),heads(more(3,3))[0]);
 // The items go first and the count grows with them, the `+` stays.
-{const ls=inside(draw({status:status(),backlog:more(3,3000),routes:1,messages:3,mem:2,height:34}));
- assert(ls.some(l=>/^ BACKLOG \+\d+\+ +›$/.test(l)),ls.join('\n'));}
+{const ls=inside(draw({status:status(),backlog:more(3,3000),routes:1,messages:3,mem:2,height:34,tab:'records'}));
+ assert(ls.some(l=>/^BACKLOG \+\d+\+ +›$/.test(l)),ls.join('\n'));}
 // The bottom layout's button.
 const two=(w,s,b)=>draw({side:false,width:w,height:8,status:{word:'STATUS',has_doc:true,items:SI,total:s},backlog:{...b,word:'BACKLOG',has_doc:true,items:[],counts:{topics:b.total}}});
 assert.match(lines(two(120,5,{total:2997,more:true}))[1],/STATUS \+5 ›  BACKLOG \+2997\+ › │$/);

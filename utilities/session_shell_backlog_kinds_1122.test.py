@@ -211,8 +211,9 @@ class PanelPictureTest(unittest.TestCase):
         self.node(r"""
 const docs=JSON.parse(process.argv[2]);
 const host=(d,year=2026)=>({...d,year,items:d.items.map(i=>({mark:'',text:i.text,key:i.key,kind:i.kind,state:i.state,area:i.area,date:i.date}))});
-const at=(o)=>{const v=draw({...o,status:status(),routes:1,messages:2,mem:1});return {v,ls:lines(v),a:inside(v)};};
-const head=a=>a.find(l=>/^ BACKLOG/.test(l)),rows=a=>a.filter(l=>/^  · /.test(l));
+// (12-01, the tabs: beside the native area the BACKLOG part stands in the records tab, a section under QUESTIONS, its head at the row's start.)
+const at=(o)=>{const v=draw({tab:'records',...o,status:status(),routes:1,messages:2,mem:1});return {v,ls:lines(v),a:inside(v)};};
+const head=a=>a.find(l=>/^BACKLOG/.test(l)),rows=a=>a.filter(l=>/^  · /.test(l));
 // every row of every picture has the panel's width (cells counted, Hangul two)
 let pictures=0;
 for(const name of Object.keys(docs))for(const width of [59,44,30])for(const height of [40,24,14]){
@@ -223,7 +224,7 @@ assert.equal(pictures,63);
 // (priority 1, 2, 3), state first, then the kind word, the date (`YY-MM-DD` another year, `MM-DD` this year, `—` none; the column as wide as the
 // widest date shown, so the titles stand in one column), the title
 {const {a,ls}=at({width:44,height:40,backlog:host(docs.ranked)});
- assert(/^ BACKLOG \+0 +›$/.test(head(a)),ls.join('\n'));
+ assert(/^BACKLOG \+0 +›$/.test(head(a)),ls.join('\n'));
  const r=rows(a);assert.equal(r.length,3,a.join('\n'));
  assert(r[0].startsWith('  · Ready   TASK 25-03-04 시험용')&&r[1].startsWith('  · Discuss FIX  11-20    시험용')&&r[2].startsWith('  · —       NOTE —        시험용 참고'),r.join('\n'));}
 // the year the backend names decides which date has no year: in 2025 the old one is `03-04` and this year's is `26-11-20`
@@ -244,18 +245,19 @@ assert.equal(pictures,63);
 // The entire badge fits or drops; visible preview rows never subtract from it.
 for (const width of [26,28,30,44]) {
   const {a}=at({width,height:40,backlog:host(docs.ranked)});
-  assert(/^ BACKLOG \+0 +›$/.test(head(a)),head(a));
+  assert(/^BACKLOG \+0 +›$/.test(head(a)),head(a));
 }
 // a document nobody ranked has the head alone (no row): the whole count is `+N`, Discuss 0 is told
 {const {a}=at({width:44,height:40,backlog:host(docs.legacy)});
- assert(/^ BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0,a.join('\n'));}
-for(const name of ['notes','tbd_notes']){const {a}=at({width:44,height:40,backlog:host(docs[name])});assert(/^ BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0);}
+ assert(/^BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0,a.join('\n'));}
+for(const name of ['notes','tbd_notes']){const {a}=at({width:44,height:40,backlog:host(docs[name])});assert(/^BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0);}
 // an empty document and no document
-{const {a}=at({width:44,height:40,backlog:host(docs.empty)});assert(/^ BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0);}   // (no `+N`: no ` · ` before Discuss)
-{const {a,v}=at({width:44,height:40,backlog:{word:'BACKLOG',has_doc:false,items:[],total:0}});assert(/^ BACKLOG +›$/.test(head(a)),a.join('\n'));
- const at2=a.findIndex(l=>/^ BACKLOG/.test(l));assert(/^│ ─+ │$/.test(v.rows[at2+1].map(p=>p.text).join(''))&&!v.rows.some(r=>r.some(p=>p.text.includes('SESSION'))));}
+{const {a}=at({width:44,height:40,backlog:host(docs.empty)});assert(/^BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0);}   // (no `+N`: no ` · ` before Discuss)
+{const {a,v}=at({width:44,height:40,backlog:{word:'BACKLOG',has_doc:false,items:[],total:0}});assert(/^BACKLOG +›$/.test(head(a)),a.join('\n'));
+ // (12-01: the part is a section of the records tab: MEM's head follows it; no `SESSION` word stands anywhere)
+ const at2=a.findIndex(l=>/^BACKLOG/.test(l));assert(/^MEM /.test(a[at2+1])&&!v.rows.some(r=>r.some(p=>p.text.includes('SESSION'))),a.join('\n'));}
 // Older readers did not supply a topic count: omit the badge instead of showing an item count.
-{const {a}=at({width:44,height:40,backlog:backlog(3,14,false)});assert(a.some(l=>/^ BACKLOG +›$/.test(l)),a.join('\n'));}
+{const {a}=at({width:44,height:40,backlog:backlog(3,14,false)});assert(a.some(l=>/^BACKLOG +›$/.test(l)),a.join('\n'));}
 """, self.docs())
 
     def test_topic_badge_counts_all_topics_in_each_panel_layout(self):
@@ -263,19 +265,20 @@ for(const name of ['notes','tbd_notes']){const {a}=at({width:44,height:40,backlo
 const d=JSON.parse(process.argv[2]).ranked;
 d.counts.topics=2;
 d.items=[{key:'t:123456789abc',text:'Find the answered question'}];
-const full=lines(draw({width:70,height:40,backlog:d}));
+// (12-01, the tabs: beside the native area the BACKLOG part stands in the records tab.)
+const full=lines(draw({width:70,height:40,tab:'records',backlog:d}));
 assert(full.some(row=>/^│ +· Find the answered question +│$/.test(row)),full.join('\n'));
 assert(full.find(row=>row.includes('BACKLOG')).includes('BACKLOG +2'));
 assert(!full.find(row=>row.includes('BACKLOG')).includes('Discuss'));
 for(const layout of [{side:true,width:70,height:40},{side:true,width:80,height:14},{side:false,width:120,height:14}]){
-  const render=()=>lines(draw({...layout,status:status(),backlog:d,routes:1})).find(row=>row.includes('BACKLOG'));
+  const render=()=>lines(draw({...layout,tab:layout.side?'records':undefined,status:status(),backlog:d,routes:1})).find(row=>row.includes('BACKLOG'));
   assert(render().includes('BACKLOG +2'),render());
   d.more=true;
   assert(render().includes('BACKLOG +2+'),render());
   d.more=false;
 }
 d.counts.topics=1;
-assert(lines(draw({width:70,height:40,backlog:d})).some(row=>row.includes('BACKLOG +1 ')));
+assert(lines(draw({width:70,height:40,tab:'records',backlog:d})).some(row=>row.includes('BACKLOG +1 ')));
 """, self.docs())
 
     def test_topicless_backlog_buttons_show_zero_topics(self):
@@ -288,15 +291,12 @@ const at=(o)=>{const v=draw({...o,status:status(),routes:1,messages:2,mem:1});re
  assert(/STATUS \+\d+ ›  BACKLOG \+0 ›│$/.test(a[1])||/BACKLOG \+0 ›/.test(a[1]),a[1]);assert(a.every(l=>cells(l)===120));}
 {const v=draw({side:false,width:120,height:14,status:status(),backlog:host(docs.legacy),routes:1}),a=lines(v);assert(/BACKLOG \+0 ›/.test(a[1]),a[1]);}
 {const v=draw({side:false,width:120,height:14,status:status(),backlog:host(docs.notes),routes:1}),a=lines(v);assert(/BACKLOG \+0 ›/.test(a[1]),a[1]);}
-// beside the native area, short of rows: the REPO row ends in the buttons and no list stands (11-26 panel B: the repository row's own text is
-// longer, so at 44 wide the buttons are folded to `›  ›`; wider, the same words and numbers as before stand after it)
-{const {a}=at({width:44,height:14,backlog:host(docs.ranked)});assert(/^ REPO .* ›  ›$/.test(a[1])&&!a.some(l=>/^  · /.test(l)),a.join('\n'));}
-// (11-26, fix 1 of #1863: beside the native area the numbers mean what the heads' do: `STATUS 5` the board's whole count, `BACKLOG +N` every item
-// of the document, none drawn, whatever its kinds; the bottom layout above keeps FIX and TASK together)
-for(const name of ['mixed','legacy','notes']){
- const {a}=at({width:70,height:14,backlog:host(docs[name])}),want=/STATUS 5 ›  BACKLOG \+0 ›$/;
- assert(/^ REPO /.test(a[1])&&want.test(a[1])&&!a.some(l=>/^  · /.test(l)),a.join('\n'));}
-{const {a}=at({width:70,height:14,backlog:host(docs.empty)});assert(/STATUS 5 ›  BACKLOG \+0 ›$/.test(a[1]),a[1]);}
+// beside the native area (12-01, the tabs): the REPO row ends in no button at any height; the two parts stand in the records tab, their heads
+// carrying the numbers the buttons carried (11-26, fix 1 of #1863: `STATUS 5` the board's whole count, `BACKLOG +0` the topics, whatever the kinds)
+{const {a}=at({width:44,height:14,backlog:host(docs.ranked)});assert(/^ REPO /.test(a[1])&&!a[1].includes('›'),a.join('\n'));}
+for(const name of ['mixed','legacy','notes','empty']){
+ const {a}=at({tab:'records',width:70,height:24,backlog:host(docs[name])});
+ assert(/^ REPO /.test(a[1])&&!a[1].includes('›')&&a.some(l=>/^STATUS 5 +›$/.test(l))&&a.some(l=>/^BACKLOG \+0 +›$/.test(l)),a.join('\n'));}
 """, self.docs())
 
 
