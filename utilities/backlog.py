@@ -137,6 +137,24 @@ def _hold(lock):
             time.sleep(0.1)
 
 
+def _file_version(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise SystemExit(f"backlog: {path} is not a regular file; nothing written")
+    return (stat.S_IMODE(info.st_mode), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read(path):
+    version = _file_version(path)
+    try:
+        return (path.read_bytes(), version) if version is not None else (None, None)
+    except FileNotFoundError:
+        return None, None
+
+
 def add(args):
     from artifact_entrance import MAX_BACKLOG_BYTES     # (the readers' limit: the panel and the entrance read this much of it)
     (root := _root()).mkdir(parents=True, exist_ok=True)
@@ -146,24 +164,25 @@ def add(args):
     with open(root / f".{NAME}.lock", "a") as lock:
         _hold(lock)
         for _try in range(TRIES):
-            if path.is_symlink() or (path.exists() and not path.is_file()):
-                raise SystemExit(f"backlog: {path} is not a regular file; nothing written")
-            old = path.read_bytes() if path.exists() else None
+            old, version = _read(path)
             result, parsed = _compose(old or b"", args, campaign, topic, now, path)
             if result is None:
                 return f'"{args.title}" is already open in {path} under {place}; nothing added.', parsed
-            mode = stat.S_IMODE((path if old is not None else Path(lock.name)).stat().st_mode)  # (a new file: the umask's mode, as the lock got)
+            mode = version[0] if version is not None else stat.S_IMODE(os.fstat(lock.fileno()).st_mode)
             staged = []
             try:
-                staged += [(_stage(backup, old, mode), backup)] if old else []
-                staged.append((_stage(path, result, mode), path))
-                # (a hand edit saved since the read would be lost in the swap: read again, and start over from it when it moved)
-                if (path.read_bytes() if path.exists() else None) == old:
-                    for tmp, target in staged:
-                        os.replace(tmp, target)
-                    break
+                if old is not None:
+                    staged.append(_stage(backup, old, mode))
+                staged.append(_stage(path, result, mode))
+                if _read(path) != (old, version) or _file_version(path) != version:
+                    continue
+                # A hand edit can still land between this last check and the rename.
+                os.replace(staged[-1], path)
+                if old is not None:
+                    os.replace(staged.pop(0), backup)  # Keep the staged recovery copy if its rename fails.
+                break
             finally:
-                for tmp, _target in staged:
+                for tmp in staged:
                     Path(tmp).unlink(missing_ok=True)
         else:
             raise SystemExit(f"backlog: {path} kept changing while this job was put in (is it being edited?); nothing written")

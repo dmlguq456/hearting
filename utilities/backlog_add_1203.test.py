@@ -12,7 +12,8 @@ last write come back; 8. writers at once all land; 9. the same title in the same
 After the review (12-03): 11. a hand edit saved between the read and the swap is kept (the write starts over from it), and a file
 that keeps changing is left alone; 12. a held lock is waited for a while, then named; 13. the check before writing refuses a job the
 reader would not find, `갱신` moves and the file's mode stays; 14. a file over the readers' limit is written and said, and a root
-that cannot be written to is one line, not a traceback.
+that cannot be written to is one line, not a traceback. After the second review: 15. a hand edit at either side of the backup
+rename stays; 16. an empty file replaces an older backup; 17. an intervening mode change or symlink is respected.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -114,6 +115,7 @@ class OneWriteTest(Case):
         self.assertTrue(done.stdout.startswith(f"Created {self.file} and added"), done.stdout)
         self.assertIn("0 topics · 1 items", done.stdout)
         self.assertEqual(done.stdout.count("\n"), 1)                               # one line a session can pass on
+        self.assertFalse(self.file.with_name(".backlog.md.bak").exists())
         self.assertTrue(add(self.project, "Second job").stdout.startswith(f'Added "Second job" to {self.file}'))
 
     def test_2_an_existing_file_keeps_every_other_line_byte_for_byte(self):
@@ -289,6 +291,56 @@ backlog.main(["add", sys.argv[4]])
 """
 
 
+SAVE_AT_BACKUP = r"""import os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import backlog
+body, when = Path(sys.argv[2]), sys.argv[3]
+editor = r'''
+import os, sys
+from pathlib import Path
+body = Path(sys.argv[1])
+tmp = body.with_suffix(".edited")
+tmp.write_bytes(body.read_bytes() + b"- Saved by hand\n")
+os.replace(tmp, body)
+'''
+real = os.replace
+def save():
+    subprocess.run([sys.executable, "-c", editor, str(body)], check=True, timeout=30)
+def replace(src, target):
+    is_backup = Path(target).name == ".backlog.md.bak"
+    if is_backup and when == "before":
+        save()
+    real(src, target)
+    if is_backup and when == "after":
+        save()
+os.replace = replace
+backlog.main(["add", "Added by the command"])
+"""
+
+
+CHANGE_AFTER_STAGE = """import sys
+sys.path.insert(0, sys.argv[1])
+import backlog
+real, changed = backlog._stage, False
+def stage(path, payload, mode):
+    global changed
+    tmp = real(path, payload, mode)
+    if path.name == backlog.NAME and not changed:
+        changed = True
+        if sys.argv[2] == "mode":
+            path.chmod(0o600)
+        else:
+            other = path.with_name("same.md")
+            other.write_bytes(path.read_bytes())
+            path.unlink()
+            path.symlink_to(other)
+    return tmp
+backlog._stage = stage
+backlog.main(["add", "Added by the command"])
+"""
+
+
 class AfterReviewTest(Case):
     def test_11_a_hand_edit_saved_while_a_job_is_put_in_is_kept(self):
         add(self.project, "Kept job")
@@ -353,6 +405,50 @@ class AfterReviewTest(Case):
         self.assertEqual((done.returncode, done.stderr.count("\n")), (1, 1), done.stderr)
         self.assertIn("Permission denied", done.stderr)
         self.assertIn("nothing written", done.stderr)
+
+    def test_15_a_hand_edit_on_either_side_of_the_backup_rename_stays(self):
+        backup = self.file.with_name(".backlog.md.bak")
+        old = DOC.encode("utf-8")
+        for when in ("before", "after"):
+            with self.subTest(when=when):
+                self.file.write_bytes(old)
+                backup.write_bytes(b"Older backup\n")
+                done = self.inside(SAVE_AT_BACKUP, str(self.file), when)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(b"- Saved by hand\n", self.file.read_bytes())
+                self.assertEqual(len(where(self.parsed(), "Added by the command")), 1)
+                self.assertEqual(backup.read_bytes(), old)
+
+    def test_16_a_truncated_file_is_backed_up_even_with_no_bytes(self):
+        self.file.write_text(DOC, encoding="utf-8")
+        add(self.project, "Before clearing")
+        backup = self.file.with_name(".backlog.md.bak")
+        self.assertEqual(backup.read_bytes(), DOC.encode("utf-8"))
+        self.file.write_bytes(b"")
+        done = add(self.project, "After clearing")
+        self.assertTrue(done.stdout.startswith('Added "After clearing"'), done.stdout)
+        self.assertEqual([job["title"] for _h, job in B.jobs(self.parsed())], ["After clearing"])
+        self.assertEqual(backup.read_bytes(), b"")
+
+    def test_17_a_late_mode_change_is_kept_and_a_late_symlink_is_refused(self):
+        backup = self.file.with_name(".backlog.md.bak")
+        old, kept = DOC.encode("utf-8"), b"Older backup\n"
+        self.file.write_bytes(old)
+        self.file.chmod(0o640)
+        done = self.inside(CHANGE_AFTER_STAGE, "mode")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(stat.S_IMODE(self.file.stat().st_mode), 0o600)
+        self.assertEqual(len(where(self.parsed(), "Added by the command")), 1)
+        self.assertEqual(backup.read_bytes(), old)
+
+        self.file.write_bytes(old)
+        backup.write_bytes(kept)
+        done = self.inside(CHANGE_AFTER_STAGE, "symlink")
+        self.assertEqual((done.returncode, done.stderr),
+                         (1, f"backlog: {self.file} is not a regular file; nothing written\n"))
+        self.assertTrue(self.file.is_symlink())
+        self.assertEqual(self.file.read_bytes(), old)
+        self.assertEqual(backup.read_bytes(), kept)
 
 
 class StartDocumentTest(unittest.TestCase):
