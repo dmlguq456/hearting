@@ -9,6 +9,10 @@
 does not end the job; 5. `priority:` only when given and readable; 6. a linked worktree or a subfolder writes to the primary
 checkout's root, a folder outside git to its own; 7. a write cut before the swap leaves the old file, and the bytes before the
 last write come back; 8. writers at once all land; 9. the same title in the same place is one job; 10. the start documents.
+After the review (12-03): 11. a hand edit saved between the read and the swap is kept (the write starts over from it), and a file
+that keeps changing is left alone; 12. a held lock is waited for a while, then named; 13. the check before writing refuses a job the
+reader would not find, `갱신` moves and the file's mode stays; 14. a file over the readers' limit is written and said, and a root
+that cannot be written to is one line, not a traceback.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -16,6 +20,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import datetime
 import fcntl
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -25,6 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "utilities")]
 import backlog_items as B  # noqa: E402
+from artifact_entrance import MAX_BACKLOG_BYTES  # noqa: E402
 
 STAMP = re.compile(rb"\xea\xb0\xb1\xec\x8b\xa0 ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2})")      # `갱신 YYYY-MM-DD HH:MM`
 DOC = """# Sample backlog
@@ -82,6 +88,11 @@ class Case(unittest.TestCase):
     def parsed(self):
         return B.parse(self.file.read_text(encoding="utf-8").splitlines())
 
+    def inside(self, script, *argv):
+        """The command run in a process whose ``script`` changes one thing first (``sys.argv[1]`` is the utilities folder)."""
+        return subprocess.run([sys.executable, "-c", script, str(ROOT / "utilities"), *argv], cwd=self.project, env=env(),
+                              capture_output=True, text=True, timeout=120)
+
     def assertOneInsertion(self, old, new):
         """``new`` is ``old`` with its `갱신` time refreshed and one run of bytes put in: no other byte moved or changed."""
         stamp = STAMP.search(new)
@@ -100,9 +111,10 @@ class OneWriteTest(Case):
         self.assertRegex(text, r"\A# Backlog\n갱신 [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\n\n## Unassigned\n- First job\n"
                                rf"  date: {today}\n  kind: task\n\Z")
         self.assertIsNotNone(self.parsed()["updated"])
-        self.assertIn(str(self.file), done.stdout)
+        self.assertTrue(done.stdout.startswith(f"Created {self.file} and added"), done.stdout)
         self.assertIn("0 topics · 1 items", done.stdout)
         self.assertEqual(done.stdout.count("\n"), 1)                               # one line a session can pass on
+        self.assertTrue(add(self.project, "Second job").stdout.startswith(f'Added "Second job" to {self.file}'))
 
     def test_2_an_existing_file_keeps_every_other_line_byte_for_byte(self):
         topic, other = "질문에 한 번 답하면 어디로 갔는지 안다", "패널에서 백로그를 주제로 본다"
@@ -180,8 +192,13 @@ class OneWriteTest(Case):
                 self.assertEqual(done.returncode, 2)
                 self.assertIn("is not read as an order", done.stderr)
                 self.assertEqual(self.file.read_bytes(), before)
-        help_text = add(self.project, "--help").stdout
-        self.assertIn("only when the person gave the order", " ".join(help_text.split()))
+        help_text = " ".join(add(self.project, "--help").stdout.split())
+        self.assertIn("only when the person gave the order", help_text)
+        self.assertIn("example: hearting run backlog add 'Panel shows the wrong count'", help_text)
+        missing = add(self.project, "Ranked", "--source-file", str(self.home / "missing.txt"), ok=False)
+        self.assertEqual((missing.returncode, missing.stderr.count("\n")), (1, 1), missing.stderr)
+        self.assertIn("cannot read --source-file", missing.stderr)
+        self.assertEqual(self.file.read_bytes(), before)
 
 
 class PlaceTest(Case):
@@ -255,6 +272,87 @@ class PlaceTest(Case):
         self.assertEqual(self.file.read_bytes(), before)
         add(self.project, "Only once", "--topic", "Another")                     # another place: another job
         self.assertEqual(len(where(self.parsed(), "Only once")), 2)
+
+
+HAND = """import sys, tempfile
+sys.path.insert(0, sys.argv[1])
+import backlog
+real, edits = tempfile.mkstemp, []
+def hand(*args, **kwargs):
+    if "backlog.md" in kwargs.get("prefix", "") and (sys.argv[3] == "always" or not edits):
+        edits.append(1)
+        with open(sys.argv[2], "a", encoding="utf-8") as handle:
+            handle.write(f"- Added by hand {len(edits)}\\n")
+    return real(*args, **kwargs)
+tempfile.mkstemp = hand
+backlog.main(["add", sys.argv[4]])
+"""
+
+
+class AfterReviewTest(Case):
+    def test_11_a_hand_edit_saved_while_a_job_is_put_in_is_kept(self):
+        add(self.project, "Kept job")
+        done = self.inside(HAND, str(self.file), "once", "Added by the command")                         # the edit lands after the read, before the swap
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([job["title"] for _h, job in B.jobs(self.parsed())], ["Kept job", "Added by hand 1", "Added by the command"])
+        backup = self.file.parent / ".backlog.md.bak"
+        self.assertIn(b"- Added by hand 1\n", backup.read_bytes())                  # the copy is the bytes the swap replaced
+        self.assertNotIn(b"Added by the command", backup.read_bytes())
+        kept, before = backup.read_bytes(), self.file.read_bytes()
+        done = self.inside(HAND, str(self.file), "always", "Never added")                       # it keeps changing: the write is given up
+        self.assertEqual((done.returncode, done.stderr.count("\n")), (1, 1), done.stderr)
+        self.assertIn("kept changing", done.stderr)
+        self.assertTrue(self.file.read_bytes().startswith(before))
+        self.assertNotIn(b"Never added", self.file.read_bytes())
+        self.assertEqual(backup.read_bytes(), kept)                                 # the copy still holds the last swap's bytes
+
+    def test_12_a_held_lock_is_waited_for_a_while_then_named(self):
+        add(self.project, "Kept job")
+        add(self.project, "Second")
+        backup, lock = self.file.parent / ".backlog.md.bak", self.file.parent / ".backlog.md.lock"
+        before, kept = self.file.read_bytes(), backup.read_bytes()
+        script = "import sys\nsys.path.insert(0, sys.argv[1])\nimport backlog\nbacklog.LOCK_WAIT = 0.5\nbacklog.main(['add', 'Blocked'])\n"
+        with open(lock, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            started = time.monotonic()
+            done = self.inside(script)
+            waited = time.monotonic() - started
+        self.assertEqual((done.returncode, done.stderr), (1, f"backlog: another write holds {lock}; nothing written\n"))
+        self.assertGreaterEqual(waited, 0.5)
+        self.assertEqual((self.file.read_bytes(), backup.read_bytes()), (before, kept))
+        add(self.project, "After the holder")                                       # a lock no one holds is taken at once
+
+    def test_13_the_check_before_writing_refuses_what_the_reader_would_not_find(self):
+        self.file.write_text(DOC, encoding="utf-8")
+        self.file.chmod(0o640)
+        add(self.project, "Fine job")
+        stamp = STAMP.search(self.file.read_bytes()).group(1).decode()
+        self.assertTrue(stamp != "2026-11-26 09:30" and stamp.startswith(datetime.date.today().isoformat()), stamp)
+        self.assertEqual(stat.S_IMODE(self.file.stat().st_mode), 0o640)
+        backup = self.file.parent / ".backlog.md.bak"
+        before, kept = self.file.read_bytes(), backup.read_bytes()
+        done = add(self.project, "Sharp", "--topic", "C#", ok=False)               # `### C#` is read as `C`
+        self.assertEqual((done.returncode, done.stderr.count("\n")), (1, 1), done.stderr)
+        self.assertIn("would not be read where it was put", done.stderr)
+        self.assertEqual((self.file.read_bytes(), backup.read_bytes()), (before, kept))
+
+    def test_14_a_file_over_the_readers_limit_is_said_and_an_unwritable_root_is_one_line(self):
+        job = "- Old job {}\n  note: " + "x" * 200 + "\n"
+        body = "# Backlog\n갱신 2026-11-26 09:30\n\n## Unassigned\n" + "".join(job.format(n) for n in range(MAX_BACKLOG_BYTES // 200))
+        self.file.write_text(body, encoding="utf-8")
+        done = add(self.project, "One more")
+        self.assertIn("over the 1 MiB the panel reads", done.stdout)
+        self.assertIn("One more", self.file.read_text(encoding="utf-8"))
+        if os.geteuid() == 0:
+            self.skipTest("root writes anywhere")
+        blocked = self.home / "blocked" / ".agent_reports"
+        blocked.mkdir(parents=True)
+        blocked.chmod(0o555)
+        self.addCleanup(blocked.chmod, 0o755)
+        done = add(blocked.parent, "Nowhere", ok=False)
+        self.assertEqual((done.returncode, done.stderr.count("\n")), (1, 1), done.stderr)
+        self.assertIn("Permission denied", done.stderr)
+        self.assertIn("nothing written", done.stderr)
 
 
 class StartDocumentTest(unittest.TestCase):
