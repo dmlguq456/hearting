@@ -499,7 +499,7 @@ class SessionShellSuccessionTest(unittest.TestCase):
                 and any(end in before[differing[0]] for end in TAB_ROW_ENDS):
             return bool(re.search(pattern, after[differing[0]]))
         # 12-02: so the tab row stands after it as it stood; a notice standing in its place is not the one change.
-        if any(row not in after for row in before if '작업' in row):
+        if any(row not in after for row in before if any(end in row for end in TAB_ROW_ENDS)):
             return False
         if not differing or not re.search(pattern, after[differing[-1]]):
             return False
