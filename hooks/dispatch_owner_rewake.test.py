@@ -2674,7 +2674,6 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
         self.enterContext(mock.patch.object(D, "resolve_attempt_cleanup",
                                             return_value={"settled": True}))
         self.enterContext(mock.patch("dispatch_capacity_evidence.harness_hold", return_value=None))
-        self.enterContext(mock.patch("dispatch_replacement_batch.command", return_value=None))
         self.enterContext(mock.patch("artifact_producer.prepare_route_artifact_env", return_value={}))
         # The one fake seam the plan allows: the launcher `run`. `follow_replacement`
         # calls `advance_batch` without a `run`, so the fixture supplies it here.
