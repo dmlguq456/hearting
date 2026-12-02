@@ -198,6 +198,7 @@ ATTEMPT_MUTABLE_METADATA = {
     "cancellation_receipt_digest",
     "quiescence_pgid_proof",
     "quiescence_descendant_proof",
+    "lineage_empty",  # the subreaper governor's last act, closed rows too (`_lineage_empty_fact`)
     # Launch-root diagnostics, written once on the fence-failure path. They must be
     # MUTABLE, not terminal evidence: `_immutable_attempt_identity` folds every key
     # outside this set into the row's identity, so recording them as evidence would
