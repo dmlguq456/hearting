@@ -70,7 +70,7 @@ const only=(route,width=44,o={})=>box(draw([route],width,60,o));
 // (11-18: `worker_box: none` draws the workers hung under the owner by `↳` with the stage line as a row of its own, the form these scenes were written in.)
 const NB={configuration:{worker_box:'none'}};
 const rowParts=(v,re)=>v.rows.find(r=>re.test(text(r)));
-// (The box's title `1 ROUTE` pulses while a route runs; it is not a route's line. 12-02: a zone box's head (`2 DISPATCH`) does not beat at all, so only the tightest step's `ROUTE` box is filtered.)
+// (The box's title `1 ROUTE` pulses while a route runs; it is not a route's line. 12-02: a zone box's count, `2` before `DISPATCH`, beats too, so its head row is filtered as the `ROUTE` box's title is.)
 // (the box head's count beats while a route runs, `1 ROUTE` and, 12-02, the zone box's `1` before its name: no route's own mark)
 const routeBeats=v=>v.rows.filter(r=>!r.some(p=>/^(?:DIRECT|DISPATCH)$/.test(p.text))).flat().filter(p=>p.beat===true&&!/ROUTE$/.test(p.text));
 const beats=(route,o={})=>routeBeats(render([route],44,60,o));

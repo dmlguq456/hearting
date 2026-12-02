@@ -591,20 +591,47 @@ class PanelRequestLinesTest(unittest.TestCase):
                 self.assertFalse(any("[b2]" in row for row in self.panels[work_name]), "\n".join(self.panels[work_name]))
                 screens = iter([work, shown])
                 tui = SimpleNamespace(screen=lambda: next(screens), _tmux=lambda *argv: pressed.append(argv))
+                width = cells(self.panels[shown_name][0])
+                placed = {"folded": False, "side": True, "panelColumn": 200 - width, "panelCols": width}
                 with mock.patch.object(cases.time, "sleep", lambda seconds: None):
-                    self.assertEqual(cases.RequestFlowScenario.requests_tab(tui), shown)
+                    self.assertEqual(cases.RequestFlowScenario.requests_tab(tui, placed), shown)
                 row = next(i for i, line in enumerate(work.splitlines()) if word in line)
                 line = work.splitlines()[row]
                 column = cells(line[:line.index(word) + 2]) + 1
                 self.assertEqual(pressed, [("send-keys", "-t", "scenario", "-l", f"\x1b[<0;{column};{row + 1}M\x1b[<0;{column};{row + 1}m")])
-                width = cells(self.panels[shown_name][0])
-                placed = {"folded": False, "panelColumn": 200 - width, "panelCols": width}
                 self.assertEqual(cases.panel_request_lines(shown, [self.TITLE], "←", layout=placed), [f"← [b2] {self.TITLE} · open"])
                 self.assertEqual(cases.panel_request_lines(work, [self.TITLE], "←", layout=placed), [])
         pressed = []
         bare = SimpleNamespace(screen=lambda: "only the conversation", _tmux=lambda *argv: pressed.append(argv))
-        self.assertEqual(cases.RequestFlowScenario.requests_tab(bare), "only the conversation")
+        self.assertEqual(cases.RequestFlowScenario.requests_tab(bare, RIGHT), "only the conversation")
         self.assertEqual(pressed, [])
+
+    def test_the_scenario_presses_the_tab_row_in_the_panel_alone(self):
+        # 12-02 (the review of the work tab's boxes): the tab row is looked for in the panel's cells where its host placed it, so a
+        # conversation row that reads the same words (`작업 1 │ 요청 1 │ 기록`, `Work 1 │ Requests 1 │ Records`), on every row beside the panel
+        # and above its tab row, is never pressed: the press is the panel's tab row's, on either side of the conversation; under the
+        # native area and folded the panel has no tab row and nothing is pressed.
+        from unittest import mock
+        for work_name, word in (("request-and-message-work", "│ 요청"), ("request-and-message-work-en", "│ Requests")):
+            panel = self.panels[work_name]
+            width, at = cells(panel[0]), next(i for i, row in enumerate(panel) if word in row)
+            said = "  " + panel[at].strip("│ ")
+            for left in (False, True):
+                with self.subTest(word=word, left=left):
+                    screen, pressed = on_screen(panel, [said] * (len(panel) + 2), left=left), []
+                    self.assertTrue(all(word in row for row in screen.splitlines()), screen)
+                    tui = SimpleNamespace(screen=lambda: screen, _tmux=lambda *argv: pressed.append(argv))
+                    placed = {"folded": False, "side": True, "panelColumn": 0 if left else 200 - width, "panelCols": width}
+                    with mock.patch.object(cases.time, "sleep", lambda seconds: None):
+                        cases.RequestFlowScenario.requests_tab(tui, placed)
+                    column = placed["panelColumn"] + cells(panel[at][:panel[at].index(word) + 2]) + 1
+                    self.assertEqual(pressed, [("send-keys", "-t", "scenario", "-l", f"\x1b[<0;{column};{at + 1}M\x1b[<0;{column};{at + 1}m")])
+            for placed in ({"folded": False, "side": False, "panelColumn": 0, "panelCols": 200},
+                           {"folded": True, "side": False, "panelColumn": 0, "panelCols": 200}):
+                screen, pressed = on_screen(panel, [said] * 3), []
+                tui = SimpleNamespace(screen=lambda: screen, _tmux=lambda *argv: pressed.append(argv))
+                self.assertEqual(cases.RequestFlowScenario.requests_tab(tui, placed), screen)
+                self.assertEqual(pressed, [])
 
 
 class FlowVerdictTest(unittest.TestCase):
