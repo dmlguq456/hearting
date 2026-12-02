@@ -167,11 +167,12 @@ for(let h=60;h>=12;h--){const w=wk(h),q=rq(h),r=rc(h);
   assert(![w,q,r].some(v=>v.hits.some(hit=>hit.row===1)),JSON.stringify(row));
   assert(row.q>=2,JSON.stringify(row));
 }
-// The route box is the first to fold (to its compact form at 22 rows); MESSAGES and MEM hold their three rows well below that and give up rows only in the shortest windows.
+// The route box is the first to fold (to its compact form at 18 rows; 12-02: the frame's three rows without a word give way to it first, so it stands
+// whole down to 19, where it folded at 22 before); MESSAGES and MEM hold their three rows well below that and give up rows only in the shortest windows.
 const folded=table.findIndex(r=>r.route<routeFull);
 assert(folded>0,JSON.stringify(table));
 assert(table[folded-1].msg===3&&table[folded-1].mem===3,JSON.stringify(table));
-const compact=table.find(r=>r.h===22);
+const compact=table.find(r=>r.h===18);
 assert.deepEqual([compact.route,compact.msg,compact.mem],[4,3,3],JSON.stringify(compact));
 // MESSAGES and MEM stand at three rows, then two, then one in the shortest windows.
 assert(table.some(r=>r.msg===2)&&table.some(r=>r.mem===2)&&table.some(r=>r.msg===1)&&table.some(r=>r.mem===1),JSON.stringify(table));
