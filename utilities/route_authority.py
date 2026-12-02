@@ -202,7 +202,7 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
     if (jobs is not None and runtime_owner_can_resume(status, meta)
             and DR._retained_corrections(jobs, meta.get('attempt_id'))):
         return DR.CORRECTED
-    if observed_stop(status, meta, jobs) == 'readable':
+    if observed_stop(status, meta, jobs, lines=lines) == 'readable':
         return DR.OBSERVED
     if unfinished_pass_owner(status, meta, jobs):
         return DR.OBSERVED  # a PASS that left declared stages undone is unfinished work, not a result
@@ -249,11 +249,11 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
     return None
 
 
-def observed_stop(status, meta, jobs) -> str:
+def observed_stop(status, meta, jobs, *, lines=None) -> str:
     """Whether a BLOCKED (or handoff-format) owner end continues once as observations.
 
-    "": it does not apply (not an owner stop, a kept answer exists, or this owner was itself
-    created by an `observed` continuation, so a second stop goes to a person). "readable": the
+    "": it does not apply (not an owner stop, a kept answer exists, or the lineage has no
+    proven observation allowance left, so the stop goes to a person). "readable": the
     original result's report or log can be read and handed on. "unreadable": neither can be read,
     so the end is neither continued blindly nor treated as waiting for an answer.
     """
@@ -261,7 +261,7 @@ def observed_stop(status, meta, jobs) -> str:
     if (jobs is None or status != "done" or meta.get("worker_type") != "owner"
             or answerable_owner_end(status, meta) != "BLOCKED"
             or DR._retained_corrections(jobs, meta.get("attempt_id"))
-            or DR.created_as(jobs, meta) == DR.OBSERVED):
+            or DR.observed_retry_spent(jobs, meta, lines=lines)):
         return ""
     log = meta.get("log_file")
     try:

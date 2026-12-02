@@ -1227,7 +1227,7 @@ def _legacy_opencode_completion_body(text: str, roots: list[Path], records: list
         {False: _LEGACY_RUNTIME_V1_FOLLOWUP})
 
 
-def _followup(root: Path, record: dict, *, include_provider_failure: bool = True) -> str:
+def _followup(root: Path, record: dict, *, include_provider_failure: bool = True, ignore_answer: bool = False) -> str:
     """The exact next handle for one completion record (the queue carrier's text); never raises."""
     receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
     if receipt.get("kind") in {"supervision", "notice"} or not isinstance(receipt.get("children"), list):
@@ -1237,8 +1237,8 @@ def _followup(root: Path, record: dict, *, include_provider_failure: bool = True
         jobs = record_jobs(root, record)
         if jobs is None:
             return ""
-        return completion_followup_text(
-            receipt, jobs=str(jobs), include_provider_failure=include_provider_failure)
+        return completion_followup_text(receipt, jobs=str(jobs), include_provider_failure=include_provider_failure,
+                                        ignore_answer=ignore_answer)
     except Exception:  # noqa: BLE001 -- the bounded receipt line still reaches the parent
         return ""
 
@@ -1562,7 +1562,8 @@ def _notice_layout(notice_records: list[tuple[Path, dict]]) -> dict:
     return {"places": places, "routine": folded, "routine_line": line, "attached": attached}
 
 
-def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider_failure: bool = True) -> str:
+def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider_failure: bool = True,
+                     ignore_answer: bool = False) -> str:
     """The one text a parent receives for its delivered records, whichever runtime carries it.
 
     ``batches`` pairs each state root with the records claimed there. Gate notices are
@@ -1606,7 +1607,7 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
                 continue
             text = bound_text(root, record)
             lines.append((str(record.get("delivery_id", "")), text))
-            follow = _followup(root, record, include_provider_failure=include_provider_failure)
+            follow = _followup(root, record, include_provider_failure=include_provider_failure, ignore_answer=ignore_answer)
             if follow and follow not in followups:
                 followups.append(follow)
     blocks: list[str] = []
@@ -2296,8 +2297,10 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
         if native_text != rendered:
             # Before failure kinds were rendered, the same immutable receipt was sent
             # with this exact body. Compare whole messages under the existing bindings.
-            previous = delivery_context(batches, include_provider_failure=False)
-            if native_text != previous and native_text not in _opencode_prior_delivery_bodies(previous, selected):
+            from dispatch_completion_join import COMPLETION_MATCH_VARIANTS
+            previous, unanswered = (delivery_context(batches, **options)
+                                    for options in COMPLETION_MATCH_VARIANTS[1:])
+            if native_text not in (previous, unanswered) and native_text not in _opencode_prior_delivery_bodies(previous, selected):
                 continue
         candidate = _opencode_expected_message(native_text, identities)
         key = (candidate["text"], tuple(candidate["bindings"]))

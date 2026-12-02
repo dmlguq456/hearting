@@ -32,6 +32,7 @@ from dispatch_completion_join import (  # noqa: E402
     current_attempt_row,
     current_children,
     current_delivery_state,
+    blocked_owner_followup,
     completion_harvest_command,
     unit_leg_report_line,
     delivery_classification,
@@ -1415,6 +1416,9 @@ def classified_receipt(
                 f"Human gate {parked['gate']} is already released. Continue the work with:\n"
                 + resume_command(parked["route_file"], launch.jobs, agent_home=home)
             )
+        elif not parked and required_action == "inspect-done-failure" and (
+                blocked := blocked_owner_followup(row, jobs=launch.jobs, agent_home=home)):
+            instruction = blocked
         elif required_action in {"complete-open", "inspect-done-failure"}:
             instruction = (
                 "Exact completion bookkeeping command:\n"
