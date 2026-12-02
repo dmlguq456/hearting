@@ -293,8 +293,8 @@ check. `fix`, `outcome` and `edit` follow the same scope judgment regardless of 
 or verb count. In the current Git worktree, read, edit, check and reply. Turn hooks record
 successive edits automatically. A new worktree or exploring several modules to find a cause
 uses an explicit route. When an error names the line to fix, the session fixes it; otherwise it
-hands the work over before reading: `--unit qa/root-cause` when only the cause is needed,
-`--shape solo --field code` for the cause and the fix together.
+runs `--unit qa/root-cause` before reading and, from the report's narrowed fix, fixes a small
+one itself or opens `--shape solo --field code`.
 
 Keep small document edits that fit this scope in the opening session's conversation.
 When a separate reading or writing task becomes clear, delegate only that task. In a
