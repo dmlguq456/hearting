@@ -1445,18 +1445,18 @@ def _tagged_descendants_from_scan(
             "unverifiable", (), "observer-namespace-mismatch"
         )
     cgroups = dict(scan.tag_access_cgroups)
-    blocking = [reason for pid, start, reason in scan.tag_access_errors
+    blocking = [(pid, reason) for pid, start, reason in scan.tag_access_errors
                 if pid not in excluded_pids and not _denied_process_outside_attempt(
                     start, metadata, host_complete=host_complete,
                     cgroup=cgroups.get((pid, start), ""))]
     if blocking:
-        return ProcessGroupObservation("unverifiable", (), blocking[0], _blocker_word(blocking))
+        return ProcessGroupObservation("unverifiable", (), blocking[0][1], _blocker_word(blocking))
     return ProcessGroupObservation("empty")
 
 
-def _blocker_word(reasons: list[str]) -> str:
+def _blocker_word(blocking: list[tuple[int, str]]) -> str:
     """`blocker_pid=<pid>` of the first denied environment the verdict kept, `+<n>` for the rest."""
-    return f"blocker_pid={reasons[0].split(':')[1]}" + (f"+{len(reasons) - 1}" if len(reasons) > 1 else "")
+    return f"blocker_pid={blocking[0][0]}" + (f"+{len(blocking) - 1}" if len(blocking) > 1 else "")
 
 
 def _process_group_from_scan(scan: ProcessTableScan, pgid: int) -> ProcessGroupObservation:
@@ -1677,7 +1677,8 @@ def attempt_tagged_descendants(
                     continue
                 stable_start, reason = _tag_access_observation(entry, start)
                 if reason:
-                    access_errors.append((stable_start, reason, _denied_process_cgroup(entry, stable_start)))
+                    access_errors.append((int(entry.name), stable_start, reason,
+                                          _denied_process_cgroup(entry, stable_start)))
                 continue
             incomplete_reason = f"procfs-environ:{entry.name}:{exc.errno or 'error'}"
             continue
@@ -1697,10 +1698,10 @@ def attempt_tagged_descendants(
         return ProcessGroupObservation(
             "unverifiable", (), "observer-namespace-mismatch"
         )
-    blocking = [reason for start, reason, cgroup in access_errors if not _denied_process_outside_attempt(
+    blocking = [(pid, reason) for pid, start, reason, cgroup in access_errors if not _denied_process_outside_attempt(
         start, metadata, host_complete=host_complete, cgroup=cgroup)]
     if blocking:
-        return ProcessGroupObservation('unverifiable', (), blocking[0], _blocker_word(blocking))
+        return ProcessGroupObservation('unverifiable', (), blocking[0][1], _blocker_word(blocking))
     return ProcessGroupObservation("empty")
 
 
