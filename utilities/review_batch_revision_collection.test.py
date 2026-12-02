@@ -30,6 +30,7 @@ EXPECTED = Counter({
     "test_mixed_one_sided_supersession_through_public_batch": 1,
     "test_one_sided_revision_uses_canonical_writer_and_reader": 1,
     "test_terminal_no_start_reuses_group_start_for_the_exact_gap": 1,
+    "test_a_real_group_gap_puts_its_start_before_the_inspection": 1,
     "test_current_owner_closure_peer_precedes_round_admission": 1,
     "test_replacement_owner_starts_only_primary_and_preserves_original_fail_peer": 1,
     "test_a_dead_primary_beside_a_current_owner_closure_keeps_the_design_binding_refusal": 1,
