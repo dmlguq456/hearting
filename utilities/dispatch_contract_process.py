@@ -1574,6 +1574,14 @@ def _service_cgroup_outside_launch(cgroup: str, metadata) -> bool:
     return not inside(launch, cgroup) and not inside(cgroup, launch)
 
 
+def _lineage_empty_fact(metadata: dict[str, str]) -> bool:
+    """The exact gone leader, a subreaper governor, saw no child left (ECHILD) and was never respawned."""
+    pid, start = metadata.get("pid", ""), metadata.get("pid_start", "")
+    return bool(pid.isdigit() and start.isdigit() and metadata.get("lineage_empty") == f"{pid}:{start}"
+                and not metadata.get("owner_identity_lineage") and attempt_scan_namespace_authority(metadata)
+                and local_identity_namespace_authority(metadata) and process_start_ticks(int(pid)) != start)
+
+
 def _denied_process_outside_attempt(
     start: str, metadata: dict[str, str], *, host_complete=False, cgroup: str = ""
 ) -> bool:
@@ -1592,6 +1600,8 @@ def _denied_process_outside_attempt(
         # The watcher sealed this receipt only from an empty tagged scan, and an
         # environment passes from parent to child only, so no process born since
         # can carry this attempt's tag. Readable tags still answer `live`.
+        return True
+    if _lineage_empty_fact(metadata):
         return True
     if _service_cgroup_outside_launch(cgroup, metadata):
         return True
