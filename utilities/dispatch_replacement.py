@@ -704,7 +704,9 @@ def _blocked_handoff(fields, meta):
 
 def _process_error(proof, meta, attempt_id=None):
     """`replacement-process-<state>`; a live one says what is still alive."""
-    error = DC.DispatchContractError('replacement-process-'+proof.state, proof.reason)
+    blocker = getattr(proof, 'blocker', '')   # display only: the unreadable process the wait is on
+    error = DC.DispatchContractError('replacement-process-'+proof.state,
+                                     f"{proof.reason}:{blocker}" if blocker else proof.reason)
     error.next_action = 'same-command'
     error.retry_when = ('Once the exact owner and its unregistered children are seen to have exited '
                         '(registered resource runs may keep running).')

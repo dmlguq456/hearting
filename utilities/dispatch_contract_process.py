@@ -1445,13 +1445,18 @@ def _tagged_descendants_from_scan(
             "unverifiable", (), "observer-namespace-mismatch"
         )
     cgroups = dict(scan.tag_access_cgroups)
-    access_reason = next((reason for pid, start, reason in scan.tag_access_errors
-                          if pid not in excluded_pids and not _denied_process_outside_attempt(
-                              start, metadata, host_complete=host_complete,
-                              cgroup=cgroups.get((pid, start), ""))), "")
-    if access_reason:
-        return ProcessGroupObservation("unverifiable", (), access_reason)
+    blocking = [reason for pid, start, reason in scan.tag_access_errors
+                if pid not in excluded_pids and not _denied_process_outside_attempt(
+                    start, metadata, host_complete=host_complete,
+                    cgroup=cgroups.get((pid, start), ""))]
+    if blocking:
+        return ProcessGroupObservation("unverifiable", (), blocking[0], _blocker_word(blocking))
     return ProcessGroupObservation("empty")
+
+
+def _blocker_word(reasons: list[str]) -> str:
+    """`blocker_pid=<pid>` of the first denied environment the verdict kept, `+<n>` for the rest."""
+    return f"blocker_pid={reasons[0].split(':')[1]}" + (f"+{len(reasons) - 1}" if len(reasons) > 1 else "")
 
 
 def _process_group_from_scan(scan: ProcessTableScan, pgid: int) -> ProcessGroupObservation:
@@ -1692,10 +1697,10 @@ def attempt_tagged_descendants(
         return ProcessGroupObservation(
             "unverifiable", (), "observer-namespace-mismatch"
         )
-    access_reason = next((reason for start, reason, cgroup in access_errors if not _denied_process_outside_attempt(
-        start, metadata, host_complete=host_complete, cgroup=cgroup)), '')
-    if access_reason:
-        return ProcessGroupObservation('unverifiable', (), access_reason)
+    blocking = [reason for start, reason, cgroup in access_errors if not _denied_process_outside_attempt(
+        start, metadata, host_complete=host_complete, cgroup=cgroup)]
+    if blocking:
+        return ProcessGroupObservation('unverifiable', (), blocking[0], _blocker_word(blocking))
     return ProcessGroupObservation("empty")
 
 
@@ -2361,7 +2366,7 @@ def _attempt_process_quiescence(
                 _cleanup_receipt_reason(metadata) and not _settled_cleanup_receipt(metadata)))
         ):
             return result
-        return ProcessQuiescence("unverifiable", "attempt-descendant-unverifiable")
+        return ProcessQuiescence("unverifiable", "attempt-descendant-unverifiable", blocker=probe.blocker)
     return result
 
 
@@ -2603,6 +2608,7 @@ def observed_attempt_liveness(
         reason=reason,
         process_state=process.state,
         process_reason=process.reason,
+        blocker=getattr(process, "blocker", ""),
     )
 
 

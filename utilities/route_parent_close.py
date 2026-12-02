@@ -1053,7 +1053,8 @@ def owner_continuation_processes(meta, jobs):
     if remaining.state == "populated":
         return DC.ProcessQuiescence("live", "attempt-descendant-live", remaining.members[0][0]), []
     if remaining.state != "empty":
-        return DC.ProcessQuiescence("unverifiable", "attempt-descendant-unverifiable"), []
+        return DC.ProcessQuiescence("unverifiable", "attempt-descendant-unverifiable",
+                                    blocker=getattr(remaining, "blocker", "")), []
     # Locations are recovery context, not another admission condition. Only
     # records with actually preserved positive identities appear in this list.
     records = {}
