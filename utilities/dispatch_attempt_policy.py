@@ -241,6 +241,8 @@ class RegisteredWorkObservation:
     provenance: tuple[tuple[str, str], ...] = ()
     pane_relation: str = "executor"
     delivery_state: str = "unknown"
+    route_id: str = ""
+    cancellation_settled: bool = False
 
 
 @dataclass(frozen=True)
@@ -274,6 +276,7 @@ class CompletionReadiness:
     identity: tuple[tuple[str, str], ...] = ()
     form_state: str = "unknown"
     draft_state: str = "unknown"
+    blockers: tuple[tuple[str, str, str], ...] = ()
 
 
 _SETTLED_WORK_OUTCOMES = frozenset({
@@ -301,6 +304,12 @@ def _registered_readiness(observation: RegisteredWorkObservation) -> CompletionR
         return CompletionReadiness("unknown", "registered-work", decision.outcome,
                                    decision.action, "registered-observation-invalid",
                                    provenance)
+    if (decision.action == "settle-cancellation" and observation.cancellation_settled
+            and observation.process_state == "quiescent" and observation.cleanup_state == "settled"
+            and (observation.pane_relation == "parent" or observation.owner_completion_state == "settled")
+            and observation.delivery_state in {"not-required", "acked", "rejected", "expired"}):
+        return CompletionReadiness("ready", "registered-work", decision.outcome,
+                                   "advance", decision.reason, provenance)
     if observation.pane_relation == "parent":
         if observation.delivery_state not in {
                 "unknown", "pending", "claimed", "queued", "unverified",
@@ -406,25 +415,26 @@ def completion_readiness(
         return CompletionReadiness(state, "native-turn", None, "wait-native-turn",
                                    "native-turn-" + turn, provenance,
                                    identity, observation.form_state, observation.draft_state)
-    work_results = [completion_readiness(item) for item in observation.bound_work
-                    if purpose == "completion" or item.pane_relation != "parent"]
+    work = [item for item in observation.bound_work
+            if purpose == "completion" or item.pane_relation != "parent"]
+    work_results = [completion_readiness(item) for item in work]
+    provenance += tuple(pair for result in work_results for pair in result.provenance)
+    blockers = tuple((item.attempt_id, item.route_id, result.reason)
+                     for item, result in zip(work, work_results) if result.state != "ready")
     if any(result.state == "unknown" for result in work_results):
         return CompletionReadiness("unknown", "native-turn", None, "resolve-bound-work",
-                                   "bound-registered-work-unknown", provenance + tuple(
-                                       pair for result in work_results for pair in result.provenance),
-                                   identity, observation.form_state, observation.draft_state)
-    if any(result.state != "ready" for result in work_results):
+                                   "bound-registered-work-unknown", provenance,
+                                   identity, observation.form_state, observation.draft_state, blockers)
+    if blockers:
         return CompletionReadiness("pending", "native-turn", None, "finish-bound-work",
-                                   "bound-registered-work-pending", provenance + tuple(
-                                       pair for result in work_results for pair in result.provenance),
-                                   identity, observation.form_state, observation.draft_state)
+                                   "bound-registered-work-pending", provenance,
+                                   identity, observation.form_state, observation.draft_state, blockers)
     outcomes = {result.outcome for result in work_results}
     outcome = next(iter(outcomes)) if len(outcomes) == 1 and len(work_results) == 1 else None
     next_owed = (work_results[0].next_owed if len(work_results) == 1
                  else "native-turn")
     return CompletionReadiness("ready", "native-turn", outcome, next_owed,
-                               "native-turn-ready", provenance + tuple(
-                                   pair for result in work_results for pair in result.provenance),
+                               "native-turn-ready", provenance,
                                identity, observation.form_state, observation.draft_state)
 
 

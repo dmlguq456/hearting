@@ -32,6 +32,7 @@ from dispatch_attempt_policy import (
     RegisteredWorkObservation,
     completion_readiness,
     decide_attempt,
+    terminal_conflict_pending,
 )
 
 SCHEMA_VERSION = 1
@@ -1219,10 +1220,11 @@ def _registered_terminal_state(root, storage, delivery_id, attempt_id, metadata,
             pending.record_path(root, storage, delivery_id))
         value = json.loads(tombstone.read_text(encoding="utf-8"))
         expected_parent = metadata.get("parent_attempt_id")
-        if (value.get("schema") != pending.PRUNE_TOMBSTONE_SCHEMA
+        if (not isinstance(value, dict) or value.get("schema") != pending.PRUNE_TOMBSTONE_SCHEMA
                 or value.get("delivery_id") != delivery_id
                 or value.get("recipient_digest") != pending.recipient_digest(storage)
-                or attempt_id not in (value.get("attempt_ids") or [])
+                or not isinstance(value.get("attempt_ids"), list)
+                or attempt_id not in value["attempt_ids"]
                 or (expected_parent and value.get("parent_attempt_id") != expected_parent)
                 or value.get("terminal_state") not in {"acked", "rejected", "expired"}):
             return None
@@ -4367,7 +4369,15 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
             process_reason=live.process_reason,
             terminal_observed=live.state == "reconcile-needed",
         )
-        if parent:
+        cancelled = False
+        if (decision.action == "settle-cancellation" and live.process_state == "quiescent"
+                and metadata.get("parent_close_settled") == "1" and not terminal_conflict_pending(metadata)):
+            from route_parent_close import cancellation_settled
+            try:
+                cancelled = cancellation_settled(metadata, jobs_path) is True
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                pass
+        if parent and not (executor and cancelled):
             # Parent watch/retire readiness is derived from the exact result
             # delivery below; owner closure is a separate completion controller.
             closure_state = "pending"
@@ -4381,9 +4391,10 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
             closure_state = ("settled" if closure in {"not-applicable", "complete"}
                              else "unknown" if closure == "unknown" else "pending")
         delivery_state = "unknown"
-        if parent and status == "done":
+        if (parent and status == "done") or cancelled:
             if metadata.get("delivery_intent") != "1":
-                delivery_state = "not-required"
+                if not cancelled or not metadata.get("delivery_persistence_refused"):
+                    delivery_state = "not-required"
             else:
                 delivery_id = metadata.get("delivery_id")
                 expected_digest = metadata.get("delivery_receipt_digest")
@@ -4391,18 +4402,28 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
                 if delivery_id and expected_digest and expected_revision:
                     try:
                         import dispatch_pending_delivery as pending
-                        delivery = pending.read(state_root, metadata.get("parent_sid", ""),
-                                                delivery_id)
+                        recipient = metadata.get("parent_sid", "")
+                        carrier = metadata.get("parent_completion_delivery")
+                        delivery = pending.read(state_root, recipient, delivery_id)
                         if (delivery and delivery.get("delivery_id") == delivery_id
+                                and delivery.get("recipient_digest") == pending.recipient_digest(recipient)
                                 and attempt_id in delivery.get("attempt_ids", [])
-                                and delivery.get("recipient_kind") == metadata.get(
-                                    "parent_completion_delivery")
+                                and delivery.get("recipient_kind") == carrier
                                 and delivery.get("receipt_digest") == expected_digest
                                 and (delivery.get("row_revisions") or {}).get(attempt_id)
                                     == expected_revision):
                             delivery_state = (delivery.get("state") if delivery.get("state") in {
                                 "pending", "claimed", "queued", "unverified", "sent-ambiguous",
                                 "acked", "rejected", "expired"} else "unknown")
+                        elif delivery is None and (decision.action == "advance" or cancelled):
+                            terminal = _registered_terminal_state(
+                                state_root, recipient, delivery_id, attempt_id, metadata, carrier)
+                            if terminal and not cancelled:
+                                from dispatch_notice_state import route_obligation_outcome
+                                outcome = route_obligation_outcome(metadata, jobs_path)
+                                if not outcome or outcome.get("terminal_gate_proven") is not True:
+                                    terminal = None
+                            delivery_state = terminal or "unknown"
                     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                         pass
         result.append(RegisteredWorkObservation(
@@ -4412,7 +4433,9 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
             owner_completion_state=closure_state,
             cleanup_state=("pending" if metadata.get("cleanup_pending") == "1" else "settled"),
             pane_relation="executor" if executor else "parent",
-            delivery_state=delivery_state if parent else "unknown",
+            delivery_state=delivery_state, cancellation_settled=cancelled,
+            route_id=(metadata.get("parent_close_route_id") or metadata.get("owner_route_id")
+                      or metadata.get("route_id", "")),
             provenance=(("jobs", str(jobs_path)), ("registry_status", status),
                         ("registry_state_root", str(state_root))),
         ))

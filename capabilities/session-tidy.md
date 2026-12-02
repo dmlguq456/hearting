@@ -164,7 +164,10 @@ not evidence. The PostCompact of a booked compaction writes no card and queues
 no second memory tidy. A panel host that gives no answer to the screen request
 (`shell-no-answer`, as while it is replaced) is asked again for about a minute (12 looks, 5 seconds
 apart) before the booking ends with that reason; a host that is gone for good answers the same, so the
-two are not told apart, and this also covers the `/compact` step of a rest-time booking. After a confirmed compaction a manual booking asks
+two are not told apart, and this also covers the `/compact` step of a rest-time booking.
+A manual pane booking uses the same retry when the screen cannot be read
+(`screen-unknown`), rechecking the booking and screen at each attempt.
+After a confirmed compaction a manual booking asks
 `utilities/peer-steward.py continue` for the same session inside a window as long as
 the compaction wait (900 seconds from the confirmation). Every ask passes the same checks
 again and sends at most once; nothing already handed to the receiver is asked twice. A

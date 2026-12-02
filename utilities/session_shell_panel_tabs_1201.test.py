@@ -14,7 +14,8 @@
   tabs right before it on that line) byte for byte, the frame's rows with words stay as they were and no tab's middle shows less;
 * the work tab shows no request (12-02; before: its request zone folded to one request and `+N`); the requests tab shows every request in one
   `N REQUESTS` box that scrolls to the last; the records tab shows STATUS, BACKLOG and MEM under QUESTIONS; the head lists neither part;
-* a press on a tab's name carries `tab:<name>`, and the host holds the tab and changes it on that press alone;
+* a press on a tab's name carries `tab:<name>`, and the host holds the tab and changes it on that press alone; on an English screen
+  (`Work 2 │ Requests 2 │ Records`) the row stands where it does and reads and presses alike;
 * the bottom layout, the folded strip and the settings screen take no tab: the same bytes with any tab, and the tabs' before's.
 """
 import os
@@ -57,6 +58,7 @@ const model=c=>({styles,colors:256,tag:'[e9]',repo_side:[P('hearting')],repo:[P(
   status_doc:doc('STATUS'),backlog_doc:doc('BACKLOG'),
   memory_items:['first rule','second rule','third rule','fourth rule'].map((text,i)=>({text,kind:'decision',scope:'project',tier:'durable',age:i+'h'})),
   warning:'FAILED · check the review',resources:[{host:[P('atlas')],brief:[[P('CPU 34%')],[P('MEM 61%')]]}],
+  ...(c.en?{labels:{tab_work:'Work',tab_requests:'Requests',tab_records:'Records'}}:{}),
   ...(c.usage===false?{quota:[P('5h 12%'),P(' │ '),P('7d 52%')]}:{usage:['claude','codex','opencode'].map(harness=>({harness,parts:[P('7d 52%')]}))})});
 const briefOf=c=>()=>(c.questions??1)?{count:c.questions??1,answerable:true,label:'QUESTIONS',
   waits:Array.from({length:c.questions??1},(_,i)=>({word:'answer wait',answerable:true,open:'S4:'+i,line:[P(i?'Which order '+i+'?':'Which order?')]}))}:null;
@@ -129,6 +131,24 @@ class TabRow(unittest.TestCase):
         self.assertIn("요청 2 │", views[0]["rows"][tab_row(views[0])[0]])
         for view in views[1:]:
             self.assertIn("│ 요청 │", view["rows"][tab_row(view)[0]])
+
+    def test_english_names_read_and_press_alike(self):
+        # (12-02, the review of the work tab's boxes: on an English screen the backend's labels name the tabs, `Work 2 │ Requests 2 │ Records`;
+        # this test's `find` and `TAB_ROW` find that row too, it stands where the Korean one does, the shown tab bold, and a press on each name
+        # carries its tab.)
+        korean = render(*({"tab": tab} for tab in TABS))
+        for tab, view, ko in zip(TABS, render(*({"tab": tab, "en": True} for tab in TABS)), korean):
+            at, parts = tab_row(view)
+            self.assertEqual(at, tab_row(ko)[0], tab)
+            row = view["rows"][at]
+            self.assertEqual(row.strip("│ "), "Work 2 │ Requests 2 │ Records")
+            shown = [p for p in parts if p["text"].split(" ")[0] in ("Work", "Requests", "Records")]
+            self.assertEqual([p["text"].strip() for p in shown], ["Work 2", "Requests", "Records"])
+            for name, part in zip(TABS, shown):
+                self.assertEqual(bool(part.get("bold")), name == tab, (tab, name))
+            hits = [h for h in view["hits"] if h["row"] == at]
+            for name, word in zip(TABS, ("Work", "Requests", "Records")):
+                self.assertIn("tab:" + name, {h["action"] for h in hits if h["left"] <= row.index(word) <= h["right"]}, (tab, name))
 
     def test_new_window_shows_work(self):
         view, = render({})

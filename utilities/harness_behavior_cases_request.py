@@ -117,27 +117,42 @@ def _title_after(words, titles):
     return None
 
 
-def _route_box_rows(screen, layout):
-    """Each route box's inner rows in screen order, one list per box: every row cut to the panel's cells where its host
-    placed them (``layout``), counted by the C library's width as the terminal places them, then the box right inside
-    the panel's last frame (`┌…┐` to `└…┘`)."""
+def _cells():
+    """The cells one character takes as the terminal places it (the C library's width); one with no width is an error."""
     tools = str(Path(__file__).resolve().parents[1] / "tools")
     if tools not in sys.path:
         sys.path.insert(0, tools)
     from fleet.explorer.grid import _terminal_width
-    at, end = layout["panelColumn"], layout["panelColumn"] + layout["panelCols"]
+
+    def width(char):
+        found = _terminal_width(char)
+        if found is None or found < 0:
+            raise ValueError(f"no terminal width for {char!r}")
+        return found
+    return width
+
+
+def _panel_strip(screen, layout):
+    """Every row cut to the panel's cells where its host placed them (``layout``), counted as the terminal places them
+    (``_cells``): a row's text from the panel's first cell (``panelColumn``) on."""
+    at, end, cells = layout["panelColumn"], layout["panelColumn"] + layout["panelCols"], _cells()
     strip = []
     for row in screen.splitlines():
         kept, used, inside = [], 0, False
         for char in row:
-            width = _terminal_width(char)
-            if width is None or width < 0:
-                raise ValueError(f"no terminal width for {char!r}")
+            width = cells(char)
             if width:
                 inside, used = at <= used < end, used + width
             if inside:
                 kept.append(char)
         strip.append("".join(kept).rstrip())
+    return strip
+
+
+def _route_box_rows(screen, layout):
+    """Each route box's inner rows in screen order, one list per box: the panel's cells (``_panel_strip``), then the box
+    right inside the panel's last frame (`┌…┐` to `└…┘`)."""
+    strip = _panel_strip(screen, layout)
     tops = [i for i, row in enumerate(strip) if row.startswith("┌") and row.endswith("┐")]
     boxes, inner = [], None
     for row in strip[tops[-1] + 1:] if tops else ():
@@ -403,23 +418,22 @@ class _RequestScenario(WatchWakeScenario):
         return any(Path(part).name == "entry.py" and Path(part).parent.name == "session-shell" for part in getattr(tui, "argv", ()))
 
     @staticmethod
-    def requests_tab(tui):
+    def requests_tab(tui, layout):
         """The screen with the panel's requests tab shown: beside the native area the requests stand there alone (12-02), so a press on
         the requests tab's name in the tab row (`작업 │ 요청 │ 기록`, `Work │ Requests │ Records`: the screen language's, from the
-        catalog), as a terminal sends it, comes first; where the panel shows no tab row (under the native area, folded) the screen as
-        it is."""
+        catalog), as a terminal sends it, comes first. The tab row is looked for in the panel's cells alone, where its host placed them
+        (``layout``): a conversation row with the same words is never pressed. Where the panel shows no tab row (under the native area,
+        folded) the screen as it is."""
         screen = tui.screen()
-        root = Path(__file__).resolve().parents[1]
-        if str(root / "tools") not in sys.path:
-            sys.path.insert(0, str(root / "tools"))
-        from fleet.explorer.grid import _terminal_width
-        names = json.loads((root / "tools" / "i18n" / "messages.json").read_text(encoding="utf-8"))["messages"]
+        if layout["folded"] or not layout["side"]:
+            return screen
+        names = json.loads((Path(__file__).resolve().parents[1] / "tools" / "i18n" / "messages.json").read_text(encoding="utf-8"))["messages"]
         work, asked = names["fleet.session_panel.tab_work"], names["fleet.session_panel.tab_requests"]
-        for index, row in enumerate(screen.splitlines()):
+        for index, row in enumerate(_panel_strip(screen, layout)):
             at = next((at for lang in asked for at in [row.find("│ " + asked[lang])] if at >= 0 and work.get(lang, "\0") in row[:at]), -1)
             if at < 0:
                 continue
-            column = sum(max(0, _terminal_width(char) or 0) for char in row[:at + 2]) + 1
+            column = layout["panelColumn"] + sum(map(_cells(), row[:at + 2])) + 1
             tui._tmux("send-keys", "-t", "scenario", "-l", f"\x1b[<0;{column};{index + 1}M\x1b[<0;{column};{index + 1}m")
             time.sleep(1)
             return tui.screen()
@@ -429,31 +443,26 @@ class _RequestScenario(WatchWakeScenario):
         """Both terminals' whole screens (written to the output folder) and the request lines the
         route box shows: the requester's ``→`` (open) or ``✓`` (closed), the receiver's ``←`` (12-02: beside the native
         area the requests tab's box, which each window with the session shell is shown first)."""
-        asked = bool(self.records(run))
-        a, b = (self.requests_tab(tui) if asked and self.shell(tui) else tui.screen() for tui in (run.tui, self.target_tui))
+        records = list(self.records(run).values())
+        placed, screens = {}, {}
+        for who, tui, side in (("requester", run.tui, "requester"), ("receiver", self.target_tui, "recipient")):
+            # A window started without the session shell (its argv) has no panel and no host to ask; with no request made, nothing to read.
+            if records and self.shell(tui):
+                placed[who + "_layout"] = self.panel_layout(run, tui, records[0][side]["session_id"])   # kept with the evidence
+                screens[who] = self.requests_tab(tui, placed[who + "_layout"])
+            else:
+                screens[who] = tui.screen()
         folder = Path(run.output) / f"{run.harness}-{self.name}"
         folder.mkdir(parents=True, exist_ok=True)
         files = {}
-        for who, screen in (("requester", a), ("receiver", b)):
+        for who, screen in screens.items():
             path = folder / f"panel-{tag}-{who}.txt"
             path.write_text(screen, encoding="utf-8")
             files[who + "_screen_file"] = str(path)
-        records = list(self.records(run).values())
-        if not records:   # no request was made: no request line to look for, and no placement to ask
-            return {"requester": [], "receiver": [], **files}
         titles = [rec.get("title") or "" for rec in records]
-        a_sid, b_sid = records[0]["requester"]["session_id"], records[0]["recipient"]["session_id"]
-
-        placed = {}
-
-        def read(who, tui, screen, sid, marks):
-            # A window started without the session shell (its argv) has no panel and no host to ask.
-            if not self.shell(tui):
-                return []
-            placed[who + "_layout"] = self.panel_layout(run, tui, sid)   # kept with the evidence
-            return panel_request_lines(screen, titles, marks, layout=placed[who + "_layout"])
-        return {"requester": read("requester", run.tui, a, a_sid, "→✓✕"),
-                "receiver": read("receiver", self.target_tui, b, b_sid, "←"), **placed, **files}
+        read = {who: panel_request_lines(screens[who], titles, marks, layout=placed[who + "_layout"]) if who + "_layout" in placed else []
+                for who, marks in (("requester", "→✓✕"), ("receiver", "←"))}
+        return {**read, **placed, **files}
 
     def panel_layout(self, run, tui, sid):
         """Where ``tui``'s host placed its panel: the host's own ``layout`` (``native-display.cjs``) over the pane size
