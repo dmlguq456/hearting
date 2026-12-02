@@ -45,7 +45,8 @@ const MESSAGES_MAX=3;
 // one row with its time at the right end. The rows are still allotted by the forms before B (`heldRows`), so nothing else moves (the pool, below).
 // 11-16 (the person: "메모리도 메시지랑 같은 맥락이야"): MEM shows the newest MEM_MAX records at most, each its
 // dim head row and its headline on up to two rows (spec rule 46 (b)). 11-18 (the person: "MEM는 최대 최근 3개만 띄워도 되겠다"): three at most.
-const MEM_MAX=3;
+// 12-02 (records tab; the person: "기록에 MEM, Backlog 같은거는 좀 5줄 정도"): MEM and the BACKLOG items five at most again.
+const MEM_MAX=5,BACKLOG_MAX=5;
 // 11-27 (MEM's kinds, "세 무리"): the backend's group of a record's kind (`session_panel.memory_group`) as the style its kind word takes: a work-style
 // preference the request zone's teal, another kind a worker's guidance may come from the dispatch zone's violet, the rest dim as before.
 const MEM_GROUP_KEYS={work:'zone_request',guide:'zone_dispatch'};
@@ -338,8 +339,11 @@ function tabView(tab,model,on){
   if(!on)return {model,tabs:false,requestKeep:REQUEST_KEEP,foldAction:'popup:MESSAGES'};
   tab=TABS.includes(tab)?tab:'work';
   const owed=(Array.isArray(model.requests)?model.requests:[]).filter(q=>q&&typeof q==='object'&&owedRequest(q)).length;
+  // 12-02 (the person: "작업도 개수를 옆에 적어도 될것 같고"): the work tab's count is the route box head's (`4 ROUTE`, or its label's `route 3`).
+  const routes=Array.isArray(model.routes)?model.routes:[],counted=routes.slice(0,Math.max(0,model.route_count??routes.length)).length;
+  const work=counted?(Number.isInteger(model.route_total)&&model.route_total>=counted?model.route_total:counted):+(/^route (\d+)/.exec(String(model.route_label||'').trim())||[0,0])[1];
   const base={...model,status_doc:undefined,backlog_doc:undefined},noRoutes={routes:[],route_count:0,route_total:0,route_label:''};
-  const view={tabs:true,tab,owed,middle:TAB_MIDDLE,requestKeep:1,foldAction:'tab:requests'};
+  const view={tabs:true,tab,owed,work,middle:TAB_MIDDLE,requestKeep:1,foldAction:'tab:requests'};
   if(tab==='requests')return {...view,model:{...base,...noRoutes,memory_items:[],memory:[]},requestKeep:Infinity,requestsBox:true};
   if(tab==='records')return {...view,model:{...base,...noRoutes,requests:[],messages:[]},records:{status:model.status_doc,backlog:model.backlog_doc}};
   return {...view,model:{...base,messages:[],memory_items:[],memory:[]}};
@@ -1006,15 +1010,18 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       }
       // 12-01 (panel tabs): the tab row, `작업 │ 요청 2 │ 기록`, under NOW: the shown tab bright and bold, the others dim; the count after
       // `요청` is the requests this session has to answer (none: no number). A press on a name shows that tab.
+      // 12-02: `작업 4 │ 요청 2 │ 기록`, the work tab's routes after `작업` (its press reaches the number); short of cells that count goes first.
       if(view.tabs){
-        const names=[t('tab_work','작업'),t('tab_requests','요청')+(view.owed?' '+view.owed:''),t('tab_records','기록')],parts=[pad(IND)],spans=[];
-        let at=IND;
-        TABS.forEach((name,i)=>{
-          if(i){parts.push(text(' │ ','dim'));at+=3;}
-          const word=name===view.tab?{...text(names[i],'loc_repo'),bold:true}:text(names[i],'dim');
-          spans.push({left:Math.max(0,at-1),right:at+measure(names[i]),action:'tab:'+name});parts.push(word);at+=measure(names[i]);
-        });
-        topActions.set(top.length,spans.map(s=>({...s,right:Math.min(s.right,inner-1)})).filter(s=>s.left<inner));top.push(cut(parts,inner));
+        const tabRow=work=>{const names=[t('tab_work','작업')+(work?' '+work:''),t('tab_requests','요청')+(view.owed?' '+view.owed:''),t('tab_records','기록')],parts=[pad(IND)],spans=[];
+          let at=IND;
+          TABS.forEach((name,i)=>{
+            if(i){parts.push(text(' │ ','dim'));at+=3;}
+            const word=name===view.tab?{...text(names[i],'loc_repo'),bold:true}:text(names[i],'dim');
+            spans.push({left:Math.max(0,at-1),right:at+measure(names[i]),action:'tab:'+name});parts.push(word);at+=measure(names[i]);
+          });
+          return {parts,spans,at};};
+        let made=tabRow(view.work);if(made.at>inner&&view.work)made=tabRow(0);
+        topActions.set(top.length,made.spans.map(s=>({...s,right:Math.min(s.right,inner-1)})).filter(s=>s.left<inner));top.push(cut(made.parts,inner));
       }
       // One empty row parts the metadata from the content below it (a session with no content has none).
       if(content||view.tabs){spacers.add(top.length);top.push([]);}
@@ -2033,24 +2040,39 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const words=(withKind?[mark,m.age,m.kind]:[mark,m.age]).filter(Boolean),key=withKind&&m.kind?m.group:'';
       return key?[text(words.slice(0,-1).join(' ')+' ','dim'),text(m.kind,key),text(' ','dim')]:[text(words.join(' ')+' ','dim')];
     };
-    // (Only the rows shown count: a record folded away by a short panel does not take the kind word from the rows that stand.)
-    const memKind=()=>memItems.slice(0,take.MEM).every(m=>inner-size(memLead(m,true))>=14);
+    // (Only the rows shown count: a record folded away by a short panel does not take the kind word from the rows that stand; 12-02: nor does
+    // one whose headline goes on to its second row, `memTwo`, below.)
+    const memKind=()=>memItems.slice(0,take.MEM).every((m,i)=>{const room=inner-size(memLead(m,true));return room+(i<memTwo&&room>=4?inner-2:0)>=14;});
     const memLine=m=>itemIn(()=>cut([...memLead(m,memKind()),text(m.text,'loc_repo')],inner));
-    const memRows=m=>[memLine(m)];
+    // 12-02 (the person: "메모리는 하나의 기억마다 두줄씩은 쓸 수 있게 해주고"): a headline that goes on past its row takes a second row, two cells
+    // further in (under the age, the mark's column left clear): the rest, broken at a blank past the first row's first third, `…` where it goes on.
+    // Short of rows the oldest records' second rows go first (`memTwo`). Both rows open the record's popup (`popup:MEM:<n>`).
+    let memTwo=MEM_MAX;
+    const memSplit=(value,room)=>{const g=graphemes(value);let used=0,end=0,blank=0;
+      for(;end<g.length&&used+measure(g[end])<=room;end++){if(/\s/.test(g[end])&&used*3>=room)blank=end;used+=measure(g[end]);}
+      const at=end<g.length&&!/\s/.test(g[end])&&blank?blank:end;return [g.slice(0,at).join('').trimEnd(),g.slice(at).join('').trimStart()];};
+    const memRows=(m,i)=>{
+      const two=i<memTwo&&narrow(()=>{const lead=memLead(m,memKind()),room=inner-size(lead);if(room<4||measure(m.text)<=room)return null;
+        const [first,rest]=memSplit(m.text,room);return [[...lead,text(first,'loc_repo')],[pad(2),...cut([text(rest,'loc_repo')],inner-2)]];});
+      return (two?two.map(row=>[pad(1),...row]):[memLine(m)]).map(row=>Object.assign(row,{action:'popup:MEM:'+i}));
+    };
     // 12-01 (panel tabs): the records tab's STATUS and BACKLOG, as the head listed them (STATUS its head alone, BACKLOG its head and the
-    // items the backend ranked, three at most), each a section under QUESTIONS (then MEM); a press opens its popup.
+    // items the backend ranked, five at most since 12-02), each a section under QUESTIONS (then MEM); a press opens its popup.
     const recordDocs=view.records||{},recordStatus=docOf(recordDocs.status),recordBacklog=docOf(recordDocs.backlog);
-    const sentItems=doc=>(doc&&Array.isArray(doc.items)?doc.items:[]).filter(i=>i&&typeof i==='object'&&clean(i.text).trim()).slice(0,3);
+    const sentItems=doc=>(doc&&Array.isArray(doc.items)?doc.items:[]).filter(i=>i&&typeof i==='object'&&clean(i.text).trim()).slice(0,BACKLOG_MAX);
     const recordItems=sentItems(recordBacklog);
     // The heads of the two parts (B): ` STATUS 5        ›` (the board's whole count; the word dim, not titled, where its document is not there) and
     // ` BACKLOG +40 ›` for a backlog with 40 named topics, at every number of preview rows.
-    // (12-01: in the records tab a head stands as a section's, at the row's start: `inset` false.)
+    // (12-01: in the records tab a head stands as a section's, at the row's start: `inset` false.) 12-02 (the person: "백로그에 주제 개수 + 세부
+    // task 개수를 다 표시하자"): there `BACKLOG 39 · 128 ›`, the topics and every job (`counts.items`; a partial read `+` on each); short of cells,
+    // or from a backend that sends no job count, the head as before.
     const listHeadOf=(entry,inset=true)=>{
       const doc=entry.doc,faint=doc.has_doc!==true,total=entry.total,within=fn=>inset?[pad(IND),...narrow(fn)]:fn();
       if(entry.name==='STATUS')return within(()=>sectionHead([],'STATUS',!faint&&total>0?[text(String(total),'loc_repo')]:[],[[]],true,faint));
       const badge=faint?'':topicBadge(doc);
       const word=faint?text('BACKLOG','dim'):{...text('BACKLOG','plain'),bold:true};
-      const tries=badge?[[text(' '+badge,'loc_repo')],[]]:[[]];
+      const c=doc.counts||{},more=doc.more===true?'+':'',pair=!inset&&!faint&&[c.topics,c.items].every(n=>Number.isInteger(n)&&n>=0);
+      const tries=[...(pair?[[text(' '+c.topics+more,'loc_repo'),text(' · ','dim'),text(c.items+more,'loc_repo')]]:[]),...(badge?[[text(' '+badge,'loc_repo')]]:[]),[]];
       return within(()=>{
         for(const more of tries){const head=[word,...more],rest=inner-size(head)-2;if(rest>=0)return [...head,pad(rest),text(' '),text('›','dim')];}
         return cut([word],inner);});
@@ -2090,7 +2112,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         action:'popup:BACKLOG',rowAction:i=>'popup:BACKLOG'+(typeof recordItems[i]?.key==='string'&&recordItems[i].key?':'+recordItems[i].key:'')},
       {name:'MESSAGES',on:messageTotal>0,max:MESSAGES_MAX,head:()=>messagesHead(take.MESSAGES),rows:n=>messageRows(n),action:'popup:MESSAGES'},
       // (11-20: the head and every record open the MEM popup, the record pressed first on screen: `popup:MEM:<n>`.)
-      {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM',rowAction:i=>'popup:MEM:'+i}];
+      {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
     const take={},kept={};
     for(const s of SECTIONS){take[s.name]=s.max;kept[s.name]=s.on;}
     // (the items each part of the lists shows: three at most, given up by `give` below)
@@ -2404,10 +2426,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const lowest=['MEM','MESSAGES','BACKLOG','STATUS'];
     // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows.
     const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,
-      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra]);
+      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,memTwo]);
     // The give-back's restore: the way back to a state `choices()` recorded.
     const restore=json=>{const v=JSON.parse(json);[keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent]=v;
-      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra]=v.slice(22,27);};
+      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,memTwo]=v.slice(22,28);};
     resGpus=resourceGpuTotal();
     const ladder=()=>{
     give(()=>side&&resHosts>0&&resGpus>0,()=>{resGpus--;},()=>{resGpus++;});
@@ -2423,6 +2445,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // one row already), then MEM shows two records and MESSAGES two messages, then one of each (`+N` on the MESSAGES head counts the rest): from six
     // rows down to two rows, then one, each.
     give(()=>kept.MESSAGES&&!messageOne,()=>{messageOne=true;},()=>{messageOne=false;});
+    // 12-02 (records tab): what it shows beyond the three one-row records and three BACKLOG items gives way first: MEM's second rows (the oldest
+    // record's first), then MEM's fifth and fourth records, then BACKLOG's; from there the steps are as they were.
+    give(()=>kept.MEM&&memTwo>0,()=>{memTwo--;},()=>{memTwo++;});
+    give(()=>kept.MEM&&take.MEM>3,()=>{take.MEM--;},()=>{take.MEM++;});
+    give(()=>kept.BACKLOG&&take.BACKLOG>3,()=>{take.BACKLOG--;},()=>{take.BACKLOG++;});
     give(()=>kept.MEM&&take.MEM>2,()=>{take.MEM--;},()=>{take.MEM++;});
     give(()=>kept.MESSAGES&&take.MESSAGES>2,()=>{take.MESSAGES--;},()=>{take.MESSAGES++;});
     give(()=>kept.MEM&&take.MEM>1,()=>{take.MEM--;},()=>{take.MEM++;});

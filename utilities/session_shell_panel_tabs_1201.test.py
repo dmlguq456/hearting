@@ -1,6 +1,7 @@
-"""12-01: the side panel's middle is one of three tabs, `작업 │ 요청 N │ 기록`.
+"""12-01: the side panel's middle is one of three tabs, `작업 N │ 요청 N │ 기록`.
 
-* the tab row stands under NOW: the shown tab bright and bold, the others dim; `N` counts the received requests still open or partial;
+* the tab row stands under NOW: the shown tab bright and bold, the others dim; `요청`'s `N` counts the received requests still open or partial
+  (12-02: `작업`'s the route box head's, `session_shell_records_room_1202.test.py`);
 * the frame stands alike in every tab: every row from the head to QUESTIONS' end, and RESOURCES, USAGE and the last row on the same rows
   (widths 36, 50, 69; heights 14 to 60; NOW and TITLE on several rows, a tidy notice, no question or three, a backend that sends no usage),
   and a 30-row window leaves the middle eight rows at least, the question and the failure row shown;
@@ -78,8 +79,11 @@ def heads(rows):
     return {row.strip("│ ╭─0123456789").split(" ")[0] for row in rows}
 
 
+TAB_ROW = " │ 기록"   # (12-02: `작업` may carry its count, `작업 2 │`)
+
+
 def tab_row(view):
-    at = find(view["rows"], "작업 │")
+    at = find(view["rows"], TAB_ROW)
     return at, view["parts"][at]
 
 
@@ -90,9 +94,9 @@ class TabRow(unittest.TestCase):
             at, parts = tab_row(view)
             self.assertGreater(at, find(view["rows"], "NOW"), tab)
             self.assertLess(at, find(view["rows"], "QUESTIONS"), tab)
-            self.assertEqual(view["rows"][at].strip("│ "), "작업 │ 요청 2 │ 기록")
+            self.assertEqual(view["rows"][at].strip("│ "), "작업 2 │ 요청 2 │ 기록")
             shown = [p for p in parts if p["text"].strip() and p["text"].strip() != "│"]
-            self.assertEqual([p["text"] for p in shown], ["작업", "요청 2", "기록"])
+            self.assertEqual([p["text"] for p in shown], ["작업 2", "요청 2", "기록"])
             for name, part in zip(TABS, shown):
                 if name == tab:
                     self.assertTrue(part.get("bold"), tab)
@@ -111,7 +115,7 @@ class TabRow(unittest.TestCase):
 
     def test_new_window_shows_work(self):
         view, = render({})
-        self.assertTrue(next(p for p in tab_row(view)[1] if p["text"] == "작업").get("bold"))
+        self.assertTrue(next(p for p in tab_row(view)[1] if p["text"].startswith("작업")).get("bold"))
         self.assertIn("ROUTE", "".join(view["rows"]))
 
 
@@ -130,7 +134,7 @@ class Frame(unittest.TestCase):
         q = find(rows, "QUESTIONS")
         end = next((i for i in range(q, len(rows)) if "╰" in rows[i]), q) if q >= 0 and "╭" in rows[q] else q
         if end < 0:
-            end = find(rows, "작업 │")
+            end = find(rows, TAB_ROW)
         foot = next(i for i in range(end + 1, len(rows))
                     if rows[i].strip("│ ").startswith(("RESOURCES", "USAGE", "atlas")) or "⚙" in rows[i])
         return rows[:end + 1], foot, rows[foot:]
@@ -141,7 +145,7 @@ class Frame(unittest.TestCase):
         views = render(*cases)
         for i in range(0, len(cases), 3):
             frames = [self.frame(view["rows"]) for view in views[i:i + 3]]
-            self.assertGreaterEqual(find(views[i]["rows"], "작업 │"), 0, cases[i])
+            self.assertGreaterEqual(find(views[i]["rows"], TAB_ROW), 0, cases[i])
             if cases[i].get("questions", 1):
                 self.assertGreaterEqual(find(views[i]["rows"], "QUESTIONS"), 0, cases[i])
             for tab, other in zip(TABS[1:], frames[1:]):
@@ -199,7 +203,7 @@ class Tabs(unittest.TestCase):
 
     def test_head_lists_neither_part_in_any_tab(self):
         for view in render(*({"tab": tab} for tab in TABS)):
-            head = view["rows"][:find(view["rows"], "작업 │")]
+            head = view["rows"][:find(view["rows"], TAB_ROW)]
             self.assertFalse(any("STATUS" in row or "BACKLOG" in row for row in head))
 
 
@@ -269,7 +273,7 @@ class Untouched(unittest.TestCase):
             self.assertEqual({v["json"] for v in views[i:i + 4]}, {views[i]["json"]}, cases[i])
         bottom = views[0]
         self.assertTrue({"popup:STATUS", "popup:BACKLOG"} <= {h["action"] for h in bottom["hits"] if h["row"] == 1})
-        self.assertNotIn("작업 │", "".join(bottom["rows"]))
+        self.assertNotIn(TAB_ROW, "".join(bottom["rows"]))
 
 
 if __name__ == "__main__":

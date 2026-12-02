@@ -109,7 +109,7 @@ assert(/^│  REPO   hearting \(branch ✓\)  wt 12 +│$/.test(all[1]),all[1]);
 assert(g<0&&!ls.some(l=>/SESSION/.test(l)),ls.join('\n'));
 assert(pe===2&&se===3&&mo===se+1,ls.join('\n'));   // (index 0 is the frame's top line, 1 the REPO row)
 // The SESSION group: MODEL (11-27: the context reading at its right end, no CTX row), TITLE, NOW, the tab row, QUESTIONS, then the tab's own: the route box (work), MESSAGES (requests), STATUS and MEM (records).
-const head=[/^ MODEL .* 41%$/,/^ TITLE /,/^ NOW /,/^ 작업 │ 요청 │ 기록/,/^╭─ 1 QUESTIONS/];
+const head=[/^ MODEL .* 41%$/,/^ TITLE /,/^ NOW /,/^ 작업( \d+)? │ 요청 │ 기록/,/^╭─ 1 QUESTIONS/];   // (12-02: `작업 2`, its routes)
 const ordered=(x,tail)=>{const o=[...head,...tail].map(re=>headAt(x,re));return o.every((y,k)=>y>se&&(!k||y>o[k-1]))?'':o+'\n'+x.join('\n');};
 assert.equal(ordered(ls,[/^STATUS +›$/,/^MEM +›$/]),'');
 assert.equal(ordered(inside(draw({status:doc(),question:true,peers:true,height:70,tab:'work'})),[/^╭─ 2 ROUTE/]),'');

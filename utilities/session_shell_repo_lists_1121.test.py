@@ -459,10 +459,10 @@ class BackendTest(unittest.TestCase):
         self.assertTrue(all(i["mark"] == "" and i["key"].startswith("i:") for i in items))
         self.assertEqual([(i["date"], i["kind"], i["state"], i["area"]) for i in items], [("", "tbd", "", ""), ("2026-11-20", "tbd", "", ""), ("", "tbd", "", "")])
         self.assertTrue(all("priority" not in i for i in items))                  # the number is not drawn, so it is not sent
-        # No item ranked: none chosen (no date or Discuss fills a place). Three at most.
+        # No item ranked: none chosen (no date or Discuss fills a place). Five at most (12-02; three until then).
         self.assertEqual(self.status.panel_backlog_items(self.status.parse_backlog(BACKLOG.splitlines()), "")[0], [])
         four = RANKED.replace("- 정해지지 않은 일\n", "- 정해지지 않은 일\n  priority: 1\n")
-        self.assertEqual([i["text"] for i in self.status.panel_backlog_items(self.status.parse_backlog(four.splitlines()), "")[0]], ["일 둘", "정해지지 않은 일", "일 하나"])
+        self.assertEqual([i["text"] for i in self.status.panel_backlog_items(self.status.parse_backlog(four.splitlines()), "")[0]], ["일 둘", "정해지지 않은 일", "일 하나", "다른 일"])
         # A wrong value leaves the item unranked and the document opens (0, a sign, a fraction, a word, two different numbers); the same number twice is it.
         for value in ("0", "-1", "1.5", "first", "1 2"):
             body = "## A\n- 하나\n  priority: %s\n- 둘\n  priority: 3\n" % value
@@ -850,7 +850,7 @@ console.log(JSON.stringify(out));
             for _ in range(per if g < groups - 1 else items - n):
                 n += 1
                 out += ["- %s %d — 제목이 한 줄로 이어지는 시험용 글입니다" % (title, n), "  date: 2026-11-%02d" % (n % 28 + 1), "  source: 시험용 출처 %d" % n,
-                        *(["  priority: %d" % n] if n <= 5 else []),       # (11-26, panel B: the first five ranked, so the panel has its three)
+                        *(["  priority: %d" % n] if n <= 5 else []),       # (11-26, panel B: the first five ranked; 12-02: the panel has all five)
                         "  note: " + ("시험용 맥락이 길게 이어집니다 " * 40)[:note]]
             out.append("")
         return "\n".join(out) + "\n"
@@ -861,7 +861,7 @@ console.log(JSON.stringify(out));
             self.assertGreater(len(body.encode()), size_at_least)
             self.backlog(body)
             got = self.status.panel_lists(self.cwd, self.page(), {})["backlog"]
-            self.assertEqual((got["total"], len(got["items"]), got["more"]), (count, 3, False))
+            self.assertEqual((got["total"], len(got["items"]), got["more"]), (count, 5, False))
             answer = self.popup("list")
             self.assertIn("board", answer, count)                                         # the board stands: not the document read whole
             self.assertLessEqual(len(json.dumps({"id": 0, **answer}, ensure_ascii=False).encode()), self.shell.BACKLOG_ANSWER_BYTES)
@@ -889,7 +889,7 @@ console.log(JSON.stringify(out));
             self.backlog(self.long_backlog(2000, note=60))
             got = self.status.panel_lists(self.cwd, self.page(), {})["backlog"]
             self.assertTrue(got["more"] and 0 < got["total"] < 2000, got)
-            self.assertTrue(got["has_doc"] and len(got["items"]) == 3)
+            self.assertTrue(got["has_doc"] and len(got["items"]) == 5)
             answer = self.popup("list")
             self.assertIn("board", answer)
             self.assertTrue(answer["board"]["cut"])                                       # the host draws `read N · more in backlog.md`
