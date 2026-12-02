@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -12,6 +13,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import frame_repository
@@ -1926,6 +1928,39 @@ def reclaimable_reservations(root: str | Path, data: dict[str, Any], now: float)
                for reservation in data.get("reservations", {}).values())
 
 
+def _become_subreaper() -> bool:
+    """Adopt the worker's orphans: `setsid` or a double fork cannot leave this lineage."""
+    try:
+        import ctypes
+        return ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    except (OSError, AttributeError):
+        return False
+
+
+def _reap_adopted(runtime: int) -> None:
+    """Collect exited adopted orphans, never awaiting a live one; the runtime's status stays for its wait."""
+    with contextlib.suppress(ChildProcessError):
+        while (found := os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)) and found.si_pid != runtime:
+            os.waitpid(found.si_pid, os.WNOHANG)
+
+
+def _record_lineage_empty(jobs: Path, attempt_id: str) -> None:
+    """Last act: with every zombie collected, only ECHILD says no child is left; a live one
+    answers `(0, 0)` and nothing waits for it. Any failure keeps today's verdict path."""
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    with contextlib.suppress(Exception):
+        from dispatch_contract import annotate_attempt_row_if, parse_registry_metadata
+        with contextlib.suppress(ChildProcessError):
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+            return
+        own = f"{os.getpid()}:{process_starttime(os.getpid())}"
+        # Only this governor's exact row leader; a supervisor closes the row before it ends.
+        annotate_attempt_row_if(jobs, attempt_id, {"lineage_empty": own}, lambda fields: own == ":".join(
+            parse_registry_metadata(fields[5]).get(key, "") for key in ("pid", "pid_start")),
+            statuses=frozenset({"open", "running", "done", "killed", "cancelled"}))
+
+
 @frame_repository.process_entry
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -2127,8 +2162,12 @@ def main() -> int:
         child_env = dict(os.environ)
         child_env.pop(RESERVATION_ENV, None)
         returned = None
+        jobs, attempt = os.environ.get("AGENT_DISPATCH_JOBS"), os.environ.get("AGENT_DISPATCH_ATTEMPT_ID")
+        lineage = args.worker_class == "dispatch" and bool(jobs and attempt) and _become_subreaper()
         try:
             child = subprocess.Popen(command, **frame_repository.child_options(env=child_env))
+            if lineage:
+                signal.signal(signal.SIGCHLD, lambda *_: _reap_adopted(child.pid))
             return_code = child.wait()
             # Keep the existing group-drain wait, but make the single scan
             # inside release's state lock authoritative. A second scan after
@@ -2136,6 +2175,8 @@ def main() -> int:
             while True:
                 returned = release(args.root, token)
                 if returned["status"] == "released":
+                    if lineage:
+                        _record_lineage_empty(Path(jobs), attempt)
                     return return_code
                 if os.getpgrp() == os.getpid() and returned.get("reason") in {
                     "group-descendants-live", "group-observation-incomplete"
