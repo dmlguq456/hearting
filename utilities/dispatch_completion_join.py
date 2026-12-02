@@ -1394,6 +1394,51 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
     return list(dict.fromkeys(lines))
 
 
+def _group_gap_starts(receipt: dict, jobs: str) -> dict[str, str]:
+    """A `Next ready` start for each child whose sealed parallel group can continue now: the group
+    start's own discovery finds one member that ended without a result (process ended), the others
+    passed, and no successor is sealed yet. A dead leg's line replaces its inspection, so the owner
+    sees one step; a still-running peer keeps the ordinary lines. {} when unsure (advisory only)."""
+    starts: dict[str, str] = {}
+    found: dict[tuple[str, str], str] = {}
+    if not jobs:
+        return starts
+    for child in receipt.get("children") or ():
+        try:
+            meta = exact_attempt_row(Path(jobs), child["attempt_id"]).metadata
+            group = meta.get("batch_group")
+            if (meta.get("dispatch_depth") != "2" or meta.get("worker_type") in {"frame", "owner"}
+                    or not group or not meta.get("batch_manifest_sha256")):
+                continue
+            from route_identity import route_hash
+            import worker_bootstrap
+            route_file = Path(meta["route_file"])
+            route = json.loads(route_file.read_text())
+            if route.get("route_hash") != route_hash(route) or route["route_hash"] != meta.get("route_hash"):
+                continue
+            if "_join_dispatch_batch" not in sys.modules:
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("_join_dispatch_batch",
+                                                              ROOT / "utilities/dispatch-batch.py")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                sys.modules["_join_dispatch_batch"] = module
+            batch = sys.modules["_join_dispatch_batch"]
+            key = (str(route_file), group)
+            if key not in found:
+                found[key] = ""
+                _record, partial = batch.discover_unstarted_partial_group(
+                    Path(jobs), route, batch.parallel_nodes(route, group), group)
+                if partial is not None and batch.partial_gap_lineage(Path(jobs), partial)["seal"] is None:
+                    found[key] = ("Next ready (continues only the leg that ended without a result; passed peers "
+                                  "are kept): " + worker_bootstrap.route_start_command(route_file, partial["gap_leg_id"]))
+            if found[key]:
+                starts[child["attempt_id"]] = found[key]
+        except Exception:  # advisory text only: a wait, an unreadable route or row keeps the receipt as it was
+            continue
+    return starts
+
+
 def _owner_handed_over_lines(route: dict, route_file: Path, node_id) -> list[str]:
     """The checks a finished producing stage handed over when no `qa/test` stage follows it: the owner
     runs them, and one its environment cannot run either stays unverified. [] when none or unreadable."""
@@ -1562,9 +1607,10 @@ def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
                             "the exact release command, or starts the continuation once the gate is released.")
             except (OSError, ValueError, KeyError, JoinContractError):
                 continue  # Legacy/corrupt context retains the exact inspection surface below.
-    commands = [work_commands.get(child["attempt_id"]) or
+    gap_starts = _group_gap_starts(receipt, jobs)
+    commands = list(dict.fromkeys(work_commands.get(child["attempt_id"]) or gap_starts.get(child["attempt_id"]) or
                 completion_harvest_command(child["attempt_id"], child["required_action"],
-                    jobs=jobs) for child in receipt["children"]]
+                    jobs=jobs) for child in receipt["children"]))
     if completed_work and all(child["attempt_id"] in completed_work for child in receipt["children"]):
         notes = [f"The approved route plan names a next leg (index {child['next_leg']['index']}): "
                  f"{child['next_leg']['compose_command']}" for child in receipt["children"] if child.get("next_leg")]

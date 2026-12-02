@@ -148,7 +148,7 @@ if(process.argv.some(arg=>arg.endsWith('/session-shell/host.cjs'))){
 """
 
 # The popups' backend: `session_shell.py backend` with Fleet's machine collection replaced by a synthetic
-# view model, so an open popup here reads no real session or process.
+# view model, so an open popup here reads no real session or process; the panel draws no RESOURCES (below).
 BACKEND = r"""#!{python}
 import os,sys
 if sys.argv[2:]!=['backend']:os.execv({python!r},[{python!r},*sys.argv[1:]])
@@ -165,6 +165,9 @@ m._popup_view_model=vm
 projection=m.panel_projection
 def with_question(*args,**kwargs):
     value=projection(*args,**kwargs)
+    # 12-02: RESOURCES is the shared producer's sample of this machine, taken once a minute for every window of the
+    # fixture, so it stood or not by the fixture's clock and could land between a test's two screens: none here.
+    value['panel']['resources']=[]
     if os.path.exists(os.path.join(os.environ['SUCC_DIR'],'question')):
         value['questions']=[{{'id':'owned-question','revision':'0'*64,'answerable':True,
             'questions':[{{'id':'q','question':'Pending demo question','choices':['Yes','No']}}]}}]
@@ -476,15 +479,6 @@ class SessionShellSuccessionTest(unittest.TestCase):
         self.assertIn(b'after\r', (window.root/'native-read').read_bytes())
 
     @staticmethod
-    def resources_in(window, timeout=20):
-        """12-01: the panel's RESOURCES rows come from a read of the machine that can land after the settle; the middle is the
-        frame's own fixed height, so a screen taken before them and one taken after differ by those rows, not by the notice.
-        Wait until they stand (a deadline; a window that never shows them goes on)."""
-        end = time.monotonic()+timeout
-        while not any('RESOURCES' in line for line in window.screen()['lines']) and time.monotonic() < end:
-            window.pump(.2)
-
-    @staticmethod
     def notice_rows(before, after, pattern):
         """True when the screen is the one it was, except for the panel's one notice line.
 
@@ -499,6 +493,9 @@ class SessionShellSuccessionTest(unittest.TestCase):
         # pushes that row one down (the spacer under it gives the row up): the two rows that differ are the notice and the tab row moved.
         if len(differing) == 2 and differing[1] == differing[0]+1 and after[differing[1]] == before[differing[0]] and '작업' in before[differing[0]]:
             return bool(re.search(pattern, after[differing[0]]))
+        # 12-02: so the tab row stands after it as it stood; a notice standing in its place is not the one change.
+        if any(row not in after for row in before if '작업' in row):
+            return False
         if not differing or not re.search(pattern, after[differing[-1]]):
             return False
         if len(differing) == 1:
@@ -934,7 +931,6 @@ class SessionShellSuccessionTest(unittest.TestCase):
                 first = window.wait_binding(); self.settle(window)
                 native = process_row(window.native_pid())
                 window.fault(fault)
-                self.resources_in(window)
                 window.pump(1.0)
                 before = window.screen()
                 window.point('rel-b')
@@ -1085,7 +1081,7 @@ class SessionShellSuccessionTest(unittest.TestCase):
         return window, first
 
     def assert_switched_without_scrollback(self, window, first, reason):
-        self.resources_in(window)
+        window.pump(1.0)
         before = window.screen()
         window.point('rel-b')
         self.switched(window, first['host_pid'])

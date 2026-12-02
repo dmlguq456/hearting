@@ -33,12 +33,12 @@
   "metadata:opencode": 522,
   "native-bootstrap:agents-total": 52536,
   "unit-catalog:total": 271677,
-  "worker-bootstrap:frame": 7559,
-  "worker-bootstrap:kernel": 5694,
-  "worker-bootstrap:owner": 12632,
-  "worker-bootstrap:review": 6815,
-  "worker-bootstrap:stage": 8481,
-  "worker-bootstrap:support": 5985
+  "worker-bootstrap:frame": 5421,
+  "worker-bootstrap:kernel": 3556,
+  "worker-bootstrap:owner": 9061,
+  "worker-bootstrap:review": 4677,
+  "worker-bootstrap:stage": 5697,
+  "worker-bootstrap:support": 3847
  },
  "codex_bootstrap_correction": {
   "recorded_at": "2026-11-29",
@@ -46,8 +46,8 @@
  },
  "worker_bootstrap_correction": {
   "recorded_at": "2026-12-01",
-  "version": "v4.87.7",
+  "version": "v4.87.11",
   "scope": "worker-bootstrap and unit-catalog measurements only",
-  "reason": "Every worker type had outgrown the 2026-07-28 values (kernel 2121, owner 2868) and the fixed 4,096-byte worker budget, so both always warned and further growth went unseen. Re-recorded at today's measurement, frame added, so the ordinary 5% baseline warning shows growth from here. native-bootstrap:agent-modes-total was the old name of unit-catalog:total."
+  "reason": "Every worker type had outgrown the 2026-07-28 values (kernel 2121, owner 2868) and the fixed 4,096-byte worker budget, so both always warned and further growth went unseen. Re-recorded at today's measurement, frame added, so the ordinary 5% baseline warning shows growth from here. native-bootstrap:agent-modes-total was the old name of unit-catalog:total. The worker-bootstrap values were re-recorded again after the shared worker text was trimmed (kernel 5694 to 3556), so growth is measured from the trimmed size."
  }
 }

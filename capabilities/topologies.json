@@ -97,7 +97,10 @@
     "docs": {
       "capability": "autopilot-draft"
     },
-    "admin": null,
+    "admin": {
+      "capability": "autopilot-draft",
+      "mode": "doc"
+    },
     "other": null
   },
   "field_harness_weights": {
