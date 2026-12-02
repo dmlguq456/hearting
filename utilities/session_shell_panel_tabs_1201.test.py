@@ -380,8 +380,10 @@ class LowWindow(unittest.TestCase):
             folds = route_box(old[i]["rows"])[0] < whole[i // (3 * len(heights))]
             if where.get("model") == "A36" and where["height"] >= 40:
                 self.assertFalse(folds, where)
-            if not folds:
-                # where the work tab's route box stands whole every tab is the tabs' before, byte for byte (rows and presses)
+            grew = route_box(new[i]["rows"])[0] > route_box(old[i]["rows"])[0]
+            if not folds or not grew:
+                # where the work tab's route box stands whole, or no larger than before, every tab is the tabs' before, byte for
+                # byte (rows and presses): the three rows go only where that box grows
                 self.assertEqual([view["digest"] for view in new[i:i + 3]], [view["digest"] for view in old[i:i + 3]], where)
             # the frame's rows with words stay, in their order; only the empty row under the tab row and rules go, three at most
             (head, foot, rest), (head2, _, rest2) = Frame.frame(old[i]["rows"]), Frame.frame(new[i]["rows"])
