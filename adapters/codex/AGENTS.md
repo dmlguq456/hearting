@@ -74,8 +74,8 @@ Before unapproved material work, present the §0.4 intent card (진행 / 수정 
 destructive or external-facing work. Delegate a read-only job with `--unit <unit>`
 (`general/explore`); a short check or lookup adds `--ephemeral` (no record,
 §0.2.1). Claude/Codex start native subagent calls this way when sure. Fix an
-error here when it names the line; otherwise hand it over before reading:
-`--unit qa/root-cause` for the cause, `--shape solo --field code` to find and fix.
+error here when it names the line; otherwise run `--unit qa/root-cause` before
+reading; fix by its report: small here, else `--shape solo --field code`.
 
 ## Following the runtime
 
