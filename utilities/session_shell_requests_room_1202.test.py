@@ -3,7 +3,8 @@
 
 1. a tall requests tab shows five messages, a long one on two rows (before: three, one row each);
 2. in a low window (18 to 30 rows) the middle does not overflow and gives way in its order (the second rows, the oldest message's first; then
-   the fifth and fourth messages; then as before), never showing fewer request rows or messages than the panel before at the same height;
+   the fifth and fourth messages; then as before), never showing fewer request rows or messages than the panel before at the same height,
+   and (12-02, merged with v4.90.2's frame rows) a taller window never fewer messages beside the same request rows;
 3. the frame stands on the same rows in every tab with messages on two rows (also `session_shell_panel_tabs_1201` and
    `session_shell_records_room_1202`, whose frame tests take a two-row message input);
 4. a press on a message's second row opens the MESSAGES popup, as its first row does;
@@ -157,6 +158,22 @@ class RequestsRoom(unittest.TestCase):
             box, count = BEFORE[(case["questions"], case["width"])][case["height"] - 18]
             self.assertGreaterEqual(box_rows(rows), box, (label, rows))
             self.assertGreaterEqual(len(shown), count, (label, rows))
+
+    def test_2b_a_taller_window_never_shows_fewer_messages_beside_the_same_requests(self):
+        # 12-02 (the merge with v4.90.2's frame rows that give way where the work tab's middle stands larger): a row higher the frame may keep
+        # them again; the fourth and fifth messages and the second rows then stand as they would there, so only the box taking its two-row
+        # form (more request rows) folds messages in a taller window.
+        groups = [(q, width) for q in (0, 1) for width in (36, 50, 60)]
+        cases = [{"width": width, "height": height, "questions": q, "lean": True} for q, width in groups for height in range(18, 46)]
+        views = render(*cases)
+        for i in range(len(cases) - 1):
+            if cases[i + 1]["height"] < cases[i]["height"]:
+                continue
+            now, taller = views[i]["rows"], views[i + 1]["rows"]
+            if box_rows(taller) == box_rows(now):
+                rows = lambda shown: sum(1 + (second is not None) for _first, second in shown)
+                self.assertGreaterEqual(len(messages(taller)), len(messages(now)), (cases[i], now, taller))
+                self.assertGreaterEqual(rows(messages(taller)), rows(messages(now)), (cases[i], now, taller))
 
     def test_3_the_frame_stands_alike_in_every_tab_with_messages_on_two_rows(self):
         inputs = ({}, {"questions": 1}, {"questions": 3}, {"questions": 1, "usage": False})
