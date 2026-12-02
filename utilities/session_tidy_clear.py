@@ -2837,19 +2837,20 @@ def run_helper(seat_key: str, nonce: str, *, wait: Optional[Callable[[str, int],
     req, result = turn_ended(req)
     if req is None:
         return result
-    screen_doubt, doubt_looks = "", 0   # the shell host's last non-answer, kept for the notice
+    screen_wait = {"shell-no-answer"}
+    if req.get("origin") != "idle" and (req.get("seat") or {}).get("kind") == "pane":
+        # An unreadable pane look returns before acquiring the compact claim.
+        screen_wait.add("screen-unknown")
+    screen_doubt, doubt_looks = "", 0   # keep the last screen doubt for the notice
     while True:
         verdict = steward(path, nonce, pane)
         outcome, reason = verdict.get("cleared", "failed"), verdict.get("reason", "")
         if reason == "expired" and screen_doubt:
             reason = screen_doubt           # the last thing seen was the doubt itself
-        elif reason not in ("expired", "shell-no-answer"):
+        elif reason != "expired" and reason not in screen_wait:
             screen_doubt, doubt_looks = "", 0
-        if reason == "shell-no-answer" and outcome in {"queued", "skipped"}:
-            # A panel host taking over (an upgrade, a restart) answers nothing for a moment. The
-            # idle path already waits such a doubt out inside its booking; this one waits for
-            # ``SCREEN_DOUBT_LOOKS`` looks, because a host that is gone for good reads the same.
-            # It also covers the idle booking's /compact step (no origin check here).
+        if reason in screen_wait and outcome in {"queued", "skipped"}:
+            # Revalidate the booking and let the steward check the screen again within the bound.
             screen_doubt, doubt_looks = reason, doubt_looks + 1
             checked, why = (reobserve_request(path, nonce, sleep=sleep) if doubt_looks < SCREEN_DOUBT_LOOKS
                             else (None, "expired"))
@@ -2858,8 +2859,9 @@ def run_helper(seat_key: str, nonce: str, *, wait: Optional[Callable[[str, int],
                 continue
             if why == "superseded":
                 return "superseded"
-            return "skipped" if _finish(seat_key, nonce, "skipped",
-                                        reason if why == "expired" else why) else "superseded"
+            reason = reason if why == "expired" else why
+            detail = str(verdict.get("detail") or "") if reason == "screen-unknown" else ""
+            return "skipped" if _finish(seat_key, nonce, "skipped", reason, detail=detail) else "superseded"
         if reason == "idle-card-observation-unavailable" and outcome in {"queued", "skipped"}:
             checked, why = reobserve_request(path, nonce, sleep=sleep)
             if checked is not None:
