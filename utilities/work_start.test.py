@@ -1316,8 +1316,7 @@ class WorkStartTest(unittest.TestCase):
              mock.patch("dispatch_replacement._terminal_absent", side_effect=AssertionError("no log to read")), \
              split_patch("dispatch_contract.attempt_process_quiescence",
                         return_value=SimpleNamespace(state="quiescent", reason="process-absent")), \
-             mock.patch("dispatch_capacity_evidence.harness_hold", return_value=None), \
-             mock.patch("dispatch_replacement_batch.command", return_value=None):
+             mock.patch("dispatch_capacity_evidence.harness_hold", return_value=None):
             result = W.start_work(self.route, self.path, self.jobs, run=run)
         self.assertEqual(len(launched), 1, result)
         self.assertEqual(result["state"], "running", result)

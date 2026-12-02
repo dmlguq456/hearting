@@ -293,8 +293,8 @@ check. `fix`, `outcome` and `edit` follow the same scope judgment regardless of 
 or verb count. In the current Git worktree, read, edit, check and reply. Turn hooks record
 successive edits automatically. A new worktree or exploring several modules to find a cause
 uses an explicit route. When an error names the line to fix, the session fixes it; otherwise it
-hands the work over before reading: `--unit qa/root-cause` when only the cause is needed,
-`--shape solo --field code` for the cause and the fix together.
+runs `--unit qa/root-cause` before reading and, from the report's narrowed fix, fixes a small
+one itself or opens `--shape solo --field code`.
 
 Keep small document edits that fit this scope in the opening session's conversation.
 When a separate reading or writing task becomes clear, delegate only that task. In a
@@ -392,8 +392,8 @@ the kind's default, `frame` when a frame proposal's leg names it or its proposed
 kind supplies it. A `direct`, `solo` or `team` compose names `--capability`,
 `--field`, or both; naming neither is refused with the missing option named,
 and nothing silently becomes code. A field alone opens its default kind;
-`admin` and `other` have none and come with a kind (`--capability
-autopilot-draft --field admin`). A framed route records no field of its own; its
+`other` has none and comes with a kind (`--capability autopilot-draft
+--field other`). A framed route records no field of its own; its
 frame proposes one per leg. A route sealed before fields reads its kind's
 default field below; its record is not rewritten. Field names are the same
 English words in every language.
@@ -406,7 +406,7 @@ English words in every language.
 | `lab` | `autopilot-lab` setup | `autopilot-lab` |
 | `research` | `autopilot-research` | `autopilot-research` |
 | `docs` | `autopilot-draft` | `autopilot-draft`, `autopilot-refine`, `autopilot-apply`, `analyze-project` doc and paper |
-| `admin` | — (name a kind) | — |
+| `admin` | `autopilot-draft` doc | — |
 | `other` | — (name a kind) | `analyze-user` |
 
 `capabilities/topologies.json` (`fields`, `field_default_recipes`, each recipe's
@@ -919,8 +919,8 @@ Reconfirm only a material change to the primary capability, scope, completion
 criterion, destructive risk, or touched external system.
 
 **Sealed intent.** The prompt file's optional leading lines `의도:` /
-`Intent:`, `왜:` / `Why:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:` (up to three,
-`;`-separated) and `완료:` / `Done:` are the intent; they are read from the
+`Intent:`, `왜:` / `Why:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:` (`;`-separated)
+and `완료:` / `Done:` are the intent; they are read from the
 sealed request text whenever needed, and without an intent line the request's
 first sentence is a marked draft. When a route is first written, the runtime
 may keep the person's words explicitly quoted in its assignment in
@@ -929,7 +929,8 @@ credentials masked and the first write kept. A latest session utterance is not
 proof of this task's intent. Old unbound excerpts remain stored but are not
 displayed. Every leg uses its confirmed frame assignment, not the session. Nothing is
 required or refused. The `[경로]` notice shows these as `[의도]` lines, and a
-route without a frame-review release hands them to its owner and every worker.
+route without a frame-review release hands them to its owner and the request as written
+to its stage, review and support workers.
 Questions and gates are unchanged.
 
 Source work remains traceable through an explicit workflow or the §0.2.1

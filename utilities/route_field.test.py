@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -62,7 +63,7 @@ class FieldRegistryTest(unittest.TestCase):
             "plan": ("autopilot-spec", None), "design": ("autopilot-design", None),
             "code": ("autopilot-code", None), "lab": ("autopilot-lab", "setup"),
             "research": ("autopilot-research", None), "docs": ("autopilot-draft", None),
-            "admin": None, "other": None})
+            "admin": ("autopilot-draft", "doc"), "other": None})
 
     def test_a_drifted_vocabulary_or_pairing_is_refused(self):
         def recipe(registry, capability):
@@ -78,6 +79,9 @@ class FieldRegistryTest(unittest.TestCase):
              "per-mode field"),
             ("default recipe disagrees", lambda r: r["field_default_recipes"].update(
                 plan={"capability": "autopilot-code"}), r"field_default_recipes\[plan\]"),
+            # Only a field no kind defaults to (admin) may open another field's kind; other has analyze-user.
+            ("default recipe of a claimed field disagrees", lambda r: r["field_default_recipes"].update(
+                other={"capability": "autopilot-draft"}), r"field_default_recipes\[other\]"),
             ("default recipe unknown", lambda r: r["field_default_recipes"].update(
                 lab={"capability": "autopilot-lab", "mode": "nope"}), "unknown recipe"),
             ("weights table missing", lambda r: r.pop("field_harness_weights"), "field_harness_weights must be"),
@@ -194,13 +198,45 @@ class FieldComposeTest(F.FramedBase):
                 self.assertIn("--capability", message)
                 self.assertIn("--field", message)
 
-    def test_admin_or_other_alone_asks_for_the_kind(self):
-        for field in ("admin", "other"):
-            with self.subTest(field=field):
-                with self.assertRaisesRegex(ValueError, rf"^compose-capability-required:--field {field} .*--capability"):
-                    self.decided(field=field)
+    def test_admin_alone_opens_the_document_kind(self):
+        # Routing remainder piece D (12-02): paperwork opens the document kind, as docs alone does.
+        evidence = dict(shape="solo", registered_headless_evidence=T.registered_headless())
+        route = self.decided(field="admin", **evidence)
+        self.assertEqual((route["capability"], route["capability_mode"]), ("autopilot-draft", "doc"))
+        self.assertEqual((route["field"], route["field_source"]), ("admin", "explicit"))
+        self.assertEqual(self.basis(route, "compose-capability"),
+                         {"axis": "compose-capability", "signal": "autopilot-draft", "source": "field-default"})
+        R.verify_route(json.loads(json.dumps(route)), R.ROOT)
+        docs = self.decided(field="docs", **evidence)
+        self.assertEqual([n["id"] for n in route["nodes"]], [n["id"] for n in docs["nodes"]])
+
+    def test_other_alone_still_asks_for_the_kind_in_the_same_words(self):
+        with self.assertRaises(ValueError) as refused:
+            self.decided(field="other")
+        self.assertEqual(str(refused.exception),
+                         "compose-capability-required:--field other (field other has no default recipe; also name "
+                         "--capability, e.g. --capability autopilot-draft --field other)")
         route = self.decided(capability="analyze-user", capability_mode="init", field="other")
         self.assertEqual((route["field"], route["field_source"]), ("other", "explicit"))
+
+    def test_the_admin_default_leaves_other_routes_as_they_were_but_the_registry_digests(self):
+        load = R.TOPO.load_registry
+
+        def without_admin_default(*args, **kwargs):
+            registry = load(*args, **kwargs)
+            if isinstance(registry.get("field_default_recipes"), dict):
+                registry["field_default_recipes"]["admin"] = None
+            return registry
+        for kw in (dict(capability="autopilot-draft", capability_mode="doc", field="admin"),
+                   dict(capability="autopilot-draft", field="admin"), dict(field="docs")):
+            with self.subTest(**kw):
+                after = self.decided(**kw)
+                with mock.patch.object(R.TOPO, "load_registry", side_effect=without_admin_default):
+                    before = self.decided(**kw)
+                changed = {key for key in set(before) | set(after) if before.get(key) != after.get(key)}
+                self.assertLessEqual(changed, {"registry_digest", "capability_registry_digest", "route_hash", "route_id"})
+                self.assertEqual((after["capability"], after["capability_mode"], after["field"], after["field_source"]),
+                                 ("autopilot-draft", "doc", kw["field"], "explicit"))
 
     def test_an_unknown_field_is_refused(self):
         for value in ("dev", "Code", "개발"):
@@ -277,7 +313,7 @@ class FieldComposeTest(F.FramedBase):
         def run(*extra):
             return subprocess.run(base + list(extra), text=True, capture_output=True, env=env, check=False)
         for extra, needle in ((["--field", "nope"], "capability-route: compose-field-unknown:nope (fields: plan,"),
-                              (["--field", "admin"], "capability-route: compose-capability-required:--field admin"),
+                              (["--field", "other"], "capability-route: compose-capability-required:--field other"),
                               ([], "capability-route: compose-capability-required:direct")):
             with self.subTest(extra=extra):
                 refused = run(*extra)
@@ -289,6 +325,10 @@ class FieldComposeTest(F.FramedBase):
         self.assertEqual((explained["capability"], explained["shape"]), ("autopilot-spec", "direct"))
         self.assertIn("\n  field plan (explicit)\n", named.stderr)
         self.assertIn(" · slug plan-record-correction", named.stderr)
+        admin = run("--field", "admin")
+        self.assertEqual(admin.returncode, 0, admin.stderr)
+        self.assertEqual(json.loads(admin.stdout.strip().splitlines()[-1])["capability"], "autopilot-draft")
+        self.assertIn("\n  field admin (explicit)\n", admin.stderr)
         kind = run("--capability", "autopilot-code")
         self.assertEqual(kind.returncode, 0, kind.stderr)
         self.assertIn("\n  field code (preset)\n", kind.stderr)
