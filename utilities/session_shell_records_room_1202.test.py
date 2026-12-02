@@ -53,7 +53,8 @@ const backlog=c=>c.backlog==='none'?undefined:{word:'BACKLOG',has_doc:true,total
   counts:{fix:20,task:90,note:10,tbd:8,topics:39,...(c.backlog==='old'?{}:{items:128})},items:ITEMS.slice(0,c.items??8)};
 const model=c=>({styles,colors:256,tag:'[e9]',repo_side:[P('hearting')],repo:[P('hearting')],selected:[P('Opus high')],context_side:[P('52%')],
   session_title:'Records room',now:'Comparing the records tab',route_count:c.routes??4,route_total:c.routes??4,routes:Array.from({length:c.routes??4},(_,i)=>route(i)),
-  ...(c.label?{route_label:c.label}:{}),requests:requests(c.requests??2),messages:[],
+  ...(c.label?{route_label:c.label}:{}),requests:requests(c.requests??2),
+  messages:(c.messages?['Review is ready: the records tab keeps its frame and the second rows fold first','Please check the tab row count and the press areas before the merge','Short of rows the second rows of the oldest messages give way first','The requests tab shows up to five messages and a long one on two rows','ok']:[]).map(text=>({way:'←',who:'[b2]',harness:'codex',when:'09:01',kind:'notice',text,body:text})),
   status_doc:{word:'STATUS',has_doc:true,total:5,items:[]},backlog_doc:backlog(c),memory_items:MEM.slice(0,c.mem??6),
   ...(c.usage===false?{quota:[P('5h 12%'),P(' │ '),P('7d 52%')]}:{usage:['claude','codex','opencode'].map(harness=>({harness,parts:[P('7d 52%')]}))})});
 const briefOf=c=>()=>(c.questions??0)?{count:c.questions,answerable:true,label:'QUESTIONS',
@@ -187,7 +188,8 @@ class RecordsRoom(unittest.TestCase):
             self.assertEqual(sum(1 for r in view["rows"] if TAB_ROW.search(r)), 1)
 
     def test_4_the_frame_stands_alike_in_every_tab_with_records_on_two_rows(self):
-        inputs = ({}, {"questions": 1}, {"questions": 3}, {"questions": 1, "usage": False})
+        # (12-02: with messages on two rows in the requests tab too, `session_shell_requests_room_1202.test.py`)
+        inputs = ({}, {"questions": 1}, {"questions": 3}, {"questions": 1, "usage": False}, {"questions": 1, "messages": True})
         cases = [{"tab": tab, "width": width, "height": height, "lean": True, **given}
                  for given in inputs for width in (36, 50, 69) for height in range(14, 61) for tab in TABS]
         views = render(*cases)

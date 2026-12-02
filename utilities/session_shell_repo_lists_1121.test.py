@@ -287,7 +287,7 @@ for(const {buttons,repoPresses,messages,count} of result){
   assert.equal(repoPresses,0,JSON.stringify(result));
   assert.equal(count,7-messages,JSON.stringify(result));
 }
-assert.deepEqual([result[1].messages,result[1].count],[3,4],JSON.stringify(result));
+assert.deepEqual([result[1].messages,result[1].count],[5,2],JSON.stringify(result));   // (12-02: five at most, three from 11-20)
 """)
 
     def test_the_repo_row_ends_in_the_two_buttons_where_the_heads_go_and_gives_way_as_the_bottom_row_does(self):

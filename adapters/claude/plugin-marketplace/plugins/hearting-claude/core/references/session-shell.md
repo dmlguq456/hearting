@@ -506,9 +506,9 @@ received requests still open or partial (none: no number; short of cells `작업
 - **작업 (work)**, a new window's tab: the route box, its `direct` and `dispatch` zones whole and its `request` zone folded to the one request
   that comes first (the order below) and `+N` on its rule (or the lower border), so the zone is three rows at most. A press on `+N` shows the
   requests tab; a press on the request row still opens the MESSAGES popup.
-- **요청 (requests)**: one box of every request, `17 REQUESTS ›` on its top line as QUESTIONS' (no zone rule), in the zone's order (the ones to
-  answer first), each in its `requestForms` form (two rows or one, as the height gives); short of rows it scrolls in place under the wheel, as the
-  route box does. MESSAGES under it.
+- **요청 (requests)**: one box of every request, `17 REQUESTS ›` on its top line (no zone rule), the ones to answer first, each in its
+  `requestForms` form (two rows or one), scrolling short of rows. MESSAGES under it: five, long ones on two rows as MEM's (12-02; short
+  of rows second rows go, oldest first, then to three).
 - **기록 (records)**: STATUS, BACKLOG and MEM under QUESTIONS, one after another, each as a section (the name at the row's start, `›` at its end):
   STATUS its head alone, BACKLOG `BACKLOG 39 · 128 ›` (topics · jobs; `+39` without a job count) and the ranked items, MEM its records on up to
   two rows each (12-02: five of each; short of rows MEM's second rows go, oldest first, then both lists to three, then as before). The head under
@@ -728,7 +728,7 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   setting picks what a route keeps in its one-row form short of cells: `time` the
   elapsed time, `model` its context.
 - MESSAGES (11-26, panel B; the person: "메시지 형식을 좀 더 다듬어", then picked "메시지는 본문과 시각을 한 줄에"): beside the native area one row
-  each, `← [d2] Review is ready                  09:01`: the arrow in its direction's color, the other session's number, the text's first
+  each (12-02: up to two, Tabs), `← [d2] Review is ready                  09:01`: the arrow in its direction's color, the other session's number, the text's first
   meaningful line in the body color (cut with `…` within the cells left), and the time (dim) at the row's right end; harness, kind and the
   delivery state are the MESSAGES popup's. `+N` on the head counts the rest, as before. Under the native area (and before 11-26 beside it) the
   recent messages are two rows each as v4.36.4 drew them (spec rule 31, restored 11-16, the
@@ -869,7 +869,7 @@ observed is left out, never painted as `?` or an estimate. When rows run short t
 RESOURCES (11-18: its GPU rows, then its host rows and name; the idle count goes with its host row); empty rows and a value's further rows
 (title, NOW, a route's title); then (11-20, the person: "MESSAGE, MEM은 좀 더 세로길이 따라서 과감하게 표시 줄을 줄여버려 1~2줄 수준으로" and "NOW·QUESTIONS·ROUTE가
 MESSAGES·MEM보다 먼저 자리를 받게") MESSAGES and MEM go down before any other section gives a row, in this order: MEM's
-every message takes the one-row form (`← [e7] text`; beside the native area every message has it since 11-26, the rows are still counted as two); MEM shows two records;
+every message takes the one-row form (`← [e7] text`; beside the native area every message has it since 11-26, the rows counted as two until 12-02); MEM shows two records;
 MESSAGES two messages; MEM one record; MESSAGES one message (`+N` on its head counts the rest): from six rows (a record is one row since 11-20) down to two rows, then one;
 then the question's extra waiting rows (the third, then the second; 11-28), its action row and the guidance line;
 the structural rows (the SESSION head's own row, which then takes MODEL's value and row; 11-26, panel B: MODEL then stands on its own row and the rule over it on a row B's forms left; the question box's two border lines); then the

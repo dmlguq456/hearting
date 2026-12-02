@@ -27,8 +27,8 @@ const BORDER_ARC=1/4,BORDER_LAP=60;
 const WAIT_BLINK=10;
 // 11-16 (the person: "최대 5개 정도로 늘리고, 그전에 원래 형식으로 돌려"): MESSAGES shows the newest MESSAGES_MAX
 // messages at most, each its head row and its first line (spec rule 31). 11-20 (the person: "대신 MESSAGE도 최대 3개 정도로
-// 다시 줄이고"): three at most.
-const MESSAGES_MAX=3;
+// 다시 줄이고"): three at most. 12-02 (the person: "요청에서 메시지도 마찬가지 맥락으로"): five in the requests tab, each on up to two rows.
+const MESSAGES_MAX=3,MESSAGES_TAB=5;
 // 11-20 (the person: "REPO에 엮어서 구분을 하나 더 두는게 맞을듯" / "REPO ---- SESSION ----"): the panel beside the native area has two groups: REPO
 // (the repository's: its row, GIT, PEERS) and SESSION (this session's: MODEL, CTX, TITLE, NOW, QUESTIONS, the route box, MESSAGES, MEM; 11-27: CTX ends MODEL's row). Each group's head
 // is one row `REPO ────` / `SESSION ────`. REPO's head is the REPO row itself (`REPO hearting · wt 12 ────`, no row more). SESSION's head stands
@@ -1977,7 +1977,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // text), then fewer show from the oldest. The requests this session sent or received stand in the route
     // box (above), once; the popup reads both whole.
     const messages=painted(model.messages);
-    let messageOne=false;
+    let messageOne=false,msgTwo=side?MESSAGES_TAB:0;
     const arrowOf=m=>text(m.way,m.way==='←'?'lvl_g':'loc_repo');
     const bodyOf=m=>String(m.body||m.text||'');
     // 11-22: beside the native area an item of MESSAGES and MEM stands one cell in (a message's second row two), laid out in the cells that leaves.
@@ -2008,17 +2008,20 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     };
     // 11-26 (panel B): beside the native area a message is one row: the arrow, the other session's number, its first meaningful text, and its time
     // at the right end (dim); short of cells the text is cut. Its harness, kind and delivery state are in the MESSAGES popup.
-    const messageRow=m=>itemIn(()=>{
+    // 12-02 (the person: "요청에서 메시지도 마찬가지 맥락으로"): a text that goes on past its row takes a second row as a MEM record's does (`memSplit`,
+    // two cells further in, `…` where it goes on); short of rows the oldest messages' second rows go first (`msgTwo`). Both rows open MESSAGES.
+    const messageRowsOf=(m,two)=>narrow(()=>{
       const lead=[arrowOf(m),text(' '),text(String(m.who||''),'loc_repo'),text(' ')],when=clean(String(m.when||'')).trim(),time=when?[text(when,'dim')]:[];
       const room=inner-size(lead)-(time.length?1+size(time):0);
-      if(room<4)return cut([...lead,text(bodyOf(m),'loc_repo')],inner);
-      const body=cut([text(bodyOf(m),'loc_repo')],room);
-      return [...lead,...body,pad(inner-size([...lead,...body,...time])),...time];
-    });
+      if(room<4)return [cut([...lead,text(bodyOf(m),'loc_repo')],inner)];
+      const [first,rest]=two&&size([text(bodyOf(m))])>room?memSplit(clean(bodyOf(m)),room):[bodyOf(m),''];
+      const body=cut([text(first,'loc_repo')],room);
+      return [[...lead,...body,pad(inner-size([...lead,...body,...time])),...time],...(rest?[[pad(2),...cut([text(rest,'loc_repo')],inner-2)]]:[])];
+    }).map(row=>[pad(1),...row]);
     const messageTotal=messages.length;
     const messagesHead=n=>{const hidden=messageTotal-Math.min(n,messageTotal);return sectionHead([],side?'MESSAGES':'messages',hidden>0?[text('+'+hidden,'loc_repo')]:[]);};
     // The newest messages (in their order, the newest last).
-    const messageRows=n=>n>0?messages.slice(-n).flatMap(m=>messageOne?[messageLine(m)]:[messageTop(m),messageBody(m)]):[];
+    const messageRows=n=>n>0?messages.slice(-n).flatMap((m,i,shown)=>side?messageRowsOf(m,shown.length-1-i<msgTwo):messageOne?[messageLine(m)]:[messageTop(m),messageBody(m)]):[];
     // MEM (spec rule 46; 11-16, v4.36.4's two rows restored, the person: "메모리도 메시지랑 같은 맥락이야"): the
     // newest saved memory records of this repository and the global ones together, newest first,
     // MEM_MAX at most, each a dim head row and, two cells in, its headline in the body color on up to
@@ -2110,7 +2113,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       {name:'BACKLOG',on:!!recordBacklog,max:recordItems.length,head:()=>listHeadOf({name:'BACKLOG',doc:recordBacklog},false),
         rows:n=>{const shown=recordItems.slice(0,n),days=Math.max(5,...shown.map(x=>dayOf(x).length));return shown.map(item=>backlogLine(item,days));},
         action:'popup:BACKLOG',rowAction:i=>'popup:BACKLOG'+(typeof recordItems[i]?.key==='string'&&recordItems[i].key?':'+recordItems[i].key:'')},
-      {name:'MESSAGES',on:messageTotal>0,max:MESSAGES_MAX,head:()=>messagesHead(take.MESSAGES),rows:n=>messageRows(n),action:'popup:MESSAGES'},
+      {name:'MESSAGES',on:messageTotal>0,max:side?MESSAGES_TAB:MESSAGES_MAX,head:()=>messagesHead(take.MESSAGES),rows:n=>messageRows(n),action:'popup:MESSAGES'},
       // (11-20: the head and every record open the MEM popup, the record pressed first on screen: `popup:MEM:<n>`.)
       {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
     const take={},kept={};
@@ -2426,10 +2429,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const lowest=['MEM','MESSAGES','BACKLOG','STATUS'];
     // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows.
     const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,
-      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,memTwo]);
+      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,memTwo,msgTwo]);
     // The give-back's restore: the way back to a state `choices()` recorded.
     const restore=json=>{const v=JSON.parse(json);[keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent]=v;
-      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,memTwo]=v.slice(22,28);};
+      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,memTwo,msgTwo]=v.slice(22,29);};
     resGpus=resourceGpuTotal();
     const ladder=()=>{
     give(()=>side&&resHosts>0&&resGpus>0,()=>{resGpus--;},()=>{resGpus++;});
@@ -2450,6 +2453,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>kept.MEM&&memTwo>0,()=>{memTwo--;},()=>{memTwo++;});
     give(()=>kept.MEM&&take.MEM>3,()=>{take.MEM--;},()=>{take.MEM++;});
     give(()=>kept.BACKLOG&&take.BACKLOG>3,()=>{take.BACKLOG--;},()=>{take.BACKLOG++;});
+    // (12-02, requests tab: MESSAGES the same way, its second rows, the oldest message's first, then its fifth and fourth messages.)
+    give(()=>kept.MESSAGES&&msgTwo>0,()=>{msgTwo--;},()=>{msgTwo++;});
+    give(()=>kept.MESSAGES&&take.MESSAGES>3,()=>{take.MESSAGES--;},()=>{take.MESSAGES++;});
     give(()=>kept.MEM&&take.MEM>2,()=>{take.MEM--;},()=>{take.MEM++;});
     give(()=>kept.MESSAGES&&take.MESSAGES>2,()=>{take.MESSAGES--;},()=>{take.MESSAGES++;});
     give(()=>kept.MEM&&take.MEM>1,()=>{take.MEM--;},()=>{take.MEM++;});
@@ -2535,7 +2541,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const heldGit=keepGit?[...heldRows].filter(i=>gitRows.has(i)).length:0;
       const heldItems=keepLists?lists.reduce((n,e)=>n+Math.min(take[e.name+'_ITEMS'],e.items.length),0):0;
       const before=kept.MESSAGES?Math.min(take.MESSAGES,messageTotal):0;
-      messageHeld=before*(messageOne?1:2);
+      messageHeld=messageRows(before).length;
       messagesShown=before;
       // (12-01: with tabs the messages' held rows stay theirs, so the rules the pool draws stand alike in every tab.)
       let pool=heldGit+heldItems+(view.tabs?0:messageHeld-before);
@@ -2562,7 +2568,6 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       }});
     for(const item of order)add(item.parts,item.action,item.groups);
     const headRows=content.length;
-    let lowerSpare=0;
     // Each section stands whole (its head and the rows it kept), one after another from the top; the
     // rows left over stand between the sections above and MESSAGES·MEM (spec rule 14: those two keep to
     // the panel's bottom, right above the last row), or under the last section when there are none.
@@ -2570,7 +2575,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     for(const s of SECTIONS){
       if(!kept[s.name])continue;
       // QUESTIONS never gives its place to the structural rows above it: those go first (`lastRow`).
-      if(s.name!=='QUESTIONS'&&content.length+topSpare+lower.length+lowerSpare+sectionSize(s)+(['MESSAGES','MEM','STATUS','BACKLOG'].includes(s.name)?footRule():0)>budget-1)break;
+      if(s.name!=='QUESTIONS'&&content.length+topSpare+lower.length+sectionSize(s)+(['MESSAGES','MEM','STATUS','BACKLOG'].includes(s.name)?footRule():0)>budget-1)break;
       if(s.box){
         // The rows the route box takes, for the host's wheel (panel rows, as hits count them).
         const {block,area}=routeBlockOf();
@@ -2590,11 +2595,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         add(boxBottom(key,hidden?hiddenNote('↓',hidden):[],undefined,hidden?hiddenShort('↓',hidden):[]).parts,'question');
         continue;
       }
-      // 11-26 (panel B; the person picked "메시지는 본문과 시각을 한 줄에"): beside the native area a message is one row, `← [d2] Review is ready   09:01`.
+      // 11-26 (panel B; the person picked "메시지는 본문과 시각을 한 줄에"): beside the native area a message is one row, `← [d2] Review is ready   09:01`
+      // (12-02: up to two, `messageRowsOf`).
       if(side&&s.name==='MESSAGES'){
         lower.push({parts:messagesHead(messagesShown),action:s.action,groups:s.groups});
-        for(const m of messagesShown>0?messages.slice(-messagesShown):[])lower.push({parts:messageRow(m),action:s.action});
-        lowerSpare=messageHeld-messagesShown;
+        for(const row of messageRows(messagesShown))lower.push({parts:row,action:s.action});
         continue;
       }
       // (12-01: the records tab's sections stand together under QUESTIONS, MEM with them; elsewhere MESSAGES and MEM keep to the bottom.)

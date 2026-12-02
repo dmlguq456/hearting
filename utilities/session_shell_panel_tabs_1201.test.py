@@ -43,7 +43,7 @@ const requests=(n,states)=>Array.from({length:n},(_,i)=>({id:'rq-'+String(i).pad
 const doc=word=>({word,has_doc:true,total:3,counts:{topics:3},items:['one','two','three'].map((text,i)=>({key:'i:'+i,mark:'·',text,kind:'task',state:'discuss',date:'2026-11-30'}))});
 const model=c=>({styles,colors:256,tag:'[e9]',repo_side:[P('hearting')],repo:[P('hearting')],selected:[P('GPT high')],context_side:[P('52%')],
   session_title:c.title??'Panel tabs',now:c.now??'Gathering the data and comparing the screens',tidy_notice:c.tidy,route_count:2,route_total:2,routes,requests:requests(c.n??17,c.states),
-  messages:['ready','waiting for review','started'].map(text=>({way:'←',who:'[b2]',harness:'codex',when:'09:01',kind:'notice',text,body:text})),
+  messages:(c.long_messages?['Review is ready: the records tab keeps its frame and the second rows fold first','Please check the tab row count and the press areas before the merge','Short of rows the second rows of the oldest messages give way first','The requests tab shows up to five messages and a long one on two rows','ok']:['ready','waiting for review','started']).map(text=>({way:'←',who:'[b2]',harness:'codex',when:'09:01',kind:'notice',text,body:text})),
   status_doc:doc('STATUS'),backlog_doc:doc('BACKLOG'),
   memory_items:['first rule','second rule','third rule','fourth rule'].map((text,i)=>({text,kind:'decision',scope:'project',tier:'durable',age:i+'h'})),
   warning:'FAILED · check the review',resources:[{host:[P('atlas')],brief:[[P('CPU 34%')],[P('MEM 61%')]]}],
@@ -124,8 +124,9 @@ class Frame(unittest.TestCase):
     LONG = {"title": "Panel tabs and the frame rows that must stand still in every tab",
             "now": "Gathering the data and comparing the screens across every width and height the person uses, then writing it down"}
     TIDY = "Tidy: three worktrees are merged and can go"
+    # (12-02: and messages on two rows in the requests tab, `session_shell_requests_room_1202.test.py`)
     INPUTS = ({}, LONG, {"tidy": TIDY, **LONG}, {"questions": 0, "tidy": TIDY}, {"questions": 0, **LONG}, {"questions": 3, **LONG},
-              {"usage": False})
+              {"usage": False}, {"long_messages": True, **LONG})
 
     @staticmethod
     def frame(rows):

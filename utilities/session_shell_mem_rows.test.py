@@ -56,7 +56,7 @@ const lines=v=>v.rows.map(r=>r.map(p=>p.text).join(''));
 const mem=v=>{const ls=lines(v),i=ls.findIndex(s=>/^│ MEM +(› )?│$/.test(s));if(i<0)return null;const rows=[];
   for(let k=i+1;k<ls.length&&/^│  ([◆◇·] | {2}\S)/.test(ls[k]);k++)rows.push(ls[k]);return {at:i,head:ls[i],rows,firsts:rows.filter(s=>/^│  [◆◇·] /.test(s))};};
 const msgs=v=>{const ls=lines(v),a=ls.findIndex(s=>s.startsWith('│ MESSAGES')),b=ls.findIndex(s=>/^│ MEM +(› )?│$/.test(s));
-  const rows=a<0?[]:ls.slice(a+1,b<0?ls.length-2:b);return {count:rows.filter(s=>/^│  [←→] /.test(s)).length,two:rows.some(s=>/^│   \S/.test(s))};};
+  const rows=a<0?[]:ls.slice(a+1,b<0?ls.length-2:b);return {count:rows.filter(s=>/^│  [←→] /.test(s)).length,two:rows.some(s=>/^│ {3,4}\S/.test(s))};};
 """
 
 
@@ -115,9 +115,10 @@ for(let h=70;h>=12;h--){
   assert(!lines(r).some(s=>s.startsWith('│ MESSAGES'))&&!lines(q).some(s=>/^│ MEM +(› )?│$/.test(s)),'the sections stand in their own tabs '+h);
   seen.push({h,records:m?m.firsts.length:0,head:!!m,msg:g.count,two:g.two});
 }
-assert(seen[0].records===5&&seen[0].msg===3&&!seen[0].two,JSON.stringify(seen[0]));
+assert(seen[0].records===5&&seen[0].msg===5&&!seen[0].two,JSON.stringify(seen[0]));
 // 11-26 (panel B): a side panel message is one row at every height (the two-row form and its fold are the bottom layout's), so there is no fold step:
-// the records show fewer (three, two, one) and so do the messages, down to the newest.
+// the records show fewer (three, two, one) and so do the messages, down to the newest. (12-02: five messages; these fit one row each, so none takes a
+// second row: `session_shell_requests_room_1202.test.py`.)
 assert(seen.every(s=>!s.two),JSON.stringify(seen));
 const msgFewer=seen.find(s=>s.msg<3),firstFewer=seen.find(s=>s.head&&s.records<5);
 assert(msgFewer&&firstFewer,JSON.stringify(seen));
