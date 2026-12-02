@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "utilities"))
 from dispatch_contract import WRAPPER_PARENT_HARNESSES, process_namespace_identity
 from dispatch_completion_join import (  # noqa: E402
     completion_match_followups,
+    completion_followup_text,
     JoinContractError,
     CompletionDeferred,
     CODEX_QUEUE_PARENT_DELIVERY,
@@ -1261,7 +1262,8 @@ def _native_queue_delivery_once(
         raise CompletionError("native-queue-thread-identity-invalid")
     if thread.get("cwd") and not isinstance(thread.get("cwd"), str):
         raise CompletionError("native-queue-thread-cwd-invalid")
-    followups = completion_match_followups(receipt, jobs=str(args.jobs))
+    followup = completion_followup_text(receipt, jobs=str(args.jobs))
+    followups = completion_match_followups(receipt, jobs=str(args.jobs), current=followup)
     client_message_id = codex_queue_delivery.native_client_message_id(
         args.thread_id, [row.metadata.get("delivery_id", "") for row in rows])
     # The first batch read selected the queue. Re-read immediately before the

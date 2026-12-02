@@ -1548,8 +1548,12 @@ def blocked_owner_followup(row: ChildRow | None, *, jobs, agent_home=ROOT, ignor
 COMPLETION_MATCH_VARIANTS = ({}, {"include_provider_failure": False}, {"ignore_answer": True})
 
 
-def completion_match_followups(receipt: dict, *, jobs: str) -> tuple[str, ...]:
-    return tuple(completion_followup_text(receipt, jobs=jobs, **options) for options in COMPLETION_MATCH_VARIANTS)
+def completion_match_followups(receipt: dict, *, jobs: str, current: str | None = None) -> tuple[str, ...]:
+    """Keep the current send body first and render the other match variants."""
+    if current is None:
+        current = completion_followup_text(receipt, jobs=jobs)
+    return (current, *(completion_followup_text(receipt, jobs=jobs, **options)
+                       for options in COMPLETION_MATCH_VARIANTS[1:]))
 
 
 def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failure: bool = True,

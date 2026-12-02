@@ -23,7 +23,6 @@ import uuid
 from types import SimpleNamespace
 from unittest import mock
 from typing import Any
-import dispatch_completion_join as join
 from split_module_fixture import patch_split
 
 
@@ -2911,7 +2910,7 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertTrue(self.sent[0]["message"].startswith("AGENT_HARNESS_COMPLETION_V1\n"))
         record = self.pending.read(self.root, SESSION, failure[1])
-        followup = join.completion_followup_text(
+        followup = self.module.completion_followup_text(
             failure[2], jobs=str(self.jobs))
         self.assertEqual(self.sent[0]["message"], self.module.codex_queue_delivery.native_completion_body(
             SESSION, [record], failure[2], followup))
@@ -3022,7 +3021,7 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
             receipt = records[0]["receipt"]
             expected_id = self.module.codex_queue_delivery.native_client_message_id(
                 storage, [records[0]["delivery_id"]])
-            followup = join.completion_followup_text(
+            followup = self.module.completion_followup_text(
                 receipt, jobs=str(self.jobs))
             expected_body = self.module.codex_queue_delivery.native_completion_body(
                 storage, records, receipt, followup)
@@ -3109,7 +3108,7 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
                 "thread": {"id": SESSION, "cwd": "/tmp/repo"}}), \
              mock.patch.object(module, "current_session_children", return_value=rows), \
              mock.patch.object(module, "_queue_target_from_rows", return_value=SESSION), \
-             mock.patch.object(join, "completion_followup_text", return_value=current), \
+             mock.patch.object(module, "completion_followup_text", return_value=current), \
              mock.patch("dispatch_notice_state.resolve_delivery_batch", side_effect=self._resolve), \
              mock.patch("dispatch_notice_state.notice_is_current", return_value=True), \
              mock.patch.object(self.pending, "_replacement_disposition", return_value=""), \
@@ -3117,6 +3116,7 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
                                side_effect=refuse_new_wording), \
              mock.patch.object(module.codex_queue_delivery, "_known_consumed",
                                side_effect=consumed_with_prior), \
+             mock.patch.object(module.codex_queue_delivery, "list_queue", return_value=[]), \
              mock.patch("peer_obligations.retain_registered_completion", return_value=True):
             result = module._native_queue_delivery_once(args, member[2], {member[0]})
         self.assertEqual(result["status"], "accepted")
