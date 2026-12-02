@@ -947,7 +947,7 @@ def sealed_intent_prompt(args) -> str:
     import work_intent
     if getattr(args, "worker_type", None) == "owner":
         return work_intent.prompt_block(route)
-    return work_intent.request_block(route)
+    return work_intent.request_block(route, getattr(args, "route_node", None))
 
 
 def released_task_prompt(args) -> str:

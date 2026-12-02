@@ -929,8 +929,8 @@ credentials masked and the first write kept. A latest session utterance is not
 proof of this task's intent. Old unbound excerpts remain stored but are not
 displayed. Every leg uses its confirmed frame assignment, not the session. Nothing is
 required or refused. The `[경로]` notice shows these as `[의도]` lines, and a
-route without a frame-review release hands them to its owner and the whole request,
-credentials masked, to every other worker.
+route without a frame-review release hands them to its owner and the request as written
+to its stage, review and support workers.
 Questions and gates are unchanged.
 
 Source work remains traceable through an explicit workflow or the §0.2.1

@@ -18,6 +18,7 @@ from unittest import mock
 import frame_interview as FI
 import workflow_state as WS
 import worker_bootstrap as WB
+import work_intent as WI
 import route_plan as RP
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -632,14 +633,17 @@ class ReleasedTaskPromptTest(unittest.TestCase):
                             self.assertIn("- Intent: Seal the intent once.", context)
                             self.assertIn("- Not doing: new gates", context)
                         else:
-                            self.assertEqual(context, "Work request as written (the whole task; the assignment "
-                                             "below says which part is yours):\n"
-                                             + route["work_request"]["text"].rstrip() + "\n\n")
+                            self.assertEqual(context, request_header() + route["work_request"]["text"]
+                                             + ("" if route["work_request"]["text"].endswith("\n") else "\n")
+                                             + REQUEST_END + "\n")
                         self.assertEqual(record.read_bytes(), original_bytes)
             self.assertEqual(WB.released_task_prompt(self.args(route_file=str(route_file), route_id="rt-other")), "")
             self.assertEqual(WB.released_task_prompt(self.args(worker_type="frame", route_file=str(route_file))), "")
         self.write_journal(self.raised, self.released)
         self.assertIn("Released task context (frame-review)", WB.released_task_prompt(self.args()))
+        released = WB.released_task_prompt(self.args(route_file=str(route_file)))   # a release keeps its own text
+        self.assertTrue(released.startswith("Released task context (frame-review)"))
+        self.assertNotIn("Work request as written", released)
 
     def test_missing_or_foreign_input_returns_the_exact_recovery_path(self):
         self.interview.unlink()
@@ -673,6 +677,22 @@ WHOLE_REQUEST = (f"의도: {INTENT_LINE}\n범위: utilities/ 아래 두 파일\n
                  "3. 근거는 MARKER-EVIDENCE-PATH /data/evidence/report.md 에 있다.\n"
                  "4. 연결 값 api_key=FIXTURE0SECRET0VALUE 를 그대로 쓴다.\n")
 MARKERS = ("MARKER-INTENT-TAIL", "MARKER-NOT-DOING-4", "MARKER-PLAN-CAP", "MARKER-STOP-RULE", "MARKER-EVIDENCE-PATH")
+# What a credential mask used to rewrite in a stage's copy: an evidence path (an unlabeled 40-character
+# key shape), code values behind a secret's usual names, a sentence about a Bearer token, and Makefile tabs.
+LITERAL_REQUEST = ("의도: 단계 작업자가 과제 글을 쓰인 그대로 받는다.\n안 할 것: 비밀 가리기 넓히기\n\n## 할 것\n"
+                   "1. 근거는 data/Speech/train/clean100/spk1234/utt01 에 있다.\n"
+                   '2. 설정은 secret_key=os.environ["APP_SECRET"] 로 읽는다.\n'
+                   "3. 학습 상한은 max_token=16384000 으로 둔다.\n"
+                   "4. 헤더는 Bearer 토큰으로 넘긴다.\n"
+                   "5. Makefile에 이 규칙을 둔다:\n\nbuild:\n\tpython3 -m build\n\tpython3 -m twine check dist/*\n")
+REQUEST_END = "(End of the work request.)\n"
+
+
+def request_header(node=None):
+    part = f"node `{node}`'s part" if node else "this node's part"
+    return ("Work request as written, for reference: the whole task, including steps that belong to other stages "
+            f"or to the owner (publishing, merging, the final report). Do only {part}, as its assignment and "
+            "declared scope below give it:\n")
 
 
 class StageGetsTheWholeRequestTest(FORM.FormFixtures):
@@ -718,8 +738,13 @@ class StageGetsTheWholeRequestTest(FORM.FormFixtures):
         return prompts
 
     def section(self, prompt):
+        """The request section: its header line, the request, and its end line."""
         start = prompt.index("Work request as written")
-        return prompt[start:prompt.index("Assignment:\n", start)]
+        return prompt[start:prompt.index(REQUEST_END, start) + len(REQUEST_END)]
+
+    def carried(self, prompt):
+        """The request text the section carries, between its header line and its end line."""
+        return self.section(prompt).split("\n", 1)[1][:-len(REQUEST_END)]
 
     def test_a_team_stage_gets_the_whole_intent_line_every_not_doing_item_and_the_body(self):
         route, path = self.team_route(WHOLE_REQUEST)
@@ -778,8 +803,7 @@ class StageGetsTheWholeRequestTest(FORM.FormFixtures):
         for harness, prompt in self.adapter_prompts(route, path).items():
             if harness in ADAPTERS:
                 with self.subTest(harness=harness):
-                    self.assertIn("Work request as written (the whole task; the assignment below says which part "
-                                  "is yours):\n" + text.rstrip() + "\n\n", prompt)
+                    self.assertIn(request_header("plan") + text + REQUEST_END + "\n", prompt)
 
     def test_a_route_sealed_before_keeps_its_hash_and_assignment_and_new_stages_get_the_whole_request(self):
         route, path = self.team_route(WHOLE_REQUEST)
@@ -799,16 +823,50 @@ class StageGetsTheWholeRequestTest(FORM.FormFixtures):
         self.assertEqual(path.read_bytes(), before)                       # drawing never rewrites the seal
         FORM.R.verify_route(json.loads(before), route["cwd"])
 
-    def test_a_credential_in_the_request_is_masked_and_every_adapter_carries_the_same_text(self):
-        route, path = self.team_route(WHOLE_REQUEST)
-        prompts = self.adapter_prompts(route, path, node="impl-review")
-        self.assertEqual(WB.worker_type_for_kind(next(node for node in route["nodes"]
-                                                      if node["id"] == "impl-review")["kind"]), "review")
+    def test_a_stage_gets_paths_code_values_and_tabs_letter_for_letter(self):
+        route, path = self.team_route(LITERAL_REQUEST, slug="whole-request-literal")
+        prompts = self.adapter_prompts(route, path)
         for harness in ADAPTERS:
             with self.subTest(harness=harness):
-                self.assertNotIn("FIXTURE0SECRET0VALUE", prompts[harness])
-                self.assertIn("api_key=[redacted]", prompts[harness])
-        self.assertEqual(len({self.section(prompts[harness]) for harness in ADAPTERS}), 1)
+                lines = prompts[harness].splitlines()
+                self.assertEqual([line for line in LITERAL_REQUEST.splitlines() if line not in lines], [])
+                self.assertEqual(self.carried(prompts[harness]), LITERAL_REQUEST)
+                self.assertNotIn("[redacted]", prompts[harness])
+
+    def test_every_adapter_carries_the_same_section_from_a_header_naming_the_node_to_an_end_line(self):
+        # Control characters arrive as the owner's assignment carries them: nothing filters either.
+        text = LITERAL_REQUEST + "6. 색 표시 \x1b[1m굵게\x1b[0m 와 api_key=FIXTURE0SECRET0VALUE 를 남긴다.\n"
+        route, path = self.team_route(text, slug="whole-request-section")
+        owner = self.adapter_prompts(route, path, node="owner", prompt_text=text)
+        for node in ("plan", "impl-review"):
+            prompts = self.adapter_prompts(route, path, node=node)
+            sections = {self.section(prompts[harness]) for harness in ADAPTERS}
+            self.assertEqual(len(sections), 1, node)
+            section = sections.pop()
+            self.assertEqual(section, request_header(node) + text + REQUEST_END)
+            for harness in ADAPTERS:
+                with self.subTest(node=node, harness=harness):
+                    self.assertIn("Assignment:\n" + text.rstrip() + "\n\n", owner[harness])   # the owner's copy
+                    self.assertEqual(prompts[harness].count("Work request as written"), 1)
+        self.assertEqual(WB.worker_type_for_kind(next(node for node in route["nodes"]
+                                                      if node["id"] == "impl-review")["kind"]), "review")
+
+    def test_a_card_shows_three_not_doing_items_and_counts_the_rest_while_the_prompts_carry_all(self):
+        text = WHOLE_REQUEST.replace("운영 기록 지우기\n", "운영 기록 지우기; MARKER-NOT-DOING-5 설치하기\n")
+        route, path = self.team_route(text, slug="whole-request-five")
+        card = "\n".join(WI.card_lines(route))
+        self.assertIn("안 할 것 공개 API 이름 바꾸기; 설정 파일 형식 바꾸기; 다른 소비자 모듈 고치기; "
+                      "외 2개(route·owner 지시문에 전부)", card)
+        self.assertNotIn("MARKER-NOT-DOING", card)
+        self.assertIn("; 2 more (all in the route and owner instructions)",
+                      "\n".join(WI.card_lines(route, t=WI._ui_text().translator("en"))))
+        stage = self.adapter_prompts(route, path)
+        owner = self.adapter_prompts(route, path, node="owner", prompt_text=text)
+        for harness in ADAPTERS:
+            with self.subTest(harness=harness):
+                for marker in ("MARKER-NOT-DOING-4 운영 기록 지우기", "MARKER-NOT-DOING-5 설치하기"):
+                    self.assertIn(marker, self.carried(stage[harness]))
+                    self.assertIn("- Not doing: " + marker + "\n", owner[harness])   # its summary block
 
 class UnitBootstrapPromptTest(unittest.TestCase):
     """A declared unit gets the same bootstrap section from all three adapters, in the

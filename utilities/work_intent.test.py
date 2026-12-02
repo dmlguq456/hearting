@@ -52,8 +52,10 @@ class DraftTest(unittest.TestCase):
         card = WI.card_lines(route)
         self.assertLessEqual(len(card[0]), len("  [의도] ") + 160)                # the card keeps its own caps
         self.assertTrue(card[0].endswith("…"))
-        self.assertIn("넷째 항목", card[1])
+        self.assertIn("안 할 것 하나; 둘; 셋; 외 1개(route·owner 지시문에 전부)", card[1])   # three on the card
+        self.assertNotIn("넷째 항목", card[1])
         self.assertIn("- Intent: " + " ".join(intent.split()) + "\n", WI.prompt_block(route))
+        self.assertIn("- Not doing: 넷째 항목\n", WI.prompt_block(route))
 
     def test_a_why_line_is_read_between_the_other_lines_and_is_never_required(self):
         # A label the reader does not know ends the header, so `왜:` has to be one it knows: the
