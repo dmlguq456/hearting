@@ -405,16 +405,19 @@ class _RequestScenario(WatchWakeScenario):
     @staticmethod
     def requests_tab(tui):
         """The screen with the panel's requests tab shown: beside the native area the requests stand there alone (12-02), so a press on
-        `요청` in the tab row, as a terminal sends it, comes first; where the panel shows no tab row (under the native area, folded) the
-        screen as it is."""
+        the requests tab's name in the tab row (`작업 │ 요청 │ 기록`, `Work │ Requests │ Records`: the screen language's, from the
+        catalog), as a terminal sends it, comes first; where the panel shows no tab row (under the native area, folded) the screen as
+        it is."""
         screen = tui.screen()
-        tools = str(Path(__file__).resolve().parents[1] / "tools")
-        if tools not in sys.path:
-            sys.path.insert(0, tools)
+        root = Path(__file__).resolve().parents[1]
+        if str(root / "tools") not in sys.path:
+            sys.path.insert(0, str(root / "tools"))
         from fleet.explorer.grid import _terminal_width
+        names = json.loads((root / "tools" / "i18n" / "messages.json").read_text(encoding="utf-8"))["messages"]
+        work, asked = names["fleet.session_panel.tab_work"], names["fleet.session_panel.tab_requests"]
         for index, row in enumerate(screen.splitlines()):
-            at = row.find("│ 요청")
-            if at < 0 or "작업" not in row[:at]:
+            at = next((at for lang in asked for at in [row.find("│ " + asked[lang])] if at >= 0 and work.get(lang, "\0") in row[:at]), -1)
+            if at < 0:
                 continue
             column = sum(max(0, _terminal_width(char) or 0) for char in row[:at + 2]) + 1
             tui._tmux("send-keys", "-t", "scenario", "-l", f"\x1b[<0;{column};{index + 1}M\x1b[<0;{column};{index + 1}m")

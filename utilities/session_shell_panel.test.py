@@ -2132,9 +2132,9 @@ const v=at(),rows=plain(v),all=rows.join('\n');
 assert(rows.some(s=>s.startsWith('│ ╭─ 2 DISPATCH ─'))&&!/\broute \d|messages|MESSAGES/.test(all),all);
 const reqRows=plain(at({extra:{tab:'requests'}}));
 assert(reqRows.some(s=>/^│ MESSAGES( \+\d+)? +› │$/.test(s))&&!/ROUTE|DISPATCH|DIRECT/.test(reqRows.join(''))&&!/\broute \d|messages/.test(reqRows.join('\n')),reqRows.join('\n'));   // 11-20: three at most, `+N` counts the rest
-// (12-02: the count `2` and the zone's name `DISPATCH` are two parts, the count first; the count no longer beats.)
+// (12-02: the count `2` and the zone's name `DISPATCH` are two parts, the count first; the count beats while a route of the zone runs, as `2 ROUTE` did.)
 const headRow=v.rows.find(r=>r.some(p=>p.text==='DISPATCH')),count=headRow&&headRow.find(p=>p.text==='2');
-assert(count&&count.beat!==true&&headRow.findIndex(p=>p.text==='2')<headRow.findIndex(p=>p.text==='DISPATCH'),JSON.stringify(headRow));
+assert(count&&count.beat===true&&headRow.findIndex(p=>p.text==='2')<headRow.findIndex(p=>p.text==='DISPATCH'),JSON.stringify(headRow));
 // (11-17, route row 5: the kind stands alone in the route's first line, `● code`; the owner's line under its title.)
 assert(all.includes('⠋ owner')&&rows.some(s=>/^│ │ \S code +\d+m │ │$/.test(s))&&!all.includes('code · one-shot'),all);
 // The producer's label alone (no rows yet): its count first too.
@@ -3289,18 +3289,19 @@ const noneReq=text(render(37,30,{tab:'requests'},{...base,requests:[]}));
 assert(!noneReq.join('').includes('REQUEST')&&noneReq.some(s=>s.includes('MSG_KEPT')),noneReq.join('\n'));
 // Spec rules 57, 58 (11-17: the tag is gone, the title is the route count in its state color; the box's `request` zone is named by a dim rule of its
 // own). 12-02, the work tab's boxes: beside the native area the work tab has no request, so no `request` rule; the zone's box head is its count
-// (`loc_repo`) and its name (`zone_<zone>`), and the box line takes the zone's hue (`zoned_<zone>`), not the route's state color.
+// in the route count's state color, as before, then its name (`zone_<zone>`), and the box line takes the zone's hue (`zoned_<zone>`).
 const rows0=v=>text(v).filter(s=>/^│ │ ─ request ─+( \+\d+ ─)? │ │$/.test(s));
 const styled={...base,routes:[{...routes[0],state:'idle',kind:'idle'}],styles:{dim:{dim:true},g_idle:{fg:186},loc_repo:{fg:253},zone_dispatch:{fg:117},zoned_dispatch:{fg:60}}};
 for(const width of [32,38]){
  const v=render(width,30,{},styled),parts=v.rows.flat();
  assert(!parts.some(p=>/REQUEST/.test(p.text)),'no request tab in the title');
  assert(rows0(v).length===0&&!parts.some(p=>p.text==='request'||p.role==='zone'&&/request/i.test(p.text)),JSON.stringify(parts.filter(p=>/request/.test(p.text))));
- const count=parts.find(p=>p.text==='1'),name=parts.find(p=>p.text==='DISPATCH');
- assert(count&&count.fg===253&&name&&name.fg===117&&parts.find(p=>p.text==='╭').fg===60,JSON.stringify([count,name]));
+ const head=v.rows.find(r=>r.some(p=>p.text==='DISPATCH')),count=head.find(p=>p.text==='1'),name=head.find(p=>p.text==='DISPATCH');
+ assert(count&&count.fg===186&&name&&name.fg===117&&parts.find(p=>p.text==='╭').fg===60,JSON.stringify([count,name]));
  // The work tab has no request row to press: nothing under the tab row opens MESSAGES or shows the requests tab (the tab row's own press stays).
  const rows=text(v),tabs=rows.findIndex(s=>/작업( \d+)? │ 요청 1 │ 기록/.test(s));
- assert(tabs>0&&!rows.some(s=>s.includes('←'))&&!v.hits.some(h=>h.row>tabs&&(h.action==='popup:MESSAGES'||h.action==='tab:requests')),JSON.stringify(v.hits));
+ // (12-02: the rule under the tab row presses as the tab row does)
+ assert(tabs>0&&!rows.some(s=>s.includes('←'))&&!v.hits.some(h=>h.row>tabs+1&&(h.action==='popup:MESSAGES'||h.action==='tab:requests')),JSON.stringify(v.hits));
 }
 // The requests tab: the box's top line and each request's rows press the MESSAGES popup; the tab names press their tab.
 {const v=render(38,30,{tab:'requests'}),rows=text(v),top=rows.findIndex(s=>s.includes('3 REQUESTS'));

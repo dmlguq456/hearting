@@ -1956,9 +1956,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const end=size(head)+size(tail)+1<=room?tail:[];
       return boxRow({parts:[...head,zoneLine('─'.repeat(Math.max(0,room-size(head)-size(end))),zone),...end],...(end.length?{action:view.foldAction}:{})},key);
     };
-    // A zone box's head counts its zone's routes as the one box's head counts them all (a recent result kept after them is not counted).
-    const zoneTitle=zone=>{const n=countedRoutes.filter(r=>(r&&r.zone==='direct'?'direct':'dispatch')===zone).length;
-      return [...(n?[text(String(n),'loc_repo'),text(' ')]:[]),{...text(zone.toUpperCase(),'zone_'+zone),role:'zone'}];};
+    // A zone box's head counts its zone's routes as the one box's head counts them all (a recent result kept after them is not counted), in
+    // that head's state color, pulsing on the shared beat while a route of the zone runs.
+    const inZone=(r,zone)=>(r&&r.zone==='direct'?'direct':'dispatch')===zone;
+    const zoneTitle=zone=>{const n=String(countedRoutes.filter(r=>inZone(r,zone)).length);
+      return [...(+n?[shown.some(r=>live(r)&&inZone(r,zone))?pulse(n):text(n,'g_idle'),text(' ')]:[]),{...text(zone.toUpperCase(),'zone_'+zone),role:'zone'}];};
     const zoneKey=zone=>failedRoute||!(zoneHue&&styles['zoned_'+zone])?tone.route:{key:'zoned_'+zone,role:'zone-rule'};
     const routeBlockOf=()=>{
       const key=tone.route,boxes=zoneBoxes();
@@ -2540,10 +2542,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // the frame's three rows without a word (the empty row under the tab row, the rule under REPO, the GIT row's held place) give way to the middle
     // where that lets the work tab's middle stand larger. The work tab's ladder, run without and with them, decides it; another tab asks the work
     // tab (`fromTab`), so the frame stays alike in every tab. Where the middle stands whole nothing changes. (12-02, the work tab's boxes: the requests
-    // stand in the requests tab alone, so its middle standing larger gives them too: each of the two decides for itself and asks the other.)
+    // stand in the requests tab alone, so any tab's middle standing larger gives them: each tab decides for itself and asks the others.)
     const atFrame=choices(),whole=middleNeed(),bare=()=>{keepSpacers=keepMetaGap=keepHeld=false;};
     const spare=view.tabs&&(keepSpacers||keepMetaGap||keepGit&&heldGitRows>0);
-    const asks=(h,self)=>['work','requests'].some(t=>(self||t!==view.tab)&&render({...arguments[0],tab:t,height:h},true));
+    const asks=(h,self)=>TABS.some(t=>(self||t!==view.tab)&&render({...arguments[0],tab:t,height:h},true));
     let gives=spare&&!fromTab&&asks(height),cap=0,most=null;
     // (12-02, with the records and requests tabs' room: where the frame keeps those rows again a row or two higher, what such a tab shows beyond
     // three, and the second rows, stand as they would there: a taller window never shows them less.)
@@ -2551,7 +2553,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     if(cap){const was=choices(),over=overBudget;overBudget=()=>need()>budget-cap;ladder();giveBack();most={memTwo,msgTwo,...take};overBudget=over;restore(was);}
     ladder();giveBack();
     if(most){memTwo=Math.min(memTwo,most.memTwo);msgTwo=Math.min(msgTwo,most.msgTwo);for(const k of ['MEM','MESSAGES','BACKLOG'])take[k]=Math.min(take[k],Math.max(3,most[k]));}
-    if(spare&&!gives&&(view.tab==='work'||view.tab==='requests')&&middleNeed()<whole){
+    if(spare&&!gives&&middleNeed()<whole){
       const shown=middleNeed(),laid=choices();restore(atFrame);bare();ladder();giveBack();
       gives=middleNeed()>shown;if(!gives)restore(laid);
     }

@@ -106,7 +106,7 @@ const hued=draw({height:30,model:{styles:{...styles,zoned_dispatch:{foreground:6
 const line=hued.rows[ha.a];
 assert.deepEqual(line.filter(p=>/[╭─╮]/.test(p.text)).map(p=>[p.role,p.foreground]).filter((x,i,a)=>a.findIndex(y=>y[0]===x[0]&&y[1]===x[1])===i),[['zone-rule',67]],JSON.stringify(line));
 assert(line.some(p=>p.text==='DISPATCH'&&p.role==='zone'&&p.foreground===110),JSON.stringify(line));
-assert(line.some(p=>p.text==='2'&&p.foreground===styles.loc_repo.foreground&&!p.beat),JSON.stringify(line));
+assert(line.some(p=>p.text==='2'&&p.beat===true),JSON.stringify(line));   // (the count beats while a route of the zone runs, as `N ROUTE` did)
 assert(hued.rows[ha.b].some(p=>p.role==='zone-rule'&&p.foreground===67),JSON.stringify(hued.rows[ha.b]));
 assert.deepEqual(hued.hits.filter(h=>h.row===ha.a).map(h=>h.action),['popup:ROUTE'],hr.join('\n'));
 // The requests tab: no routes, no zone rule, one box titled `2 REQUESTS` with both requests.
@@ -242,7 +242,7 @@ assert(!/│ \d+ ─|│ \d+╮|│ \d+ *$/.test(tight.replace(/ │$/,'')),tigh
 
     def test_every_width_and_height_keeps_the_box_closed_with_its_presses_on_the_drawn_rows(self):
         _node(self, r"""
-let boxes=0;
+let boxes=0;const per={work:0,requests:0};
 // 12-02 (the work tab's boxes): the work tab's zones are boxes one under the other (a `direct` route in some models, so that two stand) and the requests
 // are the requests tab's one box; each is read as the one box was: it closes, its rows are its own, a press on each is on the cells drawn.
 const direct={...routes[1],id:'rt-d',zone:'direct'};
@@ -250,7 +250,7 @@ for(const tab of ['work','requests'])for(const width of [30,31,33,36,40,45,50,55
  for(const model of [{}, {requests:[sent,got,done]},{routes:[]},{requests:[]},{routes:[direct,...routes]}]){
   const v=draw({width,height,tab,...model}),rows=lines(v),label=[tab,width,height,JSON.stringify(Object.keys(model))].join(' ')+'\n'+rows.join('\n');
   assert(rows.length<=height&&rows.every(r=>cells(r)===width),'overflow '+label);
-  const b=boxOf(v);if(!b)continue;boxes++;
+  const b=boxOf(v);if(!b)continue;boxes++;per[tab]++;
   assert(b.b>b.a,'the box closes '+label);
   for(let i=b.a;i<=b.b;i++){
    const acts=v.hits.filter(h=>h.row===i);
@@ -268,7 +268,8 @@ for(const tab of ['work','requests'])for(const width of [30,31,33,36,40,45,50,55
   }
  }
 }
-assert(boxes>600,String(boxes));
+// (12-02: each tab's box stands at every size in the four models that have its rows, routes or requests: 4 × 9 widths × 21 heights each.)
+assert.deepEqual([boxes,per],[1512,{work:756,requests:756}],JSON.stringify([boxes,per]));
 """)
 
     def test_mono_eight_colors_and_no_color_carry_no_hue(self):

@@ -220,11 +220,11 @@ class RequestsRoom(unittest.TestCase):
         def alike(a, b, case):
             if a["json"] == b["json"]:
                 return
-            # 12-02 (the work tab's boxes): the frame's three rows without a word go where the work tab's or the requests tab's middle stands
-            # larger, and the messages are the requests tab's: a tab may then stand with those rows given, its frame's words the same and its
-            # middle showing no less
+            # 12-02 (the work tab's boxes): the frame's three rows without a word (the tab row's rule among them) go where any tab's middle
+            # stands larger, and the messages are the requests tab's: a tab may then stand with those rows given, its frame's words the same
+            # and its middle showing no less
             self.assertIn("tab", case)
-            words = lambda rows: [row for row in rows if row.strip("│ ") and set(row.strip("│ ")) - {"─"}]
+            words = lambda rows: [row for row in rows if row.strip("│ ") and set(row.strip("│ ")) - {"─", "━"}]
             (head, foot, rest), (head2, foot2, rest2) = frame(a["rows"]), frame(b["rows"])
             self.assertEqual(words(head + rest), words(head2 + rest2), case)
             more, less = (a, b) if len(head + rest) < len(head2 + rest2) else (b, a)

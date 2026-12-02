@@ -71,7 +71,9 @@ const only=(route,width=44,o={})=>box(draw([route],width,60,o));
 const NB={configuration:{worker_box:'none'}};
 const rowParts=(v,re)=>v.rows.find(r=>re.test(text(r)));
 // (The box's title `1 ROUTE` pulses while a route runs; it is not a route's line. 12-02: a zone box's head (`2 DISPATCH`) does not beat at all, so only the tightest step's `ROUTE` box is filtered.)
-const beats=(route,o={})=>render([route],44,60,o).rows.flat().filter(p=>p.beat===true&&!/ROUTE$/.test(p.text));
+// (the box head's count beats while a route runs, `1 ROUTE` and, 12-02, the zone box's `1` before its name: no route's own mark)
+const routeBeats=v=>v.rows.filter(r=>!r.some(p=>/^(?:DIRECT|DISPATCH)$/.test(p.text))).flat().filter(p=>p.beat===true&&!/ROUTE$/.test(p.text));
+const beats=(route,o={})=>routeBeats(render([route],44,60,o));
 '''
 
 
@@ -213,7 +215,7 @@ const frame=beats(R.frame);assert.equal(frame.length,1);assert.equal(frame[0].te
 // A stage line that goes (short of rows) hands the blink to the dot: the one thing that blinks is always on a row that stands.
 let handed=false;
 for(let h=40;h>=10;h--){
- const v=render([R.staged],44,h),own=v.rows.flat().filter(p=>p.beat===true&&!/ROUTE$/.test(p.text)),shown=plain(v);
+ const v=render([R.staged],44,h),own=routeBeats(v),shown=plain(v);
  if(!shown.some(s=>/● frame|● code|⠋ .*frame/.test(s)))break;
  assert(own.length<=1,h+' '+JSON.stringify(own));
  if(shown.some(s=>/3\/6: execute/.test(s)))assert(own.length===1&&own[0].text==='execute',h);
@@ -293,7 +295,7 @@ want('resource+verification','● research(standard) · resource+verification 2/
 want('unknown','● research(standard) · 2/3: analyze',{},64);
 // One blinking thing, the stage's name where it stands (on the first line, or on the stage row under the owner); the first line's dot stands still.
 for(const shape of ['map-reduce','transactional-owner','resource+verification']){
- const own=render([mk(shape)],84,60).rows.flat().filter(p=>p.beat===true&&!/ROUTE$/.test(p.text));assert.equal(own.length,1,shape);assert.equal(own[0].text,'analyze',shape);
+ const own=routeBeats(render([mk(shape)],84,60));assert.equal(own.length,1,shape);assert.equal(own[0].text,'analyze',shape);
  assert.deepEqual(beats(mk(shape)).map(p=>p.text),['analyze'],shape+' (the stage row)');
 }
 // Short of cells the stage's name goes first, then the stage text whole (the first line's chain and kind stay); every row keeps its width, and

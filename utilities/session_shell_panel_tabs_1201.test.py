@@ -7,8 +7,8 @@
   and the rule over RESOURCES or USAGE, RESOURCES, USAGE and the last row on the same rows (widths 36, 50, 69; heights 14 to 60; NOW and
   TITLE on several rows, a tidy notice, no question or three, a backend that sends no usage), and a 30-row window leaves the middle eight
   rows at least, the question and the failure row shown;
-* 12-02 (the person: "낮은 창에서 3줄을 내줌"): where it lets the work tab's middle stand larger (12-02, the work tab's boxes: or the requests
-  tab's, the requests standing there alone), the frame's three rows without a word (the empty row under the tab row, the rule under REPO, the
+* 12-02 (the person: "낮은 창에서 3줄을 내줌"): where it lets the work tab's middle stand larger (12-02, the work tab's boxes: or any tab's, the
+  requests standing in their tab alone), the frame's three rows without a word (the empty row under the tab row, the rule under REPO, the
   GIT row's held place) give way to the middle in every tab: four routes alone stand on several rows at 23 to 25 rows, with 17 requests and a
   question at 29 to 31; elsewhere the requests and records tabs are the tabs' before (v4.89.9; with the records and requests tabs' room, the
   tabs right before it on that line) byte for byte, the frame's rows with words stay as they were and no tab's middle shows less;
@@ -241,8 +241,9 @@ class Presses(unittest.TestCase):
             # the word's first cell (a Hangul syllable is two cells wide)
             col = sum(2 if "가" <= c <= "힣" else 1 for c in row[:row.index(word)])
             self.assertIn("tab:" + name, {h["action"] for h in hits if h["left"] <= col <= h["right"]})
-        # (12-02: the work tab has no request, so no `+N` and no request row to press under the tab row)
-        self.assertFalse({h["action"] for h in view["hits"] if h["row"] > at} & {"tab:requests", "popup:MESSAGES"})
+        # (12-02: the work tab has no request, so no `+N` and no request row to press under the tab row and its rule, a press on which is
+        # the tab row's)
+        self.assertFalse({h["action"] for h in view["hits"] if h["row"] > at + 1} & {"tab:requests", "popup:MESSAGES"})
 
     def test_the_host_holds_the_tab_and_a_press_changes_it(self):
         # The host's own `panelViewNow` and `panelAction`, run as they are: a new window draws `work`; a press on a tab's name shows that
@@ -432,10 +433,10 @@ class LowWindow(unittest.TestCase):
             gave += given
             middle = lambda rows: rows[len(Frame.frame(rows)[0]):Frame.frame(rows)[1]]
             # (12-02, the work tab's boxes: its routes stand in a box per zone and the requests in the requests tab alone, so the work tab is no
-            # longer the tabs' before; the frame's three rows go where the work tab's middle or the requests tab's stands larger.)
+            # longer the tabs' before; the frame's three rows go where any tab's middle stands larger.)
             if given:
                 self.assertTrue(route_lines(middle(new[i]["rows"])) > route_lines(middle(old[i]["rows"]))
-                                or len(words(middle(new[i + 1]["rows"]))) > len(words(middle(old[i + 1]["rows"]))), where)
+                                or any(len(words(middle(new[i + k]["rows"]))) > len(words(middle(old[i + k]["rows"]))) for k in (1, 2)), where)
             else:
                 # where they do not go, the requests and records tabs are the tabs' before, byte for byte (rows and presses)
                 self.assertEqual([view["digest"] for view in new[i + 1:i + 3]], [view["digest"] for view in old[i + 1:i + 3]], where)

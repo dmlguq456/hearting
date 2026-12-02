@@ -8,11 +8,15 @@ stand in a box per zone.
 * the work tab shows no request at any height (no request row, no REQUEST box, no `+N`); where the zone rules would give way the zones go
   back into the one box; at widths 32 to 90 and heights 14 to 60, with five sets of data, the middle never runs over and the work tab
   shows no fewer route rows than before;
-* the frame stands on the same rows in every tab, and gives its three rows without a word only where the work tab's middle grows;
+* the frame stands on the same rows in every tab, and gives its three rows without a word exactly where a tab's middle grows with them, any
+  tab's (the review of the boxes: with the requests out of the work tab, a records tab beside few requests showed less till it had a say);
 * a press on a box's top line opens the route popup, a route row its route, a lower border nothing; no press is left where the request rows
   stood; the boxes scroll in place as the one box did;
 * the tab row's `작업 N` is the sum of the DIRECT and DISPATCH counts;
-* the requests tab's and the records tab's middles and the forms without tabs are the same bytes as before.
+* the requests tab's and the records tab's middles show no less at the same height (the messages fold only beside the request box taking
+  its two-row form, at the pinned sizes) and are the same bytes where the frame gives its rows as before; the forms without tabs are the same
+  bytes everywhere;
+* a row taller, the records tab shows no fewer BACKLOG items or MEM records nor rows of them, and never fewer than before its room (v4.90.2).
 """
 import os
 import sys
@@ -41,9 +45,9 @@ from tools.fleet import session_panel  # noqa: E402
 from tools.fleet.palette import style_components  # noqa: E402
 
 RENDERER = ROOT / "utilities/session-shell/panel-view.cjs"
-# The work tab right before its boxes: one `N ROUTE` box, its zone rules and its one request (the records and requests tabs' room, and a taller
-# window asking the work tab again).
-BEFORE = "f43dd3c2e"
+# The work tab right before its boxes: one `N ROUTE` box, its zone rules and its one request (main with the records and requests tabs' room, a
+# taller window asking the work tab again, the English tab names and the tab row's rule under it).
+BEFORE = "50657b0e2"
 TABS = ("work", "requests", "records")
 
 
@@ -128,15 +132,19 @@ LONG = ("Review is ready: the records tab keeps its frame and the second rows fo
         "Please check the tab row count and the press areas before the merge", "Short of rows the second rows of the oldest messages give way first")
 
 
-def rich():
+LONGER = ("Every memory here is long so that it takes a second row in the records tab",
+          "Mail and messengers are read only and nothing is ever sent from the panel", "PRs are written in English and end with the attribution line")
+
+
+def rich(said=(*LONG, "ok", "started"), kept=(LONG[0], "Short one", LONG[1], "Mail is read only", LONG[2], "PRs in English")):
     """MESSAGES five (three long), STATUS, BACKLOG eight items and MEM six records (three long): what the requests and records tabs show."""
     messages = [{"way": "←", "who": "[b2]", "harness": "codex", "when": "09:0%d" % i, "kind": "notice", "text": text, "body": text}
-                for i, text in enumerate((*LONG, "ok", "started"))]
+                for i, text in enumerate(said)]
     items = [{"key": "i:%d" % i, "mark": "", "text": text, "kind": ("fix", "task", "note")[i % 3], "state": "ready", "date": "2026-11-%d" % (20 + i)}
              for i, text in enumerate(("Fit long titles", "Fold the strip", "Count the jobs", "Keep the frame", "Name the tabs", "Sixth", "Seventh",
                                        "Eighth"))]
     memory = [{"text": text, "kind": "decision", "age": "%dh" % i, "scope": "project", "tier": "durable", "group": "guide"}
-              for i, text in enumerate((LONG[0], "Short one", LONG[1], "Mail is read only", LONG[2], "PRs in English"))]
+              for i, text in enumerate(kept)]
     return {"messages": messages, "status_doc": {"word": "STATUS", "has_doc": True, "total": 5, "items": []},
             "backlog_doc": {"word": "BACKLOG", "has_doc": True, "total": 128, "counts": {"topics": 39, "items": 128}, "items": items},
             "memory_items": memory}
@@ -164,14 +172,18 @@ def styles():
     return _STYLES[0]
 
 
-# 가 and 나 as the person saw them; then many routes, three questions, RESOURCES, and two with what the requests and records tabs show (MESSAGES,
-# STATUS, BACKLOG, MEM; one with seventeen requests and a question). A data set: its routes, its requests, its questions, whether it has
-# RESOURCES, whether it has MESSAGES and the records.
-DATA = {"가": (routes_a, requests_a, 0, False, False), "나": (lambda: routes_a()[3:4], list, 0, False, False),
-        "많음": (routes_many, requests_a, 0, False, False), "질문3": (routes_a, requests_a, 3, False, False),
-        "자원": (routes_a, requests_a, 0, True, False), "기록": (routes_a, requests_a, 0, False, True),
-        "요청17": (routes_a, many_requests, 1, False, True),
-        "direct": (lambda: routes_a()[:2], list, 0, False, False), "없음": (list, requests_a, 0, False, False)}
+# 가 and 나 as the person saw them; then many routes, three questions, RESOURCES, and four with what the requests and records tabs show (MESSAGES,
+# STATUS, BACKLOG, MEM): one with seventeen requests and a question; 기억, one received request beside long records and no question (the review
+# of the boxes: there the records tab showed less till its own middle had a say in the frame's rows); 두줄, every message and record long, a
+# question. A data set: its routes, its requests, its questions, whether it has RESOURCES, what MESSAGES and the records hold (or nothing).
+ALL_LONG = (*LONG, *LONGER)
+DATA = {"가": (routes_a, requests_a, 0, False, None), "나": (lambda: routes_a()[3:4], list, 0, False, None),
+        "많음": (routes_many, requests_a, 0, False, None), "질문3": (routes_a, requests_a, 3, False, None),
+        "자원": (routes_a, requests_a, 0, True, None), "기록": (routes_a, requests_a, 0, False, rich),
+        "요청17": (routes_a, many_requests, 1, False, rich),
+        "기억": (lambda: routes_a()[2:4], lambda: requests_a()[:1], 0, False, lambda: rich(LONG[:2], ALL_LONG)),
+        "두줄": (lambda: routes_a()[1:4], lambda: requests_a()[:3], 1, False, lambda: rich((*ALL_LONG, *LONG[:2]), ALL_LONG)),
+        "direct": (lambda: routes_a()[:2], list, 0, False, None), "없음": (list, requests_a, 0, False, None)}
 FIVE = ("가", "나", "많음", "질문3", "자원")
 
 
@@ -182,7 +194,7 @@ def model(name, width):
     if resources:
         built["resources"] = RESOURCES
     if records:
-        built.update(rich())
+        built.update(records())
     return built
 
 
@@ -255,8 +267,8 @@ def heads(rows):
     return found
 
 
-# The sweep the low-window scenes share: seven data sets, five widths, heights 14 to 62 (60 and the two above it, which a tab asks), three tabs.
-SWEEP_DATA = FIVE + ("기록", "요청17")
+# The sweep the low-window scenes share: nine data sets, five widths, heights 14 to 62 (60 and the two above it, which a tab asks), three tabs.
+SWEEP_DATA = FIVE + ("기록", "요청17", "기억", "두줄")
 WIDTHS = (32, 36, 50, 60, 90)
 HEIGHTS = range(14, 63)
 _SWEEP = {}
@@ -274,23 +286,38 @@ def sweep():
     return _SWEEP["views"]
 
 
-EMPTY, RULE, TAB_ROW = PANEL_TABS.EMPTY, PANEL_TABS.RULE, PANEL_TABS.TAB_ROW
+EMPTY, RULE, BAR, TAB_ROW, words = PANEL_TABS.EMPTY, PANEL_TABS.RULE, PANEL_TABS.BAR, PANEL_TABS.TAB_ROW, PANEL_TABS.words
+# The tab names in every screen language (the catalog's): the work tab's count is read by either.
+NAMES = json.loads((ROOT / "tools/i18n/messages.json").read_text(encoding="utf-8"))["messages"]
+WORK_COUNT = re.compile("(?:%s) (\\d+)" % "|".join(map(re.escape, NAMES["fleet.session_panel.tab_work"].values())))
 
 
 def gave(rows):
-    """Whether the frame gave its three rows without a word (no empty row under the tab row, no rule above it)."""
+    """Whether the frame gave its three rows without a word (no rule or empty row under the tab row, no rule above it)."""
     at = PANEL_TABS.find(rows, TAB_ROW)
-    return not EMPTY.fullmatch(rows[at + 1]) and not any(RULE.fullmatch(row) for row in rows[:at])
+    return not EMPTY.fullmatch(rows[at + 1]) and not BAR.fullmatch(rows[at + 1]) and not any(RULE.fullmatch(row) for row in rows[:at])
 
 
 def middle_words(rows):
     head, foot, _ = PANEL_TABS.Frame.frame(rows)
-    return len([row for row in rows[len(head):foot] if not EMPTY.fullmatch(row) and not RULE.fullmatch(row)])
+    return len(words(rows[len(head):foot]))
 
 
 def under_tab_row(view):
+    """The rows under the tab row and its rule (a press on the rule is the tab row's own), and the presses on them."""
     at = PANEL_TABS.find(view["rows"], TAB_ROW)
+    at += 1 if BAR.fullmatch(view["rows"][at + 1]) else 0
     return at, view["rows"][at + 1:], [h for h in view["hits"] if h["row"] > at]
+
+
+def items(view, kind):
+    """The BACKLOG items or MEM records a records tab shows (each press opens one), and the rows they take."""
+    hits = [h for h in view["hits"] if h["action"].startswith("popup:%s:" % kind)]
+    return len({h["action"] for h in hits}), len({h["row"] for h in hits})
+
+
+RECORDS_DATA = ("기록", "요청17", "기억", "두줄")
+V4_90_2 = "6558fe8b6"   # the records tab before its room: three BACKLOG items and three MEM records at most
 
 
 class WorkTabBoxes(unittest.TestCase):
@@ -339,7 +366,7 @@ class WorkTabBoxes(unittest.TestCase):
         # the route rows the before renderer showed over the sweep, the ones shown now, the sizes that show more
         self.assertEqual((shown_old, shown_new, grew), PINNED_ROUTE_ROWS)
 
-    def test_4_the_frame_stands_alike_and_gives_where_the_work_or_requests_tab_grows(self):
+    def test_4_the_frame_stands_alike_and_gives_where_any_tab_grows(self):
         old, new = sweep()
         for data in SWEEP_DATA:
             for width in WIDTHS:
@@ -349,23 +376,22 @@ class WorkTabBoxes(unittest.TestCase):
                     frames = [PANEL_TABS.Frame.frame(view["rows"], end) for view in views]
                     for tab, other in zip(TABS[1:], frames[1:]):
                         self.assertEqual(frames[0], other, (data, width, height, tab))
-        # the frame gives its three rows exactly where the work tab's or the requests tab's own ladder grows with them (before: the work tab's
-        # alone): where the two answer as the work tab did before, the frame is the one before; where they give and it did not, it is up to
-        # three rows shorter (those of the three still standing) with the same words, and the other way round
+        # the frame gives its three rows exactly where a tab's own ladder grows with them, any tab's (before: the work tab's alone): where the
+        # tabs answer as the work tab did before, the frame is the one before; where they give and it did not, it is up to three rows shorter
+        # (those of the three still standing) with the same words, and the other way round
         places = [(d, w, h) for d in SWEEP_DATA for w in (36, 60) for h in range(14, 61)]
-        cases = [{"data": d, "width": w, "height": h, "tab": t, "probe": True} for d, w, h in places for t in ("work", "requests")]
+        cases = [{"data": d, "width": w, "height": h, "tab": t, "probe": True} for d, w, h in places for t in TABS]
         answers = render(cases)
         with tempfile.TemporaryDirectory() as scratch:
-            before = render(cases[::2], before_renderer(scratch))
+            before = render(cases[::3], before_renderer(scratch))
         moved = 0
         for i, where in enumerate(places):
-            gives, gave_before = answers[2 * i]["gives"] or answers[2 * i + 1]["gives"], before[i]["gives"]
+            gives, gave_before = any(answer["gives"] for answer in answers[3 * i:3 * i + 3]), before[i]["gives"]
             (head, _, foot), (head0, _, foot0) = PANEL_TABS.Frame.frame(new[where + ("work",)]["rows"]), PANEL_TABS.Frame.frame(old[where + ("work",)]["rows"])
             if gives == gave_before:
                 self.assertEqual((head, foot), (head0, foot0), where)
                 continue
             moved += 1
-            words = lambda rows: [row for row in rows if not EMPTY.fullmatch(row) and not RULE.fullmatch(row)]
             self.assertEqual(words(head + foot), words(head0 + foot0), where)
             self.assertIn((len(head0 + foot0) - len(head + foot)) * (1 if gives else -1), (1, 2, 3), where)
         self.assertGreater(moved, 0)
@@ -403,13 +429,13 @@ class WorkTabBoxes(unittest.TestCase):
         cases.append({"data": "finished", "width": 60, "height": 60, "tab": "work"})
         for case, view in zip(cases, render(cases, models={"finished": finished})):
             tab = view["rows"][PANEL_TABS.find(view["rows"], TAB_ROW)]
-            work = int(re.search(r"작업 (\d+)", tab).group(1))
+            work = int(WORK_COUNT.search(tab).group(1))
             self.assertEqual(work, sum(int(h.split()[0]) for _, h in heads(view["rows"])), (case["data"], view["rows"]))
         self.assertIn("PASS", "".join(view["rows"]))
 
     def test_7_the_requests_and_records_tabs_show_no_less_and_the_forms_without_tabs_are_the_same(self):
         old, new = sweep()
-        same = drops_old = drops_new = 0
+        same = drops_old = drops_new = folds = most = 0
         for data in SWEEP_DATA:
             for width in WIDTHS:
                 for height in range(14, 61):
@@ -419,8 +445,10 @@ class WorkTabBoxes(unittest.TestCase):
                         (_, req0, msg0, log0, mem0), (_, req1, msg1, log1, mem1) = counts(was), counts(now)
                         self.assertGreaterEqual(middle_words(now["rows"]), middle_words(was["rows"]), where + (tab,))
                         self.assertTrue(req1 >= req0 and log1 >= log0 and mem1 >= mem0, where + (tab,))
-                        # (the messages fold only beside more request rows: the box taking its two-row form, as a taller window's does)
+                        # (the messages fold only beside more request rows: the box taking its two-row form, as a taller window's does;
+                        # where and how far is pinned below)
                         self.assertTrue(msg1 >= msg0 or req1 > req0, where + (tab,))
+                        folds, most = folds + (msg1 < msg0), max(most, msg0 - msg1)
                         # where the frame gives its rows at the same heights as before (here and the two rows above, which a tab asks): the same bytes
                         if all(gave(old[(data, width, h, "work")]["rows"]) == gave(new[(data, width, h, "work")]["rows"]) for h in range(height, height + 3)):
                             self.assertEqual(now["digest"], was["digest"], where + (tab,))
@@ -436,6 +464,8 @@ class WorkTabBoxes(unittest.TestCase):
                                 drops_old += dropped
         self.assertLessEqual(drops_new, drops_old)
         self.assertEqual((same, drops_old, drops_new), PINNED_TABS)
+        # the sizes where the messages fold beside the two-row request box, and the most message rows one of them folds
+        self.assertEqual((folds, most), PINNED_FOLDS)
         # the bottom layout, the folded strip and the settings screen: the same bytes as before, with any tab
         forms = [{"side": False, "height": height} for height in (6, 8, 12, 20)] + [{"side": True, "folded": True, "height": 40},
                  {"side": False, "folded": True, "height": 10}, {"side": True, "height": 30, "settings": 2}]
@@ -447,9 +477,37 @@ class WorkTabBoxes(unittest.TestCase):
             self.assertEqual(now["digest"], was["digest"], case)
 
 
+    def test_8_a_taller_records_tab_never_shows_fewer_items_or_rows(self):
+        # (12-02, the review of the records tab's room and of the boxes: a row taller, the records tab shows no fewer BACKLOG items or MEM
+        # records, nor fewer rows of them, at widths 32 to 90 and heights 14 to 60, the frame giving its rows or not.)
+        old, new = sweep()
+        for data in RECORDS_DATA:
+            for width in WIDTHS:
+                for height in range(14, 60):
+                    low, high = new[(data, width, height, "records")], new[(data, width, height + 1, "records")]
+                    for kind in ("BACKLOG", "MEM"):
+                        self.assertGreaterEqual(items(high, kind), items(low, kind), (data, width, height, kind))
+
+    def test_9_what_the_records_tab_showed_before_its_room_stays(self):
+        # (12-02, the same review: before its room, v4.90.2, the records tab showed three BACKLOG items and three MEM records at most; at no
+        # size does it show fewer of them now.)
+        cases = [{"data": d, "width": w, "height": h, "tab": "records", "lean": True} for d in RECORDS_DATA for w in WIDTHS for h in range(14, 61)]
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "panel-view-v4.90.2.cjs"
+            path.write_text(subprocess.check_output(["git", "show", V4_90_2 + ":utilities/session-shell/panel-view.cjs"], cwd=ROOT, text=True,
+                                                    timeout=10), encoding="utf-8")
+            before = render(cases, path)
+        _, new = sweep()
+        for case, was in zip(cases, before):
+            now = new[(case["data"], case["width"], case["height"], "records")]
+            for kind in ("BACKLOG", "MEM"):
+                self.assertGreaterEqual(items(now, kind)[0], items(was, kind)[0], (case["data"], case["width"], case["height"], kind))
+
+
 # (Measured once against the before renderer; a change in them is a change in what the panel shows.)
-PINNED_ROUTE_ROWS = (20946, 22801, 335)
-PINNED_TABS = (1870, 10, 10)
+PINNED_ROUTE_ROWS = (26206, 28596, 465)
+PINNED_TABS = (2546, 20, 15)
+PINNED_FOLDS = (20, 7)   # (sizes, the most MESSAGES rows folded at one: the request box takes its two-row form beside them)
 
 
 if __name__ == "__main__":

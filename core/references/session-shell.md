@@ -348,10 +348,10 @@ kind) those three tone ramps are its harness's own, `FACES.*.ramp.<harness>` (Cl
 tints on the dark face, their deep pairs 166, 25, 31 on the light one): the same number of steps, the same motion and speed; a waiting
 session's reds, a window with no known harness (the vanilla ramp), mono and `NO_COLOR` are unchanged. A route's state stays in
 the route box: a failed current route turns that box's line to the failure
-color and a running one pulses `N ROUTE` (`route N`); the question's count and `◑` keep their rose. An experiment's failure never colors the frame.
+color and a running one pulses its box's count (`N DIRECT`, `N DISPATCH`; `route N` under the native area); the question's count and `◑` keep their rose. An experiment's failure never colors the frame.
 `HEARTING` names the settings screen alone. What runs shares Fleet's one beat
 (its 100 ms spinner frame and one-second blink): this session's spinner, a
-working route's mark, the running stage, the open route count and a steward's
+working route's mark, the running stage, the open route counts and a steward's
 `⚑` (Fleet's steward pink, lit and receding; bold and plain without color), which
 blinks even while the session is idle; the steward's number does not blink (plain
 weight without color), and the moving frame. The host keeps that beat
@@ -528,7 +528,9 @@ gives way as though the middle took eight rows, whatever the tab shows (12-02: i
 rule under REPO and the GIT row's held place, then go first where that lets any tab's middle stand larger, alike in every tab (before the work
 tab's boxes: the work tab's alone, whose request zone stood for the requests); the middle's own steps fit what it
 shows in what is left, and where the frame keeps those rows again a row or two higher, what the requests and records tabs show beyond three and
-their second rows stand as they would there, so a taller window never shows them less), so switching tabs moves no row of the frame and a 30-row
+their second rows stand as they would there, so a taller window does not show them less for those rows; they still fold, as before, where the
+request box takes its two-row form beside them or one of the frame's own steps, QUESTIONS' borders or RESOURCES, comes back), so switching tabs
+moves no row of the frame and a 30-row
 window still leaves the middle eight rows at least. A tab is one projection of what the model passes on before the rows are laid out (one height
 ladder for every tab). The window holds its tab (`work` in a new one, never saved, not carried to a successor host); only a press on a tab's name
 changes it; a new question, a failure or a new request does not. The bottom layout and the folded strip have no tabs and are as they
@@ -736,8 +738,8 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   execute ✕`, `research(standard) · map-reduce 2/3: analyze`, a route with no stage list `lab(quick)`), then the open tool, and the elapsed
   time at the right edge (short of cells the kind word goes, then the tool, then the word
   `staged`). The box's line is the route line's color (the
-  failure color while a current route has failed), its count pulses while a route
-  runs, and no empty row parts two routes; with no rows yet the producer's own label
+  failure color while a current route has failed; 12-02: beside the native area each zone's box takes the zone's hue, Tabs above), its count
+  pulses while a route of it runs (each zone box's its own), and no empty row parts two routes; with no rows yet the producer's own label
   stands over a `Checking` row, and a known empty list draws no box. The `route line`
   setting picks what a route keeps in its one-row form short of cells: `time` the
   elapsed time, `model` its context.

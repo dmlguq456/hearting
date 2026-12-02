@@ -327,6 +327,7 @@ const route=(state,glyph)=>({id:'rt-a',title,state,kind:state,shape:'one-shot',k
   paint:{glyph:t(glyph),harness:t('claude')}});
 const opus={harness:t('claude'),model_text:t('claude-opus-5-5'),effort:t('xhigh')};
 const done=(name,repo,age,pt=paint)=>({id:'rq-dddddd',way:'→',glyph:'✓',who:'[c2]',...(repo?{repo}:{}),title:name,status:'final answer',age,kind:'request-done',paint:pt,details:[],body:[]});
+const english={tab_work:'Work',tab_requests:'Requests',tab_records:'Records'};
 const message={way:'←',who:'[b2]',harness:'codex',when:'09:01',kind:'reply',text:title+' · open'};
 // A received message whose three lines quote a route box with the request in it (the review's screen, 72 cells).
 const quoting=['│ ╭─ ROUTE ─────────── ›─╮ │','│ │ ← [b2] '+title+' · open │ │','│ ╰────────────────────╯ │']
@@ -336,9 +337,13 @@ const cases={
  'message-quotes-a-box':[72,40,true,[],quoting,[],'requests'],
  'request-and-message':[44,40,true,[req('←','request-in','open')],[message],[],'requests'],
  'request-and-message-work':[44,40,true,[req('←','request-in','open')],[message],[],'work'],
+ // (12-02: on an English screen the tab row reads `Work │ Requests │ Records`, the backend's labels.)
+ 'request-and-message-en':[44,40,true,[req('←','request-in','open')],[message],[],'requests',english],
+ 'request-and-message-work-en':[44,40,true,[req('←','request-in','open')],[message],[],'work',english],
  'request-40':[40,40,true,[req('←','request-in','open')],[message],[],'requests'],
  'short-no-rule':[38,8,true,[req('←','request-in','open')],[message],[],'requests'],
  'narrow':[32,8,true,[req('←','request-in','open')],[message],[],'requests'],
+ 'short-bottom':[38,8,false,[req('←','request-in','open')],[message],[]],
  'bottom':[80,24,false,[req('←','request-in','open')],[message],[]],
  'requester':[44,40,true,[req('→','request-out','partial answer'),req('✓','request-done','final answer','rq-bbbbbb','→')],
    [{...message,way:'→'}],[route('done','✓')],'requests'],
@@ -359,8 +364,8 @@ const cases={
  'done-age-66':[66,14,false,[done(title,'','3m',opus)],[],[]],
 };
 const out={};
-for(const [name,[width,height,side,requests,messages,routes,tab]] of Object.entries(cases)){
- const v=view.render({width,height,side,tab,model:{route_count:routes.length,routes,requests,messages,styles:{}},state:'working',
+for(const [name,[width,height,side,requests,messages,routes,tab,labels]] of Object.entries(cases)){
+ const v=view.render({width,height,side,tab,model:{route_count:routes.length,routes,requests,messages,styles:{},...(labels?{labels}:{})},state:'working',
    frame:1000,since:990,cellWidth:cells,configuration:{side_width:width},background:''});
  out[name]=v.rows.map(r=>r.map(p=>p.text).join(''));
 }
@@ -413,7 +418,7 @@ class PanelRequestLinesTest(unittest.TestCase):
         # (c) A request: the conversation's quoted bottom border stands on the same screen row as the real box's
         # first inner row, which must not close the panel's box.
         panel = self.panels["request-and-message"]
-        top = next(i for i, row in enumerate(panel) if row.startswith("│ ╭─ "))
+        top = next(i for i, row in enumerate(panel) if row.startswith("│ ╭─ 1 REQUESTS "))
         talk = [""] * (top + 1) + ["  " + self.BOX[2]]
         self.assertEqual(self.lines("request-and-message", talk=talk), [f"← [b2] {self.TITLE} · open"])
 
@@ -425,12 +430,17 @@ class PanelRequestLinesTest(unittest.TestCase):
                          [f"← [b2] {self.TITLE} · open"])
 
     def test_a_short_or_narrow_panel_drops_the_rule_and_cuts_the_title(self):
-        # (12-02: in the requests tab's box, which has no rule: the request on its one row, the title cut.)
-        for name in ("short-no-rule", "narrow"):
+        # (12-02: beside the native area the request stands in the requests tab's `1 REQUESTS` box, which has no rule, on its one row with the
+        # title cut; under the native area, short of rows, the route box drops its request rule and the request takes the one row.)
+        for name in ("short-no-rule", "narrow", "short-bottom"):
             rows = self.panels[name]
+            top = next(i for i, row in enumerate(rows) if row.startswith("│ ╭─ "))
+            bottom = next(i for i in range(top, len(rows)) if rows[i].startswith("│ ╰"))
+            self.assertTrue(rows[top].startswith("│ ╭─ 1 REQUESTS " if name != "short-bottom" else "│ ╭─ route "), "\n".join(rows))
+            self.assertEqual(bottom - top, 2, "\n".join(rows))   # the request alone, on one row: no rule above it
             self.assertFalse(any("─ request ─" in row for row in rows), "\n".join(rows))
-            self.assertTrue(any("…" in row and row.startswith("│ │ ← [b2]") for row in rows), "\n".join(rows))
-            found = self.lines(name)
+            self.assertTrue("…" in rows[top + 1] and rows[top + 1].startswith("│ │ ← [b2]"), "\n".join(rows))
+            found = self.lines(name, cols=38 if name == "short-bottom" else 200, talk=() if name == "short-bottom" else None)
             self.assertEqual(len(found), 1, (name, found, rows))
             self.assertTrue(found[0].startswith("← [b2] 검") and "…" in found[0] and found[0].endswith(" · open"),
                             (name, found))
@@ -570,23 +580,28 @@ class PanelRequestLinesTest(unittest.TestCase):
                          [f"→ [b2] {self.TITLE} · partial answer", f"✓ → [b2] {self.TITLE}"])
 
     def test_the_scenario_shows_the_requests_tab_before_it_reads(self):
-        # 12-02: a window with the session shell is pressed on `요청` in its tab row (an SGR press and release where the word's first
-        # cell stands), and the screen read after it; with no tab row (a window without a panel beside it) nothing is pressed.
+        # 12-02: a window with the session shell is pressed on the requests tab's name in its tab row (an SGR press and release where the
+        # name's first cell stands), in the screen language (Korean `요청`, English `Requests`: the catalog's names), and the screen read after
+        # it; with no tab row (a window without a panel beside it) nothing is pressed.
         from unittest import mock
-        work, shown, pressed = on_screen(self.panels["request-and-message-work"]), on_screen(self.panels["request-and-message"]), []
-        self.assertFalse(any(f"[b2]" in row for row in self.panels["request-and-message-work"]), "\n".join(self.panels["request-and-message-work"]))
-        screens = iter([work, shown])
-        tui = SimpleNamespace(screen=lambda: next(screens), _tmux=lambda *argv: pressed.append(argv))
-        with mock.patch.object(cases.time, "sleep", lambda seconds: None):
-            self.assertEqual(cases.RequestFlowScenario.requests_tab(tui), shown)
-        row = next(i for i, line in enumerate(work.splitlines()) if "│ 요청" in line)
-        line = work.splitlines()[row]
-        column = cells(line[:line.index("│ 요청") + 2]) + 1
-        self.assertEqual(pressed, [("send-keys", "-t", "scenario", "-l", f"\x1b[<0;{column};{row + 1}M\x1b[<0;{column};{row + 1}m")])
-        placed = {"folded": False, "panelColumn": 200 - cells(self.panels["request-and-message"][0]), "panelCols": cells(self.panels["request-and-message"][0])}
-        self.assertEqual(cases.panel_request_lines(shown, [self.TITLE], "←", layout=placed), [f"← [b2] {self.TITLE} · open"])
-        self.assertEqual(cases.panel_request_lines(work, [self.TITLE], "←", layout=placed), [])
-        pressed.clear()
+        for work_name, shown_name, word in (("request-and-message-work", "request-and-message", "│ 요청"),
+                                            ("request-and-message-work-en", "request-and-message-en", "│ Requests")):
+            with self.subTest(word=word):
+                work, shown, pressed = on_screen(self.panels[work_name]), on_screen(self.panels[shown_name]), []
+                self.assertFalse(any("[b2]" in row for row in self.panels[work_name]), "\n".join(self.panels[work_name]))
+                screens = iter([work, shown])
+                tui = SimpleNamespace(screen=lambda: next(screens), _tmux=lambda *argv: pressed.append(argv))
+                with mock.patch.object(cases.time, "sleep", lambda seconds: None):
+                    self.assertEqual(cases.RequestFlowScenario.requests_tab(tui), shown)
+                row = next(i for i, line in enumerate(work.splitlines()) if word in line)
+                line = work.splitlines()[row]
+                column = cells(line[:line.index(word) + 2]) + 1
+                self.assertEqual(pressed, [("send-keys", "-t", "scenario", "-l", f"\x1b[<0;{column};{row + 1}M\x1b[<0;{column};{row + 1}m")])
+                width = cells(self.panels[shown_name][0])
+                placed = {"folded": False, "panelColumn": 200 - width, "panelCols": width}
+                self.assertEqual(cases.panel_request_lines(shown, [self.TITLE], "←", layout=placed), [f"← [b2] {self.TITLE} · open"])
+                self.assertEqual(cases.panel_request_lines(work, [self.TITLE], "←", layout=placed), [])
+        pressed = []
         bare = SimpleNamespace(screen=lambda: "only the conversation", _tmux=lambda *argv: pressed.append(argv))
         self.assertEqual(cases.RequestFlowScenario.requests_tab(bare), "only the conversation")
         self.assertEqual(pressed, [])
