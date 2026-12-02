@@ -181,9 +181,9 @@ g._record_lineage_empty = counted
 sys.argv = sys.argv[2:]
 raise SystemExit(g.main())
 '''
-# Another process holding the registry lock for three seconds; it records when it lets go (W1).
+# Another process holding the registry lock for five seconds; it records when it lets go (W1).
 LOCK_HOLDER = ("import fcntl,pathlib,sys,time; f=open(sys.argv[1],'a'); fcntl.flock(f.fileno(),fcntl.LOCK_EX);"
-               " pathlib.Path(sys.argv[2]).write_text('1'); time.sleep(3.0);"
+               " pathlib.Path(sys.argv[2]).write_text('1'); time.sleep(5.0);"
                " pathlib.Path(sys.argv[3]).write_text(repr(time.monotonic()))")
 
 
@@ -657,10 +657,10 @@ class LineageFactTest(unittest.TestCase):
         code, tail = self.finish(governor, directory)
         ended = float((directory / "job-end").read_text()) + tail
         holder.wait(timeout=10)
-        print(f"W1 measured: registry lock held 3 s, governor ended {tail:.3f}s after the worker", flush=True)
-        # Not awaited: the governor ends while the lock is still held (about 0.5 s of tries after its
-        # group drains; the drain's own time varies with the host, so no absolute bound is asserted).
-        self.assertLess(ended, float(let_go.read_text()), "the governor waited for the lock's holder")
+        print(f"W1 measured: registry lock held 5 s, governor ended {tail:.3f}s after the worker", flush=True)
+        # Not awaited: about 1.0 s of tries after its group drains, so the governor ends at least 1.5 s
+        # before the holder lets go; the drain's own time varies with the host and the rest is margin.
+        self.assertLess(ended, float(let_go.read_text()) - 1.5, "the governor waited for the lock's holder")
         self.assertEqual(code, 7)
         self.assertEqual((directory / "governor.out").read_text(encoding="utf-8"), HANDOFF)
         self.assertEqual((directory / "governor.err").read_text(encoding="utf-8"), "")

@@ -1960,7 +1960,7 @@ def _record_lineage_empty(jobs: Path, attempt_id: str) -> None:
         # Only this governor's exact row leader; a supervisor closes the row before it ends.
         annotate_attempt_row_if(jobs, attempt_id, {"lineage_empty": own}, lambda fields: own == ":".join(
             parse_registry_metadata(fields[5]).get(key, "") for key in ("pid", "pid_start")),
-            statuses=frozenset({"open", "running", "done", "killed", "cancelled"}), lock_tries=6)
+            statuses=frozenset({"open", "running", "done", "killed", "cancelled"}), lock_tries=11)
 
 
 @frame_repository.process_entry

@@ -1310,7 +1310,8 @@ def annotate_attempt_row_if(
     ``lock_tries`` is only for a value the row can do without (the worker
     governor's last act): the lock is tried that many times 0.1 s apart and
     nothing is written without it. Its row already exists, so the launch-time
-    writability check, which waits for the same lock, is not repeated.
+    writability check, which waits for the same lock, is not repeated, and
+    neither are that check's mode and permission refusals.
     """
 
     if not attempt_id:
