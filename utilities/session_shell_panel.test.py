@@ -185,8 +185,9 @@ for(const [harness,states] of Object.entries(models))for(const width of [35,40,8
   // An open question comes first: its rows stay and the line waits.
   if(asking){assert.equal(text,none,id+' '+s);continue;}
   const first=rows.findIndex(l=>l.includes('⚠ [정리]'));
-  // The notice ends at the next group: a blank row, a section rule, a box's top line (the QUESTIONS box, 11-16), the tab row (12-01) or the answer wait.
-  const end=rows.findIndex((l,i)=>i>first&&(/^│ +│$/.test(l)||l.includes('── ')||/^│ ╭─/.test(l)||/작업( \d+)? │/.test(l)||/◑(답| to answer)/.test(l)));
+  // The notice ends at the next group: a blank row, a section rule, a box's top line (the QUESTIONS box, 11-16), the tab row (12-01; 12-02: its names
+  // in the screen language, the backend's) or the answer wait.
+  const end=rows.findIndex((l,i)=>i>first&&(/^│ +│$/.test(l)||l.includes('── ')||/^│ ╭─/.test(l)||/(작업|Work)( \d+)? │/.test(l)||/◑(답| to answer)/.test(l)));
   assert(first>=0&&end>first&&text.includes('이어서해'),id+' '+s+'\n'+text);
   const lines=rows.slice(first,end);
   // Bottom: one row; side: at most three. A cut line says so with an ellipsis.
