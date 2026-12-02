@@ -1538,7 +1538,7 @@ def partial_successor_attempt_id(partial: dict, predecessor_attempt_id: str, ste
 
 
 GAP_DEATHS = frozenset({"unstarted", "harness", "parent"})
-PEER_RETRY_WHEN = "peer terminal PASS marker and quiescence are current"
+PEER_RETRY_WHEN = "every peer leg has ended with a current PASS marker and its process has exited"
 
 
 def gap_wait_error(kind: str, detail: str) -> BatchError:
@@ -1607,7 +1607,8 @@ def partial_gap_lineage(jobs: Path, partial: dict, *, lines: list[str] | None = 
     if (source_kind == "unstarted" or widened and source_kind == "harness") and source_harness:
         excluded.append(source_harness)
         reasons[source_harness] = source_note
-    reassign = widened and source_kind == "harness"
+    reassign = widened and source_kind == "harness" and not any(  # an earlier retry claim keeps its seal
+        meta.get("retry_attempt_id") for _f, meta in rows.get(str(partial["failed_source_attempt_id"]), ()))
     step, seal, passed, predecessor = 1, None, [], str(partial["failed_source_attempt_id"])
     while True:
         path = _partial_seal_path(jobs, partial, step)

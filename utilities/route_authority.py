@@ -377,7 +377,8 @@ def batch_gap_death(fields, *, observe=True) -> str:
     if len(fields) != 6 or fields[1] != "done":
         return ""
     meta = parse_registry_metadata(fields[5])
-    if (not _attempt_decision("done", meta, process_state="quiescent").retry_allowed
+    decision = _attempt_decision("done", meta, process_state="quiescent")
+    if (not decision.retry_allowed or decision.retry_kind == "capacity"  # a usage limit waits
             or any(meta.get(key) for key in ("terminal_conflict", "terminal_conflicts_b64",
                                              "conflicting_terminal_note", "conflicting_failure_class"))):
         return ""  # a retained contradictory result is not a resultless death (as the strict no-start proof)

@@ -877,6 +877,61 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         self.assert_atomic_refusal(reason="review-verdictless-bound")
         self.assertEqual(sorted(seals.glob("*.json")), before)
 
+    def _case_test_a_real_group_gap_puts_its_start_before_the_inspection(self):
+        # No mocks past the outer CLI: the notice the supervisors render and the poll-fallback
+        # wait both name the gap's group start; a group with no gap to continue keeps its lines.
+        import shlex
+        import dispatch_completion_join as JOIN
+        inspect = "⚠️ quiescent terminal failure/conflict detected — inspect the exact result (exit 3)"
+        self.env.update(FIXTURE_DEAD_NODE="impl-review", FIXTURE_DEATH_ONCE=str(self.base / "death-once"))
+        first = self.launch()
+        gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
+        peer = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
+        self.settle({"legs": [peer]})
+        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"), "reconcile",
+                      "--jobs", str(self.jobs), "--attempt", gap["attempt_id"], "--only-exact-dead",
+                      "--apply", "--agent-home", str(ROOT)])
+        prefix = "Next ready (continues only the leg that ended without a result; passed peers are kept): "
+
+        def outputs():
+            ready = [self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-attempt-ready.py"),
+                                   "--jobs", str(self.jobs), "--attempt-id", leg["attempt_id"]],
+                                  expected=(0, 2, 3)).stdout for leg in (peer, gap)]
+            children = [json.loads(text)["children"][0] for text in ready]
+            receipt = {"children": [{"attempt_id": child["attempt_id"], "status": child.get("status", ""),
+                                     "required_action": child.get("required_action", "")} for child in children]}
+            with mock.patch.dict(os.environ, self.env, clear=True):
+                notice = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+            wait = subprocess.run(["sh", str(ROOT / "utilities/dispatch-wait.sh"), "--attempt-id",
+                                   gap["attempt_id"], "--jobs", str(self.jobs), "--max", "1", "--interval", "1"],
+                                  env=self.env, text=True, capture_output=True, check=False)
+            return notice, wait
+
+        # claude passed, codex launched and ended without a result.
+        self.fixture_row(gap["attempt_id"], note="dead-launch-exit-70", harness="codex", batch_harness="codex")
+        notice, wait = outputs()
+        lines = wait.stdout.splitlines()
+        self.assertEqual(wait.returncode, 3, wait.stdout + wait.stderr)
+        self.assertTrue(lines[0].startswith(prefix), wait.stdout)
+        self.assertEqual(shlex.split(lines[0][len(prefix):])[2:],
+                         ["--route", str(self.path), "--node", "impl-review", "--start"])
+        self.assertEqual(lines[1], inspect)
+        self.assertIn(lines[0], notice.splitlines())
+        self.assertNotIn("observed-status", notice)
+        # No gap to continue: a failed peer, a usage-limit pause, a death with a result.
+        for row, changes in ((peer, {"note": "completed-review-blocking"}),
+                             (gap, {"note": "dead-capacity", "failure_class": "capacity"}),
+                             (gap, {"note": "dead-worker-blocked", "failure_class": "blocked"})):
+            with self.subTest(**changes):
+                kept = self.jobs.read_bytes()
+                self.fixture_row(row["attempt_id"], **changes)
+                notice, wait = outputs()
+                self.assertNotIn("Next ready", notice + wait.stdout)
+                self.assertNotIn("next_command", wait.stdout)
+                if wait.returncode == 3:
+                    self.assertEqual(wait.stdout.splitlines()[0], inspect)
+                self.jobs.write_bytes(kept)
+
     def atomic_state(self):
         return (self.jobs.read_bytes(), self.trace.read_bytes(),
                 {p: p.read_bytes()

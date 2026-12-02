@@ -19,5 +19,8 @@ class RevisionBatchCLI(RevisionBatchFixture):
     def test_terminal_no_start_reuses_group_start_for_the_exact_gap(self):
         self._case_test_terminal_no_start_reuses_group_start_for_the_exact_gap()
 
+    def test_a_real_group_gap_puts_its_start_before_the_inspection(self):
+        self._case_test_a_real_group_gap_puts_its_start_before_the_inspection()
+
 if __name__ == "__main__":
     unittest.main()

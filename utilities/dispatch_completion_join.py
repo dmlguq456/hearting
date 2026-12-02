@@ -1395,7 +1395,7 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
 
 
 def _group_gap_starts(receipt: dict, jobs: str) -> dict[str, str]:
-    """`Next ready: <start>` for each child whose sealed parallel group can continue now: the group
+    """A `Next ready` start for each child whose sealed parallel group can continue now: the group
     start's own discovery finds one member that ended without a result (process ended), the others
     passed, and no successor is sealed yet. A dead leg's line replaces its inspection, so the owner
     sees one step; a still-running peer keeps the ordinary lines. {} when unsure (advisory only)."""
@@ -1430,8 +1430,8 @@ def _group_gap_starts(receipt: dict, jobs: str) -> dict[str, str]:
                 _record, partial = batch.discover_unstarted_partial_group(
                     Path(jobs), route, batch.parallel_nodes(route, group), group)
                 if partial is not None and batch.partial_gap_lineage(Path(jobs), partial)["seal"] is None:
-                    found[key] = "Next ready: " + worker_bootstrap.route_start_command(
-                        route_file, partial["gap_leg_id"])
+                    found[key] = ("Next ready (continues only the leg that ended without a result; passed peers "
+                                  "are kept): " + worker_bootstrap.route_start_command(route_file, partial["gap_leg_id"]))
             if found[key]:
                 starts[child["attempt_id"]] = found[key]
         except Exception:  # advisory text only: a wait, an unreadable route or row keeps the receipt as it was

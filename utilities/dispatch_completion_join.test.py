@@ -6613,9 +6613,11 @@ class NextReadyReceiptTest(unittest.TestCase):
 
         text, discover = render((None, {"gap_leg_id": "review-b"}))
         discover.assert_called_once()  # once for the group, not once per child
-        starts = [line for line in text.splitlines() if line.startswith("Next ready:")]
+        starts = [line for line in text.splitlines() if line.startswith("Next ready")]
         self.assertEqual(len(starts), 1, text)
-        argv = shlex.split(starts[0][len("Next ready: "):])
+        prefix = "Next ready (continues only the leg that ended without a result; passed peers are kept): "
+        self.assertTrue(starts[0].startswith(prefix), text)
+        argv = shlex.split(starts[0][len(prefix):])
         self.assertEqual(argv[2:], ["--route", str(self.path), "--node", "review-b", "--start"])
         self.assertNotIn("observed-status", text)
         # A peer still settling, or a successor already sealed: the ordinary lines stay.
