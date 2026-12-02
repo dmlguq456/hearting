@@ -330,7 +330,9 @@ const rename=async title=>{const cache=JSON.parse(fs.readFileSync(cfg.cache,'utf
   cache.route_panels[cfg.key][0].title=title;write(cfg.cache,JSON.stringify(cache));};
 // 11-21: the press that opens the popup stands on the STATUS head under the REPO group.
 // 12-01: STATUS, BACKLOG and MEM live in the records tab, MESSAGES in the requests tab: a press on the tab's name, on the tab row under NOW.
-const tab=async name=>{await until(has(/작업( \d+)? │ 요청.*│ 기록/),'the tab row');const spot=name==='작업'?await at(/작업( \d+)? │/):await at(new RegExp('│ '+name));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
+// 12-02: the names follow the screen language (`Work │ Requests │ Records` on an English one): the press finds the name in either.
+const TAB_EN={'작업':'Work','요청':'Requests','기록':'Records'};
+const tab=async name=>{await until(has(/(작업|Work)( \d+)? │ (요청|Requests).*│ (기록|Records)/),'the tab row');const spot=name==='작업'?await at(/(작업|Work)( \d+)? │/):await at(new RegExp('│ ('+name+'|'+TAB_EN[name]+')'));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
 const opened=async()=>{const spot=await at('STATUS');await press(spot.x+2,spot.y,0);};
 // (closed: the popup's top line is gone; a box whose bottom line went first is not closed yet)
 const close=async()=>{await key('\x1b',300);await until(s=>!s.some(l=>l.includes('╭─')&&l.includes('✕ ─╮')),'closed');};

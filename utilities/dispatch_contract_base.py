@@ -11,7 +11,7 @@ Split out of `dispatch_contract.py`, which re-exports every name defined here.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -198,6 +198,7 @@ ATTEMPT_MUTABLE_METADATA = {
     "cancellation_receipt_digest",
     "quiescence_pgid_proof",
     "quiescence_descendant_proof",
+    "lineage_empty",  # the subreaper governor's last act, closed rows too (`_lineage_empty_fact`)
     # Launch-root diagnostics, written once on the fence-failure path. They must be
     # MUTABLE, not terminal evidence: `_immutable_attempt_identity` folds every key
     # outside this set into the row's identity, so recording them as evidence would
@@ -760,6 +761,8 @@ class ProcessQuiescence:
     reason: str
     pid: int | None = None
     identity: AuthoritativeProcessIdentity | None = None
+    # `blocker_pid=<pid>[+N]` of an unexcluded unreadable process: display only, never this attempt's pid.
+    blocker: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -809,6 +812,7 @@ class ProcessGroupObservation:
     state: str
     members: tuple[tuple[int, str, str], ...] = ()
     reason: str = ""
+    blocker: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -843,6 +847,7 @@ class AttemptReadiness:
     state: str
     reason: str
     attempt_id: str = ""
+    blocker: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -853,6 +858,7 @@ class ObservedAttemptLiveness:
     reason: str
     process_state: str
     process_reason: str
+    blocker: str = field(default="", compare=False)
 
 
 class ParentExtinctionEvidence(NamedTuple):

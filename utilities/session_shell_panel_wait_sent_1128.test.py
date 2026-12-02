@@ -102,7 +102,8 @@ for(const side of [true,false])for(const width of side?[36,44,50,60,69]:[100,140
  const boxTop=l=>/^│ ╭─ \d+ (ROUTE|DIRECT|DISPATCH) /.test(l.text),zoneRule=l=>/^│ │ ─ (direct|dispatch) /.test(l.text),topOnly=l=>boxTop(l)?{text:'(box top)',parts:[],hits:l.hits}:l;
  const work=tab==='work';
  const want=main.filter((l,i)=>!gone.has(l)&&!empty(l)&&!(/^│ ─+ │$/.test(l.text)&&/⚙/.test(main[i+1].text))&&!(work&&zoneRule(l))).map(l=>work?topOnly(l):l);
- const got=mine.filter(l=>!changed.has(l)&&!empty(l)&&!/^│  작업( \d+)? │ 요청 │ 기록/.test(l.text)).map(l=>work?topOnly(l):l);
+ // (12-02: nor the tab row's rule under it, where main's empty row stood)
+ const got=mine.filter(l=>!changed.has(l)&&!empty(l)&&!/^│  작업( \d+)? │ 요청 │ 기록/.test(l.text)&&!/^│ ─*━+─* +│$/.test(l.text)).map(l=>work?topOnly(l):l);
  if(work&&height>=18){assert.equal(mine.filter(l=>/^│ ╭─ 1 DISPATCH /.test(l.text)).length,1,where+' the route zone box');assert.equal(main.filter(l=>/^│ ╭─ 1 ROUTE /.test(l.text)).length,1,where);}
  assert.equal(lines(a).filter(l=>/^│  작업( \d+)? │ 요청 │ 기록/.test(l.text)).length,1,where);
  if(height>=18)assert.deepEqual(got,want,where);
@@ -122,7 +123,9 @@ for(const width of [36,44,50,60,69]){
  const a=now.render({...args(fresh),tab:'work'}),r=now.render({...args(fresh),tab:'requests'}),b=was.render(args(before));
  const split=v=>{const rows=v.rows.map(str),top=rows.findIndex(s=>/╭─ 1 QUESTIONS/.test(s)),end=rows.findIndex((s,i)=>i>top&&/^│ ╰/.test(s));
   assert(top>0&&end>top,rows.join('\n'));
-  const tabRow=rows.findIndex(s=>/^│  작업( \d+)? │ 요청/.test(s)),keep=(x,i)=>i!==tabRow;
+  // (12-02: nor the row under the tab row, its rule, nor main's empty row in that place)
+  const tabRow=rows.findIndex(s=>/^│  작업( \d+)? │ 요청/.test(s)),spacer=tabRow>=0?tabRow+1:top-1;
+  const keep=(x,i)=>i!==tabRow&&!(i===spacer&&/^│ (─*━+─*)? +│$/.test(rows[i]));
   return {top,end,above:v.rows.slice(0,top+1).filter(keep),bottom:v.rows[end],below:v.rows.slice(end+1).filter(r=>!/^│ +│$/.test(str(r))),rows};};
  const x=split(a),y=split(b),z=split(r);
  // a block of the old panel's sections: from its head to the row before the next head, the last rule or (12-02: with tabs no rule stands there) the last row

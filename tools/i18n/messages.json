@@ -2318,6 +2318,18 @@
    "en": "Summary",
    "ko": "기본"
   },
+  "fleet.session_panel.tab_records": {
+   "en": "Records",
+   "ko": "기록"
+  },
+  "fleet.session_panel.tab_requests": {
+   "en": "Requests",
+   "ko": "요청"
+  },
+  "fleet.session_panel.tab_work": {
+   "en": "Work",
+   "ko": "작업"
+  },
   "fleet.session_panel.test_none": {
    "en": "Tests ?",
    "ko": "시험 ?"

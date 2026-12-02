@@ -500,10 +500,15 @@ shape at the panel's bottom (they read under SESSION; they belong to neither gro
 the repository and the session together (and the two buttons), then GIT, PEERS, then the title and NOW row and the route box.
 
 **Tabs (12-01, the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures).** Beside the
-native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; one empty row then parts it from
-QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 요청 N │ 기록`, the shown tab bright and bold, the others dim;
-`작업`'s `N` is the route box head's count, `요청`'s the received requests still open or partial (none: no number; short of cells `작업`'s
-goes first; 12-02).
+native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; the row under it then parts it from
+QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 요청 N• │ 기록` (the screen language's names; English
+`Work N │ Requests N• │ Records`), the shown tab bright and bold, the others in the same
+color, not dim; `작업`'s `N` is the route box head's count, `요청`'s the received requests still open or partial, in the question's rose and
+bold whichever tab shows (none: no number); a green `•` after `요청` while messages came since the person's last input (`messages_new`; bold
+where no hue shows; the records tab has none). The row under it is the tab row's rule, as long as the tab row: `━` in the shown tab's color
+under its press cells, `─` in the frame's line color under the rest, so the shown tab reads without color too; a press on it is the tab row's.
+Short of cells `작업`'s count goes first (12-02), then the dot; the count to answer stays. (12-02, the person: "작업 요청 기록 탭이 좀 더
+누르고 싶게", the mixed form of five pictures; before it the others were dim, with no dot, and the row under the tab row was empty.)
 - **작업 (work)**, a new window's tab: the routes, each zone in a box of its own (12-02, the person: "그 direct / dispatch / request를 각각의 박스
   혹은 구역으로 나누는것을 이제 고려해도 되지 않나", then "안 1 · 상자 셋" on the pictures): `╭─ 2 DIRECT ── ›─╮` then `╭─ 3 DISPATCH ── ›─╮`, the
   zone's count of routes and its name on the top line where its rule stood (a press on it opens the route popup), a zone with no route no box.
@@ -519,9 +524,9 @@ goes first; 12-02).
   REPO lists neither part: they live here.
 
 The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
-gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the empty row under the tab row, the
-rule under REPO and the GIT row's held place, then go first where that lets the work tab's or the requests tab's middle stand larger, the requests
-standing in the requests tab alone; the middle's own steps fit what it
+gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the tab row's rule under it, the
+rule under REPO and the GIT row's held place, then go first where that lets any tab's middle stand larger, alike in every tab (before the work
+tab's boxes: the work tab's alone, whose request zone stood for the requests); the middle's own steps fit what it
 shows in what is left, and where the frame keeps those rows again a row or two higher, what the requests and records tabs show beyond three and
 their second rows stand as they would there, so a taller window never shows them less), so switching tabs moves no row of the frame and a 30-row
 window still leaves the middle eight rows at least. A tab is one projection of what the model passes on before the rows are laid out (one height
@@ -1027,12 +1032,20 @@ sends it. A question with choices starts on its recommended choice, else the fir
 That mark is a default until a number, an arrow choosing an option, or a click
 explicitly picks a choice. A question a session registers with `questions ask` takes words beside its choices (11-22: its answer row stands, and what is sent is `[choice value, text]` or the text alone, the forms that already existed; a native form keeps its own `is_other`, an approval and `--choice N` are unchanged). A free-text question's always-visible `› ` row takes
 printable input immediately, including `r/w/f/p/t`; numbers select until writing
-starts. The first accepted character clears a default mark, including after a
-click on the answer row or down past the last choice. An explicitly chosen mark
-stays while writing. Repeating its number before writing clears that choice.
-Down past the last choice enters the row without changing the mark's provenance.
-While writing with choices, ↑ returns to them without discarding text and ↓ scrolls
-the body. With no choices, ↑↓ scroll the body. Enter sends exactly the marked
+starts. Entering the answer row (the first accepted character, a click on the row,
+or down past the last choice) clears a default mark, and down past the last choice
+also clears a mark the arrows carried there: arrows passing through the choices to
+the row pick none of them (12-02, the person: "그 질문 창에서 답변을 쓸떄 마지막
+선지를 고른것 같은 오해가 있는듯 한데.."). So while writing no choice the person
+did not pick is marked or sent. A choice picked by its number or a click, or one an
+arrow stood on when writing began, stays while writing. Repeating its number before
+writing clears that choice. While writing with choices, ↑ returns to them without
+discarding text or picking one (a choice still marked stays marked), and ↓ scrolls
+the body. With no choice marked there (back from the row, or a number repeated), ↓
+goes back to writing and ↑ comes onto the last choice; a decision's first arrow is
+unchanged. With no choices, ↑↓ scroll the body. The answer's
+summary row (`▶ 3 · v3, text`, shown while the send waits for its receipt) reads the
+values Enter sends, typed text included. Enter sends exactly the marked
 original choice value and the separate typed text, `[original choice value, typed
 text]`, omitting whichever is absent; with neither, `empty answer` keeps it open.
 Input beyond 4,096 UTF-8 bytes shows a one-line notice until the next key.

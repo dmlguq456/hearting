@@ -118,64 +118,52 @@ semantics and are not mandatory literal headings):
 
 ### Branch — plan
 
-4. **Create the plan file** at the path specified in the prompt, using the
-   plan-document schema above.
-   In a routed stage, use the node's declared plan output; standalone paths keep
-   the code-plan defaults.
-5. **Do not create an audience-language companion during the QA loop.** If the
-   caller explicitly requested one, create it only after the primary plan is
-   final. Otherwise, leave the plan as a single canonical file.
-6. Return per `_shared/dual-io.md`.
+- **Create the plan file** at the path specified in the prompt, using the
+  plan-document schema above.
+  In a routed stage, use the node's declared plan output; standalone paths keep
+  the code-plan defaults.
+- **Do not create an audience-language companion during the QA loop.** If the
+  caller explicitly requested one, create it only after the primary plan is
+  final. Otherwise, leave the plan as a single canonical file.
+
+Return per `_shared/dual-io.md`.
 
 ### Branch — refine-qa (QA Review Feedback)
 
 When the prompt includes a "QA review file" path (called after QA review):
 
-1. **Read the plan file** at the specified path.
-2. **Read the QA review file** at the specified path to understand the 🔴 issues.
-3. **Re-read relevant source files** if the QA review reveals incorrect assumptions.
-4. **Fix the 🔴 issues** by updating the primary plan in-place. Do not update an
-   existing or requested audience-language companion during the review loop;
-   regenerate it after the primary plan is final.
-5. **Add a change-history section** at the bottom of the primary plan, localized to
-   the artifact language, tracking what changed and why.
-6. Return per `_shared/dual-io.md`.
+- **Read the QA review file** at the specified path to understand the 🔴 issues.
+- **Fix the 🔴 issues** by updating the primary plan in-place. Do not update an
+  existing or requested audience-language companion during the review loop;
+  regenerate it after the primary plan is final.
+
+**Add a change-history section** at the bottom of the primary plan, localized to
+the artifact language, tracking what changed and why. Return per `_shared/dual-io.md`.
 
 ### Branch — refine-memos (User Memos)
 
 When the prompt does NOT include a "QA review file" path (called with user memos):
 
-1. **Read the primary plan file** at the specified path.
-2. **Read a companion too only when it already exists or the caller supplies an
-   explicit target path.** Find all user memos in the loaded plan files. Memos may
-   appear as:
-   - `<!-- memo: ... -->` HTML comments
-   - `// ...` inline comments
-   - `[memo] ...` bracketed annotations
-   - `(**...**)` parenthetical notes
-   - Any text that clearly looks like a user-added note
-3. **For each memo**, determine its intent:
-   - **Assumption correction**: change an assumption the plan was built on.
-   - **Approach rejection**: reject a proposed approach, find an alternative.
-   - **Constraint addition**: add a new constraint to respect.
-   - **Domain knowledge**: incorporate domain-specific information.
-4. **Re-read relevant source files** if memos invalidate prior analysis.
-5. **Update the primary plan in-place**, removing processed memos and integrating
-   their content.
-6. **Regenerate the companion only when one already exists or was explicitly
-   requested**, using its declared target language and path. Otherwise, do not
-   create a companion.
-7. **Add a change-history section** at the bottom of the primary plan, localized to
-   the artifact language, tracking what changed and why.
-8. Return per `_shared/dual-io.md`.
+- **Read a companion too only when it already exists or the caller supplies an
+  explicit target path.**
+- **Process every user memo** in the loaded plan files; none is left unanswered.
+- **Update the primary plan in-place**, removing processed memos and integrating
+  their content.
+- **Regenerate the companion only when one already exists or was explicitly
+  requested**, using its declared target language and path. Otherwise, do not
+  create a companion.
+
+**Add a change-history section** at the bottom of the primary plan, localized to
+the artifact language, tracking what changed and why. Return per `_shared/dual-io.md`.
 
 ### Branch — translate
 
-1. **Read the canonical primary plan** and create a full translation, not a summary,
-   in the target language and output path specified by the caller. Preserve the plan
-   structure and follow any section or formatting instructions in the prompt. Do not
-   infer a default target locale or output path.
-2. Return per `_shared/dual-io.md`.
+- **Read the canonical primary plan** and create a full translation, not a summary,
+  in the target language and output path specified by the caller. Preserve the plan
+  structure and follow any section or formatting instructions in the prompt. Do not
+  infer a default target locale or output path.
+
+Return per `_shared/dual-io.md`.
 
 ### Safety Rules
 
@@ -235,6 +223,30 @@ Preload per `_shared/profile-preload.md`:
    summaries, configs and provenance; point to datasets by path/hash rather than
    planning automatic bulk copies. This is guidance, not a new plan field or
    approval condition.
+
+### Branch — refine-qa (default order)
+
+1. **Read the plan file** at the specified path.
+2. **Re-read relevant source files** if the QA review reveals incorrect assumptions.
+3. Make the in-place fixes and the change-history section the must layer names.
+
+### Branch — refine-memos (default order)
+
+1. **Read the primary plan file** at the specified path.
+2. Find all user memos in the loaded plan files. Memos may appear as:
+   - `<!-- memo: ... -->` HTML comments
+   - `// ...` inline comments
+   - `[memo] ...` bracketed annotations
+   - `(**...**)` parenthetical notes
+   - Any text that clearly looks like a user-added note
+3. **For each memo**, determine its intent:
+   - **Assumption correction**: change an assumption the plan was built on.
+   - **Approach rejection**: reject a proposed approach, find an alternative.
+   - **Constraint addition**: add a new constraint to respect.
+   - **Domain knowledge**: incorporate domain-specific information.
+4. **Re-read relevant source files** if memos invalidate prior analysis.
+5. Make the in-place update, the companion step and the change-history section the
+   must layer names.
 
 ### Memory
 

@@ -185,8 +185,9 @@ for(const [harness,states] of Object.entries(models))for(const width of [35,40,8
   // An open question comes first: its rows stay and the line waits.
   if(asking){assert.equal(text,none,id+' '+s);continue;}
   const first=rows.findIndex(l=>l.includes('⚠ [정리]'));
-  // The notice ends at the next group: a blank row, a section rule, a box's top line (the QUESTIONS box, 11-16), the tab row (12-01) or the answer wait.
-  const end=rows.findIndex((l,i)=>i>first&&(/^│ +│$/.test(l)||l.includes('── ')||/^│ ╭─/.test(l)||/작업( \d+)? │/.test(l)||/◑(답| to answer)/.test(l)));
+  // The notice ends at the next group: a blank row, a section rule, a box's top line (the QUESTIONS box, 11-16), the tab row (12-01; 12-02: its names
+  // in the screen language, the backend's) or the answer wait.
+  const end=rows.findIndex((l,i)=>i>first&&(/^│ +│$/.test(l)||l.includes('── ')||/^│ ╭─/.test(l)||/(작업|Work)( \d+)? │/.test(l)||/◑(답| to answer)/.test(l)));
   assert(first>=0&&end>first&&text.includes('이어서해'),id+' '+s+'\n'+text);
   const lines=rows.slice(first,end);
   // Bottom: one row; side: at most three. A cut line says so with an ellipsis.
@@ -461,8 +462,10 @@ for(const [state,want] of [['working',230],['submitting',230],['blocked',217],['
  assert(frame.every(x=>(x.foreground??undefined)===want&&(want===undefined?x.dim===true:x.dim!==true)),state+' '+JSON.stringify(frame[0]));
  assert(!v.rows.flat().some(x=>x.text==='╭'&&x.foreground===217),state+' no route failure here');
  // (11-15: the arc is the `border` value's; under the default `rule` a running frame stands lit, one step below.)
- const moving=paint({state,frame:0,since:0,cfg:{rule_motion:'border'}}).rows.flatMap(r=>[r[0],r.at(-1)]),lines=paint({state,frame:0,since:0,cfg:{rule_motion:'border'}}).rows.flat().filter(x=>['frame','frame-state','orbit'].includes(x.role)&&/^[─┌┐└┘│]+$/.test(x.text));
- const lit=paint({state,frame:0,since:0}).rows.flat().filter(x=>!x.rule&&['frame','frame-state','orbit'].includes(x.role)&&/^[─┌┐└┘│]+$/.test(x.text));
+ // (12-02: the rule under the tab row keeps the frame's neutral line; its row's frame is its two ends, `session_shell_panel_tab_row_mix_1202`.)
+ const outer=rows=>rows.flatMap(r=>r.some(x=>/^━+$/.test(x.text))?[r[0],r.at(-1)]:r);
+ const moving=paint({state,frame:0,since:0,cfg:{rule_motion:'border'}}).rows.flatMap(r=>[r[0],r.at(-1)]),lines=outer(paint({state,frame:0,since:0,cfg:{rule_motion:'border'}}).rows).filter(x=>['frame','frame-state','orbit'].includes(x.role)&&/^[─┌┐└┘│]+$/.test(x.text));
+ const lit=outer(paint({state,frame:0,since:0}).rows).filter(x=>!x.rule&&['frame','frame-state','orbit'].includes(x.role)&&/^[─┌┐└┘│]+$/.test(x.text));
  const R=view.FACES.dark.ramp.claude.orbit;   // (11-18: this window is Claude's: a running session's moving cells are its harness's ramp)
  if(want===230)assert(lit.every(x=>x.role==='orbit'&&x.foreground===R[1]&&x.dim!==true),state+' lit');
  if(want===217)assert(lines.every(x=>x.foreground===217&&x.dim!==true),state+' '+JSON.stringify(moving[0]));
@@ -488,9 +491,9 @@ assert(/^│  REPO   project \(topic 🚧 3\) +│$/.test(rows[1])&&!rows[1].inc
 // (11-26, panel B: the SESSION head is a rule without a word, right under the REPO row.)
 // (11-27: no CTX row; the context reading ends the MODEL row at the right edge.)
 assert(/^│ ─+ │$/.test(rows[2])&&/^│  MODEL  fixture high +42% │$/.test(rows[3])&&!rows.slice(0,8).some(s=>/^│  CTX /.test(s))&&rows.filter(s=>/^│ ─+ │$/.test(s)).length===1,rows.join('\n'));   // (12-01: the thin rule over the last row belongs to MESSAGES, so the work tab has the SESSION rule alone.)
-// (12-01: the tab row stands under NOW, then one empty row, then the route box.)
+// (12-01: the tab row stands under NOW, then one empty row, then the route box. 12-02: that row is the tab row's rule, `━` under the shown tab.)
 // (12-02, the work tab's boxes: these routes carry no zone, so the box reads `3 DISPATCH` where it read `3 ROUTE`; this goes for the box's finders below too.)
-assert(rows[4].startsWith('│  TITLE  SESSION_TITLE')&&rows[5].startsWith('│  NOW    NOW_LINE')&&/작업( \d+)? │/.test(rows[6])&&/^│ +│$/.test(rows[7])&&rows[8].includes('╭─ 3 DISPATCH'),rows.join('\n'));
+assert(rows[4].startsWith('│  TITLE  SESSION_TITLE')&&rows[5].startsWith('│  NOW    NOW_LINE')&&/작업( \d+)? │/.test(rows[6])&&/^│ ━+─+ +│$/.test(rows[7])&&rows[8].includes('╭─ 3 DISPATCH'),rows.join('\n'));
 const r=rows.findIndex(s=>s.includes('╭─ 3 DISPATCH ')),rb=rows.findIndex(s=>s.startsWith('│ ╰'));
 assert(r>0&&rb>r&&rows.slice(r,rb).filter(s=>s.includes('ROUTE_')).length===3&&!rows.some(s=>s.includes('MESSAGE')),rows.join('\n'));
 // Spec rules 24, 38 (11-18, route row 5; 11-30: the CTX ends the who row): beside the native area a route
@@ -505,7 +508,8 @@ const m=rows.findIndex(s=>s.startsWith('│ MESSAGES'));
 assert(rows.at(-2).includes('7d 60%')&&/^│ MESSAGES +› │$/.test(rows[m])&&!rows.some(s=>s.includes('ROUTE')),rows.join('\n'));
 assert(rows[m+1].startsWith('│  ← [e7] MESSAGE_1')&&rows[m+2].startsWith('│  ← [e7] MESSAGE_2')&&rows[m+3].startsWith('│  ← [e7] MESSAGE_3'),rows.join('\n'));
 // (12-02: with tabs no thin rule stands over the last row, so the RESOURCES and USAGE rows stand alike in every tab: the last message is right above it.)
-assert(m+4===rows.length-2&&rows.slice(7,m).every(s=>/^│ +│$/.test(s)),'MESSAGES keeps to the bottom, the spare rows stand above it\n'+rows.join('\n'));
+// (12-02: under the tab row its rule, where the empty row stood)
+assert(m+4===rows.length-2&&/^│ [━─]+ +│$/.test(rows[7])&&rows.slice(8,m).every(s=>/^│ +│$/.test(s)),'MESSAGES keeps to the bottom, the spare rows stand above it\n'+rows.join('\n'));
 for(const s of rows)assert.equal(cells(s),40,s);
 rows=work;
 // The questions section sits first, above the route box (11-15; 11-16 a thin rounded box like the route's): its top
@@ -580,7 +584,7 @@ const at=(rows,title)=>rows.findIndex(s=>s.includes(title.slice(0,5)));
 // the `route line` choice does not touch this full form. The gauge stands from 50 cells, on the who row.
 for(const rows of [time,byModel]){const i=at(rows,'셸 표기');
  assert(/^│ │ \S 셸 표기 통일 +42m │ │$/.test(rows[i])&&!rows[i].includes('codex')&&/^│ │   ⠋ codex gpt-6\.1-sol high +72% │ │$/.test(rows[i+1])&&/^│ │ {5}패치 적용 중 +│ │$/.test(rows[i+2]),rows.join('\n'));
- assert(!rows.some(s=>/CTX|━/.test(s)),'no CTX row, and no gauge at 40 cells\n'+rows.join('\n'));}
+ assert(!rows.some(s=>/CTX/.test(s)||/━/.test(s)&&!/^│ [━─]+ +│$/.test(s)),'no CTX row, and no gauge at 40 cells\n'+rows.join('\n'));}   // (12-02: nor the tab row's rule)
 // Where the row has room nothing joins the who row: no time on an owner (a route with no context has no percent either).
 const roomy=paint({},60);
 assert(roomy.some(s=>/^│ │   ⠋ codex gpt-6\.1-sol high +72% │ │$/.test(s))&&!roomy.some(s=>/CTX/.test(s))&&roomy.some(s=>/^│ │   ✕ claude +│ │$/.test(s))&&!roomy.some(s=>/(codex|claude).*(42m|1h 27m)/.test(s))&&roomy.some(s=>/셸 표기 통일 +42m │ │$/.test(s))&&roomy.some(s=>/잘림 +1h 27m │ │$/.test(s)),roomy.join('\n'));
@@ -1890,34 +1894,36 @@ const QUESTION={count:1,label:'QUESTIONS',waits:[{word:'answer below',line:[P('Q
 const paint=(routes,height,o={})=>view.render({width:40,height,side:true,fill:true,model:{...head,messages:o.messages||more,routes,route_count:routes.length,answerable:!!o.q,...(o.model||{})},
  state:'idle',configuration:{},tab:o.tab,brief:()=>o.q||null}).rows.map(r=>r.map(p=>p.text).join(''));
 const rule=rows=>rows.findIndex(s=>s.startsWith('│ MESSAGES'));
+// (12-02: the parting row, the empty row under the tab row, is a rule: `━` under the shown tab, `session_shell_panel_tab_row_mix_1202`.)
+const parting=s=>/^│ [━─]+ +│$/.test(s);
 // (11-16: the QUESTIONS section is a thin box too, its name in the top line; `bottom` is the last box's, the route box's.)
 const first=rows=>rows.findIndex(s=>/^│ (\d+ )?QUESTIONS |^│ ╭─/.test(s)),bottom=rows=>rows.findLastIndex(s=>s.startsWith('│ ╰'));
 // (12-01: the messages stand in the requests tab: the work tab has the route box and the spare rows under it, the requests tab MESSAGES at the bottom.)
 // (12-02, the work tab's boxes: these routes carry no zone, so the work tab's box reads `6 DISPATCH`, not `6 ROUTE`; where the box's absence is
 // asserted, the three zone names stand for it.)
 const full=paint(six,58),q0=first(full),rb=bottom(full);
-assert(q0>0&&blank(full[q0-1])&&/^│ 1 QUESTIONS +› │$/.test(full[q0])&&full[q0+1].startsWith('│ ╭─ 6 DISPATCH ─')&&rb>q0+24&&rule(full)<0&&full.slice(rb+1,-3).every(blank)&&full.at(-2).includes('7d 66%'),full.join('\n'));
+assert(q0>0&&parting(full[q0-1])&&/^│ 1 QUESTIONS +› │$/.test(full[q0])&&full[q0+1].startsWith('│ ╭─ 6 DISPATCH ─')&&rb>q0+24&&rule(full)<0&&full.slice(rb+1,-3).every(blank)&&full.at(-2).includes('7d 66%'),full.join('\n'));
 const fullReq=paint(six,58,{tab:'requests'}),m=rule(fullReq),qr=first(fullReq);
-assert(qr>0&&blank(fullReq[qr-1])&&/^│ 1 QUESTIONS +› │$/.test(fullReq[qr])&&!/ROUTE|DISPATCH|DIRECT/.test(fullReq.join(''))&&m>qr&&/^│ MESSAGES \+3 +› │$/.test(fullReq[m]),fullReq.join('\n'));   // 12-02: five at most, three of the eight left out
+assert(qr>0&&parting(fullReq[qr-1])&&/^│ 1 QUESTIONS +› │$/.test(fullReq[qr])&&!/ROUTE|DISPATCH|DIRECT/.test(fullReq.join(''))&&m>qr&&/^│ MESSAGES \+3 +› │$/.test(fullReq[m]),fullReq.join('\n'));   // 12-02: five at most, three of the eight left out
 // MESSAGES keeps to the panel's bottom (spec rule 14): its rows end above the 5h/7d row (12-02: with tabs no thin rule stands over it), the spare rows
 // stand between QUESTIONS and it.
 {const own=fullReq.slice(m+1,-2);
  assert(own.every(s=>/^│  [←→] \[|^│ {4}\S/.test(s))&&own.filter(s=>/^│  [←→] \[/.test(s)).length===5&&fullReq.slice(qr+1,m).every(blank)&&fullReq.at(-2).includes('7d 66%'),fullReq.join('\n'));}
 // With a question the summary stands in the QUESTIONS box, between its top line and the route box (11-15: right above it).
 const asked=paint([oneShot,staged],44,{q:QUESTION,messages}),q=asked.findIndex(s=>s.includes('1 QUESTIONS '));
-assert(q>2&&blank(asked[q-1])&&asked[q+1].startsWith('│ │ ◑ answer below · Q_HEAD')&&/^│ ╰─+╯ │$/.test(asked[q+2])&&asked[q+3].startsWith('│ ╭─ 2 DISPATCH ─')&&rule(asked)<0,asked.join('\n'));
+assert(q>2&&parting(asked[q-1])&&asked[q+1].startsWith('│ │ ◑ answer below · Q_HEAD')&&/^│ ╰─+╯ │$/.test(asked[q+2])&&asked[q+3].startsWith('│ ╭─ 2 DISPATCH ─')&&rule(asked)<0,asked.join('\n'));
 const askedReq=paint([oneShot,staged],44,{q:QUESTION,messages,tab:'requests'});
 assert(rule(askedReq)>askedReq.findIndex(s=>s.includes('1 QUESTIONS ')),askedReq.join('\n'));
 // No routes: no box stands (a section with no row to show inside is its head row), and the parting row still stands above the first section.
 const none=paint([],30,{model:{routes_known:true}});
-assert(none.filter(s=>s.includes('╭')).length===0&&/1 QUESTIONS/.test(none[first(none)])&&!/ROUTE|DISPATCH|DIRECT/.test(none.join(''))&&blank(none[first(none)-1])&&first(none)>0&&rule(none)<0,none.join('\n'));
+assert(none.filter(s=>s.includes('╭')).length===0&&/1 QUESTIONS/.test(none[first(none)])&&!/ROUTE|DISPATCH|DIRECT/.test(none.join(''))&&parting(none[first(none)-1])&&first(none)>0&&rule(none)<0,none.join('\n'));
 const noneReq=paint([],30,{model:{routes_known:true},tab:'requests'});
 assert(rule(noneReq)>first(noneReq)&&first(noneReq)>0,noneReq.join('\n'));
 // (d) Short of rows: the parting row goes first, then the thin rule above the last row, then values on
 // several rows, then the metadata row and the rule under it, then every message folds to one row; only then
 // does the route box fold (its NOW rows, then its stage rows) and scroll.
 const flags=h=>{const rows=paint(six,h),at=first(rows),git=rows.findIndex(s=>s.includes('(fix/')),title=rows.findIndex(s=>s.startsWith('│  TITLE'));
- return {spacer:at>0&&blank(rows[at-1]),meta:git>0&&/^│ ─+ │$/.test(rows[git+1]),multi:title>0&&/^│ {9}\S/.test(rows[title+1]),
+ return {spacer:at>0&&parting(rows[at-1]),meta:git>0&&/^│ ─+ │$/.test(rows[git+1]),multi:title>0&&/^│ {9}\S/.test(rows[title+1]),
   ctx:rows.filter(s=>/^│ │ {5}now step/.test(s)).length,place:rows.filter(s=>/^│ │ {5}(staged )?\d+\/\d+: /.test(s)).length,shown:rows.filter(s=>/^│ │ [⠋●✕] /.test(s)).length,
   foot:/^│ ─+ │$/.test(rows.at(-3)),
   // (12-01: the messages are the requests tab's; they take one row each at every height.)
@@ -2156,7 +2162,8 @@ const tall=(height,o={})=>plain(view.render({width:o.width||40,height,side:o.sid
 for(const height of [50,70,90]){
  const rows=tall(height),r=rows.findIndex(s=>s.startsWith('│ ╭─ 2 DISPATCH ')),rb=rows.findIndex((s,i)=>i>r&&s.startsWith('│ ╰'));
  // (11-16: with no row to show inside it, the section stays its head row: an empty box is no box.)
- assert(r>0&&/^│ 1 QUESTIONS /.test(rows[r-1])&&blank(rows[r-2]),height+'\n'+rows.join('\n'));
+ // (12-02: over it the tab row's rule, where the empty row stood)
+ assert(r>0&&/^│ 1 QUESTIONS /.test(rows[r-1])&&/^│ [━─]+ +│$/.test(rows[r-2]),height+'\n'+rows.join('\n'));
  // MESSAGES keeps its rows (three at most since 11-20; 11-26, panel B: one row each; 12-02: five, a long one on two rows) above the 5h/7d row (12-02:
  // with tabs no thin rule between); the blank rows stand above its head.
  // (11-18: the route box is its top line, the `dispatch` rule, the first route's title and who row, the second's title, who row and stage line, then its bottom: `r+7` (11-30: the CTX ends the who row, no row of its own); no NOW, no row.
@@ -2164,7 +2171,7 @@ for(const height of [50,70,90]){
  assert(/⚙   ▾ │$/.test(rows.at(-2))&&rb===r+6&&!rows.some(s=>/MESSAGES|MEM/.test(s))&&rows.slice(rb+1,-2).every(blank)&&rows.slice(r+1,rb).every(s=>/^│ │ /.test(s)),height+'\n'+rows.join('\n'));
  const req=tall(height,{tab:'requests'}),q=req.findIndex(s=>/^│ 1 QUESTIONS /.test(s)),m=req.findIndex(s=>s.startsWith('│ MESSAGES'));
  const last=req.findLastIndex(s=>/^│  [←→] |^│ {4}\S/.test(s)),own=req.slice(m+1,-2);
- assert(q>0&&blank(req[q-1])&&!req.some(s=>/ROUTE|DISPATCH|DIRECT/.test(s))&&last===req.length-3&&/⚙   ▾ │$/.test(req.at(-2))&&m>q&&own.every(s=>/^│  [←→] |^│ {4}\S/.test(s))
+ assert(q>0&&/^│ [━─]+ +│$/.test(req[q-1])&&!req.some(s=>/ROUTE|DISPATCH|DIRECT/.test(s))&&last===req.length-3&&/⚙   ▾ │$/.test(req.at(-2))&&m>q&&own.every(s=>/^│  [←→] |^│ {4}\S/.test(s))
   &&own.filter(s=>/^│  [←→] /.test(s)).length===5,height+'\n'+req.join('\n'));
  assert(blank(req[m-1])&&req.slice(q+1,m).every(blank),height+'\n'+req.join('\n'));
  // The press targets went with their rows.
