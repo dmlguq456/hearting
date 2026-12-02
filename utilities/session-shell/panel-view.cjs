@@ -348,7 +348,7 @@ function tabView(tab,model,on){
   if(tab==='records')return {...view,model:{...base,...noRoutes,requests:[],messages:[]},records:{status:model.status_doc,backlog:model.backlog_doc}};
   return {...view,model:{...base,messages:[],memory_items:[],memory:[]}};
 }
-function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',folded=false,resourcesOpen=false,tab='work'}){
+function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',folded=false,resourcesOpen=false,tab='work'},fromTab=false){
   // Spec rule 49 (c): a folded panel is the strip under the native area, in every placement.
   folded=folded===true&&!settings;
   const view=tabView(tab,model,!!side&&!folded&&!settings);model=view.model;
@@ -2134,8 +2134,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const questionRowsIn=()=>boxedQuestions()?within(questionRows):questionRows();
     const sectionRows=s=>s.name==='QUESTIONS'?questionRowsIn():s.rows(take[s.name]);
     const sectionSize=s=>!kept[s.name]?0:s.box?routeBox():(s.name==='QUESTIONS'&&boxedQuestions()?2:1)+sectionRows(s).length;
-    const core=top.length-spacers.size-metaGaps.size-optional.size-gitRows.size-extra.size-listRows.size;
-    let keepGit=true,keepSpacers=true,keepMetaGap=true,keepOptional=true,keepMulti=true,keepExtra=true,keepQuota=quota.length>0,keepFootRule=true,keepQuestionBox=true;
+    const core=top.length-spacers.size-metaGaps.size-optional.size-gitRows.size-extra.size-listRows.size,heldGitRows=[...heldRows].filter(i=>gitRows.has(i)).length;
+    let keepHeld=true,keepGit=true,keepSpacers=true,keepMetaGap=true,keepOptional=true,keepMulti=true,keepExtra=true,keepQuota=quota.length>0,keepFootRule=true,keepQuestionBox=true;
     // 11-16 (the person: "그 라우트는 다른 하네스도 쓰니까 usage에 3가지를 전부 띄우는게 좋겠어" / "구분줄을 USAGE로 해서 넣자"): the
     // panel's bottom is the USAGE section: its name row (the thin rule above the last row, now named), then
     // one row for each harness (Claude, Codex, OpenCode, Fleet's header order): the harness's name dim, then the
@@ -2392,7 +2392,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // 11-16 (the person: "MEM과 가장 하단을 구분하는 줄이 필요"): beside the native area a thin rule (a section
     // head's rule, its color) parts the bottom sections (MESSAGES, MEM) from the last row (5h/7d, the gear and
     // the fold button); short of rows it goes before any content row.
-    const need=()=>core+(keepExtra?extra.size:0)+(keepGit?gitRows.size:0)+(keepSpacers?spacers.size:0)+(keepMetaGap?metaGaps.size:0)
+    const need=()=>core+(keepExtra?extra.size:0)+(keepGit?gitRows.size-(keepHeld?0:heldGitRows):0)+(keepSpacers?spacers.size:0)+(keepMetaGap?metaGaps.size:0)
       +(keepOptional?optional.size:0)+listNeed()+SECTIONS.reduce((n,s)=>n+sectionSize(s),0)+footRule()+1;
     const budget=rows;
     // Short of rows (spec rule 34 (b), 11-15): the empty rows, the rule above the last row (11-16) and a
@@ -2429,10 +2429,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const lowest=['MEM','MESSAGES','BACKLOG','STATUS'];
     // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows.
     const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,
-      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,memTwo,msgTwo]);
+      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo]);
     // The give-back's restore: the way back to a state `choices()` recorded.
     const restore=json=>{const v=JSON.parse(json);[keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent]=v;
-      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,memTwo,msgTwo]=v.slice(22,29);};
+      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo]=v.slice(22,30);};
     resGpus=resourceGpuTotal();
     const ladder=()=>{
     give(()=>side&&resHosts>0&&resGpus>0,()=>{resGpus--;},()=>{resGpus++;});
@@ -2506,7 +2506,24 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       }
     };
     if(view.tabs){overBudget=()=>frameNeed()>budget;ladder();giveBack();overBudget=()=>need()>budget;middlePhase=true;}
+    // 12-02 (the person, on the work tab's route box falling to one row a route with empty rows left in a low window: "낮은 창에서 3줄을 내줌"):
+    // the frame's three rows without a word (the empty row under the tab row, the rule under REPO, the GIT row's held place) give way to the middle
+    // where that lets the work tab's middle stand larger. The work tab's ladder, run without and with them, decides it; another tab asks the work
+    // tab (`fromTab`), so the frame stays alike in every tab. Where the middle stands whole nothing changes.
+    const atFrame=choices(),whole=middleNeed(),bare=()=>{keepSpacers=keepMetaGap=keepHeld=false;};
+    const spare=view.tabs&&(keepSpacers||keepMetaGap||keepGit&&heldGitRows>0);
+    let gives=spare&&view.tab!=='work'&&render({...arguments[0],tab:'work'},true),cap=0,most=null;
+    // (12-02, with the records and requests tabs' room: where the frame keeps those rows again a row or two higher, what such a tab shows beyond
+    // three, and the second rows, stand as they would there: a taller window never shows them less.)
+    if(gives){const held=need();bare();const freed=held-need();for(let j=1;j<freed&&!cap;j++)if(!render({...arguments[0],tab:'work',height:height+j},true))cap=freed-j;}
+    if(cap){const was=choices(),over=overBudget;overBudget=()=>need()>budget-cap;ladder();giveBack();most={memTwo,msgTwo,...take};overBudget=over;restore(was);}
     ladder();giveBack();
+    if(most){memTwo=Math.min(memTwo,most.memTwo);msgTwo=Math.min(msgTwo,most.msgTwo);for(const k of ['MEM','MESSAGES','BACKLOG'])take[k]=Math.min(take[k],Math.max(3,most[k]));}
+    if(spare&&view.tab==='work'&&middleNeed()<whole){
+      const shown=middleNeed(),laid=choices();restore(atFrame);bare();ladder();giveBack();
+      gives=middleNeed()>shown;if(!gives)restore(laid);
+    }
+    if(fromTab)return !!gives;
     // 11-22 (the person's STATUS and BACKLOG lists under REPO; one rule): the lists are the first to give way and nothing else gives way for them. The rest stands as it stands
     // in a window without them (the layout above); the lists take the empty rows and, short of those, rows MESSAGES and MEM fold (both keep their head and one row), in this order:
     // the empty rows, the BACKLOG items (3, 2, 1, none: only the empty rows are theirs), MESSAGES and MEM folding, the STATUS items (they may stand on what was folded), then the two heads
@@ -2538,7 +2555,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // question come first).
     let bottomRule=false,sessionRule=false,messagesShown=0,backlogShown=0,topSpare=0,messageHeld=0;
     if(side){
-      const heldGit=keepGit?[...heldRows].filter(i=>gitRows.has(i)).length:0;
+      const heldGit=keepGit&&keepHeld?heldGitRows:0;
       const heldItems=keepLists?lists.reduce((n,e)=>n+Math.min(take[e.name+'_ITEMS'],e.items.length),0):0;
       const before=kept.MESSAGES?Math.min(take.MESSAGES,messageTotal):0;
       messageHeld=messageRows(before).length;

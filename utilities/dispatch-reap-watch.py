@@ -283,11 +283,10 @@ def watch(args: argparse.Namespace) -> int:
                 descendants = attempt_tagged_descendants(metadata)
                 if group.state == "empty" and descendants.state == "empty":
                     break
-                if group.state == "unverifiable" or descendants.state == "unverifiable":
-                    return 69
                 tagged_pids = {pid for pid, _start, _state in descendants.members}
                 group_live = {pid for pid, _start, state in group.members if state != "Z"}
-                if descendants.state != "populated" or not group_live <= tagged_pids:
+                # An unverifiable rescan is looked at again like the scan at the top of the loop, so the receipt follows.
+                if group.state == "unverifiable" or descendants.state != "populated" or not group_live <= tagged_pids:
                     time.sleep(drain_interval)
                     continue
                 members = list(descendants.members)

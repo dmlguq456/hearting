@@ -501,7 +501,8 @@ the repository and the session together (and the two buttons), then GIT, PEERS, 
 
 **Tabs (12-01, the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures).** Beside the
 native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; one empty row then parts it from
-QUESTIONS): `작업 N │ 요청 N │ 기록` (the screen language's names; English `Work N │ Requests N │ Records`), the shown tab bright and bold, the others dim; `작업`'s `N` is the route box head's count, `요청`'s the
+QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 요청 N │ 기록` (the screen language's names; English
+`Work N │ Requests N │ Records`), the shown tab bright and bold, the others dim; `작업`'s `N` is the route box head's count, `요청`'s the
 received requests still open or partial (none: no number; short of cells `작업`'s goes first; 12-02).
 - **작업 (work)**, a new window's tab: the route box, its `direct` and `dispatch` zones whole and its `request` zone folded to the one request
   that comes first (the order below) and `+N` on its rule (or the lower border), so the zone is three rows at most. A press on `+N` shows the
@@ -515,11 +516,14 @@ received requests still open or partial (none: no number; short of cells `작업
   REPO lists neither part: they live here.
 
 The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
-gives way as though the middle took eight rows, whatever the tab shows (the middle's own steps then fit what it shows in what is left), so
-switching tabs moves no row of the frame and a 30-row window still leaves the middle eight rows at least. A tab is one projection of what the
-model passes on before the rows are laid out (one height ladder for every tab). The window holds its tab (`work` in a new one, never saved, not
-carried to a successor host); only a press on a tab's name or on `+N` changes it; a new question, a failure or a new request does not. The
-bottom layout and the folded strip have no tabs and are as they were.
+gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the empty row under the tab row, the
+rule under REPO and the GIT row's held place, then go first where that lets the work tab's middle stand larger; the middle's own steps fit what it
+shows in what is left, and where the frame keeps those rows again a row or two higher, what the requests and records tabs show beyond three and
+their second rows stand as they would there, so a taller window never shows them less), so switching tabs moves no row of the frame and a 30-row
+window still leaves the middle eight rows at least. A tab is one projection of what the model passes on before the rows are laid out (one height
+ladder for every tab). The window holds its tab (`work` in a new one, never saved, not carried to a successor host); only a press on a tab's name
+or on `+N` changes it; a new question, a failure or a new request does not. The bottom layout and the folded strip have no tabs and are as they
+were.
 
 Under the head the panel is a few rows per section (11-15, popup design E), each
 a press away from its popup, where the section's own table reads whole: in order
@@ -1018,12 +1022,20 @@ sends it. A question with choices starts on its recommended choice, else the fir
 That mark is a default until a number, an arrow choosing an option, or a click
 explicitly picks a choice. A question a session registers with `questions ask` takes words beside its choices (11-22: its answer row stands, and what is sent is `[choice value, text]` or the text alone, the forms that already existed; a native form keeps its own `is_other`, an approval and `--choice N` are unchanged). A free-text question's always-visible `› ` row takes
 printable input immediately, including `r/w/f/p/t`; numbers select until writing
-starts. The first accepted character clears a default mark, including after a
-click on the answer row or down past the last choice. An explicitly chosen mark
-stays while writing. Repeating its number before writing clears that choice.
-Down past the last choice enters the row without changing the mark's provenance.
-While writing with choices, ↑ returns to them without discarding text and ↓ scrolls
-the body. With no choices, ↑↓ scroll the body. Enter sends exactly the marked
+starts. Entering the answer row (the first accepted character, a click on the row,
+or down past the last choice) clears a default mark, and down past the last choice
+also clears a mark the arrows carried there: arrows passing through the choices to
+the row pick none of them (12-02, the person: "그 질문 창에서 답변을 쓸떄 마지막
+선지를 고른것 같은 오해가 있는듯 한데.."). So while writing no choice the person
+did not pick is marked or sent. A choice picked by its number or a click, or one an
+arrow stood on when writing began, stays while writing. Repeating its number before
+writing clears that choice. While writing with choices, ↑ returns to them without
+discarding text or picking one (a choice still marked stays marked), and ↓ scrolls
+the body. With no choice marked there (back from the row, or a number repeated), ↓
+goes back to writing and ↑ comes onto the last choice; a decision's first arrow is
+unchanged. With no choices, ↑↓ scroll the body. The answer's
+summary row (`▶ 3 · v3, text`, shown while the send waits for its receipt) reads the
+values Enter sends, typed text included. Enter sends exactly the marked
 original choice value and the separate typed text, `[original choice value, typed
 text]`, omitting whichever is absent; with neither, `empty answer` keeps it open.
 Input beyond 4,096 UTF-8 bytes shows a one-line notice until the next key.

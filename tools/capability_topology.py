@@ -126,6 +126,8 @@ def _validate_fields(registry):
                 raise TopologyError(f"{capability}: a per-mode field must name one field for each mode")
         elif value not in FIELDS:
             raise TopologyError(f"{capability}: field must be one of {','.join(FIELDS)}")
+    # A field some kind defaults to opens one of those kinds; one no kind defaults to (admin) borrows any.
+    claimed = {recipe_field(r, mode) for r in registry["recipes"] for mode in r["modes"]}
     for field, row in defaults.items():
         if row is None:
             continue
@@ -136,7 +138,7 @@ def _validate_fields(registry):
                 and r["capability"] not in COMPILER_INTERNAL_CAPABILITIES and ("mode" not in row or row["mode"] in r["modes"])]
         if not rows:
             raise TopologyError(f"field_default_recipes[{field}]: unknown recipe {row['capability']}/{row.get('mode') or '-'}")
-        if any(recipe_field(r, mode) != field for r in rows for mode in r["modes"]
+        if field in claimed and any(recipe_field(r, mode) != field for r in rows for mode in r["modes"]
                if "mode" not in row or mode == row["mode"]):
             raise TopologyError(f"field_default_recipes[{field}]: {row['capability']} does not default to {field}")
 

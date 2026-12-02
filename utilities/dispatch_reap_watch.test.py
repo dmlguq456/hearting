@@ -405,6 +405,46 @@ class DispatchReapWatchTest(unittest.TestCase):
             self.assertTrue(D.resolve_attempt_cleanup(jobs,attempt,apply=True)["settled"])
             self.assertEqual(jobs.read_bytes(),before)
 
+    def test_a_reaped_residue_with_a_late_unreadable_process_waits_for_it_then_seals(self):
+        """A worker's leftover background process together with an unrelated same-UID process the
+        scan cannot read, born after the attempt: the watcher reaped the leftover, its rescan read
+        unverifiable and it exited 69 at once, and nothing sealed the receipt after the unreadable
+        process ended. The real reap is now followed by the same wait as the clean drain."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            jobs = base / "jobs.log"
+            attempt = unique_attempt_id("att-residue-late-unreadable")
+            identity = self._tagged_residue_worker(attempt)
+            blocker = unreadable_late_process(self)
+            metadata = {**identity, "attempt_id": attempt, "launch_lifecycle": "detached",
+                        "pid_scope": "namespace-local"}
+            jobs.write_text("2026-12-02T00:00:00Z\tdone\t/repo\t/wt\tworker\t" + CURRENT + ","
+                            + ",".join(f"{k}={v}" for k, v in metadata.items()) + ",note=completed-marker\n",
+                            encoding="utf-8")
+            before, files = jobs.read_bytes(), sorted(base.rglob("*"))
+            self.assertEqual(D.attempt_tagged_descendants(metadata).state, "populated")
+            watcher = subprocess.Popen([sys.executable, str(WATCH), "--jobs", str(jobs), "--attempt-id", attempt,
+                                        "--pid", identity["pid"], "--pid-start", identity["pid_start"],
+                                        "--pgid", identity["pgid"], "--interval", "0.02", "--residue-grace", "0.3"])
+            self.addCleanup(lambda: watcher.poll() is None and (watcher.kill(), watcher.wait(5)))
+            deadline = time.monotonic() + 30
+            while D.attempt_tagged_descendants(metadata).state == "populated":
+                self.assertLess(time.monotonic(), deadline, "the watcher never reaped the leftover")
+                time.sleep(0.05)
+            time.sleep(1.0)   # many rescans after the reap
+            sealed = "launch_outcome=governed-process-group-drained" in jobs.read_text(encoding="utf-8")
+            self.assertEqual((watcher.poll(), sealed), (None, False), "the watcher left the attempt without a receipt")
+            # While the unreadable process lives nothing is written: no receipt, no close, no marker.
+            self.assertEqual((jobs.read_bytes(), sorted(base.rglob("*"))), (before, files))
+            blocker.kill()
+            blocker.wait(timeout=5)
+            self.assertEqual(watcher.wait(timeout=60), 0)
+            meta = self._row_metadata(jobs)
+            self.assertEqual(meta["launch_outcome"], "governed-process-group-drained")
+            self.assertEqual(meta["group_reap_proof"], D.GROUP_REAP_PROOF)
+            self.assertEqual(meta["attempt_descendant_proof"], D.ATTEMPT_DESCENDANT_PROOF)
+            self.assertEqual(D.attempt_tagged_descendants(meta).state, "empty")
+
     def _open_residue_row(self, base, attempt, residue_seconds):
         """Open row whose worker finished (terminal envelope) leaving a tagged
         survivor; run the reap watcher until it seals the residue proof."""
@@ -1198,12 +1238,21 @@ class DrainScanRetryTest(unittest.TestCase):
         self.assertEqual(self.sleeps[self.sleeps.index(CLOSE_INTENT_BACKSTOP_SECONDS):],
                          [CLOSE_INTENT_BACKSTOP_SECONDS] * (16 - self.sleeps.index(CLOSE_INTENT_BACKSTOP_SECONDS)))
 
-    def test_a_tagged_descendant_still_takes_the_residue_path_while_an_unreadable_process_lives(self):
-        metadata = self.ended_attempt("att-drain-residue")
+    def tagged_residue(self, metadata):
+        """One live process carrying the attempt tag, and a stand-in reap that really ends it."""
         residue = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                                    env=dict(os.environ, **{D.ATTEMPT_DESCENDANT_ENV: metadata["attempt_id"]}),
                                    start_new_session=True)
         self.addCleanup(lambda: (residue.kill(), residue.wait(5)))
+        # `wait()` without a timeout blocks in waitpid: `time.sleep` is the stub inside `watch`.
+        return residue, lambda jobs, fields: (residue.kill(), residue.wait()) and None
+
+    def test_a_tagged_descendant_the_reap_leaves_running_is_sealed_as_residue_while_an_unreadable_process_lives(self):
+        """The reap is stubbed to leave the tagged descendant running: a readable survivor still takes
+        the residue path with an unreadable process alive. A reap that ends it is followed by the wait
+        (`test_a_reaped_residue_waits_out_an_unreadable_process_and_writes_nothing_until_then`)."""
+        metadata = self.ended_attempt("att-drain-residue")
+        residue, _reap = self.tagged_residue(metadata)
         unreadable_late_process(self)
         reaped = []
         with mock.patch("route_parent_close.reap_terminal_descendants", lambda jobs, fields: reaped.append(fields)):
@@ -1211,6 +1260,57 @@ class DrainScanRetryTest(unittest.TestCase):
         self.assertEqual((code, len(reaped), self.sleeps), (65, 1, []))
         self.assertEqual(annotated[0]["attempt_descendant_proof"], D.ATTEMPT_DESCENDANT_RESIDUE_PROOF)
         self.assertIn(f"{residue.pid}:", annotated[0]["attempt_descendant_residue"])
+
+    def test_a_reaped_residue_is_not_sealed_while_the_group_rescan_is_unverifiable(self):
+        """An unverifiable group rescan carries no live member, so it would pass as residue-only:
+        it is looked at again, and the receipt follows only once the group reads empty."""
+        tagged = D.ProcessGroupObservation("populated", ((4242, "1", "S"),))
+        unread = D.ProcessGroupObservation("unverifiable", reason="procfs-member:9:13")
+        groups = iter([D.ProcessGroupObservation("empty"), unread, unread, D.ProcessGroupObservation("empty")])
+        with mock.patch("route_parent_close.reap_terminal_descendants", lambda jobs, fields: None):
+            code, annotated = self.watch([tagged] * 3 + [D.ProcessGroupObservation("empty")], grace=0.0,
+                                         status="done", extra={"process_group_observation": lambda pgid: next(groups)})
+        self.assertEqual(code, 65)   # the stubbed receipt write reports no change
+        self.assertEqual([values["attempt_descendant_proof"] for values in annotated], [D.ATTEMPT_DESCENDANT_PROOF])
+
+    def test_a_reaped_residue_without_an_unreadable_process_seals_at_once(self):
+        metadata = self.ended_attempt("att-drain-reaped")
+        _residue, reap = self.tagged_residue(metadata)
+        with mock.patch("route_parent_close.reap_terminal_descendants", reap):
+            code, annotated = self.watch(None, grace=0.0, metadata=metadata, status="done")
+        self.assertEqual((code, self.sleeps), (65, []))   # no added wait
+        self.assertEqual([values["attempt_descendant_proof"] for values in annotated], [D.ATTEMPT_DESCENDANT_PROOF])
+
+    def test_a_reaped_residue_waits_out_an_unreadable_process_and_writes_nothing_until_then(self):
+        """A unit leg whose leftover is reaped while an unrelated unreadable process lives on: the
+        rescans take the clean drain's wait, and receipt and close follow only after it ends."""
+        from route_parent_close import CLOSE_INTENT_BACKSTOP_SECONDS
+        metadata = dict(self.ended_attempt("att-drain-reaped-unit"), route_file="/r/route.json", route_node="one-shot")
+        _residue, reap = self.tagged_residue(metadata)
+        blocker = unreadable_late_process(self)
+        closed, written, row = [], [], object()
+
+        def blocker_ends(sleeps):
+            self.assertEqual((written, closed), ([], []), "written while the scan was unverifiable")
+            if sleeps == 16:
+                blocker.kill()
+                blocker.wait()   # blocks in waitpid: `time.sleep` is the stub here
+        with mock.patch("route_parent_close.reap_terminal_descendants", reap):
+            code, _stubbed = self.watch(None, grace=0.0, metadata=metadata, on_sleep=blocker_ends, extra={
+                "annotate_attempt_row_if": lambda jobs, aid, values, predicate, **kwargs: written.append(values) or True,
+                "exact_attempt_row": lambda jobs, aid: row,
+                "_route_free_support_row": lambda current: False,
+                "_route_free_review_row": lambda current: False,
+                "terminal_envelope_observed": lambda log_file: True,
+                "close_reaped_child": lambda current, **kwargs: closed.append((current, kwargs)) or "",
+            })
+        self.assertEqual(code, 0)
+        self.assertEqual([values["attempt_descendant_proof"] for values in written], [D.ATTEMPT_DESCENDANT_PROOF])
+        self.assertEqual(closed, [(row, {"jobs": Path("/nonexistent/jobs.log")})])
+        self.assertEqual(len(self.sleeps), 16)
+        self.assertEqual(self.sleeps, sorted(self.sleeps))
+        self.assertEqual(max(self.sleeps), CLOSE_INTENT_BACKSTOP_SECONDS)
+        self.assertEqual(self.sleeps[-3:], [CLOSE_INTENT_BACKSTOP_SECONDS] * 3)
 
     def test_an_unreadable_session_across_a_uid_boundary_lets_the_drain_seal(self):
         """A process the attempt cannot have made (forked by a live parent under another UID, e.g.

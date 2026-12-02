@@ -2075,7 +2075,7 @@ SETTLING_PROCESS_REASONS = frozenset({"post-exit-receipt-incomplete", "attempt-d
 SETTLING_PROOF = "settle"
 
 
-def _settling_action(status: str, meta: dict) -> str | None:
+def _settling_action(status: str, meta: dict, blockers: list | None = None) -> str | None:
     """The settlement action of one attempt that ended with a committed PASS, else None."""
     from dispatch_attempt_policy import terminal_conflict_pending, verdict_pass
     if status != "done" or not verdict_pass(meta) or terminal_conflict_pending(meta):
@@ -2084,6 +2084,8 @@ def _settling_action(status: str, meta: dict) -> str | None:
     if decision.action in SETTLING_ACTIONS:
         return decision.action
     if decision.action == "recover" and proof.process_reason in SETTLING_PROCESS_REASONS:
+        if blockers is not None and getattr(proof, "blocker", ""):
+            blockers.append(proof.blocker)   # display only: the unreadable process this verdict kept
         return SETTLING_PROOF
     return None
 
@@ -2101,7 +2103,7 @@ def settlement_only(jobs: Path, attempts) -> bool:
         return False
 
 
-def settling_after_pass(receipt: dict) -> list[tuple[str, str]]:
+def settling_after_pass(receipt: dict, blockers: list | None = None) -> list[tuple[str, str]]:
     """(attempt, settlement action) of a `supervisor-exited` notice when every attempt ended
     with a committed PASS, only its settlement remains and a process it started is still
     running; [] whenever anything else is true or unreadable.
@@ -2110,17 +2112,19 @@ def settling_after_pass(receipt: dict) -> list[tuple[str, str]]:
     draining. Display only -- the record, its delivery and the controller's duty are unchanged."""
     if receipt.get("reason") != "supervisor-exited":
         return []
-    settled = []
+    settled, found = [], []
     try:
         attempts = list(receipt["monitored_attempt_ids"])
         rows = _rows(Path(receipt["job_registry"]), set(attempts) | {receipt["owner_attempt_id"]})
         for aid in attempts:
-            action = _settling_action(*rows[aid])
+            action = _settling_action(*rows[aid], found)
             if action is None:
                 return []
             settled.append((aid, action))
     except Exception:  # noqa: BLE001 -- unknown evidence keeps the ordinary attention text
         return []
+    if blockers is not None:   # only a notice whose every attempt is settling names them, once each
+        blockers.extend(dict.fromkeys(found))
     # The orphan watcher records a batch whose only remainder is settlement after it has
     # waited SETTLING_NOTICE_SECONDS past the owner's end; one that never finishes within
     # that ceiling -- including a live descendant whose environment cannot be read -- is
@@ -2313,7 +2317,8 @@ def render_text(receipt: dict, *, continued: dict | None = None, notice_context=
                 "The same observation duty stays retained: the existing controller, orphan recovery, or session "
                 "sweep resumes it automatically without a manual retry command; this notice alone does not. "
                 "Existing transaction recovery: " + command)
-    settling = settling_after_pass(receipt)
+    blockers = []
+    settling = settling_after_pass(receipt, blockers)
     if settling:
         return _settling_text(receipt, settling)
     utility = _printed("dispatch-registry.py")
@@ -2333,7 +2338,8 @@ def render_text(receipt: dict, *, continued: dict | None = None, notice_context=
     )
     return (NEEDS_ATTENTION_HEAD
             + f"reason={receipt['reason']} owner={receipt['owner_attempt_id']}. "
-            "The controller retains waiting/recovery responsibility. Explain the blockage to the user "
+            + (f"The wait is on a process whose environment cannot be read: {', '.join(blockers)} (possibly another task's process; look only, do not signal it). " if blockers else "")
+            + "The controller retains waiting/recovery responsibility. Explain the blockage to the user "
             "and inspect these exact attempts. Do not infer death, erase rows, or retry from this notice. "
             + disposition +
             "an accepted notification does not close the work. Read-only diagnosis: " + " ; ".join(commands)

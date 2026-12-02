@@ -704,7 +704,9 @@ def _blocked_handoff(fields, meta):
 
 def _process_error(proof, meta, attempt_id=None):
     """`replacement-process-<state>`; a live one says what is still alive."""
-    error = DC.DispatchContractError('replacement-process-'+proof.state, proof.reason)
+    blocker = getattr(proof, 'blocker', '')   # display only: the unreadable process the wait is on
+    error = DC.DispatchContractError('replacement-process-'+proof.state,
+                                     f"{proof.reason}:{blocker}" if blocker else proof.reason)
     error.next_action = 'same-command'
     error.retry_when = ('Once the exact owner and its unregistered children are seen to have exited '
                         '(registered resource runs may keep running).')
@@ -3113,7 +3115,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
             _, current_route = _route(jobs, aid, source)
             refused = refused_candidate(source) if kind in {"silent", "runtime"} else None
             if not resume_capacity and _fixed_provider_refusal(kind, source):
-                # A direct or batch replay has fixed launch inputs. Let the
+                # A direct replay has fixed launch inputs. Let the
                 # caller see the failed pair before it chooses a new placement.
                 return _provider_refusal_attention(source)
             try:
@@ -3166,9 +3168,8 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                         'harness': replacement_meta.get('harness'), 'requested_harness': pinned, 'detail': progress.detail,
                         'source_attempt_id': aid, 'node': source.get('route_node') or '__owner__'}
         replay = launch_input(jobs,aid,source)
-        from dispatch_replacement_batch import command as batch_command
         command = (_owner_command(jobs, record, source, replay) if source.get('worker_type') == 'owner'
-                   else batch_command(jobs, record, source, replay) or _command(jobs,record,source,replay))
+                   else _command(jobs,record,source,replay))
         env = dict(os.environ)
         # The old launcher reservation/owner tuple is not a grant for its successor.
         for key in list(env):

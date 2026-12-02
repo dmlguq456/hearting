@@ -935,7 +935,7 @@ class ReplacementTest(unittest.TestCase):
         record=self.claim();source=R._rows(self.jobs.read_text().splitlines())['att-source'][1]
         cmd=R._command(self.jobs,record,source,R.launch_input(self.jobs,'att-source',source))
         self.assertEqual(cmd[cmd.index('--route-file')+1],str(self.path))
-        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_replacement_batch.command',return_value=None):
+        with mock.patch.object(R,'_authorized'):
             result=R.advance(self.jobs,'att-source',run=lambda command,**kw: (
                 self.assertFalse(any(k.startswith('AGENT_OWNER_ROUTE_') for k in kw['env']))
                 or SimpleNamespace(returncode=0)))
@@ -963,7 +963,6 @@ class ReplacementTest(unittest.TestCase):
             seen.update(kw['env']);return SimpleNamespace(returncode=0)
         stale={'AGENT_ARTIFACT_CYCLE_ID':'cyc-stale','AGENT_ARTIFACT_OUTPUT_DIR':'/stale/out'}
         with mock.patch.dict(os.environ,stale),mock.patch.object(R,'_authorized'),\
-                mock.patch('dispatch_replacement_batch.command',return_value=None),\
                 mock.patch('artifact_producer.prepare_route_artifact_env',side_effect=prepare) as prep:
             R.advance(self.jobs,'att-source',run=run)
         return seen,prep
@@ -1058,7 +1057,7 @@ class ReplacementTest(unittest.TestCase):
         calls=[]
         def crashed_launcher(command,**kwargs):
             calls.append(command);return SimpleNamespace(returncode=75)
-        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_replacement_batch.command',return_value=None):
+        with mock.patch.object(R,'_authorized'):
             result=R.advance(self.jobs,record['replacement_attempt_id'],run=crashed_launcher)
         self.assertEqual(len(calls),1)
         self.assertEqual(calls[0][calls[0].index('--attempt-id')+1],record['replacement_attempt_id'])
@@ -1079,9 +1078,8 @@ class ReplacementTest(unittest.TestCase):
                 runner = mock.Mock(return_value=subprocess.CompletedProcess(
                     ['launcher'], 64, output if stream == 'stdout' else '',
                     output if stream == 'stderr' else ''))
-                with mock.patch('dispatch_replacement_batch.command', return_value=None):
-                    result = R.advance(self.jobs, 'att-source', run=runner,
-                                       authority_check=lambda *_: True)
+                result = R.advance(self.jobs, 'att-source', run=runner,
+                                   authority_check=lambda *_: True)
                 runner.assert_called_once()
                 command = runner.call_args.args[0]
                 self.assertEqual(command[command.index('--attempt-id') + 1], record['replacement_attempt_id'])
@@ -1123,8 +1121,7 @@ class ReplacementTest(unittest.TestCase):
         ]
         record = self.claim()
         for name, exit_code, output in cases:
-            with self.subTest(name=name), \
-                 mock.patch('dispatch_replacement_batch.command', return_value=None):
+            with self.subTest(name=name):
                 result = R.advance(self.jobs, 'att-source', authority_check=lambda *_: True,
                     run=lambda *args, **kwargs: subprocess.CompletedProcess(args[0], exit_code, output, ''))
                 self.assertEqual((result['state'], result['reason'], result['launcher_exit']),
@@ -1169,9 +1166,8 @@ class ReplacementTest(unittest.TestCase):
             self._successor(record, self.meta, 'open', launch_started='1')
             return subprocess.CompletedProcess(command, 64, HEADLESS_MODEL_REFUSAL, '')
         runner = mock.Mock(side_effect=register_then_refuse)
-        with mock.patch('dispatch_replacement_batch.command', return_value=None):
-            first = R.advance(self.jobs, 'att-source', run=runner, authority_check=lambda *_: True)
-            replay = R.advance(self.jobs, 'att-source', run=runner, authority_check=lambda *_: True)
+        first = R.advance(self.jobs, 'att-source', run=runner, authority_check=lambda *_: True)
+        replay = R.advance(self.jobs, 'att-source', run=runner, authority_check=lambda *_: True)
         for result in (first, replay):
             self.assertEqual((result['state'], result['attempt_id']),
                              ('running', record['replacement_attempt_id']))
@@ -1187,7 +1183,7 @@ class ReplacementTest(unittest.TestCase):
         def slow(command,**kwargs):
             seen.append((command,kwargs['timeout']))
             raise subprocess.TimeoutExpired(command,kwargs['timeout'],output='waiting on disk',stderr=b'')
-        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_replacement_batch.command',return_value=None), \
+        with mock.patch.object(R,'_authorized'), \
              mock.patch('dispatch_lifecycle.reconcile_launch_lifecycle',
                         return_value=SimpleNamespace(effective='detached')):
             first=R.advance(self.jobs,'att-source',run=slow)
@@ -1196,7 +1192,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(seen[0][1],R.LAUNCHER_TIMEOUT_SECONDS)
         self.write({**self.meta,'attempt_id':first['attempt_id'],'replacement_original_attempt_id':'att-source',
                     'note':'registered','launch_claimed':'0'},'open',append=True)
-        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_replacement_batch.command',return_value=None), \
+        with mock.patch.object(R,'_authorized'), \
              mock.patch('dispatch_lifecycle.reconcile_launch_lifecycle',
                         return_value=SimpleNamespace(effective='detached')):
             R.advance(self.jobs,'att-source',run=slow)
@@ -1209,8 +1205,7 @@ class ReplacementTest(unittest.TestCase):
         def finished(argv,**kw):
             seen.append(kw['timeout']);self.assertGreater(kw['timeout'],601)
             return SimpleNamespace(returncode=0,stdout='',stderr='')
-        with mock.patch.object(R,'_command',return_value=command),mock.patch.object(R,'_authorized'), \
-             mock.patch('dispatch_replacement_batch.command',return_value=None):
+        with mock.patch.object(R,'_command',return_value=command),mock.patch.object(R,'_authorized'):
             R.advance(self.jobs,'att-source',run=finished)
         self.assertEqual(seen,[600+3600+L.FORWARDED_TERMINATION_GRACE])
         with mock.patch.object(L,'reconcile_launch_lifecycle',return_value=SimpleNamespace(effective='detached')):
@@ -1225,7 +1220,6 @@ class ReplacementTest(unittest.TestCase):
             self._successor(record,self.meta,'open')
             return L.ForwardedRun(0,'','',15,True,True)
         with mock.patch.object(R,'_command',return_value=command),mock.patch.object(R,'_authorized'), \
-             mock.patch('dispatch_replacement_batch.command',return_value=None), \
              mock.patch.object(L,'run_forwarding_termination',side_effect=interrupted) as forward:
             result=R.advance(self.jobs,'att-source')
             self.assertEqual(result['reason'],'replacement-launch-timeout')
@@ -1244,7 +1238,6 @@ class ReplacementTest(unittest.TestCase):
             self._successor(record,self.meta,'open')
             return L.ForwardedRun(0,stdout,stderr,cleanup_incomplete=True)
         with mock.patch.object(R,'_command',return_value=command),mock.patch.object(R,'_authorized'), \
-             mock.patch('dispatch_replacement_batch.command',return_value=None), \
              mock.patch.object(L,'run_forwarding_termination',side_effect=incomplete) as forward:
             result=R.advance(self.jobs,'att-source')
             self.assertEqual(result['state'],'needs-attention')
@@ -2692,8 +2685,7 @@ class ReplacementTest(unittest.TestCase):
         source=self._materialize_parent_failure()
         record=R.claim(self.jobs, 'att-source')
         refused=SimpleNamespace(returncode=1, stdout='reason=replacement-registration-refused\n', stderr='')
-        with mock.patch.object(R, '_command', return_value=['launcher']), \
-             mock.patch('dispatch_replacement_batch.command', return_value=None):
+        with mock.patch.object(R, '_command', return_value=['launcher']):
             outcome=R.advance(self.jobs, 'att-source', authority_check=lambda *_: True,
                               run=lambda *args, **kwargs: refused)
         self.assertEqual(outcome['reason'], 'replacement-launch-pending')
@@ -2733,8 +2725,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(R.recovery_delivery_state(self.jobs, launched['attempt_id']), 'accepted')
 
         refused=SimpleNamespace(returncode=1, stdout='reason=replacement-launch-refused\n', stderr='')
-        with mock.patch.object(R, '_command', return_value=['launcher']), \
-             mock.patch('dispatch_replacement_batch.command', return_value=None):
+        with mock.patch.object(R, '_command', return_value=['launcher']):
             outcome=R.advance(self.jobs, launched['attempt_id'], authority_check=lambda *_: True,
                               run=lambda *args, **kwargs: refused)
         self.assertEqual(outcome['reason'], 'replacement-launch-pending')
@@ -2791,7 +2782,6 @@ class ReplacementTest(unittest.TestCase):
         slow=lambda command, **kwargs: (_ for _ in ()).throw(
             subprocess.TimeoutExpired(command, kwargs['timeout'], output='uncertain', stderr=''))
         with mock.patch.object(R, '_authorized'), \
-             mock.patch('dispatch_replacement_batch.command', return_value=None), \
              mock.patch('dispatch_lifecycle.reconcile_launch_lifecycle',
                         return_value=SimpleNamespace(effective='detached')):
             first=R.advance(self.jobs, 'att-source', run=slow)
@@ -2909,8 +2899,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual((files(),self.jobs.read_bytes()),before)
         self.assertFalse((R._directory(self.jobs)/'claims').exists())
         commands=[]
-        with mock.patch('dispatch_capacity_evidence.harness_hold',return_value=None),\
-                mock.patch('dispatch_replacement_batch.command',return_value=None):
+        with mock.patch('dispatch_capacity_evidence.harness_hold',return_value=None):
             result=R.advance(self.jobs,'att-source',authority_check=lambda *_:True,resume_capacity=True,
                              run=lambda command,**kw:commands.append(command) or SimpleNamespace(returncode=0,stdout='',stderr=''))
         self.assertEqual(len(commands),1)
@@ -2922,8 +2911,7 @@ class ReplacementTest(unittest.TestCase):
         first=self.claim()
         one=self._die(self._successor(first,self.meta|{'worker_type':'owner'}),
                       note='dead-producer-binding-failed',launch_outcome='never-launched',launch_claimed='0')
-        with mock.patch('dispatch_capacity_evidence.harness_hold',return_value=None),\
-                mock.patch('dispatch_replacement_batch.command',return_value=None):
+        with mock.patch('dispatch_capacity_evidence.harness_hold',return_value=None):
             result=R.advance(self.jobs,'att-source',authority_check=lambda *_:True,resume_capacity=True,
                              run=lambda *a,**k:SimpleNamespace(returncode=0,stdout='',stderr=''))
         self.assertNotEqual(result.get('reason'),'automatic-replacement-exhausted')
@@ -2957,8 +2945,7 @@ class ReplacementTest(unittest.TestCase):
             if after_launch:
                 after_launch()
             return subprocess.CompletedProcess(command, code, output, '')
-        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None), \
-                mock.patch('dispatch_replacement_batch.command', return_value=None):
+        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None):
             return R.advance(self.jobs, 'att-source', authority_check=lambda *_: True,
                              resume_capacity=True, run=launcher)
 
@@ -3135,8 +3122,7 @@ class ReplacementTest(unittest.TestCase):
 
     def _launch(self, aid='att-source'):
         commands = []
-        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None), \
-                mock.patch('dispatch_replacement_batch.command', return_value=None):
+        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None):
             result = R.advance(self.jobs, aid, authority_check=lambda *_: True, resume_capacity=True,
                                run=lambda command, **kw: commands.append(command)
                                or SimpleNamespace(returncode=0, stdout='', stderr=''))
@@ -3175,8 +3161,7 @@ class ReplacementTest(unittest.TestCase):
     def _bound_launch(self, aid='att-source'):
         """A bound parent carrier's advance (rewake/Codex): no explicit `start`."""
         commands = []
-        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None), \
-                mock.patch('dispatch_replacement_batch.command', return_value=None):
+        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None):
             result = R.advance(self.jobs, aid, authority_check=lambda *_: True,
                                run=lambda command, **kw: commands.append(command)
                                or SimpleNamespace(returncode=0, stdout='', stderr=''))
@@ -3330,8 +3315,7 @@ class ReplacementTest(unittest.TestCase):
             with self.assertRaises(D.DispatchContractError) as caught:
                 R.claim(self.jobs, ended['attempt_id'])
         self.assertEqual(caught.exception.reason, 'automatic-replacement-exhausted')
-        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None), \
-                mock.patch('dispatch_replacement_batch.command', return_value=None):
+        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None):
             result = R.advance(self.jobs, ended['attempt_id'], authority_check=lambda *_: True,
                                run=lambda *a, **k: self.fail('an exhausted carrier launched'))
         self.assertEqual((result['state'], result['reason']),
@@ -6370,7 +6354,7 @@ class FrameTopCapacityTest(unittest.TestCase):
             order.append('restore')
             raise OSError('fixture restore error')
         def run(command,**kw):commands.append(command);return SimpleNamespace(returncode=0)
-        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_replacement_batch.command',return_value=None),\
+        with mock.patch.object(R,'_authorized'),\
                 mock.patch('dispatch_capacity_evidence.harness_hold',return_value=None) as hold,\
                 mock.patch.object(R,'_retry_model',return_value='m-deep') as retry,\
                 mock.patch.object(route_module,'restore_consumed_tombstones',side_effect=restore),\
@@ -6394,7 +6378,7 @@ class FrameTopCapacityTest(unittest.TestCase):
     def test_advance_asks_for_the_hold_of_the_model_it_would_run(self):
         seen=[]
         def hold(jobs,harness,*,model=None,**kw):seen.append((harness,model));return None
-        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_replacement_batch.command',return_value=None),\
+        with mock.patch.object(R,'_authorized'),\
                 mock.patch('dispatch_capacity_evidence.harness_hold',side_effect=hold),\
                 mock.patch('model_profile.resolve_runtime_profile',return_value=({'model':'m-deep'},None)):
             R.advance(self.jobs,'att-source',run=lambda *a,**k:SimpleNamespace(returncode=0))
