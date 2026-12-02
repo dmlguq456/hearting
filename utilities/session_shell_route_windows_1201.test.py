@@ -63,12 +63,13 @@ const boxOf=(width,height,side,requests)=>{
 };
 // Drawn by main (fda108ac6), heights 8-40 beside the native area, 6-20 under it. (12-01, the tabs: beside the native area the work tab is drawn —
 // the tab row and its empty row, the request zone of one request, the frame counting the middle as eight rows — so the side rows were drawn
-// again by the same windows; under the native area they are main's.)
+// again by the same windows; under the native area they are main's. 12-02: the frame's two rows without a word here, the empty row under the
+// tab row and the rule under the head, give way to the box where it stands larger for them, so each window comes two rows lower.)
 const want={
- 'side 36 requests 0':'3↓5 4↓5 5↓4 6↓3 7↓2 8↓1 8↓1 8↓1 9 9 9 9 9 9 9 9 9 9 9 9 21 21 23 23 23 23 27 27 27 27 31 31 33',
- 'side 36 requests 2':'3↓6 4↓6 4↓6 5↓5 6↓4 7↓3 7↓3 7↓3 8↓2 9↓1 11 11 11 11 11 11 11 11 11 11 11 11 11 24 24 26 26 26 26 30 30 30 30',
- 'side 44 requests 0':'3↓5 4↓5 5↓4 6↓3 7↓2 8↓1 8↓1 8↓1 9 9 9 9 9 9 9 9 9 9 9 9 21 21 23 23 23 23 27 27 27 27 31 31 33',
- 'side 44 requests 2':'3↓6 4↓6 4↓6 5↓5 6↓4 7↓3 7↓3 7↓3 8↓2 9↓1 11 11 11 11 11 11 11 11 11 11 11 11 11 24 24 26 26 26 26 30 30 30 30',
+ 'side 36 requests 0':'3↓5 4↓5 5↓4 6↓3 7↓2 8↓1 9 9 9 9 9 9 9 9 9 9 9 9 21 21 23 23 23 23 27 27 27 27 31 31 33 34 34',
+ 'side 36 requests 2':'3↓6 4↓6 4↓6 5↓5 6↓4 7↓3 8↓2 9↓1 11 11 11 11 11 11 11 11 11 11 11 11 11 24 24 26 26 26 26 30 30 30 30 34 34',
+ 'side 44 requests 0':'3↓5 4↓5 5↓4 6↓3 7↓2 8↓1 9 9 9 9 9 9 9 9 9 9 9 9 21 21 23 23 23 23 27 27 27 27 31 31 33 33 35',
+ 'side 44 requests 2':'3↓6 4↓6 4↓6 5↓5 6↓4 7↓3 8↓2 9↓1 11 11 11 11 11 11 11 11 11 11 11 11 11 24 24 26 26 26 26 30 30 30 30 34 34',
  'bottom 60 requests 0':'- 3↓5 4↓5 5↓4 6↓3 7↓2 8↓1 9 9 11 11 11 11 11 11',
  'bottom 60 requests 2':'- 3↓7 4↓7 5↓7 5↓6 6↓5 7↓4 8↓3 9↓2 11↓1 12 12 14 14 14'};
 for(const [side,width,low,high] of [[true,36,8,40],[true,44,8,40],[false,60,6,20]])for(const requests of [0,2]){

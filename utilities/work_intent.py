@@ -35,8 +35,6 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 MAX_ORIGINAL_CHARS = 600
-MAX_LINE_CHARS = 300
-MAX_NOT_DOING = 3
 RECORD_SCHEMA = "work_intent_original_v1"
 _LABELS = {
     "intent": ("의도", "intent", "goal"),
@@ -89,9 +87,9 @@ _SECRET_ASSIGNMENT = re.compile(
     r"|((?:비밀번호|패스워드)\s*(?:는|은|:|=)\s*)[\x21-\x7e]{4,}")
 
 
-def _line(value, cap=MAX_LINE_CHARS) -> str:
+def _line(value, cap=None) -> str:
     text = " ".join(str(value or "").split())
-    return text if len(text) <= cap else text[:cap - 1].rstrip() + "…"
+    return text if cap is None or len(text) <= cap else text[:cap - 1].rstrip() + "…"
 
 
 def _label(raw: str) -> str | None:
@@ -130,7 +128,7 @@ def _split_header(text: str) -> tuple[dict, str]:
             continue
         if name == "not_doing":
             items = [_line(part) for part in re.split(r"\s*[;；]\s*", value) if part.strip()]
-            found["not_doing"] = (found.get("not_doing", []) + items)[:MAX_NOT_DOING]
+            found["not_doing"] = found.get("not_doing", []) + items
         elif name not in found:
             found[name] = _line(value)
     else:
@@ -416,8 +414,7 @@ def route_intent(route, *, original=None) -> dict:
     return {"original": words, **value} if words else value
 
 
-# The card labels when no translator is given; the same text as `route.intent.*` in
-# tools/i18n/messages.json.
+# The card labels when no translator is given; the same text as in tools/i18n/messages.json.
 _KO_LABELS = {
     "route.intent.line": "[의도] {intent}",
     "route.intent.drafted": " (요청 첫 문장)",
@@ -426,6 +423,7 @@ _KO_LABELS = {
     "route.intent.not_doing": "안 할 것 {items}",
     "route.intent.done": "완료 {done}",
     "route.intent.original": "원문 \"{original}\"",
+    "route.card.split_more": "; 외 {count}개(route·owner 지시문에 전부)",
 }
 
 
@@ -446,8 +444,10 @@ def card_lines(route, *, original=None, t=None) -> list[str]:
     extra = []
     if value.get("scope"):
         extra.append(label("route.intent.scope", scope=_line(value["scope"], 80)))
-    if value.get("not_doing"):
-        extra.append(label("route.intent.not_doing", items="; ".join(_line(item, 80) for item in value["not_doing"])))
+    if value.get("not_doing"):                                    # three; the rest are counted
+        items, more = value["not_doing"][:3], len(value["not_doing"]) - 3
+        extra.append(label("route.intent.not_doing", items="; ".join(_line(item, 80) for item in items)
+                           + (label("route.card.split_more", count=more) if more > 0 else "")))
     if value.get("done"):
         extra.append(label("route.intent.done", done=_line(value["done"], 100)))
     if extra:
@@ -478,6 +478,19 @@ def prompt_block(route) -> str:
         lines.append(f"- Done when: {value['done']}")
     lines.append("Stay within this intent; the assignment below says which part is yours.")
     return "\n".join(lines) + "\n\n" + frame_corrections_text(route)
+
+
+def request_block(route, node=None) -> str:
+    """The sealed request exactly as written, as the owner's assignment carries it, for another worker."""
+    request = route.get("work_request") if isinstance(route, dict) else None
+    text = request.get("text") if isinstance(request, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    part = f"node `{node}`'s part" if node else "this node's part"
+    return ("Work request as written, for reference: the whole task, including steps that belong to other stages "
+            f"or to the owner (publishing, merging, the final report). Do only {part}, as its assignment and "
+            f"declared scope below give it:\n{text}" + ("" if text.endswith("\n") else "\n")
+            + "(End of the work request.)\n\n" + frame_corrections_text(route))
 
 
 # ---------------------------------------------------------------------------

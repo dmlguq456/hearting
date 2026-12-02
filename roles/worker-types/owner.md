@@ -57,7 +57,8 @@ gathers is evidence, not a passed check. Wait for outside CI or a release with o
 `gh pr checks <n> --watch` under the lease above), not a repeated sleep.
 
 Consume the receipt's `required_action` literally: complete an open PASS row, inspect a
-terminal failure row, or advance a completed row with the exact status named; never retry a
+terminal failure row (or run the `Next ready` start its notice gives in place of that
+inspection), or advance a completed row with the exact status named; never retry a
 default `status=open` selector against a terminal row. The owner-level route binding has no
 node id and still authorizes declared inline fallback.
 

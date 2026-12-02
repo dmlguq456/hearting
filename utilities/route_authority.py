@@ -170,6 +170,8 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
         # stopped alone (close or Fleet) is relaunched only by that person's next `start`.
         return (DR.STOPPED if meta.get('worker_type') == 'frame' and meta.get('launch_started') == '1'
                 and meta.get('note') == route_parent_close.STOP_NOTE else None)
+    if meta.get('batch_manifest_sha256') and meta.get('worker_type') not in {'owner', 'frame'}:
+        return None  # a sealed group member: its group's next `start` continues the gap (batch_gap_death)
     if meta.get('capability') == 'unit':
         # A recorded unit can resume a launched turn at a usage limit, or after its provider refused
         # the content (`runtime`: the selector leaves the refused pair out, a second refusal stops).
@@ -352,6 +354,44 @@ def _attempt_decision(status: str, metadata: Mapping[str, str], *, process_state
 
 def _attempt_action(status: str, metadata: Mapping[str, str]) -> str:
     return _attempt_decision(status, metadata, process_state=None, record_only=True)
+
+
+# Deaths a stopped or lost parent caused. The leg's own harness did not fail, so
+# its group start launches it once more on the same harness, as an interrupted
+# chain retries its same tuple (ADAPTATION).
+PARENT_DEATH_NOTES = frozenset({"dead-interrupted", "dead-parent-terminated",
+                                "dead-parent-exited", "dead-parent-orphaned"})
+
+
+def batch_gap_death(fields, *, observe=True) -> str:
+    """How a group `start` continues one member's terminal registry row (the single
+    chain's `terminal_attempt_state` order: process first, then `decide_attempt`).
+
+    "unstarted": strict no-start proof; "parent": a parent-caused death; "harness": any
+    other resultless death the chain moves past; "live"/"unverifiable": the row is closed
+    but its process has not ended; "": a result, a stop, a usage limit, an open row.
+    `observe=False` skips the process scan for a caller that already observed it."""
+    from dispatch_contract import attempt_row_terminal_never_started, parse_registry_metadata
+    if attempt_row_terminal_never_started(fields):
+        return "unstarted"
+    if len(fields) != 6 or fields[1] != "done":
+        return ""
+    meta = parse_registry_metadata(fields[5])
+    decision = _attempt_decision("done", meta, process_state="quiescent")
+    if (not decision.retry_allowed or decision.retry_kind == "capacity"  # a usage limit waits
+            or any(meta.get(key) for key in ("terminal_conflict", "terminal_conflicts_b64",
+                                             "conflicting_terminal_note", "conflicting_failure_class"))):
+        return ""  # a retained contradictory result is not a resultless death (as the strict no-start proof)
+    if observe:
+        import dispatch_contract
+        from dispatch_attempt_policy import decide_attempt
+        process = dispatch_contract.attempt_process_quiescence(meta, terminal_receipt=True)
+        decision = decide_attempt("done", meta, process_state=process.state, process_reason=process.reason)
+        if decision.action in {"wait", "recover"}:
+            return "live" if decision.action == "wait" else "unverifiable"
+        if not decision.retry_allowed:
+            return ""
+    return "parent" if meta.get("note") in PARENT_DEATH_NOTES else "harness"
 
 
 def _round_action(state, node_kind):

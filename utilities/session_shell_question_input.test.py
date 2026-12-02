@@ -345,7 +345,10 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                      (['click-write', '1가'], [], ['1가']),
                      (['가', '\x7f'], [], None),
                      (['3', '\t', '\t', '\t'], [3], ['v3']),
-                     (['click-3', '가나'], [3], ['v3', '가나'])]
+                     (['click-3', '가나'], [3], ['v3', '가나']),
+                     # 12-02: ↓ down to the answer row and ↑ back then ↓ again mark and send no choice.
+                     (['\x1b[B', '\x1b[B', '가나'], [], ['가나']),
+                     (['가나', '\x1b[A', '\x1b[B', '다'], [], ['가나다'])]
             for layout, cols in [('bottom', 100), ('side', 160)]:
                 case = root/layout
                 case.mkdir()

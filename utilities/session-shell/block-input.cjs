@@ -52,7 +52,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   const entries=new Map();
   const key=item=>item.id+'@'+item.revision;
   const state=item=>{
-    if(!entries.has(key(item)))entries.set(key(item),{answers:{},drafts:{},typing:{},cursor:{},caret:{},notice:'',state:null,sentAt:0});
+    if(!entries.has(key(item)))entries.set(key(item),{answers:{},drafts:{},typing:{},cursor:{},caret:{},carried:{},notice:'',state:null,sentAt:0});
     return entries.get(key(item));
   };
   // Rule 5 (11-14): the moment the person's answer is sent it has left their hands. While it
@@ -313,7 +313,8 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     const lines=()=>[...body,...gap,...marked,...(view?.source||[])];
     let content=lines();
     const tail=[];let keyLines=[];
-    const picked=local.answers[id];
+    // The answer's summary row reads what Enter sends or sent: the picked choice and the written words (12-02).
+    const picked=formValues(row)[id];
     if(row===viewing)tail.push(viewing.line);
     else if(status==='open'&&writable(row)){
       const shownChars=shownOf(local.drafts[id]||'',row.question.secret),rows=answerRows(shownChars,columns);
@@ -337,7 +338,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       }
     }else if(picked&&!choosing(row)){
       const selected=picked.map(v=>{if(row.question.secret)return '•'.repeat([...String(v)].length);const n=choices(row).findIndex(c=>value(c)===v);return (n>=0?String(n+1)+' · ':'')+v;});
-      tail.push(chosenRow([span('▶ '+selected.join(', '),'loc_repo')],active(row)));
+      tail.push(chosenRow([span('▶ '+selected.join(', ').replace(/\s+/g,' '),'loc_repo')],active(row)));
     }
     const notice=row!==viewing&&local.notice?[span(local.notice===ANSWER_FULL?text('full','answer is full · 4,096 bytes'):local.notice,stale?'lvl_r':'dim')]:null;
     if(notice)tail.push(notice);
@@ -536,20 +537,25 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     const local=state(row.item),id=row.question.id,choice=choices(row)[at];
     if(!active(row)||choice===undefined)return;
     if(toggle&&writable(row)&&local.cursor[id]===at&&local.answers[id]?.length){local.answers[id]=[];local.cursor[id]=-1;}
-    else{local.answers[id]=[value(choice)];local.cursor[id]=at;}
+    else{local.answers[id]=[value(choice)];local.cursor[id]=at;delete local.carried[id];}
     local.typing[id]=false;delete local.caret[id];local.notice='';follow=true;
   }
   function clearFullNotice(row){
     if(row&&row!==viewing&&state(row.item).notice===ANSWER_FULL)state(row.item).notice='';
   }
-  // A cursor without an answer is the default, not a choice the person made.
-  // Clear it on the first accepted character, including paste or a clicked row.
+  // A cursor without an answer is the default, not a choice the person made; it leaves the choices when the answer
+  // row is entered (the first accepted character, paste too, a click on the row, ↓ past the last choice), and so
+  // does a mark the arrows carried past the last choice (`drop`, 12-02): writing never shows or sends a choice the
+  // person did not pick. A choice picked by its number or a click, or one an arrow stood on as writing began, stays.
+  function enterRow(local,id,drop=false){
+    if(drop||!Number.isInteger(local.cursor[id])||local.cursor[id]<0){local.cursor[id]=-1;local.answers[id]=[];}
+    local.typing[id]=true;
+  }
   function append(row,c){
     const local=state(row.item),id=row.question.id,chars=[...(local.drafts[id]||'')],at=caretAt(local,id);
     const joined=chars.slice(0,at).join('')+c+chars.slice(at).join('');
     if(Buffer.byteLength(joined)>4096){local.notice=ANSWER_FULL;return;}
-    if(!Number.isInteger(local.cursor[id])||local.cursor[id]<0){local.cursor[id]=-1;local.answers[id]=[];}
-    local.typing[id]=true;local.drafts[id]=joined;local.caret[id]=at+[...c].length;
+    enterRow(local,id);local.drafts[id]=joined;local.caret[id]=at+[...c].length;
   }
   // The place moves and deletes only in a row being typed to that has text (11-22).
   function placing(row){return !!row&&active(row)&&writable(row)&&!!state(row.item).typing[row.question.id]&&!!state(row.item).drafts[row.question.id];}
@@ -714,9 +720,11 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
             // choices (or reads the question) and from its last ↓ reads on, as they did.
             else if((up||down)&&placing(row)&&vertical(row,up?-1:1)){/* the place moved a row */}
             else if(up&&row&&row!==viewing&&state(row.item).typing[row.question.id]&&choices(row).length){state(row.item).typing[row.question.id]=false;delete state(row.item).caret[row.question.id];scroll=0;follow=true;}
+            // 12-02: with no choice marked (back from the answer row, or a number repeated) a written answer's place is the
+            // row below the choices: ↓ writes again and ↑ comes onto the last choice; a decision's first arrow is as it was.
             else if((up||down)&&choosing(row)){const local=state(row.item),id=row.question.id,n=choices(row).length,at=cursorOf(row);
-              if(down&&at===n-1&&writable(row))local.typing[id]=true;
-              else{local.cursor[id]=at<0?0:Math.max(0,Math.min(n-1,at+(up?-1:1)));local.answers[id]=[value(choices(row)[local.cursor[id]])];}
+              if(down&&(at===n-1||at<0)&&writable(row))enterRow(local,id,!!local.carried[id]);
+              else{local.cursor[id]=at<0?(writable(row)?n-1:0):Math.max(0,Math.min(n-1,at+(up?-1:1)));local.answers[id]=[value(choices(row)[local.cursor[id]])];local.carried[id]=true;}
               scroll=0;follow=true;}
             else if(up||escape==='\x1b[5~'){scroll-=escape.includes('5')?4:1;follow=false;}else if(down||escape==='\x1b[6~'){scroll+=escape.includes('6')?4:1;follow=false;}
           }
@@ -770,7 +778,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     // text). A choice's words (`choice-detail`) are never the editor, whatever they begin with (review of #1908).
     editPart(part){return this.typing?part.caret===true:part.role!=='question-markdown'&&part.role!=='choice-detail'&&String(part.text).startsWith('› ')&&String(part.text).length>2;},
     choose(at){const row=current();if(focused&&row){pick(row,at);changed();}},
-    write(){const row=current();if(focused&&row&&active(row)&&writable(row)){state(row.item).typing[row.question.id]=true;changed();}},
+    write(){const row=current();if(focused&&row&&active(row)&&writable(row)){enterRow(state(row.item),row.question.id);changed();}},
     // The wheel over the popup reads the question on, a row at a time, as ↑↓ and PgUp/PgDn do.
     wheel(delta){if(!focused||!current())return;scroll+=delta;follow=false;changed();}};
 };
