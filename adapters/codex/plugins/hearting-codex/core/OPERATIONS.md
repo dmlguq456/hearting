@@ -3720,15 +3720,21 @@ its own supervisor. This shared projection is a display handover, not a
 refusal or marker rewrite.
 `peer-steward steward on --targets <harness>:<session_id>...` (no value: no
 targets) and the session shell's `steward-save` request call one
-`save_steward_selection`: a single save holds the role and makes the chosen
-sessions the whole target set (entries `source=explicit`, `kind=select`, so an
-older reader draws the same relations). The marker adds `removed_targets`
-(key → save time) and `selection` (the last save's id, time and result). Evidence
-older than the save, a watch armed before it included, cannot bring back a removed
-target; later start/watch/wait evidence still adds one. A target another steward
-held is taken over and leaves that steward's marker. Self, ended, other-repository
-and unknown targets are skipped with a reason; the existing limit refuses a new
-holder. Sending the same selection again returns the stored result unwritten.
+`save_steward_selection`: a single save holds the role and replaces the targets it
+saw with the chosen sessions (entries `source=explicit`, `kind=select`, so an older
+reader draws the same relations); evidence written after it looked, or a name it
+could not resolve, stays. The marker adds `removed_targets` (key → save time) and
+`selection` (the last save's id, time and result). Evidence older than the save,
+a watch armed before it or a handover's inherited copy included, cannot bring back
+a removed target; new start/watch/wait evidence, even in the same second, shows it
+again. A target another steward held is taken over: under the grant lock it leaves
+that steward's marker, and a steward left with no evidence keeps the role with no
+targets; a steward that held it only through a handover has no marker to change,
+and the later save wins. The result is rebuilt under the same lock to say what was
+written. Self, ended, other-repository, `liveness-unknown` and unknown targets are
+skipped with a reason; the existing limit refuses a new holder. Sending the same
+selection again returns the stored result unwritten. A steward saved with no
+targets gets no release reminder from the periodic check.
 `steward candidates` and `steward-candidates` list the same-repository live
 sessions in tag order with harness, title, current steward and `selected`, which
 are also the periodic check's targets once saved. Steward groups share one connector column under

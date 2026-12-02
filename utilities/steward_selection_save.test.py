@@ -10,6 +10,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import importlib.util
 import json
 import random
+import time
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -37,10 +38,11 @@ class SelectionFixture(f.GrantFixture):
     def setUp(self):
         super().setUp()
         self.settings(limit=3)
-        self.closed, self.tags = set(), {}
+        self.closed, self.unknown, self.tags = set(), set(), {}
         for patcher in (
                 mock.patch.object(fs, "session_liveness", side_effect=lambda h, sid, **kw:
-                                  "ended" if sid in self.closed else "live"),
+                                  "ended" if sid in self.closed else "unknown" if sid in self.unknown
+                                  else "live"),
                 mock.patch("fleet.session_tags.assigned_tag", side_effect=lambda h, sid: self.tags.get(sid)),
                 mock.patch("fleet.herdr_projection.session_title", side_effect=lambda h, sid: "title " + sid)):
             patcher.start()
@@ -255,6 +257,177 @@ class SelectionSaveTest(SelectionFixture):
                 shapes.append([(t["harness"], t["tag"]) for t in result["targets"]])
                 pm.release_steward(steward, f"stew-{steward}")
         self.assertEqual(shapes, [shapes[0]] * 3)
+
+
+class ReviewFixesTest(SelectionFixture):
+    """The two reviews of the first head: what a save says is what was written and read."""
+
+    def view_then(self, action):
+        """Run ``action`` after the save has looked and before it writes."""
+        real = pm.steward_candidates
+
+        def view(h, sid):
+            seen = real(h, sid)
+            action(sid)
+            return seen
+        return mock.patch.object(pm, "steward_candidates", side_effect=view)
+
+    def test_r1_a_takeover_leaves_a_start_only_steward_its_role(self):
+        t = self.add("sess-t1")
+        self.add("stew-s1")
+        self.add("stew-s2")
+        self.evidence("stew-s1", t, source="start")
+        result = self.save("stew-s2", [t])
+        self.assertEqual([i["previous"]["session_id"] for i in result["taken_over"]], ["stew-s1"])
+        self.assertEqual(self.targets("stew-s1"), [])
+        self.assertTrue(fs.role_flag("claude", "stew-s1", sessions=list(self.rows)))
+        holders = {h["session_id"]: h["counted"] for h in fs.repo_supervision(
+            cwd=str(self.primary), sessions=list(self.rows), agents=())["holders"]}
+        self.assertEqual(holders, {"stew-s1": True, "stew-s2": True})
+
+    def test_r2_a_session_added_while_the_save_runs_stays(self):
+        a, b, d = self.add("sess-a1"), self.add("sess-b2"), self.add("sess-d4", "codex")
+        self.add("stew-s0")
+        self.evidence("stew-s0", a)
+        pm.grant_steward("claude", "stew-s0", {"harness": "codex", "name": "pending-w"}, "start", OLD,
+                         source="start", steward_seat=None)
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self.view_then(lambda sid: self.evidence("stew-s0", d, source="start", ts=now)):
+            result = self.save("stew-s0", [b])
+        written = self.marker("stew-s0")["targets"]
+        self.assertTrue({"sess-b2", "sess-d4", "pending-w"} <= set(written))
+        self.assertNotIn("sess-a1", written)
+        self.assertEqual(sorted(t["session_id"] for t in result["targets"]), ["sess-b2", "sess-d4"])
+        self.assertEqual([t["session_id"] for t in result["removed"]], ["sess-a1"])
+        self.assertEqual(self.targets("stew-s0"), [("claude", "sess-b2"), ("codex", "sess-d4")])
+
+    def test_r3_two_saves_at_once_line_up_in_one_order(self):
+        x, y = self.add("sess-x1"), self.add("sess-y2")
+        self.add("stew-a1")
+        self.add("stew-b2")
+        self.save("stew-a1", [y])
+        self.save("stew-b2", [x])
+        early = []
+        with self.view_then(lambda sid: early.append(self.save("stew-b2", [x, y])) if sid == "stew-a1" else None):
+            late = self.save("stew-a1", [x, y])
+        # B wrote first, A last: each result is what its own write made true.
+        self.assertEqual([t["session_id"] for t in early[0]["targets"]], ["sess-x1", "sess-y2"])
+        self.assertEqual([(i["session_id"], i["previous"]["session_id"]) for i in early[0]["taken_over"]],
+                         [("sess-y2", "stew-a1")])
+        self.assertEqual([(i["session_id"], i["previous"]["session_id"]) for i in late["taken_over"]],
+                         [("sess-x1", "stew-b2"), ("sess-y2", "stew-b2")])
+        self.assertEqual(self.targets("stew-a1"), [("claude", "sess-x1"), ("claude", "sess-y2")])
+        self.assertEqual(self.targets("stew-b2"), [])
+        self.assertFalse({"sess-x1", "sess-y2"} & set(self.marker("stew-b2")["targets"]))
+        self.assertTrue(fs.role_flag("claude", "stew-b2", sessions=list(self.rows)))
+
+    def test_r4_a_deliberate_watch_shows_again_but_an_older_arm_does_not(self):
+        a, b = self.add("sess-a1"), self.add("sess-b2")
+        self.add("stew-s0")
+        self.save("stew-s0", [a, b])
+        for ts in ("same-second", OLD):  # the save's own second, then a clock that went back
+            saved = self.save("stew-s0", [a])
+            self.assertEqual([t["session_id"] for t in saved["removed"]], ["sess-b2"])
+            self.evidence("stew-s0", b, ts=saved["saved_at"] if ts == "same-second" else ts)
+            self.assertIn(("claude", "sess-b2"), self.targets("stew-s0"))
+            self.assertIn(("claude", "sess-b2"), self.observed("stew-s0"))
+        self.save("stew-s0", [a])
+        arm = {"steward": {"harness": "claude", "session_id": "stew-s0"}, "armed_ts": OLD,
+               "agent": {"harness": "claude", "session_id": "sess-b2", "name": "b", "pane": "-"}}
+        ps._restore_watch_role("w-b", arm, identity=("stew-s0", "claude"))
+        self.assertEqual(self.targets("stew-s0"), [("claude", "sess-a1")])
+
+    def test_r5_release_takes_only_a_known_harness(self):
+        victim = pm.peer_state_root() / "victim.json"
+        victim.parent.mkdir(parents=True, exist_ok=True)
+        victim.write_text("{}", encoding="utf-8")
+        for harness in ("..", "gemini", ""):
+            self.assertEqual(pm.release_steward(harness, "victim"),
+                             {"ok": False, "status": "refused", "reason": "unknown-harness", "removed": []})
+        self.assertTrue(victim.exists())
+
+    def handover(self, holder, predecessor, seat, target_sid):
+        """A predecessor's marker and the session-tidy ledger row that hands its role to ``holder``."""
+        import dispatch_seat_handover as handover
+        marker = {"schema_version": 2, "harness": "claude", "session_id": predecessor, "generation": "gen-" + seat,
+                  "seat_key": seat, "updated": OLD, "targets": {target_sid: {
+                      "harness": "claude", "session_id": target_sid, "name": "t", "kind": "watch",
+                      "source": "watch", "ts": OLD}}}
+        path = pm.steward_marker_path("claude", predecessor)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(marker), encoding="utf-8")
+        held = handover._marker_relation("claude", predecessor, marker, pm.steward_evidence_targets(marker))
+        held.pop("released")
+        held.update(holder={"harness": "claude", "sid": holder},
+                    lineage=[{"from": predecessor, "to": holder, "snapshot_id": "snap-" + seat}])
+        ledger = handover._st().state_root() / "sessions" / f"{seat}.jsonl"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text(json.dumps({"event": "handover", "harness": "claude", "from": predecessor, "sid": holder,
+                                      "seat_key": seat, "snapshot_id": "snap-" + seat,
+                                      "steward": {"schema": 1, "roles": [held], "watches": []}}) + "\n",
+                          encoding="utf-8")
+
+    def test_r6_a_target_inherited_through_a_handover_leaves_with_the_save(self):
+        for n, copy_sid in ((1, "sess-t1"), (2, "sess-t2-old")):  # the copy may name an older alias
+            with self.subTest(copy=copy_sid):
+                holder, target, kept = f"stew-h{n}", f"sess-t{n}", self.add(f"sess-k{n}")
+                self.session(target, self.primary)
+                self.rows[-1].session_aliases = [copy_sid] if copy_sid != target else []
+                self.tags[target] = f"t{n}"
+                self.add(holder)
+                self.add(f"pred-p{n}")
+                self.handover(holder, f"pred-p{n}", f"seat-{n}", copy_sid)
+                self.assertEqual(self.targets(holder), [("claude", target)])
+                result = self.save(holder, [kept])
+                self.assertEqual([t["session_id"] for t in result["removed"]], [target])
+                self.assertEqual(self.targets(holder), [("claude", kept["session_id"])])
+                self.assertEqual(self.observed(holder), [("claude", kept["session_id"])])
+                self.assertEqual(self.enriched()[target].steward_parents, None)
+                before = pm.steward_marker_path("claude", holder).read_bytes()
+                self.assertEqual(self.save(holder, [kept]), result)
+                self.assertEqual(pm.steward_marker_path("claude", holder).read_bytes(), before)
+
+    def test_r7_a_mutual_pair_keeps_exactly_one_relation(self):
+        self.add("pair-a")
+        self.add("pair-b")
+        later = "2026-10-27T00:00:05Z"
+        for case, ts_a, ts_b, winner in (("different", OLD, later, "pair-b"), ("same", OLD, OLD, "pair-b"),
+                                         ("none", None, None, "pair-b"), ("one", OLD, None, "pair-a")):
+            with self.subTest(case=case):
+                markers = {("claude", sid): {"session_id": sid, "targets": {other: dict(
+                    {"harness": "claude", "session_id": other, "kind": "watch", "source": "watch"},
+                    **({"ts": ts} if ts else {}))}}
+                    for sid, other, ts in (("pair-a", "pair-b", ts_a), ("pair-b", "pair-a", ts_b))}
+                found = {sid: fs.role_targets("claude", sid, markers=markers, sessions=list(self.rows), _relations=[])
+                         for sid in ("pair-a", "pair-b")}
+                self.assertEqual([sid for sid, targets in found.items() if targets], [winner])
+                self.assertEqual(len(found[winner]), 1)
+
+    def test_r9_the_fleet_tree_walks_a_chain_from_its_head(self):
+        from fleet import render_rows
+
+        def row(n, sid, targets=()):
+            return Session(harness="claude", pid=100 + n, cwd=str(self.primary), slug=sid, session_id=sid,
+                           liveness="idle", steward=bool(targets),
+                           steward_targets=[{"harness": "claude", "session_id": t} for t in targets] or None)
+        zz, mm, aa = row(1, "zz", ["mm"]), row(2, "mm", ["aa"]), row(3, "aa")
+        for rows in ([aa, mm, zz], [zz, mm, aa], [mm, aa, zz]):
+            ordered, edges = render_rows._steward_hierarchy(rows)
+            self.assertEqual([s.session_id for s in ordered], ["zz", "mm", "aa"])
+            self.assertEqual((edges.get(id(zz)), edges.get(id(mm))), ([mm], [aa]))
+        ring = [row(4, "ca", ["cb"]), row(5, "cb", ["cc"]), row(6, "cc", ["ca"])]
+        self.assertEqual(sorted(s.session_id for s in render_rows._steward_hierarchy(ring)[0]), ["ca", "cb", "cc"])
+
+    def test_r10_an_unproven_session_is_not_called_ended(self):
+        a, u, x = self.add("sess-a1"), self.add("sess-u2"), self.add("sess-x3")
+        self.add("stew-s0")
+        self.unknown.add("sess-u2")
+        self.closed.add("sess-x3")
+        listed = pm.steward_candidates("claude", "stew-s0")["excluded"]
+        self.assertEqual((listed["claude:sess-u2"], listed["claude:sess-x3"]), ("liveness-unknown", "ended"))
+        result = self.save("stew-s0", [a, u, x])
+        self.assertEqual([(s["session_id"], s["reason"]) for s in result["skipped"]],
+                         [("sess-u2", "liveness-unknown"), ("sess-x3", "ended")])
 
 
 if __name__ == "__main__":

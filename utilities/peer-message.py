@@ -5868,6 +5868,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             start_ts = ts
         targets[key] = {"harness": to.get("harness"), "session_id": to.get("session_id"),
                          "name": to.get("name"), "kind": kind, "ts": ts, "source": source}
+        if isinstance(data.get("removed_targets"), dict):  # new evidence shows a removed target again
+            data["removed_targets"].pop(key, None)
         if start_ts is not missing:
             targets[key]["start_ts"] = start_ts
         if to.get("pane"):
@@ -5981,19 +5983,24 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
 
 
 def _apply_steward_selection(data, targets, selection, ts):
-    """The saved choice becomes the marker's whole target set; a removed key keeps its
-    save time in ``removed_targets`` so evidence from before the save cannot restore it."""
+    """Under the grant lock: the chosen targets replace the ones the save saw (an entry
+    written since, or a name it could not resolve, stays); same-repository holders lose the
+    chosen targets; the result is rebuilt to say what was written."""
     removed = data.get("removed_targets") if isinstance(data.get("removed_targets"), dict) else {}
+    result, seen, tags = selection["result"], selection["seen"], selection["tags"]
     chosen = {target["session_id"]: target for target in selection["targets"]}
-    previous = {}
+    dropping, previous, later = {t["session_id"] for t in result["removed"]}, {}, []
     for key, entry in list(targets.items()):
-        if isinstance(entry, dict) and _is_explicit_self_entry(entry):
-            continue
-        targets.pop(key)
-        if isinstance(entry, dict) and entry.get("session_id") in chosen:
-            previous[entry["session_id"]] = entry
-        else:
-            removed[key] = ts
+        sid = entry.get("session_id") if isinstance(entry, dict) else None
+        if sid in chosen:
+            previous[sid] = targets.pop(key)
+        elif sid and seen.get(key) != entry:
+            later.append(entry)
+            dropping.discard(sid)
+        elif sid in dropping:
+            targets.pop(key)
+    for sid in dropping:  # a handover's copy has no entry here: the save time hides it
+        removed[sid] = ts
     for sid, target in chosen.items():
         old = previous.get(sid) or {}
         targets[sid] = {"harness": target["harness"], "session_id": sid, "name": target.get("name"),
@@ -6001,8 +6008,29 @@ def _apply_steward_selection(data, targets, selection, ts):
                         **{field: old[field] for field in ("pane", "server", "namespace",
                                                            "start_process", "start_ts") if field in old}}
         removed.pop(sid, None)
+    owners, me = {}, (selection["harness"], selection["session_id"])
+    named = {(p["harness"], p["session_id"]) for p in selection["previous"].values()}
+    for root in steward_marker_roots()[0]:
+        for harness, path, other in _iter_marker_files(root):
+            owner = (harness, str((other or {}).get("session_id")))
+            if other and owner != me and (owner in named or data.get("repository")
+                                          and other.get("repository") == data["repository"]):
+                for sid in _drop_steward_targets(path, other, set(chosen), ts):
+                    owners.setdefault(sid, []).append(owner)
+    result["taken_over"] = []
+    for sid, target in chosen.items():
+        held, prev = owners.get(sid, []), selection["previous"].get(sid)
+        if held and not (prev and (prev["harness"], prev["session_id"]) in held):
+            prev = {"harness": held[0][0], "session_id": held[0][1], "tag": tags.get(held[0])}
+        if prev:
+            result["taken_over"].append({**{k: target[k] for k in ("harness", "session_id", "tag")},
+                                         "previous": prev})
+    result["removed"] = [t for t in result["removed"] if t["session_id"] in dropping]
+    result["targets"] += [{"harness": e.get("harness"), "session_id": e["session_id"],
+                           "tag": tags.get((e.get("harness"), e["session_id"]))} for e in later
+                          if f"{e.get('harness')}:{e['session_id']}" not in selection["excluded"]]
     data["removed_targets"] = dict(sorted(removed.items(), key=lambda item: str(item[1]))[-64:])
-    data["selection"] = {"id": selection["id"], "ts": ts, "result": selection["result"]}
+    data["selection"] = {"id": selection["id"], "ts": ts, "result": result}
 
 
 def steward_target_removed(marker, target, ts=None):
@@ -6027,26 +6055,26 @@ def _steward_marker_files(harness, session_id):
     return paths
 
 
-def _drop_steward_targets(harness, session_id, sids, ts):
-    """Take ``sids`` out of another holder's markers (a takeover); called under the grant lock."""
-    for path in _steward_marker_files(harness, session_id):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            targets = data["targets"]
-            gone = [key for key, entry in targets.items()
-                    if isinstance(entry, dict) and entry.get("session_id") in sids]
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            continue
-        if gone:
-            removed = data.get("removed_targets") if isinstance(data.get("removed_targets"), dict) else {}
-            for key in gone:
-                targets.pop(key)
-                removed[key] = ts
-            data["removed_targets"] = removed
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            # destructive-ok: reason=atomic publish of the rewritten steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
-            os.replace(tmp, path)
+def _drop_steward_targets(path, data, sids, ts):
+    """Take ``sids`` out of another holder's marker (a takeover, under the grant lock); a
+    holder left without evidence stays a steward with no targets. Returns the sids taken."""
+    targets = data.get("targets") if isinstance(data.get("targets"), dict) else {}
+    gone = [key for key, entry in targets.items() if isinstance(entry, dict) and entry.get("session_id") in sids]
+    if not gone:
+        return []
+    held = is_steward_marker(data)
+    removed = data.get("removed_targets") if isinstance(data.get("removed_targets"), dict) else {}
+    taken = [targets.pop(key)["session_id"] for key in gone]
+    removed.update(dict.fromkeys(gone, ts))
+    data["removed_targets"] = removed
+    if held and not is_steward_marker(data):
+        targets["-"] = {"harness": "unknown", "session_id": None, "name": "-", "kind": "explicit",
+                        "ts": ts, "source": "explicit"}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    # destructive-ok: reason=atomic publish of the rewritten steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+    os.replace(tmp, path)
+    return taken
 
 
 def steward_candidates(harness, session_id):
@@ -6077,18 +6105,22 @@ def save_steward_selection(harness, session_id, targets, *, steward_seat=_SEAT_U
         wanted += [key] if key not in wanted else []
     if not session_id or len(wanted) >= _STEWARD_TARGETS_MAX:
         return dict(empty, reason="invalid-request")
+    try:  # read before the view: the save removes only what it saw
+        marker = json.loads(steward_marker_path(harness, session_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        marker = None
+    marker = marker if isinstance(marker, dict) else {}
     view = steward_candidates(harness, session_id)
     if not view.get("ok"):
         return dict(empty, status="unavailable", reason=view.get("reason"))
     save_id = hashlib.sha256(json.dumps([harness, session_id, sorted(wanted)]).encode()).hexdigest()[:16]
     current = {(t["harness"], t["session_id"]): t for t in view["current"]}
     try:
-        marker = json.loads(steward_marker_path(harness, session_id).read_text(encoding="utf-8"))
         stored = marker["selection"]
         if (stored["id"] == save_id and _has_explicit_self_entry(marker) and set(current)
                 == {(t["harness"], t["session_id"]) for t in stored["result"]["targets"]}):
             return stored["result"]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (KeyError, TypeError):
         pass
     by_key = {(c["harness"], c["session_id"]): c for c in view["candidates"]}
     chosen = [by_key[key] for key in wanted if key in by_key]
@@ -6101,23 +6133,23 @@ def save_steward_selection(harness, session_id, targets, *, steward_seat=_SEAT_U
                   targets=[show(c) for c in chosen],
                   added=[show(c) for c in chosen if (c["harness"], c["session_id"]) not in current],
                   removed=[show(t) for key, t in current.items() if key not in picked],
-                  taken_over=[dict(show(c), previous=c["steward"]) for c in chosen if c["steward"]
-                              and (c["steward"]["harness"], c["steward"]["session_id"]) != (harness, session_id)],
                   skipped=[{"harness": h, "session_id": s, "reason": view["excluded"].get(f"{h}:{s}", "unknown-session")}
                            for h, s in wanted if (h, s) not in by_key])
+    tags = {(c["harness"], c["session_id"]): c.get("tag") for c in [
+        *view["candidates"], *view["current"], *(c["steward"] for c in view["candidates"] if c["steward"])]}
     role = grant_steward(harness, session_id, {"harness": "unknown", "name": "-"}, "explicit", ts,
                          source="explicit", steward_seat=steward_seat, selection={
-                             "id": save_id, "result": result,
+                             "id": save_id, "result": result, "harness": harness, "session_id": session_id,
+                             "seen": marker.get("targets") if isinstance(marker.get("targets"), dict) else {},
+                             "tags": tags, "excluded": view["excluded"],
+                             "previous": {c["session_id"]: c["steward"] for c in chosen if c["steward"] and
+                                          (c["steward"]["harness"], c["steward"]["session_id"]) != (harness, session_id)},
                              "targets": [{**show(c), "name": c.get("name")} for c in chosen]})
     if not role["written"]:
         names = [h.get("name") or f"{h.get('harness')}:{str(h.get('session_id'))[:8]}"
                  for h in role.get("holders") or () if h.get("counted")]
         return dict(empty, status=role["status"], reason="steward-limit" if role["status"] == "limited"
                     else role.get("reason"), limit=role.get("limit"), holders=names)
-    with _steward_grant_lock():
-        for item in result["taken_over"]:
-            _drop_steward_targets(item["previous"]["harness"], item["previous"]["session_id"],
-                                  {item["session_id"]}, ts)
     return result
 
 
@@ -6450,6 +6482,8 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
 def release_steward(harness, session_id):
     """Release the role and this session's marker under every root (an old root's too);
     ``removed`` names the targets it held. Supervision it receives stays."""
+    if harness not in _DISPLAY_HARNESSES:
+        return {"ok": False, "status": "refused", "reason": "unknown-harness", "removed": []}
     try:
         fleet = _fleet_steward()
         before = [{"harness": t.get("harness"), "session_id": t["session_id"]} for t in fleet.role_targets(

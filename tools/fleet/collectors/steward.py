@@ -421,8 +421,10 @@ def _role_winners(markers, rows, evidence, relations=()):
         if parent == child or ((target.get("source") or target.get("kind")) == "watch"
                                and (child, parent) in starts):
             continue
-        # Evidence older than the holder's save that removed this target (a handover's copy).
-        if removed_by_save is not None and removed_by_save(markers.get(parent), target) is True:
+        # Evidence older than the holder's save that removed this target, also a handover's
+        # copy naming an older alias of it.
+        if removed_by_save is not None and any(removed_by_save(markers.get(parent), item) is True
+                                               for item in (target, dict(target, session_id=child[1]))):
             continue
         raw_ts = str(target.get("ts") or "")
         instant = _parse_ts(raw_ts)
@@ -565,8 +567,9 @@ def steward_candidates(harness, session_id, *, sessions=None, markers=None, rela
             continue
         seen.add(key)
         reason = ("self" if key == (harness, session_id) else "other-repository"
-                  if not repository or _repository_key(row.cwd) != repository else "ended"
-                  if session_liveness(*key, agents=agents, observation=observation) != "live" else None)
+                  if not repository or _repository_key(row.cwd) != repository else
+                  {"live": None, "ended": "ended"}.get(
+                      session_liveness(*key, agents=agents, observation=observation), "liveness-unknown"))
         if reason:
             excluded[f"{key[0]}:{key[1]}"] = reason
             continue

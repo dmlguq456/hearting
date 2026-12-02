@@ -561,6 +561,18 @@ class StewardCheckIdleTest(CheckBase):
     def due(self, index):
         return T0 + (index + 1) * INTERVAL + index * 200
 
+    def test_a_steward_saved_with_no_targets_gets_no_release_reminder(self):
+        # An empty saved selection is the user's choice; only an unsaved empty role is told to release.
+        self.seen = {"targets": [], "pending_messages": 0}
+        marker = self.tmp / "peer-steward" / HARNESS / f"{SID}.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"session_id": SID, "targets": {},
+                                      "selection": {"id": "s", "ts": "t", "result": {}}}), encoding="utf-8")
+        self.register()
+        duty = self.step(T0 + INTERVAL)
+        self.assertEqual(self.notify.call_count, 0)
+        self.assertEqual(duty["observation"]["reason"], "saved-no-targets")
+
     def test_no_target_sends_one_short_release_reminder_then_no_turn(self):
         self.seen = {"targets": [], "pending_messages": 0}
         self.register()

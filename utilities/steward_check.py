@@ -1218,6 +1218,10 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
     new_lab = any(count > retained.get(rid, 0) for rid, count in current.items())
     quiet = _quiet(seen)
     signature = _quiet_signature(seen) if quiet and _none_live(seen) else _signature(action, seen)
+    if action == "release-if-idle" and _saved_selection(store, harness, session_id):
+        # A steward saved with no targets is a choice (`save_steward_selection`), not idleness.
+        store.update(duty["id"], observation={**observation, "anchor": now, "reason": "saved-no-targets"})
+        return
     if action == "release-if-idle":
         text = TEXT_RELEASE_IF_IDLE
     elif action == "tidy-and-release":
@@ -1259,10 +1263,21 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
 
 # ---------------------------------------------------------------- reconcile
 
-def _marker_exists(store, harness: str, session_id: str) -> bool:
+def _marker_path(store, harness: str, session_id: str) -> Path:
     safe = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in str(session_id or ""))
-    path = Path(store.state_root) / "peer-steward" / str(harness or "unknown") / f"{safe or 'unknown'}.json"
-    return path.exists()
+    return Path(store.state_root) / "peer-steward" / str(harness or "unknown") / f"{safe or 'unknown'}.json"
+
+
+def _marker_exists(store, harness: str, session_id: str) -> bool:
+    return _marker_path(store, harness, session_id).exists()
+
+
+def _saved_selection(store, harness: str, session_id: str) -> bool:
+    try:
+        marker = json.loads(_marker_path(store, harness, session_id).read_text(encoding="utf-8"))
+        return isinstance(marker.get("selection"), dict)
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def reconcile_self(store=None, *, identity=None) -> None:
