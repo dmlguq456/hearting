@@ -336,6 +336,7 @@ class KeysTest(unittest.TestCase):
                     lists = session_status.panel_lists(root, {"path": "", "has_doc": False}, {})
                     backlog = lists["backlog"]
                     counts = dict(backlog["counts"])
+                    self.assertEqual(counts.pop("items"), backlog["total"])       # (12-02: every job, for the records tab's head)
                     if text == PLAIN:
                         self.assertEqual(counts.pop("topics"), 0)
                         self.assertEqual(backlog["topic_rows"], [])

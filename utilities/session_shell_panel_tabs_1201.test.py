@@ -1,14 +1,16 @@
-"""12-01: the side panel's middle is one of three tabs, `작업 │ 요청 N │ 기록`.
+"""12-01: the side panel's middle is one of three tabs, `작업 N │ 요청 N │ 기록`.
 
-* the tab row stands under NOW: the shown tab bright and bold, the others dim; `N` counts the received requests still open or partial;
+* the tab row stands under NOW: the shown tab bright and bold, the others dim; `요청`'s `N` counts the received requests still open or partial
+  (12-02: `작업`'s the route box head's, `session_shell_records_room_1202.test.py`);
 * the frame stands alike in every tab: every row from the head to QUESTIONS' end (to the empty row under the tab row without a question),
   and the rule over RESOURCES or USAGE, RESOURCES, USAGE and the last row on the same rows (widths 36, 50, 69; heights 14 to 60; NOW and
   TITLE on several rows, a tidy notice, no question or three, a backend that sends no usage), and a 30-row window leaves the middle eight
   rows at least, the question and the failure row shown;
 * 12-02 (the person: "낮은 창에서 3줄을 내줌"): where it lets the work tab's middle stand larger, the frame's three rows without a word (the
   empty row under the tab row, the rule under REPO, the GIT row's held place) give way to the middle in every tab: four routes alone stand
-  on several rows at 23 to 25 rows, with 17 requests and a question at 29 to 31; elsewhere every tab is the tabs' before (v4.89.9) byte
-  for byte, the frame's rows with words stay as they were and no tab's middle shows less;
+  on several rows at 23 to 25 rows, with 17 requests and a question at 29 to 31; elsewhere every tab is the tabs' before (v4.89.9; with the
+  records and requests tabs' room, the tabs right before it on that line) byte for byte, the frame's rows with words stay as they were and
+  no tab's middle shows less;
 * the work tab folds the request zone to three rows at most (its rule with `+N`, one request); the requests tab shows every request in one
   `N REQUESTS` box that scrolls to the last; the records tab shows STATUS, BACKLOG and MEM under QUESTIONS; the head lists neither part;
 * a press on a tab's name or on `+N` carries `tab:<name>`, and the host holds the tab and changes it on that press alone;
@@ -50,7 +52,7 @@ const requests=(n,states)=>Array.from({length:n},(_,i)=>({id:'rq-'+String(i).pad
 const doc=word=>({word,has_doc:true,total:3,counts:{topics:3},items:['one','two','three'].map((text,i)=>({key:'i:'+i,mark:'·',text,kind:'task',state:'discuss',date:'2026-11-30'}))});
 const model=c=>({styles,colors:256,tag:'[e9]',repo_side:[P('hearting')],repo:[P('hearting')],selected:[P('GPT high')],context_side:[P('52%')],
   session_title:c.title??'Panel tabs',now:c.now??'Gathering the data and comparing the screens',tidy_notice:c.tidy,route_count:2,route_total:2,routes,requests:requests(c.n??17,c.states),
-  messages:['ready','waiting for review','started'].map(text=>({way:'←',who:'[b2]',harness:'codex',when:'09:01',kind:'notice',text,body:text})),
+  messages:(c.long_messages?['Review is ready: the records tab keeps its frame and the second rows fold first','Please check the tab row count and the press areas before the merge','Short of rows the second rows of the oldest messages give way first','The requests tab shows up to five messages and a long one on two rows','ok']:['ready','waiting for review','started']).map(text=>({way:'←',who:'[b2]',harness:'codex',when:'09:01',kind:'notice',text,body:text})),
   status_doc:doc('STATUS'),backlog_doc:doc('BACKLOG'),
   memory_items:['first rule','second rule','third rule','fourth rule'].map((text,i)=>({text,kind:'decision',scope:'project',tier:'durable',age:i+'h'})),
   warning:'FAILED · check the review',resources:[{host:[P('atlas')],brief:[[P('CPU 34%')],[P('MEM 61%')]]}],
@@ -93,8 +95,11 @@ def heads(rows):
     return {row.strip("│ ╭─0123456789").split(" ")[0] for row in rows}
 
 
+TAB_ROW = " │ 기록"   # (12-02: `작업` may carry its count, `작업 2 │`)
+
+
 def tab_row(view):
-    at = find(view["rows"], "작업 │")
+    at = find(view["rows"], TAB_ROW)
     return at, view["parts"][at]
 
 
@@ -105,9 +110,9 @@ class TabRow(unittest.TestCase):
             at, parts = tab_row(view)
             self.assertGreater(at, find(view["rows"], "NOW"), tab)
             self.assertLess(at, find(view["rows"], "QUESTIONS"), tab)
-            self.assertEqual(view["rows"][at].strip("│ "), "작업 │ 요청 2 │ 기록")
+            self.assertEqual(view["rows"][at].strip("│ "), "작업 2 │ 요청 2 │ 기록")
             shown = [p for p in parts if p["text"].strip() and p["text"].strip() != "│"]
-            self.assertEqual([p["text"] for p in shown], ["작업", "요청 2", "기록"])
+            self.assertEqual([p["text"] for p in shown], ["작업 2", "요청 2", "기록"])
             for name, part in zip(TABS, shown):
                 if name == tab:
                     self.assertTrue(part.get("bold"), tab)
@@ -126,7 +131,7 @@ class TabRow(unittest.TestCase):
 
     def test_new_window_shows_work(self):
         view, = render({})
-        self.assertTrue(next(p for p in tab_row(view)[1] if p["text"] == "작업").get("bold"))
+        self.assertTrue(next(p for p in tab_row(view)[1] if p["text"].startswith("작업")).get("bold"))
         self.assertIn("ROUTE", "".join(view["rows"]))
 
 
@@ -135,8 +140,9 @@ class Frame(unittest.TestCase):
     LONG = {"title": "Panel tabs and the frame rows that must stand still in every tab",
             "now": "Gathering the data and comparing the screens across every width and height the person uses, then writing it down"}
     TIDY = "Tidy: three worktrees are merged and can go"
+    # (12-02: and messages on two rows in the requests tab, `session_shell_requests_room_1202.test.py`)
     INPUTS = ({}, LONG, {"tidy": TIDY, **LONG}, {"questions": 0, "tidy": TIDY}, {"questions": 0, **LONG}, {"questions": 3, **LONG},
-              {"usage": False})
+              {"usage": False}, {"long_messages": True, **LONG})
 
     @staticmethod
     def frame(rows, end=None):
@@ -147,7 +153,7 @@ class Frame(unittest.TestCase):
         q = find(rows, "QUESTIONS")
         end = end if end is not None else next((i for i in range(q, len(rows)) if "╰" in rows[i]), q) if q >= 0 and "╭" in rows[q] else q
         if end < 0:
-            end = find(rows, "작업 │")
+            end = find(rows, TAB_ROW)
             end += 1 if EMPTY.fullmatch(rows[end + 1]) else 0
         foot = next(i for i in range(end + 1, len(rows))
                     if rows[i].strip("│ ").startswith(("RESOURCES", "USAGE", "atlas")) or "⚙" in rows[i])
@@ -160,7 +166,7 @@ class Frame(unittest.TestCase):
         views = render(*cases)
         for i in range(0, len(cases), 3):
             frames = [self.frame(view["rows"]) for view in views[i:i + 3]]
-            self.assertGreaterEqual(find(views[i]["rows"], "작업 │"), 0, cases[i])
+            self.assertGreaterEqual(find(views[i]["rows"], TAB_ROW), 0, cases[i])
             if cases[i].get("questions", 1):
                 self.assertGreaterEqual(find(views[i]["rows"], "QUESTIONS"), 0, cases[i])
             for tab, other in zip(TABS[1:], frames[1:]):
@@ -218,7 +224,7 @@ class Tabs(unittest.TestCase):
 
     def test_head_lists_neither_part_in_any_tab(self):
         for view in render(*({"tab": tab} for tab in TABS)):
-            head = view["rows"][:find(view["rows"], "작업 │")]
+            head = view["rows"][:find(view["rows"], TAB_ROW)]
             self.assertFalse(any("STATUS" in row or "BACKLOG" in row for row in head))
 
 
@@ -288,12 +294,15 @@ class Untouched(unittest.TestCase):
             self.assertEqual({v["json"] for v in views[i:i + 4]}, {views[i]["json"]}, cases[i])
         bottom = views[0]
         self.assertTrue({"popup:STATUS", "popup:BACKLOG"} <= {h["action"] for h in bottom["hits"] if h["row"] == 1})
-        self.assertNotIn("작업 │", "".join(bottom["rows"]))
+        self.assertNotIn(TAB_ROW, "".join(bottom["rows"]))
 
 
 # 12-02: the pictures the person chose from (`route_box_quiet_1130`'s four routes, the backend's own presentation): A the routes alone, B with
 # 17 requests (2 to answer) and a question.
-BEFORE = "8732bd4ca"   # v4.89.9: the tabs before the frame gave its three rows without a word to the middle
+TABS_BEFORE = "8732bd4ca"   # v4.89.9: the tabs before the frame gave its three rows without a word to the middle
+# (12-02, the merge with the records and requests tabs' room and the work tab's count: those changed the tabs themselves, so the three rows
+# are measured against the tabs right before them on that line; the forms without tabs stay v4.89.9's.)
+BEFORE = "31c970b07"
 _QUIET = []
 
 
@@ -331,10 +340,11 @@ class LowWindow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.models = {**pictures(36), **pictures(50)}
-        source = subprocess.check_output(["git", "show", BEFORE + ":utilities/session-shell/panel-view.cjs"], cwd=ROOT, text=True, timeout=10)
         cls.scratch = tempfile.TemporaryDirectory()
-        cls.before = Path(cls.scratch.name) / "panel-view-before.cjs"
-        cls.before.write_text(source, encoding="utf-8")
+        for name, commit in (("before", BEFORE), ("tabs_before", TABS_BEFORE)):
+            source = subprocess.check_output(["git", "show", commit + ":utilities/session-shell/panel-view.cjs"], cwd=ROOT, text=True, timeout=10)
+            setattr(cls, name, Path(cls.scratch.name) / ("panel-view-%s.cjs" % name))
+            getattr(cls, name).write_text(source, encoding="utf-8")
 
     @classmethod
     def tearDownClass(cls):
@@ -363,7 +373,7 @@ class LowWindow(unittest.TestCase):
             frames = [Frame.frame(view["rows"], end) for view in views[i:i + 3]]
             for tab, other in zip(TABS[1:], frames[1:]):
                 self.assertEqual(frames[0], other, {**cases[i], "tab": tab})
-            at = find(rows, "작업 │")
+            at = find(rows, TAB_ROW)
             if not EMPTY.fullmatch(rows[at + 1]) and not any(RULE.fullmatch(row) for row in rows[:at]):
                 gave.add((cases[i]["model"], cases[i]["height"]))
         self.assertTrue({("A36", 23), ("A36", 24), ("A36", 25), ("B36", 29), ("B36", 30), ("B36", 31)} <= gave, sorted(gave))
@@ -403,7 +413,7 @@ class LowWindow(unittest.TestCase):
         cases = [{**given, **form, "width": width, "digest": True, **({"tab": tab} if tab else {})}
                  for given in ({}, Frame.LONG, {"model": "B36", "questions": 1}) for form in forms for width in (36, 69, 100)
                  for tab in (None, *TABS, "elsewhere")]
-        old, new = self.draw(*cases, renderer=self.before), self.draw(*cases)
+        old, new = self.draw(*cases, renderer=self.tabs_before), self.draw(*cases)
         for case, was, now in zip(cases, old, new):
             self.assertEqual(now["digest"], was["digest"], {key: value for key, value in case.items() if key not in ("title", "now")})
 

@@ -93,24 +93,28 @@ class PanelPolish1116Test(unittest.TestCase):
         return result.stdout
 
     # 1 ---------------------------------------------------------------------------------------------------------
-    def test_messages_take_two_rows_each_three_at_most(self):
+    def test_messages_take_a_row_or_two_each_five_at_most(self):
         # 11-26 (panel B): the side panel's message is one row (arrow, number, body, time at the right); the two-row form (head, then the first line two cells in) is the bottom layout's.
+        # 12-02 (the person: "요청에서 메시지도 마찬가지 맥락으로"): five in the requests tab, a long body going on to a second row two cells further in.
         out = self.node(r"""
 const v=draw({tab:'requests'}),m=section(v);
 assert(m,lines(v).join('\n'));
-assert.match(m.head,/^MESSAGES \+4 +›$/,m.head);
-// Three messages (11-20: three at most, the person: "MESSAGE도 최대 3개 정도로 다시 줄이고"), one row each, the newest last; no harness, kind or delivery word on the row.
-assert.equal(m.rows.length,3,m.rows.join('\n'));
-assert.deepEqual(m.rows.map(x=>x.replace(/ +/g,' ').trim()),['← [12] 시험 통과, CI 기다리는 중 09:52','← [e7] 세 안 중 권장안이 가장 낫습니다 10:03','→ [12] 고맙습니다 10:05'],m.rows.join('\n'));
+assert.match(m.head,/^MESSAGES \+2 +›$/,m.head);
+// Five messages (three from 11-20, the person: "MESSAGE도 최대 3개 정도로 다시 줄이고"; five since 12-02), the newest last; no harness, kind or delivery word on a row.
+// A long body breaks at a blank past the first row's first third and goes on two cells further in, `…` where it goes on; the time stays on the first row.
+assert.equal(m.rows.length,7,m.rows.join('\n'));
+assert.deepEqual(m.rows.map(x=>x.replace(/ +/g,' ').trim()),['← [73] 그림 두 장 보냈습니다. 하나는 09:31','50칸, 하나는 40칸, 둘 다 합성 값으로 그렸…','→ [e7] 접기 단추 자리 세 안 비교 09:40','부탁합니다',
+  '← [12] 시험 통과, CI 기다리는 중 09:52','← [e7] 세 안 중 권장안이 가장 낫습니다 10:03','→ [12] 고맙습니다 10:05'],m.rows.join('\n'));
 assert(m.rows.every(x=>!/opencode|codex|report|reply|not delivered/.test(x)&&cells(x)===46),m.rows.join('\n'));
+assert(/^ {3}\S/.test(m.rows[1])&&/^ {3}\S/.test(m.rows[3]),m.rows.join('\n'));
 // The looks: the arrow in its direction's color, the number and the body in the body color, the time at the right dim.
 const row=v.rows.find(r=>str(r).includes('← [12] 시험 통과'));
 const look=s=>row.find(p=>p.text.includes(s));
 assert.equal(look('←').foreground,150);assert.equal(look('[12]').foreground,253);assert.equal(look('시험').foreground,253);
 assert.equal(row.findLast(p=>p.text.includes('09:52')).dim,true);assert(/09:52 *$/.test(str(row).slice(2,-2)),str(row));
 // A press on any of its rows opens the popup.
-const top=v.rows.findIndex(r=>str(r).includes('MESSAGES +4'));
-for(let y=top;y<=top+3;y++)assert(v.hits.some(h=>h.row===y&&h.action==='popup:MESSAGES'),'row '+y);
+const top=v.rows.findIndex(r=>str(r).includes('MESSAGES +2'));
+for(let y=top;y<=top+7;y++)assert(v.hits.some(h=>h.row===y&&h.action==='popup:MESSAGES'),'row '+y);
 // The bottom layout keeps the two-row form: the head (harness, time, kind, a sent one's state), then the first line two cells in; its looks as before.
 const w=draw({side:false,width:100,height:24}),b=bsection(w);
 assert(b&&/^messages \+4 /.test(b.head),lines(w).join('\n'));
@@ -125,29 +129,32 @@ const bbody=w.rows.find(r=>str(r).includes('시험 통과'));assert.equal(bbody.
 const late=w.rows.find(r=>str(r).includes('not delivered'));assert.equal(late.find(p=>p.text==='not delivered').foreground,186);
 console.log(JSON.stringify({rows:m.rows.length,bottom:rows.length}));
 """)
-        self.assertIn('"rows":3,"bottom":6', out)
+        self.assertIn('"rows":7,"bottom":6', out)
 
     def test_short_of_rows_a_message_folds_to_one_row_before_fewer_show(self):
         # 11-26 (panel B): beside the native area a message is always one row, so there is no fold: every height from the person's 46 rows down keeps all
         # three until the rule over the last row has gone, then fewer show down to the newest one; the newest stay. The fold (two rows to one, then fewer)
         # is the bottom layout's: 100 columns, every height from 24 down. (12-02: with tabs no rule stands over the last row at any height: test 6.)
+        # (12-02: five in the requests tab, a long one on two rows: short of rows the second rows go first, then fewer show.)
         out = self.node(r"""
 const seen=[];
 for(let h=46;h>=12;h--){
   const v=draw({height:h,tab:'requests'}),m=section(v),ls=lines(v),rule=/^│ ─+ │$/.test(ls[ls.length-3]);
   if(!m){seen.push({h,count:0,rule});continue;}
-  assert(m.rows.every(x=>!/^  \S/.test(x)&&/^ [←→] \[/.test(x)),'one-row form '+h+'\n'+m.rows.join('\n'));
-  seen.push({h,count:m.rows.length,rule,newest:m.rows.at(-1)});
+  assert(m.rows.every(x=>/^ [←→] \[/.test(x)||/^ {3}\S/.test(x)),'a row or two '+h+'\n'+m.rows.join('\n'));
+  const heads=m.rows.filter(x=>/^ [←→] \[/.test(x));
+  seen.push({h,count:heads.length,seconds:m.rows.length-heads.length,rule,newest:heads.at(-1)});
 }
 let sawFewer=false,ruleGone=false;
 for(const s of seen){
   if(!s.rule)ruleGone=true;
   if(s.count<3)assert(ruleGone,JSON.stringify(s));
+  if(s.seconds)assert.equal(s.count,5,JSON.stringify(s));
   if(s.count&&s.count<3)sawFewer=true;
   if(s.count)assert.match(s.newest,/\[12\]/,JSON.stringify(s));
 }
 assert(sawFewer,JSON.stringify(seen));
-assert.deepEqual([seen[0].count,seen[0].rule],[3,false]);assert(seen.every(s=>!s.rule),JSON.stringify(seen));
+assert.deepEqual([seen[0].count,seen[0].seconds,seen[0].rule],[5,2,false]);assert(seen.every(s=>!s.rule),JSON.stringify(seen));
 // The section stands at one row (the newest message) where rows are the shortest of these heights.
 assert.equal(seen.at(-1).count,1,JSON.stringify(seen.at(-1)));
 // The bottom layout: two rows each while they fit, then every message in the one-row form while all three stay, then fewer, down to the newest.

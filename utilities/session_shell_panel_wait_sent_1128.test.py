@@ -94,10 +94,12 @@ for(const side of [true,false])for(const width of side?[36,44,50,60,69]:[100,140
  const args={width,height,side,tab,model,state:'idle',harness:'claude',configuration:{},frame:0,brief:()=>null,sent:()=>[]};
  const a=now.render(args),b=was.render(args),where=width+'x'+height+' '+(tab||'bottom');
  if(!side){assert.deepEqual(a.rows,b.rows,where);assert.deepEqual(a.hits,b.hits,where);continue;}
- const main=lines(b),gone=new Set(away.flatMap(f=>f(main)));
+ // (12-02: the records tab's MEM has its own form, five records on up to two rows each: `session_shell_records_room_1202.test.py`.)
+ const own=tab==='records'?[section('MEM')]:[],mine=lines(a),changed=new Set(own.flatMap(f=>f(mine)));
+ const main=lines(b),gone=new Set([...away,...own].flatMap(f=>f(main)));
  const want=main.filter((l,i)=>!gone.has(l)&&!empty(l)&&!(/^│ ─+ │$/.test(l.text)&&/⚙/.test(main[i+1].text)));
- const got=lines(a).filter(l=>!empty(l)&&!/^│  작업 │ 요청 │ 기록/.test(l.text));
- assert.equal(lines(a).filter(l=>/^│  작업 │ 요청 │ 기록/.test(l.text)).length,1,where);
+ const got=mine.filter(l=>!changed.has(l)&&!empty(l)&&!/^│  작업( \d+)? │ 요청 │ 기록/.test(l.text));
+ assert.equal(lines(a).filter(l=>/^│  작업( \d+)? │ 요청 │ 기록/.test(l.text)).length,1,where);
  if(height>=18)assert.deepEqual(got,want,where);
  else{const head=got.findIndex(l=>/NOW/.test(l.text))+1;assert(head>0,where);
   assert.deepEqual(got.slice(0,head),want.slice(0,head),where+' the head');assert.deepEqual(got.slice(-2),want.slice(-2),where+' the last row');
@@ -115,7 +117,7 @@ for(const width of [36,44,50,60,69]){
  const a=now.render({...args(fresh),tab:'work'}),r=now.render({...args(fresh),tab:'requests'}),b=was.render(args(before));
  const split=v=>{const rows=v.rows.map(str),top=rows.findIndex(s=>/╭─ 1 QUESTIONS/.test(s)),end=rows.findIndex((s,i)=>i>top&&/^│ ╰/.test(s));
   assert(top>0&&end>top,rows.join('\n'));
-  const tabRow=rows.findIndex(s=>/^│  작업 │ 요청/.test(s)),keep=(x,i)=>i!==tabRow;
+  const tabRow=rows.findIndex(s=>/^│  작업( \d+)? │ 요청/.test(s)),keep=(x,i)=>i!==tabRow;
   return {top,end,above:v.rows.slice(0,top+1).filter(keep),bottom:v.rows[end],below:v.rows.slice(end+1).filter(r=>!/^│ +│$/.test(str(r))),rows};};
  const x=split(a),y=split(b),z=split(r);
  // a block of the old panel's sections: from its head to the row before the next head, the last rule or (12-02: with tabs no rule stands there) the last row

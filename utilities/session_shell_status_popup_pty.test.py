@@ -122,7 +122,7 @@ const flush=()=>new Promise(r=>term.write('',r));
 const cellsOf=y=>{const line=term.buffer.active.getLine(y),out=[];for(let x=0;x<cols;x++){const c=line?.getCell(x);out.push(!c?' ':c.getWidth()===0?'':c.getChars()||' ');}return out;};
 const screen=async()=>{await flush();return Array.from({length:rows},(_,y)=>cellsOf(y).join('').trimEnd());};
 const at=async needle=>{await flush();for(let y=0;y<rows;y++){const c=cellsOf(y),where=[];let text='';
-  c.forEach((ch,x)=>{for(const _ of ch)where.push(x);text+=ch;});const i=text.indexOf(needle);if(i>=0)return {x:where[i],y};}return null;};
+  c.forEach((ch,x)=>{for(const _ of ch)where.push(x);text+=ch;});const m=needle instanceof RegExp?needle.exec(text):null,i=needle instanceof RegExp?(m?m.index:-1):text.indexOf(needle);if(i>=0)return {x:where[i],y};}return null;};
 const until=async(test,what,ms=15000)=>{const began=Date.now();while(Date.now()-began<ms){const s=await screen();if(test(s))return s;await sleep(40);}
   throw Error('never '+what+'\n'+(await screen()).join('\n'));};
 const has=word=>s=>s.some(line=>line.includes(word));
@@ -146,7 +146,7 @@ const toSection=async(name,ms=500)=>{await flush();const s=await screen(),b=box(
   const i=text.join('').indexOf(name);if(i<0)throw Error('no '+name+' on the bottom line: '+b.foot);await press(where[i],b.bottom,ms);};
 (async()=>{try{
   // 12-01: the STATUS head stands in the records tab (right under QUESTIONS): press the tab's name on the tab row first.
-  await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/작업 │ 요청.*│ 기록/.test(l)),'the panel with its tab row');
+  await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/작업( \d+)? │ 요청.*│ 기록/.test(l)),'the panel with its tab row');
   {const t=await at('│ 기록');await press(t.x+2,t.y,300);}
   let s=await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/STATUS( \+\d+)? +›/.test(l))&&has('QUESTIONS')(s),'the panel with its status button');
   await sleep(600);s=await screen();frames.panel=s;
@@ -163,7 +163,7 @@ const toSection=async(name,ms=500)=>{await flush();const s=await screen(),b=box(
   for(let i=0;i<100;i++){child.write('a');await sleep(15);}
   await sleep(400);
   // 12-01: the route's title stands in the work tab; the status head, in the records tab.
-  {const t=await at('작업 │');await press(t.x+1,t.y,200);}
+  {const t=await at(/작업( \d+)? │/);await press(t.x+1,t.y,200);}
   for(const title of ['표 하나','표 둘']){const cache=JSON.parse(fs.readFileSync(cfg.cache,'utf8'));cache.observed_at=Date.now()/1000;
     cache.route_panels[cfg.key][0].title=title;write(cfg.cache,JSON.stringify(cache));await until(has(title),'the route renamed '+title);}
   {const t=await at('│ 기록');await press(t.x+2,t.y,300);}

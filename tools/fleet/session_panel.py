@@ -823,7 +823,8 @@ def memory_group(kind, topics=None):
 MEMORY_TIERS = ("durable", "working")
 MEMORY_SCOPES = ("project", "global")
 # 11-16 (panel polish 1116): the MEM section's records (the panel's `MEM_MAX`); 11-18 (the person: "MEM는 최대 최근 3개만 띄워도 되겠다"): the newest three.
-MEMORY_ITEMS = 3
+# 12-02 (the records tab; the person: "기록에 MEM, Backlog 같은거는 좀 5줄 정도"): five.
+MEMORY_ITEMS = 5
 
 
 def session_memory_items(values, now=None):

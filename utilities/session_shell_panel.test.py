@@ -186,7 +186,7 @@ for(const [harness,states] of Object.entries(models))for(const width of [35,40,8
   if(asking){assert.equal(text,none,id+' '+s);continue;}
   const first=rows.findIndex(l=>l.includes('⚠ [정리]'));
   // The notice ends at the next group: a blank row, a section rule, a box's top line (the QUESTIONS box, 11-16), the tab row (12-01) or the answer wait.
-  const end=rows.findIndex((l,i)=>i>first&&(/^│ +│$/.test(l)||l.includes('── ')||/^│ ╭─/.test(l)||l.includes('작업 │')||/◑(답| to answer)/.test(l)));
+  const end=rows.findIndex((l,i)=>i>first&&(/^│ +│$/.test(l)||l.includes('── ')||/^│ ╭─/.test(l)||/작업( \d+)? │/.test(l)||/◑(답| to answer)/.test(l)));
   assert(first>=0&&end>first&&text.includes('이어서해'),id+' '+s+'\n'+text);
   const lines=rows.slice(first,end);
   // Bottom: one row; side: at most three. A cut line says so with an ellipsis.
@@ -283,12 +283,12 @@ r=paint({...six,route_total:9},40,40);assert(r.plain.some(s=>/ ↓ 3 more ─╯
 // While the box scrolls, a working route comes before waiting, stopped and finished ones.
 const mixed={...base,route_count:4,routes:[{...route('d','DONE_R'),kind:'done'},{...route('x','DEAD_R'),kind:'dead'},{...route('b','WAIT_R'),kind:'blocked'},route('w','WORK_R')]};
 for(let height=10;height<=16;height++){r=paint(mixed,40,height);if(r.routeArea?.max){const first=r.plain.find(s=>/_R/.test(s));assert(first.includes('WORK_R'),height+'\n'+r.plain.join('\n'));}}
-// A long message stays one row ending in `…`; the popup reads it whole (nothing opens in place).
+// A long message stays one row ending in `…` (12-02: beside the native area two rows, the second ending in `…`); the popup reads it whole (nothing opens in place).
 const long='START '+'word '.repeat(60)+'END_1517';
 const msg={...base,routes:[],route_count:0,messages:[{way:'←',who:'[e7]',text:long,at:1}]};
 for(const [width,height] of [[40,30],[80,24]]){
- r=paint(msg,width,height,{tab:'requests'});const rows=r.plain.filter(s=>s.includes('START'));
- assert.equal(rows.length,1,width+'\n'+r.plain.join('\n'));assert(rows[0].includes('…')&&!r.plain.join('').includes('END_1517'),rows[0]);
+ r=paint(msg,width,height,{tab:'requests'});const rows=r.plain.filter(s=>s.includes('START')),end=width<80?r.plain[r.plain.indexOf(rows[0])+1]:rows[0];
+ assert.equal(rows.length,1,width+'\n'+r.plain.join('\n'));assert(end.includes('…')&&!r.plain.join('').includes('END_1517'),end);
  assert(r.hits.some(h=>h.action==='popup:MESSAGES'));
 }
 // The repo's open work row stays readable.
@@ -488,7 +488,7 @@ assert(/^│  REPO   project \(topic 🚧 3\) +│$/.test(rows[1])&&!rows[1].inc
 // (11-27: no CTX row; the context reading ends the MODEL row at the right edge.)
 assert(/^│ ─+ │$/.test(rows[2])&&/^│  MODEL  fixture high +42% │$/.test(rows[3])&&!rows.slice(0,8).some(s=>/^│  CTX /.test(s))&&rows.filter(s=>/^│ ─+ │$/.test(s)).length===1,rows.join('\n'));   // (12-01: the thin rule over the last row belongs to MESSAGES, so the work tab has the SESSION rule alone.)
 // (12-01: the tab row stands under NOW, then one empty row, then the route box.)
-assert(rows[4].startsWith('│  TITLE  SESSION_TITLE')&&rows[5].startsWith('│  NOW    NOW_LINE')&&rows[6].includes('작업 │')&&/^│ +│$/.test(rows[7])&&rows[8].includes('╭─ 3 ROUTE'),rows.join('\n'));
+assert(rows[4].startsWith('│  TITLE  SESSION_TITLE')&&rows[5].startsWith('│  NOW    NOW_LINE')&&/작업( \d+)? │/.test(rows[6])&&/^│ +│$/.test(rows[7])&&rows[8].includes('╭─ 3 ROUTE'),rows.join('\n'));
 const r=rows.findIndex(s=>s.includes('╭─ 3 ROUTE ')),rb=rows.findIndex(s=>s.startsWith('│ ╰'));
 assert(r>0&&rb>r&&rows.slice(r,rb).filter(s=>s.includes('ROUTE_')).length===3&&!rows.some(s=>s.includes('MESSAGE')),rows.join('\n'));
 // Spec rules 24, 38 (11-18, route row 5; 11-30: the CTX ends the who row): beside the native area a route
@@ -1812,9 +1812,9 @@ const sessionRule=rows=>rows.some((s,i)=>/^│ ─+ │$/.test(s)&&/^│  MODEL 
 // 40×60: every route in its whole form (title, who with its context, NOW, stage; the one-shot route has no stage row, the third no NOW); 12-01: no message stands in the work tab.
 const c60=draw(nine,40,60);
 assert(place(c60)===6&&titles(c60)===9&&names(c60)===9&&ctx(c60)===6&&!c60.some(s=>s.startsWith('│ MESSAGES'))&&c60.filter(s=>/^│   \S/.test(s)).length===0,c60.join('\n'));
-// ... and the requests tab holds the three messages (11-20: three at most; 11-26, panel B: one row each) and no route.
+// ... and the requests tab holds the messages (11-20: three at most; 11-26, panel B: one row each; 12-02: five, a long one on two rows) and no route.
 const q60=draw(nine,40,60,{tab:'requests'});
-assert(section(q60).length===3&&!q60.some(s=>s.includes('ROUTE'))&&q60.filter(s=>/^│   \S/.test(s)).length===0,q60.join('\n'));
+assert(section(q60).length===5&&!q60.some(s=>s.includes('ROUTE'))&&q60.filter(s=>/^│   \S/.test(s)).length===0,q60.join('\n'));
 // The first height (from 72 down) each step is taken.
 const first={};
 for(let h=72;h>=16;h--){
@@ -1827,7 +1827,7 @@ for(let h=72;h>=16;h--){
  // (11-22: the rule under the metadata is gone; the SESSION head's own row, which then takes MODEL's value and row, goes only once TITLE and NOW are one row each.)
  // (12-02: where the route box stands larger for them the frame's three rows without a word go first, the rule among them, and TITLE keeps its rows: the
  // empty row under the tab row is gone with the rule.)
- if(title>0&&/^│ {9}\S/.test(rows[title+1])&&!sessionRule(rows)){const tabs=rows.findIndex(s=>/^│  작업 │/.test(s));assert(tabs>0&&!/^│ +│$/.test(rows[tabs+1]),h+'\n'+all);}
+ if(title>0&&/^│ {9}\S/.test(rows[title+1])&&!sessionRule(rows)){const tabs=rows.findIndex(s=>/^│  작업( \d+)? │/.test(s));assert(tabs>0&&!/^│ +│$/.test(rows[tabs+1]),h+'\n'+all);}
  // Each route in the box takes the same form; the box never shows more than its rows.
  assert(rows.length<=h&&rows.filter(s=>s.includes('╭─ 9 ROUTE')).length===1,h+'\n'+all);
 }
@@ -1878,7 +1878,7 @@ const noGit=view.render({width:40,height:50,side:true,fill:true,model:{...head,g
 assert(/^│  REPO   hearting\/ +│$/.test(noGit[1])&&/^│ ─+ │$/.test(noGit[2])&&/^│  MODEL  claude-fable… ━━━━────── 41% │$/.test(noGit[3]),noGit.join('\n'));
 // (c) Six routes and eight messages at 40×58: the question's head, then the route box (every route
 // in its whole form), the one parting row above the first section, and the rows the sections leave
-// stay empty under the box, above MESSAGES (`MESSAGES +5`, three messages of one row each (11-26, panel B), at the panel's bottom).
+// stay empty under the box, above MESSAGES (`MESSAGES +3`, five messages (12-02), a long one on two rows, at the panel's bottom).
 const more=[...messages,message('←','[52]','08:10','두 번째 검토 — 줄이는 순서를 확인해 주세요, 본문이 길어서 둘째 줄까지 넘어감',6),
  message('→','[73]','08:20','PR 출판 요청 두 번째',7,'전달됨'),message('←','[e7]','08:30','설치 끝',8)];
 const noted=[oneShot,staged,waiting].map(r=>r===waiting?r:{...r,paint:{...r.paint,now:'now step'}});   // (the third has no NOW, so no NOW row)
@@ -1893,10 +1893,11 @@ const first=rows=>rows.findIndex(s=>/^│ (\d+ )?QUESTIONS |^│ ╭─/.test(s)
 const full=paint(six,58),q0=first(full),rb=bottom(full);
 assert(q0>0&&blank(full[q0-1])&&/^│ 1 QUESTIONS +› │$/.test(full[q0])&&full[q0+1].startsWith('│ ╭─ 6 ROUTE ─')&&rb>q0+24&&rule(full)<0&&full.slice(rb+1,-3).every(blank)&&full.at(-2).includes('7d 66%'),full.join('\n'));
 const fullReq=paint(six,58,{tab:'requests'}),m=rule(fullReq),qr=first(fullReq);
-assert(qr>0&&blank(fullReq[qr-1])&&/^│ 1 QUESTIONS +› │$/.test(fullReq[qr])&&!fullReq.join('').includes('ROUTE')&&m>qr&&/^│ MESSAGES \+5 +› │$/.test(fullReq[m]),fullReq.join('\n'));   // 11-20: three at most, five of the eight left out
+assert(qr>0&&blank(fullReq[qr-1])&&/^│ 1 QUESTIONS +› │$/.test(fullReq[qr])&&!fullReq.join('').includes('ROUTE')&&m>qr&&/^│ MESSAGES \+3 +› │$/.test(fullReq[m]),fullReq.join('\n'));   // 12-02: five at most, three of the eight left out
 // MESSAGES keeps to the panel's bottom (spec rule 14): its rows end above the 5h/7d row (12-02: with tabs no thin rule stands over it), the spare rows
 // stand between QUESTIONS and it.
-assert([1,2,3].every(k=>/^│  [←→] \[/.test(fullReq[m+k]))&&m+4===fullReq.length-2&&fullReq.slice(qr+1,m).every(blank)&&fullReq.at(-2).includes('7d 66%'),fullReq.join('\n'));
+{const own=fullReq.slice(m+1,-2);
+ assert(own.every(s=>/^│  [←→] \[|^│ {4}\S/.test(s))&&own.filter(s=>/^│  [←→] \[/.test(s)).length===5&&fullReq.slice(qr+1,m).every(blank)&&fullReq.at(-2).includes('7d 66%'),fullReq.join('\n'));}
 // With a question the summary stands in the QUESTIONS box, between its top line and the route box (11-15: right above it).
 const asked=paint([oneShot,staged],44,{q:QUESTION,messages}),q=asked.findIndex(s=>s.includes('1 QUESTIONS '));
 assert(q>2&&blank(asked[q-1])&&asked[q+1].startsWith('│ │ ◑ answer below · Q_HEAD')&&/^│ ╰─+╯ │$/.test(asked[q+2])&&asked[q+3].startsWith('│ ╭─ 2 ROUTE ─')&&rule(asked)<0,asked.join('\n'));
@@ -2097,7 +2098,7 @@ for(const harness of ['claude','codex','opencode']){
  assert(rows.find(r=>r.some(p=>p.text==='NOW    ')).every(p=>p.bold!==true),harness);
 }
 assert.equal(seen.size,3);
-const plain=paint('codex',{no_color:true}),title=plain.findIndex(r=>r.some(p=>p.text==='TITLE  ')),now=plain.findIndex(r=>r.some(p=>p.text==='NOW    ')),tabs=plain.findIndex(r=>r.some(p=>p.text==='작업'));
+const plain=paint('codex',{no_color:true}),title=plain.findIndex(r=>r.some(p=>p.text==='TITLE  ')),now=plain.findIndex(r=>r.some(p=>p.text==='NOW    ')),tabs=plain.findIndex(r=>r.some(p=>/^작업( \d+)?$/.test(p.text)));
 assert(tabs>now);   // (12-01: the tab row's shown tab is bold by its own rule, not the TITLE's.)
 for(const [i,row] of plain.entries())for(const p of row)if(i!==tabs&&p.text.trim()&&p.text!=='TITLE  '&&!p.role)
  assert.equal(p.bold===true,i>=title&&i<now,i+' '+JSON.stringify(p));
@@ -2148,16 +2149,18 @@ for(const height of [50,70,90]){
  const rows=tall(height),r=rows.findIndex(s=>s.startsWith('│ ╭─ 2 ROUTE ')),rb=rows.findIndex((s,i)=>i>r&&s.startsWith('│ ╰'));
  // (11-16: with no row to show inside it, the section stays its head row: an empty box is no box.)
  assert(r>0&&/^│ 1 QUESTIONS /.test(rows[r-1])&&blank(rows[r-2]),height+'\n'+rows.join('\n'));
- // MESSAGES keeps its rows (three at most since 11-20; 11-26, panel B: one row each) above the 5h/7d row (12-02: with tabs no thin rule between); the blank rows stand above its head.
+ // MESSAGES keeps its rows (three at most since 11-20; 11-26, panel B: one row each; 12-02: five, a long one on two rows) above the 5h/7d row (12-02:
+ // with tabs no thin rule between); the blank rows stand above its head.
  // (11-18: the route box is its top line, the `dispatch` rule, the first route's title and who row, the second's title, who row and stage line, then its bottom: `r+7` (11-30: the CTX ends the who row, no row of its own); no NOW, no row.)
  assert(/⚙   ▾ │$/.test(rows.at(-2))&&rb===r+7&&!rows.some(s=>/MESSAGES|MEM/.test(s))&&rows.slice(rb+1,-2).every(blank)&&rows.slice(r+1,rb).every(s=>/^│ │ /.test(s)),height+'\n'+rows.join('\n'));
  const req=tall(height,{tab:'requests'}),q=req.findIndex(s=>/^│ 1 QUESTIONS /.test(s)),m=req.findIndex(s=>s.startsWith('│ MESSAGES'));
- const last=req.findLastIndex(s=>/^│  [←→] /.test(s));
- assert(q>0&&blank(req[q-1])&&!req.some(s=>/ROUTE/.test(s))&&last===req.length-3&&/⚙   ▾ │$/.test(req.at(-2))&&m>q&&m+4===req.length-2,height+'\n'+req.join('\n'));
+ const last=req.findLastIndex(s=>/^│  [←→] |^│ {4}\S/.test(s)),own=req.slice(m+1,-2);
+ assert(q>0&&blank(req[q-1])&&!req.some(s=>/ROUTE/.test(s))&&last===req.length-3&&/⚙   ▾ │$/.test(req.at(-2))&&m>q&&own.every(s=>/^│  [←→] |^│ {4}\S/.test(s))
+  &&own.filter(s=>/^│  [←→] /.test(s)).length===5,height+'\n'+req.join('\n'));
  assert(blank(req[m-1])&&req.slice(q+1,m).every(blank),height+'\n'+req.join('\n'));
  // The press targets went with their rows.
  const v=view.render({width:40,height,side:true,fill:true,model:{...head,routes:[oneShot,staged],route_count:2},state:'idle',configuration:{},tab:'requests',questions:()=>[]});
- for(let k=0;k<=3;k++)assert(v.hits.some(h=>h.row===m+k&&h.action==='popup:MESSAGES'),k+JSON.stringify(v.hits));
+ for(let k=0;k<=own.length;k++)assert(v.hits.some(h=>h.row===m+k&&h.action==='popup:MESSAGES'),k+JSON.stringify(v.hits));
 }
 // MEM (12-01: the records tab, as a section right under QUESTIONS from the top, no MESSAGES nor route box with it; the other tabs show none).
 {const items=[{tier:'durable',kind:'decision',age:'3m',text:'MEM_ONE'},{tier:'durable',kind:'fact',age:'1h',text:'MEM_TWO'}],
@@ -2185,10 +2188,11 @@ assert(bottom.some(s=>/^│ messages( \+\d+)? ─+ › │$/.test(s))&&!bottom.s
 """
         self.node(script, "panel-view.cjs")
 
-    def test_messages_show_three_at_most_however_many_rows_are_left(self):
+    def test_messages_show_five_at_most_however_many_rows_are_left(self):
         # 11-14 night ("메시지 뜨는 최대 개수를 좀 줄이자. 세로폭이 아무리 길어도 말이야"): beside the native area
         # no more than five messages show whatever the height (11-16: two rows each again); the head counts
         # the rest (`MESSAGES +N`). Spare rows never lengthen a body. 11-20 (the person: "MESSAGE도 최대 3개 정도로 다시 줄이고"): three.
+        # 12-02 (the person: "요청에서 메시지도 마찬가지 맥락으로"): five in the requests tab, a long one on two rows, never more.
         script = self.FIXTURE + r"""
 const plain=v=>v.rows.map(r=>r.map(p=>p.text).join(''));
 const more=[...messages,message('←','[52]','08:10','두 번째 검토',6),message('→','[73]','08:20','PR 출판 요청 두 번째',7,'전달됨'),message('←','[e7]','08:30','설치 끝',8)];
@@ -2197,17 +2201,18 @@ const at=(list,height)=>plain(view.render({width:40,height,side:true,fill:true,m
 const heads=rows=>rows.filter(s=>/^│  [←→] \[/.test(s));
 for(const list of [messages,more])for(const height of [60,90,140]){
  const rows=at(list,height),label=rows.find(s=>s.startsWith('│ MESSAGES'));
- assert.equal(heads(rows).length,3,height+'\n'+rows.join('\n'));
- assert(new RegExp('^│ MESSAGES'+(list.length>3?' \\+'+(list.length-3):'')+' +› │$').test(label),label);
- // The newest three, oldest first.
- assert.deepEqual(heads(rows).map(s=>s.slice(5,9)),list.slice(-3).map(m=>m.who),rows.join('\n'));
+ assert.equal(heads(rows).length,5,height+'\n'+rows.join('\n'));
+ assert(new RegExp('^│ MESSAGES'+(list.length>5?' \\+'+(list.length-5):'')+' +› │$').test(label),label);
+ // The newest five, oldest first.
+ assert.deepEqual(heads(rows).map(s=>s.slice(5,9)),list.slice(-5).map(m=>m.who),rows.join('\n'));
 }
-// Three or fewer: all of them, and no count.
-for(const n of [1,2,3]){const rows=at(messages.slice(0,n),90);assert.equal(heads(rows).length,n);assert(rows.some(s=>/^│ MESSAGES +› │$/.test(s)),rows.join('\n'));}
-// Spare rows never lengthen a body: a long body is one row ending in `…` (11-26, panel B: the message's one row, its time at the right end).
+// Five or fewer: all of them, and no count.
+for(const n of [1,2,3,4,5]){const rows=at(messages.slice(0,n),90);assert.equal(heads(rows).length,n);assert(rows.some(s=>/^│ MESSAGES +› │$/.test(s)),rows.join('\n'));}
+// Spare rows lengthen a body to two rows at most: a long body's second row, two cells further in, ends in `…` (12-02; 11-26, panel B: its time at
+// the first row's right end).
 const long=[...messages.slice(0,2),message('←','[52]','08:10','두 번째 검토 — 줄이는 순서를 확인해 주세요, 본문이 길어서 둘째 줄까지 넘어가고 셋째 줄까지 이어지는 긴 본문입니다',6)];
 const rows=at(long,90),i=rows.findIndex(s=>s.startsWith('│  ← [52]'));
-assert(i>0&&/^│  ← \[52\] 두 번째 검토 .*… 08:10 │$/.test(rows[i])&&!/^│   \S/.test(rows[i+1]),rows.join('\n'));
+assert(i>0&&/^│  ← \[52\] 두 번째 검토 .* 08:10 │$/.test(rows[i])&&/^│ {4}\S.*… +│$/.test(rows[i+1])&&!/^│ {4}\S/.test(rows[i+2]),rows.join('\n'));
 """
         self.node(script, "panel-view.cjs")
 
@@ -2253,14 +2258,15 @@ const sections=(rows,names)=>{
  const out={};at.forEach(([name,i])=>{const end=name==='ROUTE'||/^│ ╭/.test(rows[i])?rows.findIndex((s,j)=>j>i&&s.startsWith('│ ╰'))+1:(j=>j<0?rows.length:j)(rows.findIndex((s,j)=>j>i&&!/^│  [←→◆◇·] |^│   \S|^│ ◑ /.test(s)));
   out[name]={head:i,rows:rows.slice(i+1,end),from:i+1};});return out;};
 // (11-26, panel B: a message is one row beside the native area, so the three messages take three rows. 12-01: with no other section in the tab
-// the rows stay to the one that is there: the box holds its summary's two rows from 20 rows up, MESSAGES three, MEM two.)
+// the rows stay to the one that is there: the box holds its summary's two rows from 20 rows up, MESSAGES three, MEM two. 12-02: MESSAGES all four
+// at both heights, five at most, the messages being one row each.)
 const cases=[['work',['QUESTIONS','ROUTE'],[[46,2,true],[20,1,true],[16,1,false]]],['requests',['QUESTIONS','MESSAGES'],[[46,2,true],[20,1,true]]],['records',['QUESTIONS','MEM'],[[46,2,true],[20,1,true]]]];
 for(const [tab,names,heights] of cases)for(const [height,questionRows,boxed] of heights){
  const v=paint(height,tab),rows=v.rows.map(r=>r.map(x=>x.text).join('')),sec=sections(rows,names),label=tab+' '+height+'\n'+rows.join('\n');
  assert(rows.length<=height&&rows.at(-2).includes('7d 64%'),label);
  assert(!/\bLAB\b|SESSIONS|긴 문맥|분리 모델/.test(rows.join('\n')),label);
  // The tab row names the three tabs, the shown one's press target among them; a press on a name shows that tab.
- assert(rows.some(s=>s.includes('작업 │ 요청 │ 기록'))&&['work','requests','records'].every(t=>v.hits.some(h=>h.action==='tab:'+t)),label);
+ assert(rows.some(s=>/작업( \d+)? │ 요청 │ 기록/.test(s))&&['work','requests','records'].every(t=>v.hits.some(h=>h.action==='tab:'+t)),label);
  // QUESTIONS: the summary's rows (the guide line stands under them while there is room), the others: their rows.
  // (With room, in the box: its content rows `│ │ … │ │`, its bottom line the section's last row.)
  const summary=sec.QUESTIONS.rows.filter(s=>!/입력창에 답/.test(s)&&!s.startsWith('│ ╰'));
@@ -2290,11 +2296,12 @@ for(const [tab,names,heights] of cases)for(const [height,questionRows,boxed] of 
   assert(!rows.some(s=>/^│  ◆ /.test(s)),label);
  }
  if(tab==='requests'){
-  assert.equal(sec.MESSAGES.rows.length,3,label);
+  const shown=4;
+  assert.equal(sec.MESSAGES.rows.length,shown,label);
   assert.deepEqual(act(sec.MESSAGES.head),['popup:MESSAGES']);sec.MESSAGES.rows.forEach((_,k)=>assert.deepEqual(act(sec.MESSAGES.from+k),['popup:MESSAGES']));
-  // (11-20: the newest three of the four.)
-  assert.deepEqual([0,1,2].map(k=>sec.MESSAGES.rows[k].slice(3,9)),['→ [73]','← [12]','← [52]'],label);
-  assert.deepEqual([0,1,2].map(k=>sec.MESSAGES.rows[k].slice(10,14)),['설치 확','답 기다','정리 끝'],label);
+  // (11-20: the newest three of the four; 12-02: all four.)
+  assert.deepEqual(sec.MESSAGES.rows.map(s=>s.slice(3,9)),['← [e7]','→ [73]','← [12]','← [52]'].slice(-shown),label);
+  assert.deepEqual(sec.MESSAGES.rows.map(s=>s.slice(10,14)),['CI 초','설치 확','답 기다','정리 끝'].slice(-shown),label);
   // MESSAGES keeps to the bottom: its last row, then the 5h/7d row (12-02: with tabs no thin rule between); the spare rows stand above its head.
   assert(/^│  [←→] /.test(rows.at(-3))&&rows.at(-2).includes('7d 64%'),label);
  }
@@ -2311,7 +2318,7 @@ for(const [tab,names,heights] of cases)for(const [height,questionRows,boxed] of 
 {const v=paint(52,'requests'),rows=v.rows.map(r=>r.map(x=>x.text).join('')),sec=sections(rows,['QUESTIONS','MESSAGES']),blank=s=>/^│ +│$/.test(s),label=rows.join('\n');
  const end=sec.QUESTIONS.head+sec.QUESTIONS.rows.length+1;
  assert(sec.MESSAGES.head-end>=1&&rows.slice(end,sec.MESSAGES.head).every(blank),label);
- assert(/^│  [←→] /.test(rows.at(-3))&&rows.at(-2).includes('7d 64%')&&sec.MESSAGES.rows.length===3,label);
+ assert(/^│  [←→] /.test(rows.at(-3))&&rows.at(-2).includes('7d 64%')&&sec.MESSAGES.rows.length===4,label);   // (12-02: all four, five at most)
  // The press targets of the moved rows moved with them.
  const act=i=>v.hits.filter(h=>h.row===i).map(h=>h.action).filter(a=>a!=='fold'&&a!=='settings'&&!a.startsWith('tab:'));
  assert.deepEqual(act(sec.MESSAGES.head),['popup:MESSAGES']);assert.deepEqual(act(sec.MESSAGES.from),['popup:MESSAGES']);
@@ -2546,7 +2553,8 @@ for(const o of [{cfg:{theme:'mono'}},{model:{no_color:true}}]){const rows=memRow
         # 11-16 (v4.36.4's two rows again): each record a dim head row (`◆ decision · 3m`; short of cells
         # the kind goes, the age stays) and its headline two cells in on up to two rows, the second ending
         # in `…`; short of rows the headlines take one row, MEM steps down to one record and then goes
-        # before any of the messages does.
+        # before any of the messages does. 12-02 (the person: "메모리는 하나의 기억마다 두줄씩은 쓸 수 있게 해주고"): a record on up to two rows again,
+        # its second two cells further in; the kind stays where the headline's two rows keep 14 cells (the first four).
         script = self.FIXTURE + r"""
 const plain=v=>v.rows.map(r=>r.map(p=>p.text).join(''));
 const cellsOfRows=s=>[...s].reduce((n,c)=>n+(/[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦\u{1f300}-\u{1faff}]/u.test(c)?2:1),0);
@@ -2556,36 +2564,38 @@ const routes=[oneShot,staged,{...oneShot,id:'c'}];
 const at=(o={})=>view.render({width:o.width||40,height:o.height||70,side:true,fill:true,model:{...head,routes,route_count:routes.length,memory_items:items,...(o.model||{})},
  state:'idle',configuration:{},tab:o.tab||'records',questions:()=>[]});
 const section=(rows,word)=>{const i=rows.findIndex(s=>new RegExp('^│ '+word+'( \\+\\d+)? +(› )?│$').test(s));if(i<0)return null;let end=i+1;
- while(end<rows.length&&/^│  [◆◇·] |^│  [←→] |^│   \S/.test(rows[end]))end++;return rows.slice(i+1,end);};
+ while(end<rows.length&&/^│  [◆◇·] |^│  [←→] |^│ {3,4}\S/.test(rows[end]))end++;return rows.slice(i+1,end);};
 let v=at(),rows=plain(v);
 const qs=rows.findIndex(s=>/QUESTIONS/.test(s)),mem=rows.findIndex(s=>/^│ MEM +› │$/.test(s));
 assert(qs>0&&mem>qs&&!rows.slice(0,qs).some(s=>s.includes('MEM'))&&!rows.some(s=>s.startsWith('│ MESSAGES')||s.includes('ROUTE')),rows.join('\n'));
-// Two records, one row each (11-20): the mark, the age and the kind dim, then the headline (`…` where it goes on).
-assert(/^│  ◆ 3m decision panel labels in dark… +│$/.test(rows[mem+1])&&/^│  ◆ 2h lesson one fix per review fin… +│$/.test(rows[mem+2])&&!/^│  [◆◇·] |^│   \S/.test(rows[mem+3]),rows.join('\n'));
+// Two records (11-20: one row each; 12-02: up to two): the mark, the age and the kind dim, then the headline, its rest on the second row (`…`
+// where it still goes on).
+assert(/^│  ◆ 3m decision panel labels in dark +│$/.test(rows[mem+1])&&/^│    grey, and the count leads its wo… +│$/.test(rows[mem+2])&&
+ /^│  ◆ 2h lesson one fix per review +│$/.test(rows[mem+3])&&/^│    finding +│$/.test(rows[mem+4])&&!/^│  [◆◇·] |^│ {3,4}\S/.test(rows[mem+5]),rows.join('\n'));
 // The lead dim; short of cells the kind goes (the headline keeps 14 cells at least), the mark and the age stay.
-assert(v.rows[mem+2].filter(p=>/lesson|2h|◆/.test(p.text)&&!/review/.test(p.text)).every(p=>p.dim===true),JSON.stringify(v.rows[mem+2]));
-for(const [w,re] of [[40,/^│  ◆ 3m decision /],[34,/^│  ◆ 3m decision /],[30,/^│  ◆ 3m panel labels/],[20,/^│  ◆ 3m /],[16,/^│  ◆ 3m /]]){
+assert(v.rows[mem+3].filter(p=>/lesson|2h|◆/.test(p.text)&&!/review/.test(p.text)).every(p=>p.dim===true),JSON.stringify(v.rows[mem+3]));
+for(const [w,re] of [[40,/^│  ◆ 3m decision /],[34,/^│  ◆ 3m decision /],[30,/^│  ◆ 3m decision panel/],[20,/^│  ◆ 3m panel/],[16,/^│  ◆ 3m /]]){
  const r=plain(at({width:w})),m=r.findIndex(s=>/^│ MEM +› │$/.test(s));
  assert(re.test(r[m+1])&&r.every(s=>cellsOfRows(s)===w),w+'\n'+r.join('\n'));
 }
 // The headline in the body color; the title as the messages' (dim, its word the title role).
-{const words=v.rows[mem+2].filter(p=>/review/.test(p.text));assert(words.length&&words.every(p=>p.dim!==true),JSON.stringify(v.rows[mem+2]));}
+{const words=v.rows[mem+3].filter(p=>/review/.test(p.text));assert(words.length&&words.every(p=>p.dim!==true),JSON.stringify(v.rows[mem+3]));}
 const reqView=at({tab:'requests'}),msg=plain(reqView).findIndex(s=>s.startsWith('│ MESSAGES'));
 const title=v.rows[mem].find(p=>p.text==='MEM'),mtitle=reqView.rows[msg].find(p=>p.text==='MESSAGES');
 assert(title.role==='title'&&title.dim===true&&mtitle.role==='title'&&mtitle.dim===true);
 // 11-20: MEM opens its popup: the head and each record press it (a record by its number).
-assert.deepEqual(v.hits.filter(h=>h.row>=mem&&h.row<=mem+2).map(h=>h.action),['popup:MEM','popup:MEM:0','popup:MEM:1'],JSON.stringify(v.hits));
+assert.deepEqual(v.hits.filter(h=>h.row>=mem&&h.row<=mem+4).map(h=>h.action),['popup:MEM','popup:MEM:0','popup:MEM:0','popup:MEM:1','popup:MEM:1'],JSON.stringify(v.hits));
 // One record, none.
 rows=plain(at({model:{memory_items:items.slice(1)}}));
-const one=section(rows,'MEM');assert(one&&one.length===1&&one[0].startsWith('│  ◆ 2h lesson one fix per review fin'),rows.join('\n'));
+const one=section(rows,'MEM');assert(one&&one.length===2&&one[0].startsWith('│  ◆ 2h lesson one fix per review'),rows.join('\n'));
 assert(!plain(at({model:{memory_items:[]}})).join('').includes('MEM'));
 // An age missing: the row keeps what is known; a record without a kind reads the same.
 {const r=plain(at({model:{memory_items:[{tier:'durable',kind:'',age:'5m',text:'only an age'}]}})),i=r.findIndex(s=>/^│  ◆ 5m only an age +│$/.test(s));assert(i>0,r.join('\n'));}
 // The messages stand in the requests tab, not with MEM: MEM alone under its head, and none in the requests tab.
 rows=plain(at({}));assert(!rows.join('').includes('MESSAGES')&&section(rows,'MEM').filter(s=>/^│  ◆ /.test(s)).length===2,rows.join('\n'));
 assert(!plain(at({tab:'requests'})).join('').includes('MEM')&&!plain(at({tab:'work'})).join('').includes('MEM'));
-// Narrower than 30 cells inside: the same section.
-rows=plain(at({width:32}));assert(section(rows,'MEM')?.[0].startsWith('│  ◆ 3m panel'),rows.join('\n'));
+// Narrower than 30 cells inside: the same section (12-02: the kind kept, the headline going on to its second row).
+rows=plain(at({width:32}));assert(section(rows,'MEM')?.[0].startsWith('│  ◆ 3m decision panel'),rows.join('\n'));
 // Short of rows (11-15: every section down to two rows and then one, MEM's headlines
 // first taking one row (11-16); then MEM goes whole, its records and then its head; 12-01: the records tab, with MEM alone; the
 // messages' own ladder is the requests tab's, below).
@@ -2674,7 +2684,7 @@ const sections=(height,o={})=>plain(view.render({width:40,height,side:true,fill:
  state:'idle',configuration:{},tab:o.tab,brief:()=>o.q||null}));
 const n=(rows,re)=>rows.filter(s=>re.test(s)).length;
 // (12-01: each tab has its own ladder: the work tab the route box, the requests tab MESSAGES, the records tab MEM.)
-const state=(rows,tab)=>tab==='requests'?{msg:rows.some(s=>/^│ MESSAGES/.test(s))?n(rows,/^│  [←→] \[/):-1,body:n(rows,/^│   \S/)}
+const state=(rows,tab)=>tab==='requests'?{msg:rows.some(s=>/^│ MESSAGES/.test(s))?n(rows,/^│  [←→] \[/):-1,body:n(rows,/^│ {4}\S/)}
  :tab==='records'?{mem:rows.some(s=>/^│ MEM +›/.test(s))?n(rows,/^│  ◆/):-1}
  :{box:rows.some(s=>s.startsWith('│ ╭─ 3 ROUTE'))?n(rows,/^│ │ [⠋●✕] /):-1,whole:n(rows,/^│ │ {5}now step/)};
 // The first height (from 90 down) each step is taken.
@@ -2691,8 +2701,10 @@ for(let h=90;h>=8;h--){
   assert(rows.length<=h,tab+' '+h);}
 }
 const label=JSON.stringify(first)+'\n'+seen.join('\n');
-// Three messages at most from the start (11-20), one row each, so none folds; MESSAGES goes row by row, then its head (the requests tab).
-assert(first.msg3===90&&first.msg4===90&&first.msgfold===90&&first.msg2>=first.msg1&&first.msg1>first.msg0&&first.msg0>first['msg-1']&&first['msg-1']>0,label);
+// Five messages at most from the start (12-02; three from 11-20), a long one on two rows: short of rows the second rows go first, then the fifth and
+// fourth messages, then MESSAGES goes row by row, then its head (the requests tab).
+assert(seen[0].includes('{"msg":5,"body":5}')&&first.msgfold>=first.msg4&&first.msg4>=first.msg3&&first.msg3>=first.msg2&&first.msg2>=first.msg1&&first.msg1>first.msg0
+ &&first.msg0>first['msg-1']&&first['msg-1']>0&&first.msg4<90,label);
 // MEM shows its two records from the start and goes down to one, then none, then its head (the records tab).
 assert(first.mem1>first.mem0&&first.mem0>first['mem-1']&&first['mem-1']>0,label);
 // The route box folds its NOW rows, scrolls in place, and last goes (the work tab).
@@ -3271,7 +3283,7 @@ for(const width of [32,38]){
 // The requests tab: the box's top line and each request's rows press the MESSAGES popup; the tab names press their tab.
 {const v=render(38,30,{tab:'requests'}),rows=text(v),top=rows.findIndex(s=>s.includes('3 REQUESTS'));
  assert(top>0&&v.hits.some(h=>h.row===top&&h.action==='popup:MESSAGES')&&v.hits.some(h=>h.row===top+1&&h.action==='popup:MESSAGES'),JSON.stringify(v.hits));
- const tabs=rows.findIndex(s=>s.includes('작업 │ 요청 1 │ 기록'));
+ const tabs=rows.findIndex(s=>/작업( \d+)? │ 요청 1 │ 기록/.test(s));
  assert(tabs>0&&['work','requests','records'].every(t=>v.hits.some(h=>h.row===tabs&&h.action==='tab:'+t)),JSON.stringify(v.hits));}
 """)
 
