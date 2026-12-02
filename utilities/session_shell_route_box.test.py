@@ -201,7 +201,8 @@ context.mouse(65,93+1+10,20,false);assert.equal(context.get().routeScroll,1,'the
 context.set({top:4,bottom:12,offset:0,max:0,step:3},0);context.mouse(65,93+1+10,6,false);assert.equal(context.get().routeScroll,0,'a box that shows every route keeps still');
 // The panel paints the window the host keeps (its border counts what it hides).
 const many={...golden.scenes.na,routes:Array.from({length:6},(_,i)=>({...golden.scenes.na.routes[1],id:'rt-'+String(i).repeat(16),title:'route '+i})),route_count:6,route_total:6};
-const at=s=>pv.render({width:40,height:18,side:true,fill:true,model:many,state:'working',configuration:{},routeScroll:s});
+// (12-02: at 18 rows the frame's rows without a word give way to the box that scrolls; at 17 it still hides two routes.)
+const at=s=>pv.render({width:40,height:17,side:true,fill:true,model:many,state:'working',configuration:{},routeScroll:s});
 const top=at(0),down=at(2);assert(top.routeArea&&top.routeArea.max>0,JSON.stringify(top.routeArea));
 assert.notDeepEqual(top.rows.map(txt),down.rows.map(txt));assert(down.rows.map(txt).some(s=>/ ↑ 2 more ›─╮/.test(s)),down.rows.map(txt).join('\n'));
 assert.equal(down.routeArea.offset,2);
@@ -217,10 +218,12 @@ const scene=golden.scenes.na;
 // the requests tab holds both in its own box (`2 REQUESTS`) and MESSAGES under it. Below the native area the box keeps its two requests as before.
 const requestRow=s=>/^│ │ (← \[e7\]|→ \[52\])/.test(s);
 const checkMessages=(rows,m,side,label)=>{
- // MESSAGES: the three messages, one row each beside the native area (11-26 panel B: no body row), two below it, no `+N` for the requests.
+ // MESSAGES: the three messages, one row each beside the native area (11-26 panel B: no body row; 12-02: a long one on two rows), two below it, no `+N`
+ // for the requests.
  assert(/^│ (MESSAGES +|messages ─+ )› │$/.test(rows[m]),label);
  const ind=/^│ MESSAGES/.test(rows[m])?1:0;   // 11-22: beside the native area an item stands one cell in
- assert.deepEqual((side?[1,2,3]:[1,3,5]).map(i=>rows[m+i].slice(2+ind,8+ind)),['← [e7]','→ [52]','← [e1]'],label);
+ const heads=side?rows.slice(m+1).filter(s=>/^│  [←→] \[/.test(s)):[1,3,5].map(i=>rows[m+i]);
+ assert.deepEqual(heads.map(s=>s.slice(2+ind,8+ind)),['← [e7]','→ [52]','← [e1]'],label);
 };
 for(const [side,width,height] of [[true,40,60],[true,32,46],[false,120,20]]){
  const v=pv.render({width,height,side,fill:side,model:scene,state:'working',configuration:{}});

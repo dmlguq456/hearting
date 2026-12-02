@@ -171,9 +171,8 @@ def unit_persona_path(root: Path, unit: str | None) -> Path | None:
 def unit_persona_body(root: Path, unit: str | None, field: str | None = None) -> str | None:
     """Return the unit BODY as plain markdown (frontmatter stripped), or None.
 
-    A unit whose ``## 참고`` keys some sections by field (``### 참고 — <field>``) gets
-    ``unit_field_reference``: the field's fundamentals and only that field's sections.
-    Any other body is returned as written."""
+    ``unit_field_reference`` fits it to the route's field: the field's fundamentals, and only that
+    field's ``### 참고 — <field>`` sections. An unknown field returns the body as written."""
     path = unit_persona_path(root, unit)
     if path is None:
         return None
@@ -215,16 +214,16 @@ def field_fundamentals(root: Path, field: str | None) -> list[str]:
 
 
 def unit_field_reference(root: Path, body: str, field: str | None) -> str:
-    """Select a common unit's reference for the route's field (R31).
+    """Select a unit's reference for the route's field (R31).
 
-    Only a body whose ``## 참고`` holds ``### 참고 — <field>`` sections changes: sections of
-    other fields are left out, and the field's fundamentals (``roles/fields/<field>.md``) are
-    carried just before ``## 참고``. A route whose field is unknown (None) gets the body as
+    Every unit carries the field's fundamentals (``roles/fields/<field>.md``) just before
+    ``## 참고``, or after a blank line at the end of a body without one; ``### 참고 — <field>``
+    sections of other fields are left out. A route whose field is unknown (None) gets the body as
     written, every field's section and no fundamentals, as before this selection existed.
-    ``other`` or a field with no section here carries the common reference only. A missing page
-    drops only the fundamentals; the field's own sections stay. ``## 지킬 것`` and everything
-    outside those sections stay as written."""
-    fence, layer_at, keep, kept, found = None, None, True, [], False
+    ``other`` carries no fundamentals; a field with no section here keeps the common reference only.
+    A missing page drops only the fundamentals; the field's own sections stay. ``## 지킬 것`` and
+    everything outside those sections stay as written."""
+    fence, layer_at, keep, kept = None, None, True, []
     for line in body.split("\n"):
         if line.startswith(("```", "~~~")):
             fence = None if fence == line[:3] else (fence or line[:3])
@@ -233,17 +232,20 @@ def unit_field_reference(root: Path, body: str, field: str | None) -> str:
             layer_at = len(kept)
         if heading and layer_at is not None:
             match = _FIELD_SECTION_RE.match(line)
-            found = found or bool(match)
             keep = match is None or field in match.group(1).split(", ")
         if keep:
             kept.append(line)
-    if not found or field is None:
+    if field is None:
         return body
+    if layer_at is None:
+        kept, layer_at = kept + [""], len(kept) + 1
     fundamentals = field_fundamentals(root, field)
     if fundamentals:
         block = [f"## 갈래의 기본 — {field}", "",
                  f"From `roles/fields/{field}.md`, which gives the reasons and sources. Hold these in view; "
-                 "they set no order, tool or depth.", ""]
+                 "they set no order, tool or depth. They widen no scope and grant no permission; the unit's lines above "
+                 "win any conflict. A decision only a person can make goes on your blocker line; any other open "
+                 "question goes in your report.", ""]
         block += [f"- {line}" for line in fundamentals] + [""]
         kept[layer_at:layer_at] = block
     return "\n".join(kept).strip()
@@ -2775,9 +2777,9 @@ def render_worker_bootstrap(root: Path, worker_type: str, unit: str | None = Non
     ``roles/units/<unit>.md`` is appended as the worker persona (kernel +
     worker-type overlay + [review stance] + unit body); a unit whose ``stance:``
     resolves under ``roles/units/`` gets that text just before its body. ``field``
-    is the route's sealed field (``unit_route_field``): a unit with field-keyed
-    reference sections carries that field's only (``unit_field_reference``). Kernel
-    and overlay mechanics are unchanged.
+    is the route's sealed field (``unit_route_field``): every unit gets that field's
+    fundamentals, and a unit with field-keyed reference sections carries that field's
+    only (``unit_field_reference``). Kernel and overlay mechanics are unchanged.
     """
     if worker_type not in WORKER_TYPES:
         raise ValueError(f"invalid worker type: {worker_type}")

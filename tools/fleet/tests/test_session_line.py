@@ -479,7 +479,7 @@ class CommonSessionLineTest(unittest.TestCase):
                          [{"kind": "correction", "age": "3m", "text": "route rows read who first", "tier": "", "scope": "", "body": "body line", "group": "guide"},
                           {"kind": "done", "age": "2h 3m", "text": "body line", "tier": "", "scope": "", "body": "", "group": ""},
                           {"kind": "decision", "age": "3m", "text": "route rows read who first", "tier": "", "scope": "", "body": "body line", "group": "guide"}])
-        self.assertEqual(len(session_panel.session_memory_items({"memory_recent": recent * 3}, now)), 3)   # (11-18: the newest three)
+        self.assertEqual(len(session_panel.session_memory_items({"memory_recent": recent * 3}, now)), 5)   # (11-18: three; 12-02: the newest five)
         # 11-20 (the MEM popup): the record's body is the snippet the journal keeps, 600 characters at most and one line of printable text;
         # nothing where it is the headline itself, a `superseded_by=` pointer or empty.
         long_row = {**row, "snippet": "줄 하나\n줄 둘\x07 " + "가" * 700}

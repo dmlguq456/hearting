@@ -109,7 +109,7 @@ assert(/^│  REPO   hearting \(branch ✓\)  wt 12 +│$/.test(all[1]),all[1]);
 assert(g<0&&!ls.some(l=>/SESSION/.test(l)),ls.join('\n'));
 assert(pe===2&&se===3&&mo===se+1,ls.join('\n'));   // (index 0 is the frame's top line, 1 the REPO row)
 // The SESSION group: MODEL (11-27: the context reading at its right end, no CTX row), TITLE, NOW, the tab row, QUESTIONS, then the tab's own: the route box (work), MESSAGES (requests), STATUS and MEM (records).
-const head=[/^ MODEL .* 41%$/,/^ TITLE /,/^ NOW /,/^ 작업 │ 요청 │ 기록/,/^╭─ 1 QUESTIONS/];
+const head=[/^ MODEL .* 41%$/,/^ TITLE /,/^ NOW /,/^ 작업( \d+)? │ 요청 │ 기록/,/^╭─ 1 QUESTIONS/];   // (12-02: `작업 2`, its routes)
 const ordered=(x,tail)=>{const o=[...head,...tail].map(re=>headAt(x,re));return o.every((y,k)=>y>se&&(!k||y>o[k-1]))?'':o+'\n'+x.join('\n');};
 assert.equal(ordered(ls,[/^STATUS +›$/,/^MEM +›$/]),'');
 assert.equal(ordered(inside(draw({status:doc(),question:true,peers:true,height:70,tab:'work'})),[/^╭─ 2 ROUTE/]),'');
@@ -158,7 +158,7 @@ const msgRows=v=>count(v,/^ [←→] /),memRows=v=>count(v,/^ [◆◇·] /);
 const wk=h=>draw({status:doc(),height:h,question:true,tab:'work'}),rq=h=>draw({status:doc(),height:h,question:true,tab:'requests'}),rc=h=>draw({status:doc(),height:h,question:true,tab:'records'});
 const full=[draw({status:doc(),height:120,tab:'work'}),draw({status:doc(),height:120,tab:'requests'}),draw({status:doc(),height:120,tab:'records'})];
 const routeFull=routeBox(full[0]);
-assert.deepEqual([routeFull,msgRows(full[1]),memRows(full[2])],[8,3,3]);   // the whole route box, three messages at most, three records (one row each)
+assert.deepEqual([routeFull,msgRows(full[1]),memRows(full[2])],[8,5,3]);   // the whole route box, every message (five at most since 12-02), three records (one row each)
 assert([msgRows(full[0]),memRows(full[0]),msgRows(full[2]),memRows(full[1]),routeBox(full[1]),routeBox(full[2])].every(n=>n===0),'each tab holds its own parts only');
 const table=[];
 for(let h=60;h>=12;h--){const w=wk(h),q=rq(h),r=rc(h);
@@ -167,19 +167,22 @@ for(let h=60;h>=12;h--){const w=wk(h),q=rq(h),r=rc(h);
   assert(![w,q,r].some(v=>v.hits.some(hit=>hit.row===1)),JSON.stringify(row));
   assert(row.q>=2,JSON.stringify(row));
 }
-// The route box is the first to fold (to its compact form at 22 rows); MESSAGES and MEM hold their three rows well below that and give up rows only in the shortest windows.
+// The route box is the first to fold (to its compact form at 18 rows; 12-02: the frame's three rows without a word give way to it first, so it stands
+// whole down to 19, where it folded at 22 before); MESSAGES and MEM hold their rows (five messages since 12-02, three records) well below that and
+// give up rows only in the shortest windows.
 const folded=table.findIndex(r=>r.route<routeFull);
 assert(folded>0,JSON.stringify(table));
-assert(table[folded-1].msg===3&&table[folded-1].mem===3,JSON.stringify(table));
-const compact=table.find(r=>r.h===22);
-assert.deepEqual([compact.route,compact.msg,compact.mem],[4,3,3],JSON.stringify(compact));
+assert(table[folded-1].msg===5&&table[folded-1].mem===3,JSON.stringify(table));
+const compact=table.find(r=>r.h===18);
+assert.deepEqual([compact.route,compact.msg,compact.mem],[4,5,3],JSON.stringify(compact));
 // MESSAGES and MEM stand at three rows, then two, then one in the shortest windows.
 assert(table.some(r=>r.msg===2)&&table.some(r=>r.mem===2)&&table.some(r=>r.msg===1)&&table.some(r=>r.mem===1),JSON.stringify(table));
 assert(table.every((r,i)=>!i||(r.msg<=table[i-1].msg&&r.mem<=table[i-1].mem)),'a shorter window never gives a section more rows');
 // Their one-row forms: a message is its arrow, number and text; a record its mark, age, kind and headline (`…` where it goes on); `+N` counts the rest.
 const sm=inside(draw({status:doc(),height:26,width:40,tab:'requests'})),sr=inside(draw({status:doc(),height:26,width:40,tab:'records'}));
 assert(sm.some(l=>/^ [←→] \[7\d\] 시험용 메시지/.test(l))&&sr.some(l=>/^ ◆ \dm (decision )?시험용 기억/.test(l)),sm.join('\n')+'\n'+sr.join('\n'));
-assert(sm.some(l=>/^MESSAGES \+\d+ +›$/.test(l)),sm.join('\n'));
+const few=inside(draw({status:doc(),height:13,width:40,question:true,tab:'requests'}));
+assert(sm.some(l=>/^MESSAGES +›$/.test(l))&&few.some(l=>/^MESSAGES \+\d+ +›$/.test(l)),sm.join('\n')+'\n'+few.join('\n'));
 """)
 
     def test_the_mem_popup_reads_each_record_whole_from_what_the_panel_holds(self):

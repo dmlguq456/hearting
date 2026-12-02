@@ -696,6 +696,7 @@ BACKLOG_WORD = "BACKLOG"
 BACKLOG_READ_LIMIT = 1 << 20     # bytes of backlog.md read, at most: a longer file is read to here and says there is more (`+`)
 BACKLOG_DOC_LIMIT = 65536        # bytes of it the document read whole draws (as the status document's)
 PANEL_ITEMS = 3        # items each short list shows (the panel gives them up in its own order)
+BACKLOG_ITEMS = 5      # 12-02: the records tab's BACKLOG shows five
 PANEL_TEXT = 200       # characters of an item's title the panel keeps
 TITLE_TEXT = 600       # characters of a title the board's answer carries (to open a cut one in place)
 DETAIL_LINES = 12      # indented lines shown under one opened item
@@ -998,7 +999,7 @@ def panel_items(parsed, first=PANEL_ITEMS):
     return items, total
 
 
-def panel_backlog_items(parsed, own, first=PANEL_ITEMS):
+def panel_backlog_items(parsed, own, first=BACKLOG_ITEMS):
     """``(items, total)`` of the backlog for the panel's rows (11-26, panel B; the person: "백로그는 사용자가 말한 우선순위로 최대 3개 정도만
     띄우고"): only the items with a ``priority:`` line (a positive whole number: the order the person gave), the smallest first, the same
     number in the document's order, ``first`` of them at most.  An item with no priority is never chosen (no date or Discuss fills a place):
@@ -1025,7 +1026,7 @@ def panel_ranked_topics(parsed):
                 order = (item["priority"], item["at"])
                 if key not in ranks or order < ranks[key]:
                     ranks[key] = order
-    chosen = sorted(ranks, key=ranks.get)[:PANEL_ITEMS]
+    chosen = sorted(ranks, key=ranks.get)[:BACKLOG_ITEMS]
     rows = []
     for campaign, topic in chosen:
         title = topic
@@ -1086,6 +1087,7 @@ def panel_lists(cwd, view, have=None, now=None):
                 counts = backlog_counts(parsed)
                 topics = backlog_topics(parsed)
                 counts["topics"] = len(topics)
+                counts["items"] = total     # 12-02: the records tab's BACKLOG head, `topics · items`
                 topic_rows = panel_ranked_topics(parsed) if topics else []
             out["backlog"] = {"sign": sign, "has_doc": has, "items": items, "total": total, "more": more is True, "counts": counts}
             if topic_rows is not None:

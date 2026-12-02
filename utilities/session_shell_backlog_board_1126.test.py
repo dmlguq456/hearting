@@ -144,7 +144,7 @@ class ReadingTest(unittest.TestCase):
 class PanelRowsTest(unittest.TestCase):
     def test_the_newest_discuss_first_then_the_other_newest_and_the_four_values(self):
         # 11-26 (panel B; the person: "백로그는 사용자가 말한 우선순위로 최대 3개 정도만 띄우고"): the panel's rows are the items with a `priority:` line
-        # alone (the order the person gave, 1 first; the same number in the document's order), three at most, each with its four values; with none
+        # alone (the order the person gave, 1 first; the same number in the document's order), five at most (12-02), each with its four values; with none
         # ranked the panel has no row (no date or Discuss fills a place). (The test's name is the scheme-A order it replaced.)
         from fleet import session_status
         self.assertEqual(session_status.panel_backlog_items(parse(SAMPLE), "")[0], [])
@@ -158,7 +158,8 @@ class PanelRowsTest(unittest.TestCase):
         self.assertEqual([(i["text"], i["kind"], i["state"], i["area"], i["date"]) for i in items], [
             ("Sample undated job", "task", "waiting", "panel", ""),                                   # (its area the first-written name: `panel`)
             ("Sample route resume loses its stage", "fix", "ready", "Routing", "2026-11-24"),         # 2, first in the document
-            ("Sample routing note to keep", "note", "", "Routing", "2026-11-26")])                    # 2, later (its area the first-written name)
+            ("Sample routing note to keep", "note", "", "Routing", "2026-11-26"),                     # 2, later (its area the first-written name)
+            ("Sample same title", "fix", "", "", "2026-11-20")])                                       # 7 (12-02: five at most, so the fourth stands)
         items, _ = session_status.panel_backlog_items(parse(ranked), "", first=99)
         self.assertEqual([i["text"] for i in items], ["Sample undated job", "Sample route resume loses its stage", "Sample routing note to keep", "Sample same title"])
         # the key of a panel row is the board's key of the same item; the board neither shows nor takes the priority
