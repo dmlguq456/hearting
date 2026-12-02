@@ -240,7 +240,8 @@ for(const harness of ['claude','codex','opencode'])for(const [name,extra] of [['
   const q={count:1,label:'QUESTIONS',answerable:true,waits:[{word:'답 대기',answerable:true,open:'S4:n@r',line:[p('어느 쪽?',{foreground:253})]}]};
   const asked=view.render({width:40,height:30,side:true,fill:true,model:{...base,wait:'◑답 대기 1',styles:{...styles,g_blocked:{foreground:217}}},state:'idle',sid:'s',harness,frame:0,brief:()=>q,sent:()=>[],configuration:{},background:''}).rows.map(str);
   const ctx=asked.findIndex(r=>/^│  MODEL .* 46% │$/.test(r));
-  assert(ctx>0&&/^│  작업 │ 요청 │ 기록 +│$/.test(asked[ctx+1])&&/^│ +│$/.test(asked[ctx+2])&&/^│ ╭/.test(asked[ctx+3])&&!asked.some(r=>/^│  CTX /.test(r)),'no separate empty row under MODEL without a title\n'+asked.join('\n'));
+  // (12-02: the spacer row is the tab row's rule, `━` under the shown tab)
+  assert(ctx>0&&/^│  작업 │ 요청 │ 기록 +│$/.test(asked[ctx+1])&&/^│ ━+─+ +│$/.test(asked[ctx+2])&&/^│ ╭/.test(asked[ctx+3])&&!asked.some(r=>/^│  CTX /.test(r)),'no separate empty row under MODEL without a title\n'+asked.join('\n'));
  }
 }
 // The bottom layout has none (the border alone is bright).

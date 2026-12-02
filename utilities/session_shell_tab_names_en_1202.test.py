@@ -71,8 +71,9 @@ class TabNames(unittest.TestCase):
         for tab, view in zip(TABS, views):
             at, row = tab_row(view)
             self.assertEqual(row, "Work 2 │ Requests 2 │ Records", tab)
-            shown = [p for p in view["parts"][at] if p["text"].strip() and p["text"].strip() != "│"]
-            self.assertEqual([p["text"] for p in shown], ["Work 2", "Requests 2", "Records"], tab)
+            # 12-02: the count to answer is a part of its own (rose and bold whichever tab shows), so the names are picked by word.
+            shown = [p for p in view["parts"][at] if p["text"].split(" ")[0] in ("Work", "Requests", "Records")]
+            self.assertEqual([p["text"].strip() for p in shown], ["Work 2", "Requests", "Records"], tab)
             self.assertEqual([bool(p.get("bold")) for p in shown], [name == tab for name in TABS], tab)
             self.assertEqual(sum(1 for r in view["rows"] if TAB_ROW.search(r)), 1, tab)
 

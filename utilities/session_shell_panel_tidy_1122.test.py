@@ -85,7 +85,7 @@ const SHOWN=[
 '│  TITLE  시험용 세션                      │',
 '│  NOW    시험용 NOW 한 줄               › │',
 '│  작업 1 │ 요청 │ 기록                    │',   // (12-02: the work tab's one route)
-'│                                          │',
+'│ ────────────────━━━━━━                   │',   // (12-02: the tab row's rule, `━` under the records tab)
 '│ ╭─ 1 QUESTIONS ───────────────────── ›─╮ │',
 '│ │ ◑ 답 대기 · 시험용 질문?    ↵ answer │ │',
 '│ ╰──────────────────────────────────────╯ │',
@@ -108,10 +108,10 @@ const rq=lines(drawW({...o,tab:'requests'})),wk=lines(drawW({...o,tab:'work'}));
 const m=at(/^│ MESSAGES +› │$/,rq);
 assert(m>0&&/^│  ← \[77\] 시험용 메시지 7 +09:07 │$/.test(rq[m+1])&&at(/ROUTE|MEM|STATUS|BACKLOG/,rq)<0,rq.join('\n'));
 assert(at(/^│ ╭─ 1 ROUTE ─+ ›─╮ │$/,wk)>0&&at(/MESSAGES|MEM|STATUS|BACKLOG/,wk)<0,wk.join('\n'));
-// The lines in the whole picture: the SESSION rule, the boxes' lines, the rule over the last row. No other.
+// The lines in the whole picture: the SESSION rule, the boxes' lines, the rule over the last row. No other (12-02: but the tab row's rule under it).
 for(const x of [ls,rq,wk]){
  const lined=x.map((l,i)=>[i,l]).filter(([,l])=>/─{5}/.test(l)).map(([i,l])=>i);
- assert(lined.every(i=>/^│ [╭│╰]|^┌|^└|^│ ─+ │$/.test(x[i])),lined.map(i=>x[i]).join('\n'));
+ assert(lined.every(i=>/^│ [╭│╰]|^┌|^└|^│ ─+ │$/.test(x[i])||/작업/.test(x[i-1])&&/^│ ─*━+─* +│$/.test(x[i])),lined.map(i=>x[i]).join('\n'));
  // 11-26 (panel B): the one rule left over the rows is the SESSION rule right above MODEL; none between MODEL and TITLE (11-27: no CTX row).
  const rules=x.map((l,i)=>/^│ ─+ │$/.test(l)?i:-1).filter(i=>i>=0);
  assert(rules.length>=1&&/^│  MODEL /.test(x[rules[0]+1])&&(rules.length===1||rules[1]>=x.length-3)&&at(/^│  MODEL /,x)+1===at(/^│  TITLE /,x)&&at(/^│  CTX /,x)<0,'no line between MODEL and TITLE\n'+x.join('\n'));
