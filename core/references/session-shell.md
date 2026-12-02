@@ -526,11 +526,10 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
 The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
 gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the tab row's rule under it, the
 rule under REPO and the GIT row's held place, then go first where that lets any tab's middle stand larger, alike in every tab (before the work
-tab's boxes: the work tab's alone, whose request zone stood for the requests); the middle's own steps fit what it
-shows in what is left, and where the frame keeps those rows again a row or two higher, what the requests and records tabs show beyond three and
-their second rows stand as they would there, so a taller window does not show them less for those rows; they still fold, as before, where the
-request box takes its two-row form beside them or one of the frame's own steps, QUESTIONS' borders or RESOURCES, comes back), so switching tabs
-moves no row of the frame and a 30-row
+tab's boxes: the work tab's alone, whose request zone stood for the requests; a draw that changes only the beat keeps that answer and lays out
+no other tab); the middle's own steps fit what it shows in what is left. With every tab's say in it a taller window does not show the requests
+and records tabs' middles less for those rows; they still fold, as before, where the request box takes its two-row form beside them or one of
+the frame's own steps, QUESTIONS' borders or RESOURCES, comes back), so switching tabs moves no row of the frame and a 30-row
 window still leaves the middle eight rows at least. A tab is one projection of what the model passes on before the rows are laid out (one height
 ladder for every tab). The window holds its tab (`work` in a new one, never saved, not carried to a successor host); only a press on a tab's name
 changes it; a new question, a failure or a new request does not. The bottom layout and the folded strip have no tabs and are as they
