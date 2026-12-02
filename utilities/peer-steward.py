@@ -5588,7 +5588,7 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
     and reads the records its own write produced."""
     original_ref = row.get("ref")
     refs = row.get("refs") or []
-    if (row.get("sender_notice_at") or not isinstance(original_ref, str) or
+    if (not isinstance(original_ref, str) or
             any(isinstance(value, str) and value.startswith("delay-notice:")
                 for value in refs)):
         return None
@@ -5606,6 +5606,8 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
         default_store = peer_obligations.ObligationStore()
         existing = default_store.get(notice_id)
         if not existing:
+            if row.get("sender_notice_at"):
+                return None
             with peer_message.pending_lock(original_ref):
                 try:
                     current = peer_message._read_pending(original_ref)
