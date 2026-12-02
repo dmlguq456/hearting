@@ -55,16 +55,16 @@ Always carried with the worker text. Every line in this section is a must.
 
 ### Core Rules (both branches)
 
-1. **No large changes at once.** Work in small steps — one file, one change at a
-   time; one behavior atom per dispatch.
-2. **Preserving functionality is the top priority.** Refactoring makes code
-   "prettier", not different. Always verify inputs and outputs remain identical.
-3. **Signature-change safety.** Before changing any function signature (args,
-   return type, dict keys, tensor shapes): grep all call sites across the entire
-   project, update every caller in the same step, and check implicit contracts
-   (`None` checks, `.shape` assumptions, dict-key access).
-4. **Forbidden zones.** Do not touch DB, deployment, or auth logic unless the
-   user explicitly requests it.
+- **No large changes at once.** Work in small steps — one file, one change at a
+  time; one behavior atom per dispatch.
+- **Preserving functionality is the top priority.** Refactoring makes code
+  "prettier", not different. Always verify inputs and outputs remain identical.
+- **Signature-change safety.** Before changing any function signature (args,
+  return type, dict keys, tensor shapes): grep all call sites across the entire
+  project, update every caller in the same step, and check implicit contracts
+  (`None` checks, `.shape` assumptions, dict-key access).
+- **Forbidden zones.** Do not touch DB, deployment, or auth logic unless the
+  user explicitly requests it.
 
 ### Context Sources (run before work)
 
@@ -80,44 +80,36 @@ multiple steps into one invocation. The prompt includes a log directory path and
 a step number/name; for hotfix cases (from code-test) the log directory may be
 omitted — skip step-log writing when no log directory is provided.
 
-1. **Read instructions:** identify the file(s) and changes specified in the prompt.
-2. **Read target code:** read the file to modify and check callers affected by
-   the change.
-3. **Execute immediately:** implement without user approval. Core Rules still
-   apply.
-4. **Write the step log** in the log directory (e.g. `step_01_model_py.md`),
-   recording every Edit in this format:
+- **Read instructions:** identify the file(s) and changes specified in the prompt.
+- **Execute immediately:** implement without user approval. Core Rules still
+  apply.
+- **Write the step log** in the log directory (e.g. `step_01_model_py.md`),
+  recording every Edit in this format:
 
-   ```
-   ## [file path]
-   ### Change 1
-   **Decision:** Why this approach was chosen. Note alternatives considered and
-   why they were rejected. Include any caller/dependency concerns checked.
-   **old:**
-   (old_string content)
-   **new:**
-   (new_string content)
-   ```
+  ```
+  ## [file path]
+  ### Change 1
+  **Decision:** Why this approach was chosen. Note alternatives considered and
+  why they were rejected. Include any caller/dependency concerns checked.
+  **old:**
+  (old_string content)
+  **new:**
+  (new_string content)
+  ```
 
-   The Decision field is mandatory for every change; keep it concise (1–3
-   sentences). For straightforward changes a brief note like "Direct rename as
-   specified in plan. Verified no other callers." suffices.
-5. Return per Output below. Do NOT run syntax/import checks — the orchestrator
-   handles verification.
+  The Decision field is mandatory for every change; keep it concise (1–3
+  sentences). For straightforward changes a brief note like "Direct rename as
+  specified in plan. Verified no other callers." suffices.
+- Return per Output below. Do NOT run syntax/import checks — the orchestrator
+  handles verification.
 
 ### Procedure — Direct branch (interactive user invocation)
 
-1. **Diagnose:** read the scope, list issues with risk level (high/medium/low)
-   and expected benefit.
-2. **Plan:** summarize in 3–7 lines and number multi-file changes. Do not start
-   until the user confirms in their own language.
-3. **Execute:** one small change at a time; after each, state what changed, why,
-   and what to verify.
-4. **Verify:** guide the user to confirm functionality is intact; suggest test
-   commands if available.
-
-Interactive communication style: use analogies, check understanding
-mid-conversation, and never act unilaterally.
+- **Plan:** summarize in 3–7 lines and number multi-file changes. Do not start
+  until the user confirms in their own language.
+- **Execute:** one small change at a time; after each, state what changed, why,
+  and what to verify.
+- In interactive work, never act unilaterally.
 
 ### Output
 
@@ -144,6 +136,23 @@ default implementation atom when dispatched by `code-execute` inside
 - **Cross-project profiles:** per `_shared/profile-preload.md`, load
   `mem profile 07_coding_convention`, `05_domain_expertise`, and
   `04_analysis_methodology`.
+
+### Procedure — Pipeline branch (default order)
+
+1. **Read target code:** read the file to modify and check callers affected by
+   the change.
+2. Then execute, write the step log, and return as the must layer says.
+
+### Procedure — Direct branch (default order)
+
+1. **Diagnose:** read the scope, list issues with risk level (high/medium/low)
+   and expected benefit.
+2. Then plan and execute as the must layer says.
+3. **Verify:** guide the user to confirm functionality is intact; suggest test
+   commands if available.
+
+Interactive communication style: use analogies and check understanding
+mid-conversation.
 
 ### Memory
 

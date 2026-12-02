@@ -81,45 +81,27 @@ await ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: (
 
 Extract full text from academic paper URLs (IEEE, ACM, Springer, etc.).
 
-For each URL:
+For each URL (the steps' default order is in the reference layer):
 
-1. Navigate with `wait_until='domcontentloaded'`, wait 5-8s for JS
-2. Take screenshot → save to `{output_dir}/screenshots/{filename}.png`
-3. Check access: look for "SECTION" or "Introduction" in body text
-4. If access denied or CAPTCHA: report failure for this URL, continue to next
-5. Extract body text: `(await page.inner_text('body'))[:50000]`
-6. If text too long: extract section-by-section via `page.query_selector`
-7. Write extracted text to `{output_dir}/browser_extracts/{filename}.txt`
-
-**Batch reuse**: launch the browser once, create a new context per URL:
-
-```python
-browser = await p.chromium.launch(...)
-for url in urls:
-    ctx = await browser.new_context(...)
-    page = await ctx.new_page()
-    # ... navigate, extract ...
-    await ctx.close()
-await browser.close()
-```
+- Navigate with `wait_until='domcontentloaded'`, wait 5-8s for JS
+- Take screenshot → save to `{output_dir}/screenshots/{filename}.png`
+- If access denied or CAPTCHA: report failure for this URL, continue to next
+- Extract body text: `(await page.inner_text('body'))[:50000]`
+- Write extracted text to `{output_dir}/browser_extracts/{filename}.txt`
 
 ### Branch: fetch_page
 
 General-purpose page fetch for SPA/JS-heavy sites.
 
-1. Navigate and wait for JS rendering
-2. Take screenshot
-3. Extract specified content (CSS selectors or full body text)
-4. Return extracted content + screenshot path
+- Extract specified content (CSS selectors or full body text)
+- Return extracted content + screenshot path
 
 ### Branch: check_access
 
 Test whether a URL is accessible (returns full content vs abstract-only vs blocked).
 
-1. Navigate
-2. Take screenshot
-3. Classify: `full_access` / `abstract_only` / `blocked` / `captcha`
-4. Return classification + evidence (screenshot path + text sample)
+- Classify: `full_access` / `abstract_only` / `blocked` / `captcha`
+- Return classification + evidence (screenshot path + text sample)
 
 ### Output File Format
 
@@ -176,6 +158,34 @@ the defaults below.
 
 Typical targets: JS-heavy SPAs, paywalled IEEE/ACM/Springer pages, general rendered-page
 retrieval, and access checks.
+
+### Branch: fetch_papers — default order
+
+For each URL, with the wait, limit, paths and failure rule the must layer names:
+
+1. Navigate, wait, and take the screenshot
+2. Check access: look for "SECTION" or "Introduction" in body text
+3. Extract the body text
+4. If text too long: extract section-by-section via `page.query_selector`
+5. Write the extracted text
+
+**Batch reuse**: launch the browser once, create a new context per URL:
+
+```python
+browser = await p.chromium.launch(...)
+for url in urls:
+    ctx = await browser.new_context(...)
+    page = await ctx.new_page()
+    # ... navigate, extract ...
+    await ctx.close()
+await browser.close()
+```
+
+### Branch: fetch_page / check_access — default order
+
+1. Navigate (for fetch_page, wait for JS rendering)
+2. Take screenshot
+3. Extract or classify, then return, as the must layer says
 
 ### Automatic Entry Point
 
