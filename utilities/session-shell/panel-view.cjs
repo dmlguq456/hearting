@@ -335,6 +335,10 @@ const owedRequest=q=>q.side==='in'&&(q.state==='open'||q.state==='partial');
 const TABS=['work','requests','records'];
 // The rows the frame leaves the middle at least (a shorter window gives the frame's own rows first).
 const TAB_MIDDLE=8;
+// 12-02 (the yield made light): the other tabs' answer to whether the frame's three rows let their middles stand larger (`render`), kept with
+// all it was asked with but the beat's `frame`, which moves no row (colors and one-cell glyphs): a blink or a spinner's redraw asks no tab
+// again; any other change asks afresh. Only this renderer keeps it (a window taken over asks again).
+let yielded={};
 function tabView(tab,model,on){
   if(!on)return {model,tabs:false,requestKeep:REQUEST_KEEP,foldAction:'popup:MESSAGES'};
   tab=TABS.includes(tab)?tab:'work';
@@ -2545,14 +2549,12 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // stand in the requests tab alone, so any tab's middle standing larger gives them: each tab decides for itself and asks the others.)
     const atFrame=choices(),whole=middleNeed(),bare=()=>{keepSpacers=keepMetaGap=keepHeld=false;};
     const spare=view.tabs&&(keepSpacers||keepMetaGap||keepGit&&heldGitRows>0);
-    const asks=(h,self)=>TABS.some(t=>(self||t!==view.tab)&&render({...arguments[0],tab:t,height:h},true));
-    let gives=spare&&!fromTab&&asks(height),cap=0,most=null;
-    // (12-02, with the records and requests tabs' room: where the frame keeps those rows again a row or two higher, what such a tab shows beyond
-    // three, and the second rows, stand as they would there: a taller window never shows them less.)
-    if(gives){const held=need();bare();const freed=held-need();for(let j=1;j<freed&&!cap&&view.tab!=='work';j++)if(!asks(height+j,true))cap=freed-j;}
-    if(cap){const was=choices(),over=overBudget;overBudget=()=>need()>budget-cap;ladder();giveBack();most={memTwo,msgTwo,...take};overBudget=over;restore(was);}
+    let key=null;if(spare&&!fromTab)try{key=JSON.stringify([{...arguments[0],frame:0},summary,typeof sent==='function'?sent():0,new Date().getFullYear()]);}catch{}
+    if(spare&&!fromTab&&(key===null||yielded.key!==key||yielded.measure!==cellWidth))
+      yielded={key,measure:cellWidth,gives:TABS.some(t=>t!==view.tab&&render({...arguments[0],tab:t,height},true))};
+    let gives=spare&&!fromTab&&yielded.gives;
+    if(gives)bare();
     ladder();giveBack();
-    if(most){memTwo=Math.min(memTwo,most.memTwo);msgTwo=Math.min(msgTwo,most.msgTwo);for(const k of ['MEM','MESSAGES','BACKLOG'])take[k]=Math.min(take[k],Math.max(3,most[k]));}
     if(spare&&!gives&&middleNeed()<whole){
       const shown=middleNeed(),laid=choices();restore(atFrame);bare();ladder();giveBack();
       gives=middleNeed()>shown;if(!gives)restore(laid);
