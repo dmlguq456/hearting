@@ -1008,23 +1008,35 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         if(rows.length>kept.length){const last=kept.length-1,fit=clip(kept[last],inner-IND-1);kept[last]=[...fit.parts,text('…',key)];}
         top.push(...kept.map(r=>[pad(IND),...r]));
       }
-      // 12-01 (panel tabs): the tab row, `작업 │ 요청 2 │ 기록`, under NOW: the shown tab bright and bold, the others dim; the count after
-      // `요청` is the requests this session has to answer (none: no number). A press on a name shows that tab.
+      // 12-01 (panel tabs): the tab row, `작업 │ 요청 2 │ 기록`, under NOW; the count after `요청` is the requests this session has to answer
+      // (none: no number). A press on a name shows that tab.
       // 12-02: `작업 4 │ 요청 2 │ 기록`, the work tab's routes after `작업` (its press reaches the number); short of cells that count goes first.
+      // 12-02 (the person: "작업 요청 기록 탭이 좀 더 누르고 싶게"; the mixed form): no tab is dim, the shown one bold; the count to answer
+      // in the question's rose, bold, whichever tab shows; a green `•` after `요청` while messages came since the person's last input
+      // (`messages_new`; short of cells it goes after the work count, the count to answer stays). The row under it, the empty row before, is
+      // a rule as long as the tab row: `━` under the shown tab's press cells, the frame's `─` under the rest; still one of the empty rows
+      // (`spacers`, the first to go), and a press on it is the tab row's.
       if(view.tabs){
-        const tabRow=work=>{const names=[t('tab_work','작업')+(work?' '+work:''),t('tab_requests','요청')+(view.owed?' '+view.owed:''),t('tab_records','기록')],parts=[pad(IND)],spans=[];
-          let at=IND;
+        const words=[t('tab_work','작업'),t('tab_requests','요청'),t('tab_records','기록')],plain=model.no_color===true||cfg.theme==='mono';
+        const tabRow=(work,dot)=>{const parts=[pad(IND)],spans=[];let at=IND;
           TABS.forEach((name,i)=>{
             if(i){parts.push(text(' │ ','dim'));at+=3;}
-            const word=name===view.tab?{...text(names[i],'loc_repo'),bold:true}:text(names[i],'dim');
-            spans.push({left:Math.max(0,at-1),right:at+measure(names[i]),action:'tab:'+name});parts.push(word);at+=measure(names[i]);
+            const look={...text(words[i]+(i===0&&work?' '+work:'')+(i===1&&view.owed?' ':''),'loc_repo'),...(name===view.tab?{bold:true}:{dim:false})};
+            const word=[look,...(i===1&&view.owed?[{...text(String(view.owed),'g_blocked'),role:'accent',bold:true,dim:false}]:[]),
+              ...(i===1&&dot?[{...text('•','lvl_g'),dim:false,bold:plain}]:[])],w=word.reduce((n,p)=>n+measure(p.text),0);
+            spans.push({left:Math.max(0,at-1),right:at+w,action:'tab:'+name});parts.push(...word);at+=w;
           });
           return {parts,spans,at};};
-        let made=tabRow(view.work);if(made.at>inner&&view.work)made=tabRow(0);
-        topActions.set(top.length,made.spans.map(s=>({...s,right:Math.min(s.right,inner-1)})).filter(s=>s.left<inner));top.push(cut(made.parts,inner));
+        const dot=model.messages_new>0;
+        let made=tabRow(view.work,dot);if(made.at>inner&&view.work)made=tabRow(0,dot);if(made.at>inner&&dot)made=tabRow(0,false);
+        const spans=made.spans.map(s=>({...s,right:Math.min(s.right,inner-1)})).filter(s=>s.left<inner),shown=spans.find(s=>s.action==='tab:'+view.tab);
+        const end=Math.min(inner,made.at+1),l=shown?shown.left:end,r=shown?shown.right+1:end;
+        topActions.set(top.length,spans);top.push(cut(made.parts,inner));
+        spacers.add(top.length);topActions.set(top.length,spans);
+        top.push([{...text('─'.repeat(l),'dim'),role:'frame'},{...text('━'.repeat(r-l),'loc_repo'),dim:false},{...text('─'.repeat(end-r),'dim'),role:'frame'}].filter(p=>p.text));
       }
       // One empty row parts the metadata from the content below it (a session with no content has none).
-      if(content||view.tabs){spacers.add(top.length);top.push([]);}
+      else if(content){spacers.add(top.length);top.push([]);}
     }else{
       // The bottom layout has few rows: the metadata row (or rows) first, then one
       // content row; the row break parts them (no rule).
