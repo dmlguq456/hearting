@@ -40,8 +40,9 @@ def _must_layer(unit):
 
 
 HEAD = ("From `roles/fields/{field}.md`, which gives the reasons and sources. Hold these in view; they set no "
-        "order, tool or depth. They widen no scope and grant no approval; the unit's lines above win any "
-        "conflict, and a question you cannot ask a person goes in your result or blocker line.")
+        "order, tool or depth. They widen no scope and grant no permission; the unit's lines above win any "
+        "conflict. A decision only a person can make goes on your blocker line; any other open question goes in "
+        "your report.")
 
 
 def _block(field):
@@ -79,7 +80,6 @@ class FieldReferenceSelectionTest(unittest.TestCase):
         self.assertTrue(text.endswith("they can never block\n  the stage by themselves.\n\n" + _block("code").strip()))
 
     def test_the_block_head_grants_nothing_and_the_field_units_keep_their_place(self):
-        self.assertIn("they set no order, tool or depth. They widen no scope and grant no approval", HEAD)
         for unit in FIELD_UNITS:
             for field in FIELDS[1:-1]:
                 text = W.unit_persona_body(ROOT, unit, field)

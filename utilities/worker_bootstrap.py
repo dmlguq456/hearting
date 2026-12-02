@@ -243,8 +243,9 @@ def unit_field_reference(root: Path, body: str, field: str | None) -> str:
     if fundamentals:
         block = [f"## 갈래의 기본 — {field}", "",
                  f"From `roles/fields/{field}.md`, which gives the reasons and sources. Hold these in view; "
-                 "they set no order, tool or depth. They widen no scope and grant no approval; the unit's lines above "
-                 "win any conflict, and a question you cannot ask a person goes in your result or blocker line.", ""]
+                 "they set no order, tool or depth. They widen no scope and grant no permission; the unit's lines above "
+                 "win any conflict. A decision only a person can make goes on your blocker line; any other open "
+                 "question goes in your report.", ""]
         block += [f"- {line}" for line in fundamentals] + [""]
         kept[layer_at:layer_at] = block
     return "\n".join(kept).strip()
@@ -2773,9 +2774,9 @@ def render_worker_bootstrap(root: Path, worker_type: str, unit: str | None = Non
     ``roles/units/<unit>.md`` is appended as the worker persona (kernel +
     worker-type overlay + [review stance] + unit body); a unit whose ``stance:``
     resolves under ``roles/units/`` gets that text just before its body. ``field``
-    is the route's sealed field (``unit_route_field``): a unit with field-keyed
-    reference sections carries that field's only (``unit_field_reference``). Kernel
-    and overlay mechanics are unchanged.
+    is the route's sealed field (``unit_route_field``): every unit gets that field's
+    fundamentals, and a unit with field-keyed reference sections carries that field's
+    only (``unit_field_reference``). Kernel and overlay mechanics are unchanged.
     """
     if worker_type not in WORKER_TYPES:
         raise ValueError(f"invalid worker type: {worker_type}")
