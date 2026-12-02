@@ -57,13 +57,20 @@ const text=r=>r.map(p=>p.text).join('');
 const plain=v=>v.rows.map(text);
 const draw=(routes,width,height,o)=>plain(render(routes,width,height,o));
 // The box's rows, the frame and the box's own sides taken off (and the zone rules `─ dispatch ───`: this test reads the routes).
-const box=rows=>{const a=rows.findIndex(s=>/╭─ \d+ ROUTE/.test(s)),z=rows.findIndex((s,i)=>i>a&&s.startsWith('│ ╰'));
-  return rows.slice(a+1,z).map(s=>s.replace(/^│ │ ?/,'').replace(/ ?│ │$/,'').replace(/\s+$/,'')).filter(s=>!/^─ (direct|dispatch|request) ─+$/.test(s));};
+// (12-02, the work tab's boxes: each zone is a box of its own, `╭─ 2 DISPATCH ──›─╮` where its rule stood, or the one `N ROUTE` box at the tightest step; `box` is the routes' rows
+// from the first box's top to the last contiguous box's bottom, the boxes' own top and bottom lines left out.)
+const ZONE=/^│ ╭─ \d+ (ROUTE|DIRECT|DISPATCH)/;
+const box=rows=>{const a=rows.findIndex(s=>ZONE.test(s)),out=[];
+  for(let i=a;i>=0&&i<rows.length;i++){const s=rows[i];
+    if(s.startsWith('│ ╭'))continue;
+    if(s.startsWith('│ ╰')){if(ZONE.test(rows[i+1]||''))continue;break;}
+    out.push(s);}
+  return out.map(s=>s.replace(/^│ │ ?/,'').replace(/ ?│ │$/,'').replace(/\s+$/,'')).filter(s=>!/^─ (direct|dispatch|request) ─+$/.test(s));};
 const only=(route,width=44,o={})=>box(draw([route],width,60,o));
 // (11-18: `worker_box: none` draws the workers hung under the owner by `↳` with the stage line as a row of its own, the form these scenes were written in.)
 const NB={configuration:{worker_box:'none'}};
 const rowParts=(v,re)=>v.rows.find(r=>re.test(text(r)));
-// (The box's title `1 ROUTE` pulses while a route runs; it is not a route's line.)
+// (The box's title `1 ROUTE` pulses while a route runs; it is not a route's line. 12-02: a zone box's head (`2 DISPATCH`) does not beat at all, so only the tightest step's `ROUTE` box is filtered.)
 const beats=(route,o={})=>render([route],44,60,o).rows.flat().filter(p=>p.beat===true&&!/ROUTE$/.test(p.text));
 '''
 

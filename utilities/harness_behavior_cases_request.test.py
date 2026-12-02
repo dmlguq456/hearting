@@ -315,7 +315,8 @@ class HostRunR2Test(ScriptedModelTest):
 
 # The panel the session shell draws (`panel-view.cjs`), for the reader below: a request, a message with the
 # same title and a route, at the sizes a scenario's terminal gives the panel. (12-01: beside the native area the panel is one of three
-# tabs: a case's last item names its tab, `work` (the route box, one request in its zone) or `requests` (every request in one box, then MESSAGES).)
+# tabs: a case's last item names its tab, `work` (the route box, one request in its zone) or `requests` (every request in one box, then MESSAGES).
+# 12-02: the work tab shows no request, so beside the native area a request is read in the requests tab's box.)
 PANEL_SCRIPT = r"""
 const path=require('node:path'),view=require(process.argv[1]);
 const cells=s=>[...s].reduce((n,c)=>n+(/[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]/u.test(c)?2:1),0);
@@ -333,14 +334,17 @@ const quoting=['│ ╭─ ROUTE ─────────── ›─╮ │
 const cases={
  'message-only':[44,40,true,[],[message],[],'requests'],
  'message-quotes-a-box':[72,40,true,[],quoting,[],'requests'],
- 'request-and-message':[44,40,true,[req('←','request-in','open')],[message],[]],
- 'request-40':[40,40,true,[req('←','request-in','open')],[message],[]],
- 'short-no-rule':[38,8,true,[req('←','request-in','open')],[message],[]],
- 'narrow':[32,8,true,[req('←','request-in','open')],[message],[]],
+ 'request-and-message':[44,40,true,[req('←','request-in','open')],[message],[],'requests'],
+ 'request-and-message-work':[44,40,true,[req('←','request-in','open')],[message],[],'work'],
+ 'request-40':[40,40,true,[req('←','request-in','open')],[message],[],'requests'],
+ 'short-no-rule':[38,8,true,[req('←','request-in','open')],[message],[],'requests'],
+ 'narrow':[32,8,true,[req('←','request-in','open')],[message],[],'requests'],
  'bottom':[80,24,false,[req('←','request-in','open')],[message],[]],
  'requester':[44,40,true,[req('→','request-out','partial answer'),req('✓','request-done','final answer','rq-bbbbbb','→')],
+   [{...message,way:'→'}],[route('done','✓')],'requests'],
+ 'requester-bottom':[80,24,false,[req('→','request-out','partial answer'),req('✓','request-done','final answer','rq-bbbbbb','→')],
    [{...message,way:'→'}],[route('done','✓')]],
- 'requester-closed':[44,40,true,[req('✓','request-done','final answer','rq-bbbbbb','→')],[{...message,way:'→'}],[route('done','✓')]],
+ 'requester-closed':[44,40,true,[req('✓','request-done','final answer','rq-bbbbbb','→')],[{...message,way:'→'}],[route('done','✓')],'requests'],
  'requester-no-request':[44,40,true,[],[{...message,way:'→'}],[route('done','✓')]],
  // (11-27, review of #1905: a closed request whose title begins with an arrow, an older record with no tag and no direction,
  // and a newer one that carries its direction; the bottom layout at 44 cells.)
@@ -349,7 +353,7 @@ const cases={
  // (11-30, second review of #2028: a finished request is its mark alone; the other session's repository, a `·` in the title and the
  // age a cell behind the title are all on the row.)
  'done-repo-bottom-38':[38,14,false,[done('Move patch','other-sample','2m')],[],[]],
- 'done-repo-side-38':[38,11,true,[done('Move patch','other-sample','2m')],[],[]],
+ 'done-repo-side-38':[38,11,true,[done('Move patch','other-sample','2m')],[],[],'requests'],
  'done-dot-80':[80,14,false,[done('Move patch · retest','','2m')],[],[]],
  'done-age-65':[65,14,false,[done(title,'','3m',opus)],[],[]],
  'done-age-66':[66,14,false,[done(title,'','3m',opus)],[],[]],
@@ -409,7 +413,7 @@ class PanelRequestLinesTest(unittest.TestCase):
         # (c) A request: the conversation's quoted bottom border stands on the same screen row as the real box's
         # first inner row, which must not close the panel's box.
         panel = self.panels["request-and-message"]
-        top = next(i for i, row in enumerate(panel) if row.startswith("│ ╭─ ROUTE"))
+        top = next(i for i, row in enumerate(panel) if row.startswith("│ ╭─ "))
         talk = [""] * (top + 1) + ["  " + self.BOX[2]]
         self.assertEqual(self.lines("request-and-message", talk=talk), [f"← [b2] {self.TITLE} · open"])
 
@@ -421,6 +425,7 @@ class PanelRequestLinesTest(unittest.TestCase):
                          [f"← [b2] {self.TITLE} · open"])
 
     def test_a_short_or_narrow_panel_drops_the_rule_and_cuts_the_title(self):
+        # (12-02: in the requests tab's box, which has no rule: the request on its one row, the title cut.)
         for name in ("short-no-rule", "narrow"):
             rows = self.panels[name]
             self.assertFalse(any("─ request ─" in row for row in rows), "\n".join(rows))
@@ -551,13 +556,40 @@ class PanelRequestLinesTest(unittest.TestCase):
                 scenario.panel_layout(run, SimpleNamespace(), "sid-a")
 
     def test_a_finished_route_with_the_same_title_is_not_a_closed_request(self):
-        # (12-01: the work tab's request zone keeps the one request that comes first, the open one; the closed one is read where it is the one
-        # the zone shows. The requests tab's `N REQUESTS` box is no route box to the reader, so every request stands in the work tab's one.)
-        self.assertEqual(self.lines("requester", "→✓✕"), [f"→ [b2] {self.TITLE} · partial answer"])
+        # (12-02: beside the native area every request stands in the requests tab's `N REQUESTS` box, the open one first, and the
+        # work tab shows none: the finished route there is read as nothing. Under the native area the route and both requests share the
+        # route box, and only the requests are read.)
+        self.assertEqual(self.lines("requester", "→✓✕"), [f"→ [b2] {self.TITLE} · partial answer", f"✓ → [b2] {self.TITLE}"])
         self.assertEqual(self.lines("requester-closed", "→✓✕"), [f"✓ → [b2] {self.TITLE}"])   # (11-30: a finished request has `✓` alone)
         rows = self.panels["requester-no-request"]
         self.assertTrue(any(row.startswith("│ │ ✓ ") for row in rows), "\n".join(rows))
         self.assertEqual(self.lines("requester-no-request", "→✓✕"), [])
+        rows = self.panels["requester-bottom"]
+        self.assertTrue(any(row.startswith("│ │ ✓ ") and self.TITLE in row and "[b2]" not in row for row in rows), "\n".join(rows))
+        self.assertEqual(self.lines("requester-bottom", "→✓✕", cols=80, talk=()),
+                         [f"→ [b2] {self.TITLE} · partial answer", f"✓ → [b2] {self.TITLE}"])
+
+    def test_the_scenario_shows_the_requests_tab_before_it_reads(self):
+        # 12-02: a window with the session shell is pressed on `요청` in its tab row (an SGR press and release where the word's first
+        # cell stands), and the screen read after it; with no tab row (a window without a panel beside it) nothing is pressed.
+        from unittest import mock
+        work, shown, pressed = on_screen(self.panels["request-and-message-work"]), on_screen(self.panels["request-and-message"]), []
+        self.assertFalse(any(f"[b2]" in row for row in self.panels["request-and-message-work"]), "\n".join(self.panels["request-and-message-work"]))
+        screens = iter([work, shown])
+        tui = SimpleNamespace(screen=lambda: next(screens), _tmux=lambda *argv: pressed.append(argv))
+        with mock.patch.object(cases.time, "sleep", lambda seconds: None):
+            self.assertEqual(cases.RequestFlowScenario.requests_tab(tui), shown)
+        row = next(i for i, line in enumerate(work.splitlines()) if "│ 요청" in line)
+        line = work.splitlines()[row]
+        column = cells(line[:line.index("│ 요청") + 2]) + 1
+        self.assertEqual(pressed, [("send-keys", "-t", "scenario", "-l", f"\x1b[<0;{column};{row + 1}M\x1b[<0;{column};{row + 1}m")])
+        placed = {"folded": False, "panelColumn": 200 - cells(self.panels["request-and-message"][0]), "panelCols": cells(self.panels["request-and-message"][0])}
+        self.assertEqual(cases.panel_request_lines(shown, [self.TITLE], "←", layout=placed), [f"← [b2] {self.TITLE} · open"])
+        self.assertEqual(cases.panel_request_lines(work, [self.TITLE], "←", layout=placed), [])
+        pressed.clear()
+        bare = SimpleNamespace(screen=lambda: "only the conversation", _tmux=lambda *argv: pressed.append(argv))
+        self.assertEqual(cases.RequestFlowScenario.requests_tab(bare), "only the conversation")
+        self.assertEqual(pressed, [])
 
 
 class FlowVerdictTest(unittest.TestCase):

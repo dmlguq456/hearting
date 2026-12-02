@@ -36,9 +36,12 @@ class RouteBoxTest(unittest.TestCase):
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const pv=require(path.join(process.argv[1],'panel-view.cjs')),golden=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
 const txt=r=>r.map(p=>p.text).join('');
-// The route box: its top line `│ ╭─ N ROUTE` (`route N` under the native area) to its bottom line `│ ╰`.
+// The route box: its top line `│ ╭─ N DISPATCH` (`route N` under the native area) to its bottom line `│ ╰`.
 // (11-16: the QUESTIONS section is a thin box too, above it: the route box is the one whose top line names the route.)
-const boxOf=v=>{const rows=v.rows.map(txt),a=rows.findIndex(s=>/^│ ╭─ (?:\d+ ROUTE|route)/.test(s));if(a<0)return null;const b=rows.findIndex((s,i)=>i>a&&/^│ ╰/.test(s));return {a,b};};
+// (12-02, the work tab's boxes: beside the native area each zone with routes is a box of its own, `╭─ 2 DIRECT`, `╭─ 3 DISPATCH` (a zone with no route has none), the one `N ROUTE` box only at the tightest step;
+// `boxOf` is the first box's top to the last contiguous box's bottom, which is the one box where all the routes are of one zone, as in every scene here.)
+const ZONE_TOP=/^│ ╭─ (?:\d+ (?:ROUTE|DIRECT|DISPATCH)|route)/;
+const boxOf=v=>{const rows=v.rows.map(txt),a=rows.findIndex(s=>ZONE_TOP.test(s));if(a<0)return null;let b=rows.findIndex((s,i)=>i>a&&/^│ ╰/.test(s));while(ZONE_TOP.test(rows[b+1]||''))b=rows.findIndex((s,i)=>i>b+1&&/^│ ╰/.test(s));return {a,b};};
 const P=t=>({text:t}),D=t=>({text:t,dim:true});
 const cells=s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
 """
@@ -106,6 +109,11 @@ for(const c of golden.cases){
   for(const [t,st] of r)for(const ch of t){const blank=n>=from&&n<to;n++;const style=blank?pad:st,c=blank?' ':ch,last=out.at(-1);if(last&&last[1]===style)last[0]+=c;else out.push([c,style]);}
   return out;};
  const blankTime=rows=>rows.map(blankStage).map(r=>kindLine.test(textOf(r))?r.map(([t,st],i)=>[i>0&&/^ +(?:\d+h )?\d+m$/.test(t)?' '.repeat(t.length):t,st]):r);
+ // 12-02 (the work tab's boxes): beside the native area the box's top and bottom lines are the zone's (`╭─ 2 DISPATCH ── ›─╮`, where v4.36.4's were `2 ROUTE`, and a press on the top line is
+ // the box's), so there what is compared is the rows between them, the routes (the golden's and the drawn ones, with their press cells); below the native area the whole box, as before.
+ const edges=({rows,hits:hs})=>{if(!c.side)return {rows,hits:hs};
+  const keep=rows.map(r=>!/^[╭╰]/.test(textOf(r))),at=keep.map((k,i)=>k?i:-1).filter(i=>i>=0);
+  return {rows:at.map(i=>rows[i]),hits:hs.filter(h=>keep[h[0]]).map(h=>[at.indexOf(h[0]),...h.slice(1)])};};
  const unzone=(rows,hs)=>{const keep=rows.map(r=>!zoneRule(r)),at=keep.map((k,i)=>k?i:-1).filter(i=>i>=0);
   return {rows:at.map(i=>rows[i]),hits:hs.filter(h=>keep[h[0]]).map(h=>[at.indexOf(h[0]),...h.slice(1)])};};
  const mine=(rows,hs)=>{const own=new Set(hs.filter(h=>h[3]==='popup:MESSAGES'||h[3]==='tab:requests').map(h=>h[0]));
@@ -119,7 +127,7 @@ for(const c of golden.cases){
   const rowsText=v.rows.slice(b.a,b.b+1).map(txt).join('\n');
   assert(!rowsText.includes('>_'),label+'\n'+rowsText);noTool++;
  }else if(!drawn){
-  const own=unzone(blankTime(v.rows.slice(b.a,b.b+1).map(runs).map((r,i)=>i?r:unarrow(r))),hits),got=sessions(own.rows,own.hits),exp=sessions(want,c.hits);
+  const own=edges(unzone(blankTime(v.rows.slice(b.a,b.b+1).map(runs).map((r,i)=>i?r:unarrow(r))),hits)),got=sessions(own.rows,own.hits),old=edges({rows:want,hits:c.hits}),exp=sessions(old.rows,old.hits);
   // A box with no requests folds its routes one step sooner as well where the zone's rule row now takes one of its rows (the
   // rule stays while a row of its zone shows): then it draws fewer rows than the golden and the golden's rows no longer apply.
   if(got.rows.length<exp.rows.length&&c.side&&c.height<=18)soloFolded++;   // 12-01 (the tabs): the frame keeps rows as though the middle took 8, so the box folds one step sooner (<=18, was <=16)
@@ -160,6 +168,7 @@ for(const [side,width,height] of [[true,40,60],[true,54,46],[false,120,20]]){
   const a=act(i);
   // (11-17: the named zone rules (`─ dispatch ───`) have no press of their own; a request is a few rows, all of them the request's, under the `request` rule; 12-01: beside the native area the zone keeps one request.)
   // 12-01 (the tabs): the request zone's rule with a `+N` presses to the requests tab (`tab:requests`); the other rules have no press.
+  // 12-02 (the work tab's boxes): beside the native area there is no rule row and no request row any more (the zone is a box, the requests are the requests tab's): every row between the box's lines is a route's.
   const rule=s=>/^│ │ ─ (?:direct|dispatch|request) ─+(?: \+\d+ ─)? │ │$/.test(s),requestAt=rows.findIndex(s=>/^│ │ ─ request ─+(?: \+\d+ ─)? │ │$/.test(s));
   if(rule(rows[i])){assert.deepEqual(a,/\+\d+ ─ │ │$/.test(rows[i])?['tab:requests']:[],i+label);continue;}
   assert.equal(a.length,1,i+label);
@@ -168,9 +177,9 @@ for(const [side,width,height] of [[true,40,60],[true,54,46],[false,120,20]]){
  }
  // Each route's rows, from its first to its last (the workers' box with it), open that route.
  const first=id=>v.hits.find(h=>h.action==='popup:ROUTE:'+id).row,last=id=>v.hits.filter(h=>h.action==='popup:ROUTE:'+id).at(-1).row;
- assert(first('rt-1111111111111111')===b.a+2&&last('rt-1111111111111111')<first('rt-2222222222222222'),label);
- assert(v.hits.filter(h=>h.action==='popup:MESSAGES'&&h.row>b.a&&h.row<b.b).length>=2,label);
- assert(rows.slice(b.a+1,b.b).filter(s=>/^│ │ [→←✓✕] \[/.test(s)).length===(side?1:2),label);   // 12-01: one request beside the native area (`REQUEST_KEEP`), two below it
+ assert(first('rt-1111111111111111')===b.a+(side?1:2)&&last('rt-1111111111111111')<first('rt-2222222222222222'),label);   // (12-02: beside the native area the first route's row is right under the zone box's top line, no rule between)
+ assert.equal(v.hits.filter(h=>/^(popup:MESSAGES|tab:requests)$/.test(h.action)&&h.row>b.a&&h.row<b.b).length>=2,!side,label);   // (12-02: the requests are below the native area's only)
+ assert(rows.slice(b.a+1,b.b).filter(s=>/^│ │ [→←✓✕] \[/.test(s)).length===(side?0:2),label);   // 12-02: no request beside the native area (the requests tab's), two below it
  // Nothing opens in place any more.
  assert(!v.hits.some(h=>/^(route|request|message|read)[:-]|^route$/.test(h.action)),JSON.stringify(v.hits));
 }
@@ -202,7 +211,8 @@ context.set({top:4,bottom:12,offset:0,max:0,step:3},0);context.mouse(65,93+1+10,
 // The panel paints the window the host keeps (its border counts what it hides).
 const many={...golden.scenes.na,routes:Array.from({length:6},(_,i)=>({...golden.scenes.na.routes[1],id:'rt-'+String(i).repeat(16),title:'route '+i})),route_count:6,route_total:6};
 // (12-02: at 18 rows the frame's rows without a word give way to the box that scrolls; at 17 it still hides two routes.)
-const at=s=>pv.render({width:40,height:17,side:true,fill:true,model:many,state:'working',configuration:{},routeScroll:s});
+// (12-02, the work tab's boxes: no request stands in the work tab, so the six routes stand whole down to 16 rows; the box hides two of them, four standing, at 14 rows, was 17.)
+const at=s=>pv.render({width:40,height:14,side:true,fill:true,model:many,state:'working',configuration:{},routeScroll:s});
 const top=at(0),down=at(2);assert(top.routeArea&&top.routeArea.max>0,JSON.stringify(top.routeArea));
 assert.notDeepEqual(top.rows.map(txt),down.rows.map(txt));assert(down.rows.map(txt).some(s=>/ ↑ 2 more ›─╮/.test(s)),down.rows.map(txt).join('\n'));
 assert.equal(down.routeArea.offset,2);
@@ -212,10 +222,12 @@ assert.equal(down.routeArea.offset,2);
         # Item 3: the requests stand in the route box (after the routes, under the `request` rule), and
         # MESSAGES draws the messages alone (its `+N` counts messages); the MESSAGES popup still reads the
         # requests whole (their numbers, reports and body) before the messages.
+        # (12-02, the work tab's boxes: beside the native area the work tab shows no request; they stand once, in the requests tab's box.)
         self.node(self.HEAD + r"""
 const scene=golden.scenes.na;
 // 12-01 (the tabs): beside the native area the route box's request zone keeps the one request (the rule's `+N` counts the other, a press on it goes to the requests tab);
 // the requests tab holds both in its own box (`2 REQUESTS`) and MESSAGES under it. Below the native area the box keeps its two requests as before.
+// 12-02 (the work tab's boxes): the work tab keeps none of them now (the requests tab holds both); below the native area nothing changed.
 const requestRow=s=>/^│ │ (← \[e7\]|→ \[52\])/.test(s);
 const checkMessages=(rows,m,side,label)=>{
  // MESSAGES: the three messages, one row each beside the native area (11-26 panel B: no body row; 12-02: a long one on two rows), two below it, no `+N`
@@ -229,14 +241,16 @@ for(const [side,width,height] of [[true,40,60],[true,32,46],[false,120,20]]){
  const v=pv.render({width,height,side,fill:side,model:scene,state:'working',configuration:{}});
  const rows=v.rows.map(txt),b=boxOf(v),label=side+' '+width+'\n'+rows.join('\n');
  // (11-17: the title counts the routes alone, the requests are the box's `request` zone, named by its rule.)
- assert(rows[b.a].includes(side?'╭─ 2 ROUTE':'╭─ route 2')&&!/REQUEST|request \d/.test(rows[b.a]),label);
- // (The one `request` rule, with a `+1` beside the native area.)
+ // 12-02 (the work tab's boxes): beside the native area the box is the zone's, `2 DISPATCH`, and the work tab shows no request at all (no `request` rule, no `+N`, no request row, no MESSAGES, no press to them): they stand once, in the requests tab, below.
+ assert(rows[b.a].includes(side?'╭─ 2 DISPATCH':'╭─ route 2')&&!/REQUEST|request \d/.test(rows[b.a]),label);
+ // (The one `request` rule below the native area, none beside it.)
  const rules=rows.slice(b.a+1,b.b).filter(s=>/^│ │ ─ request ─+(?: \+1 ─)? │ │$/.test(s)).length;
- assert.equal(rules,1,label);
- assert.equal(rows.slice(b.a+1,b.b).some(s=>/^│ │ ─ request ─+ \+1 ─ │ │$/.test(s)),side,label);
- // The request rows stand in the box, once each (`← [e7] 검토 요청…`, `→ [52] frames…`): beside the native area the one, below it the two.
+ assert.equal(rules,side?0:1,label);
+ assert(!rows.slice(b.a+1,b.b).some(s=>/^│ │ ─ request ─+ \+\d+ ─ │ │$/.test(s)),label);
+ if(side)assert(!rows.some(s=>/─ request ─|^│ MESSAGES|\+\d+ ─/.test(s))&&!v.hits.some(h=>h.action==='popup:MESSAGES'||h.action==='tab:requests'&&h.row>=b.a&&h.row<=b.b),label);
+ // The request rows stand in the box, once each (`← [e7] 검토 요청…`, `→ [52] frames…`): below the native area the two, beside it none.
  const inBox=rows.slice(b.a+1,b.b).filter(requestRow),outside=[...rows.slice(0,b.a),...rows.slice(b.b+1)].filter(requestRow);
- assert(inBox.length===(side?1:2)&&outside.length===0,label);
+ assert(inBox.length===(side?0:2)&&outside.length===0,label);
  if(!side){const m=rows.findIndex(s=>/^│ (MESSAGES|messages)/.test(s));assert(m>b.b,label);checkMessages(rows,m,side,label);}
 }
 // The requests tab: no route box, both requests once in the `2 REQUESTS` box, MESSAGES under it with its three messages.
@@ -274,21 +288,24 @@ for(const side of [true,false])for(let height=8;height<=60;height+=side?1:4)for(
  assert(/⚙   ▾ │$/.test(rows.at(-2)),label);
  if(height>=10&&w>=28){assert(rows.some(r=>/QUESTIONS/.test(r)),'the question head stays\n'+label);assert(rows.some(r=>r.includes('◑ 답 대기 · route')),'its first row stays\n'+label);}
  // (11-16: the QUESTIONS section is a thin box too: at most one box of its own, and the route box one of its own.)
- const tops=rows.filter(r=>/^│ ╭/.test(r)).length,bottoms=rows.filter(r=>/^│ ╰/.test(r)).length,routeTops=rows.filter(r=>/^│ ╭─ (?:\d+ ROUTE|route)/.test(r)).length;
+ const tops=rows.filter(r=>/^│ ╭/.test(r)).length,bottoms=rows.filter(r=>/^│ ╰/.test(r)).length,routeTops=rows.filter(r=>ZONE_TOP.test(r)).length;   // (12-02: the model's four routes are all of one zone, `4 DISPATCH`: one box)
  assert(tops===bottoms&&routeTops<=1&&tops-routeTops<=1,label);
  const b=boxOf(v);
  if(b){boxes++;
   // Inside the box every row is the box's own (its side lines), and a press there opens a popup of its routes or requests.
+  // 12-02 (the work tab's boxes): beside the native area a press in the box is a route's (the work tab has no request: no MESSAGES, no `tab:requests` press in the middle).
   for(let i=b.a+1;i<b.b;i++){assert(/^│ (│ .* │|├─+┤) │$/.test(rows[i]),i+'\n'+label);
-   for(const h of v.hits.filter(h=>h.row===i))assert(/^(popup:(ROUTE:rt-|MESSAGES$)|tab:requests$)/.test(h.action),h.action+'\n'+label);}
+   for(const h of v.hits.filter(h=>h.row===i))assert((side?/^popup:ROUTE:rt-/:/^(popup:(ROUTE:rt-|MESSAGES$)|tab:requests$)/).test(h.action),h.action+'\n'+label);}
   const shown=new Set(v.hits.filter(h=>h.row>b.a&&h.row<b.b).map(h=>h.action).filter(a=>a.startsWith('popup:ROUTE:'))).size;
   const hidden=(rows.slice(b.a,b.b+1).join('').match(/[↑↓] (\d+) more(?= ─| ·)/g)||[]).reduce((n,m)=>n+Number(m.match(/\d+/)[0]),0);
   // 12-01 (the tabs): beside the native area the request zone keeps one request; the others are counted by a `+N` on the zone's rule (or on the border where the rule is gone).
   const otherRequests=side?(rows.slice(b.a,b.b+1).join('').match(/\+(\d+) ─/g)||[]).reduce((n,m)=>n+Number(m.match(/\d+/)[0]),0):0;
   if(hidden)scrolled++;
   // Routes and requests shown plus those the border counts are all of them.
+  // 12-02 (the work tab's boxes): beside the native area the work tab shows no request (no row, no `+N`), so the four routes are all there is (below it, with its two requests: six, as before).
   const requests=rows.slice(b.a+1,b.b).filter(s=>/^│ │ (?:[→←]|[✓✕](?: [→←])?) \[/.test(s)).length;
-  assert.equal(shown+requests+hidden+otherRequests,6,label);
+  if(side)assert.equal(requests+otherRequests,0,label);
+  assert.equal(shown+requests+hidden+otherRequests,side?4:6,label);
   if(v.routeArea)assert(v.routeArea.top===b.a&&v.routeArea.bottom===b.b,JSON.stringify(v.routeArea)+label);
  }
 }

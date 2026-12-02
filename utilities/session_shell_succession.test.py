@@ -857,10 +857,12 @@ class SessionShellSuccessionTest(unittest.TestCase):
         os.replace(cache.with_suffix('.new'), cache)
         window.until('ROUTE_PAGE'); window.pump(.5)
         # 11-15 (popup design E): a press on the ROUTE section opens the routes popup over the window.
+        # (12-02: the work tab's routes stand in a box per zone, this one's `1 DISPATCH`.)
         point = None
         for y, line in enumerate(window.screen()['lines']):
-            if '1 ROUTE ' in line and '─' in line:
-                point = (line.index('1 ROUTE')+2, y+1)
+            head = next((word for word in ('1 ROUTE ', '1 DISPATCH ', '1 DIRECT ') if word in line), None)
+            if head and '─' in line:
+                point = (line.index(head)+2, y+1)
         self.assertIsNotNone(point, window.screen()['lines'])
         window.type('\x1b[<0;%d;%dM\x1b[<0;%d;%dm' % (point[0], point[1], point[0], point[1])); window.until('╰─ ')
         # The popup read the synthetic view model: nothing here collects this machine's sessions.

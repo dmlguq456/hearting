@@ -10,6 +10,8 @@ The person (11-30, watching the panel): "그 답 대기에 답하기는 그냥 �
   press on it opens the question popup;
 * the route box's `request` zone shows three requests at most: the ones this session has to answer first, then the ones that just brought
   news, then the rest; the others are `+N` on the zone's rule, a press on it opens MESSAGES (where all of them read whole);
+  (12-02, the work tab's boxes: beside the native area the work tab shows no request at all, they are the requests tab's `N REQUESTS` box; the bottom layout keeps
+  the zone's three and its `+N`;)
 * the backend marks a sent request that has just brought an answer, a refusal or a withdrawal (`news`).
 """
 import os
@@ -181,7 +183,7 @@ const twelve=[
   q('rq-11','→','[a9]','Sent and waiting number nine','open','request-out','11m'),
   q('rq-12','→','[aa]','Sent and waiting number ten','open','request-out','9m'),
 ];
-// `rule` is the request zone's rule, or (the requests tab, which has none) the top line of its `N REQUESTS` box.
+// `rule` is the request zone's rule, or (the requests tab, which has none) the top line of its `N REQUESTS` box. (12-02: the work tab has neither, `rule` is -1 there.)
 const rowsOf=(v)=>{const rows=lines(v),rule=rows.findIndex(s=>/^│ (│ ─ request ─|╭─ \d+ REQUESTS)/.test(s)),end=rows.findIndex((s,i)=>i>rule&&/^│ ╰/.test(s));return {rows,rule,end,body:rule<0?[]:rows.slice(rule+1,end)};};
 """
 
@@ -196,18 +198,18 @@ class RequestFoldTest(unittest.TestCase):
 for(const width of [50,36]){
  // 12-01: beside the native area the work tab's request zone keeps ONE request (two rows); the other eleven are `+11` on the zone's rule,
  // and a press on the count shows the requests tab.
+ // 12-02 (the work tab's boxes): the work tab shows no request at all: no zone rule, no request row, no `+11`, no press on the middle that shows the requests; the tab
+ // row stands, and its `요청` still shows the requests tab.
  const v=draw({width,model:{requests:twelve}}),{rows,rule,end,body}=rowsOf(v),label=width+'\n'+rows.join('\n');
- assert(rule>0&&end>rule,label);
- assert.equal(body.length,2,label);
- assert(/^│ │ ─ request ─+ \+11 ─ │ │$/.test(rows[rule]),label);
- const count=v.rows[rule].find(p=>p.text==='+11');assert(count&&count.foreground===253,JSON.stringify(v.rows[rule]));
- assert.deepEqual(act(v,rule),['tab:requests'],label);
+ assert(rule<0&&body.length===0,label);
+ assert(!rows.some(r=>/^│ │ [→←✓✕] |─ request ─|\+\d|REQUESTS|╭─/.test(r)),label);
+ const tabRow=rows.findIndex(r=>/작업.*요청.*기록/.test(r));assert(tabRow>0,label);
+ assert.deepEqual(v.hits.filter(h=>/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)&&h.row!==tabRow),[],label);
  for(const r of rows)assert.equal(cells(r),width,label);
- // The route's title still counts nothing but routes (`ROUTE`).
- assert(rows.some(r=>/╭─ ROUTE ─/.test(r)),label);
  // The requests tab holds all twelve in a box of its own, no zone rule, `12 REQUESTS` for its title.
  const all=rowsOf(draw({width,tab:'requests',model:{requests:twelve}}));
  assert(all.rule>0&&all.body.length===24&&!all.rows.some(r=>/─ request ─|\+\d/.test(r)),all.rows.join('\n'));
+ assert(/^│ ╭─ 12 REQUESTS ─+ ›─╮ │$/.test(all.rows[all.rule]),all.rows.join('\n'));
  // The bottom layout has no tabs: three requests, the other nine `+9`, a press opens MESSAGES.
  const bv=draw({width,side:false,model:{requests:twelve}}),bo=rowsOf(bv),bl=width+' bottom\n'+bo.rows.join('\n');
  assert(bo.rule>0&&bo.body.length===3,bl);
@@ -229,8 +231,9 @@ for(const width of [50,36]){
  // The news's own words stay.
  assert(body[5].includes('partial answer')||body[5].includes('Review came'),label);
  // The work tab keeps the first of them alone.
- const work=rowsOf(draw({width,model:{requests:twelve}})).body;
- assert(work.length===2&&work[0].includes('← [b1]'),label);
+ // 12-02 (the work tab's boxes): the work tab shows none of them.
+ const work=rowsOf(draw({width,model:{requests:twelve}}));
+ assert(work.rule<0&&work.body.length===0&&!work.rows.some(r=>/\[b1\]/.test(r)),label);
  // The bottom layout keeps the first three.
  const bottom=rowsOf(draw({width,side:false,model:{requests:twelve}})).body;
  assert(bottom[0].includes('← [b1]')&&bottom[1].includes('← [b2]')&&bottom[2].includes('→ [a4]'),label);
@@ -241,7 +244,7 @@ for(const width of [50,36]){
 // Nothing to answer, news on the last: it comes up to the top.
 {const out=twelve.filter(r=>r.kind!=='request-in'),hs=heads({tab:'requests',model:{requests:out}}),one=heads({model:{requests:out}});
  assert(hs[0].includes('→ [a4]')&&hs[1].includes('→ [a1]')&&hs[2].includes('→ [a2]'),hs.join('\n'));
- assert(one.length===1&&one[0].includes('→ [a4]'),one.join('\n'));}
+ assert(one.length===0,one.join('\n'));}   // (12-02: the work tab's one request is gone with its zone: it shows none)
 """)
 
     def test_few_requests_stand_whole_and_without_a_count(self):
@@ -256,13 +259,11 @@ for(const n of [1,2,3]){
  assert(/^│ │ ─ request ─+ │ │$/.test(b.rows[b.rule])&&!/\+\d/.test(b.rows[b.rule]),b.rows.join('\n'));
 }
 // The work tab keeps one: a single request stands whole and without a count, two or three leave `+1`, `+2` that press to the requests tab.
-{const v=draw({model:{requests:twelve.slice(0,1)}}),{rows,rule,body}=rowsOf(v);
- assert.equal(body.length,2,rows.join('\n'));
- assert(/^│ │ ─ request ─+ │ │$/.test(rows[rule])&&!/\+\d/.test(rows[rule]),rows.join('\n'));
- assert.deepEqual(act(v,rule),[]);}
-for(const n of [2,3]){const v=draw({model:{requests:twelve.slice(0,n)}}),{rows,rule,body}=rowsOf(v);
- assert.equal(body.length,2,rows.join('\n'));assert(new RegExp(' \\+'+(n-1)+' ─ │ │$').test(rows[rule]),rows.join('\n'));
- assert.deepEqual(act(v,rule),['tab:requests']);}
+// 12-02 (the work tab's boxes): the work tab shows none, whatever their number: no zone rule, no row, no count, no press that shows the requests but the tab row's.
+for(const n of [1,2,3]){const v=draw({model:{requests:twelve.slice(0,n)}}),{rows,rule,body}=rowsOf(v),tabRow=rows.findIndex(r=>/작업.*요청.*기록/.test(r));
+ assert(rule<0&&body.length===0&&tabRow>0,rows.join('\n'));
+ assert(!rows.some(r=>/^│ │ [→←✓✕] |─ request ─|\+\d/.test(r)),rows.join('\n'));
+ assert.deepEqual(v.hits.filter(h=>/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)&&h.row!==tabRow),[],rows.join('\n'));}
 // Bottom, four: three and `+1`.
 {const v=draw({side:false,model:{requests:twelve.slice(0,4)}}),{rows,rule,body}=rowsOf(v);assert.equal(body.length,3,rows.join('\n'));assert(/ \+1 ─ │ │$/.test(rows[rule]),rows.join('\n'));}
 """)
@@ -272,11 +273,9 @@ for(const n of [2,3]){const v=draw({model:{requests:twelve.slice(0,n)}}),{rows,r
 for(const width of [50,36])for(let h=14;h<=70;h++){
  const v=draw({width,height:h,model:{requests:twelve}}),rows=lines(v),label=width+'x'+h+'\n'+rows.join('\n');
  assert(rows.length<=h&&rows.every(r=>cells(r)===width),label);
+ // 12-02 (the work tab's boxes): the work tab shows no request at any height, so no zone rule and no count of the eleven.
  const shown=rows.filter(r=>/^│ │ [→←✓✕] /.test(r)).length;
- assert(shown<=1,label);
- // Where the zone's rule stands the count is the eleven that are not drawn.
- const rule=rows.find(r=>/^│ │ ─ request ─/.test(r));
- if(rule)assert(/\+11 ─ │ │$/.test(rule),label);
+ assert(shown===0&&!rows.some(r=>/^│ │ ─ request ─|\+11/.test(r)),label);
  // The bottom layout keeps three and nine.
  const b=lines(draw({width,height:h,side:false,model:{requests:twelve}})),bshown=b.filter(r=>/^│ │ [→←✓✕] /.test(r)).length,brule=b.find(r=>/^│ │ ─ request ─/.test(r));
  assert(b.length<=h&&b.every(r=>cells(r)===width)&&bshown<=3,width+'x'+h+' bottom\n'+b.join('\n'));

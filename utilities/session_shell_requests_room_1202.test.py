@@ -9,7 +9,8 @@
    `session_shell_records_room_1202`, whose frame tests take a two-row message input);
 4. a press on a message's second row opens the MESSAGES popup, as its first row does;
 5. the bottom layout keeps its three two-row messages, and the folded strip, the settings screen and the work and records tabs do not change
-   with the messages' text.
+   with the messages' text (12-02, the work tab's boxes: but for the frame's three rows without a word, which go where the requests tab's
+   middle stands larger too).
 """
 import os
 import sys
@@ -212,10 +213,25 @@ class RequestsRoom(unittest.TestCase):
         cases += [dict(form, messages="none") for form in forms[3:]]
         views = render(*cases)
         pairs = len(forms) * 2
+
+        def alike(a, b, case):
+            if a["json"] == b["json"]:
+                return
+            # 12-02 (the work tab's boxes): the frame's three rows without a word go where the work tab's or the requests tab's middle stands
+            # larger, and the messages are the requests tab's: a tab may then stand with those rows given, its frame's words the same and its
+            # middle showing no less
+            self.assertIn("tab", case)
+            words = lambda rows: [row for row in rows if row.strip("│ ") and set(row.strip("│ ")) - {"─"}]
+            (head, foot, rest), (head2, foot2, rest2) = frame(a["rows"]), frame(b["rows"])
+            self.assertEqual(words(head + rest), words(head2 + rest2), case)
+            more, less = (a, b) if len(head + rest) < len(head2 + rest2) else (b, a)
+            middle = lambda rows: words(rows[len(frame(rows)[0]):frame(rows)[1]])
+            self.assertGreaterEqual(len(middle(more["rows"])), len(middle(less["rows"])), case)
+
         for i in range(0, pairs, 2):
-            self.assertEqual(views[i]["json"], views[i + 1]["json"], cases[i])
+            alike(views[i], views[i + 1], cases[i])
         for k, view in enumerate(views[pairs:]):
-            self.assertEqual(view["json"], views[(3 + k) * 2]["json"], cases[pairs + k])
+            alike(view, views[(3 + k) * 2], cases[pairs + k])
 
 
 if __name__ == "__main__":

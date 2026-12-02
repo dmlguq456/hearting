@@ -89,7 +89,8 @@ assert(/→ \[6c\] claude · 3m · steer · 보냄$/.test(rows[0]),rows[0]);
 const why='전달 대기 · 입력창에 글 있음 · 보내거나 지우면 받음';
 const request={id:'rq-1',way:'→',glyph:'→',who:'[6c]',title:'검토 요청 — 셸 패널 시안',status:why,status_head:'전달 대기',age:'3m',kind:'request-out',state:'open',side:'out',delivery:'waiting',details:[],body:[]};
 const sentRequest={...request,status:'보냄',status_head:undefined};
-const forms=(q,width)=>{const v=render([],width,40,{model:{requests:[q],messages:[]}});return plain(v).filter(s=>/→ \[6c\]|검토|전달|보냄|입력창/.test(s));};
+// (12-02, the work tab's boxes: the work tab shows no request, so the request forms are read in the requests tab's REQUESTS box.)
+const forms=(q,width)=>{const v=render([],width,40,{tab:'requests',model:{requests:[q],messages:[]}});return plain(v).filter(s=>/→ \[6c\]|검토|전달|보냄|입력창/.test(s));};
 for(const width of [40,50,60]){const rows=forms(request,width);assert(rows.some(s=>s.includes('전달 대기')),width+'\n'+rows.join('\n'));
  for(const s of rows)assert(cells(s)<=width,s);}
 assert(forms(sentRequest,40).some(s=>s.includes('보냄')));

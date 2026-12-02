@@ -97,8 +97,13 @@ for(const side of [true,false])for(const width of side?[36,44,50,60,69]:[100,140
  // (12-02: the records tab's MEM has its own form, five records on up to two rows each: `session_shell_records_room_1202.test.py`.)
  const own=tab==='records'?[section('MEM')]:[],mine=lines(a),changed=new Set(own.flatMap(f=>f(mine)));
  const main=lines(b),gone=new Set([...away,...own].flatMap(f=>f(main)));
- const want=main.filter((l,i)=>!gone.has(l)&&!empty(l)&&!(/^│ ─+ │$/.test(l.text)&&/⚙/.test(main[i+1].text)));
- const got=mine.filter(l=>!changed.has(l)&&!empty(l)&&!/^│  작업( \d+)? │ 요청 │ 기록/.test(l.text));
+ // (12-02, the work tab's boxes: main's one `1 ROUTE` box with its `─ dispatch` rule is the work tab's `1 DISPATCH` box, one row less; the route rows, the bottom line and
+ // the presses stand alike, and the box's top line is read by its name and its presses alone.)
+ const boxTop=l=>/^│ ╭─ \d+ (ROUTE|DIRECT|DISPATCH) /.test(l.text),zoneRule=l=>/^│ │ ─ (direct|dispatch) /.test(l.text),topOnly=l=>boxTop(l)?{text:'(box top)',parts:[],hits:l.hits}:l;
+ const work=tab==='work';
+ const want=main.filter((l,i)=>!gone.has(l)&&!empty(l)&&!(/^│ ─+ │$/.test(l.text)&&/⚙/.test(main[i+1].text))&&!(work&&zoneRule(l))).map(l=>work?topOnly(l):l);
+ const got=mine.filter(l=>!changed.has(l)&&!empty(l)&&!/^│  작업( \d+)? │ 요청 │ 기록/.test(l.text)).map(l=>work?topOnly(l):l);
+ if(work&&height>=18){assert.equal(mine.filter(l=>/^│ ╭─ 1 DISPATCH /.test(l.text)).length,1,where+' the route zone box');assert.equal(main.filter(l=>/^│ ╭─ 1 ROUTE /.test(l.text)).length,1,where);}
  assert.equal(lines(a).filter(l=>/^│  작업( \d+)? │ 요청 │ 기록/.test(l.text)).length,1,where);
  if(height>=18)assert.deepEqual(got,want,where);
  else{const head=got.findIndex(l=>/NOW/.test(l.text))+1;assert(head>0,where);
@@ -124,7 +129,10 @@ for(const width of [36,44,50,60,69]){
  const block=(s,head)=>{const i=s.below.findIndex(q=>head.test(str(q)));if(i<0)return [];let j=i+1;while(j<s.below.length&&!/^│ (MEM|MESSAGES)|^│ ─+ │$|⚙/.test(str(s.below[j])))j++;return s.below.slice(i,j);};
  const rule=q=>/^│ ─+ │$/.test(str(q)),without=s=>s.below.filter(q=>!rule(q)&&!block(s,/^│ MESSAGES/).includes(q)&&!block(s,/^│ MEM/).includes(q));
  assert.deepEqual(x.above,y.above,width+' above');assert.deepEqual(x.bottom,y.bottom,width+' bottom line');
- assert.deepEqual(x.below.filter(q=>!rule(q)),without(y),width+' below (the route box and the rest, without the sections that live in the other tabs)');
+ // (12-02, the work tab's boxes: main's one `1 ROUTE` box and its `─ dispatch` rule are the work tab's `1 DISPATCH` box, one row less; the route rows and the bottom line stand alike.)
+ const boxTop=q=>/^│ ╭─ \d+ (ROUTE|DIRECT|DISPATCH) /.test(str(q)),zoneRule=q=>/^│ │ ─ (direct|dispatch) /.test(str(q));
+ assert.equal(x.below.filter(q=>/^│ ╭─ 1 DISPATCH /.test(str(q))).length,1,width+' the route zone box');assert.equal(y.below.filter(q=>/^│ ╭─ 1 ROUTE /.test(str(q))).length,1,width);
+ assert.deepEqual(x.below.filter(q=>!rule(q)&&!boxTop(q)),without(y).filter(q=>!zoneRule(q)&&!boxTop(q)),width+' below (the route box and the rest, without the sections that live in the other tabs)');
  assert.deepEqual(z.above,y.above,width+' above (requests)');assert.deepEqual(z.bottom,y.bottom,width+' bottom line (requests)');
  assert.deepEqual(block(z,/^│ MESSAGES/),block(y,/^│ MESSAGES/),width+' the messages as they were');assert(block(z,/^│ MESSAGES/).length>0,width);
  // The box is two rows shorter (no choices row, and 11-30 no row of its own for the action: it ends the wait's row); the rest of it: the sent line as it was, then the wait's row.

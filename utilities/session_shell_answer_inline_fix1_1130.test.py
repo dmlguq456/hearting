@@ -176,8 +176,9 @@ for(const state of ['open','partial']){
   const requests=[request(0,'in','preparing'),request(1,'in','open'),request(2,'in',state),request(3,'in','open')];
   const v=draw({requests,rs:[]});
   // 12-01: the work tab's request zone keeps one request; the preparing one gives its slot to the first answerable.
-  assert.deepEqual(keys(v),['[k1]'],dump(v));
-  assert.match(dump(v),/─ request ─+ \+3 ─/);
+  // 12-02 (the work tab's boxes): the work tab shows no request (no zone, no `+3`); the requests tab gives the preparing one's slot to the answerable ones.
+  assert.deepEqual(keys(v),[],dump(v));
+  assert.doesNotMatch(dump(v),/─ request ─|\+3|REQUESTS/);
   const all=draw({requests,rs:[],tab:'requests'});
   assert.deepEqual(keys(all),['[k1]','[k2]','[k3]','[k0]'],dump(all));
 }
@@ -191,8 +192,11 @@ const extra={...lower,git_side:[span('main'),span(' ✓')],context_side:[span('�
   usage:[...usage,{harness:'opencode',parts:[span('5h '),span('30%')]}]};
 const failures=[];
 // 12-01: the work tab's one kept request is the news; the requests tab scrolls them all in place, the news first.
-assert.deepEqual(keys(draw({height:28,requests,extra})),['[k7]']);
-for(const height of [28,25]){
+// 12-02 (the work tab's boxes): the work tab shows no request, the news included.
+assert.deepEqual(keys(draw({height:28,requests,extra})),[]);
+// (12-02, the work tab's boxes: the requests tab's middle stands larger where the frame's three rows without a word give way, so 28 rows no longer scroll the
+// seven requests, nor does 24 (it shows all seven); the heights that scroll are 25 (six shown) and 22 (five shown): 28 → 25, 25 → 22.)
+for(const height of [25,22]){
   const start=draw({height,requests,extra,tab:'requests',rs:[]});
   try{
     assert.equal(start.routeArea.max>0,true,dump(start));
@@ -212,10 +216,11 @@ for(const height of [28,25]){
 }
 const rs=[route('dispatch-idle','dispatch','idle'),route('direct-working','direct'),route('dispatch-working')];
 // (12-02: from 21 rows the frame's three rows without a word give way to the box and the three routes stand whole; 20 rows still scroll.)
-const start=draw({height:20,requests,rs,extra}),seen=new Set();
+// (12-02, the work tab's boxes: the work tab shows no request, so the zones' boxes stand whole down to 16 rows and 15 rows still scroll: 20 → 15.)
+const start=draw({height:15,requests,rs,extra}),seen=new Set();
 assert(start.routeArea.max>0,dump(start));
 for(let scroll=0;scroll<=start.routeArea.max;scroll++){
-  for(const h of draw({height:20,requests,rs,scroll,extra}).hits){
+  for(const h of draw({height:15,requests,rs,scroll,extra}).hits){
     if(h.action.startsWith('popup:ROUTE:'))seen.add(h.action.slice(12));
   }
 }
@@ -228,27 +233,27 @@ assert.deepEqual(failures,[]);
 const requests=Array.from({length:12},(_,i)=>request(i+1,'out','open'));
 for(const rs of [routes,[]]){
   // 12-01: the work tab keeps one request; the count `+11` stays on the zone rule (or the lower border) and presses to the requests tab.
-  const start=draw({height:14,requests,extra:lower,rs});
-  assert(start.routeArea,dump(start));
-  assert.equal(start.routeArea.max>0,rs.length>0,dump(start));
-  const end=draw({height:14,requests,extra:lower,rs,scroll:start.routeArea.max});
-  for(const v of rs.length?[start,end]:[start]){
-    const rows=lines(v),count=rows.findIndex(l=>l.includes('+11')),top=v.routeArea.top,bottom=v.routeArea.bottom;
-    assert(count>top&&count<=bottom+1,dump(v));
-    const startOfCount=cells(rows[count].split('+11')[0]);
-    const clicks=(y,x)=>v.hits.filter(h=>h.row===y&&h.left<=x&&h.right>=x).map(h=>h.action);
-    assert.deepEqual(clicks(count,startOfCount),['tab:requests'],dump(v));
-    assert.deepEqual(clicks(top,rows[top].indexOf('ROUTE')),['popup:ROUTE'],dump(v));
-    assert(!rows.some(l=>/MESSAGES|MEM /.test(l)),dump(v));
-  }
+  // 12-02 (the work tab's boxes): the work tab shows no request, so no count of folded ones either: at height 14 its routes stand whole in their zone's box (the
+  // box takes the rows the request zone took: `max` 2 → 0), a press on the box's top line opens the ROUTE popup, and nothing in the middle shows the requests or MESSAGES.
+  const start=draw({height:14,requests,extra:lower,rs}),rows=lines(start),tabRow=rows.findIndex(l=>/작업.*요청.*기록/.test(l));
+  assert(!rows.some(l=>/\+11|MESSAGES|MEM |REQUESTS|\[k\d+\]/.test(l)),dump(start));
+  assert.deepEqual(start.hits.filter(h=>/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)&&h.row!==tabRow),[],dump(start));
+  assert.equal(keys(start).length,0,dump(start));
   if(rs.length){
-    assert.match(lines(start)[start.routeArea.bottom],/↓\s*\d/,dump(start));
-    assert(keys(end).length>0&&keys(start).length===0,dump(end));
-  }else assert.equal(keys(start).length,1,dump(start));
-  // The requests tab holds them all, scrolling in place at the same height.
+    assert(start.routeArea&&start.routeArea.max===0,dump(start));
+    const top=start.routeArea.top;
+    const clicks=(y,x)=>start.hits.filter(h=>h.row===y&&h.left<=x&&h.right>=x).map(h=>h.action);
+    assert.deepEqual(clicks(top,rows[top].indexOf('DISPATCH')),['popup:ROUTE'],dump(start));
+    assert.equal(rows.filter(l=>/Route (alpha|beta|gamma)/.test(l)).length,3,dump(start));
+  }else assert(!start.routeArea&&!rows.some(l=>/^│ ╭─/.test(l)),dump(start));
+  // The requests tab holds them all, scrolling in place at the same height; the count is `↓ 11 more` on its lower border, the request's row presses MESSAGES.
   const all=draw({height:14,requests,extra:lower,rs,tab:'requests'});
   assert(all.routeArea&&all.routeArea.max>0&&lines(all).some(l=>l.includes('12 REQUESTS')),dump(all));
   assert.match(lines(all)[all.routeArea.bottom],/↓\s*11 more/,dump(all));
+  assert.deepEqual(all.hits.filter(h=>h.row===all.routeArea.top+1).map(h=>h.action),['popup:MESSAGES'],dump(all));
+  assert.deepEqual(keys(all),['[k1]'],dump(all));
+  const end=draw({height:14,requests,extra:lower,rs,tab:'requests',scroll:all.routeArea.max});
+  assert.deepEqual(keys(end),['[k12]'],dump(end));
 }
 const popup=view.messagesBody({model:{...base,requests},columns:72,cellWidth:cells}).map(r=>Array.isArray(r)?plain(r):r).join('\n');
 for(const q of requests)assert(popup.includes(q.who),q.id+'\n'+popup);

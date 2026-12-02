@@ -102,12 +102,13 @@ assert.deepEqual(ls.slice(1,1+SHOWN.length).map(l=>l.replace(/ +│$/,' │')),S
 assert(ls.every(l=>cells(l)===44),ls.join('\n'));
 // The records tab has no route box, no MESSAGES; the sections' heads stand at the row's start (not one cell in).
 const at=(re,x=ls)=>x.findIndex(l=>re.test(l));
-assert(at(/ROUTE|MESSAGES/)<0&&at(/^│ STATUS 5 +› │$/)>0&&at(/^│ BACKLOG \+14 +› │$/)>0&&at(/^│ MEM +› │$/)>0,ls.join('\n'));
+assert(at(/ROUTE|DIRECT|DISPATCH|MESSAGES/)<0&&at(/^│ STATUS 5 +› │$/)>0&&at(/^│ BACKLOG \+14 +› │$/)>0&&at(/^│ MEM +› │$/)>0,ls.join('\n'));
 // The requests tab: MESSAGES the name and `›` at the right end, no rule; a message one row, time at the right end. The work tab: the box's `›` at the end of its top line.
 const rq=lines(drawW({...o,tab:'requests'})),wk=lines(drawW({...o,tab:'work'}));
 const m=at(/^│ MESSAGES +› │$/,rq);
-assert(m>0&&/^│  ← \[77\] 시험용 메시지 7 +09:07 │$/.test(rq[m+1])&&at(/ROUTE|MEM|STATUS|BACKLOG/,rq)<0,rq.join('\n'));
-assert(at(/^│ ╭─ 1 ROUTE ─+ ›─╮ │$/,wk)>0&&at(/MESSAGES|MEM|STATUS|BACKLOG/,wk)<0,wk.join('\n'));
+assert(m>0&&/^│  ← \[77\] 시험용 메시지 7 +09:07 │$/.test(rq[m+1])&&at(/ROUTE|DIRECT|DISPATCH|MEM|STATUS|BACKLOG/,rq)<0,rq.join('\n'));
+// 12-02 (the work tab's boxes): the routes stand in a box per zone, here `1 DISPATCH` (the test's route gives no zone).
+assert(at(/^│ ╭─ 1 DISPATCH ─+ ›─╮ │$/,wk)>0&&at(/MESSAGES|MEM|STATUS|BACKLOG/,wk)<0,wk.join('\n'));
 // The lines in the whole picture: the SESSION rule, the boxes' lines, the rule over the last row. No other.
 for(const x of [ls,rq,wk]){
  const lined=x.map((l,i)=>[i,l]).filter(([,l])=>/─{5}/.test(l)).map(([i,l])=>i);
@@ -155,7 +156,7 @@ const endsIn=(inn,re)=>{const l=inn.find(s=>re.test(s));assert(l,re+'\n'+inn.joi
 const ROWS=[[rec,/^STATUS/],[rec,/^BACKLOG/],[rec,/^ NOW /],[req,/^MESSAGES/],[rec,/^MEM /]];
 for(const [inn,re] of ROWS)assert(/ ›$/.test(endsIn(inn,re))||/^ NOW .*›$/.test(endsIn(inn,re)),re+' '+endsIn(inn,re));
 for(const [inn,re] of ROWS)assert.equal([...endsIn(inn,re)].filter(c=>c==='›').length,1,String(re));
-assert(/ ›─╮$/.test(endsIn(rec,/^╭─ 1 QUESTIONS/))&&/ ›─╮$/.test(endsIn(wrk,/^╭─ 1 ROUTE/)));
+assert(/ ›─╮$/.test(endsIn(rec,/^╭─ 1 QUESTIONS/))&&/ ›─╮$/.test(endsIn(wrk,/^╭─ 1 DISPATCH/)));   // (12-02, the work tab's boxes: the zone's box, `1 DISPATCH`)
 // The mark stands in the last cell of the row where a press lands (the one a person finds it in), and nowhere else on the rows around it.
 for(const [inn,re] of ROWS)assert.equal(cells(endsIn(inn,re)),40,String(re));
 // A NOW on several rows ends its last row alone with `›`; where the last row is full the mark takes the row's last cell as `…›`.
@@ -314,7 +315,7 @@ assert(!rec.a.some(s=>/^ GIT /.test(s)),'no GIT row');
 for(const x of [rec,req,wrk])for(const re of [/^ REPO /,/^ PEERS /,/^─+$/,/^ MODEL /,/^ CTX /,/^ TITLE /])assert.deepEqual(x.act(x.rowOf(re)),[],String(re));
 for(const x of [rec,req,wrk])assert.deepEqual(x.act(x.rowOf(/^ NOW /)),[[2,41,'popup:NOW']]);
 for(const x of [rec,req,wrk])assert.deepEqual(x.act(x.rowOf(/^╭─ 1 QUESTIONS/)),[[2,41,'question']]);
-assert.deepEqual(wrk.act(wrk.rowOf(/^╭─ 1 ROUTE/)),[[2,41,'popup:ROUTE']]);
+assert.deepEqual(wrk.act(wrk.rowOf(/^╭─ 1 DISPATCH/)),[[2,41,'popup:ROUTE']]);   // (12-02, the work tab's boxes: the zone's box top line still opens the route popup)
 const mh=req.rowOf(/^MESSAGES/),eh=rec.rowOf(/^MEM /);
 assert.deepEqual(req.act(mh),[[2,41,'popup:MESSAGES']]);assert.deepEqual(req.act(mh+1),[[2,41,'popup:MESSAGES']]);assert.deepEqual(req.act(mh+2),[[2,41,'popup:MESSAGES']]);
 assert.deepEqual(rec.act(eh),[[2,41,'popup:MEM']]);assert.deepEqual(rec.act(eh+1),[[2,41,'popup:MEM:0']]);assert.deepEqual(rec.act(eh+2),[[2,41,'popup:MEM:1']]);

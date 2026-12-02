@@ -55,7 +55,7 @@ const want={
  44:['│ │ ✓ ← [b2] codex gpt-5.5 high       9m │ │','│ │ ✕ → [b2] codex gpt-5.5 high      19m │ │'],
  60:['│ │ ✓ ← [b2] codex gpt-5.5 high                       9m │ │','│ │ ✕ → [b2] codex gpt-5.5 high                      19m │ │']};
 for(const width of [36,44,60]){
- // 12-01: both closed requests stand in the requests tab (the work tab keeps one).
+ // 12-01: both closed requests stand in the requests tab (the work tab kept one; 12-02, the work tab's boxes: it shows none).
  const v=draw(width,40,{requests:[req(),rejected]},{tab:'requests'}),all=lines(v);
  for(const row of want[width])assert(all.includes(row),width+'\n'+all.join('\n'));
  // The result and the direction are two parts: green or red, then the request color.
@@ -82,7 +82,8 @@ for(const [columns,row] of [[40,'✓ ← [b2] codex Review the pagination fix'],
 
     def test_an_older_record_takes_its_direction_from_its_side_and_with_neither_the_result_stands_alone(self):
         node(self, r"""
-const row=r=>lines(draw(60,40,{requests:[r]})).find(s=>s.includes('[b2]'));
+// 12-02 (the work tab's boxes): the work tab shows no request, so the row is read in the requests tab's box.
+const row=r=>lines(draw(60,40,{requests:[r]},{tab:'requests'})).find(s=>s.includes('[b2]'));
 assert(row(req({way:undefined,side:'in'})).includes('✓ ← [b2]'));
 assert(row(req({way:undefined,side:'out'})).includes('✓ → [b2]'));
 const bare=row(req({way:undefined,side:undefined}));
@@ -102,8 +103,9 @@ for(const columns of [40,112]){
  const heads=rows.filter(r=>r.length&&['→','←'].includes(r[0].text));
  assert.equal(heads.length,2,JSON.stringify(rows));
  for(const r of heads)assert.equal(r[0].foreground,43,JSON.stringify(r[0]));
- // The same characters as before: the route box's own row draws them in the same color.
- const box=draw(36,40,{requests:open});
+ // The same characters as before: the request box's own row draws them in the same color (12-02, the work tab's boxes: the
+ // requests live in the requests tab's box, `N REQUESTS`, no more in the work tab's).
+ const box=draw(36,40,{requests:open},{tab:'requests'});
  assert.equal(partsOf(box,'→ [b2]').find(p=>p.text==='→').foreground,43);
 }
 """)
@@ -117,7 +119,8 @@ const many={route_count:35,route_total:35,route_label:'route 35',routes:Array.fr
   git_side:[{text:'main',dim:true},{text:' ↑2',foreground:150},{text:' ↓1',foreground:217}],head:[{text:'[4f] '},{text:'web-api'}]};
 for(const width of [36,44,60]){
  const all=lines(draw(width,33,many,{routeScroll:2}));
- const top=all.find(s=>s.includes('35 ROUTE')),bottom=all.find(s=>/↓ \d+ more ─╯/.test(s));
+ // 12-02 (the work tab's boxes): beside the native area the routes stand in a box per zone; a route without a zone is `dispatch`.
+ const top=all.find(s=>s.includes('35 DISPATCH')),bottom=all.find(s=>/↓ \d+ more ─╯/.test(s));
  assert(top&&/ ↑ 2 more ›─╮ │$/.test(top),width+'\n'+all.join('\n'));
  assert(bottom,all.join('\n'));
  // The hidden note is six cells longer than `↑2` / `↓22`: the line before it is six cells shorter, the box as wide.
@@ -147,14 +150,15 @@ assert.deepEqual(v.hits.filter(h=>h.row===top),[{row:top,left:2,right:17,action:
 assert.deepEqual(v.hits.filter(h=>/^popup:ROUTE:/.test(h.action)).map(h=>h.row),[4,5,6,7,8,9,10]);
 // At 36 cells both whole notes stand at once, the title whole beside the upper one (12-01: beside the native area the tab row and its spacer
 // take two rows of the 33, so three more routes are below: `↓ 10 more`; 12-02: the spacer and the rule under the head give way to the box
-// that scrolls, so two of them stand: `↓ 8 more`).
-for(const [side,height,n,scroll,upper,lower] of [[true,33,35,2,'│ ╭─ 35 ROUTE ─────── ↑ 2 more ›─╮ │','│ ╰─────────────────── ↓ 8 more ─╯ │'],
+// that scrolls, so two of them stand: `↓ 8 more`; 12-02, the work tab's boxes: the zone's box is `35 DISPATCH` (no zone gives dispatch) and the
+// wordless rows give way once more, so one more route stands: `↓ 7 more`).
+for(const [side,height,n,scroll,upper,lower] of [[true,33,35,2,'│ ╭─ 35 DISPATCH ──── ↑ 2 more ›─╮ │','│ ╰─────────────────── ↓ 7 more ─╯ │'],
   [false,14,130,100,'│ ╭─ route 130 ──── ↑ 100 more ›─╮ │','│ ╰────────────────── ↓ 23 more ─╯ │']]){
  const w=lines(draw(36,height,many(n),{side,routeScroll:scroll}));
  assert(w.includes(upper)&&w.includes(lower),w.join('\n'));
 }
 // Where the whole note would fit only by taking the title, the short one stands and the title stays.
-for(const [width,n,scroll,upper] of [[28,35,2,'│ ╭─ 35 ROUTE ───── ↑2 ›─╮ │'],[31,130,100,'│ ╭─ 130 ROUTE ───── ↑100 ›─╮ │']]){
+for(const [width,n,scroll,upper] of [[28,35,2,'│ ╭─ 35 DISPATCH ── ↑2 ›─╮ │'],[31,130,100,'│ ╭─ 130 DISPATCH ── ↑100 ›─╮ │']]){
  const w=lines(draw(width,33,many(n),{routeScroll:scroll}));
  assert(w.includes(upper),w.join('\n'));
 }

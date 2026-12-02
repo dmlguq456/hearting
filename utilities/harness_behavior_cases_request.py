@@ -71,8 +71,10 @@ def busy_step(seconds):
 # The panel's route box, read in the panel's own columns: its top border (`│ ╭─ 2 ROUTE`, `│ ╭─ ROUTE`, `│ ╭─ route 2`), rows
 # and bottom border stand right inside the panel's frame (the frame's `│`, one blank, then the box). A request stands only
 # in it: a received message wears the same `←` in MESSAGES, under the box (11-27), and the conversation beside the panel
-# is cut away before the box is looked for.
-ROUTE_BOX_TOP = re.compile(r"^│ ╭─ (?:\d+ ROUTE|ROUTE|route)(?=[ ─]).*╮ │$")
+# is cut away before the box is looked for. (12-02: beside the native area the requests stand in the requests tab alone, every one in
+# its `N REQUESTS` box with no rule; the work tab's zone boxes, `N DIRECT` and `N DISPATCH`, hold routes only. Under the native area the
+# route box keeps its request zone.)
+ROUTE_BOX_TOP = re.compile(r"^│ ╭─ (?:\d+ ROUTE|ROUTE|route|\d+ REQUESTS)(?=[ ─]).*╮ │$")
 ROUTE_BOX_ROW = re.compile(r"^│ │ (.*) │ │$")
 ROUTE_BOX_BOTTOM = re.compile(r"^│ ╰[─╯].*╯ │$")
 REQUEST_TAG = re.compile(r"\[[^\]│]+\]")
@@ -143,7 +145,8 @@ def _route_box_rows(screen, layout):
             break
         if inner is None:
             if ROUTE_BOX_TOP.match(row):
-                inner = []
+                # (every row of the requests tab's box is a request's, as under the request zone's rule)
+                inner = ["─ request ─"] if "REQUESTS" in row else []
             continue
         if ROUTE_BOX_BOTTOM.match(row):
             boxes.append(inner)
@@ -394,10 +397,37 @@ class _RequestScenario(WatchWakeScenario):
     def a_requests(self, run):
         return [r for r in run.main_requests() if A_MARK in r["text"]]
 
+    @staticmethod
+    def shell(tui):
+        """Whether the window was started with the session shell (its argv): one without has no panel and no host to ask."""
+        return any(Path(part).name == "entry.py" and Path(part).parent.name == "session-shell" for part in getattr(tui, "argv", ()))
+
+    @staticmethod
+    def requests_tab(tui):
+        """The screen with the panel's requests tab shown: beside the native area the requests stand there alone (12-02), so a press on
+        `요청` in the tab row, as a terminal sends it, comes first; where the panel shows no tab row (under the native area, folded) the
+        screen as it is."""
+        screen = tui.screen()
+        tools = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        from fleet.explorer.grid import _terminal_width
+        for index, row in enumerate(screen.splitlines()):
+            at = row.find("│ 요청")
+            if at < 0 or "작업" not in row[:at]:
+                continue
+            column = sum(max(0, _terminal_width(char) or 0) for char in row[:at + 2]) + 1
+            tui._tmux("send-keys", "-t", "scenario", "-l", f"\x1b[<0;{column};{index + 1}M\x1b[<0;{column};{index + 1}m")
+            time.sleep(1)
+            return tui.screen()
+        return screen
+
     def panels(self, run, tag):
         """Both terminals' whole screens (written to the output folder) and the request lines the
-        route box shows: the requester's ``→`` (open) or ``✓`` (closed), the receiver's ``←``."""
-        a, b = run.tui.screen(), self.target_tui.screen()
+        route box shows: the requester's ``→`` (open) or ``✓`` (closed), the receiver's ``←`` (12-02: beside the native
+        area the requests tab's box, which each window with the session shell is shown first)."""
+        asked = bool(self.records(run))
+        a, b = (self.requests_tab(tui) if asked and self.shell(tui) else tui.screen() for tui in (run.tui, self.target_tui))
         folder = Path(run.output) / f"{run.harness}-{self.name}"
         folder.mkdir(parents=True, exist_ok=True)
         files = {}
@@ -415,7 +445,7 @@ class _RequestScenario(WatchWakeScenario):
 
         def read(who, tui, screen, sid, marks):
             # A window started without the session shell (its argv) has no panel and no host to ask.
-            if not any(Path(part).name == "entry.py" and Path(part).parent.name == "session-shell" for part in tui.argv):
+            if not self.shell(tui):
                 return []
             placed[who + "_layout"] = self.panel_layout(run, tui, sid)   # kept with the evidence
             return panel_request_lines(screen, titles, marks, layout=placed[who + "_layout"])
