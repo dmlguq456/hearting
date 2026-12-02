@@ -3040,8 +3040,10 @@ for(const motion of ['rule','scanners'])for(const [state,f] of [['working',5],['
         self.node(script, "panel-view.cjs")
 
     def node(self, script, name):
+        # (12-02, the work tab's boxes: a side panel's tab also lays out the other tabs to ask whether the frame's three rows let their middle
+        # stand larger, so a script of many heights takes two to three times as long as before: 7 s here for the bottom rows' scene.)
         result = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell" / name)],
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, timeout=40)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_mouse_packets_do_not_rewrite_typing_or_pasted_mouse_text(self):
