@@ -193,6 +193,9 @@ function sort(v){
 }
 // What the panel is apart from the lists, the empty rows and the rows under MESSAGES' and MEM's heads (their heads stand, their words are not compared: a count in them moves).
 const rest=p=>p.rows.filter(r=>!['list','blank','mm-item'].includes(r.k)).map(r=>r.k==='repo'?'REPO':r.k.startsWith('mm-head')?r.k:r.t);
+// (12-02, the work tab's boxes: the frame's three rows without a word give way where any tab's middle stands larger with them, the records tab's
+// with its lists too: what is compared of the rest is its rows with words.)
+const said=p=>rest(p).filter(x=>!/^[─━ ]*$/.test(x));
 const items=(p,name)=>{let on=false,n=0;for(const r of p.rows){if(r.k==='list'){if(/^(STATUS|BACKLOG)\b/.test(r.t))on=r.t.startsWith(name);else if(on)n++;}else on=false;}return n;};
 const mmRows=(p,name)=>{let on=false,n=0;for(const r of p.rows){if(r.k==='mm-head:'+name)on=true;else if(on&&r.k==='mm-item')n++;else on=false;}return n;};
 """
@@ -203,7 +206,7 @@ const mmRows=(p,name)=>{let on=false,n=0;for(const r of p.rows){if(r.k==='mm-hea
         # MEM's heads, is the panel without them; where the heads are not up the whole panel is, byte for byte (the REPO row has no button).
         self.node(self.SORT + r"""
 const lists=[[status(3,5),backlog(3,14)],[status(1,1),backlog(1,1)],[status(0,0),backlog(0,0)],[status(0,0,false),backlog(0,0,false)],[status(3,5),undefined]];   // the last: no BACKLOG value at all (the older host)
-const frame=p=>rest(p).filter(r=>!r.startsWith('mm-head'));
+const frame=p=>said(p).filter(r=>!r.startsWith('mm-head'));
 let cases=0,up=0,off=0,short=0;
 for(const width of [59,44,40,30])for(let height=6;height<=60;height++)for(const question of [false,true])for(const routes of [0,3])for(const messages of [0,7])for(const mem of [0,5]){
   const peers=height%2===0,o={width,height,question,routes,messages,mem,peers,tab:'records'},base=sort(drawN({...o,status:undefined,backlog:undefined}));
@@ -245,7 +248,7 @@ for(let h=70;h>=14;h--){
   const r={h,b:items(p,'BACKLOG'),s:items(p,'STATUS'),heads:kinds.length,status:kinds.includes('STA'),backlog:kinds.includes('BAC'),mem:mmRows(p,'MEM'),
     memHead:p.rows.some(x=>x.k==='mm-head:MEM'),mem0:mmRows(base,'MEM')};
   seen.push(r);const w=JSON.stringify(r)+'\n'+p.lines.join('\n');
-  assert.deepEqual(rest(p).filter(x=>!x.startsWith('mm-head')),rest(base).filter(x=>!x.startsWith('mm-head')),w);
+  assert.deepEqual(said(p).filter(x=>!x.startsWith('mm-head')),said(base).filter(x=>!x.startsWith('mm-head')),w);
   assert.equal(r.s,0,'no STATUS item at any size (11-26, panel B)\n'+w);
   assert(!r.memHead||r.heads===2,'MEM keeps its head only while both heads stand\n'+w);
   // The BACKLOG items give way only once MEM has no row left; the BACKLOG head, only once no BACKLOG item is.

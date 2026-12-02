@@ -221,7 +221,7 @@ assert(top.every(p=>!p.blink));
 v=draw({brief:elsewhere,sent:[[t('↗ 답을 보냈습니다','dim')]]});L=inside(v);
 a=L.findIndex(l=>/^╭─ 1 QUESTIONS/.test(l));assert(L.slice(a,a+6).some(l=>/답을 보냈습니다/.test(l)));
 // Nothing to ask: no box at all.
-v=draw({question:false});assert(!inside(v).some(l=>/QUESTIONS|^[╭╰]/.test(l.replace(/^╭─ .*ROUTE.*/,''))),lines(v).join('\n'));
+v=draw({question:false});assert(!inside(v).some(l=>/QUESTIONS|^[╭╰]/.test(l.replace(/^╭─ .*(ROUTE|DIRECT|DISPATCH).*/,''))),lines(v).join('\n'));
 // Mono and eight colors: the line keeps its weight (the question's undimmed, the other dim); NO_COLOR too.
 for(const o of [{theme:'mono'},{model:{colors:8}},{model:{no_color:true}}]){
   v=draw(o);L=inside(v);a=L.findIndex(l=>/^╭─ 1 QUESTIONS/.test(l));assert(a>=0,JSON.stringify(o));
@@ -427,16 +427,17 @@ const none=draw();assert(!lines(none).join('\n').includes('$'));
 const direct={id:'rt-d',title:'작은 수정',kind:'working',state:'working',shape:'직접',kind_word:'code',elapsed:'3m',role:'',
   paint:{glyph:t('⠏','g_spin')},stages:[]};
 const v=draw({routes:[direct],model:{route_label:'route 1 ⠏1',route_count:1,route_total:1}}),L=inside(v);
-const a=L.findIndex(l=>/^╭─ 1 ROUTE ─+ ›─╮$/.test(l));assert(a>=0,L.join('\n'));
+// (12-02, the work tab's boxes: beside the native area the routes stand in a box per zone, `1 DISPATCH` / `1 DIRECT`, its name on the top line where the zone's rule stood.)
+const a=L.findIndex(l=>/^╭─ 1 DISPATCH ─+ ›─╮$/.test(l));assert(a>=0,L.join('\n'));
 const box=L.slice(a,L.findIndex((l,i)=>i>a&&/^╰/.test(l))+1).join('\n');
 // (11-17, route row 5: the first line names the kind with its intensity in brackets, the title two cells in.)
 const rows=box.split('\n');
-// (11-17, route zones: a route with no zone is a `dispatch` one, its rule the box's first row.)
-assert(/^╭─ 1 ROUTE/.test(rows[0])&&/^│ ─ dispatch ─+ │$/.test(rows[1])&&/^│ ● code\(직접\) +3m │$/.test(rows[2])&&/^│   작은 수정 +│$/.test(rows[3])&&!/code · 직접/.test(box),box);
+// (11-17, route zones: a route with no zone is a `dispatch` one; 12-02, the work tab's boxes: its box's top line names it, no rule row.)
+assert(/^╭─ 1 DISPATCH/.test(rows[0])&&/^│ ● code\(직접\) +3m │$/.test(rows[1])&&/^│   작은 수정 +│$/.test(rows[2])&&!rows.some(l=>/─ dispatch ─/.test(l))&&!/code · 직접/.test(box),box);
 // In the `direct` zone the zone's name says it: the word `(직접)` (the shape's) is left out of the kind.
-const own=draw({routes:[{...direct,zone:'direct'}],model:{route_label:'route 1 ⠏1',route_count:1,route_total:1}}),M=inside(own),c=M.findIndex(l=>/^╭─ 1 ROUTE ─+ ›─╮$/.test(l)),
+const own=draw({routes:[{...direct,zone:'direct'}],model:{route_label:'route 1 ⠏1',route_count:1,route_total:1}}),M=inside(own),c=M.findIndex(l=>/^╭─ 1 DIRECT ─+ ›─╮$/.test(l)),
  zoned=M.slice(c,M.findIndex((l,i)=>i>c&&/^╰/.test(l))+1);
-assert(/^│ ─ direct ─+ │$/.test(zoned[1])&&/^│ ● code +3m │$/.test(zoned[2])&&!zoned.join('\n').includes('직접')&&!zoned.some(l=>/dispatch/.test(l)),zoned.join('\n'));
+assert(c>=0&&/^│ ● code +3m │$/.test(zoned[1])&&/^│   작은 수정 +│$/.test(zoned[2])&&!zoned.join('\n').includes('직접')&&!zoned.some(l=>/dispatch|─ direct ─/i.test(l)),zoned.join('\n'));   // (12-02: the box is `1 DIRECT`, no rule row)
 """)
 
 

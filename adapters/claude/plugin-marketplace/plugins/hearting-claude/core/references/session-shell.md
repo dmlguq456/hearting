@@ -348,10 +348,10 @@ kind) those three tone ramps are its harness's own, `FACES.*.ramp.<harness>` (Cl
 tints on the dark face, their deep pairs 166, 25, 31 on the light one): the same number of steps, the same motion and speed; a waiting
 session's reds, a window with no known harness (the vanilla ramp), mono and `NO_COLOR` are unchanged. A route's state stays in
 the route box: a failed current route turns that box's line to the failure
-color and a running one pulses `N ROUTE` (`route N`); the question's count and `◑` keep their rose. An experiment's failure never colors the frame.
+color and a running one pulses its box's count (`N DIRECT`, `N DISPATCH`; `route N` under the native area); the question's count and `◑` keep their rose. An experiment's failure never colors the frame.
 `HEARTING` names the settings screen alone. What runs shares Fleet's one beat
 (its 100 ms spinner frame and one-second blink): this session's spinner, a
-working route's mark, the running stage, the open route count and a steward's
+working route's mark, the running stage, the open route counts and a steward's
 `⚑` (Fleet's steward pink, lit and receding; bold and plain without color), which
 blinks even while the session is idle; the steward's number does not blink (plain
 weight without color), and the moving frame. The host keeps that beat
@@ -509,9 +509,12 @@ where no hue shows; the records tab has none). The row under it is the tab row's
 under its press cells, `─` in the frame's line color under the rest, so the shown tab reads without color too; a press on it is the tab row's.
 Short of cells `작업`'s count goes first (12-02), then the dot; the count to answer stays. (12-02, the person: "작업 요청 기록 탭이 좀 더
 누르고 싶게", the mixed form of five pictures; before it the others were dim, with no dot, and the row under the tab row was empty.)
-- **작업 (work)**, a new window's tab: the route box, its `direct` and `dispatch` zones whole and its `request` zone folded to the one request
-  that comes first (the order below) and `+N` on its rule (or the lower border), so the zone is three rows at most. A press on `+N` shows the
-  requests tab; a press on the request row still opens the MESSAGES popup.
+- **작업 (work)**, a new window's tab: the routes, each zone in a box of its own (12-02, the person: "그 direct / dispatch / request를 각각의 박스
+  혹은 구역으로 나누는것을 이제 고려해도 되지 않나", then "안 1 · 상자 셋" on the pictures): `╭─ 2 DIRECT ── ›─╮` then `╭─ 3 DISPATCH ── ›─╮`, the
+  zone's count of routes and its name on the top line where its rule stood (a press on it opens the route popup), a zone with no route no box.
+  Two boxes take as many rows as the one box with its two rules, one box a row fewer than with its rule, so no step gives way for them; where
+  the rules would go the zones go back into the one `N ROUTE` box. No request stands here (12-02, the person: "그 request가 1개만 보일거면 굳이 여기에 왜 넣지..?", then
+  "작업 탭에서 뺌"): the requests live in the requests tab, and `요청 N` on the tab row tells of the ones to answer.
 - **요청 (requests)**: one box of every request, `17 REQUESTS ›` on its top line (no zone rule), the ones to answer first, each in its
   `requestForms` form (two rows or one), scrolling short of rows. MESSAGES under it: five, long ones on two rows as MEM's (12-02; short
   of rows second rows go, oldest first, then to three).
@@ -522,12 +525,15 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
 
 The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
 gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the tab row's rule under it, the
-rule under REPO and the GIT row's held place, then go first where that lets the work tab's middle stand larger; the middle's own steps fit what it
+rule under REPO and the GIT row's held place, then go first where that lets any tab's middle stand larger, alike in every tab (before the work
+tab's boxes: the work tab's alone, whose request zone stood for the requests); the middle's own steps fit what it
 shows in what is left, and where the frame keeps those rows again a row or two higher, what the requests and records tabs show beyond three and
-their second rows stand as they would there, so a taller window never shows them less), so switching tabs moves no row of the frame and a 30-row
+their second rows stand as they would there, so a taller window does not show them less for those rows; they still fold, as before, where the
+request box takes its two-row form beside them or one of the frame's own steps, QUESTIONS' borders or RESOURCES, comes back), so switching tabs
+moves no row of the frame and a 30-row
 window still leaves the middle eight rows at least. A tab is one projection of what the model passes on before the rows are laid out (one height
 ladder for every tab). The window holds its tab (`work` in a new one, never saved, not carried to a successor host); only a press on a tab's name
-or on `+N` changes it; a new question, a failure or a new request does not. The bottom layout and the folded strip have no tabs and are as they
+changes it; a new question, a failure or a new request does not. The bottom layout and the folded strip have no tabs and are as they
 were.
 
 Under the head the panel is a few rows per section (11-15, popup design E), each
@@ -603,7 +609,8 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
 - The route box (spec rules 23-25, 34, 36, 38, 43, 48, 57): the routes the statusline
   counts, then the recent results the producer keeps after them, then the requests
   this session sent (→) or received (←, `✓` closed) with their status and age, every
-  one of them shown (no `+N more`); laid out at the box's inner width. 11-17: the box is one box
+  one of them shown (no `+N more`); laid out at the box's inner width (12-02: beside the native area, in the work tab, each zone is a box of
+  its own, its count and name on its top line in place of its rule, and no request stands there: Tabs, above). 11-17: the box is one box
   of three zones, each under a named rule drawn inside it (`─ direct ───`, `─ dispatch ───`,
   `─ request ───`, in this order; the names are English in every language; it replaces the one
   `├────┤` rule that parted routes from requests since 11-16). `direct` is what this session does
@@ -718,10 +725,10 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   (past that the harness goes, then the title); the other session and the status stay. Under
   the native area and in the MESSAGES popup's head a request takes that one-row form (one
   drawing, `requestForms`). MESSAGES lists all requests delivered to the panel. The `request` zone shows three at most (beside the
-  native area, in the work tab, one; the requests tab shows them all: Tabs, above), in the
+  native area the work tab has none and the requests tab shows them all: Tabs, above), in the
   same order when scrolled. Received open or partial requests come first, then sent requests answered, refused or withdrawn in
   the last 15 minutes, then the rest in the backend's order. The rest count as `+N` on the zone rule or the ROUTE lower border
-  when the rule cannot show it. Press the count to open MESSAGES (beside the native area, the requests tab). A closed request stays 15 minutes after
+  when the rule cannot show it. Press the count to open MESSAGES. A closed request stays 15 minutes after
   it closed, sent or received (11-16, the person: "패널에 요청 받은 기록이 안뜨네?": the receiving
   window shows it answered, `✓`, dim); a sent one also until its last answer or cancel notice
   has been seen (at most 7 days), and then only `show` lists it; a request whose message is
@@ -731,8 +738,8 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   execute ✕`, `research(standard) · map-reduce 2/3: analyze`, a route with no stage list `lab(quick)`), then the open tool, and the elapsed
   time at the right edge (short of cells the kind word goes, then the tool, then the word
   `staged`). The box's line is the route line's color (the
-  failure color while a current route has failed), its count pulses while a route
-  runs, and no empty row parts two routes; with no rows yet the producer's own label
+  failure color while a current route has failed; 12-02: beside the native area each zone's box takes the zone's hue, Tabs above), its count
+  pulses while a route of it runs (each zone box's its own), and no empty row parts two routes; with no rows yet the producer's own label
   stands over a `Checking` row, and a known empty list draws no box. The `route line`
   setting picks what a route keeps in its one-row form short of cells: `time` the
   elapsed time, `model` its context.

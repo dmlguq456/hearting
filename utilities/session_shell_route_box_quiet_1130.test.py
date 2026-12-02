@@ -118,11 +118,26 @@ def draw(width, height, rows=None):
     return render_panels([scene])[0]
 
 
+ZONE_TOP = re.compile(r"╭.*\b(?:ROUTE|DIRECT|DISPATCH)\b")
+
+
 def box(panel):
-    start = next(i for i, line in enumerate(panel) if "ROUTE" in line and "╭" in line)
-    end = next(i for i in range(start + 1, len(panel)) if "╰" in panel[i])
+    # (12-02, the work tab's boxes: each zone with routes is a box of its own, `╭─ 4 DISPATCH ──╮` where the zone rule stood, or the one
+    # `N ROUTE` box where even the rules would go. `box` is the routes' rows from the first box's top to the last contiguous box's bottom,
+    # the boxes' own top and bottom lines left out; the old box's rule row is gone with the rules.)
+    start = next(i for i, line in enumerate(panel) if ZONE_TOP.search(line))
+    rows = []
+    for i in range(start, len(panel)):
+        line = panel[i]
+        if "╭" in line:
+            continue
+        if "╰" in line:
+            if i + 1 < len(panel) and ZONE_TOP.search(panel[i + 1]):
+                continue
+            break
+        rows.append(line)
     # (without the panel's and the box's sides, nor the workers' box's: `│ ` after the indent and ` │` at the end)
-    return [re.sub(r"\s*│$", "", re.sub(r"^(\s*)│ ?", r"\1", line[4:-4])).rstrip() for line in panel[start + 2:end]]
+    return [re.sub(r"\s*│$", "", re.sub(r"^(\s*)│ ?", r"\1", line[4:-4])).rstrip() for line in rows]
 
 
 class OneRowNowTest(unittest.TestCase):
@@ -246,8 +261,10 @@ class HeightTest(unittest.TestCase):
                     self.assertEqual(len(panel), height)
                     self.assertTrue(all(cell_width(line) == width for line in panel))
                     # What stands above and under the box stands at every height from the lowest on.
-                    for word in ("REPO", "MODEL", "TITLE", "ROUTE"):
-                        self.assertTrue(any(word in line for line in panel), (word, panel))
+                    # (12-02, the work tab's boxes: the routes' box is the zone's box, `4 DISPATCH`, or the one `ROUTE` box at the tightest step.)
+                    for word in ("REPO", "MODEL", "TITLE", ("ROUTE", "DIRECT", "DISPATCH")):
+                        words = (word,) if isinstance(word, str) else word
+                        self.assertTrue(any(w in line for w in words for line in panel), (word, panel))
                     self.assertIn("⚙", panel[-2])
                     rows = box(panel)
                     for title in ("Quiet the", "Fix the narrow", "Find where", "Review the panel"):
@@ -749,16 +766,21 @@ class MixedHeightTest(unittest.TestCase):
         # 12-01 (the tabs): the frame (the head, NOW, the tab row, QUESTIONS, ...) gives way as though the middle took 8 rows, so QUESTIONS keeps every
         # preview before the box's detail gets a row; BACKLOG is the records tab's, not the work tab's. At 40 rows every route stands (its title) and its
         # request, three questions with them; the workers' rows come where the height has them (80 rows: all eight).
+        # (12-02, the work tab's boxes: the box is the zone's, `DISPATCH`, and the work tab shows no request; the requests tab holds it.)
         panel = render_panels([self.scene()])[0]
         self.assertEqual(len(panel), 40)
         self.assertTrue(all(cell_width(line) == 32 for line in panel))
         text = "\n".join(panel)
-        for word in ("ROUTE", "REPO", "QUESTIONS"):
+        for word in ("DISPATCH", "REPO", "QUESTIONS"):
             self.assertIn(word, text)
-        # every route the box holds stands, and the open request with them
+        # every route the box holds stands; the open request does not (the requests tab's)
         for title in ("Quiet the", "Fix the narrow", "Find where", "Review the panel"):
             self.assertIn(title, text)
-        self.assertIn("[c2]", text)
+        self.assertNotIn("[c2]", text)
+        self.assertNotIn("REQUESTS", text)
+        requests = "\n".join(render_panels([{**self.scene(), "tab": "requests"}])[0])
+        self.assertIn("[c2]", requests)
+        self.assertIn("1 REQUESTS", requests)
         # the questions are the frame's: all three previews stand, none is traded for a route's detail; no backlog list in this tab
         self.assertEqual(sum("◑ answer" in line for line in panel), 3, text)
         self.assertEqual(sum("TASK" in line for line in panel), 0, text)

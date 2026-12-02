@@ -152,7 +152,8 @@ for(const [width,side] of [[52,true],[40,true],[90,false]]){
   messages:[1,2,3].map(at=>({way:'←',who:'[e7]',text:'MESSAGE_'+at,at}))};
  // Both inputs a host ever gave: the editor's rows (before 11-15) and the summary (now).
  // 12-01 (the tabs): beside the native area the routes stand in the work tab and the messages in the requests tab, the summary (QUESTIONS) in both; the bottom layout has them all in one.
- for(const [tab,wants] of side?[['work',['4 ROUTE','ROUTE_0']],['requests',['MESSAGE_3']]]:[[undefined,['route 4','ROUTE_0','MESSAGE_3']]]){
+ // (12-02, the work tab's boxes: the routes stand in a box per zone, so the four routes, which name no zone, are the box `4 DISPATCH`; the bottom layout keeps `route 4`.)
+ for(const [tab,wants] of side?[['work',['4 DISPATCH','ROUTE_0']],['requests',['MESSAGE_3']]]:[[undefined,['route 4','ROUTE_0','MESSAGE_3']]]){
  const r=v.render({width,height:20,side,tab,model,state:'idle',harness:'claude',configuration:{},questions:o=>b.detail(o),brief:()=>b.summary(),sent:()=>b.sent()});
  const rows=r.rows.map(row=>row.map(p=>p.text).join('')),all=rows.join('\n');
  for(const want of [...wants,side?'╭─ 3 QUESTIONS ─':'3 QUESTIONS','◑ to answer · 패널을'])assert(all.includes(want),width+' '+tab+' lost '+want+'\n'+all);

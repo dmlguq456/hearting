@@ -112,7 +112,7 @@ assert(pe===2&&se===3&&mo===se+1,ls.join('\n'));   // (index 0 is the frame's to
 const head=[/^ MODEL .* 41%$/,/^ TITLE /,/^ NOW /,/^ 작업( \d+)? │ 요청 │ 기록/,/^╭─ 1 QUESTIONS/];   // (12-02: `작업 2`, its routes)
 const ordered=(x,tail)=>{const o=[...head,...tail].map(re=>headAt(x,re));return o.every((y,k)=>y>se&&(!k||y>o[k-1]))?'':o+'\n'+x.join('\n');};
 assert.equal(ordered(ls,[/^STATUS +›$/,/^MEM +›$/]),'');
-assert.equal(ordered(inside(draw({status:doc(),question:true,peers:true,height:70,tab:'work'})),[/^╭─ 2 ROUTE/]),'');
+assert.equal(ordered(inside(draw({status:doc(),question:true,peers:true,height:70,tab:'work'})),[/^╭─ 2 DISPATCH/]),'');   // (12-02, the work tab's boxes: the routes stand in a box per zone; the model gives no zone, so `dispatch`)
 assert.equal(ordered(inside(draw({status:doc(),question:true,peers:true,height:70,tab:'requests'})),[/^MESSAGES/]),'');
 assert(headAt(ls,/^ CTX /)<0&&headAt(ls,/^ TITLE /)===mo+1);
 // Only the STATUS head opens the status popup; GIT, PEERS and the SESSION head open nothing.
@@ -153,12 +153,14 @@ const firstGone=seen.find(r=>!r[1])[0];assert(firstGone>=14&&firstGone<=20,Strin
         self.node(r"""
 // 12-01 (the tabs): MESSAGES (the requests tab) and MEM (the records tab) no longer share the rows under the route box (the work tab): they keep their rows to the
 // shortest windows, the route box is the first to fold (the frame gives way as though the middle took 8 rows), and the question box never loses a row to them.
-const routeBox=v=>{const ls=inside(v),a=headAt(ls,/^╭─ \d+ ROUTE/);return a<0?0:ls.findIndex((l,i)=>i>a&&/^╰/.test(l))-a;};
+// 12-02 (the work tab's boxes): the routes stand in a box per zone (`N DIRECT`, `N DISPATCH`; one `N ROUTE` box at the tightest step): the rows from the first box's top to the last box's bottom line (that one not counted, as before).
+const routeBox=v=>{const ls=inside(v),a=headAt(ls,/^╭─ \d+ (ROUTE|DIRECT|DISPATCH)/);if(a<0)return 0;
+  let end=ls.findIndex((l,i)=>i>a&&/^╰/.test(l));while(/^╭─ \d+ (DIRECT|DISPATCH)/.test(ls[end+1]||''))end=ls.findIndex((l,i)=>i>end+1&&/^╰/.test(l));return end-a;};
 const msgRows=v=>count(v,/^ [←→] /),memRows=v=>count(v,/^ [◆◇·] /);
 const wk=h=>draw({status:doc(),height:h,question:true,tab:'work'}),rq=h=>draw({status:doc(),height:h,question:true,tab:'requests'}),rc=h=>draw({status:doc(),height:h,question:true,tab:'records'});
 const full=[draw({status:doc(),height:120,tab:'work'}),draw({status:doc(),height:120,tab:'requests'}),draw({status:doc(),height:120,tab:'records'})];
 const routeFull=routeBox(full[0]);
-assert.deepEqual([routeFull,msgRows(full[1]),memRows(full[2])],[8,5,3]);   // the whole route box, every message (five at most since 12-02), three records (one row each)
+assert.deepEqual([routeFull,msgRows(full[1]),memRows(full[2])],[7,5,3]);   // the whole route box (12-02, the work tab's boxes: 8 → 7, the zone rule row is the box's own top line now), every message (five at most since 12-02), three records (one row each)
 assert([msgRows(full[0]),memRows(full[0]),msgRows(full[2]),memRows(full[1]),routeBox(full[1]),routeBox(full[2])].every(n=>n===0),'each tab holds its own parts only');
 const table=[];
 for(let h=60;h>=12;h--){const w=wk(h),q=rq(h),r=rc(h);
@@ -168,13 +170,14 @@ for(let h=60;h>=12;h--){const w=wk(h),q=rq(h),r=rc(h);
   assert(row.q>=2,JSON.stringify(row));
 }
 // The route box is the first to fold (to its compact form at 18 rows; 12-02: the frame's three rows without a word give way to it first, so it stands
-// whole down to 19, where it folded at 22 before); MESSAGES and MEM hold their rows (five messages since 12-02, three records) well below that and
+// whole down to 19, where it folded at 22 before; 12-02, the work tab's boxes: the box has no zone rule row, so it stands whole down to 18); MESSAGES and MEM hold their rows (five messages since 12-02, three records) well below that and
 // give up rows only in the shortest windows.
 const folded=table.findIndex(r=>r.route<routeFull);
 assert(folded>0,JSON.stringify(table));
 assert(table[folded-1].msg===5&&table[folded-1].mem===3,JSON.stringify(table));
-const compact=table.find(r=>r.h===18);
-assert.deepEqual([compact.route,compact.msg,compact.mem],[4,5,3],JSON.stringify(compact));
+// (12-02, the work tab's boxes: the compact form is at 17 rows, was 18, and its box is 3 rows, was 4: the rule row is gone)
+const compact=table.find(r=>r.h===17);
+assert.deepEqual([compact.route,compact.msg,compact.mem],[3,5,3],JSON.stringify(compact));
 // MESSAGES and MEM stand at three rows, then two, then one in the shortest windows.
 assert(table.some(r=>r.msg===2)&&table.some(r=>r.mem===2)&&table.some(r=>r.msg===1)&&table.some(r=>r.mem===1),JSON.stringify(table));
 assert(table.every((r,i)=>!i||(r.msg<=table[i-1].msg&&r.mem<=table[i-1].mem)),'a shorter window never gives a section more rows');

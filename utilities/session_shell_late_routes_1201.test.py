@@ -137,7 +137,8 @@ process.stdout.write(JSON.stringify(r.rows.map(row=>row.map(part=>part.text).joi
         self.assertEqual([row.get("title") for row in payload["panel"]["routes"]], [TITLE])
         self.assertTrue(payload["panel"]["route_read_at"])   # only the route popup's first screen says as of when
         text = "\n".join(rows)
-        self.assertRegex(text, r"ROUTE", text)
+        # (12-02, the work tab's boxes: the routes stand in a box per zone, here `1 DISPATCH`; before, one `1 ROUTE` box)
+        self.assertRegex(text, r"╭─ 1 (ROUTE|DIRECT|DISPATCH)", text)
         self.assertIn("Keep the route", text, text)
         self.assertEqual(payload["questions"], [])            # questions stay as with no view
 

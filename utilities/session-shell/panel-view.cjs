@@ -326,12 +326,12 @@ const REQUEST_KEEP=3;
 // A request this session has to answer: a received one still open.
 const owedRequest=q=>q.side==='in'&&(q.state==='open'||q.state==='partial');
 // 12-01 (panel tabs; the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures): beside
-// the native area the middle of the panel is one of three tabs: `work` (the route box, its request zone folded to the one request that
-// matters most and `+N`), `requests` (every request in one box, `N REQUESTS`, then MESSAGES) and `records` (STATUS, BACKLOG and MEM under
+// the native area the middle of the panel is one of three tabs: `work` (the routes; 12-02: no request, each zone a box of its own, below),
+// `requests` (every request in one box, `N REQUESTS`, then MESSAGES) and `records` (STATUS, BACKLOG and MEM under
 // QUESTIONS; the head no longer lists them). The head (the session, REPO, PEERS, MODEL, the failure row, TITLE, NOW), the tab row,
 // QUESTIONS, RESOURCES, USAGE and the last row stand in every tab. A tab is only what this one projection passes on before the rows are
 // laid out, so one height ladder serves every tab. The window holds the tab (the host's, never saved, `work` in a new one); a press on a
-// tab's name, or on the work tab's `+N`, changes it, nothing else does. The bottom layout and the folded strip have no tabs.
+// tab's name changes it, nothing else does. The bottom layout and the folded strip have no tabs.
 const TABS=['work','requests','records'];
 // The rows the frame leaves the middle at least (a shorter window gives the frame's own rows first).
 const TAB_MIDDLE=8;
@@ -343,10 +343,12 @@ function tabView(tab,model,on){
   const routes=Array.isArray(model.routes)?model.routes:[],counted=routes.slice(0,Math.max(0,model.route_count??routes.length)).length;
   const work=counted?(Number.isInteger(model.route_total)&&model.route_total>=counted?model.route_total:counted):+(/^route (\d+)/.exec(String(model.route_label||'').trim())||[0,0])[1];
   const base={...model,status_doc:undefined,backlog_doc:undefined},noRoutes={routes:[],route_count:0,route_total:0,route_label:''};
-  const view={tabs:true,tab,owed,work,middle:TAB_MIDDLE,requestKeep:1,foldAction:'tab:requests'};
+  const view={tabs:true,tab,owed,work,middle:TAB_MIDDLE};
   if(tab==='requests')return {...view,model:{...base,...noRoutes,memory_items:[],memory:[]},requestKeep:Infinity,requestsBox:true};
   if(tab==='records')return {...view,model:{...base,...noRoutes,requests:[],messages:[]},records:{status:model.status_doc,backlog:model.backlog_doc}};
-  return {...view,model:{...base,messages:[],memory_items:[],memory:[]}};
+  // 12-02 (the person: "그 request가 1개만 보일거면 굳이 여기에 왜 넣지..?", then "작업 탭에서 뺌"): the work tab shows no request; they
+  // live in the requests tab, and the tab row's `요청 N` tells of the ones to answer.
+  return {...view,model:{...base,requests:[],messages:[],memory_items:[],memory:[]}};
 }
 function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',folded=false,resourcesOpen=false,tab='work'},fromTab=false){
   // Spec rule 49 (c): a folded panel is the strip under the native area, in every placement.
@@ -1193,7 +1195,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // requests at most, in this order: the ones this session has to answer (a received one still open), then the ones that just
     // brought news (a sent one answered, refused or withdrawn in the last 15 minutes: the backend's `news`), then the rest as the backend
     // lists them. The others count as `+N` on the zone's rule or lower border, a press opens MESSAGES.
-    // (12-01, panel tabs: the work tab keeps one, so the zone is three rows at most; the requests tab keeps them all.)
+    // (12-01, panel tabs: the requests tab keeps them all; 12-02: the work tab shows none.)
     const requestPriority=q=>owedRequest(q)?0:q.side==='out'&&q.news===true?1:2;
     const requestOrder=[...requestList].sort((a,b)=>requestPriority(a)-requestPriority(b));
     const requestShown=requestOrder.slice(0,view.requestKeep),requestHidden=requestOrder.length-requestShown.length;
@@ -1925,7 +1927,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const move=(i,d)=>{sum+=d*sizes[i];const c=(zones.get(list[i].zone)||0)+d;if(c)zones.set(list[i].zone,c);else zones.delete(list[i].zone);};
       for(let i=0;i<list.length;i++){
         move(i,1);if(i>=routeLimit)move(i-routeLimit,-1);
-        if(i>=routeLimit-1)most=Math.max(most,sum+(rule?zones.size:0));
+        if(i>=routeLimit-1)most=Math.max(most,sum+(rule?zones.size*(zoneBoxes()?2:1):0));
       }
       return most;};
     // 11-17 (route zones, the person: "나로 하고 direct / 그 아래는 dispatch 라고 쓰고, 다시 그 아래에 request"): a named rule
@@ -1935,7 +1937,12 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // rules go (the last step before the box itself: a route without its name rather than no route).
     let keepRouteRule=!view.requestsBox;
     const routeRule=()=>keepRouteRule&&routeRows.length>0;
-    const routeBox=()=>kept.ROUTE?2+(routeRows.length?routeWindows():routeChecking.length):0;
+    // 12-02 (the person: "그 direct / dispatch / request를 각각의 박스 혹은 구역으로 나누는것을 이제 고려해도 되지 않나", then "안 1 · 상자 셋" on
+    // the pictures): in the work tab each zone with rows is a box of its own, its count and name on its top line (`╭─ 2 DIRECT ── ›─╮`), where
+    // the rules would stand. Its two borders take the rows one box's two borders and the two rules take, and one zone alone takes one row
+    // less, so no step gives way for them; where the rules go (above) the zones go back into the one box (`5 ROUTE`) as they did.
+    const zoneBoxes=()=>view.tab==='work'&&routeRule();
+    const routeBox=()=>kept.ROUTE?(zoneBoxes()?0:2)+(routeRows.length?routeWindows():routeChecking.length):0;
     // 11-27 (the person: "dispatch랑 request 구분줄에 은은하게 동일 컬러로 해주라. 서로 구분이 약간 잘 안되고 있어서"): the rule's
     // line (the `─` before the name and the run after it; the blanks keep their dim) is the zone's hue one rung down (`zoned_<zone>`, dim), the name the lit
     // hue it was, so two zones' rules no longer read as one gray line; where no hue is shown (mono, NO_COLOR, under 256 colors)
@@ -1949,8 +1956,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const end=size(head)+size(tail)+1<=room?tail:[];
       return boxRow({parts:[...head,zoneLine('─'.repeat(Math.max(0,room-size(head)-size(end))),zone),...end],...(end.length?{action:view.foldAction}:{})},key);
     };
+    // A zone box's head counts its zone's routes as the one box's head counts them all (a recent result kept after them is not counted), in
+    // that head's state color, pulsing on the shared beat while a route of the zone runs.
+    const inZone=(r,zone)=>(r&&r.zone==='direct'?'direct':'dispatch')===zone;
+    const zoneTitle=zone=>{const n=String(countedRoutes.filter(r=>inZone(r,zone)).length);
+      return [...(+n?[shown.some(r=>live(r)&&inZone(r,zone))?pulse(n):text(n,'g_idle'),text(' ')]:[]),{...text(zone.toUpperCase(),'zone_'+zone),role:'zone'}];};
+    const zoneKey=zone=>failedRoute||!(zoneHue&&styles['zoned_'+zone])?tone.route:{key:'zoned_'+zone,role:'zone-rule'};
     const routeBlockOf=()=>{
-      const key=tone.route;
+      const key=tone.route,boxes=zoneBoxes();
       // Spec rule 23: rows short, the box shows a window of the routes and scrolls
       // in place (the wheel over it). A working route comes first, then an answer
       // wait, a stopped one, a finished one; the borders count what is hidden.
@@ -1959,25 +1972,32 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const routeStep=routeLimit,routeMax=scrolling?routeRows.length-routeLimit:0;
       const inView=sorted.slice(routeOffset,routeOffset+routeLimit);
       const above=routeOffset,below=routeRows.length-routeOffset-inView.length+unsent;
-      const block=[{...boxTop(routeTitle,key,{action:view.requestsBox?'popup:MESSAGES':'popup:ROUTE',note:above?hiddenNote('↑',above):[],short:above?hiddenShort('↑',above):[],
-        alt:routeTitleAlt,arrow:true}),groups:['route']}];
-      let before=null,requestsCounted=false;
+      const top=(title,k,first)=>({...boxTop(title,k,{action:view.requestsBox?'popup:MESSAGES':'popup:ROUTE',note:first&&above?hiddenNote('↑',above):[],
+        short:first&&above?hiddenShort('↑',above):[],alt:routeTitleAlt,arrow:true}),groups:['route']});
+      const block=boxes?[]:[top(routeTitle,key,true)];
+      let before=null,requestsCounted=false,boxKey=key;
       (routeRows.length?inView:routeChecking).forEach(item=>{
         if(routeRule()&&item.zone&&(!before||before.zone!==item.zone)){
-          const rule=zoneRow(item.zone,key,item.zone==='request'?requestHidden:0);
-          block.push(rule);
-          requestsCounted||=!!rule.action;
+          if(boxes){
+            if(before)block.push(boxBottom(boxKey));
+            boxKey=zoneKey(item.zone);
+            block.push(top(zoneTitle(item.zone),boxKey,!before));
+          }else{
+            const rule=zoneRow(item.zone,key,item.zone==='request'?requestHidden:0);
+            block.push(rule);
+            requestsCounted||=!!rule.action;
+          }
         }
         before=item;
         // A press on any row of a route opens the route popup with it unfolded.
-        for(const parts of item.two||item.bnow||item.calledRows&&item.calledRows.length?routeForm(item):[item.parts])block.push(boxRow({parts,action:item.action},key));
+        for(const parts of item.two||item.bnow||item.calledRows&&item.calledRows.length?routeForm(item):[item.parts])block.push(boxRow({parts,action:item.action},boxKey));
       });
       // Give the folded requests a MESSAGES hit on the bottom edge when the zone rule cannot carry it.
       const count=[text('+'+requestHidden,'loc_repo')];
       const overflow=!requestsCounted&&requestHidden&&size(count)+3<=inner-2?count:[];
       const withCount=(note,gap)=>[...note,...(note.length&&overflow.length?[text(gap)]:[]),...overflow];
       const note=withCount(below?hiddenNote('↓',below):[],' · '),short=withCount(below?hiddenShort('↓',below):[],' ');
-      block.push(boxBottom(key,note,overflow.length?view.foldAction:undefined,size(short)+3<=inner-2?short:overflow));
+      block.push(boxBottom(boxKey,note,overflow.length?view.foldAction:undefined,size(short)+3<=inner-2?short:overflow));
       return {block,area:{offset:routeOffset,max:routeMax,step:routeStep}};
     };
     // MESSAGES (spec rules 31, 45 (b), 58; 11-16, restored from v4.36.4, the person: "메시지 형식은 퇴행했네?
@@ -2521,17 +2541,19 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // 12-02 (the person, on the work tab's route box falling to one row a route with empty rows left in a low window: "낮은 창에서 3줄을 내줌"):
     // the frame's three rows without a word (the empty row under the tab row, the rule under REPO, the GIT row's held place) give way to the middle
     // where that lets the work tab's middle stand larger. The work tab's ladder, run without and with them, decides it; another tab asks the work
-    // tab (`fromTab`), so the frame stays alike in every tab. Where the middle stands whole nothing changes.
+    // tab (`fromTab`), so the frame stays alike in every tab. Where the middle stands whole nothing changes. (12-02, the work tab's boxes: the requests
+    // stand in the requests tab alone, so any tab's middle standing larger gives them: each tab decides for itself and asks the others.)
     const atFrame=choices(),whole=middleNeed(),bare=()=>{keepSpacers=keepMetaGap=keepHeld=false;};
     const spare=view.tabs&&(keepSpacers||keepMetaGap||keepGit&&heldGitRows>0);
-    let gives=spare&&view.tab!=='work'&&render({...arguments[0],tab:'work'},true),cap=0,most=null;
+    const asks=(h,self)=>TABS.some(t=>(self||t!==view.tab)&&render({...arguments[0],tab:t,height:h},true));
+    let gives=spare&&!fromTab&&asks(height),cap=0,most=null;
     // (12-02, with the records and requests tabs' room: where the frame keeps those rows again a row or two higher, what such a tab shows beyond
     // three, and the second rows, stand as they would there: a taller window never shows them less.)
-    if(gives){const held=need();bare();const freed=held-need();for(let j=1;j<freed&&!cap;j++)if(!render({...arguments[0],tab:'work',height:height+j},true))cap=freed-j;}
+    if(gives){const held=need();bare();const freed=held-need();for(let j=1;j<freed&&!cap&&view.tab!=='work';j++)if(!asks(height+j,true))cap=freed-j;}
     if(cap){const was=choices(),over=overBudget;overBudget=()=>need()>budget-cap;ladder();giveBack();most={memTwo,msgTwo,...take};overBudget=over;restore(was);}
     ladder();giveBack();
     if(most){memTwo=Math.min(memTwo,most.memTwo);msgTwo=Math.min(msgTwo,most.msgTwo);for(const k of ['MEM','MESSAGES','BACKLOG'])take[k]=Math.min(take[k],Math.max(3,most[k]));}
-    if(spare&&view.tab==='work'&&middleNeed()<whole){
+    if(spare&&!gives&&middleNeed()<whole){
       const shown=middleNeed(),laid=choices();restore(atFrame);bare();ladder();giveBack();
       gives=middleNeed()>shown;if(!gives)restore(laid);
     }

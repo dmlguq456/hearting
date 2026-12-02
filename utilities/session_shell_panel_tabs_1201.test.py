@@ -7,14 +7,14 @@
   and the rule over RESOURCES or USAGE, RESOURCES, USAGE and the last row on the same rows (widths 36, 50, 69; heights 14 to 60; NOW and
   TITLE on several rows, a tidy notice, no question or three, a backend that sends no usage), and a 30-row window leaves the middle eight
   rows at least, the question and the failure row shown;
-* 12-02 (the person: "낮은 창에서 3줄을 내줌"): where it lets the work tab's middle stand larger, the frame's three rows without a word (the
-  empty row under the tab row, the rule under REPO, the GIT row's held place) give way to the middle in every tab: four routes alone stand
-  on several rows at 23 to 25 rows, with 17 requests and a question at 29 to 31; elsewhere every tab is the tabs' before (v4.89.9; with the
-  records and requests tabs' room, the tabs right before it on that line) byte for byte, the frame's rows with words stay as they were and
-  no tab's middle shows less;
-* the work tab folds the request zone to three rows at most (its rule with `+N`, one request); the requests tab shows every request in one
+* 12-02 (the person: "낮은 창에서 3줄을 내줌"): where it lets the work tab's middle stand larger (12-02, the work tab's boxes: or any tab's, the
+  requests standing in their tab alone), the frame's three rows without a word (the empty row under the tab row, the rule under REPO, the
+  GIT row's held place) give way to the middle in every tab: four routes alone stand on several rows at 23 to 25 rows, with 17 requests and a
+  question at 29 to 31; elsewhere the requests and records tabs are the tabs' before (v4.89.9; with the records and requests tabs' room, the
+  tabs right before it on that line) byte for byte, the frame's rows with words stay as they were and no tab's middle shows less;
+* the work tab shows no request (12-02; before: its request zone folded to one request and `+N`); the requests tab shows every request in one
   `N REQUESTS` box that scrolls to the last; the records tab shows STATUS, BACKLOG and MEM under QUESTIONS; the head lists neither part;
-* a press on a tab's name or on `+N` carries `tab:<name>`, and the host holds the tab and changes it on that press alone;
+* a press on a tab's name carries `tab:<name>`, and the host holds the tab and changes it on that press alone;
 * the bottom layout, the folded strip and the settings screen take no tab: the same bytes with any tab, and the tabs' before's.
 """
 import os
@@ -133,7 +133,7 @@ class TabRow(unittest.TestCase):
     def test_new_window_shows_work(self):
         view, = render({})
         self.assertTrue(next(p for p in tab_row(view)[1] if p["text"].startswith("작업")).get("bold"))
-        self.assertIn("ROUTE", "".join(view["rows"]))
+        self.assertIn("DISPATCH", "".join(view["rows"]))   # (12-02: the work tab's routes in a box per zone)
 
 
 class Frame(unittest.TestCase):
@@ -188,14 +188,12 @@ class Frame(unittest.TestCase):
 
 
 class Tabs(unittest.TestCase):
-    def test_work_tab_folds_the_request_zone(self):
+    def test_work_tab_shows_no_request(self):
+        # (12-02, the person: "그 request가 1개만 보일거면 굳이 여기에 왜 넣지..?", then "작업 탭에서 뺌"; before: the request zone folded to three rows)
         for view in render(*({"tab": "work", "width": width, "height": height} for width in (36, 50, 69) for height in (30, 40, 50, 60))):
-            rows = view["rows"]
-            rule = find(rows, "─ request")
-            bottom = next(i for i in range(rule, len(rows)) if "╰" in rows[i])
-            self.assertLessEqual(bottom - rule, 3)
-            self.assertIn("+16", rows[rule])
-            self.assertIn("ans 1", "".join(rows[rule:bottom]))
+            rows = view["rows"][find(view["rows"], TAB_ROW) + 1:]
+            self.assertEqual(find(rows, "─ request"), -1)
+            self.assertFalse(any("ans 1" in row or "snd " in row or "+16" in row or "REQUEST" in row for row in rows), rows)
             self.assertFalse({"MESSAGES", "STATUS", "BACKLOG", "MEM"} & heads(rows))
 
     def test_requests_tab_reaches_the_seventeenth(self):
@@ -234,7 +232,7 @@ class Tabs(unittest.TestCase):
 
 
 class Presses(unittest.TestCase):
-    def test_tab_names_and_the_fold_count_change_the_tab(self):
+    def test_tab_names_change_the_tab(self):
         view, = render({"tab": "work"})
         at, _ = tab_row(view)
         row = view["rows"][at]
@@ -243,10 +241,9 @@ class Presses(unittest.TestCase):
             # the word's first cell (a Hangul syllable is two cells wide)
             col = sum(2 if "가" <= c <= "힣" else 1 for c in row[:row.index(word)])
             self.assertIn("tab:" + name, {h["action"] for h in hits if h["left"] <= col <= h["right"]})
-        rule = find(view["rows"], "─ request")
-        self.assertIn("tab:requests", {h["action"] for h in view["hits"] if h["row"] == rule})
-        # a request row still opens MESSAGES
-        self.assertIn("popup:MESSAGES", {h["action"] for h in view["hits"] if h["row"] == rule + 1})
+        # (12-02: the work tab has no request, so no `+N` and no request row to press under the tab row and its rule, a press on which is
+        # the tab row's)
+        self.assertFalse({h["action"] for h in view["hits"] if h["row"] > at + 1} & {"tab:requests", "popup:MESSAGES"})
 
     def test_the_host_holds_the_tab_and_a_press_changes_it(self):
         # The host's own `panelViewNow` and `panelAction`, run as they are: a new window draws `work`; a press on a tab's name shows that
@@ -267,10 +264,10 @@ const ctx={panelModel:{tag:'[e9]',repo_side:[P('hearting')],selected:[P('Opus 5.
   queueDisplay(){queued.push(1);},SECTIONS:[]};
 vm.createContext(ctx);vm.runInContext(host,ctx);
 const text=()=>ctx.panelViewNow().rows.map(r=>r.map(p=>p.text).join('')).join('\n');
-assert(/ROUTE/.test(text())&&!/REQUESTS/.test(text()));
+assert(/1 DISPATCH/.test(text())&&!/REQUESTS/.test(text()));
 ctx.panelAction('tab:requests');
 assert.equal(ctx.panelTab,'requests');assert.equal(ctx.routeScroll,0);assert.equal(queued.length,1);
-assert(/5 REQUESTS/.test(text())&&!/ROUTE/.test(text()),text());
+assert(/5 REQUESTS/.test(text())&&!/DISPATCH/.test(text()),text());
 ctx.panelAction('tab:records');assert.equal(ctx.panelTab,'records');
 ctx.panelAction('tab:nowhere');assert.equal(ctx.panelTab,'records');
 ctx.settings={saving:false};ctx.panelAction('tab:work');assert.equal(ctx.panelTab,'records');
@@ -337,13 +334,31 @@ def pictures(width):
     return {"A%d" % width: a, "B%d" % width: {**a, "requests": requests}}
 
 
+ROUTE_TOP = re.compile(r"^│ ╭─ (\d+ )?(ROUTE|DIRECT|DISPATCH)\b")
+
+
 def route_box(rows):
-    """The route box's rows (its top line to its lower border) and whether its routes stand on several rows (each a `● code(…)` row)."""
-    top = next((i for i, row in enumerate(rows) if row.startswith("│ ╭─") and "ROUTE" in row), -1)
+    """The route box's rows (its top line to its lower border; 12-02: in the work tab a box per zone, the first one's top line to the last
+    one's lower border) and whether its routes stand on several rows (each a `● code(…)` row)."""
+    top = next((i for i, row in enumerate(rows) if ROUTE_TOP.match(row)), -1)
     if top < 0:
         return 0, False
     end = next(i for i in range(top + 1, len(rows)) if rows[i].startswith("│ ╰"))
+    while end + 1 < len(rows) and ROUTE_TOP.match(rows[end + 1]):
+        end = next(i for i in range(end + 2, len(rows)) if rows[i].startswith("│ ╰"))
     return end - top + 1, any(row.startswith("│ │ ● ") for row in rows[top + 1:end])
+
+
+def route_lines(rows):
+    """The rows inside the route boxes that are routes': no zone rule, no request (12-02: the work tab's request rows are not counted)."""
+    top, out, zone = next((i for i, row in enumerate(rows) if ROUTE_TOP.match(row)), len(rows)), 0, ""
+    for row in rows[top:]:
+        named = re.match(r"^│ │ ─ (direct|dispatch|request) ", row)
+        if named:
+            zone = named.group(1)
+        elif row.startswith("│ │ ") and zone != "request":
+            out += 1
+    return out
 
 
 def words(rows):
@@ -372,14 +387,16 @@ class LowWindow(unittest.TestCase):
         return render(*({"lean": True, **case} for case in cases), renderer=renderer, models=self.models)
 
     def test_four_routes_alone_stand_on_several_rows_at_23_to_25(self):
-        # (v4.89.9: seven rows, one a route, and seven to nine empty rows under them; before the tabs 15 and 16 rows on several rows.)
+        # (v4.89.9: seven rows, one a route, and seven to nine empty rows under them; before the tabs 15 and 16 rows on several rows. 12-02, the
+        # work tab's boxes: the four routes' one zone a box of its own with no rule, 13, 13 and 15 route rows where the one box had 12, 13, 13.)
         views = self.draw(*({"model": "A36", "questions": 0, "height": height, "tab": "work"} for height in (23, 24, 25)))
-        self.assertEqual([route_box(view["rows"]) for view in views], [(15, True), (16, True), (16, True)], "\n".join(views[0]["rows"]))
+        self.assertEqual([route_box(view["rows"]) for view in views], [(15, True), (15, True), (17, True)], "\n".join(views[0]["rows"]))
 
     def test_with_requests_and_a_question_they_stand_on_several_rows_at_29_to_31(self):
-        # (v4.89.9: nine rows, one a route, and eight to ten empty rows under them.)
+        # (v4.89.9: nine rows, one a route, and eight to ten empty rows under them. 12-02, the work tab's boxes: no request zone, 15 route rows
+        # at each height where the box with its request had 12, 13, 13.)
         views = self.draw(*({"model": "B36", "questions": 1, "height": height, "tab": "work"} for height in (29, 30, 31)))
-        self.assertEqual([route_box(view["rows"]) for view in views], [(18, True), (19, True), (19, True)], "\n".join(views[0]["rows"]))
+        self.assertEqual([route_box(view["rows"]) for view in views], [(17, True), (17, True), (17, True)], "\n".join(views[0]["rows"]))
 
     def test_the_frame_gives_its_rows_alike_in_every_tab(self):
         cases = [{"model": key + str(width), "questions": int(key == "B"), "width": width, "height": height, "tab": tab}
@@ -408,20 +425,25 @@ class LowWindow(unittest.TestCase):
             folds = route_box(old[i]["rows"])[0] < whole[i // (3 * len(heights))]
             if where.get("model") == "A36" and where["height"] >= 40:
                 self.assertFalse(folds, where)
-            grew = route_box(new[i]["rows"])[0] > route_box(old[i]["rows"])[0]
-            if not folds or not grew:
-                # where the work tab's route box stands whole, or no larger than before, every tab is the tabs' before, byte for
-                # byte (rows and presses): the three rows go only where that box grows
-                self.assertEqual([view["digest"] for view in new[i:i + 3]], [view["digest"] for view in old[i:i + 3]], where)
             # the frame's rows with words stay, in their order; only the empty row under the tab row and rules go, three at most
             (head, foot, rest), (head2, _, rest2) = Frame.frame(old[i]["rows"]), Frame.frame(new[i]["rows"])
             self.assertEqual(words(head2 + rest2), words(head + rest), where)
             self.assertIn(len(head + rest) - len(head2 + rest2), (0, 1, 2, 3), where)
-            gave += len(head2 + rest2) < len(head + rest)
-            # and no tab's middle shows fewer rows than before
-            for tab, was, now in zip(TABS, old[i:i + 3], new[i:i + 3]):
-                middle = lambda rows: words(rows[len(Frame.frame(rows)[0]):Frame.frame(rows)[1]])
-                self.assertGreaterEqual(len(middle(now["rows"])), len(middle(was["rows"])), {**where, "tab": tab})
+            given = len(head2 + rest2) < len(head + rest)
+            gave += given
+            middle = lambda rows: rows[len(Frame.frame(rows)[0]):Frame.frame(rows)[1]]
+            # (12-02, the work tab's boxes: its routes stand in a box per zone and the requests in the requests tab alone, so the work tab is no
+            # longer the tabs' before; the frame's three rows go where any tab's middle stands larger.)
+            if given:
+                self.assertTrue(route_lines(middle(new[i]["rows"])) > route_lines(middle(old[i]["rows"]))
+                                or any(len(words(middle(new[i + k]["rows"]))) > len(words(middle(old[i + k]["rows"]))) for k in (1, 2)), where)
+            else:
+                # where they do not go, the requests and records tabs are the tabs' before, byte for byte (rows and presses)
+                self.assertEqual([view["digest"] for view in new[i + 1:i + 3]], [view["digest"] for view in old[i + 1:i + 3]], where)
+            # and no tab's middle shows fewer rows than before (the work tab's route rows: its request rows are gone on purpose)
+            self.assertGreaterEqual(route_lines(middle(new[i]["rows"])), route_lines(middle(old[i]["rows"])), where)
+            for tab, was, now in zip(TABS[1:], old[i + 1:i + 3], new[i + 1:i + 3]):
+                self.assertGreaterEqual(len(words(middle(now["rows"]))), len(words(middle(was["rows"]))), {**where, "tab": tab})
         self.assertGreater(gave, 0)
 
     def test_no_tab_form_is_the_tabs_before(self):

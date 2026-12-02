@@ -5,6 +5,8 @@ has a PEERS line.
     each zone's name and mark have their own color (none a harness color or the steward pink); a zone with no rows has no
     rule; no row at all is the empty box it was. The requests are the third zone (no `PEER REQUEST` tab in the title); in
     the `direct` zone the line has no `(direct)`.
+    (12-02, the work tab's boxes: beside the native area the work tab's zones are a box each, `╭─ 1 DIRECT ── ›─╮`, then `╭─ 1 DISPATCH ── ›─╮`,
+    only where they have routes, and it shows no request; the requests are the requests tab's. The bottom layout keeps its one box and the three rules.)
   * The head's `PEERS` line, under GIT: `[c7] ⚑  ─ [d4] [3b]`, the same order from every window; numbers in their harness's
     color (this window's own bold), the flag the steward pink, the dash and the `·` dim; `+N` short of cells; no line where
     the window has no relation.
@@ -40,18 +42,26 @@ const STYLES={dim:{dim:true},loc_repo:{foreground:253},zone_direct:{foreground:2
   zoned_direct:{foreground:208,dim:true},zoned_dispatch:{foreground:99,dim:true},zoned_request:{foreground:43,dim:true},
   tag_steward:{foreground:219,bold:true},tag_steward_dim:{foreground:219,dim:true},hb_claude:{foreground:116},hb_codex:{foreground:176},hb_opencode:{foreground:147},
   g_work:{foreground:150,bold:true},g_work_off:{foreground:150,dim:true},lvl_g:{foreground:114},g_spin:{foreground:150}};
-const render=(routes,reqs,width,height,{side=true,peers,model={},styles=STYLES,configuration={},background=''}={})=>view.render({width,height,side,fill:side,harness:'claude',frame:0,background,
+const render=(routes,reqs,width,height,{side=true,peers,model={},styles=STYLES,configuration={},background='',tab}={})=>view.render({width,height,side,tab,fill:side,harness:'claude',frame:0,background,
  model:{repo:[P('hearting/')],repo_side:[P('hearting')],git_side:[P('main ✓')],tag:'[c7]',messages:[],styles,routes,requests:reqs,route_count:routes.length,route_total:routes.length,peers,...model},
  state:'working',configuration,questions:()=>[]});
 const text=r=>r.map(p=>p.text).join('');
 const plain=v=>v.rows.map(text);
 const draw=(routes,reqs,width,height,o)=>plain(render(routes,reqs,width,height,o));
 // The box's rows, the frame and the box's own sides taken off.
-const box=rows=>{const a=rows.findIndex(s=>/╭─ (\d+ )?ROUTE|╭─ route \d+/.test(s)),z=rows.findIndex((s,i)=>i>a&&/^│ ╰/.test(s));
-  return a<0?[]:rows.slice(a+1,z).map(s=>s.replace(/^│ │ ?/,'').replace(/ ?│ │$/,'').replace(/\s+$/,''));};
-// 12-01 (the tabs): beside the native area the request zone keeps one request and its rule ends in `+N` for the others (`more`); the rule names it as `request`.
-const rules=rows=>rows.filter(s=>/^─ (direct|dispatch|request) ─+(?: \+\d+ ─)?$/.test(s));
-const zr=(n,w=36,more=0)=>'─ '+n+' '+'─'.repeat(w-3-n.length-(more?String(more).length+4:0))+(more?' +'+more+' ─':'');
+// 12-02 (the work tab's boxes): beside the native area each zone with routes is a box of its own, its count and name on its top line, one under the other where the one
+// box's zone rules stood (the requests are the requests tab's: the work tab shows none). `box` lists the boxes' rows in order: a top line as `╭─ 1 DIRECT`, the rows with
+// the frame and the box's own sides taken off, a lower border as `╰`.
+const zoneTop=/^│ ╭─ (?:\d+ )?(?:ROUTE|DIRECT|DISPATCH) /;
+const box=rows=>{const out=[];let i=rows.findIndex(s=>zoneTop.test(s));
+  for(;i>=0&&i<rows.length;i++){const s=rows[i];
+    if(zoneTop.test(s))out.push(s.replace(/^│ ╭─ /,'╭─ ').replace(/ ─+ .*$/,''));
+    else if(/^│ ╰/.test(s)){out.push('╰');if(!zoneTop.test(rows[i+1]||''))break;}
+    else out.push(s.replace(/^│ │ ?/,'').replace(/ ?│ │$/,'').replace(/\s+$/,''));}
+  return out;};
+const heads=rows=>rows.filter(s=>/^╭─ /.test(s));
+const hb=(zone,n)=>'╭─ '+n+' '+zone.toUpperCase();                            // a box's top line as `box` lists it
+const zoneOf=head=>/^╭─ (?:\d+ )?(\w+)/.exec(head)[1].toLowerCase();
 const partOf=(v,re)=>v.rows.flat().find(p=>re.test(p.text));
 const peerPart=(v,re)=>v.rows.find(r=>/^PEERS/.test(text(r)))?.find(p=>re.test(p.text));
 '''
@@ -65,13 +75,16 @@ class ZonesTest(unittest.TestCase):
 
     def test_a_box_with_all_three_zones_names_each_in_order(self):
         self.node(r"""
+// 12-02 (the work tab's boxes): the work tab's zones are a box each, `direct` then `dispatch`, each top line its count and name; the third zone, the requests, is the
+// requests tab's (the work tab shows none).
 const rows=box(draw([direct,dispatch],requests,44,60));
-assert.deepEqual(rules(rows),[zr('direct'),zr('dispatch'),zr('request',36,1)]);
+assert.deepEqual(heads(rows),[hb('direct',1),hb('dispatch',1)]);
 assert.deepEqual(rows,[
- zr('direct'),
+ hb('direct',1),
  '● code                            2m',
  '  README 넷째 줄 고침',
- zr('dispatch'),
+ '╰',
+ hb('dispatch',1),
  '● code(standard) · 3/6        1h 52m',
  '  갈래를 route에 기록',
  '  ● owner  claude Opus 5.5     41%',
@@ -80,14 +93,18 @@ assert.deepEqual(rows,[
  '  │ ⠋ worker claude Sonnet 5.5 22% │',
  '  │   route 기록에 갈래 칸을…  12m │',
  '  └────────────────────────────────┘',
- zr('request',36,1),
- // (11-30: the request this session has to answer stands first; 12-01: the zone keeps that one, `+1` is the other.)
- '← [6c]',
- '  받은 요청의 제목 · partial',
+ '╰',
 ]);
+// No request, no `request` rule and no press that shows the requests in the work tab.
+const work=render([direct,dispatch],requests,44,60),wr=plain(work);
+assert(!wr.some(s=>/\[6c\]|\[c2\]|받은 요청의 제목|보낸 요청의 제목|REQUEST|─ (direct|dispatch|request) ─/.test(s)),wr.join('\n'));
+assert(!work.hits.some(h=>/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)&&wr[h.row].startsWith('│ │')),JSON.stringify(work.hits));
+// The requests tab holds them in one box: the one this session has to answer stands first (11-30).
+const own=draw([direct,dispatch],requests,44,60,{tab:'requests'}),at=own.findIndex(s=>/^│ ╭─ 2 REQUESTS ─+ ›─╮ │$/.test(s));
+assert(at>0,own.join('\n'));assert(/^│ │ ← \[6c\]/.test(own[at+1])&&own.findIndex(s=>/^│ │ → \[c2\]/.test(s))>at+1,own.join('\n'));
 // The session rows are the same under `worker_box: none` apart from the box: the stage row and the `↳` indent come back.
 const none=box(draw([direct,dispatch],requests,44,60,{configuration:{worker_box:'none'}}));
-assert.deepEqual(none.slice(none.indexOf(zr('dispatch'))+1,none.findIndex(s=>/^─ request /.test(s))),[
+assert.deepEqual(none.slice(none.indexOf(hb('dispatch',1))+1,none.lastIndexOf('╰')),[
  '● code(standard)              1h 52m',
  '  갈래를 route에 기록',
  '  ● owner  claude Opus 5.5 xhigh 41%',
@@ -96,30 +113,32 @@ assert.deepEqual(none.slice(none.indexOf(zr('dispatch'))+1,none.findIndex(s=>/^�
  '    ↳ ⠋ worker claude Sonnet 5.5 22%',
  '        route 기록에 갈래 칸을…  12m',
 ],none.join('\n'));
-// The title counts the routes alone: the requests are a zone, not a tab.
-const top=draw([direct,dispatch],requests,44,60).find(s=>/ROUTE/.test(s));
-assert(/╭─ 2 ROUTE ─+ ›─╮/.test(top)&&!/REQUEST/.test(top),top);
-// The same box beside the requests' order: they are listed after the routes whatever the order they came in.
+// Each title counts its zone's routes alone: no request is in a title, and none is a tab of it.
+assert(draw([direct,dispatch],requests,44,60).filter(s=>/^│ ╭─/.test(s)).every(s=>/╭─ 1 (DIRECT|DISPATCH) ─+ ›─╮/.test(s)&&!/REQUEST/.test(s)));
+// The routes' order: direct first, then dispatch, whatever order they came in; a route with no recorded zone stands in `dispatch`.
 const mixed=box(draw([dispatch,direct,bare],requests,44,80));
-assert.deepEqual(rules(mixed).map(s=>s.split(' ')[1]),['direct','dispatch','request']);
-assert(mixed.indexOf(zr('direct'))<mixed.findIndex(s=>/code\(standard\)/.test(s)));
+assert.deepEqual(heads(mixed),[hb('direct',1),hb('dispatch',2)]);
+assert(mixed.indexOf(hb('direct',1))<mixed.findIndex(s=>/code\(standard\)/.test(s)));
+assert.equal(mixed.filter(s=>/code\(standard\)/.test(s)).length,2);
 """)
 
     def test_a_zone_with_no_row_has_no_rule_and_no_row_at_all_is_the_empty_box(self):
         self.node(r"""
+// 12-02 (the work tab's boxes): a zone with no route has no box; one zone alone is one box, a row less than the one box with its rule was.
 const one=box(draw([direct],[],44,60));
-assert.deepEqual(rules(one),[zr('direct')]);
-assert.equal(one.length,3,one.join('\n'));      // (11-18: the time stands on the first line, no row of its own)
+assert.deepEqual(heads(one),[hb('direct',1)]);
+assert.equal(one.length,4,one.join('\n'));      // (11-18: the time stands on the first line, no row of its own; 12-02: the top line, the route's two rows and the lower border)
 const disp=box(draw([dispatch],[],44,60));
-assert.deepEqual(rules(disp).map(s=>s.split(' ')[1]),['dispatch']);
+assert.deepEqual(heads(disp).map(zoneOf),['dispatch']);
+// Requests and no route: no box in the work tab (a request is no route); the requests tab's box is `REQUESTS`, no tab text of a route.
 const reqs=draw([],requests,44,60);
-assert(reqs.some(s=>/╭─ ROUTE ─+ ›─╮/.test(s)),reqs.join('\n'));     // requests and no route: `ROUTE`, no tab text
-assert.deepEqual(rules(box(reqs)).map(s=>s.split(' ')[1]),['request']);
+assert(!reqs.some(s=>/^│ ╭─/.test(s)),reqs.join('\n'));
+assert(draw([],requests,44,60,{tab:'requests'}).some(s=>/╭─ 2 REQUESTS ─+ ›─╮/.test(s)));
 assert(!reqs.some(s=>/PEER REQUEST|REQUEST/.test(s)));
 const none=draw([],[],44,60);
-assert(!none.some(s=>/ROUTE|─ (direct|dispatch|request) ─/.test(s)),none.join('\n'));   // the empty form it was
+assert(!none.some(s=>/ROUTE|DIRECT|DISPATCH|─ (direct|dispatch|request) ─/.test(s)),none.join('\n'));   // the empty form it was
 // A route with no recorded zone stands in `dispatch`.
-assert.deepEqual(rules(box(draw([bare],[],44,60))).map(s=>s.split(' ')[1]),['dispatch']);
+assert.deepEqual(heads(box(draw([bare],[],44,60))).map(zoneOf),['dispatch']);
 """)
 
     def test_the_direct_zone_drops_the_direct_word_and_keeps_a_real_intensity(self):
@@ -141,42 +160,48 @@ assert(!/code\(direct\)|code\(직접\)/.test(bottom)&&/│ code +2m/.test(bottom
         self.node(r"""
 // A zone's rule stands for as long as one row of that zone shows: every row has its zone's rule above it, a rule has a row
 // under it, the zones keep their order, and a rule that goes does not come back at a lower height.
-const zones=['direct','dispatch','request'];
-let was=3,shrunk=false,lines=0;
+// 12-02 (the work tab's boxes): the rule is the zone's box's top line: every row is inside the box of its zone, a box has a row in it, the zones keep their order
+// (direct, dispatch; the requests are the requests tab's) and a box that goes does not come back at a lower height.
+const zones=['direct','dispatch'];
+let was=2,shrunk=false,lines=0;
 for(let h=70;h>=12;h--){
  const rows=draw([direct,dispatch],requests,44,h);
  const inner=box(rows);
  if(!inner.length)break;
- const named=rules(inner).map(s=>s.split(' ')[1]);
+ const named=heads(inner).map(zoneOf);
  assert.deepEqual(named,zones.filter(z=>named.includes(z)),h+'\n'+inner.join('\n'));
- assert(inner[0]&&/^─ \w+ ─/.test(inner[0]),h+'\n'+inner.join('\n'));
- inner.forEach((s,i)=>{if(/^─ \w+ ─/.test(s))assert(i+1<inner.length&&!/^─ \w+ ─/.test(inner[i+1]),h+' a rule with no row under it\n'+inner.join('\n'));});
+ assert(inner[0]&&/^╭─ \d+ \w+/.test(inner[0]),h+'\n'+inner.join('\n'));
+ inner.forEach((s,i)=>{if(/^╭─ /.test(s))assert(i+1<inner.length&&!/^╭─ |^╰$/.test(inner[i+1]),h+' a box with no row in it\n'+inner.join('\n'));});
  assert(named.length<=was,h);was=named.length;
- // The content rows are what shrink first: the box has all three rules while it still has a row of every zone.
- if(inner.some(s=>/README/.test(s))&&inner.some(s=>/code\(standard\)|갈래/.test(s))&&inner.some(s=>/\[c2\]/.test(s)))assert.equal(named.length,3,h+'\n'+inner.join('\n'));
+ // The content rows are what shrink first: the work tab has both boxes while it still has a row of every zone.
+ if(inner.some(s=>/README/.test(s))&&inner.some(s=>/code\(standard\)|갈래/.test(s)))assert.equal(named.length,2,h+'\n'+inner.join('\n'));
  if(inner.length<lines)shrunk=true;lines=inner.length;
 }
 assert(shrunk);
-// The README demo's size (a 40-cell panel, 43 rows) names all three zones, whichever kind of rows the box has.
+// The README demo's size (a 40-cell panel, 43 rows) names both zones, whichever kind of rows the box has.
 const demo=box(draw([direct,dispatch],requests,40,43));
-assert.deepEqual(rules(demo).map(s=>s.split(' ')[1]),zones,demo.join('\n'));
-// Beside the native area at a width of the narrowest labelled layout the rules still hold their zone's name.
+assert.deepEqual(heads(demo).map(zoneOf),zones,demo.join('\n'));
+// Beside the native area at a width of the narrowest labelled layout the boxes still hold their zone's name.
 const narrow=box(draw([direct],[],32,40));
-assert(rules(narrow).length===1&&/^─ direct ─+$/.test(narrow[0]),narrow.join('\n'));
-// Only where one route with its rule would no longer fit, and the box would go whole, the rule goes: the route stays without it.
-const last=[];for(let h=14;h>=7;h--){const inner=box(draw([direct],[],44,h));last.push([h,inner.length,rules(inner).length]);}
-assert(last.some(([h,n,r])=>n>0&&r===0),JSON.stringify(last));                  // a route without its name rather than no route
-assert(last.every(([h,n,r],i)=>i===0||r<=last[i-1][2]),JSON.stringify(last));     // and a rule that went does not come back lower
-// A box scrolled to fewer routes than there are keeps the rule of each zone it shows a row of.
+assert(heads(narrow).length===1&&/^╭─ 1 DIRECT$/.test(narrow[0]),narrow.join('\n'));
+// Down to the last step the one route stays in its zone's box: a route in its box rather than no route; (the zones' going back into one `N ROUTE` box gains nothing
+// where one zone stands alone, so there is no box without a name now).
+const last=[];for(let h=14;h>=7;h--){const inner=box(draw([direct],[],44,h));last.push([h,inner.filter(s=>!/^╭─ |^╰$/.test(s)).length,heads(inner).length]);}
+assert(last.some(([h,n,r])=>n>0&&r===1),JSON.stringify(last));                  // a route in its zone's box rather than no route
+assert(last.every(([h,n,r],i)=>i===0||r<=last[i-1][2]),JSON.stringify(last));     // and a box that went does not come back lower
+// A box scrolled to fewer routes than there are keeps the box of each zone it shows a row of.
 const tight=box(draw([direct,dispatch],requests,44,14));
-assert(rules(tight).length>=1&&/^─ \w+ ─/.test(tight[0]),tight.join('\n'));
+assert(heads(tight).length>=1&&/^╭─ \d+ \w+/.test(tight[0]),tight.join('\n'));
 """)
 
     def test_each_zone_wears_its_own_color_and_a_working_direct_dot_wears_its_zone(self):
         self.node(r"""
-const v=render([direct,dispatch],requests,44,60);
-const name=n=>v.rows.flat().find(p=>p.text===n);
-assert.equal(name('direct').foreground,208);assert.equal(name('dispatch').foreground,99);assert.equal(name('request').foreground,43);
+const v=render([direct,dispatch],requests,44,60),requestsTab=render([direct,dispatch],requests,44,60,{tab:'requests'});
+// (12-02, the work tab's boxes: the names stand in capitals on the boxes' top lines, `╭─ 1 DIRECT`; the request color is the requests tab's arrow's.)
+const name=n=>v.rows.flat().find(p=>p.text===n.toUpperCase());
+assert.equal(name('direct').foreground,208);assert.equal(name('dispatch').foreground,99);
+assert.equal(v.rows.flat().find(p=>p.text==='←'),undefined);
+assert.equal(requestsTab.rows.flat().find(p=>p.text==='←').foreground,43);
 // Three different colors, none a harness color, the steward pink or a status color of the box (working green, idle yellow, coral,
 // the spinner's vanilla).
 const used=new Set([208,99,43]);assert.equal(used.size,3);
@@ -186,14 +211,14 @@ const mark=v.rows.find(r=>/● code\s+2m\s+│ │$/.test(text(r)));
 assert(mark,'no direct first line');
 const dot=mark.find(p=>p.text==='●');
 assert.equal(dot.foreground,208);
-const arrow=v.rows.flat().find(p=>p.text==='←');   // (12-01: the zone keeps the one request, the received one)
+const arrow=requestsTab.rows.flat().find(p=>p.text==='←');   // (12-02: the requests stand in the requests tab)
 assert.equal(arrow.foreground,43);
-// (11-27: the rule's line wears its zone's color dimmed: `test_a_zone_rule_draws_its_line_in_its_zone_color_dimmed` below.)
+// (11-27: the zone's line wears its zone's color dimmed: `test_a_zone_rule_draws_its_line_in_its_zone_color_dimmed` below.)
 // Without color no hue is carried (the names stay words).
 for(const o of [{configuration:{theme:'mono'},styles:{dim:{dim:true},loc_repo:{}}},{model:{no_color:true},styles:{dim:{dim:true},loc_repo:{}}}]){
  const w=render([direct,dispatch],requests,44,60,o);
  assert(!w.rows.flat().some(p=>p.foreground!==undefined&&p.foreground!==null),'hue in a colorless render');
- assert(plain(w).some(s=>/─ direct ─/.test(s)));
+ assert(plain(w).some(s=>/╭─ 1 DIRECT/.test(s)));
 }
 """)
 
@@ -201,7 +226,9 @@ for(const o of [{configuration:{theme:'mono'},styles:{dim:{dim:true},loc_repo:{}
         """11-27 (the person: "dispatch랑 request 구분줄에 은은하게 동일 컬러로 해주라. 서로 구분이 약간 잘 안되고 있어서 말이지"): a zone
         rule's line (the `─` before the name and the run after it) is the zone's hue one rung down (dim), the name the lit hue, on
         every face and shade, beside the native area and under it; where no hue is shown it is the dim line it was. The blank
-        between the `─` and the name keeps the rule's old style (review of #1898)."""
+        between the `─` and the name keeps the rule's old style (review of #1898).
+        (12-02, the work tab's boxes: beside the native area the zones are boxes and the whole box, its top line, sides and lower border, wears the zone's hue
+        one rung down; the rules are the bottom layout's.)"""
         from fleet.palette import style_components
         import session_shell
         for zone, hue in (("direct", 208), ("dispatch", 99), ("request", 43)):
@@ -210,21 +237,38 @@ for(const o of [{configuration:{theme:'mono'},styles:{dim:{dim:true},loc_repo:{}
             self.assertEqual(style_components("zoned_" + zone, no_color=True)["foreground"], None)
         self.node(r"""
 const zones={direct:208,dispatch:99,request:43},deep={direct:130,dispatch:55,request:29};
-// (12-01: beside the native area the request rule ends in `+1 ─`: the line is three runs there, the `─` after the count the third.)
+// (12-02, the work tab's boxes: beside the native area the zones are boxes, `direct` and `dispatch` (no request zone in the work tab): the box's lines, its two sides and its
+// lower border wear the zone's hue one rung down, its name the lit hue. Under the native area the rules are as they were, all three zones.)
 const ruleOf=(v,zone)=>v.rows.find(r=>new RegExp('│ ─ '+zone+' ─+(?: \\+\\d+ ─)? │').test(text(r)));
-const runs=(side,zone)=>side&&zone==='request'?3:2;
 const lineOf=row=>row.filter(p=>/^─+$/.test(p.text));
 // The blank before the name: the old `─ ` part's paint on each face (the terminal's dim, the face's messages gray).
 const blankOf=row=>row[row.findIndex(p=>p.role==='zone')-1];
+const boxOf=(v,zone)=>{const rows=plain(v),a=rows.findIndex(s=>new RegExp('^│ ╭─ \\d+ '+zone.toUpperCase()+' ').test(s)),z=rows.findIndex((s,i)=>i>a&&/^│ ╰/.test(s));return {a,z};};
 for(const side of [true,false])for(const width of [36,44,60])for(const [label,o,hue,ground,blank] of [
  ['terminal',{},zones,undefined,{foreground:null,dim:true}],['dark face',{background:'dark'},zones,undefined,{foreground:242,dim:false}],
  ['light theme',{configuration:{theme:'light'}},deep,undefined,{foreground:245,dim:false}],
  ['shade',{background:'dark',configuration:{shade:'medium'}},zones,235,{foreground:242,dim:false}]]){
  const v=render([direct,dispatch],requests,width,side?60:24,{...o,side}),at=label+' '+width+(side?' side':' bottom');
+ if(side){
+  for(const zone of ['direct','dispatch']){
+   const {a,z}=boxOf(v,zone);assert(a>0&&z>a,at+' '+zone+'\n'+plain(v).join('\n'));
+   // Every line of the box (top line, sides, lower border) is the zone's hue one rung down.
+   for(let k=a;k<=z;k++){const line=v.rows[k].filter(p=>p.role==='zone-rule');assert(line.length>=2,at+' '+zone+' '+k);
+    for(const p of line){assert.equal(p.foreground,hue[zone],at+' '+zone+' '+k);assert.equal(p.dim,true,at+' '+zone+' '+k);
+     if(ground!==undefined)assert.equal(p.background,ground,at);}}
+   const top=v.rows[a],run=lineOf(top);
+   assert.equal(run.length,2,at);assert.equal(top.find(p=>p.text==='╭').role,'zone-rule',at);   // the run after the name and the `─` before the corner
+   const name=top.find(p=>p.text===zone.toUpperCase());
+   assert.equal(name.role,'zone',at);assert.notEqual(name.dim,true,at);   // the name stays brighter than its line
+   // (as the rule's name did, the lit hue on every face and shade)
+   assert.equal(name.foreground,hue[zone],at);
+  }
+  continue;
+ }
  for(const zone of Object.keys(zones)){
   const row=ruleOf(v,zone);assert(row,at+' '+zone+'\n'+plain(v).join('\n'));
   const line=lineOf(row);
-  assert.equal(line.length,runs(side,zone),at);assert.equal(line[0].text,'─',at);  // the `─` before the name and the run after it
+  assert.equal(line.length,2,at);assert.equal(line[0].text,'─',at);  // the `─` before the name and the run after it
   for(const p of line){assert.equal(p.foreground,hue[zone],at+' '+zone);assert.equal(p.dim,true,at+' '+zone);
    if(ground!==undefined)assert.equal(p.background,ground,at);}
   const b=blankOf(row);assert.equal(b.text,' ',at);assert.equal(b.role,'messages',at+' '+zone);
@@ -235,13 +279,17 @@ for(const side of [true,false])for(const width of [36,44,60])for(const [label,o,
  }
 }
 // Where no hue is shown (mono, NO_COLOR, eight colors, whatever the backend's keys carry) the line is the dim line it was.
+// (12-02: beside the native area the box's lines are the route box's own, with no hue; under it the rules are the dim lines.)
 const eight={...STYLES,zone_direct:{},zone_dispatch:{foreground:7},zone_request:{foreground:7},
  zoned_direct:{dim:true},zoned_dispatch:{foreground:7,dim:true},zoned_request:{foreground:7,dim:true}};
 for(const [label,o] of [['mono',{configuration:{theme:'mono'}}],['mono dark',{configuration:{theme:'mono'},background:'dark'}],
  ['NO_COLOR',{model:{no_color:true}}],['8 colors',{model:{colors:8},styles:eight}]]){
  const v=render([direct,dispatch],requests,44,60,o);
- for(const zone of Object.keys(zones)){const line=lineOf(ruleOf(v,zone));assert.equal(line.length,runs(true,zone),label);
-  for(const p of [...line,blankOf(ruleOf(v,zone))]){assert.equal(p.role,'messages',label);assert(p.foreground===undefined||p.foreground===null,label+' '+zone+' '+p.foreground);}}
+ for(const zone of ['direct','dispatch']){const {a,z}=boxOf(v,zone);assert(a>0&&z>a,label+' '+zone);
+  for(const k of [a,z])for(const p of v.rows[k].filter(p=>/^[╭╮╰╯─]/.test(p.text))){assert.equal(p.role,'route',label+' '+zone);assert(p.foreground===undefined||p.foreground===null,label+' '+zone+' '+p.foreground);}}
+ const w=render([direct,dispatch],requests,44,24,{...o,side:false});
+ for(const zone of Object.keys(zones)){const line=lineOf(ruleOf(w,zone));assert.equal(line.length,2,label);
+  for(const p of [...line,blankOf(ruleOf(w,zone))]){assert.equal(p.role,'messages',label);assert(p.foreground===undefined||p.foreground===null,label+' '+zone+' '+p.foreground);}}
 }
 """)
 
