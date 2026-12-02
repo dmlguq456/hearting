@@ -20,6 +20,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import time
 from typing import Callable, Mapping
 from dispatch_attempt_policy import (
     decide_attempt, SUCCESS_NOTES, committed_outcome, terminal_conflict_identity,
@@ -1299,19 +1300,34 @@ def annotate_attempt_row_if(
     predicate: Callable[[list[str]], bool],
     *,
     statuses: frozenset[str] = frozenset({"open", "running"}),
+    lock_tries: int = 0,
 ) -> bool:
     """Compare-and-set mutable metadata on one exact attempt row.
 
     Only open rows are eligible by default. A caller that repairs missing
     post-exit evidence has to name a terminal status explicitly, because the row
     it needs to annotate is precisely the one an ordinary annotate would skip.
+    ``lock_tries`` is only for a value the row can do without (the worker
+    governor's last act): the lock is tried that many times 0.1 s apart and
+    nothing is written without it. Its row already exists, so the launch-time
+    writability check, which waits for the same lock, is not repeated.
     """
 
     if not attempt_id:
         raise DispatchContractError("attempt-id-required")
-    ensure_global_registry_writable(jobs)
+    if not lock_tries:
+        ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        for left in range(lock_tries, 0, -1):
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if left == 1:
+                    return False
+                time.sleep(0.1)
+        else:  # no tries asked: wait like every other writer
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
         for index, line in enumerate(lines):
             fields = line.split("\t")
