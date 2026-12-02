@@ -5608,6 +5608,13 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
         if not existing:
             if row.get("sender_notice_at"):
                 return None
+            # The hook may have claimed the warning during the duty lookup.
+            try:
+                latest = peer_message._read_pending(original_ref)
+            except (OSError, ValueError):
+                latest = None
+            if (latest or {}).get("sender_notice_at"):
+                return None
             with peer_message.pending_lock(original_ref):
                 try:
                     current = peer_message._read_pending(original_ref)

@@ -6,6 +6,8 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
 import contextlib
 import importlib.util
 import io
+import json
+import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -31,7 +33,7 @@ _SID = "codex-thread"
 _PREFIX = "native-queue-held-interrupted:"
 _WORDS = {
     "ko": ("전달 대기", {
-        "screen-unknown": "받는 창의 입력칸을 확인하지 못함 · 그 창에서 새 차례를 시작하면 받음",
+        "screen-unknown": "받는 창의 입력칸을 확인하지 못함 · 그 창을 확인하고 준비되면 새 차례 시작",
         "draft": "입력창에 글 있음 · 보내거나 지우면 받음",
         "form": "메뉴·질문 창 열림 · 닫으면 받음",
         "user-queue": "사람이 넣은 글이 큐에서 앞에 있음 · 받는 창에서 그 글을 먼저 보내거나 큐에서 빼기",
@@ -223,6 +225,86 @@ class CodexQueueHeldNoticeTest(unittest.TestCase):
                     joined = "\n".join(output)
                     self.assertEqual(joined.count(notice) + joined.count(warning), 1, joined)
                     self._delay(row, int(courier_first))
+
+    def test_sender_claim_during_delay_lookup_skips_the_runner_lock(self):
+        with self.world._codex_world("codex", _SID, empty=False):
+            row = self._held()
+            notice_id = "delay-" + row["ref"]
+            store_type = steward.peer_obligations.ObligationStore
+            read_duty = store_type.get
+            output = []
+
+            def lookup(store, duty_id):
+                result = read_duty(store, duty_id)
+                if duty_id == notice_id and not output:
+                    # The hook reads the same empty duty while the runner's lookup is in flight.
+                    with mock.patch.object(store_type, "get", read_duty):
+                        output.append(self._sender_hook(row))
+                    lock.reset_mock()
+                return result
+
+            with mock.patch.object(steward.time, "time", return_value=row["created"] + 3610), \
+                    mock.patch.object(store_type, "get", lookup), \
+                    mock.patch.object(peer, "pending_lock", wraps=peer.pending_lock) as lock:
+                self.assertIsNone(steward._ensure_sender_delay_notice_if_due(row))
+                lock.assert_not_called()
+            self.assertEqual(len(output), 1)
+            self.assertEqual(output[0].count("[peer-message] ref " + row["ref"][:8]), 1)
+            self._delay(row, 0)
+
+    def test_busy_warning_receipt_keeps_the_turn_record_and_watch_ack(self):
+        run = subprocess.run
+        path = Path(__file__).resolve().parents[1] / "hooks" / "peer-message-record.py"
+        spec = importlib.util.spec_from_file_location("held_notice_prompt_hook", path)
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        with self.world._codex_world("codex", _SID, empty=False), contextlib.ExitStack() as contention:
+            row = self._held()
+            sid = row["from"]["session_id"]
+            _text, incoming = peer.prepare_peer_message(
+                "[gate] Follow up this fixture.", row["to"], row["from"], defer=True)
+            watch_id = "a" * 16
+            watch = {"watch_id": watch_id, "receipt_state": "done", "target": "fixture"}
+            paths = steward._watch_paths(watch_id)
+            paths.arm.parent.mkdir(exist_ok=True)
+            paths.arm.write_text(json.dumps({**watch, "steward": row["from"]}), encoding="utf-8")
+            payload = {"session_id": sid, "prompt_id": "fixture-turn"}
+
+            class Output(io.StringIO):
+                def flush(self):
+                    super().flush()
+                    # A runner that already saw a stale row can get the lock after the flush.
+                    contention.enter_context(peer.pending_lock(row["ref"]))
+
+            def run_ack(argv, **kwargs):
+                self.assertEqual(argv[1:3], ["-c", hook._ACK_SCRIPT])
+                return run(argv, **kwargs)
+
+            output = Output()
+            with mock.patch.object(steward.time, "time", return_value=row["created"] + 3610), \
+                    mock.patch.object(hook, "_read_stdin_json", return_value=payload), \
+                    mock.patch.object(hook, "_peer_message_module", return_value=peer), \
+                    mock.patch.object(hook, "sweep_undelivered", return_value=[watch]), \
+                    mock.patch.object(hook.subprocess, "run", side_effect=run_ack), \
+                    mock.patch.object(sys, "argv", [str(path), "prompt"]), \
+                    contextlib.redirect_stdout(output):
+                hook.main()
+
+            body = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+            self.assertEqual(body.count("[peer-message] ref " + row["ref"][:8]), 1)
+            self.assertIn("watch_id=" + watch_id, body)
+            self.assertEqual(peer._read_pending(incoming)["state"], "received")
+            turn = hook._carrier().read_state(sid, payload["prompt_id"], self.world.tmp_root)
+            self.assertEqual(turn["owed"], [{"kind": "peer-report", "required_action": "follow-through"}])
+            ack = json.loads(paths.ack.read_text(encoding="utf-8"))
+            self.assertEqual((ack["watch_id"], ack["session_id"], ack["carrier"]),
+                             (watch_id, sid, "userprompt-sweep"))
+            self.assertEqual(peer._read_pending(row["ref"])["sender_notice_receipt"], "context-unverified")
+            contention.close()
+            with mock.patch.object(steward.time, "time", return_value=row["created"] + 3620):
+                self.world._pass()
+                self.assertEqual(self._sender_hook(row), "")
+                self._delay(row, 0)
 
     def test_06_steward_check_counts_held_codex_delivery(self):
         with self.world._codex_world("codex", _SID, empty=False):

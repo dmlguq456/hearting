@@ -5444,10 +5444,14 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 receipt = "hook-context-emitted" if native_boundary else "context-emitted"
                 _save_pending(dict(current, state="queued", rpc_claim=None, receipt=receipt))
     for ref in warnings:
-        with pending_lock(ref):
-            current = _read_pending(ref)
-            if current and current["state"] in {"pending", "queued", "unverified"}:
-                _save_pending(dict(current, sender_notice_receipt="context-emitted"))
+        try:
+            with pending_lock(ref):
+                current = _read_pending(ref)
+                if current and current["state"] in {"pending", "queued", "unverified"}:
+                    _save_pending(dict(current, sender_notice_receipt="context-emitted"))
+        except BlockingIOError:
+            # The pre-flush claim still prevents duplicates. The caller can settle the rest of the hook.
+            continue
     # What the flushed context showed: the follow-through state counts a sealed
     # body from another session as a received peer request (PG-44).
     return [{"text": row.get("text") or "", "ref": row["ref"],
