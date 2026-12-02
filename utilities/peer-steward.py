@@ -2997,7 +2997,7 @@ def _retire_wait_detail(reason):
 
 
 def _finish_retire(store, duty, target, ident, reason, retired=False, handover=None,
-                   detail=None, pending=False, *, duty_id=None):
+                   detail=None, pending=False, *, duty_id=None, blockers=()):
     """Record the same retire result from the command or its retained continuation."""
     duty_id = duty["id"] if duty else duty_id
     tail = f" handover={handover}" if handover else ""
@@ -3007,6 +3007,8 @@ def _finish_retire(store, duty, target, ident, reason, retired=False, handover=N
         summary += f" {detail}"
         receipt += f" {detail}"
         print(detail, file=sys.stderr)
+    for attempt_id, route_id, work_reason in blockers:
+        print(f"attempt={attempt_id} route={route_id or '-'} reason={work_reason}", file=sys.stderr)
     if duty:
         current = store.get(duty["id"]) or duty
         observation = dict(current.get("observation") or {})
@@ -3050,9 +3052,9 @@ def cmd_retire(args):
     duty_id = getattr(args, "_resume_request_id", None)
     duty = store.get(duty_id) if duty_id else None
 
-    def finish(reason, retired=False, handover=None, detail=None, pending=False):
+    def finish(reason, retired=False, handover=None, detail=None, pending=False, *, blockers=()):
         return _finish_retire(store, duty, target, ident, reason, retired, handover,
-                              detail, pending, duty_id=duty_id)
+                              detail, pending, duty_id=duty_id, blockers=blockers)
 
     if _herdr_missing():
         # Without Herdr a tmux pane (or the name `start` gave its runtime) is the target.
@@ -3159,7 +3161,7 @@ def cmd_retire(args):
                                 purpose="input" if cutover else "completion",
                                 unselected_seat=booked_foreground)
     if readiness.state != "ready":
-        return finish(readiness.reason, pending=True)
+        return finish(readiness.reason, pending=True, blockers=readiness.blockers)
     identity = _retire_foreground(pane, harness)
     if identity is None:
         return finish("foreground-unverified", pending=True)

@@ -3021,9 +3021,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
             opening = ("The owner ended FAIL; the person decides whether to accept the result as it is or to give "
                        "the owner a fix or an answer.")
         else:
-            # A first BLOCKED/format-error end is continued by the runtime on its own report
-            # (`observed`); only a second stop, a held gate or an unreadable result reaches here.
-            opening = "The owner stopped BLOCKED after the runtime already continued it once, and is waiting for an answer."
+            opening = "The owner stopped BLOCKED and is waiting for an answer."
         if report:
             report_context = "owner_report says what it needs."
         elif metadata.get("log_file"):

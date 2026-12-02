@@ -613,6 +613,25 @@ def created_as(jobs, meta):
     return str(((record or {}).get('proof') or {}).get('death_kind') or '')
 
 
+def observed_retry_spent(jobs, meta, *, lines=None):
+    """Count the observation across replacements since the last answer or gate release."""
+    rows, seen = None, set()
+    while True:
+        kind = created_as(jobs, meta)
+        if kind == OBSERVED:
+            return True
+        if kind in {CORRECTED, 'parked'} or not (prior := meta.get('replacement_original_attempt_id')):
+            return False
+        if not kind or prior in seen:
+            return True  # a missing claim or cycle cannot renew the allowance
+        if rows is None:
+            rows = registry_rows(jobs) if lines is None else _rows(lines)
+        if prior not in rows:
+            return True
+        seen.add(prior)
+        meta = rows[prior][1]
+
+
 def death_kind(fields, meta, *, jobs=None, lines=None):
     return route_authority._replacement_kind(fields[1], meta, jobs=jobs, lines=lines)
 

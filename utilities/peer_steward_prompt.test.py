@@ -5448,7 +5448,7 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
             path.write_text(json.dumps({"type": "user", "sessionId": sid}) + "\n", encoding="utf-8")
         return path
 
-    def book(self, harness="claude", sid="sid-A", pane="w1:pX", seq=0, deadline_in=600):
+    def book(self, harness="claude", sid="sid-A", pane="w1:pX", seq=0, deadline_in=600, *, no_continue=False):
         st, clear = self.st, self.clear
         if harness == "claude":
             self.claude_transcript(sid)
@@ -5460,7 +5460,7 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
                 "schema": 1, "nonce": "n0nce", "status": "reserved", "created": now, "deadline": now + deadline_in,
                 "seat": {"kind": "pane", "key": seat.key, "pane": pane, "harness": harness, "project_key": ""},
                 "harness": harness, "sid": sid, "cwd": str(self.tmp_root),
-                "card_generation": card["generation"], "prompt_seq": seq})
+                "card_generation": card["generation"], "prompt_seq": seq, "continue_off": no_continue})
         self.path = clear.reservation_path(seat.key)
         return seat
 
@@ -5472,6 +5472,20 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
              mock.patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))):
             rc = peer_steward.main(argv)
         return rc, (printed[-1] if printed else "")
+
+    def run_booked_clear(self, seat, world, sleep):
+        verdicts = []
+
+        def steward(_path, nonce, _pane):
+            _, line = self.clear_cmd(world, nonce)
+            verdict = dict(field.split("=", 1) for field in line.split())
+            verdicts.append(verdict)
+            return verdict
+
+        outcome = self.clear.run_helper(seat.key, "n0nce", wait=lambda *_: "idle", steward=steward,
+                                        continuer=mock.Mock(side_effect=AssertionError("unexpected continue")),
+                                        sleep=sleep)
+        return outcome, verdicts
 
     def rows(self):
         return [r for r in self._all_records() if r.get("kind") == "notice"]
@@ -5635,6 +5649,59 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual((held["status"], held["reason"]), ("cancelled", "explicit-cancelled"))
 
     # -- doubt is "not cleared": zero input ---------------------------------------------------
+
+    def test_manual_compact_retries_an_unreadable_screen_before_typing_once(self):
+        seat = self.book(no_continue=True)
+        world = self.compacts(_ClearWorld(screens=[None, CLAUDE_EMPTY], new_sid=None))
+        sleeps = []
+
+        def sleep(seconds):
+            self.assertEqual(world.typed(), [])
+            sleeps.append(seconds)
+
+        outcome, verdicts = self.run_booked_clear(seat, world, sleep)
+        self.assertEqual(outcome, "cleared", verdicts)
+        self.assertEqual([verdict.get("reason") for verdict in verdicts], ["screen-unknown", None])
+        self.assertEqual(sleeps, [self.clear.SCREEN_RETRY_SEC])
+        self.assertEqual(world.typed(), [["herdr", "agent", "prompt", world.pane, "/compact"]])
+
+    def test_manual_compact_stops_after_bounded_unreadable_screens_with_one_notice(self):
+        seat = self.book()
+        world = _ClearWorld(screens=[None])
+        sleeps = []
+        outcome, verdicts = self.run_booked_clear(seat, world, sleeps.append)
+        self.assertEqual(outcome, "skipped")
+        self.assertEqual([verdict["reason"] for verdict in verdicts],
+                         ["screen-unknown"] * self.clear.SCREEN_DOUBT_LOOKS)
+        self.assertEqual(sleeps, [self.clear.SCREEN_RETRY_SEC] * (self.clear.SCREEN_DOUBT_LOOKS - 1))
+        self.assertLessEqual(sum(sleeps), 60)
+        self.assertEqual(world.typed(), [])
+        held = self.clear.read_reservation(seat.key)
+        self.assertEqual((held["status"], held["reason"]), ("skipped", "screen-unknown"))
+        caller = self.st.session_seat(seat, "claude", "sid-A")
+        notices = self.st.read_json(self.st._notices_path(caller))
+        self.assertEqual([item["text"] for item in notices["items"]],
+                         [self.clear._notice_text("skipped", "screen-unknown", "claude")])
+
+    def test_manual_compact_stops_for_input_draft_or_form_during_screen_retry(self):
+        for reason, screen in (("draft", CLAUDE_DRAFT), ("form-open", CLAUDE_FORM), ("new-input", CLAUDE_EMPTY)):
+            with self.subTest(reason=reason):
+                seat = self.book()
+                world = _ClearWorld(screens=[None, None, screen])
+                sleeps = []
+
+                def sleep(seconds):
+                    sleeps.append(seconds)
+                    if reason == "new-input":
+                        with self.st.seat_lock(seat.key):
+                            self.st.bump_prompt_seq(seat, "claude", "sid-A", time.time())
+
+                outcome, verdicts = self.run_booked_clear(seat, world, sleep)
+                self.assertEqual(outcome, "skipped")
+                self.assertEqual([verdict["reason"] for verdict in verdicts], ["screen-unknown", reason])
+                self.assertEqual(sleeps, [self.clear.SCREEN_RETRY_SEC])
+                self.assertEqual(world.typed(), [])
+                self.assertEqual(self.clear.read_reservation(seat.key)["reason"], reason)
 
     def test_working_blocked_unreadable_and_form_screens_get_no_input(self):
         cases = (({"status": "working"}, "not-idle-working"), ({"status": "blocked"}, "form-open"),
