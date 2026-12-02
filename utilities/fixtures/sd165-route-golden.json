@@ -1,18 +1,18 @@
 {
  "capability_registry_digest": {
-  "analyze-project": "sha256:323f2a4577ca11b2a8ed0046732a4f2ffb79558a0d755cd49e15decc546a8c40",
-  "analyze-user": "sha256:ffd52aa06e867ea467abf339835b6bfba737847680b9a55ea1209bfc85c8b93c",
-  "audit": "sha256:4ce40b55d08a6c02eee2429dd03ae695c01ad288deb74772a2020399055327c0",
-  "autopilot-apply": "sha256:a98c9d9f61a8af75d3bb4693f41ce63e2054a89adbe05b44b75f3e28a607168c",
-  "autopilot-code": "sha256:501246832f41f5dafb2a0b84db5264295dbe3e59cdcaa181881628632759e8b7",
-  "autopilot-design": "sha256:575a8ec468590810c539c1102fb7056136f16f1723c4675954845228d5e4f00d",
-  "autopilot-draft": "sha256:ba2b597292214c4ed622e5d2b7122ebfb88a58f12aa65e3c923c2187e934f1ee",
-  "autopilot-lab": "sha256:f786218e5d2809e979c48dbe3eaea226074e930c3dad9c5b6d31481a9945def5",
-  "autopilot-refine": "sha256:67b2b68f5ab05f0a5ba2144703b9f8b0848cf4dcf58754ae0c3f56bd14fdc4ef",
-  "autopilot-research": "sha256:859a2b3b8ab0b2d84f20caa41ee9028ebfaa062d99f0e415312b5d74718b16c6",
-  "autopilot-ship": "sha256:3b772af74248ad572a7d1d6f63255ce5ceaab31f74f342fe29e48d90ee15a6a1",
-  "autopilot-spec": "sha256:2a9b3523da3120831198b42fda1838e700ce3c1be5730bf3d8fa995bc17d3446",
-  "route-frame": "sha256:02a25131b3bd58d81de6a80e1c77ab8c12d692d36a16a5df6ce60f5f001f2f04"
+  "analyze-project": "sha256:662fc02d291119c77c9b93bf8be2b7fe12c88d04c40ef1a333407b584d1ecb62",
+  "analyze-user": "sha256:f3861e58f342228729476c2c3f2ae74adede2558d35d0062e5c6cfab82f00efa",
+  "audit": "sha256:864129a7015a1597c75bba9a89ef098c0fd35be218e716c2d246ba6f0d2b2184",
+  "autopilot-apply": "sha256:e5d392dc81feefea6dc1e303ef8d95b5f272ddf72c50fd330f0693817752a674",
+  "autopilot-code": "sha256:f4849d62940f74ae592cd33d55c27569a6449fcf9955429fd8f654d91ea93d6b",
+  "autopilot-design": "sha256:3b0d1a5c14b5a4a67e96a08da3ed1e175c0f3ff213f336c42857050acd1cae6c",
+  "autopilot-draft": "sha256:58acd4f751a209ab8a05dc06beff7f817675e67c8cd8c534e9fd82e101ce9d1f",
+  "autopilot-lab": "sha256:dfd0c5d6fdf4be58139e779a98480ba31ed20210f2524435910acd75fcc87caa",
+  "autopilot-refine": "sha256:518ac2d39cdb317b244afab5d39f3b478d915808a88ab221dd7a6043c8b0fd68",
+  "autopilot-research": "sha256:17a63825378bb30bb475fd6761d126d1cea8eebff9b7e762774530e597838757",
+  "autopilot-ship": "sha256:8ac0fef484525f662f52ba9cd53f5b423a10eb919e5c8b56345f8905941a5aa6",
+  "autopilot-spec": "sha256:16dce01691a1070dba73b8e51ae833c1c332346bd41244fb47968fcfda88eb99",
+  "route-frame": "sha256:73cf71e71f9ea661bcb534838705cd2e2939335ed53ee04246dee33b528778c6"
  },
  "scenarios": {
   "framed:route-frame": {

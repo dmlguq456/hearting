@@ -392,8 +392,8 @@ the kind's default, `frame` when a frame proposal's leg names it or its proposed
 kind supplies it. A `direct`, `solo` or `team` compose names `--capability`,
 `--field`, or both; naming neither is refused with the missing option named,
 and nothing silently becomes code. A field alone opens its default kind;
-`admin` and `other` have none and come with a kind (`--capability
-autopilot-draft --field admin`). A framed route records no field of its own; its
+`other` has none and comes with a kind (`--capability autopilot-draft
+--field other`). A framed route records no field of its own; its
 frame proposes one per leg. A route sealed before fields reads its kind's
 default field below; its record is not rewritten. Field names are the same
 English words in every language.
@@ -406,7 +406,7 @@ English words in every language.
 | `lab` | `autopilot-lab` setup | `autopilot-lab` |
 | `research` | `autopilot-research` | `autopilot-research` |
 | `docs` | `autopilot-draft` | `autopilot-draft`, `autopilot-refine`, `autopilot-apply`, `analyze-project` doc and paper |
-| `admin` | — (name a kind) | — |
+| `admin` | `autopilot-draft` doc | — |
 | `other` | — (name a kind) | `analyze-user` |
 
 `capabilities/topologies.json` (`fields`, `field_default_recipes`, each recipe's
