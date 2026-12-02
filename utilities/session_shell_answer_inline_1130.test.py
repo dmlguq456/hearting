@@ -43,7 +43,7 @@ const waits=(n,here=true)=>TITLES.slice(0,n).map((x,i)=>({word:here?'답 대기'
 const brief=(n,here=true)=>()=>({count:n,label:'QUESTIONS',answerable:here,waits:waits(n,here)});
 const base={styles,colors:256,tag:'[e9]',repo_side:[t('hearting','loc_repo')],selected:[t('Opus 5.5','loc_repo')],session_title:'panel',now:'x',
   labels:{answer_action:'↵ 답하기 · Ctrl+]'},route_count:0,route_total:0,routes:[],requests:[],messages:[],wait:'◑답 대기 3'};
-const draw=(o={})=>view.render({width:o.width||50,height:o.height||60,side:true,model:{...base,...(o.brief?{wait:'◑답 대기 '+o.brief().count}:{}),...(o.model||{})},state:'idle',sid:'s',harness:'claude',frame:0,
+const draw=(o={})=>view.render({width:o.width||50,height:o.height||60,side:o.side!==false,tab:o.tab,model:{...base,...(o.brief?{wait:'◑답 대기 '+o.brief().count}:{}),...(o.model||{})},state:'idle',sid:'s',harness:'claude',frame:0,
   brief:o.brief||(()=>null),sent:()=>[],cellWidth:cells,configuration:{side_width:o.width||50},background:'',fill:true});
 const lines=v=>v.rows.map(str);
 const act=(v,i)=>v.hits.filter(h=>h.row===i).map(h=>h.action);
@@ -181,7 +181,8 @@ const twelve=[
   q('rq-11','→','[a9]','Sent and waiting number nine','open','request-out','11m'),
   q('rq-12','→','[aa]','Sent and waiting number ten','open','request-out','9m'),
 ];
-const rowsOf=(v)=>{const rows=lines(v),rule=rows.findIndex(s=>/^│ │ ─ request ─/.test(s)),end=rows.findIndex((s,i)=>i>rule&&/^│ ╰/.test(s));return {rows,rule,end,body:rule<0?[]:rows.slice(rule+1,end)};};
+// `rule` is the request zone's rule, or (the requests tab, which has none) the top line of its `N REQUESTS` box.
+const rowsOf=(v)=>{const rows=lines(v),rule=rows.findIndex(s=>/^│ (│ ─ request ─|╭─ \d+ REQUESTS)/.test(s)),end=rows.findIndex((s,i)=>i>rule&&/^│ ╰/.test(s));return {rows,rule,end,body:rule<0?[]:rows.slice(rule+1,end)};};
 """
 
 
@@ -193,49 +194,77 @@ class RequestFoldTest(unittest.TestCase):
     def test_twelve_requests_leave_three_and_a_count(self):
         self.node(r"""
 for(const width of [50,36]){
+ // 12-01: beside the native area the work tab's request zone keeps ONE request (two rows); the other eleven are `+11` on the zone's rule,
+ // and a press on the count shows the requests tab.
  const v=draw({width,model:{requests:twelve}}),{rows,rule,end,body}=rowsOf(v),label=width+'\n'+rows.join('\n');
  assert(rule>0&&end>rule,label);
- // Three requests, two rows each; the other nine are `+9` on the zone's rule, where the rule's line goes on to its end.
- assert.equal(body.length,6,label);
- assert(/^│ │ ─ request ─+ \+9 ─ │ │$/.test(rows[rule]),label);
- const count=v.rows[rule].find(p=>p.text==='+9');assert(count&&count.foreground===253,JSON.stringify(v.rows[rule]));
- // A press on the count opens MESSAGES, where the requests read whole.
- assert.deepEqual(act(v,rule),['popup:MESSAGES'],label);
+ assert.equal(body.length,2,label);
+ assert(/^│ │ ─ request ─+ \+11 ─ │ │$/.test(rows[rule]),label);
+ const count=v.rows[rule].find(p=>p.text==='+11');assert(count&&count.foreground===253,JSON.stringify(v.rows[rule]));
+ assert.deepEqual(act(v,rule),['tab:requests'],label);
  for(const r of rows)assert.equal(cells(r),width,label);
  // The route's title still counts nothing but routes (`ROUTE`).
  assert(rows.some(r=>/╭─ ROUTE ─/.test(r)),label);
+ // The requests tab holds all twelve in a box of its own, no zone rule, `12 REQUESTS` for its title.
+ const all=rowsOf(draw({width,tab:'requests',model:{requests:twelve}}));
+ assert(all.rule>0&&all.body.length===24&&!all.rows.some(r=>/─ request ─|\+\d/.test(r)),all.rows.join('\n'));
+ // The bottom layout has no tabs: three requests, the other nine `+9`, a press opens MESSAGES.
+ const bv=draw({width,side:false,model:{requests:twelve}}),bo=rowsOf(bv),bl=width+' bottom\n'+bo.rows.join('\n');
+ assert(bo.rule>0&&bo.body.length===3,bl);
+ assert(/^│ │ ─ request ─+ \+9 ─ │ │$/.test(bo.rows[bo.rule]),bl);
+ assert.deepEqual(act(bv,bo.rule),['popup:MESSAGES'],bl);
+ for(const r of bo.rows)assert.equal(cells(r),width,bl);
 }
 """)
 
     def test_what_this_session_must_answer_stands_first_then_the_news(self):
         self.node(r"""
+const heads=o=>{const {body}=rowsOf(draw(o));return body.filter((_,i)=>i%2===0);};
 for(const width of [50,36]){
- const {rows,body}=rowsOf(draw({width,model:{requests:twelve}})),label=width+'\n'+rows.join('\n');
- const heads=body.filter((_,i)=>i%2===0);
- // The two received requests first (in the backend's order), then the one that just brought news; none of the old waiting ones.
- assert(heads[0].includes('← [b1]')&&heads[1].includes('← [b2]')&&heads[2].includes('→ [a4]'),label);
- assert(!rows.some(r=>/\[a[1235-9a]\]/.test(r)),label);
+ const {rows,body}=rowsOf(draw({width,tab:'requests',model:{requests:twelve}})),label=width+'\n'+rows.join('\n');
+ const hs=body.filter((_,i)=>i%2===0);
+ // The two received requests first (in the backend's order), then the one that just brought news, then the sent ones as they come.
+ assert(hs[0].includes('← [b1]')&&hs[1].includes('← [b2]')&&hs[2].includes('→ [a4]')&&hs[3].includes('→ [a1]'),label);
+ assert.equal(hs.length,12,label);
  // The news's own words stay.
  assert(body[5].includes('partial answer')||body[5].includes('Review came'),label);
+ // The work tab keeps the first of them alone.
+ const work=rowsOf(draw({width,model:{requests:twelve}})).body;
+ assert(work.length===2&&work[0].includes('← [b1]'),label);
+ // The bottom layout keeps the first three.
+ const bottom=rowsOf(draw({width,side:false,model:{requests:twelve}})).body;
+ assert(bottom[0].includes('← [b1]')&&bottom[1].includes('← [b2]')&&bottom[2].includes('→ [a4]'),label);
 }
 // No news and one to answer: that one, then the rest in the backend's order.
-{const none=twelve.map(({news,...r})=>r),{body}=rowsOf(draw({model:{requests:none}})),heads=body.filter((_,i)=>i%2===0);
- assert(heads[0].includes('← [b1]')&&heads[1].includes('← [b2]')&&heads[2].includes('→ [a1]'),body.join('\n'));}
+{const none=twelve.map(({news,...r})=>r),hs=heads({tab:'requests',model:{requests:none}});
+ assert(hs[0].includes('← [b1]')&&hs[1].includes('← [b2]')&&hs[2].includes('→ [a1]'),hs.join('\n'));}
 // Nothing to answer, news on the last: it comes up to the top.
-{const out=twelve.filter(r=>r.kind!=='request-in'),{body}=rowsOf(draw({model:{requests:out}})),heads=body.filter((_,i)=>i%2===0);
- assert(heads[0].includes('→ [a4]')&&heads[1].includes('→ [a1]')&&heads[2].includes('→ [a2]'),body.join('\n'));}
+{const out=twelve.filter(r=>r.kind!=='request-in'),hs=heads({tab:'requests',model:{requests:out}}),one=heads({model:{requests:out}});
+ assert(hs[0].includes('→ [a4]')&&hs[1].includes('→ [a1]')&&hs[2].includes('→ [a2]'),hs.join('\n'));
+ assert(one.length===1&&one[0].includes('→ [a4]'),one.join('\n'));}
 """)
 
     def test_few_requests_stand_whole_and_without_a_count(self):
         self.node(r"""
+// The requests tab and the bottom layout: up to their keep (all; three) the requests stand whole and without a count.
 for(const n of [1,2,3]){
- const v=draw({model:{requests:twelve.slice(0,n)}}),{rows,rule,body}=rowsOf(v);
+ const v=draw({tab:'requests',model:{requests:twelve.slice(0,n)}}),{rows,rule,body}=rowsOf(v);
  assert.equal(body.length,2*n,rows.join('\n'));
- assert(/^│ │ ─ request ─+ │ │$/.test(rows[rule])&&!/\+\d/.test(rows[rule]),rows.join('\n'));
- assert.deepEqual(act(v,rule),[]);
+ assert(!rows.some(r=>/\+\d/.test(r)),rows.join('\n'));
+ const b=rowsOf(draw({side:false,model:{requests:twelve.slice(0,n)}}));
+ assert.equal(b.body.length,n,b.rows.join('\n'));
+ assert(/^│ │ ─ request ─+ │ │$/.test(b.rows[b.rule])&&!/\+\d/.test(b.rows[b.rule]),b.rows.join('\n'));
 }
-// Four: three and `+1`.
-{const v=draw({model:{requests:twelve.slice(0,4)}}),{rows,rule,body}=rowsOf(v);assert.equal(body.length,6,rows.join('\n'));assert(/ \+1 ─ │ │$/.test(rows[rule]),rows.join('\n'));}
+// The work tab keeps one: a single request stands whole and without a count, two or three leave `+1`, `+2` that press to the requests tab.
+{const v=draw({model:{requests:twelve.slice(0,1)}}),{rows,rule,body}=rowsOf(v);
+ assert.equal(body.length,2,rows.join('\n'));
+ assert(/^│ │ ─ request ─+ │ │$/.test(rows[rule])&&!/\+\d/.test(rows[rule]),rows.join('\n'));
+ assert.deepEqual(act(v,rule),[]);}
+for(const n of [2,3]){const v=draw({model:{requests:twelve.slice(0,n)}}),{rows,rule,body}=rowsOf(v);
+ assert.equal(body.length,2,rows.join('\n'));assert(new RegExp(' \\+'+(n-1)+' ─ │ │$').test(rows[rule]),rows.join('\n'));
+ assert.deepEqual(act(v,rule),['tab:requests']);}
+// Bottom, four: three and `+1`.
+{const v=draw({side:false,model:{requests:twelve.slice(0,4)}}),{rows,rule,body}=rowsOf(v);assert.equal(body.length,3,rows.join('\n'));assert(/ \+1 ─ │ │$/.test(rows[rule]),rows.join('\n'));}
 """)
 
     def test_the_fold_holds_at_every_height_and_the_popups_keep_all(self):
@@ -244,10 +273,14 @@ for(const width of [50,36])for(let h=14;h<=70;h++){
  const v=draw({width,height:h,model:{requests:twelve}}),rows=lines(v),label=width+'x'+h+'\n'+rows.join('\n');
  assert(rows.length<=h&&rows.every(r=>cells(r)===width),label);
  const shown=rows.filter(r=>/^│ │ [→←✓✕] /.test(r)).length;
- assert(shown<=3,label);
- // Where the zone's rule stands the count is the nine that are not drawn.
+ assert(shown<=1,label);
+ // Where the zone's rule stands the count is the eleven that are not drawn.
  const rule=rows.find(r=>/^│ │ ─ request ─/.test(r));
- if(rule)assert(/\+9 ─ │ │$/.test(rule),label);
+ if(rule)assert(/\+11 ─ │ │$/.test(rule),label);
+ // The bottom layout keeps three and nine.
+ const b=lines(draw({width,height:h,side:false,model:{requests:twelve}})),bshown=b.filter(r=>/^│ │ [→←✓✕] /.test(r)).length,brule=b.find(r=>/^│ │ ─ request ─/.test(r));
+ assert(b.length<=h&&b.every(r=>cells(r)===width)&&bshown<=3,width+'x'+h+' bottom\n'+b.join('\n'));
+ if(brule)assert(/\+9 ─ │ │$/.test(brule),width+'x'+h+' bottom\n'+b.join('\n'));
 }
 // The MESSAGES popup reads every one of them whole, as before.
 const popup=view.messagesBody({model:{...base,requests:twelve},columns:72,cellWidth:cells}).map(r=>Array.isArray(r)?str(r):String(r)).join('\n');
