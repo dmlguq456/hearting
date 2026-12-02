@@ -17,6 +17,7 @@ stand in a box per zone.
   its two-row form, at the pinned sizes) and are the same bytes where the frame gives its rows as before; the forms without tabs are the same
   bytes everywhere;
 * a row taller, the records tab shows no fewer BACKLOG items or MEM records nor rows of them, and never fewer than before its room (v4.90.2).
+* each box's count pulses on its own: while dispatch alone runs the DIRECT count stands still in the head's state color.
 """
 import os
 import sys
@@ -267,7 +268,7 @@ def heads(rows):
     return found
 
 
-# The sweep the low-window scenes share: nine data sets, five widths, heights 14 to 62 (60 and the two above it, which a tab asks), three tabs.
+# The sweep the low-window scenes share: nine data sets, five widths, heights 14 to 62 (60 and the two above it, which a tab of the renderer before asks), three tabs.
 SWEEP_DATA = FIVE + ("기록", "요청17", "기억", "두줄")
 WIDTHS = (32, 36, 50, 60, 90)
 HEIGHTS = range(14, 63)
@@ -449,7 +450,7 @@ class WorkTabBoxes(unittest.TestCase):
                         # where and how far is pinned below)
                         self.assertTrue(msg1 >= msg0 or req1 > req0, where + (tab,))
                         folds, most = folds + (msg1 < msg0), max(most, msg0 - msg1)
-                        # where the frame gives its rows at the same heights as before (here and the two rows above, which a tab asks): the same bytes
+                        # where the frame gives its rows at the same heights as before (here and the two rows above, which a tab of the renderer before asks): the same bytes
                         if all(gave(old[(data, width, h, "work")]["rows"]) == gave(new[(data, width, h, "work")]["rows"]) for h in range(height, height + 3)):
                             self.assertEqual(now["digest"], was["digest"], where + (tab,))
                             same += 1
@@ -502,6 +503,22 @@ class WorkTabBoxes(unittest.TestCase):
             now = new[(case["data"], case["width"], case["height"], "records")]
             for kind in ("BACKLOG", "MEM"):
                 self.assertGreaterEqual(items(now, kind)[0], items(was, kind)[0], (case["data"], case["width"], case["height"], kind))
+
+    def test_10_each_zone_box_pulses_its_count_on_its_own(self):
+        # (12-02, the review of the boxes: a box's count pulses on the beat while a route of its zone runs; the other box's stands still in
+        # the head's state color. With dispatch alone running, the DIRECT count does not blink, and the other way round.)
+        def running(zone):
+            built = QUIET.model_for(60, [{**r, "state": "working" if (r["shape"] == "direct") == (zone == "DIRECT") else "idle"} for r in routes_a()])
+            built.update(usage=USAGE, styles=styles(), colors=256)
+            return built
+        cases = [{"data": zone, "width": 60, "height": 60, "tab": "work"} for zone in ("DISPATCH", "DIRECT")]
+        for case, view in zip(cases, render(cases, models={zone: running(zone) for zone in ("DISPATCH", "DIRECT")})):
+            count = {head.split()[1]: next(p for p in view["parts"][at] if p["text"] == head.split()[0]) for at, head in heads(view["rows"])}
+            moving, still = case["data"], ({"DIRECT", "DISPATCH"} - {case["data"]}).pop()
+            self.assertTrue(count[moving].get("beat"), (moving, count))
+            self.assertEqual(count[moving].get("foreground"), styles()["g_work"].get("foreground"), (moving, count))
+            self.assertFalse(count[still].get("beat"), (still, count))
+            self.assertEqual(count[still].get("foreground"), styles()["g_idle"].get("foreground"), (still, count))
 
 
 # (Measured once against the before renderer; a change in them is a change in what the panel shows.)

@@ -2118,7 +2118,7 @@ for(const [i,row] of plain.entries())for(const p of row)if(i!==tabs&&p.text.trim
 
     def test_section_heads_are_upper_case_with_the_count_first(self):
         # Spec E9 rule 45: beside the native area `2 ROUTE` (the count first, its word upper case,
-        # the running pulse kept; 12-02, the work tab's boxes: the zone's own box `2 DISPATCH`, its count without the pulse) in the route box's top line, `MESSAGES` with its thin rule to `›`, the
+        # the running pulse kept; 12-02, the work tab's boxes: the zone's own box `2 DISPATCH`, its count pulsing while a route of the zone runs) in the route box's top line, `MESSAGES` with its thin rule to `›`, the
         # producer's own label too; role words and kind rows stay as they are; the bottom layout keeps
         # `route N`. (11-15: the route box again; no read pages any more.)
         script = self.FIXTURE + r"""
@@ -3041,9 +3041,10 @@ for(const motion of ['rule','scanners'])for(const [state,f] of [['working',5],['
 
     def node(self, script, name):
         # (12-02, the work tab's boxes: a side panel's tab also lays out the other tabs to ask whether the frame's three rows let their middle
-        # stand larger, so a script of many heights takes two to three times as long as before: 7 s here for the bottom rows' scene.)
+        # stand larger, so a script of many heights takes two to three times as long as before. 12-02, the yield made light: measured again,
+        # the slowest, the bottom rows' scene, takes 7 s here; the limit is between three and four times that.)
         result = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell" / name)],
-                                capture_output=True, text=True, timeout=40)
+                                capture_output=True, text=True, timeout=25)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_mouse_packets_do_not_rewrite_typing_or_pasted_mouse_text(self):
