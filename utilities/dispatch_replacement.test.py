@@ -7206,6 +7206,42 @@ class NamespaceExtinctDeathProofTest(unittest.TestCase):
         self.assertEqual(refused.exception.reason, 'replacement-not-silent-death')
 
 
+class ObservedRetryLineageTest(unittest.TestCase):
+    def setUp(self):
+        from uuid import uuid4
+
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.jobs = Path(scratch.name) / "jobs.log"
+        self.current = "att-" + uuid4().hex
+        self.prior = "att-" + uuid4().hex
+
+    def metadata(self, attempt, prior):
+        return {"attempt_id": attempt, "replacement_original_attempt_id": prior}
+
+    def row(self, meta):
+        metadata = ",".join(f"{key}={value}" for key, value in meta.items())
+        return f"now\tdone\t/repo\t/wt\towner\t{metadata}\n"
+
+    def test_gate_release_renews_observation_after_an_observed_predecessor(self):
+        older = self.metadata(self.prior, "att-original")
+        self.jobs.write_text(self.row(older))
+        created = {self.current: "parked", self.prior: R.OBSERVED}
+        with mock.patch.object(R, "created_as", side_effect=lambda _jobs, meta: created[meta["attempt_id"]]):
+            self.assertFalse(R.observed_retry_spent(self.jobs, self.metadata(self.current, self.prior)))
+
+    def test_missing_predecessor_row_spends_observation(self):
+        self.jobs.write_text("")
+        with mock.patch.object(R, "created_as", return_value="runtime"):
+            self.assertTrue(R.observed_retry_spent(self.jobs, self.metadata(self.current, self.prior)))
+
+    def test_predecessor_cycle_spends_observation(self):
+        current = self.metadata(self.current, self.prior)
+        self.jobs.write_text(self.row(current) + self.row(self.metadata(self.prior, self.current)))
+        with mock.patch.object(R, "created_as", side_effect=["runtime"] * 3):
+            self.assertTrue(R.observed_retry_spent(self.jobs, current))
+
+
 class RegistryRowsTest(unittest.TestCase):
     """Read-only lookups reuse one parse per registry file generation."""
 

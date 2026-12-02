@@ -3393,6 +3393,39 @@ console.log(JSON.stringify({prompts, logs}));
         self.assertEqual(observed["received_ids"], [did])
         self.assertEqual(self.state(), "acked")
 
+    def test_historical_blocked_notice_matches_after_a_reply_is_retained(self):
+        import dispatch_completion_join as join
+        from route_identity import route_hash, route_id_from_hash
+
+        aid = fixture_processes.unique_attempt_id("att-owner")
+        attempt = {"attempt_id": aid, "status": "done", "readiness": "ready", "reason": "completed",
+                   "required_action": "inspect-done-failure", "delivery_classification": "attention"}
+        record = self.seed_turn(receipt=_receipt(children=[attempt]), attempt_ids=[aid],
+                                row_revisions={aid: "deadbeef"})
+        record = {**self._mark_sent_ambiguous(record["delivery_id"]), SWEEP.STORAGE_KEY: self.SID}
+        route = {"work_request": {"text": "Choose the policy.", "owner_harness": "codex"}}
+        route["route_hash"] = route_hash(route)
+        route["route_id"] = route_id_from_hash(route["route_hash"])
+        path = self.root / "route.json"
+        path.write_text(json.dumps(route))
+        row = join.ChildRow(0, "done", "owner", aid, "now\tdone\t/r\t/w\towner\t", {
+            "attempt_id": aid, "dispatch_depth": "1", "worker_type": "owner", "note": "dead-worker-blocked",
+            "route_file": str(path), "route_id": route["route_id"], "route_hash": route["route_hash"],
+        })
+        batches = [(self.root, [record])]
+        with mock.patch.object(join, "exact_attempt_row", return_value=row):
+            sent = SWEEP.delivery_context(batches)
+            self.assertIn("correction_command", sent)
+            with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
+                self.assertNotIn("correction_command", SWEEP.delivery_context(batches))
+                native = [{"info": {"sessionID": self.SID, "role": "user"},
+                           "parts": [{"type": "text", "text": sent}]}]
+                matches = SWEEP._opencode_delivery_expectations([self.root], "opencode-turn", self.SID, native)
+                self.assertEqual([match["text"] for match in matches], [sent])
+                native[0]["parts"][0]["text"] += " "
+                self.assertEqual(SWEEP._opencode_delivery_expectations(
+                    [self.root], "opencode-turn", self.SID, native), [])
+
     def test_projected_historical_body_is_recognized_before_a_second_claim_sends(self):
         self.seed_turn()
         did = "delivery-" + "a" * 32

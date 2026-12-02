@@ -6589,6 +6589,22 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         self.assertEqual(JOIN.completion_followup_text(
             receipt, jobs=str(self.jobs), include_provider_failure=False), expected)
 
+    def test_answered_blocked_owner_notice_does_not_ask_again(self):
+        receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked")
+        with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
+            text = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+        self.assertIn("capability-route.py start", text)
+        self.assertNotIn("correction_command", text)
+
+    def test_blocked_owner_with_missing_log_uses_exact_inspection(self):
+        log = self.path.parent / "missing.jsonl"
+        receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked", log_file=str(log))
+        text = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+        aid = receipt["children"][0]["attempt_id"]
+        self.assertNotIn(str(log), text)
+        self.assertIn(JOIN.completion_harvest_command(aid, "inspect-done-failure", jobs=str(self.jobs)), text)
+        self.assertIn("correction_command", text)
+
     def test_depth_two_and_corrupt_context_keep_exact_inspection_fallback(self):
         self.jobs.write_text(self.record("stage",kind="stage",depth="2"))
         text = self.render([("stage","inspect-done-failure")])

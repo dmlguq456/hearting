@@ -675,6 +675,22 @@ class DispatchOwnerRewakeTest(unittest.TestCase):
         self.assertIn("--attempt-id att-owner-1 --message-file <answer file>", message)
         self.assertNotIn("capability-route.py start", message)
 
+    def test_blocked_unit_and_frame_wakes_keep_exact_inspection(self) -> None:
+        from uuid import uuid4
+
+        for kind in ("unit", "frame"):
+            with self.subTest(kind=kind):
+                launch = rewake.parse_launch(self.payload())
+                assert launch is not None
+                launch = replace(launch, attempt_id=f"att-{uuid4().hex}")
+                self.jobs.write_text(
+                    "2026-08-06T00:00:00Z\tdone\t/repo\t/wt\tleg\t"
+                    f"attempt_schema_version=2,attempt_id={launch.attempt_id},failure_class=blocked,"
+                    f"note=dead-worker-blocked,worker_type={kind},launch_started=1\n")
+                message = rewake.receipt(launch, "ready", "terminal-quiescent", self.root)
+                self.assertNotIn("correction_command", message)
+                self.assertIn(f"observed-status --jobs {self.jobs} --attempt {launch.attempt_id}", message)
+
     def write_marker_bound_owner(self, *, status: str = "open", child: bool = False):
         evidence = self.root / "report.md"
         evidence.write_text("fixture report\n", encoding="utf-8")
