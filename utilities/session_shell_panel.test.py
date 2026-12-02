@@ -1797,7 +1797,8 @@ assert(!wide.includes('>_'),'no command column\n'+wide);   // 11-18
         # then the structural rows go before the route box gives up anything; 11-16: then every message
         # folds from its two rows (head, body) to one (11-20: before the rule under the metadata goes; 12-01: the messages stand in the requests tab, so the work tab's ladder starts at the route box's NOW rows); then the route box's NOW rows go (11-17: the owner rows take the one-row form), its stage
         # rows go, its owner rows go (11-17: the title row stands alone), and only then it scrolls in place. The rule under the metadata
-        # stays while TITLE or NOW takes more than one row; the messages fold all together.
+        # stays while TITLE or NOW takes more than one row (12-02: unless it goes to the route box with the frame's other two rows without a
+        # word); the messages fold all together.
         script = self.FIXTURE + r"""
 // (11-17: the first two routes of each three have a NOW, the third none, so its row is drawn only where a session has one.)
 const noted=[oneShot,staged,waiting].map(r=>r===waiting?r:{...r,paint:{...r.paint,now:'now step'}});
@@ -1824,7 +1825,9 @@ for(let h=72;h>=16;h--){
  // The messages fold all together: a body row stands under every head or under none (12-01: the requests tab's).
  {const q=draw(nine,40,h,{tab:'requests'}),bodies=q.filter(s=>/^│   \S/.test(s)).length;assert(!bodies||bodies===section(q).length&&q.length<=h,h+'\n'+q.join('\n'));}
  // (11-22: the rule under the metadata is gone; the SESSION head's own row, which then takes MODEL's value and row, goes only once TITLE and NOW are one row each.)
- if(title>0&&/^│ {9}\S/.test(rows[title+1]))assert(sessionRule(rows),h+'\n'+all);
+ // (12-02: where the route box stands larger for them the frame's three rows without a word go first, the rule among them, and TITLE keeps its rows: the
+ // empty row under the tab row is gone with the rule.)
+ if(title>0&&/^│ {9}\S/.test(rows[title+1])&&!sessionRule(rows)){const tabs=rows.findIndex(s=>/^│  작업 │/.test(s));assert(tabs>0&&!/^│ +│$/.test(rows[tabs+1]),h+'\n'+all);}
  // Each route in the box takes the same form; the box never shows more than its rows.
  assert(rows.length<=h&&rows.filter(s=>s.includes('╭─ 9 ROUTE')).length===1,h+'\n'+all);
 }
@@ -1832,7 +1835,9 @@ for(let h=72;h>=16;h--){
 // (11-26, panel B: the head no longer takes MODEL's row; the SESSION rule stands over it on a row the messages' second rows left, so here it
 // stands at every height, and the route box's steps keep their order.)
 // (12-01: the tab row and its empty row take two rows of the head's, so the rule now goes at the last heights, after every step of the box.)
-assert(first.rule<first.scroll&&first.ctx>first.place&&first.place>first.names&&first.names>first.scroll,JSON.stringify(first));
+// (12-02, the person: "낮은 창에서 3줄을 내줌": the rule goes first, with the frame's other two rows without a word, where the box stands larger for
+// them; each of the box's steps then comes three rows lower.)
+assert(first.rule>first.ctx&&first.ctx>first.place&&first.place>first.names&&first.names>first.scroll,JSON.stringify(first));
 // Empty rows go before the rule does: with room to spare the rule stands. (11-16: the QUESTIONS box takes two rows
 // where its head row took one, so the height this stood at, 60, is 61 now; 62 leaves the same one spare row.)
 const tall=draw(nine,40,62);
@@ -1846,7 +1851,8 @@ assert(sessionRule(tall),tall.join('\n'));
         # empty row parts the head from the first section, and the rows the sections leave
         # stay empty under the last one above MESSAGES; (d) both are structural rows: they go
         # after the values on several rows and the sections' rows, the metadata one before the
-        # rule, and all of them before the route box folds.
+        # rule, and all of them before the route box folds (12-02: in a low window the two go first,
+        # together, where the route box stands larger for them).
         script = self.FIXTURE + r'''
 const blank=s=>/^│ +│$/.test(s);
 // (a) An idle steward panel: between the two beats one cell changes, `⚑`, on every face.
@@ -1914,7 +1920,8 @@ const gone={};
 for(let h=72;h>=14;h--){
  const f=flags(h),all=paint(six,h).join('\n');
  // (11-22: the rule under the metadata is gone: the SESSION head's row is the one that goes, taking MODEL's value and row.) It does not go while a value takes several rows.
- if(f.multi)assert(f.meta,h+' values on several rows go before the head row\n'+all);
+ // (12-02: unless the rule goes to the route box with the frame's other two rows without a word: then the parting row is gone with it.)
+ if(f.multi&&!f.meta)assert(!f.spacer,h+' values on several rows go before the head row\n'+all);
  for(const [k,v] of Object.entries({spacer:!f.spacer,foot:!f.foot,multi:!f.multi,msgfold:f.msgfold,meta:!f.meta,ctx:f.ctx<4,place:f.place<4,shown:f.shown<6}))   // (four NOW rows, four stage rows: the one-shot route has none)
   if(v&&gone[k]===undefined)gone[k]=h;
 }
@@ -1924,7 +1931,9 @@ for(let h=72;h>=14;h--){
 // 12-01 (tabs): the frame gives way as though the middle took eight rows, so the route box's steps (its NOW rows, its stage rows, its owner rows) come
 // first and the structural rows (the parting row, then values on several rows, then the metadata row) go only after them; the work tab has no MESSAGES, so no
 // thin rule over the last row ever stands there (`foot`, gone from the tallest height).
-assert(gone.msgfold===72&&gone.foot===72&&gone.ctx>gone.place&&gone.place>gone.shown&&gone.shown>gone.spacer&&gone.spacer>=gone.multi&&gone.multi>gone.meta,JSON.stringify(gone));
+// 12-02 (the person: "낮은 창에서 3줄을 내줌"): where the route box stands larger for them the parting row and the rule go first, together (with the GIT
+// row's held place), so the box's steps come three rows lower; the values on several rows go where they went.
+assert(gone.msgfold===72&&gone.foot===72&&gone.spacer===gone.meta&&gone.meta>gone.ctx&&gone.ctx>gone.place&&gone.place>gone.shown&&gone.place>gone.multi,JSON.stringify(gone));
 '''
         self.node(script, "panel-view.cjs")
 
