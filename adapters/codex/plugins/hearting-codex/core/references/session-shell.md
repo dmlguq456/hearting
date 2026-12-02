@@ -989,9 +989,9 @@ own ledger shard and its 200-character summary), one row each beside the native 
 line and the time at the right end), two under it (the head and the text's first line, below); the MESSAGES popup reads each with its head (the
 arrow in its direction's color, the other session's number, then dim harness,
 `HH:MM` today or `MM-DD`, the record's kind and a sent one's delivery state:
-`delivered`/`sent` dim, `not delivered` (the recipient was never resolved; no age) in the caution color,
-`failed` red; a sent one whose pending row is still `pending` reads `awaiting delivery` and why, `peer-steward show`'s
-words, whole in the popup, on a row of its own where the head's row is too short) and, two cells in, the text in the body color from its first
+`delivered`/`sent` dim, `not delivered` when delivery is unknown (no age) in the caution color,
+`failed` red. An outgoing message still pending or held in the Codex queue reads `awaiting delivery` and why,
+whole in the popup, on a row of its own where the head's row is too short) and, two cells in, the text in the body color from its first
 meaningful words (leading bracket frames and heading marks left out, nothing
 else changed), the newest first; the panel draws the same head and that text's first line. Five
 show in the panel at most, however many rows are left (`MESSAGES +2` counts the rest); short of
@@ -1311,12 +1311,13 @@ when its turn ends, and one whose state is not known gives no reason either.
 A message or request still on its way has the same kind of reason on the sender's side: each
 courier pass keeps on its pending row (`held`) the word the receiving host gave for keeping it
 (`busy`, `form`, `draft`, `paste`, `unsettled`, `unobserved`) or that the window is outside the
-shell or on an older release, and `peer-steward show <request>` and the one-hour notice to the
-sender say `awaiting delivery` with it (`peer_request.delivery_word`). The panel's MESSAGES sent row and the route box's
-request line say the same (11-17): the backend reads the pending row of each visible sent message once (at most eight, no
-collection of its own, the file watched) and words it with `peer.delivery.waiting` and `peer_request.hold_words`; Fleet's
-session page and the NOW popup's message rows read the same function. A row from before the reason was kept reads the word
-alone; a message that went in, was seen or failed reads as before.
+shell or on an older release. A Codex receipt that says its message is held in the queue after an interrupted
+turn also means `awaiting delivery`. `peer-steward show <request>`, the panel's request and MESSAGES rows,
+Fleet's session page and the NOW message rows show the reason when known. The panel reads and watches the
+pending row of each visible outgoing message marked `sent` or `unknown`, up to eight. The existing sender
+notice is due five minutes after sending if the message is still held in that Codex queue, or after one
+hour for other unresolved messages. It includes the known reason. An exact receipt before the notice
+is created skips it, and the courier and the sender's hook share one notice per message.
 Fleet's QUESTIONS row and the panel's line draw the same parts from the same function
 (`session_block.sent_answer_line`): a secret answer `•••`, no control or direction
 characters; nothing offers to send it again. Answering returns

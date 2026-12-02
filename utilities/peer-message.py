@@ -5373,12 +5373,18 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 if (not current or current["state"] == "received" or current.get("sender_notice_at")
                         or any(current["from"].get(k) != recipient[k] for k in ("harness", "session_id"))):
                     continue
+                # The courier takes this same lock when it claims the notice.
+                from peer_obligations import ObligationStore
+                if ObligationStore().get("delay-" + row["ref"]):
+                    continue
                 _save_pending(dict(current, sender_notice_at=now, sender_notice_receipt="context-unverified"))
         except BlockingIOError:
             continue
+        from peer_request import codex_queue_hold, hold_words
         target = row["to"].get("name") or row["to"].get("session_id") or "unknown"
+        reason = hold_words(current) if codex_queue_hold(current) else current.get("receipt") or current["state"]
         context.append("[peer-message] ref %s → %s: 1시간 이상 전달 미확인 (%s); 원문은 보존되어 있습니다."
-                       % (row["ref"][:8], target, row.get("receipt") or row["state"]))
+                       % (row["ref"][:8], target, reason))
         warnings.append(row["ref"])
         if len(warnings) >= 3:
             break
