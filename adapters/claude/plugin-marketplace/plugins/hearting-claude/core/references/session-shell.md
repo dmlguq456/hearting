@@ -501,8 +501,9 @@ the repository and the session together (and the two buttons), then GIT, PEERS, 
 
 **Tabs (12-01, the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures).** Beside the
 native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; one empty row then parts it from
-QUESTIONS): `작업 N │ 요청 N │ 기록`, the shown tab bright and bold, the others dim; `작업`'s `N` is the route box head's count, `요청`'s the
-received requests still open or partial (none: no number; short of cells `작업`'s goes first; 12-02).
+QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 요청 N │ 기록`, the shown tab bright and bold, the others dim;
+`작업`'s `N` is the route box head's count, `요청`'s the received requests still open or partial (none: no number; short of cells `작업`'s
+goes first; 12-02).
 - **작업 (work)**, a new window's tab: the route box, its `direct` and `dispatch` zones whole and its `request` zone folded to the one request
   that comes first (the order below) and `+N` on its rule (or the lower border), so the zone is three rows at most. A press on `+N` shows the
   requests tab; a press on the request row still opens the MESSAGES popup.
@@ -515,11 +516,12 @@ received requests still open or partial (none: no number; short of cells `작업
   REPO lists neither part: they live here.
 
 The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
-gives way as though the middle took eight rows, whatever the tab shows (the middle's own steps then fit what it shows in what is left), so
-switching tabs moves no row of the frame and a 30-row window still leaves the middle eight rows at least. A tab is one projection of what the
-model passes on before the rows are laid out (one height ladder for every tab). The window holds its tab (`work` in a new one, never saved, not
-carried to a successor host); only a press on a tab's name or on `+N` changes it; a new question, a failure or a new request does not. The
-bottom layout and the folded strip have no tabs and are as they were.
+gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the empty row under the tab row, the
+rule under REPO and the GIT row's held place, then go first where that lets the work tab's middle stand larger; the middle's own steps fit what it
+shows in what is left), so switching tabs moves no row of the frame and a 30-row window still leaves the middle eight rows at least. A tab is one
+projection of what the model passes on before the rows are laid out (one height ladder for every tab). The window holds its tab (`work` in a new
+one, never saved, not carried to a successor host); only a press on a tab's name or on `+N` changes it; a new question, a failure or a new request
+does not. The bottom layout and the folded strip have no tabs and are as they were.
 
 Under the head the panel is a few rows per section (11-15, popup design E), each
 a press away from its popup, where the section's own table reads whole: in order

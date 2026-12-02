@@ -211,10 +211,11 @@ for(const height of [28,25]){
   }catch(error){failures.push(error.message);}
 }
 const rs=[route('dispatch-idle','dispatch','idle'),route('direct-working','direct'),route('dispatch-working')];
-const start=draw({height:25,requests,rs,extra}),seen=new Set();
+// (12-02: from 21 rows the frame's three rows without a word give way to the box and the three routes stand whole; 20 rows still scroll.)
+const start=draw({height:20,requests,rs,extra}),seen=new Set();
 assert(start.routeArea.max>0,dump(start));
 for(let scroll=0;scroll<=start.routeArea.max;scroll++){
-  for(const h of draw({height:25,requests,rs,scroll,extra}).hits){
+  for(const h of draw({height:20,requests,rs,scroll,extra}).hits){
     if(h.action.startsWith('popup:ROUTE:'))seen.add(h.action.slice(12));
   }
 }

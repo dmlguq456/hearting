@@ -67,11 +67,14 @@ process.stdout.write(JSON.stringify(out));
 
 TABS = ("work", "requests", "records")
 TAB_ROW = re.compile(r"작업( \d+)? │ 요청")
-# The panel before this change (084448b), the same data, heights 18 to 30: `(request rows in the box, messages)` for each height.
-BEFORE = {(0, 36): [(4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 2), (4, 3), (4, 3), (8, 1), (8, 2), (8, 3), (8, 3), (8, 3)],
-          (0, 60): [(4, 1), (4, 1), (4, 1), (4, 1), (4, 2), (4, 3), (4, 3), (8, 1), (8, 2), (8, 3), (8, 3), (8, 3), (8, 3)],
-          (1, 36): [(4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 2), (4, 3), (4, 3), (8, 1), (8, 2)],
-          (1, 60): [(4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 2), (4, 3), (4, 3), (8, 1), (8, 2), (8, 3)]}
+# The panel before this change, the same data, heights 18 to 30: `(request rows in the box, messages)` for each height. (12-02, the merge with
+# the frame's three rows without a word: v4.90.2 with 084448b. Where the work tab's middle takes those rows the requests tab has them too, and
+# there, as from v4.90.2 on, its box takes its two-row form before MESSAGES stand at three: at four heights in each column 084448b alone had
+# (4, 3), (4, 3), (8, 1), (8, 2) where this has (8, 1), (8, 2), (8, 3), (8, 3).)
+BEFORE = {(0, 36): [(4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 2), (8, 1), (8, 2), (8, 3), (8, 3), (8, 3), (8, 3), (8, 3)],
+          (0, 60): [(4, 1), (4, 1), (4, 1), (4, 1), (4, 2), (8, 1), (8, 2), (8, 3), (8, 3), (8, 3), (8, 3), (8, 3), (8, 3)],
+          (1, 36): [(4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 2), (8, 1), (8, 2), (8, 3), (8, 3)],
+          (1, 60): [(4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 1), (4, 2), (8, 1), (8, 2), (8, 3), (8, 3), (8, 3)]}
 NEWEST = ["ok", "Short of rows", "thanks", "Please check", "Review is ready"]     # the newest first
 
 
