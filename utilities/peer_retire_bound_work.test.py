@@ -7,6 +7,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import argparse
+import base64
 import contextlib
 import importlib.util
 import io
@@ -169,6 +170,23 @@ class RetireBoundWorkTest(unittest.TestCase):
         observed = self.ready()
         self.assertEqual((observed.state, observed.reason), ("ready", "native-turn-ready"))
 
+    def test_pruned_delivery_for_closed_route_without_gate_proof_stays_unknown(self):
+        row = self.row("unproven-close")
+        self.stamp_delivery(row)
+        self.write_rows(("done", row))
+        self.outcome_path.write_text(json.dumps({**self.route, "terminal_gate_proven": False}))
+        self.prune_delivery(row, self.create_delivery(row))
+        self.assertEqual(self.ready().state, "unknown")
+
+    def test_failed_attempt_with_pruned_delivery_stays_unknown(self):
+        # Revisit this expectation when addressing failed-attempt readiness (case D).
+        row = self.row("blocked", note="dead-worker-blocked", failure_class="blocked")
+        self.stamp_delivery(row)
+        self.write_rows(("done", row))
+        self.closed_pass(row)
+        self.prune_delivery(row, self.create_delivery(row))
+        self.assertEqual(self.ready().state, "unknown")
+
     def test_missing_or_mismatched_proof_waits_and_current_record_wins(self):
         row = self.row("missing-proof")
         self.stamp_delivery(row)
@@ -183,10 +201,14 @@ class RetireBoundWorkTest(unittest.TestCase):
                            ("recipient_digest", delivery.recipient_digest("other-sid")),
                            ("attempt_ids", ["att-other"]),
                            ("attempt_ids", row["attempt_id"]),
-                           ("parent_attempt_id", "att-other-parent")):
+                           ("parent_attempt_id", "att-other-parent"),
+                           ("terminal_state", "not-required")):
             with self.subTest(key=key, wrong=wrong):
                 tombstone.write_text(json.dumps({**proof, key: wrong}))
                 self.assertEqual(self.ready().state, "unknown")
+        with self.subTest(key="schema", wrong="missing"):
+            tombstone.write_text(json.dumps({key: value for key, value in proof.items() if key != "schema"}))
+            self.assertEqual(self.ready().state, "unknown")
         tombstone.write_text(json.dumps(proof))
         path.write_bytes(current)
         self.assertEqual(self.ready().state, "pending")
@@ -209,6 +231,28 @@ class RetireBoundWorkTest(unittest.TestCase):
         path = self.create_delivery(row)
         self.prune_delivery(row, path)
         self.assertEqual(self.ready().state, "ready")
+
+    def test_settled_cancellation_with_unreviewed_terminal_conflict_stays_pending(self):
+        row = self.cancelled_row()
+        conflicts = {"fixture": {"note": "completed-marker", "failure_class": "pass"}}
+        row["terminal_conflicts_b64"] = base64.b64encode(json.dumps(conflicts).encode()).decode()
+        self.write_rows(("done", row))
+        self.close_result(self.close_intent(row))
+        self.assertEqual(self.ready().state, "pending")
+
+    def test_cancellation_with_unreadable_close_journal_stays_pending(self):
+        row = self.cancelled_row()
+        self.write_rows(("done", row))
+        self.close_result(self.close_intent(row))
+        with patch.object(parent_close, "cancellation_settled", side_effect=OSError("journal unreadable")):
+            self.assertEqual(self.ready().state, "pending")
+
+    def test_settled_cancellation_with_refused_delivery_record_stays_pending(self):
+        row = self.cancelled_row()
+        row["delivery_persistence_refused"] = "pending-delivery-oversized"
+        self.write_rows(("done", row))
+        self.close_result(self.close_intent(row))
+        self.assertEqual(self.ready().state, "pending")
 
     def test_cancellation_waits_for_journal_liveness_cleanup_and_delivery(self):
         row = self.cancelled_row()

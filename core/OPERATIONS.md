@@ -3292,7 +3292,9 @@ draft; with a bright first letter, only when the screen shows the cursor block (
 video) on that letter. Without that evidence (an older shell host) such a line stays a draft. A pending result ends its line with
 one `detail=` saying what releases it (send or clear the draft, answer the dialog,
 wait for the turn, close a window whose agent could not be confirmed); it names no
-new command or step. The same runner completes delayed Claude background-work confirmation
+new command or step. When registered work holds up retirement, stderr shows one
+`attempt=… route=… reason=…` line per blocker while preserving the single stdout
+line and exit status. The same runner completes delayed Claude background-work confirmation
 on the booked foreground lifetime using exit-and-stop-tasks, without backgrounding
 the session, with live-dialog and foreground checks before input.
 An accepted retirement keeps the agent PID/start and shell PID/start observed
