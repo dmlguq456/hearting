@@ -11,7 +11,7 @@ Split out of `dispatch_contract.py`, which re-exports every name defined here.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -760,6 +760,8 @@ class ProcessQuiescence:
     reason: str
     pid: int | None = None
     identity: AuthoritativeProcessIdentity | None = None
+    # `blocker_pid=<pid>[+N]` of an unexcluded unreadable process: display only, never this attempt's pid.
+    blocker: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -809,6 +811,7 @@ class ProcessGroupObservation:
     state: str
     members: tuple[tuple[int, str, str], ...] = ()
     reason: str = ""
+    blocker: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -843,6 +846,7 @@ class AttemptReadiness:
     state: str
     reason: str
     attempt_id: str = ""
+    blocker: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -853,6 +857,7 @@ class ObservedAttemptLiveness:
     reason: str
     process_state: str
     process_reason: str
+    blocker: str = field(default="", compare=False)
 
 
 class ParentExtinctionEvidence(NamedTuple):
