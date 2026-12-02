@@ -177,6 +177,7 @@ When the prompt does NOT include a "QA review file" path (called with user memos
 
 - **Read a companion too only when it already exists or the caller supplies an
   explicit target path.**
+- **Process every user memo** in the loaded plan files; none is left unanswered.
 - **Update the primary plan in-place**, removing processed memos and integrating
   their content.
 - **Regenerate the companion only when one already exists or was explicitly

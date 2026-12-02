@@ -64,8 +64,10 @@ axis-decomposed plan review. **Read-only** — never edit the plan.
   specified path.
 - **Verify against actual code.** For each step, read the target files, functions, and
   classes to check whether the plan's assumptions match reality.
-- **Severity lines** (they hold whichever checks you run; the rest of the check list
-  is in the reference layer):
+- Does every risky step have a concrete verification method and rollback boundary?
+- Are source ownership and stage write boundaries respected?
+- **Severity lines** (always applied; the rest of the check list is in the reference
+  layer):
   - Does the Verification section contain **concrete, executable test commands**?
     Vague descriptions like "test later" or an empty section are 🔴.
   - **Reuse:** If the repository already implements the same function, does the
@@ -148,8 +150,8 @@ smaller budget.
 
 ### Check — what to look at
 
-Default criteria while verifying each step; the severity lines in the must layer
-decide what is 🔴.
+Default criteria while verifying each step. The severity lines in the must layer name
+the fixed 🔴 cases; anything that must be fixed before execution is 🔴 per Output.
 
 - Do the files/functions/variables referenced in the plan actually exist?
 - Does the current code state match the plan's current-state analysis section?
@@ -157,8 +159,6 @@ decide what is 🔴.
 - Are steps missing (caller updates, import fixes, schema/migration work)?
 - Are API, schema, types, callers, migrations, and side effects covered together,
   and are side effects reflected in the risk section?
-- Does every risky step have a concrete verification method and rollback boundary?
-- Are source ownership and stage write boundaries respected?
 
 ### Round Protocol
 
