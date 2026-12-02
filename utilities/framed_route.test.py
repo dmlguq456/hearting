@@ -573,7 +573,7 @@ class RegistryRegistrationTest(unittest.TestCase):
         self.assertEqual({field: (row or {}).get("capability") for field, row in defaults.items()}, {
             "plan": "autopilot-spec", "design": "autopilot-design", "code": "autopilot-code",
             "lab": "autopilot-lab", "research": "autopilot-research", "docs": "autopilot-draft",
-            "admin": None, "other": None})
+            "admin": "autopilot-draft", "other": None})  # admin's row: routing remainder piece D
         # The per-field harness weights table is one more top-level table; it is sealed into each
         # route's own allocation and sits outside every capability's registry digest.
         table = registry.pop("field_harness_weights")
