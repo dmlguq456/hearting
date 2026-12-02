@@ -7,9 +7,13 @@ The verdict and every reason a reader matches stay as they were; the pid the ver
 saw rides beside them (`blocker`, never the attempt's own `pid`) and is drawn only where a
 person reads the wait: the readiness verdict, the next start's gate detail and receipt, the
 replacement refusal, and the supervision notice. Two or more read as the first and `+N`.
+The notice names them only when every attempt it watches is settling, each pid once, and
+says to look only (2026-12-02 review).
 
 Real `/proc` scans over real fixture processes; only the environment read of the blocking
-processes is refused, as the kernel does for a non-dumpable process.
+processes is refused, as the kernel does for a non-dumpable process. A refusal the host
+itself makes for any other process is held out of every scan, so a real unreadable process
+on the test machine never changes what these scenes read.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -39,6 +43,8 @@ CURRENT = {"attempt_schema_version": "2", "dispatch_depth": "2", "transport": "h
            "execution_surface": "registered-headless", "registered_worker": "1",
            "fallback_hop": "same-harness-headless"}
 REASON = "attempt-descendant-unverifiable"
+SENTENCE = "The wait is on a process whose environment cannot be read: "
+LOOK_ONLY = " (possibly another task's process; look only, do not signal it). "
 
 
 def row(metadata, status="done"):
@@ -49,12 +55,15 @@ def row(metadata, status="done"):
 class BlockerPidTest(unittest.TestCase):
 
     def setUp(self):
-        attempt = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
-        self.aid = unique_attempt_id("att-blocker-pid")
-        self.plain = dict(D.process_launch_identity(attempt.pid), pgid=str(attempt.pid),
-                          attempt_id=self.aid, launch_lifecycle="detached")
-        attempt.terminate()
-        attempt.wait(timeout=5)
+        # Only the processes this test starts may be refused: a refusal the host makes for
+        # any other process during the test window reads as excluded, never as a blocker.
+        self.own = set()
+        real = D._tag_access_observation
+        held = patch_split(D, "_tag_access_observation", side_effect=lambda entry, start="": (
+            real(entry, start) if entry.name.isdigit() and int(entry.name) in self.own else ("", "")))
+        held.start()
+        self.addCleanup(held.stop)
+        self.aid, self.plain = self.identity()
         # Unrelated processes born after the attempt: what an unreadable stranger looks like.
         self.late = [self.spawn(), self.spawn()]
         temp = tempfile.TemporaryDirectory()
@@ -68,8 +77,19 @@ class BlockerPidTest(unittest.TestCase):
         self.node = {"id": "plan", "kind": "pipeline-stage"}
         self.marker = {"attempt_id": self.aid, "registered_worker": True}
 
+    def identity(self, name="att-blocker-pid"):
+        """A detached attempt that already ended: (attempt id, its registry launch identity)."""
+        attempt = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        aid = unique_attempt_id(name)
+        plain = dict(D.process_launch_identity(attempt.pid), pgid=str(attempt.pid),
+                     attempt_id=aid, launch_lifecycle="detached")
+        attempt.terminate()
+        attempt.wait(timeout=5)
+        return aid, plain
+
     def spawn(self):
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.own.add(proc.pid)
         self.addCleanup(proc.wait, 5)
         self.addCleanup(proc.terminate)
         return proc
@@ -115,18 +135,22 @@ class BlockerPidTest(unittest.TestCase):
                                                  metadata={"attempt_id": self.aid}, facts={"process": verdict})
         return error.reason, error.detail, decision.reason, decision.detail
 
-    def owner(self):
-        """This attempt as a PASS owner whose supervisor exited (`dispatch_supervision`)."""
-        return {**self.plain, "route_id": "rt-blocker-pid", "route_node": "_owner", "worker_type": "owner",
-                "harness": "claude", "workflow_completion": "runtime-v1", "failure_class": "pass",
-                "note": "completed-supervisor", "parent_sid": "parent", "parent_attempt_id": "-"}
+    def owner(self, plain=None, failure_class="pass", note="completed-supervisor"):
+        """An attempt (this one by default) as an owner whose supervisor exited (`dispatch_supervision`)."""
+        return {**(plain or self.plain), "route_id": "rt-blocker-pid", "route_node": "_owner",
+                "worker_type": "owner", "harness": "claude", "workflow_completion": "runtime-v1",
+                "failure_class": failure_class, "note": note, "parent_sid": "parent", "parent_attempt_id": "-"}
 
-    def notice(self):
-        """The parent's supervision notice once a PASS owner's settlement passed its ceiling."""
+    def notice(self, *attempts):
+        """The parent's supervision notice once a PASS owner's settlement passed its ceiling.
+
+        `attempts` are the watched attempts' registry metadata (the receipt sorts their ids);
+        this PASS owner alone by default."""
+        attempts = attempts or (self.owner(),)
         notice_jobs = self.base / "notice-jobs.log"
-        notice_jobs.write_text(row(self.owner()) + "\n", encoding="utf-8")
+        notice_jobs.write_text("".join(row(meta) + "\n" for meta in attempts), encoding="utf-8")
         receipt = {"schema_version": 1, "kind": SUPERVISION.KIND, "state": "attention",
-                   "owner_attempt_id": self.aid, "monitored_attempt_ids": [self.aid],
+                   "owner_attempt_id": self.aid, "monitored_attempt_ids": sorted(meta["attempt_id"] for meta in attempts),
                    "recipient_thread_id": "parent", "sealed_batch_id": "", "job_registry": str(notice_jobs),
                    "reason": "supervisor-exited", "obligation_revision": "",
                    "responsible": "supervision-controller", "required_action": "inspect-recovery",
@@ -151,7 +175,7 @@ class BlockerPidTest(unittest.TestCase):
         self.assertEqual(fields["detail"], f"plan:{self.aid}:{REASON}:{word}")
         self.assertEqual(replacement, ("replacement-process-unverifiable", f"{REASON}:{word}",
                                        "replacement-process-unverifiable", f"{REASON}:{word}"))
-        self.assertIn(f"The wait is on a process whose environment cannot be read: {word}.", text)
+        self.assertIn(f"{SENTENCE}{word}{LOOK_ONLY}", text)
         self.assertTrue(text.startswith(SUPERVISION.NEEDS_ATTENTION_HEAD), text)
         # The verdicts carry it beside their reason, never in the attempt's own pid slot.
         self.assertEqual((verdict.state, verdict.reason, verdict.pid, getattr(verdict, "blocker", None)),
@@ -221,6 +245,38 @@ class BlockerPidTest(unittest.TestCase):
         self.assertIn(reason, D.PRELAUNCH_PROCESS_BLOCK_REASONS)
         self.assertEqual(settle, SUPERVISION.SETTLING_PROOF)   # the notice's timing judgment
         self.assertEqual(hashlib.sha256(self.jobs.read_bytes()).hexdigest(), before)   # nothing written
+
+    # -- notice scene 1: another cause beside a settling attempt keeps today's text -----------
+    def test_a_notice_with_another_cause_keeps_todays_text_in_either_order(self):
+        settling = self.owner()   # PASS, its settlement held by the unreadable process below
+        # The failed attempt's id sorts before, then after, this one's (`att-blocker-pid-…`).
+        failed = [unique_attempt_id(prefix) for prefix in ("att-blocker-a", "att-blocker-z")]
+        self.assertEqual(sorted([*failed, self.aid]), [failed[0], self.aid, failed[1]])
+        others = [self.owner({**self.plain, "attempt_id": aid}, failure_class="runtime", note="dead-exact-pid")
+                  for aid in failed]
+        today = [self.notice(settling, other) for other in others]   # nothing unreadable: no sentence
+        with self.denied([self.late[0]]):
+            texts = [self.notice(settling, other) for other in others]
+            with mock.patch("codex_dispatch_terminal.terminal_envelope_observed", return_value=False):
+                held = SUPERVISION._settling_action("done", D.parse_registry_metadata(row(settling).split("\t")[5]))
+        self.assertEqual(held, SUPERVISION.SETTLING_PROOF)   # the PASS attempt is held by that process
+        self.assertEqual(texts, today)
+        for text in texts:
+            self.assertTrue(text.startswith(SUPERVISION.NEEDS_ATTENTION_HEAD), text)
+            self.assertNotIn("blocker_pid", text)
+            self.assertNotIn(SENTENCE, text)
+
+    # -- notice scenes 2 and 3: every attempt settling names the process once, to look at only --
+    def test_two_attempts_on_one_process_name_it_once_to_look_at_only(self):
+        second, plain = self.identity("att-blocker-second")
+        blocker = self.spawn()   # born after both attempts, so no rule places it outside either
+        word = f"blocker_pid={blocker.pid}"
+        with self.denied([blocker]):
+            text = self.notice(self.owner(), self.owner(plain))
+        self.assertTrue(text.startswith(SUPERVISION.NEEDS_ATTENTION_HEAD), text)
+        self.assertIn(f"reason=supervisor-exited owner={self.aid}. {SENTENCE}{word}{LOOK_ONLY}", text)
+        self.assertEqual(text.count("blocker_pid="), 1)
+        self.assertIn(second, text)   # both attempts are still the ones to inspect
 
 
 if __name__ == "__main__":

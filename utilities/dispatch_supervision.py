@@ -2112,17 +2112,19 @@ def settling_after_pass(receipt: dict, blockers: list | None = None) -> list[tup
     draining. Display only -- the record, its delivery and the controller's duty are unchanged."""
     if receipt.get("reason") != "supervisor-exited":
         return []
-    settled = []
+    settled, found = [], []
     try:
         attempts = list(receipt["monitored_attempt_ids"])
         rows = _rows(Path(receipt["job_registry"]), set(attempts) | {receipt["owner_attempt_id"]})
         for aid in attempts:
-            action = _settling_action(*rows[aid], blockers)
+            action = _settling_action(*rows[aid], found)
             if action is None:
                 return []
             settled.append((aid, action))
     except Exception:  # noqa: BLE001 -- unknown evidence keeps the ordinary attention text
         return []
+    if blockers is not None:   # only a notice whose every attempt is settling names them, once each
+        blockers.extend(dict.fromkeys(found))
     # The orphan watcher records a batch whose only remainder is settlement after it has
     # waited SETTLING_NOTICE_SECONDS past the owner's end; one that never finishes within
     # that ceiling -- including a live descendant whose environment cannot be read -- is
@@ -2336,7 +2338,7 @@ def render_text(receipt: dict, *, continued: dict | None = None, notice_context=
     )
     return (NEEDS_ATTENTION_HEAD
             + f"reason={receipt['reason']} owner={receipt['owner_attempt_id']}. "
-            + (f"The wait is on a process whose environment cannot be read: {', '.join(blockers)}. " if blockers else "")
+            + (f"The wait is on a process whose environment cannot be read: {', '.join(blockers)} (possibly another task's process; look only, do not signal it). " if blockers else "")
             + "The controller retains waiting/recovery responsibility. Explain the blockage to the user "
             "and inspect these exact attempts. Do not infer death, erase rows, or retry from this notice. "
             + disposition +
