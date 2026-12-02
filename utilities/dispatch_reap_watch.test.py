@@ -1261,6 +1261,18 @@ class DrainScanRetryTest(unittest.TestCase):
         self.assertEqual(annotated[0]["attempt_descendant_proof"], D.ATTEMPT_DESCENDANT_RESIDUE_PROOF)
         self.assertIn(f"{residue.pid}:", annotated[0]["attempt_descendant_residue"])
 
+    def test_a_reaped_residue_is_not_sealed_while_the_group_rescan_is_unverifiable(self):
+        """An unverifiable group rescan carries no live member, so it would pass as residue-only:
+        it is looked at again, and the receipt follows only once the group reads empty."""
+        tagged = D.ProcessGroupObservation("populated", ((4242, "1", "S"),))
+        unread = D.ProcessGroupObservation("unverifiable", reason="procfs-member:9:13")
+        groups = iter([D.ProcessGroupObservation("empty"), unread, unread, D.ProcessGroupObservation("empty")])
+        with mock.patch("route_parent_close.reap_terminal_descendants", lambda jobs, fields: None):
+            code, annotated = self.watch([tagged] * 3 + [D.ProcessGroupObservation("empty")], grace=0.0,
+                                         status="done", extra={"process_group_observation": lambda pgid: next(groups)})
+        self.assertEqual(code, 65)   # the stubbed receipt write reports no change
+        self.assertEqual([values["attempt_descendant_proof"] for values in annotated], [D.ATTEMPT_DESCENDANT_PROOF])
+
     def test_a_reaped_residue_without_an_unreadable_process_seals_at_once(self):
         metadata = self.ended_attempt("att-drain-reaped")
         _residue, reap = self.tagged_residue(metadata)

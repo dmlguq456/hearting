@@ -285,7 +285,7 @@ def watch(args: argparse.Namespace) -> int:
                     break
                 tagged_pids = {pid for pid, _start, _state in descendants.members}
                 group_live = {pid for pid, _start, state in group.members if state != "Z"}
-                # An unverifiable rescan is looked at again like the first scan, so the receipt follows.
+                # An unverifiable rescan is looked at again like the scan at the top of the loop, so the receipt follows.
                 if group.state == "unverifiable" or descendants.state != "populated" or not group_live <= tagged_pids:
                     time.sleep(drain_interval)
                     continue
