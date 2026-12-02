@@ -15,6 +15,11 @@ private scratch directory. An unreadable process is a real non-dumpable one
 out of the in-process scans, so a real unreadable process on the test machine never changes
 what a scene reads; the one real watcher run (S1) needs no such filter, because the fact it
 reads places every denied environment outside the attempt.
+
+The follow-up (2026-12-02) keeps that last act light and bounded: the import waits for ECHILD,
+and the registry lock is only tried briefly (`lock_tries`); a busy lock leaves no fact and the
+governor ends as it did before the fact existed. Scenes W1-W6 fix that and the reader's
+narrowing conditions one by one.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -145,14 +150,41 @@ elif mode in ("bwrap-ended", "bwrap-left"):
 record("ready", 1)
 if end:
     until(end)
+print(HANDOFF, flush=True)
 record("job-end", time.monotonic())
-'''
+sys.exit(int(rest[rest.index("--exit") + 1]) if "--exit" in rest else 0)
+'''.replace("HANDOFF", repr("artifact: -\nverdict: PASS\nblocker: none"))
+HANDOFF = "artifact: -\nverdict: PASS\nblocker: none\n"
 
 # The governor with `prctl` refused: the in-process seam of S5, as a real governor process.
 SEAM = ("import importlib.util,sys; sys.path.insert(0, sys.argv[1]);"
         " spec=importlib.util.spec_from_file_location('model_worker_governor', sys.argv[2]);"
         " g=importlib.util.module_from_spec(spec); spec.loader.exec_module(g);"
         " g._become_subreaper=lambda: False; sys.argv=sys.argv[2:]; raise SystemExit(g.main())")
+# A real governor whose last act reports on stderr how often it imported `dispatch_contract` (W3).
+COUNTED = r'''
+import builtins, importlib.util, sys
+sys.path.insert(0, sys.argv[1])
+spec = importlib.util.spec_from_file_location("model_worker_governor", sys.argv[2])
+g = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+last, real, seen = g._record_lineage_empty, builtins.__import__, []
+
+def counted(*args):
+    builtins.__import__ = lambda name, *rest, **kw: (seen.append(name) if name == "dispatch_contract" else None) or real(name, *rest, **kw)
+    try:
+        last(*args)
+    finally:
+        builtins.__import__ = real
+        print(f"imports={len(seen)}", file=sys.stderr)
+g._record_lineage_empty = counted
+sys.argv = sys.argv[2:]
+raise SystemExit(g.main())
+'''
+# Another process holding the registry lock for five seconds; it records when it lets go (W1).
+LOCK_HOLDER = ("import fcntl,pathlib,sys,time; f=open(sys.argv[1],'a'); fcntl.flock(f.fileno(),fcntl.LOCK_EX);"
+               " pathlib.Path(sys.argv[2]).write_text('1'); time.sleep(5.0);"
+               " pathlib.Path(sys.argv[3]).write_text(repr(time.monotonic()))")
 
 
 def row_text(metadata, status="done"):
@@ -257,11 +289,12 @@ class LineageFactTest(unittest.TestCase):
         attempt = unique_attempt_id(f"att-lineage-{self.runs}")
         command = ["--root", str(self.base / "governor"), "run", "--class", "dispatch", "--",
                    sys.executable, str(script or self.job), str(directory), "go", mode, *rest]
-        argv = ([sys.executable, "-c", SEAM, str(HERE), str(GOVERNOR), *command] if seam
+        argv = ([sys.executable, "-c", SEAM if seam is True else seam, str(HERE), str(GOVERNOR), *command] if seam
                 else [sys.executable, str(GOVERNOR), *command])
-        with open(directory / "governor.err", "w", encoding="utf-8") as err:
+        with open(directory / "governor.err", "w", encoding="utf-8") as err, \
+                open(directory / "governor.out", "w", encoding="utf-8") as out:
             governor = subprocess.Popen(argv, env=self.environment(attempt), start_new_session=True,
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err)
+                                        stdin=subprocess.DEVNULL, stdout=out, stderr=err)
         identity = D.process_launch_identity(governor.pid)
         self.owned.append((governor.pid, identity["pid_start"]))
         self.addCleanup(lambda: governor.poll() is None and governor.kill() or governor.wait(10))
@@ -599,6 +632,8 @@ class LineageFactTest(unittest.TestCase):
             ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid",
              "--unshare-user", "--", "true"], capture_output=True, timeout=20)
         if not probe or probe.returncode != 0:
+            if os.environ.get("HEARTING_REQUIRE_PIDNS") == "1":   # the CI job that installs bwrap runs it
+                self.fail(f"bwrap is required for this scene: {probe and probe.stderr!r}")
             self.skipTest("bwrap is absent or refused here (unprivileged user namespaces)")
         # A sandbox still running when the worker ends stays under the governor: no fact.
         code, _tail, meta, directory, _fields = self.run_once("bwrap-left")
@@ -609,6 +644,139 @@ class LineageFactTest(unittest.TestCase):
         code, _tail, meta, directory, _fields = self.run_once("bwrap-ended")
         self.assertEqual(code, 0)
         self.assertEqual(self.fact(meta), self.leader(meta))
+
+    # -- W1, W2: the registry lock is only tried briefly; a free one still takes the fact ----------
+    def test_w1_w2_a_busy_registry_lock_leaves_no_fact_and_the_end_as_today(self):
+        governor, directory, attempt = self.start("nothing", "--exit", "7")
+        held, let_go = directory / "held", directory / "let-go"
+        holder = subprocess.Popen([sys.executable, "-c", LOCK_HOLDER, f"{self.jobs}.lock", str(held), str(let_go)],
+                                  start_new_session=True)
+        self.owned.append((holder.pid, D.process_start_ticks(holder.pid)))
+        self.addCleanup(lambda: holder.poll() is None and holder.kill() or holder.wait(10))
+        self.wait_for(held)
+        code, tail = self.finish(governor, directory)
+        ended = float((directory / "job-end").read_text()) + tail
+        holder.wait(timeout=10)
+        print(f"W1 measured: registry lock held 5 s, governor ended {tail:.3f}s after the worker", flush=True)
+        # Not awaited: about 1.0 s of tries after its group drains, so the governor ends at least 1.5 s
+        # before the holder lets go; the drain's own time varies with the host and the rest is margin.
+        self.assertLess(ended, float(let_go.read_text()) - 1.5, "the governor waited for the lock's holder")
+        self.assertEqual(code, 7)
+        self.assertEqual((directory / "governor.out").read_text(encoding="utf-8"), HANDOFF)
+        self.assertEqual((directory / "governor.err").read_text(encoding="utf-8"), "")
+        self.assertIsNone(self.fact(self.row(attempt)[1]))
+        # W2: with the lock free the same path writes the fact (S1 and S11 too).
+        code, _tail, meta, _directory, _fields = self.run_once("nothing")
+        self.assertEqual((code, self.fact(meta)), (0, self.leader(meta)))
+
+    # -- W3: a live child ends the governor without the import or the registry lock --------------
+    def test_w3_a_live_child_end_opens_no_lock_and_imports_nothing(self):
+        for mode, left in (("untagged", True), ("nothing", False)):
+            with self.subTest(mode=mode):
+                governor, directory, attempt = self.start(mode, seam=COUNTED)
+                Path(f"{self.jobs}.lock").unlink()
+                code, tail = self.finish(governor, directory)
+                err = (directory / "governor.err").read_text(encoding="utf-8")
+                meta = self.row(attempt)[1]
+                print(f"W3 measured: {mode}, governor ended {tail:.3f}s after the worker, {err.strip()}", flush=True)
+                self.assertEqual(code, 0)
+                if left:
+                    self.own_pid(directory, "leak.pid")
+                    self.assertEqual(err, "imports=0\n")
+                    self.assertFalse(Path(f"{self.jobs}.lock").exists())   # never opened, so never created
+                    self.assertIsNone(self.fact(meta))
+                else:                                                       # the counter sees an import made
+                    self.assertEqual(err, "imports=1\n")
+                    self.assertEqual(self.fact(meta), self.leader(meta))
+
+    # -- W4: the runtime's exit code, with and without the fact ------------------------------------
+    def test_w4_the_runtime_exit_code_is_returned_with_and_without_the_fact(self):
+        for mode, written in (("nothing", True), ("untagged", False)):
+            with self.subTest(mode=mode):
+                code, _tail, meta, directory, _fields = self.run_once(mode, "--exit", "7")
+                if not written:
+                    self.own_pid(directory, "leak.pid")
+                self.assertEqual(code, 7)
+                self.assertEqual(self.fact(meta), self.leader(meta) if written else None)
+                self.assertEqual((directory / "governor.out").read_text(encoding="utf-8"), HANDOFF)
+
+    # -- W5: the real order -- the row is closed and sealed, then the governor's field lands --------
+    def test_w5_the_field_after_the_close_and_seal_keeps_them(self):
+        code, _tail, meta, _directory, fields = self.run_once("nothing", status="done")
+        leader, attempt = self.leader(meta), meta["attempt_id"]
+        self.assertEqual((code, self.fact(meta)), (0, leader))
+        # No cleanup seal is made while its leader (the governor) lives, so the order is rebuilt on
+        # this row: closed and sealed without the field, then the governor's own write.
+        closed = fields[5].removesuffix(f",lineage_empty={leader}")
+        self.assertNotEqual(closed, fields[5])
+        seal = PROCESS._terminal_cleanup_values(D.parse_registry_metadata(closed))
+        self.assertTrue(seal.get("cleanup_receipt_digest"))
+        with open(f"{self.jobs}.lock", "a", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            text = self.jobs.read_text(encoding="utf-8")
+            self.jobs.write_text(text.replace("\t".join(fields), "\t".join([*fields[:5], closed])), encoding="utf-8")
+        self.assertTrue(D.annotate_attempt_row_if(self.jobs, attempt, seal, lambda _f: True, statuses=CLOSED))
+        sealed_fields, sealed = self.row(attempt)
+        self.assertEqual(PROCESS._cleanup_receipt_reason(sealed), "attempt-cleanup-proven")
+        self.assertTrue(D.annotate_attempt_row_if(
+            self.jobs, attempt, {"lineage_empty": leader}, lambda row: leader == ":".join(
+                D.parse_registry_metadata(row[5]).get(key, "") for key in ("pid", "pid_start")),
+            statuses=CLOSED, lock_tries=6))
+        after_fields, after = self.row(attempt)
+        self.assertEqual(after_fields[1], "done")
+        self.assertEqual(after_fields[5], sealed_fields[5] + f",lineage_empty={leader}")
+        self.assertEqual(PROCESS._cleanup_receipt_reason(after), "attempt-cleanup-proven")
+        for digest in (PROCESS._cancellation_quiescence_binding_digest, PROCESS._portable_teardown_receipt_digest):
+            self.assertEqual(digest(after), digest(sealed))
+        self.assertEqual(REGISTRY._immutable_attempt_identity(after_fields),
+                         REGISTRY._immutable_attempt_identity(sealed_fields))
+        self.assertEqual(D.launched_attempt_identity(after_fields), D.launched_attempt_identity(sealed_fields))
+
+    # -- W6: each narrowing condition of the reader keeps the fact out on its own ------------------
+    def test_w6_each_reader_condition_keeps_the_fact_out_on_its_own(self):
+        def read(meta, **options):
+            observed = D.attempt_tagged_descendants(meta, **options)
+            return observed.state, observed.reason, observed.blocker
+
+        gone = self.dead_leader("att-lineage-conditions")
+        leader = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        self.owned.append((leader.pid, D.process_start_ticks(leader.pid)))
+        self.addCleanup(lambda: leader.poll() is None and leader.kill() or leader.wait(10))
+        live = dict(D.process_launch_identity(leader.pid), pgid=str(leader.pid),
+                    attempt_id=unique_attempt_id("att-lineage-live"), launch_lifecycle="detached",
+                    route_id="rt-lineage-fact", route_node="plan", note="completed-marker")
+        late, _start = self.late_unreadable()                      # born after both leaders
+        # (a) The fact is on the row while its leader still lives: not used until the leader is gone.
+        today = read(live)
+        self.assertEqual((today[0], today[2]), ("unverifiable", f"blocker_pid={late}"))
+        self.assertEqual(read({**live, "lineage_empty": self.leader(live)}), today)
+        leader.terminate()
+        leader.wait(timeout=10)
+        self.assertEqual(read({**live, "lineage_empty": self.leader(live)})[0], "empty")
+        # (b) A host-complete walk passes its own gate, then still keeps a row of another namespace
+        # out; a namespace-local row recorded here keeps it out on either walk.
+        fact = {"lineage_empty": self.leader(gone)}
+        local = {key: value for key, value in gone.items() if not key.startswith("pid_host")}
+        rows = {
+            "another namespace": ({**local, "pid_observer_ns": "pid:[1]", "pid_ns": "pid:[1]"}, (True,)),
+            "namespace-local here": ({**gone, "pid_ns": "pid:[1]", "pid_scope": "namespace-local"}, (True, False)),
+        }
+        with patch_split(PROCESS, "_current_observer_is_host_like", return_value=True):
+            for scene, (row, walks) in rows.items():
+                for host_complete in walks:
+                    with self.subTest(scene=scene, host_complete=host_complete):
+                        today = read(row, host_complete=host_complete)
+                        self.assertEqual((today[0], today[2]), ("unverifiable", f"blocker_pid={late}"))
+                        self.assertEqual(read({**row, **fact}, host_complete=host_complete), today)
+            self.assertEqual(read({**gone, **fact}, host_complete=True)[0], "empty")   # this walk can use it
+            # (c) An observer that cannot name its own namespace keeps it out of an old host-visible row.
+            legacy = {key: value for key, value in local.items() if key not in ("pid_observer_ns", "pid_ns")}
+            real = PROCESS.process_namespace_identity
+            with patch_split(PROCESS, "process_namespace_identity",
+                             side_effect=lambda pid="self": None if pid == "self" else real(pid)):
+                today = read(legacy, host_complete=True)
+                self.assertEqual((today[0], today[2]), ("unverifiable", f"blocker_pid={late}"))
+                self.assertEqual(read({**legacy, **fact}, host_complete=True), today)
 
 
 class OldIdentityJoinTest(unittest.TestCase):

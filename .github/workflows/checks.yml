@@ -132,12 +132,14 @@ jobs:
           # denied" before the suite starts.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Verify Codex detached receipt and marker ordering
+      - name: Verify Codex detached receipt, marker ordering and a namespace left under a governor
         if: steps.scope.outputs.full_tests == 'true'
         env:
           HEARTING_REQUIRE_PIDNS: "1"
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 utilities/dispatch_namespace_e2e.test.py -v
+        run: |
+          python3 utilities/dispatch_namespace_e2e.test.py -v
+          python3 utilities/quiescence_lineage_fact.test.py -v -k test_a_pid_namespace
 
       - name: Run pinned native Codex permission-profile tests
         if: steps.scope.outputs.full_tests == 'true'

@@ -132,6 +132,7 @@ Return per `_shared/dual-io.md`.
 
 When the prompt includes a "QA review file" path (called after QA review):
 
+- **Read the plan file** at the specified path.
 - **Read the QA review file** at the specified path to understand the 🔴 issues.
 - **Fix the 🔴 issues** by updating the primary plan in-place. Do not update an
   existing or requested audience-language companion during the review loop;
@@ -144,6 +145,7 @@ the artifact language, tracking what changed and why. Return per `_shared/dual-i
 
 When the prompt does NOT include a "QA review file" path (called with user memos):
 
+- **Read the primary plan file** at the specified path.
 - **Read a companion too only when it already exists or the caller supplies an
   explicit target path.**
 - **Process every user memo** in the loaded plan files; none is left unanswered.
@@ -226,13 +228,13 @@ Preload per `_shared/profile-preload.md`:
 
 ### Branch — refine-qa (default order)
 
-1. **Read the plan file** at the specified path.
+1. Read the plan file and the QA review file the must layer names.
 2. **Re-read relevant source files** if the QA review reveals incorrect assumptions.
 3. Make the in-place fixes and the change-history section the must layer names.
 
 ### Branch — refine-memos (default order)
 
-1. **Read the primary plan file** at the specified path.
+1. Read the primary plan file the must layer names.
 2. Find all user memos in the loaded plan files. Memos may appear as:
    - `<!-- memo: ... -->` HTML comments
    - `// ...` inline comments

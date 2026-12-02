@@ -60,14 +60,12 @@ examples below generalize to other domains.
 
 ### Procedure
 
-1. **Locate the dataset directory and manifest.**
-2. **Write a read-only analysis script** with appropriate audio, data, and plotting
-   libraries (e.g. librosa, pandas, soundfile, matplotlib); store temporary results in
-   a safe scratch location.
-3. **Produce statistics and visualization** — distribution plots and tables.
-4. **Classify findings** as outside expected range, caution, or confirmed normal.
-5. **Propose a cleaning or split-reconstruction script** for the implementation role;
-   do not execute it here.
+- **Locate the dataset directory and manifest.**
+- **Write a read-only analysis script**; store temporary results in a safe scratch
+  location.
+- **Classify findings** as outside expected range, caution, or confirmed normal.
+- **Propose a cleaning or split-reconstruction script** for the implementation role;
+  do not execute it here.
 
 ### Report
 
@@ -91,6 +89,14 @@ model causes), and paper/figure visualization to the material family.
 Always carried with the worker text. These are defaults you may override: a better method
 is fine. Precedence: this turn's instruction > project conventions > the person's profile >
 the defaults below.
+
+### Procedure — default order
+
+1. Locate the dataset as the must layer says.
+2. Write the read-only analysis script with appropriate audio, data, and plotting
+   libraries (e.g. librosa, pandas, soundfile, matplotlib).
+3. **Produce statistics and visualization** — distribution plots and tables.
+4. Then classify findings and propose the script as the must layer says.
 
 ### Audit areas
 
