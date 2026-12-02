@@ -9551,6 +9551,12 @@ def _restore_watch_role(watch_id, arm, *, identity=None):
     agent = arm.get("agent") or {}
     if not agent.get("harness") or not (agent.get("session_id") or agent.get("name")):
         return
+    try:  # a save after this watch was armed removed its target: the arm cannot restore it
+        with open(peer_message.steward_marker_path(harness, sid), encoding="utf-8") as fh:
+            if peer_message.steward_target_removed(json.load(fh), agent, arm.get("armed_ts") or ""):
+                return
+    except (OSError, ValueError):
+        pass
     _mark_observed(agent["harness"], agent.get("session_id"), agent.get("name"),
                    from_identity=(sid, harness), pane=agent.get("pane"),
                    target_cwd=agent.get("cwd"), steward_seat=arm.get("steward_seat"),
@@ -9573,6 +9579,16 @@ def cmd_steward(args):
     if not sid:
         print("steward=unchanged reason=no-session-identity")
         return 1
+    if args.state == "candidates":
+        print(json.dumps(peer_message.steward_candidates(harness, sid), ensure_ascii=False))
+        return 0
+    if args.state == "on" and getattr(args, "targets", None) is not None:
+        # `--targets harness:sid ...` (none = no targets) saves the whole selection at once.
+        result = peer_message.save_steward_selection(harness, sid, [
+            dict(zip(("harness", "session_id"), item.split(":", 1))) for item in args.targets])
+        print(json.dumps(result, ensure_ascii=False))
+        _ensure_steward_runner({"written": result["ok"]})
+        return 0 if result["ok"] else 1
     if args.state == "on":
         ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         result = peer_message.grant_steward(harness, sid, {"harness": "unknown", "name": "-"},
@@ -9764,7 +9780,8 @@ def build_parser():
     p_continue.set_defaults(func=cmd_continue)
 
     p_mode = sub.add_parser("steward")
-    p_mode.add_argument("state", choices=("on", "off", "check"))
+    p_mode.add_argument("state", choices=("on", "off", "check", "candidates"))
+    p_mode.add_argument("--targets", nargs="*", default=None, metavar="HARNESS:SESSION_ID")
     p_mode.set_defaults(func=cmd_steward)
 
     return parser

@@ -3714,10 +3714,24 @@ wait/wake behavior stay intact. Each target entry retains its first `start_ts`
 through later watch/explicit updates and name-only-to-SID completion, so the
 common lookup can still identify the launcher after the latest evidence changes.
 Existing `source=start` entries remain readable without migration.
-Sessions with their own winning
-targets form separate steward groups; steward-to-steward relations
-remain communication (`✉`). This shared projection is a display handover, not a
-refusal or marker rewrite. Steward groups share one connector column under
+A steward may itself be supervised: it keeps the group it receives and the group
+it leads; of a mutual pair only the newer edge is supervision, and a session is not
+its own supervisor. This shared projection is a display handover, not a
+refusal or marker rewrite.
+`peer-steward steward on --targets <harness>:<session_id>...` (no value: no
+targets) and the session shell's `steward-save` request call one
+`save_steward_selection`: a single save holds the role and makes the chosen
+sessions the whole target set (entries `source=explicit`, `kind=select`, so an
+older reader draws the same relations). The marker adds `removed_targets`
+(key → save time) and `selection` (the last save's id, time and result). Evidence
+older than the save, a watch armed before it included, cannot bring back a removed
+target; later start/watch/wait evidence still adds one. A target another steward
+held is taken over and leaves that steward's marker. Self, ended, other-repository
+and unknown targets are skipped with a reason; the existing limit refuses a new
+holder. Sending the same selection again returns the stored result unwritten.
+`steward candidates` and `steward-candidates` list the same-repository live
+sessions in tag order with harness, title, current steward and `selected`, which
+are also the periodic check's targets once saved. Steward groups share one connector column under
 the first character inside `[id]`, drawn as a dashed `┆` on every row rather than
 a box border. Session detail text and box left edges clear that
 column by two spaces, even without a connector; model, routing, NOW and box
@@ -3768,8 +3782,9 @@ Owner stage/status labels share one right-aligned position: the owner/child
 divider when worker or resource children exist (including folded workers),
 otherwise the closing rail. The other rail stays bare; worker layouts retain
 their existing columns. Fleet ignores a marker whose entries carry no role source;
-`peer-message prune-steward-markers [--apply]` lists/removes those, and `peer-steward.py steward off` (or `peer-message release`)
-clears a marker.
+`peer-message prune-steward-markers [--apply]` lists/removes those, and `peer-steward.py steward off` (or `peer-message release`,
+or the session shell's `steward-release`) clears this session's marker under every
+reader root, an installed runtime's older root included; supervision it receives stays.
 
 `peer-steward start` settles from the requested pane's actual agent when native
 startup reports a timeout or busy pane. A matching harness, requested directory

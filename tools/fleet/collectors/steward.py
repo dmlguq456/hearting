@@ -413,12 +413,16 @@ def _role_winners(markers, rows, evidence, relations=()):
             resolved.append((parent[0], child[0], target))
     starts = {(parent, child) for parent, child, target in resolved
               if target.get("source") == "start" or "start_ts" in target}
+    removed_by_save = getattr(_peer_message_module(), "steward_target_removed", None)
     claims = {}
     for parent, child, target in resolved:
         # Waiting for the launcher does not turn its worker into a supervisor.
         # Use canonical, same-repo endpoints so names and resumed IDs agree.
-        if ((target.get("source") or target.get("kind")) == "watch"
-                and (child, parent) in starts):
+        if parent == child or ((target.get("source") or target.get("kind")) == "watch"
+                               and (child, parent) in starts):
+            continue
+        # Evidence older than the holder's save that removed this target (a handover's copy).
+        if removed_by_save is not None and removed_by_save(markers.get(parent), target) is True:
             continue
         raw_ts = str(target.get("ts") or "")
         instant = _parse_ts(raw_ts)
@@ -434,11 +438,11 @@ def _role_winners(markers, rows, evidence, relations=()):
             owners[parent] = (*previous[:3], order)
     winners = {child: max(owners.values(), key=lambda claim: claim[0])
                for child, owners in claims.items()}
-    # Decide peers after the existing handover: only an actor with a winning
-    # same-repository target is a supervisor. Relations between those actors
-    # are communication, not another layer of supervision. Keep marker bytes.
-    supervisors = {claim[1] for claim in winners.values()}
-    return {child: claim for child, claim in winners.items() if child not in supervisors}
+    # A steward may itself be supervised (11-17): it keeps its incoming and outgoing
+    # groups. Only a mutual pair is one relation, the newer edge. Keep marker bytes.
+    return {child: claim for child, claim in winners.items()
+            if not (winners.get(claim[1], (None, None))[1] == child
+                    and winners[claim[1]][0] > claim[0])}
 
 
 def _owner_targets(winners, harness, session_id):
@@ -525,6 +529,61 @@ def role_targets(harness, session_id, *, aliases=(), markers=None, cwd=None, ses
         rows += _native_role_sessions(markers, rows, relations)
     winners = _role_winners(markers, rows, evidence, relations)
     return _owner_targets(winners, harness, session_id)
+
+
+def steward_candidates(harness, session_id, *, sessions=None, markers=None, relations=None,
+                       agents=None):
+    """The sessions this steward may pick, in a stable order: same repository, live, not
+    itself; each with its Fleet tag, title, current steward and whether this one holds it.
+    ``current`` is this steward's targets now; ``excluded`` keeps why others are not listed."""
+    from ..herdr_projection import session_title
+    from ..session_tags import assigned_tag
+    markers = read_markers() if markers is None else markers
+    relations = read_relations() if relations is None else relations
+    rows = _context_rows(markers, relations, sessions)
+    evidence = getattr(_peer_message_module(), "steward_evidence_targets", None)
+    winners = _role_winners(markers, rows, evidence, relations) if evidence else {}
+    repository = repository_for_session(harness, session_id, sessions=rows)
+    observation = end_observation()
+    if agents is None:
+        try:
+            from . import herdr
+            agents = herdr.list_agents() or ()
+        except Exception:
+            agents = ()
+
+    def tag(key):
+        try:
+            found = assigned_tag(*key)
+        except Exception:
+            found = None
+        return str(found) if found else None
+    candidates, excluded, seen = [], {}, set()
+    for row in rows:
+        key = (str(row.harness or "").lower(), row.session_id)
+        if not key[1] or key in seen:
+            continue
+        seen.add(key)
+        reason = ("self" if key == (harness, session_id) else "other-repository"
+                  if not repository or _repository_key(row.cwd) != repository else "ended"
+                  if session_liveness(*key, agents=agents, observation=observation) != "live" else None)
+        if reason:
+            excluded[f"{key[0]}:{key[1]}"] = reason
+            continue
+        parent = winners[key][1] if key in winners else None
+        try:
+            title = session_title(*key)
+        except Exception:
+            title = ""
+        candidates.append({"harness": key[0], "session_id": key[1], "tag": tag(key), "title": title,
+                           "name": getattr(row, "runtime_name", None) or getattr(row, "_herdr_name", None),
+                           "steward": {"harness": parent[0], "session_id": parent[1], "tag": tag(parent)}
+                           if parent else None, "selected": parent == (harness, session_id)})
+    candidates.sort(key=lambda c: (c["tag"] is None, str(c["tag"] or ""), c["harness"], c["session_id"]))
+    current = [{"harness": str(t.get("harness") or "").lower(), "session_id": t["session_id"], "tag": tag(
+        (str(t.get("harness") or "").lower(), t["session_id"]))}
+        for t in _owner_targets(winners, harness, session_id) if t.get("session_id")]
+    return {"candidates": candidates, "current": current, "excluded": excluded}
 
 
 def unresolved_role_targets(harness, session_id, *, sessions=None):

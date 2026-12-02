@@ -5756,12 +5756,15 @@ def _steward_check(name, *args, **kwargs):
         return None
 
 
+def _is_explicit_self_entry(t):
+    return (t.get("source") == "explicit" and t.get("kind") == "explicit"
+            and t.get("harness") == "unknown" and t.get("name") == "-"
+            and t.get("session_id") is None and not t.get("pane"))
+
+
 def _has_explicit_self_entry(marker):
     try:
-        return any(t.get("source") == "explicit" and t.get("kind") == "explicit"
-                   and t.get("harness") == "unknown" and t.get("name") == "-"
-                   and t.get("session_id") is None and not t.get("pane")
-                   for t in steward_evidence_targets(marker))
+        return any(_is_explicit_self_entry(t) for t in steward_evidence_targets(marker))
     except Exception:
         return False
 
@@ -5799,7 +5802,7 @@ _SEAT_UNRESOLVED = object()
 
 
 def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=None,
-                  steward_seat=_SEAT_UNRESOLVED):
+                  steward_seat=_SEAT_UNRESOLVED, selection=None):
     """Raise (or extend) the session's steward marker with one evidence entry.
 
     ``source`` is required and says why the entry counts (`explicit` | `watch` |
@@ -5811,6 +5814,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     The existing grant lock serializes the census and marker write. ``steward_seat`` is the caller's already-proven seat (a dict with
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
+    ``selection`` (from :func:`save_steward_selection`) also replaces the other targets.
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
@@ -5873,6 +5877,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             if isinstance(to.get("server"), str) and to["server"]:
                 targets[key]["server"] = to["server"]
             targets[key].update({field: to[field] for field in ("namespace", "start_process") if field in to})
+        if selection is not None:
+            _apply_steward_selection(data, targets, selection, ts)
         if len(targets) > _STEWARD_TARGETS_MAX:
             oldest = sorted(targets, key=lambda k: targets[k].get("ts") or "")
             for k in oldest[: len(targets) - _STEWARD_TARGETS_MAX]:
@@ -5971,6 +5977,147 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     if result["status"] in ("granted", "extended") and result["written"]:
         observe_steward_resume(harness, session_id)
         _steward_check("register", harness, session_id, ensure_runner=False)
+    return result
+
+
+def _apply_steward_selection(data, targets, selection, ts):
+    """The saved choice becomes the marker's whole target set; a removed key keeps its
+    save time in ``removed_targets`` so evidence from before the save cannot restore it."""
+    removed = data.get("removed_targets") if isinstance(data.get("removed_targets"), dict) else {}
+    chosen = {target["session_id"]: target for target in selection["targets"]}
+    previous = {}
+    for key, entry in list(targets.items()):
+        if isinstance(entry, dict) and _is_explicit_self_entry(entry):
+            continue
+        targets.pop(key)
+        if isinstance(entry, dict) and entry.get("session_id") in chosen:
+            previous[entry["session_id"]] = entry
+        else:
+            removed[key] = ts
+    for sid, target in chosen.items():
+        old = previous.get(sid) or {}
+        targets[sid] = {"harness": target["harness"], "session_id": sid, "name": target.get("name"),
+                        "kind": "select", "ts": ts, "source": "explicit",
+                        **{field: old[field] for field in ("pane", "server", "namespace",
+                                                           "start_process", "start_ts") if field in old}}
+        removed.pop(sid, None)
+    data["removed_targets"] = dict(sorted(removed.items(), key=lambda item: str(item[1]))[-64:])
+    data["selection"] = {"id": selection["id"], "ts": ts, "result": selection["result"]}
+
+
+def steward_target_removed(marker, target, ts=None):
+    """Whether a save removed ``target`` (an evidence entry, or a watch arm's agent read
+    at ``ts``) from ``marker`` after that evidence was taken."""
+    removed = marker.get("removed_targets") if isinstance(marker, dict) else None
+    if not isinstance(removed, dict) or not isinstance(target, dict):
+        return False
+    at = removed.get(target.get("session_id") or target.get("name") or "-")
+    return isinstance(at, str) and str((target.get("ts") if ts is None else ts) or "") <= at
+
+
+def _steward_marker_files(harness, session_id):
+    """This session's marker file under every root the readers cover, the current one first."""
+    own = steward_marker_path(harness, session_id)
+    paths, seen = [], set()
+    for path in [own, *(Path(root) / "peer-steward" / own.parent.name / own.name
+                        for root in steward_marker_roots()[0])]:
+        if os.path.realpath(path) not in seen and (path == own or path.is_file()):
+            seen.add(os.path.realpath(path))
+            paths.append(path)
+    return paths
+
+
+def _drop_steward_targets(harness, session_id, sids, ts):
+    """Take ``sids`` out of another holder's markers (a takeover); called under the grant lock."""
+    for path in _steward_marker_files(harness, session_id):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            targets = data["targets"]
+            gone = [key for key, entry in targets.items()
+                    if isinstance(entry, dict) and entry.get("session_id") in sids]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if gone:
+            removed = data.get("removed_targets") if isinstance(data.get("removed_targets"), dict) else {}
+            for key in gone:
+                targets.pop(key)
+                removed[key] = ts
+            data["removed_targets"] = removed
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            # destructive-ok: reason=atomic publish of the rewritten steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+            os.replace(tmp, path)
+
+
+def steward_candidates(harness, session_id):
+    """``{"ok", "candidates", "current", "excluded"}`` for the saved-selection view."""
+    fleet = _fleet_steward()
+    try:
+        return {"ok": True, **fleet.steward_candidates(str(harness or "").lower(), session_id)}
+    except Exception as exc:
+        return {"ok": False, "reason": f"census-failed:{type(exc).__name__}"}
+
+
+def save_steward_selection(harness, session_id, targets, *, steward_seat=_SEAT_UNRESOLVED):
+    """Hold the steward role and make ``targets`` (``[{harness, session_id}]``) its whole
+    target set in one save; the panel's request and `steward on --targets` both call this.
+
+    A later start/watch/wait still adds a target; evidence older than the save cannot bring
+    back one it removed. A target another steward held is taken over, a self, ended,
+    other-repository or unknown target is skipped with its reason, and the existing limit
+    refuses a new holder. The same selection sent again returns the stored result unwritten."""
+    harness = str(harness or "").lower()
+    empty = {"ok": False, "status": "refused", "reason": None, "save_id": None, "saved_at": None,
+             "targets": [], "added": [], "removed": [], "taken_over": [], "skipped": []}
+    wanted = []
+    for item in targets if isinstance(targets, list) else [None]:
+        if not isinstance(item, dict) or not usable_session_id(item.get("session_id")):
+            return dict(empty, reason="invalid-target")
+        key = (str(item.get("harness") or "").lower(), item["session_id"])
+        wanted += [key] if key not in wanted else []
+    if not session_id or len(wanted) >= _STEWARD_TARGETS_MAX:
+        return dict(empty, reason="invalid-request")
+    view = steward_candidates(harness, session_id)
+    if not view.get("ok"):
+        return dict(empty, status="unavailable", reason=view.get("reason"))
+    save_id = hashlib.sha256(json.dumps([harness, session_id, sorted(wanted)]).encode()).hexdigest()[:16]
+    current = {(t["harness"], t["session_id"]): t for t in view["current"]}
+    try:
+        marker = json.loads(steward_marker_path(harness, session_id).read_text(encoding="utf-8"))
+        stored = marker["selection"]
+        if (stored["id"] == save_id and _has_explicit_self_entry(marker) and set(current)
+                == {(t["harness"], t["session_id"]) for t in stored["result"]["targets"]}):
+            return stored["result"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    by_key = {(c["harness"], c["session_id"]): c for c in view["candidates"]}
+    chosen = [by_key[key] for key in wanted if key in by_key]
+    picked = {(c["harness"], c["session_id"]) for c in chosen}
+
+    def show(c):
+        return {"harness": c["harness"], "session_id": c["session_id"], "tag": c.get("tag")}
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    result = dict(empty, ok=True, status="saved", save_id=save_id, saved_at=ts,
+                  targets=[show(c) for c in chosen],
+                  added=[show(c) for c in chosen if (c["harness"], c["session_id"]) not in current],
+                  removed=[show(t) for key, t in current.items() if key not in picked],
+                  taken_over=[dict(show(c), previous=c["steward"]) for c in chosen if c["steward"]
+                              and (c["steward"]["harness"], c["steward"]["session_id"]) != (harness, session_id)],
+                  skipped=[{"harness": h, "session_id": s, "reason": view["excluded"].get(f"{h}:{s}", "unknown-session")}
+                           for h, s in wanted if (h, s) not in by_key])
+    role = grant_steward(harness, session_id, {"harness": "unknown", "name": "-"}, "explicit", ts,
+                         source="explicit", steward_seat=steward_seat, selection={
+                             "id": save_id, "result": result,
+                             "targets": [{**show(c), "name": c.get("name")} for c in chosen]})
+    if not role["written"]:
+        names = [h.get("name") or f"{h.get('harness')}:{str(h.get('session_id'))[:8]}"
+                 for h in role.get("holders") or () if h.get("counted")]
+        return dict(empty, status=role["status"], reason="steward-limit" if role["status"] == "limited"
+                    else role.get("reason"), limit=role.get("limit"), holders=names)
+    with _steward_grant_lock():
+        for item in result["taken_over"]:
+            _drop_steward_targets(item["previous"]["harness"], item["previous"]["session_id"],
+                                  {item["session_id"]}, ts)
     return result
 
 
@@ -6300,31 +6447,45 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
     return sum(len(rows) for rows in relations_by_seat.values()), fresh
 
 
-def cmd_release(args):
-    """Release this session's role generations before removing its marker projection."""
-    path = steward_marker_path(args.harness, args.session_id)
+def release_steward(harness, session_id):
+    """Release the role and this session's marker under every root (an old root's too);
+    ``removed`` names the targets it held. Supervision it receives stays."""
+    try:
+        fleet = _fleet_steward()
+        before = [{"harness": t.get("harness"), "session_id": t["session_id"]} for t in fleet.role_targets(
+            harness, session_id, sessions=fleet._registry_sessions(), include_native=True) if t.get("session_id")]
+    except Exception:
+        before = []
     try:
         import dispatch_seat_handover as handover
 
-        seat = handover.pane_seat(os.environ, args.harness, args.session_id)
-        selected, _fresh = _release_role_relations(args.harness, args.session_id, seat=seat)
-
+        seat = handover.pane_seat(os.environ, harness, session_id)
         try:
-            # destructive-ok: reason=caller-requested release after exact generation tombstone; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
-            with _steward_grant_lock():
-                path.unlink()
-            result = "released"
+            selected, _fresh = _release_role_relations(harness, session_id, seat=seat)
         except FileNotFoundError:
-            result = "released" if selected else "not-marked"
-        if result == "released":
-            _steward_check("settle_session", args.harness, args.session_id,
-                           reason="role-released")
-        print(result)
-    except FileNotFoundError:
-        print("not-marked")
+            selected = 0
+        unlinked = 0
+        with _steward_grant_lock():
+            for path in _steward_marker_files(harness, session_id):
+                with contextlib.suppress(FileNotFoundError):
+                    # destructive-ok: reason=caller-requested release after exact generation tombstone; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+                    path.unlink()
+                    unlinked += 1
     except Exception as exc:
-        print(f"peer-message release failed: {exc}", file=sys.stderr)
+        return {"ok": False, "status": "failed", "reason": str(exc), "removed": []}
+    if not (unlinked or selected):
+        return {"ok": True, "status": "not-marked", "reason": None, "removed": []}
+    _steward_check("settle_session", harness, session_id, reason="role-released")
+    return {"ok": True, "status": "released", "reason": None, "removed": before}
+
+
+def cmd_release(args):
+    """Release this session's role generations before removing its marker projection."""
+    result = release_steward(args.harness, args.session_id)
+    if not result["ok"]:
+        print(f"peer-message release failed: {result['reason']}", file=sys.stderr)
         return 1
+    print(result["status"])
     return 0
 
 
