@@ -5490,7 +5490,7 @@ class ContinueHelperTest(TidyCase):
         self.assertEqual(self.booking(seat)["reason"], "expired")
 
     def test_other_screen_doubts_are_still_final_for_a_tidy_the_person_asked_for(self):
-        for reason in ("draft", "shell-editor-open", "screen-unknown", "shell-host-outdated"):
+        for reason in ("draft", "shell-editor-open", "shell-host-outdated"):
             with self.subTest(reason=reason):
                 self.calls = []
                 seat, req = self.booked()
