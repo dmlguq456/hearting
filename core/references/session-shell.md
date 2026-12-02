@@ -1022,12 +1022,20 @@ sends it. A question with choices starts on its recommended choice, else the fir
 That mark is a default until a number, an arrow choosing an option, or a click
 explicitly picks a choice. A question a session registers with `questions ask` takes words beside its choices (11-22: its answer row stands, and what is sent is `[choice value, text]` or the text alone, the forms that already existed; a native form keeps its own `is_other`, an approval and `--choice N` are unchanged). A free-text question's always-visible `› ` row takes
 printable input immediately, including `r/w/f/p/t`; numbers select until writing
-starts. The first accepted character clears a default mark, including after a
-click on the answer row or down past the last choice. An explicitly chosen mark
-stays while writing. Repeating its number before writing clears that choice.
-Down past the last choice enters the row without changing the mark's provenance.
-While writing with choices, ↑ returns to them without discarding text and ↓ scrolls
-the body. With no choices, ↑↓ scroll the body. Enter sends exactly the marked
+starts. Entering the answer row (the first accepted character, a click on the row,
+or down past the last choice) clears a default mark, and down past the last choice
+also clears a mark the arrows carried there: arrows passing through the choices to
+the row pick none of them (12-02, the person: "그 질문 창에서 답변을 쓸떄 마지막
+선지를 고른것 같은 오해가 있는듯 한데.."). So while writing no choice the person
+did not pick is marked or sent. A choice picked by its number or a click, or one an
+arrow stood on when writing began, stays while writing. Repeating its number before
+writing clears that choice. While writing with choices, ↑ returns to them without
+discarding text or picking one (a choice still marked stays marked), and ↓ scrolls
+the body. With no choice marked there (back from the row, or a number repeated), ↓
+goes back to writing and ↑ comes onto the last choice; a decision's first arrow is
+unchanged. With no choices, ↑↓ scroll the body. The answer's
+summary row (`▶ 3 · v3, text`, shown while the send waits for its receipt) reads the
+values Enter sends, typed text included. Enter sends exactly the marked
 original choice value and the separate typed text, `[original choice value, typed
 text]`, omitting whichever is absent; with neither, `empty answer` keeps it open.
 Input beyond 4,096 UTF-8 bytes shows a one-line notice until the next key.

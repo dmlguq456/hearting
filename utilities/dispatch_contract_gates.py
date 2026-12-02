@@ -663,7 +663,8 @@ def completion_marker_gate(
             else "predecessor-process-unverifiable"
         )
         detail = ",".join(
-            f"{dep}:{item.attempt_id or '-'}:{item.reason}" for dep, item in blocked
+            f"{dep}:{item.attempt_id or '-'}:{item.reason}"
+            + (f":{item.blocker}" if getattr(item, "blocker", "") else "") for dep, item in blocked
         )
         raise DispatchContractError(reason, detail)
     _sibling_attempt_gate(
@@ -2492,4 +2493,4 @@ def completion_attempt_readiness(
         return AttemptReadiness("ready", process.reason, attempt_id)
     if process.state == "live":
         return AttemptReadiness("draining", process.reason, attempt_id)
-    return AttemptReadiness("unverifiable", process.reason, attempt_id)
+    return AttemptReadiness("unverifiable", process.reason, attempt_id, getattr(process, "blocker", ""))
