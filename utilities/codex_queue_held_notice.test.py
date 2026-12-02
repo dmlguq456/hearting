@@ -31,11 +31,11 @@ _SID = "codex-thread"
 _PREFIX = "native-queue-held-interrupted:"
 _WORDS = {
     "ko": ("전달 대기", {
-        "screen-unknown": "받는 창의 입력칸을 확인하지 못함 · 그 창을 확인하고 준비되면 새 글 보내기",
+        "screen-unknown": "받는 창의 입력칸을 확인하지 못함 · 그 창에서 새 차례를 시작하면 받음",
         "draft": "입력창에 글 있음 · 보내거나 지우면 받음",
         "form": "메뉴·질문 창 열림 · 닫으면 받음",
         "user-queue": "사람이 넣은 글이 큐에서 앞에 있음 · 받는 창에서 그 글을 먼저 보내거나 큐에서 빼기",
-        "start-refused": "Codex가 새 차례를 열지 않음 · 받는 창에서 준비되면 새 글 보내기",
+        "start-refused": "Codex가 새 차례를 열지 않음 · 받는 창에서 준비되면 새 차례 시작",
     }),
     "en": ("awaiting delivery", {
         "screen-unknown": "the receiving window's input could not be checked · check that window and start a new turn when ready",
@@ -123,14 +123,15 @@ class CodexQueueHeldNoticeTest(unittest.TestCase):
                     self.assertIn(expected, [line[1] for line in panel["details"]])
                     self.assertTrue(any(expected in line for line in screen), screen)
 
-    def test_02_all_five_reasons_in_both_languages_on_message_lines(self):
+    def test_02_reasons_and_fallback_in_both_languages_on_message_lines(self):
         with self.world._codex_world("codex", _SID, empty=False):
             row = self._held()
             sent, _paths = session_shell._sent_peer_messages(row["from"]["session_id"])
             self.assertEqual(sent[0]["status"], "unknown")
             now = time.time()
             for lang, (head, reasons) in _WORDS.items():
-                for suffix, cause in reasons.items():
+                fallback = reasons["screen-unknown"]
+                for suffix, cause in (*reasons.items(), ("unrecognized", fallback), ("", fallback)):
                     with self.subTest(lang=lang, suffix=suffix), mock.patch.dict(
                             os.environ, {"FLEET_NOW_LANG": lang}):
                         peer._save_pending(dict(row, receipt=_PREFIX + suffix))
@@ -228,6 +229,32 @@ class CodexQueueHeldNoticeTest(unittest.TestCase):
             self._held()
             owed = steward._steward_check_module()._pending_count(peer, "codex", _SID)
             self.assertEqual(owed, 1, "steward_check_owed=%d" % owed)
+
+    def test_pruned_notice_is_not_recreated_or_emitted_again(self):
+        with self.world._codex_world("codex", _SID, empty=False):
+            row = self._held()
+            notice = "[notice] Your peer message ref " + row["ref"]
+            with mock.patch.object(steward.time, "time", return_value=row["created"] + 300):
+                store = self.world._pass()
+                delay = self._delay(row, 1)
+                self.assertIn(notice, self._sender_hook(row))
+                self.assertEqual(store.get(delay["id"])["state"], "complete")
+                # The pre-notice snapshot has no stamp, but the existing duty is enough.
+                with mock.patch.object(peer, "pending_lock", wraps=peer.pending_lock) as lock:
+                    self.assertEqual(steward._ensure_sender_delay_notice_if_due(row)["id"], delay["id"])
+                lock.assert_not_called()
+
+            with mock.patch.object(steward.time, "time", return_value=row["created"] + 15 * 86400):
+                store.prune_terminal_obligations(time_budget=5)
+                self._delay(row, 0)
+                self.world._pass()
+                self.world._pass()
+                self._delay(row, 0)
+                self.assertEqual(self._sender_hook(row), "")
+                current = peer._read_pending(row["ref"])
+                with mock.patch.object(peer, "pending_lock", wraps=peer.pending_lock) as lock:
+                    self.assertIsNone(steward._ensure_sender_delay_notice_if_due(current))
+                lock.assert_not_called()
 
     def test_07_existing_delivered_words_are_unchanged(self):
         for lang, delivered, seen, work, failed in (

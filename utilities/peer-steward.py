@@ -5588,7 +5588,7 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
     and reads the records its own write produced."""
     original_ref = row.get("ref")
     refs = row.get("refs") or []
-    if (not isinstance(original_ref, str) or
+    if (row.get("sender_notice_at") or not isinstance(original_ref, str) or
             any(isinstance(value, str) and value.startswith("delay-notice:")
                 for value in refs)):
         return None
@@ -5604,39 +5604,40 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
                 "recipient_session_id": sender.get("session_id", "")}
     try:
         default_store = peer_obligations.ObligationStore()
-        with peer_message.pending_lock(original_ref):
-            try:
-                current = peer_message._read_pending(original_ref)
-            except (OSError, ValueError):
-                current = None
-            if (current or {}).get("state") == "received":
-                return None
-            existing = default_store.get(notice_id)
-            if not existing:
-                if due_only and current is None and row.get("state"):
-                    return None  # The previously read row no longer confirms the delay.
-                row = current or row
-                if row.get("sender_notice_at") or (due_only and not _sender_delay_notice_due(row)):
+        existing = default_store.get(notice_id)
+        if not existing:
+            with peer_message.pending_lock(original_ref):
+                try:
+                    current = peer_message._read_pending(original_ref)
+                except (OSError, ValueError):
+                    current = None
+                if (current or {}).get("state") == "received":
                     return None
-                created = float(row.get("created") or time.time())
-                sent_at = datetime.datetime.fromtimestamp(
-                    created, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                body = (f"[notice] Your peer message ref {original_ref} is still pending "
-                        f"delivery; it was sent at {sent_at}.")
-                import peer_request
-                held = peer_request.hold_words(row)
-                if held:
-                    body += f" {held}."
-                recipient = row.get("bound_to") or recipient
-                duty = default_store.create(
-                    notice_id, "message", identity,
-                    {"delay_notice_for": original_ref, "target": sender.get("name") or sender.get("session_id"),
-                     "body_digest": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-                     "body": body, "from": recipient, "to": sender})
-                # Remember the courier's claim even after its terminal duty is pruned.
-                if current and current["ref"] == original_ref:
-                    peer_message._save_pending(dict(current, sender_notice_at=time.time(),
-                                                    sender_notice_receipt="delay-enqueued"))
+                existing = default_store.get(notice_id)
+                if not existing:
+                    if due_only and current is None and row.get("state"):
+                        return None  # The previously read row no longer confirms the delay.
+                    row = current or row
+                    if row.get("sender_notice_at") or (due_only and not _sender_delay_notice_due(row)):
+                        return None
+                    created = float(row.get("created") or time.time())
+                    sent_at = datetime.datetime.fromtimestamp(
+                        created, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                    body = (f"[notice] Your peer message ref {original_ref} is still pending "
+                            f"delivery; it was sent at {sent_at}.")
+                    import peer_request
+                    held = peer_request.hold_words(row)
+                    if held:
+                        body += f" {held}."
+                    duty = default_store.create(
+                        notice_id, "message", identity,
+                        {"delay_notice_for": original_ref, "target": sender.get("name") or sender.get("session_id"),
+                         "body_digest": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                         "body": body, "from": recipient, "to": sender})
+                    # Remember the courier's claim even after its terminal duty is pruned.
+                    if current and current["ref"] == original_ref:
+                        peer_message._save_pending(dict(current, sender_notice_at=time.time(),
+                                                        sender_notice_receipt="delay-enqueued"))
         if existing:
             shared = (store if store is not None
                       and store.state_root == default_store.state_root else None)

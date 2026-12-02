@@ -2572,11 +2572,11 @@
   },
   "peer.delivery.hold_screen_unknown": {
    "en": "the receiving window's input could not be checked · check that window and start a new turn when ready",
-   "ko": "받는 창의 입력칸을 확인하지 못함 · 그 창을 확인하고 준비되면 새 글 보내기"
+   "ko": "받는 창의 입력칸을 확인하지 못함 · 그 창에서 새 차례를 시작하면 받음"
   },
   "peer.delivery.hold_start_refused": {
    "en": "Codex declined to start a new turn · start a new turn in the receiving window when ready",
-   "ko": "Codex가 새 차례를 열지 않음 · 받는 창에서 준비되면 새 글 보내기"
+   "ko": "Codex가 새 차례를 열지 않음 · 받는 창에서 준비되면 새 차례 시작"
   },
   "peer.delivery.hold_unobserved": {
    "en": "its rest is not confirmed",
