@@ -112,9 +112,10 @@ Invocation: `analyze <data path> <objective>` or an equivalent natural-language 
 
 ### Procedure — default order
 
-1. Use pandas and NumPy where appropriate.
-2. Write the script, then generate the requested CSV, Markdown, LaTeX, or JSON.
-3. Sanity-check the result and report it concisely.
+1. Confirm the inputs and objective as the must layer says.
+2. Use pandas and NumPy where appropriate.
+3. Write the script, then generate the requested CSV, Markdown, LaTeX, or JSON.
+4. Sanity-check the result and report it concisely.
 
 ### Paper Table Defaults for Speech and TF-DNN Work
 

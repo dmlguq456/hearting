@@ -85,6 +85,9 @@ The tiers' default steps are in the reference layer; these hold in any order:
 
 - HTML tiers (ar5iv, arxiv-vanity): Fetch via WebFetch (5s timeout) or Playwright if
   WebFetch is blocked
+- Tier 3 (arXiv PDF):
+  - `wget https://arxiv.org/pdf/{arxiv_id} -O _internal/raw_pdfs/{paper_id}.pdf`
+  - Delete `{paper_id}.pdf` after extraction to save space.
 - **All fail** → record the paper as "figures: 0 extracted" in `figure_index.md`.
 
 #### Batch optimization
@@ -132,7 +135,7 @@ diagrams.
 
 ### Branch: extract_web_figures — default order (per paper)
 
-Within the must layer's timeout, waits, output names and all-fail record:
+Within what the must layer names:
 
 1. **Tier 1 — ar5iv** (preferred; automatic vector-to-raster):
    - URL: `https://ar5iv.labs.arxiv.org/html/{arxiv_id}`
@@ -143,10 +146,9 @@ Within the must layer's timeout, waits, output names and all-fail record:
 2. **Tier 2 — arxiv-vanity** after an ar5iv failure:
    `https://www.arxiv-vanity.com/papers/{arxiv_id}/` — same procedure.
 3. **Tier 3 — arXiv PDF plus `pdfimages`** after both HTML paths fail:
-   - `wget https://arxiv.org/pdf/{arxiv_id} -O _internal/raw_pdfs/{paper_id}.pdf`
+   - Download and clean up the PDF as the must layer says
    - `pdfimages -png _internal/raw_pdfs/{paper_id}.pdf {out_dir}/{paper_id}_fig`
    - Filter: dimension ≥ 200×200
-   - Delete `{paper_id}.pdf` after extraction to save space.
 
 ### Automatic Entry Point
 

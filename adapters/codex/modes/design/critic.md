@@ -124,8 +124,8 @@ the defaults below.
 
 ### Plan-review branch — what to look at
 
-Default criteria for the planned approach. The severity lines in the must layer name the
-fixed 🔴 cases; anything that must be fixed before execution is 🔴 per Output.
+Default criteria for the planned approach. The severity line in the must layer names the
+fixed 🔴 case; anything that must be fixed before execution is 🔴 per Output.
 
 - Are the planned layout and components sound on the six axes?
 - Does the plan avoid the `_design-rules.md` slop blocklist?

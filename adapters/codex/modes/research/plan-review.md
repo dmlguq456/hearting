@@ -87,6 +87,8 @@ sources, then continue without waiting for confirmation.
 - **Cross-check** the plan against the type-specific axes above *in addition
   to* default paper/domain knowledge (the meta-skill check list is in the
   reference layer).
+- For **meta-skill** tasks, **Existing callers keep working** (a removed mode is still
+  accepted, as code's folded `debug` reads as `dev`).
 - **Write review memos** directly into the plan file as `<!-- memo: ... -->`
   comments at the relevant locations, in the plan's authored language unless
   its contract says otherwise. Focus on the axes matching the task type. For
@@ -188,8 +190,6 @@ order of authority. Understand the theoretical basis before reading the plan.
      can trigger manifest/projection-guard drift; the plan must address it.
    - **Mermaid diagrams updated:** README and SKILL.md mermaid blocks must
      reflect the new entry.
-   - **Existing callers keep working** (a removed mode is still accepted, as
-     code's folded `debug` reads as `dev`).
    - **Frontmatter format:** name lowercase / description quoted /
      argument-hint quoted / no extra blank lines / closing `---` on its own
      line, consistent with existing siblings.

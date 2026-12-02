@@ -58,6 +58,7 @@ For each URL (the steps' default order is in the reference layer):
 
 General-purpose page fetch for SPA/JS-heavy sites.
 
+- Navigate and wait for JS rendering
 - Extract specified content (CSS selectors or full body text)
 - Return extracted content + screenshot path
 
@@ -148,7 +149,7 @@ await browser.close()
 
 ### Branch: fetch_page / check_access — default order
 
-1. Navigate (for fetch_page, wait for JS rendering)
+1. Navigate (for fetch_page, as the must layer says)
 2. Take screenshot
 3. Extract or classify, then return, as the must layer says
 
