@@ -63,22 +63,24 @@ hearting run capability-route compose --start --prompt-file <task>
 Head `<task>` with the `Intent:`, `Why:`, `Scope:`, `Not doing:` and `Done:`
 lines that apply (§0.4; `Done:` names its check) and leave the method to the
 worker unless the person set it.
-Choose purpose and sequence in every folder; Git status only changes placement.
-Small non-Git document corrections use direct in place; multi-step document
-work uses the frame, retaining known deadlines and writer responsibilities.
-Keep code and document results at their stated project path (default cwd),
-from the first draft. Resolve the artifact root with `utilities/artifact-root.sh`
+In any folder Git status changes only placement: small non-Git document
+corrections use direct in place; multi-step document work uses the frame,
+retaining known deadlines and writer responsibilities.
+Keep code and document results at their stated project path (default cwd)
+from the first draft; `utilities/artifact-root.sh` resolves the artifact root
 for plans, reviews, versions and target references.
 
 Use the receipt's `runtime` command prefixes. `hearting run <utility>` uses
 `AGENT_HOME`, else the installed release. Flags are hints; honor a shape the
 person or a frame already chose, using `--shape team --capability
-<kind> --graph <stage,…>` for person-named stages (§0.2.1). Refusals name missing inputs.
+<kind> --graph <stage,…>` for person-named stages (§0.2.1).
 Before unapproved material work, present the §0.4 intent card (진행 / 수정 /
 중단). Peer requests need only compose's `[경로]` line and scope, except for
 destructive or external-facing work. Delegate a read-only job with `--unit <unit>`
 (`general/explore`); a short check or lookup adds `--ephemeral` (no record,
-§0.2.1). Claude/Codex start native subagent calls this way when sure.
+§0.2.1). Claude/Codex start native subagent calls this way when sure. Fix an
+error here when it names the line; otherwise hand it over before reading:
+`--unit qa/root-cause` for the cause, `--shape solo --field code` to find and fix.
 
 ## Following the runtime
 

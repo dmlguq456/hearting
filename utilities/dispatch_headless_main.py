@@ -306,6 +306,7 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
             f"{wb.unit_bootstrap_prompt(args, task, os.environ)}"
             f"Assignment:\n{task.rstrip()}\n\n"
             f"{wb.node_scope_prompt(scope)}\n"
+            f"{wb.unit_output_folder_prompt(h.ROOT, args.unit, scope)}"
             f"{unit_leg_ending(h, args.worker_type)}")
 
 

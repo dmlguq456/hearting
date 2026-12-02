@@ -79,6 +79,7 @@ shared-utility-deferred	harness_behavior_cases_tidy_compact.py
 shared-utility-deferred	harness_behavior_cases_solo_review.py
 shared-utility-deferred	harness_behavior_cases_unit_route.py
 shared-utility-deferred	harness_behavior_cases_unit_nested.py
+shared-utility-deferred	harness_behavior_cases_unit_writes.py
 shared-utility-deferred	harness_behavior_cases_unit_continue.py
 shared-utility-deferred	harness_behavior_cases_owner_continue.py
 shared-utility-deferred	harness_behavior_cases_owner_fail.py

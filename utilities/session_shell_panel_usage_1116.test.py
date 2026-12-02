@@ -51,7 +51,7 @@ function model(o={}){
 // (11-28: each waiting question one row, `◑ 답 대기 · <its first line>`; its choices are the popup's alone.)
 const brief=()=>({count:1,answerable:true,label:'QUESTIONS',waits:[{word:'답 대기',answerable:true,open:'S4:m@r',line:[t('MESSAGES 몇 건까지 보일까요?','loc_repo')]}]});
 const elsewhere=()=>({count:1,answerable:false,label:'QUESTIONS',waits:[{word:'다른 창에서 답',answerable:false,line:[t('다른 창에서 답할 질문','loc_repo')]}]});
-const draw=(o={})=>view.render({width:o.width??50,height:o.height??46,side:o.side??true,model:model(o),state:o.state||'working',harness:o.harness||'claude',
+const draw=(o={})=>view.render({width:o.width??50,height:o.height??46,side:o.side??true,tab:o.tab,model:model(o),state:o.state||'working',harness:o.harness||'claude',
   frame:o.frame??1000,since:o.since??990,brief:o.question===false?undefined:(o.brief||brief),sent:()=>o.sent||[],cellWidth:cells,
   configuration:{side_width:o.width??50,rule_motion:o.motion||'rule',theme:o.theme||'terminal',...(o.configuration||{})},background:o.background||''});
 const lines=v=>v.rows.map(str);
@@ -134,12 +134,15 @@ assert.equal(rowOf(24,'claude'),'claude 7d 66%');
         self.node(r"""
 const names=['claude','codex','opencode'];
 const present=(v)=>({head:at(v,'USAGE')>=0,lines:names.map(n=>inside(v).some(l=>l.startsWith(n+' ')||l.trimEnd()===n)),mem:at(v,'MEM')>=0});
-for(const harness of names)for(let width=30;width<=60;width+=10)for(let height=6;height<=60;height++){
-  const v=draw({harness,width,height}),p=present(v),L=lines(v);
+// 12-01 (the tabs): MEM is the records tab's; the frame (USAGE among it) gives way as though the middle took 8 rows, so USAGE's rows go from 20 rows down (one later than before: the tab row and its spacer
+// are frame rows) and MEM, a part of the middle, no longer goes before them.
+for(const tab of ['work','records'])for(const harness of names)for(let width=30;width<=60;width+=10)for(let height=6;height<=60;height++){
+  const v=draw({harness,width,height,tab}),p=present(v),L=lines(v);
   assert.equal(L.length,height);for(const l of L)assert.equal(cells(l),width,`${harness} ${width}x${height}: ${l}`);
   const own=names.indexOf(harness);
-  // MEM keeps its place only while all of USAGE stands: it goes first.
-  if(p.mem)assert(p.head&&p.lines.every(Boolean),`${harness} ${width}x${height} MEM kept, USAGE not whole`);
+  // MEM stands in the records tab only (and not in the work tab), and while all of USAGE stands, MEM stands too.
+  if(tab==='work')assert(!p.mem,`${harness} ${width}x${height} MEM in the work tab`);
+  if(tab==='records'&&p.head&&p.lines.every(Boolean))assert(p.mem,`${harness} ${width}x${height} USAGE whole, MEM gone`);
   // The other harnesses' rows go before the name row: while one of them stands, so does the name.
   if(p.lines.some((x,i)=>x&&i!==own))assert(p.head,`${harness} ${width}x${height} another harness's row without the name row`);
   // The other rows go the last first (the one nearest the buttons).
@@ -147,12 +150,12 @@ for(const harness of names)for(let width=30;width<=60;width+=10)for(let height=6
   if(!p.lines[others[0]])assert(!p.lines[others[1]],`${harness} ${width}x${height} order`);
   // This window's own row stays as long as any does.
   if(p.lines.some(Boolean))assert(p.lines[own],`${harness} ${width}x${height} own row gone before the others`);
-  // From 20 rows up nothing of it gives way.
-  if(height>=20)assert(p.head&&p.lines.every(Boolean),`${harness} ${width}x${height}`);
+  // From 21 rows up nothing of it gives way.
+  if(height>=21)assert(p.head&&p.lines.every(Boolean),`${harness} ${width}x${height}`);
 }
 // A height short by one row shows what is left: the name row and this window's own row on the last row.
-let low=6;while(!inside(draw({harness:'opencode',width:40,height:low})).some(l=>/^opencode/.test(l)))low++;
-const L=inside(draw({harness:'opencode',width:40,height:low}));
+let low=6;while(!inside(draw({harness:'opencode',width:40,height:low,tab:'work'})).some(l=>/^opencode/.test(l)))low++;
+const L=inside(draw({harness:'opencode',width:40,height:low,tab:'work'}));
 assert(low<=14,String(low));assert(/^opencode/.test(L[L.length-2]),L.join('\n'));
 assert(!L.some(l=>/^(claude|codex) /.test(l)),L.join('\n'));
 """)

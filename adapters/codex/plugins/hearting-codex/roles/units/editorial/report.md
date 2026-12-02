@@ -5,6 +5,7 @@ role: deep editor
 worker_type: stage
 floor: low
 read_only: false
+writes: output
 stance: none
 io:
   verdict: [done, blocked]

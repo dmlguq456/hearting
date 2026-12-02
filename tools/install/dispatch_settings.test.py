@@ -87,6 +87,15 @@ class DispatchSettingsTest(unittest.TestCase):
         settings.set_allocation({"depth_affinity.owner": None, "depth_affinity.worker": None})
         self.assertNotIn("depth_affinity:", self.path.read_text())
 
+    def test_a_kind_key_in_depth_affinity_survives_an_owner_or_worker_edit(self):
+        # A kind name (`kind_harness_lean`) lives in the same block; the editor touches only its own lines.
+        self.write(USER.replace("    worker: codex\n", "    worker: codex\n    debug: claude\n    supervise: none\n"))
+        settings.set_allocation({"depth_affinity.owner": "claude"})
+        self.assertIn("    worker: codex\n    debug: claude\n    supervise: none\n    owner: claude\n",
+                      self.path.read_text())
+        settings.set_allocation({"depth_affinity.owner": None, "depth_affinity.worker": None})
+        self.assertIn("  depth_affinity:\n    debug: claude\n    supervise: none\n", self.path.read_text())
+
     def test_an_empty_flow_mapping_opens_as_a_block_for_a_nested_key(self):
         # A hand-cleared `depth_affinity: {}` reads as an empty mapping, so the
         # editor opens it as a block instead of refusing it as a scalar.

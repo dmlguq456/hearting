@@ -145,10 +145,13 @@ const toSection=async(name,ms=500)=>{await flush();const s=await screen(),b=box(
   const text=[],where=[];cellsOf(b.bottom).forEach((ch,x)=>{for(const _ of ch){where.push(x);text.push(_);}});
   const i=text.join('').indexOf(name);if(i<0)throw Error('no '+name+' on the bottom line: '+b.foot);await press(where[i],b.bottom,ms);};
 (async()=>{try{
+  // 12-01: the STATUS head stands in the records tab (right under QUESTIONS): press the tab's name on the tab row first.
+  await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/작업 │ 요청.*│ 기록/.test(l)),'the panel with its tab row');
+  {const t=await at('│ 기록');await press(t.x+2,t.y,300);}
   let s=await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/STATUS( \+\d+)? +›/.test(l))&&has('QUESTIONS')(s),'the panel with its status button');
   await sleep(600);s=await screen();frames.panel=s;
   const repo=await at('REPO'),button=await at('STATUS'),head=await at('QUESTIONS');
-  checks.button_row=repo&&button&&button.y>repo.y&&button.y<=repo.y+4;   // (the head stands under the REPO group's rows)
+  checks.button_row=head&&button&&button.y>head.y&&button.y<=head.y+6;   // (12-01: the head stands under the QUESTIONS box, in the records tab)
   // `›` stands in the column of the section heads' `›`: two cells inside the panel's right line. (11-16: the QUESTIONS
   // section is a thin box now, its `›` beside its name; the column is read from the panel's line on its top row.)
   const qrow=s[head.y],arrowAt=y=>{const c=cellsOf(y);for(let x=cols-1;x>=0;x--)if(c[x]==='›')return x;return -1;};
@@ -159,8 +162,11 @@ const toSection=async(name,ms=500)=>{await flush();const s=await screen(),b=box(
   const before=reads();checks.first_reads=before;
   for(let i=0;i<100;i++){child.write('a');await sleep(15);}
   await sleep(400);
+  // 12-01: the route's title stands in the work tab; the status head, in the records tab.
+  {const t=await at('작업 │');await press(t.x+1,t.y,200);}
   for(const title of ['표 하나','표 둘']){const cache=JSON.parse(fs.readFileSync(cfg.cache,'utf8'));cache.observed_at=Date.now()/1000;
     cache.route_panels[cfg.key][0].title=title;write(cfg.cache,JSON.stringify(cache));await until(has(title),'the route renamed '+title);}
+  {const t=await at('│ 기록');await press(t.x+2,t.y,300);}
   await sleep(400);checks.reads_after_paints=reads()-before;
   // A press on the STATUS head: the status popup.
   const r0=reads();
@@ -345,7 +351,7 @@ class SessionShellStatusPopupTest(unittest.TestCase):
     def check(self, harness):
         result = self.run_shell(harness); frames, checks = result['frames'], result['checks']
         panel = '\n'.join(frames['panel'])
-        # The head: under the REPO group's rows, `›` in the section heads' column, the word in the title role (as every section head's).
+        # The head: under the QUESTIONS box (records tab), `›` in the section heads' column, the word in the title role (as every section head's).
         self.assertTrue(checks['button_row'], panel)
         arrow, heads = checks['arrow_column']
         self.assertEqual(arrow, heads, panel)

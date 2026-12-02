@@ -329,6 +329,8 @@ const write=(file,value)=>{fs.writeFileSync(file+'.new',value,{mode:0o600});fs.r
 const rename=async title=>{const cache=JSON.parse(fs.readFileSync(cfg.cache,'utf8'));cache.observed_at=Date.now()/1000;
   cache.route_panels[cfg.key][0].title=title;write(cfg.cache,JSON.stringify(cache));};
 // 11-21: the press that opens the popup stands on the STATUS head under the REPO group.
+// 12-01: STATUS, BACKLOG and MEM live in the records tab, MESSAGES in the requests tab: a press on the tab's name, on the tab row under NOW.
+const tab=async name=>{await until(has(/작업 │ 요청.*│ 기록/),'the tab row');const spot=name==='작업'?await at(/작업 │/):await at(new RegExp('│ '+name));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
 const opened=async()=>{const spot=await at('STATUS');await press(spot.x+2,spot.y,0);};
 // (closed: the popup's top line is gone; a box whose bottom line went first is not closed yet)
 const close=async()=>{await key('\x1b',300);await until(s=>!s.some(l=>l.includes('╭─')&&l.includes('✕ ─╮')),'closed');};
@@ -339,7 +341,7 @@ const checks={};
     // The button's read is slow (a scan of a slow disk); Fleet's collection is slower still.
     control('read-delay',1.5);control('vm-delay',4);
     // The button stands once a read has ended; wait for that (no read under way), not a fixed time.
-    await until(hasButton,'the button');await until(()=>count('read-start')>=1&&count('read-end')>=count('read-start'),'the first read ended');
+    await tab('기록');await until(hasButton,'the button');await until(()=>count('read-start')>=1&&count('read-end')>=count('read-start'),'the first read ended');
     const r0=count('read-start'),v0=count('vm');
     // 100 paints: no read. The count is taken once the typed letters stand on the panel (the paints reached it).
     for(let i=0;i<100;i++){child.write('a');await sleep(10);}
@@ -393,13 +395,16 @@ const checks={};
   if(cfg.scenario==='crash'){
     // The button's first read dies (a worker that exits): no button, then the next projection event asks again.
     control('read-delay',1.2);control('read-crash');
-    await until(has('READY_'+cfg.harness),'the panel');
+    await until(has('READY_'+cfg.harness),'the panel');await tab('기록');
     // The first read's own end in the log (its worker exits right after it), not a fixed wait.
     await until(()=>count('read-end')>=1,'the first read ended');
     checks.button_after_crash=hasButton(await screen());checks.reads_failed=count('read-end');
     // Events while a read is under way: it asks again once it ends, never beside it.
     const started=count('read-start'),ended=count('read-end');
+    // 12-01: the route's title stands in the work tab; the head of the status, in the records tab.
+    await tab('작업');
     for(const title of ['표 하나','표 둘','표 셋']){await rename(title);await until(has(title),'the route renamed '+title);await sleep(250);}
+    await tab('기록');
     // One of those events asked again, and that read ends in the log: wait for it, not a fixed wait.
     await until(()=>count('read-start')>started||count('read-end')>ended,'the events asked again');
     await until(()=>count('read-end')>=count('read-start'),'the read after the events ended');
@@ -418,7 +423,7 @@ const checks={};
     // Fleet's lines are slow and the window narrows while they are out: rows laid out at the old width are
     // not kept as the new width's; the popup opened again stands with its document, then the new width's lines.
     control('read-delay',0);control('vm-delay',3);
-    await until(hasButton,'the button');await sleep(300);
+    await tab('기록');await until(hasButton,'the button');await sleep(300);
     await opened();await until(popupHas('NEWEST_DOC_LINE'),'the document');
     const v0=count('vm');
     cols=110;term.resize(cols,rows);child.resize(cols,rows);await sleep(300);
@@ -439,7 +444,7 @@ const checks={};
     // 11-21: the BACKLOG part under the REPO group (its head and its first three items, `+N` for the rest); a press on an item opens the BACKLOG popup
     // standing on it; the group of this window's campaign is open on top and the others are folded; an item with detail opens under its row.
     // 11-26 (panel B): the items are the ones the person ranked (`priority:`), three at most; the head `BACKLOG +N · Discuss n ›`.
-    await until(s=>s.some(l=>/BACKLOG \+\d+ +›/.test(l)),'the BACKLOG head');
+    await tab('기록');await until(s=>s.some(l=>/BACKLOG \+\d+ +›/.test(l)),'the BACKLOG head');
     const panel=await screen();
     checks.head=panel.find(l=>/BACKLOG \+/.test(l));checks.items=panel.filter(l=>/BL_ITEM|BL_OTHER_ITEM/.test(l)).length;
     checks.ranked=panel.filter(l=>l.includes('BL_TOPIC')).length;   // (a title is cut at the panel's width)
@@ -492,25 +497,23 @@ const checks={};
     // its time at the right end) opens the MESSAGES popup; the STATUS head is one row and opens the status popup (`opened`, the other scenarios).
     {const spot=await at(/BACKLOG \+\d+/);await press(spot.x+2,spot.y,0);r=await until(popupHas('BL_ITEM_ONE'),'the board from the BACKLOG head');
      checks.backlog_head=box(r.s).rows[0].includes('BACKLOG');await close();}
+    // 12-01: MESSAGES stands in the requests tab, beneath the requests box.
+    await tab('요청');
+    await until(has('BL_MSG_ONE'),'the message in the requests tab');
     {const s=await screen();checks.message_row=s.find(l=>l.includes('BL_MSG_ONE'))||'';}
     {const spot=await at(/MESSAGES( \+\d+)? +›/);await press(spot.x+2,spot.y,0);r=await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('MESSAGES');},'the MESSAGES popup from its head');
      checks.messages_head=popupHas('BL_MSG_ONE')(r.s);await close();}
-    // Short of rows the two heads fold into the REPO row's buttons: the last `›` opens the board, the row's first cells the status popup.
-    rows=16;term.resize(cols,rows);child.resize(cols,rows);
-    const folded=/REPO .*›  (BACKLOG[^│]*)?› │/;   // (`STATUS +5 ›  BACKLOG +3 ›`, `STATUS ›  BACKLOG ›` or `›  ›`, as the row's own value leaves room)
-    r=await until(s=>s.some(l=>folded.test(l)),'the buttons on the REPO row');
-    {const y=r.s.findIndex(l=>folded.test(l)),line=r.s[y];checks.folded_row=line.slice(line.lastIndexOf('│',line.indexOf('REPO'))).trim();
-     // (by cells, the folder's name and its Git words being the machine's: the last `›` of the row is BACKLOG's button, its label `REPO` lies in STATUS's press)
-     await whole();const c=cellsOf(y),button={x:c.lastIndexOf('›'),y},name=await at(/REPO +/);
-     await press(button.x,button.y,0);let o=await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('BACKLOG')&&popupHas('6 items')(s);},'the board from the folded button');
-     checks.folded_backlog=true;await close();   // (16 rows: the board's head lines; its items are below its short window)
-     await press(name.x+1,name.y,0);o=await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('STATUS');},'the status popup from the REPO row');
-     checks.folded_status=true;await close();}
+    await tab('기록');await until(s=>s.some(l=>/BACKLOG \+\d+ +›/.test(l)),'the records tab again');
+    // 12-01: the REPO row no longer carries the STATUS and BACKLOG buttons, in a short window too; the heads stay in the records tab.
+    rows=16;term.resize(cols,rows);child.resize(cols,rows);await sleep(300);
+    {const s=await screen();checks.repo_row=s.find(l=>/│ +REPO /.test(l))||'';checks.repo_row_buttons=/REPO .*›/.test(checks.repo_row);}
+    checks.folded_backlog=true;
+    {const spot=await at(/STATUS( \+?\d+)? +›/);if(spot){await press(spot.x+2,spot.y,0);await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('STATUS');},'the status popup from the STATUS head');checks.folded_status=true;await close();}}
     rows=40;term.resize(cols,rows);child.resize(cols,rows);await sleep(300);
   }
   if(cfg.scenario==='mem'){
     // 11-20: the MEM section's records are one row each; a press on a record opens the MEM popup (the MESSAGES popup's frame and keys) on it.
-    await until(has(/│ MEM +› │/),'the MEM section');
+    await tab('기록');await until(has(/│ MEM +› │/),'the MEM section');
     const panel=await screen();
     checks.rows=panel.filter(l=>l.includes('MEMREC')).length;
     checks.row_cut=panel.some(l=>l.includes('MEMREC_ONE')&&l.includes('…'))&&!panel.some(l=>l.includes('MEMREC_ONE_END'));
@@ -696,11 +699,12 @@ class PtyTest(unittest.TestCase):
         # 11-26 (scheme A): the board's keys, in the real host over a pty
         for name in ('discuss', 'esc_filter', 'area', 'date', 'kind', 'typing', 'find', 'find_korean', 'find_area', 'end', 'home'):
             self.assertTrue(checks[name], (name, checks))
-        # 11-26 (panel B): the BACKLOG head, the MESSAGES head (its message one row, the time at the right end) and the REPO row's folded buttons.
+        # 11-26 (panel B): the BACKLOG head, the MESSAGES head (its message one row, the time at the right end, in the requests tab).
+        # 12-01: the REPO row carries no STATUS/BACKLOG buttons any more; the STATUS head of the records tab opens the status popup.
         for name in ('backlog_head', 'messages_head', 'folded_backlog', 'folded_status'):
             self.assertTrue(checks[name], (name, checks))
         self.assertRegex(checks['message_row'], r'│  → peer BL_MSG_ONE .* \d\d[:-]\d\d │', checks)
-        self.assertRegex(checks['folded_row'], r'^│  REPO .*›  (BACKLOG[^│]*)?› │$', checks)
+        self.assertFalse(checks['repo_row_buttons'], checks)
 
     def test_a_late_fleet_part_of_another_width_is_not_kept(self):
         checks = self.run_case('width')

@@ -37,6 +37,7 @@ worker_type: stage
 floor: high
 field: research
 read_only: false
+writes: output
 stance: none
 io:
   verdict: [complete, partial, error]

@@ -269,6 +269,9 @@ let panelModel={},panelHits=[],settings,dragging=false;
 let routeScroll=0,routeArea=null;
 // 11-27: the RESOURCES section opened by a press on its head (folded by another); this window's own while it is up, folded in a new one.
 let resourcesOpen=false;
+// 12-01: the panel's tab beside the native area (`work`, `requests`, `records`): this window's own while it is up, never saved, `work` in a new
+// one. Only a press changes it (a tab's name, or the work tab's `+N`).
+let panelTab='work';
 // Spec rule 49 (d), (f): the person's last fold choice while this window is up (`{folded:true}`
 // folded or `{folded:false}` opened by hand, at every width); without one `expanded` follows the width.
 let foldChoice=null;
@@ -530,7 +533,7 @@ function panelViewNow(){
   const model=stale?{...panelModel,stale}:panelModel;
   return panelView.render({width:panelColumns(),height:maxHeight(),side:geometry().side,
     model,native:displayValues,state:shown,sid,harness,frame:spinFrame(),since:motionSince(shown),sections:panelSections,configuration:displayConfiguration,
-    settings,routeScroll,focused:block.focused,cwd:process.cwd(),cellWidth,background:terminalBackground,folded:!expanded,resourcesOpen,
+    settings,routeScroll,focused:block.focused,cwd:process.cwd(),cellWidth,background:terminalBackground,folded:!expanded,resourcesOpen,tab:panelTab,
     brief:()=>block.summary(),sent:()=>block.sent()});
 }
 // One beat for everything that runs (Fleet's 100 ms spinner frame and its
@@ -2016,6 +2019,8 @@ function panelAction(action){
   if(action==='question'||action.startsWith('question:')){openPopup('QUESTIONS',action.slice(9));return;}
   // 11-27: a press on the RESOURCES head opens its rows, or folds them again.
   if(action==='resources'&&!settings){resourcesOpen=!resourcesOpen;queueDisplay();return;}
+  // 12-01: a press on a tab's name shows that tab; the box it shows starts at its top.
+  if(action.startsWith('tab:')&&!settings){const next=action.slice(4);if(next!==panelTab&&panelView.tabs.includes(next)){panelTab=next;routeScroll=0;}queueDisplay();return;}
   if(action.startsWith('popup:')&&!settings){
     const [,name,...rest]=action.split(':');
     if(SECTIONS.includes(name)){openPopup(name,rest.join(':'),name==='ROUTE');return;}

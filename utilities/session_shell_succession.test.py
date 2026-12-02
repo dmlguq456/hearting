@@ -476,15 +476,29 @@ class SessionShellSuccessionTest(unittest.TestCase):
         self.assertIn(b'after\r', (window.root/'native-read').read_bytes())
 
     @staticmethod
+    def resources_in(window, timeout=20):
+        """12-01: the panel's RESOURCES rows come from a read of the machine that can land after the settle; the middle is the
+        frame's own fixed height, so a screen taken before them and one taken after differ by those rows, not by the notice.
+        Wait until they stand (a deadline; a window that never shows them goes on)."""
+        end = time.monotonic()+timeout
+        while not any('RESOURCES' in line for line in window.screen()['lines']) and time.monotonic() < end:
+            window.pump(.2)
+
+    @staticmethod
     def notice_rows(before, after, pattern):
         """True when the screen is the one it was, except for the panel's one notice line.
 
         The panel (spec rule 34 (c)) draws its thin rule above the session's content block (a tidy
         notice, which this line takes the slot of, is content), so the rule above the notice
         turns up beside it: that rule is the panel's section divider, not a second line of notice.
-        Any other row changing, or a rule that is not directly above the notice, is a failure.
+        Any other row changing, or a rule that is not directly above the notice, is a failure (the tab row pushed one down is
+        the one other change, see below).
         """
         differing = [index for index, (a, b) in enumerate(zip(after, before)) if a != b]
+        # 12-01: the tab row (`작업 │ 요청 │ 기록`) stands right under NOW, so the notice line, which is content of the block above it,
+        # pushes that row one down (the spacer under it gives the row up): the two rows that differ are the notice and the tab row moved.
+        if len(differing) == 2 and differing[1] == differing[0]+1 and after[differing[1]] == before[differing[0]] and '작업' in before[differing[0]]:
+            return bool(re.search(pattern, after[differing[0]]))
         if not differing or not re.search(pattern, after[differing[-1]]):
             return False
         if len(differing) == 1:
@@ -920,6 +934,7 @@ class SessionShellSuccessionTest(unittest.TestCase):
                 first = window.wait_binding(); self.settle(window)
                 native = process_row(window.native_pid())
                 window.fault(fault)
+                self.resources_in(window)
                 window.pump(1.0)
                 before = window.screen()
                 window.point('rel-b')
@@ -1070,6 +1085,7 @@ class SessionShellSuccessionTest(unittest.TestCase):
         return window, first
 
     def assert_switched_without_scrollback(self, window, first, reason):
+        self.resources_in(window)
         before = window.screen()
         window.point('rel-b')
         self.switched(window, first['host_pid'])

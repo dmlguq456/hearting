@@ -64,8 +64,9 @@ MAXIMUM_CLOCK_SKEW_SECONDS = 60
 # Depth-1 workers that may wake the interactive parent through this hook.
 DEPTH1_WORKER_TYPES = frozenset({"owner", "frame", "review"})
 # A `support` worker wakes it only as the one leg of a unit route (a lookup, `general/explore`): its row names
-# the route and node. A route-free support row (a tidy worker) never does.
-ROUTE_BOUND_DEPTH1_WORKER_TYPES = frozenset({"support"})
+# the route and node. A route-free support row (a tidy worker) never does. A `stage` unit (`analysis/analyze`)
+# is at depth 1 only as that same leg.
+ROUTE_BOUND_DEPTH1_WORKER_TYPES = frozenset({"support", "stage"})
 REGISTRY_DEPTH1_START = {
     "dispatch_depth": "1",
     "parent_completion_delivery": "claude-parent-runtime",

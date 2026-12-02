@@ -669,7 +669,7 @@ def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None
 
 def ordered_fallback_hops(
     route: dict, node: dict, jobs: Path, *, parent_identity: dict | None = None, recheck: bool = False,
-    handed_over: int = 0, prefer_unsandboxed: str | None = None,
+    handed_over: int = 0, prefer_unsandboxed: str | None = None, closure_harness: str | None = None,
 ) -> tuple[list[dict], dict | None]:
     """Rank the checked direct-headless band from the sealed allocation policy.
 
@@ -678,6 +678,7 @@ def ordered_fallback_hops(
     (``handed_over_count``). When it is positive and neither a pin nor an unsandboxed
     sealed affinity decides the head, the best-ranked harness without an OS sandbox
     takes the affinity slot under the same rules a sealed affinity follows.
+    `closure_harness` (a closure check's blocking reviewer) takes that slot first within the head's band.
 
     Both paths end in ``apply_worker_pin``: a pinned step is never moved to
     another tool.
@@ -808,6 +809,14 @@ def ordered_fallback_hops(
     peer_node = node.get("kind") == "review-worker" or node.get("parent_cross_preference") is True
     quality_peer = quality_peer_families(_policy_by_profile(route, node)) if peer_node else None
     peers_bind = quality_peer is not None and bool(owner_family)
+    # A closure check goes back to the harness whose review blocked (CONVENTIONS §1.1) only inside what
+    # the pin, limits, usage gate, band and quality peers leave: ranked, in the head's band, not gated
+    # where the head is not, and a quality peer where one binds. Otherwise the order stays as it is.
+    gated = lambda name: scores is not None and CAPACITY.is_gated(
+        scores, name, usage_gate_used_percent=allocation.get("usage_gate_used_percent", 90))
+    if (closure_harness in ranked and (quality_band is None or closure_harness in ranks[quality_band])
+            and gated(closure_harness) <= gated(ranked[0]) and (not peers_bind or closure_harness in quality_peer)):
+        affinity = closure_harness
     # A sealed `--pin worker=<harness>` leads the order (CONVENTIONS §2.1) while that harness is ranked,
     # i.e. outside a usage limit and the node's policy. The soft usage gate does not move it; a limited
     # pin is in `limited` and goes to the tail below, as before.
@@ -2638,6 +2647,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             handed_over=handed_over_count(route, node, args.route),
             **({"prefer_unsandboxed": "repeat-environment-failure"}
                if escalation and escalation["kind"] == "place" else {}),
+            **({"closure_harness": node_round_admission.closure_harness}
+               if getattr(node_round_admission, "closure_harness", None) else {}),
         )
         if escalation and escalation["kind"] == "owner-inline":
             fallback_hops = owner_inline_hops(fallback_hops)

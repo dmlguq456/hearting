@@ -49,8 +49,9 @@ const draw=(routes,reqs,width,height,o)=>plain(render(routes,reqs,width,height,o
 // The box's rows, the frame and the box's own sides taken off.
 const box=rows=>{const a=rows.findIndex(s=>/╭─ (\d+ )?ROUTE|╭─ route \d+/.test(s)),z=rows.findIndex((s,i)=>i>a&&/^│ ╰/.test(s));
   return a<0?[]:rows.slice(a+1,z).map(s=>s.replace(/^│ │ ?/,'').replace(/ ?│ │$/,'').replace(/\s+$/,''));};
-const rules=rows=>rows.filter(s=>/^─ (direct|dispatch|request) ─+$/.test(s));
-const zr=(n,w=36)=>'─ '+n+' '+'─'.repeat(w-3-n.length);
+// 12-01 (the tabs): beside the native area the request zone keeps one request and its rule ends in `+N` for the others (`more`); the rule names it as `request`.
+const rules=rows=>rows.filter(s=>/^─ (direct|dispatch|request) ─+(?: \+\d+ ─)?$/.test(s));
+const zr=(n,w=36,more=0)=>'─ '+n+' '+'─'.repeat(w-3-n.length-(more?String(more).length+4:0))+(more?' +'+more+' ─':'');
 const partOf=(v,re)=>v.rows.flat().find(p=>re.test(p.text));
 const peerPart=(v,re)=>v.rows.find(r=>/^PEERS/.test(text(r)))?.find(p=>re.test(p.text));
 '''
@@ -65,7 +66,7 @@ class ZonesTest(unittest.TestCase):
     def test_a_box_with_all_three_zones_names_each_in_order(self):
         self.node(r"""
 const rows=box(draw([direct,dispatch],requests,44,60));
-assert.deepEqual(rules(rows),[zr('direct'),zr('dispatch'),zr('request')]);
+assert.deepEqual(rules(rows),[zr('direct'),zr('dispatch'),zr('request',36,1)]);
 assert.deepEqual(rows,[
  zr('direct'),
  '● code                            2m',
@@ -79,16 +80,14 @@ assert.deepEqual(rows,[
  '  │ ⠋ worker claude Sonnet 5.5 22% │',
  '  │   route 기록에 갈래 칸을…  12m │',
  '  └────────────────────────────────┘',
- zr('request'),
- // (11-30: the request this session has to answer stands first.)
+ zr('request',36,1),
+ // (11-30: the request this session has to answer stands first; 12-01: the zone keeps that one, `+1` is the other.)
  '← [6c]',
  '  받은 요청의 제목 · partial',
- '→ [c2]',
- '  보낸 요청의 제목 · open',
 ]);
 // The session rows are the same under `worker_box: none` apart from the box: the stage row and the `↳` indent come back.
 const none=box(draw([direct,dispatch],requests,44,60,{configuration:{worker_box:'none'}}));
-assert.deepEqual(none.slice(none.indexOf(zr('dispatch'))+1,none.indexOf(zr('request'))),[
+assert.deepEqual(none.slice(none.indexOf(zr('dispatch'))+1,none.findIndex(s=>/^─ request /.test(s))),[
  '● code(standard)              1h 52m',
  '  갈래를 route에 기록',
  '  ● owner  claude Opus 5.5 xhigh 41%',
@@ -187,7 +186,7 @@ const mark=v.rows.find(r=>/● code\s+2m\s+│ │$/.test(text(r)));
 assert(mark,'no direct first line');
 const dot=mark.find(p=>p.text==='●');
 assert.equal(dot.foreground,208);
-const arrow=v.rows.flat().find(p=>p.text==='→');
+const arrow=v.rows.flat().find(p=>p.text==='←');   // (12-01: the zone keeps the one request, the received one)
 assert.equal(arrow.foreground,43);
 // (11-27: the rule's line wears its zone's color dimmed: `test_a_zone_rule_draws_its_line_in_its_zone_color_dimmed` below.)
 // Without color no hue is carried (the names stay words).
@@ -211,7 +210,9 @@ for(const o of [{configuration:{theme:'mono'},styles:{dim:{dim:true},loc_repo:{}
             self.assertEqual(style_components("zoned_" + zone, no_color=True)["foreground"], None)
         self.node(r"""
 const zones={direct:208,dispatch:99,request:43},deep={direct:130,dispatch:55,request:29};
-const ruleOf=(v,zone)=>v.rows.find(r=>new RegExp('│ ─ '+zone+' ─+ │').test(text(r)));
+// (12-01: beside the native area the request rule ends in `+1 ─`: the line is three runs there, the `─` after the count the third.)
+const ruleOf=(v,zone)=>v.rows.find(r=>new RegExp('│ ─ '+zone+' ─+(?: \\+\\d+ ─)? │').test(text(r)));
+const runs=(side,zone)=>side&&zone==='request'?3:2;
 const lineOf=row=>row.filter(p=>/^─+$/.test(p.text));
 // The blank before the name: the old `─ ` part's paint on each face (the terminal's dim, the face's messages gray).
 const blankOf=row=>row[row.findIndex(p=>p.role==='zone')-1];
@@ -223,7 +224,7 @@ for(const side of [true,false])for(const width of [36,44,60])for(const [label,o,
  for(const zone of Object.keys(zones)){
   const row=ruleOf(v,zone);assert(row,at+' '+zone+'\n'+plain(v).join('\n'));
   const line=lineOf(row);
-  assert.equal(line.length,2,at);assert.equal(line[0].text,'─',at);  // the `─` before the name and the run after it
+  assert.equal(line.length,runs(side,zone),at);assert.equal(line[0].text,'─',at);  // the `─` before the name and the run after it
   for(const p of line){assert.equal(p.foreground,hue[zone],at+' '+zone);assert.equal(p.dim,true,at+' '+zone);
    if(ground!==undefined)assert.equal(p.background,ground,at);}
   const b=blankOf(row);assert.equal(b.text,' ',at);assert.equal(b.role,'messages',at+' '+zone);
@@ -239,7 +240,7 @@ const eight={...STYLES,zone_direct:{},zone_dispatch:{foreground:7},zone_request:
 for(const [label,o] of [['mono',{configuration:{theme:'mono'}}],['mono dark',{configuration:{theme:'mono'},background:'dark'}],
  ['NO_COLOR',{model:{no_color:true}}],['8 colors',{model:{colors:8},styles:eight}]]){
  const v=render([direct,dispatch],requests,44,60,o);
- for(const zone of Object.keys(zones)){const line=lineOf(ruleOf(v,zone));assert.equal(line.length,2,label);
+ for(const zone of Object.keys(zones)){const line=lineOf(ruleOf(v,zone));assert.equal(line.length,runs(true,zone),label);
   for(const p of [...line,blankOf(ruleOf(v,zone))]){assert.equal(p.role,'messages',label);assert(p.foreground===undefined||p.foreground===null,label+' '+zone+' '+p.foreground);}}
 }
 """)
