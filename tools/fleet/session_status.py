@@ -1077,7 +1077,7 @@ def panel_lists(cwd, view, have=None, now=None):
             out["status"] = {"sign": sign, "items": items, "total": total}
         own = own_folder(view)
         sign = _sign(backlog_path(root))
-        # (the sign names this window's folder too, as the read is asked for it; since 11-26 the order is the person's, the same for every folder)
+        # (the sign names this window's folder too, as the read is asked for it; since 12-03 the order is priority, then the newest, the same for every folder)
         sign = sign and f"{sign}|{own}"
         if sign is not None and have.get("backlog") == sign:
             out["backlog"] = {"same": True}

@@ -217,7 +217,6 @@ const items=st=>screen(st).filter(l=>/^(▶ |  )  (FIX|TASK|NOTE|TBD) /.test(l))
 """
 
 
-@unittest.skipUnless(NODE, "needs node")
 class RecentRankTest(unittest.TestCase):
     """12-03 (the person: "애초에 백로그에 최근것 + 중요도가 모두 고려되어야할것 같은데"): the panel's order of a job is its `priority:` (the
     smaller first, an unranked job after every ranked one), then its `date:` (the newest first, none last), then the document's order."""
@@ -257,7 +256,8 @@ class RecentRankTest(unittest.TestCase):
     def test_scene_5_a_topic_stands_by_its_first_job_and_unranked_topics_follow_newest_first(self):
         from fleet import session_status
         doc = ("## A\n### Old ranked\n- a1\n  priority: 1\n  date: 2026-10-01\n### Unranked new\n- a2\n  date: 2026-11-30\n"
-               "## B\n### Same rank newer\n- b1\n  priority: 1\n  date: 2026-11-20\n### Same rank older\n- b2\n  priority: 2\n  date: 2026-11-29\n"
+               "## B\n### Same rank newer\n- b1\n  priority: 1\n  date: 2026-11-20\n- b1b\n  priority: 3\n  date: 2026-11-30\n"     # (its last job: not its place)
+               "### Same rank older\n- b2\n  priority: 2\n  date: 2026-11-29\n"
                "- b3\n  priority: 1\n  date: 2026-11-10\n### Unranked old\n- b4\n  date: 2026-11-02\n### Unranked undated\n- b5\n")
         rows = session_status.panel_ranked_topics(parse(doc))
         self.assertEqual([row["text"] for row in rows], ["Same rank newer", "Same rank older", "Old ranked", "Unranked new", "Unranked old"])
@@ -283,6 +283,7 @@ class RecentRankTest(unittest.TestCase):
         self.assertTrue({i["key"] for i in items} <= {row[0] for row in boards[0]["items"]})
 
 
+@unittest.skipUnless(NODE, "needs node")
 class BoardTest(unittest.TestCase):
     def setUp(self):
         from fleet import session_status
