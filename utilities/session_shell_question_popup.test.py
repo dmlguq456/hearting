@@ -75,7 +75,8 @@ const cases=[
  ['erase',['가','\x7f'],[],null,false],
  ['tab',['3','\t','\t','\t','reopen'],[3],['v3'],false],
  ['default-number',['2','가나'],[2],['v2','가나'],false],
- ['default-down-to-row',['click-write'],[2],['v2'],true],
+ // 12-02: entering the answer row takes the default mark off; Enter with nothing written sends nothing.
+ ['default-down-to-row',['click-write'],[],null,false],
  ['last-default-down',['\x1b[B','가'],[3],['v3','가'],true],
  ['click-choice',['click-3','가나'],[3],['v3','가나'],true],
  ['paste-default',['\x1b[200~가나\x1b[201~'],[],['가나'],false],
@@ -93,7 +94,7 @@ const cases=[
  if(changed)assert(!oldPassed,name+' must reject old implementation');
  console.log(JSON.stringify({name,mark,payload,current:'PASS',baseline:oldPassed?'PASS':'FAIL'}));
 }
-for(const extra of [{recommended:undefined},{recommended:2}]){const x=setup(current,extra);assert.deepEqual(marked(x.b),[extra.recommended===2?3:1]);x.b.input(Buffer.from('\x1b[B'));if(extra.recommended===2){assert.deepEqual(marked(x.b),[3]);x.b.input(Buffer.from('가'));assert.deepEqual(marked(x.b),[]);}}
+for(const extra of [{recommended:undefined},{recommended:2}]){const x=setup(current,extra);assert.deepEqual(marked(x.b),[extra.recommended===2?3:1]);x.b.input(Buffer.from('\x1b[B'));if(extra.recommended===2){assert.deepEqual(marked(x.b),[]);x.b.input(Buffer.from('가'));assert.deepEqual(marked(x.b),[]);}}
 const plain=setup(current,{choices:[]});assert.deepEqual(marked(plain.b),[]);plain.b.input(Buffer.from('가나\r'));await new Promise(r=>setImmediate(r));assert.deepEqual(plain.sent.answers.q,['가나']);
 const choice=setup(current,{free_text:false});assert.deepEqual(marked(choice.b),[2]);choice.b.input(Buffer.from('t'));assert(!choice.b.typing);assert(!words(choice.b).includes('t text'));
 const decision=setup(current,{},'decision');assert.deepEqual(marked(decision.b),[]);decision.b.input(Buffer.from('\r'));await new Promise(r=>setImmediate(r));assert(!decision.sent);
