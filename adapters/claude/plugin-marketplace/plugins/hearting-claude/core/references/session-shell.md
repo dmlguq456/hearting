@@ -500,10 +500,14 @@ shape at the panel's bottom (they read under SESSION; they belong to neither gro
 the repository and the session together (and the two buttons), then GIT, PEERS, then the title and NOW row and the route box.
 
 **Tabs (12-01, the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures).** Beside the
-native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; one empty row then parts it from
-QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 요청 N │ 기록`, the shown tab bright and bold, the others dim;
-`작업`'s `N` is the route box head's count, `요청`'s the received requests still open or partial (none: no number; short of cells `작업`'s
-goes first; 12-02).
+native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; the row under it then parts it from
+QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 요청 N• │ 기록`, the shown tab bright and bold, the others in the same
+color, not dim; `작업`'s `N` is the route box head's count, `요청`'s the received requests still open or partial, in the question's rose and
+bold whichever tab shows (none: no number); a green `•` after `요청` while messages came since the person's last input (`messages_new`; bold
+where no hue shows; the records tab has none). The row under it is the tab row's rule, as long as the tab row: `━` in the shown tab's color
+under its press cells, `─` in the frame's line color under the rest, so the shown tab reads without color too; a press on it is the tab row's.
+Short of cells `작업`'s count goes first (12-02), then the dot; the count to answer stays. (12-02, the person: "작업 요청 기록 탭이 좀 더
+누르고 싶게", the mixed form of five pictures; before it the others were dim, with no dot, and the row under the tab row was empty.)
 - **작업 (work)**, a new window's tab: the route box, its `direct` and `dispatch` zones whole and its `request` zone folded to the one request
   that comes first (the order below) and `+N` on its rule (or the lower border), so the zone is three rows at most. A press on `+N` shows the
   requests tab; a press on the request row still opens the MESSAGES popup.
@@ -516,7 +520,7 @@ goes first; 12-02).
   REPO lists neither part: they live here.
 
 The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
-gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the empty row under the tab row, the
+gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the tab row's rule under it, the
 rule under REPO and the GIT row's held place, then go first where that lets the work tab's middle stand larger; the middle's own steps fit what it
 shows in what is left), so switching tabs moves no row of the frame and a 30-row window still leaves the middle eight rows at least. A tab is one
 projection of what the model passes on before the rows are laid out (one height ladder for every tab). The window holds its tab (`work` in a new

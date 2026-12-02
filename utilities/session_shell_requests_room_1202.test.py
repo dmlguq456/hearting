@@ -108,7 +108,10 @@ def box_rows(rows):
 
 
 def frame(rows):
-    """The frame's rows: the head to QUESTIONS' end (to the tab row without a question) and the foot from USAGE down, with its first row."""
+    """The frame's rows: the head to QUESTIONS' end (to the tab row without a question) and the foot from USAGE down, with its first row.
+    (12-02: the rule under the tab row, `━` under the shown tab, stands in every tab; read as its place, `session_shell_panel_tab_row_mix_1202`.)"""
+    at = find(rows, TAB_ROW)
+    rows = [row.replace("━", "─") if at >= 0 and i == at + 1 else row for i, row in enumerate(rows)]
     q = find(rows, "QUESTIONS")
     end = next((i for i in range(q, len(rows)) if "╰" in rows[i]), q) if q >= 0 and "╭" in rows[q] else q
     if end < 0:

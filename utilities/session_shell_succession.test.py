@@ -493,6 +493,10 @@ class SessionShellSuccessionTest(unittest.TestCase):
         # pushes that row one down (the spacer under it gives the row up): the two rows that differ are the notice and the tab row moved.
         if len(differing) == 2 and differing[1] == differing[0]+1 and after[differing[1]] == before[differing[0]] and '작업' in before[differing[0]]:
             return bool(re.search(pattern, after[differing[0]]))
+        # 12-02: the row under the tab row is its rule (`━` under the shown tab), so it moves down with the tab row: three rows differ.
+        if len(differing) == 3 and differing[2] == differing[0]+2 and after[differing[1]:differing[2]+1] == before[differing[0]:differing[1]+1] \
+                and '작업' in before[differing[0]] and '━' in before[differing[1]]:
+            return bool(re.search(pattern, after[differing[0]]))
         # 12-02: so the tab row stands after it as it stood; a notice standing in its place is not the one change.
         if any(row not in after for row in before if '작업' in row):
             return False

@@ -1,8 +1,9 @@
 """12-01: the side panel's middle is one of three tabs, `작업 N │ 요청 N │ 기록`.
 
-* the tab row stands under NOW: the shown tab bright and bold, the others dim; `요청`'s `N` counts the received requests still open or partial
-  (12-02: `작업`'s the route box head's, `session_shell_records_room_1202.test.py`);
-* the frame stands alike in every tab: every row from the head to QUESTIONS' end (to the empty row under the tab row without a question),
+* the tab row stands under NOW: the shown tab bright and bold, the others not dim (12-02: before, dim; the rule under the row,
+  `session_shell_panel_tab_row_mix_1202.test.py`); `요청`'s `N` counts the received requests still open or partial (12-02: `작업`'s the
+  route box head's, `session_shell_records_room_1202.test.py`);
+* the frame stands alike in every tab: every row from the head to QUESTIONS' end (to the rule under the tab row without a question),
   and the rule over RESOURCES or USAGE, RESOURCES, USAGE and the last row on the same rows (widths 36, 50, 69; heights 14 to 60; NOW and
   TITLE on several rows, a tidy notice, no question or three, a backend that sends no usage), and a 30-row window leaves the middle eight
   rows at least, the question and the failure row shown;
@@ -84,6 +85,8 @@ def render(*cases, renderer=RENDERER, models=None):
 
 
 EMPTY, RULE = re.compile(r"│ +│"), re.compile(r"│ ─+ │")
+# 12-02: the rule under the tab row, where the empty row stood (`━` under the shown tab; `session_shell_panel_tab_row_mix_1202.test.py`)
+BAR = re.compile(r"│ ─*━+─* *│")
 
 
 def find(rows, word):
@@ -111,15 +114,12 @@ class TabRow(unittest.TestCase):
             self.assertGreater(at, find(view["rows"], "NOW"), tab)
             self.assertLess(at, find(view["rows"], "QUESTIONS"), tab)
             self.assertEqual(view["rows"][at].strip("│ "), "작업 2 │ 요청 2 │ 기록")
-            shown = [p for p in parts if p["text"].strip() and p["text"].strip() != "│"]
-            self.assertEqual([p["text"] for p in shown], ["작업 2", "요청 2", "기록"])
+            # (12-02: each tab's name leads its parts, `요청 ` before its count's `2`; no tab is dim)
+            shown = [p for p in parts if p["text"].split(" ")[0] in ("작업", "요청", "기록")]
+            self.assertEqual([p["text"].strip() for p in shown], ["작업 2", "요청", "기록"])
             for name, part in zip(TABS, shown):
-                if name == tab:
-                    self.assertTrue(part.get("bold"), tab)
-                    self.assertFalse(part.get("dim"), tab)
-                else:
-                    self.assertTrue(part.get("dim"), (tab, name))
-                    self.assertFalse(part.get("bold"), (tab, name))
+                self.assertFalse(part.get("dim"), (tab, name))
+                self.assertEqual(bool(part.get("bold")), name == tab, (tab, name))
 
     def test_count_is_the_requests_to_answer(self):
         # two received (one open, one partial), one received and answered: the answered one is not counted; none to answer: no number.
@@ -149,12 +149,16 @@ class Frame(unittest.TestCase):
         """The frame's rows: the head to QUESTIONS' end (to the tab row and the empty row under it without a question), and the foot from
         the rule over RESOURCES or USAGE (or from RESOURCES, USAGE or the last row) down, with the row it starts on. (12-02, review of the
         tabs: the empty row and the rule are the frame's too.) `end`: the head's last row as another tab of the same panel has it (a tab with
-        nothing in its middle has empty rows under the tab row whether the frame's own stands or not)."""
+        nothing in its middle has empty rows under the tab row whether the frame's own stands or not). (12-02: that empty row is a rule, `━`
+        under the shown tab: read as its place.)"""
+        at = find(rows, TAB_ROW)
+        bar = 0 <= at < len(rows) - 1 and bool(BAR.fullmatch(rows[at + 1]))
+        rows = [row.replace("━", "─") if bar and i == at + 1 else row for i, row in enumerate(rows)]
         q = find(rows, "QUESTIONS")
         end = end if end is not None else next((i for i in range(q, len(rows)) if "╰" in rows[i]), q) if q >= 0 and "╭" in rows[q] else q
         if end < 0:
             end = find(rows, TAB_ROW)
-            end += 1 if EMPTY.fullmatch(rows[end + 1]) else 0
+            end += 1 if EMPTY.fullmatch(rows[end + 1]) or bar else 0
         foot = next(i for i in range(end + 1, len(rows))
                     if rows[i].strip("│ ").startswith(("RESOURCES", "USAGE", "atlas")) or "⚙" in rows[i])
         foot -= 1 if RULE.fullmatch(rows[foot - 1]) else 0
@@ -306,6 +310,17 @@ BEFORE = "31c970b07"
 _QUIET = []
 
 
+def with_this_tab_row(old):
+    """12-02: `old` with this renderer's tab row block, the tab row and the rule under it (`session_shell_panel_tab_row_mix_1202.test.py`): what
+    is compared to BEFORE is where the frame's rows go, not the tab row's look."""
+    def block(source):
+        start = source.index("      if(view.tabs){\n", source.index("const content=title||now"))
+        return start, source.index("spacers.add(top.length);top.push([]);}\n", start) + len("spacers.add(top.length);top.push([]);}\n")
+    now = RENDERER.read_text(encoding="utf-8")
+    (i, j), (a, b) = block(old), block(now)
+    return old[:i] + now[a:b] + old[j:]
+
+
 def pictures(width):
     if not _QUIET:
         sys.path.insert(0, str(ROOT))
@@ -331,7 +346,8 @@ def route_box(rows):
 
 
 def words(rows):
-    return [row for row in rows if not EMPTY.fullmatch(row) and not RULE.fullmatch(row)]
+    # (12-02: nor the rule under the tab row, as `Frame.frame` reads it or not)
+    return [row for row in rows if not EMPTY.fullmatch(row) and not RULE.fullmatch(row) and not re.fullmatch(r"│ [━─]+ *│", row)]
 
 
 class LowWindow(unittest.TestCase):
@@ -343,6 +359,7 @@ class LowWindow(unittest.TestCase):
         cls.scratch = tempfile.TemporaryDirectory()
         for name, commit in (("before", BEFORE), ("tabs_before", TABS_BEFORE)):
             source = subprocess.check_output(["git", "show", commit + ":utilities/session-shell/panel-view.cjs"], cwd=ROOT, text=True, timeout=10)
+            source = with_this_tab_row(source) if name == "before" else source
             setattr(cls, name, Path(cls.scratch.name) / ("panel-view-%s.cjs" % name))
             getattr(cls, name).write_text(source, encoding="utf-8")
 
@@ -374,7 +391,7 @@ class LowWindow(unittest.TestCase):
             for tab, other in zip(TABS[1:], frames[1:]):
                 self.assertEqual(frames[0], other, {**cases[i], "tab": tab})
             at = find(rows, TAB_ROW)
-            if not EMPTY.fullmatch(rows[at + 1]) and not any(RULE.fullmatch(row) for row in rows[:at]):
+            if not EMPTY.fullmatch(rows[at + 1]) and not BAR.fullmatch(rows[at + 1]) and not any(RULE.fullmatch(row) for row in rows[:at]):
                 gave.add((cases[i]["model"], cases[i]["height"]))
         self.assertTrue({("A36", 23), ("A36", 24), ("A36", 25), ("B36", 29), ("B36", 30), ("B36", 31)} <= gave, sorted(gave))
 
