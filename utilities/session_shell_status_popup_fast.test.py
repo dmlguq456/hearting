@@ -330,7 +330,9 @@ const rename=async title=>{const cache=JSON.parse(fs.readFileSync(cfg.cache,'utf
   cache.route_panels[cfg.key][0].title=title;write(cfg.cache,JSON.stringify(cache));};
 // 11-21: the press that opens the popup stands on the STATUS head under the REPO group.
 // 12-01: STATUS, BACKLOG and MEM live in the records tab, MESSAGES in the requests tab: a press on the tab's name, on the tab row under NOW.
-const tab=async name=>{await until(has(/작업 │ 요청.*│ 기록/),'the tab row');const spot=name==='작업'?await at(/작업 │/):await at(new RegExp('│ '+name));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
+// 12-02: the names follow the screen language (`Work │ Requests │ Records` on an English one): the press finds the name in either.
+const TAB_EN={'작업':'Work','요청':'Requests','기록':'Records'};
+const tab=async name=>{await until(has(/(작업|Work)( \d+)? │ (요청|Requests).*│ (기록|Records)/),'the tab row');const spot=name==='작업'?await at(/(작업|Work)( \d+)? │/):await at(new RegExp('│ ('+name+'|'+TAB_EN[name]+')'));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
 const opened=async()=>{const spot=await at('STATUS');await press(spot.x+2,spot.y,0);};
 // (closed: the popup's top line is gone; a box whose bottom line went first is not closed yet)
 const close=async()=>{await key('\x1b',300);await until(s=>!s.some(l=>l.includes('╭─')&&l.includes('✕ ─╮')),'closed');};
@@ -444,9 +446,10 @@ const checks={};
     // 11-21: the BACKLOG part under the REPO group (its head and its first three items, `+N` for the rest); a press on an item opens the BACKLOG popup
     // standing on it; the group of this window's campaign is open on top and the others are folded; an item with detail opens under its row.
     // 11-26 (panel B): the items are the ones the person ranked (`priority:`), three at most; the head `BACKLOG +N · Discuss n ›`.
-    await tab('기록');await until(s=>s.some(l=>/BACKLOG \+\d+ +›/.test(l)),'the BACKLOG head');
+    // (12-02: the records tab's head counts the topics and the jobs, `BACKLOG 1 · 6 ›`.)
+    await tab('기록');await until(s=>s.some(l=>/BACKLOG \d+ · \d+ +›/.test(l)),'the BACKLOG head');
     const panel=await screen();
-    checks.head=panel.find(l=>/BACKLOG \+/.test(l));checks.items=panel.filter(l=>/BL_ITEM|BL_OTHER_ITEM/.test(l)).length;
+    checks.head=panel.find(l=>/BACKLOG \d+ · /.test(l));checks.items=panel.filter(l=>/BL_ITEM|BL_OTHER_ITEM/.test(l)).length;
     checks.ranked=panel.filter(l=>l.includes('BL_TOPIC')).length;   // (a title is cut at the panel's width)
     checks.status_head=panel.some(l=>/STATUS( \+?\d+)? +›/.test(l));
     const spot=await at('BL_TOPIC');await press(spot.x,spot.y,0);
@@ -495,7 +498,7 @@ const checks={};
     await close();
     // 11-26 (panel B): the presses of the new rows, in the real host. The BACKLOG head opens the board; the MESSAGES head (a message is one row,
     // its time at the right end) opens the MESSAGES popup; the STATUS head is one row and opens the status popup (`opened`, the other scenarios).
-    {const spot=await at(/BACKLOG \+\d+/);await press(spot.x+2,spot.y,0);r=await until(popupHas('BL_ITEM_ONE'),'the board from the BACKLOG head');
+    {const spot=await at(/BACKLOG \d+ · \d+/);await press(spot.x+2,spot.y,0);r=await until(popupHas('BL_ITEM_ONE'),'the board from the BACKLOG head');
      checks.backlog_head=box(r.s).rows[0].includes('BACKLOG');await close();}
     // 12-01: MESSAGES stands in the requests tab, beneath the requests box.
     await tab('요청');
@@ -503,7 +506,7 @@ const checks={};
     {const s=await screen();checks.message_row=s.find(l=>l.includes('BL_MSG_ONE'))||'';}
     {const spot=await at(/MESSAGES( \+\d+)? +›/);await press(spot.x+2,spot.y,0);r=await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('MESSAGES');},'the MESSAGES popup from its head');
      checks.messages_head=popupHas('BL_MSG_ONE')(r.s);await close();}
-    await tab('기록');await until(s=>s.some(l=>/BACKLOG \+\d+ +›/.test(l)),'the records tab again');
+    await tab('기록');await until(s=>s.some(l=>/BACKLOG \d+ · \d+ +›/.test(l)),'the records tab again');
     // 12-01: the REPO row no longer carries the STATUS and BACKLOG buttons, in a short window too; the heads stay in the records tab.
     rows=16;term.resize(cols,rows);child.resize(cols,rows);await sleep(300);
     {const s=await screen();checks.repo_row=s.find(l=>/│ +REPO /.test(l))||'';checks.repo_row_buttons=/REPO .*›/.test(checks.repo_row);}
@@ -512,11 +515,12 @@ const checks={};
     rows=40;term.resize(cols,rows);child.resize(cols,rows);await sleep(300);
   }
   if(cfg.scenario==='mem'){
-    // 11-20: the MEM section's records are one row each; a press on a record opens the MEM popup (the MESSAGES popup's frame and keys) on it.
+    // 11-20: the MEM section's records are one row each (12-02: up to two); a press on a record opens the MEM popup (the MESSAGES popup's frame and keys) on it.
     await tab('기록');await until(has(/│ MEM +› │/),'the MEM section');
     const panel=await screen();
     checks.rows=panel.filter(l=>l.includes('MEMREC')).length;
-    checks.row_cut=panel.some(l=>l.includes('MEMREC_ONE')&&l.includes('…'))&&!panel.some(l=>l.includes('MEMREC_ONE_END'));
+    // (12-02: a record on up to two rows: the long one's second row ends in `…`, its end not there.)
+    {const i=panel.findIndex(l=>l.includes('MEMREC_ONE'));checks.row_cut=i>=0&&(panel[i+1]||'').includes('…')&&!panel.some(l=>l.includes('MEMREC_ONE_END'));}
     const spot=await at('MEMREC_TWO');await press(spot.x,spot.y,0);
     let r=await until(popupHas('MEM'),'the MEM popup');
     const b=box(r.s);checks.title=b.rows[0];checks.foot=b.rows.at(-1);
@@ -671,10 +675,10 @@ class PtyTest(unittest.TestCase):
         self.assertTrue(any(self.unreadable in row for row in checks['unread_frame']), checks['unread_frame'])
         self.assertTrue(checks['after_unread'])
 
-    def test_a_memory_record_is_one_row_and_a_press_opens_the_mem_popup_on_it(self):
+    def test_a_memory_record_is_up_to_two_rows_and_a_press_opens_the_mem_popup_on_it(self):
         checks = self.run_case('mem')
-        self.assertEqual(checks['rows'], 2, checks)                      # one row a record
-        self.assertTrue(checks['row_cut'], checks)                        # the long record's row ends in `…`, its end is not there
+        self.assertEqual(checks['rows'], 2, checks)                      # each record's first row (12-02: up to two rows a record)
+        self.assertTrue(checks['row_cut'], checks)                        # the long record's second row ends in `…`, its end is not there
         self.assertIn('MEM', checks['title'], checks)
         self.assertTrue(checks['whole'] and checks['second'], checks)     # the popup reads the record whole
         self.assertIn('◆ global · decision', checks['first_row'], checks)  # each record's head: the mark, its scope, its kind and its age
@@ -686,7 +690,7 @@ class PtyTest(unittest.TestCase):
         # 11-26 (panel B): the three the person ranked first, in that order (the fourth ranked and the unranked ones are `+N`); Discuss counts the document's.
         self.assertEqual(checks['items'], 0, checks)
         self.assertEqual(checks['ranked'], 1, checks)
-        self.assertRegex(checks['head'], r'BACKLOG \+1 +›', checks)        # six items in the document, three shown
+        self.assertRegex(checks['head'], r'BACKLOG 1 · 6 +›', checks)      # one topic, six jobs in the document (12-02: both counted)
         self.assertTrue(checks['status_head'], checks)
         self.assertIn('BACKLOG', checks['title'], checks)
         self.assertIn('╰─ STATUS · BACKLOG · ', checks['band'], checks)

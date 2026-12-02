@@ -218,10 +218,12 @@ const scene=golden.scenes.na;
 // the requests tab holds both in its own box (`2 REQUESTS`) and MESSAGES under it. Below the native area the box keeps its two requests as before.
 const requestRow=s=>/^│ │ (← \[e7\]|→ \[52\])/.test(s);
 const checkMessages=(rows,m,side,label)=>{
- // MESSAGES: the three messages, one row each beside the native area (11-26 panel B: no body row), two below it, no `+N` for the requests.
+ // MESSAGES: the three messages, one row each beside the native area (11-26 panel B: no body row; 12-02: a long one on two rows), two below it, no `+N`
+ // for the requests.
  assert(/^│ (MESSAGES +|messages ─+ )› │$/.test(rows[m]),label);
  const ind=/^│ MESSAGES/.test(rows[m])?1:0;   // 11-22: beside the native area an item stands one cell in
- assert.deepEqual((side?[1,2,3]:[1,3,5]).map(i=>rows[m+i].slice(2+ind,8+ind)),['← [e7]','→ [52]','← [e1]'],label);
+ const heads=side?rows.slice(m+1).filter(s=>/^│  [←→] \[/.test(s)):[1,3,5].map(i=>rows[m+i]);
+ assert.deepEqual(heads.map(s=>s.slice(2+ind,8+ind)),['← [e7]','→ [52]','← [e1]'],label);
 };
 for(const [side,width,height] of [[true,40,60],[true,32,46],[false,120,20]]){
  const v=pv.render({width,height,side,fill:side,model:scene,state:'working',configuration:{}});

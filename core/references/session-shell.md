@@ -453,7 +453,7 @@ the two buttons stand on the bottom layout's first row alone, wherever this sect
 - **STATUS** is its head alone at every size: ` STATUS 5                  ›`, the number the whole count the board shows (what is in progress,
   `session_status.panel_items`'s `total`; none for zero). No item row and no press on an item.
 - **BACKLOG** shows `+N` for all distinct named topics with open work. A readable document with no such topic shows `+0`. A partial read appends `+` to the observed count. With no topic count available the panel omits the number. The expanded head and both folded buttons use this same value.
-  Under the head, up to three ranked topic names appear. The highest-priority job in each campaign and topic determines its place; ties keep document order. Press a name to read its jobs and details on the board. Ungrouped jobs stay accessible on the board.
+  Under the head, up to five ranked topic names appear (three until 12-02). The highest-priority job in each campaign and topic determines its place; ties keep document order. Press a name to read its jobs and details on the board. Ungrouped jobs stay accessible on the board.
 No document, or one that cannot be read: the word plain dim, no count, no item, a press still opens the popup; no artifact root: neither part.
 **One rule (11-22): the two parts never take a row from anything else**, and (11-26, the person: "나머지는 일단 그대로") B's forms move nothing else:
 the rows are allotted as they were before B, the forms B replaced still counted (`heldRows`: the GIT row's place; STATUS's first three items and
@@ -501,25 +501,29 @@ the repository and the session together (and the two buttons), then GIT, PEERS, 
 
 **Tabs (12-01, the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures).** Beside the
 native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; one empty row then parts it from
-QUESTIONS): `작업 │ 요청 N │ 기록`, the shown tab bright and bold, the others dim; `N` counts the received requests still open or partial (the
-ones this session has to answer; none: no number).
+QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 요청 N │ 기록` (the screen language's names; English
+`Work N │ Requests N │ Records`), the shown tab bright and bold, the others dim; `작업`'s `N` is the route box head's count, `요청`'s the
+received requests still open or partial (none: no number; short of cells `작업`'s goes first; 12-02).
 - **작업 (work)**, a new window's tab: the route box, its `direct` and `dispatch` zones whole and its `request` zone folded to the one request
   that comes first (the order below) and `+N` on its rule (or the lower border), so the zone is three rows at most. A press on `+N` shows the
   requests tab; a press on the request row still opens the MESSAGES popup.
-- **요청 (requests)**: one box of every request, `17 REQUESTS ›` on its top line as QUESTIONS' (no zone rule), in the zone's order (the ones to
-  answer first), each in its `requestForms` form (two rows or one, as the height gives); short of rows it scrolls in place under the wheel, as the
-  route box does. MESSAGES under it.
+- **요청 (requests)**: one box of every request, `17 REQUESTS ›` on its top line (no zone rule), the ones to answer first, each in its
+  `requestForms` form (two rows or one), scrolling short of rows. MESSAGES under it: five, long ones on two rows as MEM's (12-02; short
+  of rows second rows go, oldest first, then to three).
 - **기록 (records)**: STATUS, BACKLOG and MEM under QUESTIONS, one after another, each as a section (the name at the row's start, `›` at its end):
-  STATUS its head alone, BACKLOG its head and the ranked items (three at most), MEM its records. The head under REPO lists neither part in any
-  tab: they live here.
+  STATUS its head alone, BACKLOG `BACKLOG 39 · 128 ›` (topics · jobs; `+39` without a job count) and the ranked items, MEM its records on up to
+  two rows each (12-02: five of each; short of rows MEM's second rows go, oldest first, then both lists to three, then as before). The head under
+  REPO lists neither part: they live here.
 
 The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
 gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the empty row under the tab row, the
 rule under REPO and the GIT row's held place, then go first where that lets the work tab's middle stand larger; the middle's own steps fit what it
-shows in what is left), so switching tabs moves no row of the frame and a 30-row window still leaves the middle eight rows at least. A tab is one
-projection of what the model passes on before the rows are laid out (one height ladder for every tab). The window holds its tab (`work` in a new
-one, never saved, not carried to a successor host); only a press on a tab's name or on `+N` changes it; a new question, a failure or a new request
-does not. The bottom layout and the folded strip have no tabs and are as they were.
+shows in what is left, and where the frame keeps those rows again a row or two higher, what the requests and records tabs show beyond three and
+their second rows stand as they would there, so a taller window never shows them less), so switching tabs moves no row of the frame and a 30-row
+window still leaves the middle eight rows at least. A tab is one projection of what the model passes on before the rows are laid out (one height
+ladder for every tab). The window holds its tab (`work` in a new one, never saved, not carried to a successor host); only a press on a tab's name
+or on `+N` changes it; a new question, a failure or a new request does not. The bottom layout and the folded strip have no tabs and are as they
+were.
 
 Under the head the panel is a few rows per section (11-15, popup design E), each
 a press away from its popup, where the section's own table reads whole: in order
@@ -728,7 +732,7 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   setting picks what a route keeps in its one-row form short of cells: `time` the
   elapsed time, `model` its context.
 - MESSAGES (11-26, panel B; the person: "메시지 형식을 좀 더 다듬어", then picked "메시지는 본문과 시각을 한 줄에"): beside the native area one row
-  each, `← [d2] Review is ready                  09:01`: the arrow in its direction's color, the other session's number, the text's first
+  each (12-02: up to two, Tabs), `← [d2] Review is ready                  09:01`: the arrow in its direction's color, the other session's number, the text's first
   meaningful line in the body color (cut with `…` within the cells left), and the time (dim) at the row's right end; harness, kind and the
   delivery state are the MESSAGES popup's. `+N` on the head counts the rest, as before. Under the native area (and before 11-26 beside it) the
   recent messages are two rows each as v4.36.4 drew them (spec rule 31, restored 11-16, the
@@ -750,11 +754,11 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   display line in `peer-received/<key>.json` beside the prompt frontier (11-17), and runtime notices keep their own
   eight places, so a run of completion notices never pushes it out.
 - MEM: the newest saved memory records of this repository and the global ones
-  together (11-15), newest first, three at most (`MEM_MAX`, five until 11-18, the person: "MEM는 최대 최근 3개만 띄워도 되겠다"), from the journal Fleet
+  together (11-15), newest first, five at most (`MEM_MAX`; three from 11-18, the person: "MEM는 최대 최근 3개만 띄워도 되겠다", to 12-02), from the journal Fleet
   reads (the newest `add`/`supersede` rows of its project, and the global ones of the same read). 11-20 (the person: "메모리 내용은 한줄로 바꾸고 (지금은 두줄이네)
-  메시지 처럼 팝업이 가능하게"): one row a record, as a message's one-row form (spec rule 46 (b) drew two rows from 11-16): its mark (`◆` durable,
+  메시지 처럼 팝업이 가능하게"): one row a record (12-02: up to two, Tabs), as a message's one-row form (spec rule 46 (b) drew two rows from 11-16): its mark (`◆` durable,
   `◇` working, `·` for a record naming no tier), its age and its kind dim, then the stored headline (else the start of its snippet) in the body
-  color, `…` where it goes on (`◆ 10m decision headline`; short of cells the kind goes first, from every shown row together where any shown row's headline would be left under 14 cells (12-01: rows with and without the color cue do not mix); the
+  color, `…` where it goes on (`◆ 10m decision headline`; short of cells the kind goes first, from every shown row together where any shown row's headline would be left under 14 cells (12-01: rows with and without the color cue do not mix; 12-02: a second row counted where the first keeps four); the
   mark and the age stay). 11-27 (the person: "그 앞의 종류가 중요한데 그거 에따라서 컬러를 부여해주고"; of the design's two, "세 무리"): the kind word
   alone takes the color of what that kind of record can be for a worker, here and in the MEM popup's head: the request zone's teal
   (`zone_request`) for a preference carrying a `unit:` or `field:` label in its capsule topics (the labels a worker's prompt is given records
@@ -869,7 +873,7 @@ observed is left out, never painted as `?` or an estimate. When rows run short t
 RESOURCES (11-18: its GPU rows, then its host rows and name; the idle count goes with its host row); empty rows and a value's further rows
 (title, NOW, a route's title); then (11-20, the person: "MESSAGE, MEM은 좀 더 세로길이 따라서 과감하게 표시 줄을 줄여버려 1~2줄 수준으로" and "NOW·QUESTIONS·ROUTE가
 MESSAGES·MEM보다 먼저 자리를 받게") MESSAGES and MEM go down before any other section gives a row, in this order: MEM's
-every message takes the one-row form (`← [e7] text`; beside the native area every message has it since 11-26, the rows are still counted as two); MEM shows two records;
+every message takes the one-row form (`← [e7] text`; beside the native area every message has it since 11-26, the rows counted as two until 12-02); MEM shows two records;
 MESSAGES two messages; MEM one record; MESSAGES one message (`+N` on its head counts the rest): from six rows (a record is one row since 11-20) down to two rows, then one;
 then the question's extra waiting rows (the third, then the second; 11-28), its action row and the guidance line;
 the structural rows (the SESSION head's own row, which then takes MODEL's value and row; 11-26, panel B: MODEL then stands on its own row and the rule over it on a row B's forms left; the question box's two border lines); then the

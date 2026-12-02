@@ -6,6 +6,9 @@ headline in the body color (`…` where it goes on; the kind goes first where th
 global records together, newest first, `MEM_MAX` (3) at most; the head `MEM ──── ›`. A press on the head or a record opens the MEM popup (the
 record pressed on top), which reads each record whole (`memoryBody`). Short of rows MEM shows two records, then one, after the messages took the
 one-row form; they are the first sections to go down. The backend sends three (it sent two, then five) and, since 11-20, each record's body.
+12-02 (the records tab; the person: "기록에 MEM, Backlog 같은거는 좀 5줄 정도" / "메모리는 하나의 기억마다 두줄씩은 쓸 수 있게 해주고"): five at most again,
+each on up to two rows (the second two cells further in, pressing it opens the same record); the backend sends five
+(`session_shell_records_room_1202.test.py` has the rest).
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -49,10 +52,11 @@ const brief=()=>({count:1,answerable:true,label:'QUESTIONS',waits:[{word:'답 �
 const draw=(o={})=>view.render({width:o.width??50,height:o.height??60,side:true,tab:o.tab,model:model(o),state:'working',harness:'claude',frame:1000,since:990,brief,sent:()=>[],
   cellWidth:cells,configuration:{side_width:50,rule_motion:'rule',...(o.cfg||{})}});
 const lines=v=>v.rows.map(r=>r.map(p=>p.text).join(''));
+// (12-02: `rows` every row of the section, a record's second row too; `firsts` each record's first row.)
 const mem=v=>{const ls=lines(v),i=ls.findIndex(s=>/^│ MEM +(› )?│$/.test(s));if(i<0)return null;const rows=[];
-  for(let k=i+1;k<ls.length&&/^│  [◆◇·] /.test(ls[k]);k++)rows.push(ls[k]);return {at:i,head:ls[i],rows};};
+  for(let k=i+1;k<ls.length&&/^│  ([◆◇·] | {2}\S)/.test(ls[k]);k++)rows.push(ls[k]);return {at:i,head:ls[i],rows,firsts:rows.filter(s=>/^│  [◆◇·] /.test(s))};};
 const msgs=v=>{const ls=lines(v),a=ls.findIndex(s=>s.startsWith('│ MESSAGES')),b=ls.findIndex(s=>/^│ MEM +(› )?│$/.test(s));
-  const rows=a<0?[]:ls.slice(a+1,b<0?ls.length-2:b);return {count:rows.filter(s=>/^│  [←→] /.test(s)).length,two:rows.some(s=>/^│   \S/.test(s))};};
+  const rows=a<0?[]:ls.slice(a+1,b<0?ls.length-2:b);return {count:rows.filter(s=>/^│  [←→] /.test(s)).length,two:rows.some(s=>/^│ {3,4}\S/.test(s))};};
 """
 
 
@@ -62,25 +66,26 @@ class MemRowsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
-    def test_a_record_is_one_row_three_at_most_and_a_press_opens_the_popup(self):
+    def test_a_record_is_up_to_two_rows_five_at_most_and_a_press_opens_the_popup(self):
         self.node(r"""
 // 12-01: MEM is the records tab's section (MESSAGES the requests tab's).
 const v=draw({tab:'records'}),m=mem(v);
 assert(m,lines(v).join('\n'));
 assert.match(m.head,/^│ MEM +› │$/,'the head ends in `›` now: a press opens the popup (11-22: no rule, one cell in for its records)');
-// One row a record, the newest first, the mark, the age and the kind, then the headline (`…` where it goes on).
-assert.equal(m.rows.length,3,m.rows.join('\n'));
+// A record on up to two rows, the newest first, the mark, the age and the kind, then the headline; its second row goes on with it (`…` where
+// it still goes on); a headline that fits takes one row.
+assert.equal(m.firsts.length,5,m.rows.join('\n'));
 const rows=m.rows.map(s=>s.slice(2,-2).trim());
-assert(rows[0].startsWith('◆ 10m decision 접기 단추는 펼침')&&rows[1]==='◇ 2h lesson 점멸은 1초 박자로'&&rows[2].startsWith('◆ 3h 10m correction 메시지는'),rows.join('\n'));
-assert(rows[0].endsWith('…'),rows[0]);
-assert(!lines(v).join('\n').includes('패널 설정은')&&!lines(v).join('\n').includes('현황 단추')&&!lines(v).join('\n').includes('여섯째'),'the fourth and later records do not stand');
+assert(rows[0].startsWith('◆ 10m decision 접기 단추는 펼침')&&/^│ {4}\S/.test(m.rows[1])&&rows[2]==='◇ 2h lesson 점멸은 1초 박자로'&&rows[3].startsWith('◆ 3h 10m correction 메시지는'),rows.join('\n'));
+assert(rows[4].endsWith('…'),rows[4]);
+assert(lines(v).join('\n').includes('패널 설정은')&&lines(v).join('\n').includes('현황 단추')&&!lines(v).join('\n').includes('여섯째'),'the sixth record does not stand');
 // The lead (mark, age, kind) dim, the headline in the body color.
 const y=lines(v).findIndex(s=>s.startsWith('│  ◇ 2h'));
 assert(v.rows[y].filter(p=>/[◇a-z0-9]/.test(p.text)&&!/점멸/.test(p.text)).every(p=>p.dim===true),JSON.stringify(v.rows[y]));
 assert(v.rows[y].filter(p=>/점멸/.test(p.text)).every(p=>p.foreground===253&&p.dim!==true),JSON.stringify(v.rows[y]));
 // A press on the head or a record: the MEM popup, the record pressed named (`popup:MEM:<n>`).
 const act=i=>v.hits.filter(h=>h.row===i&&!['fold','settings'].includes(h.action)).map(h=>h.action);
-assert.deepEqual(act(m.at),['popup:MEM']);m.rows.forEach((_,k)=>assert.deepEqual(act(m.at+1+k),['popup:MEM:'+k]));
+assert.deepEqual(act(m.at),['popup:MEM']);m.rows.forEach((row,k)=>assert.deepEqual(act(m.at+1+k),['popup:MEM:'+(m.rows.slice(0,k+1).filter(s=>m.firsts.includes(s)).length-1)]));
 // MEM stands right under the QUESTIONS box (top-anchored, the head at the row's start), with no MESSAGES and no thin rule over the last row.
 const ls=lines(v);assert(m.at===ls.findIndex(s=>s.startsWith('│ ╰'))+1&&!ls.some(s=>s.startsWith('│ MESSAGES'))&&!/^│ ─+ │$/.test(ls.at(-3)),ls.join('\n'));
 // An older backend's painted record: its age, its headline on the one row.
@@ -93,8 +98,9 @@ assert(om&&om.rows.length===1&&/^│  · 3m 예전 백엔드의 한 줄 +│$/.t
 for(let w=60;w>=14;w--){
   const m=mem(draw({tab:'records',width:w,mem:MEM.slice(0,1)})),h=m.rows[0],label=w+'\n'+m.rows.join('\n');
   assert(h.startsWith('│  ◆ 10m ')&&cells(h)===w,label);
-  // The kind stands while the headline keeps 14 cells at least.
-  if(w-5-cells('◆ 10m decision ')>=14)assert(h.includes('10m decision '),label);else assert(!h.includes('decision'),label);
+  // The kind stands while the headline keeps 14 cells at least (12-02: its second row counted where the first keeps four).
+  const room=w-5-cells('◆ 10m decision ');
+  if(room>=14||room>=4&&room+w-7>=14)assert(h.includes('10m decision '),label);else assert(!h.includes('decision'),label);
 }
 // Mono and NO_COLOR keep the marks apart by shape.
 for(const o of [{cfg:{theme:'mono'}},{model:{no_color:true}}]){const m=mem(draw({...o,tab:'records',mem:[MEM[0],MEM[1],MEM[4]]}));assert(m.rows[0].startsWith('│  ◆ ')&&m.rows.some(r=>r.startsWith('│  ◇ '))&&m.rows.some(r=>r.startsWith('│  · ')),m.rows.join('\n'));}
@@ -107,13 +113,14 @@ const seen=[];
 for(let h=70;h>=12;h--){
   const r=draw({height:h,tab:'records'}),q=draw({height:h,tab:'requests'}),m=mem(r),g=msgs(q);
   assert(!lines(r).some(s=>s.startsWith('│ MESSAGES'))&&!lines(q).some(s=>/^│ MEM +(› )?│$/.test(s)),'the sections stand in their own tabs '+h);
-  seen.push({h,records:m?m.rows.length:0,head:!!m,msg:g.count,two:g.two});
+  seen.push({h,records:m?m.firsts.length:0,head:!!m,msg:g.count,two:g.two});
 }
-assert(seen[0].records===3&&seen[0].msg===3&&!seen[0].two,JSON.stringify(seen[0]));
+assert(seen[0].records===5&&seen[0].msg===5&&!seen[0].two,JSON.stringify(seen[0]));
 // 11-26 (panel B): a side panel message is one row at every height (the two-row form and its fold are the bottom layout's), so there is no fold step:
-// the records show fewer (three, two, one) and so do the messages, down to the newest.
+// the records show fewer (three, two, one) and so do the messages, down to the newest. (12-02: five messages; these fit one row each, so none takes a
+// second row: `session_shell_requests_room_1202.test.py`.)
 assert(seen.every(s=>!s.two),JSON.stringify(seen));
-const msgFewer=seen.find(s=>s.msg<3),firstFewer=seen.find(s=>s.head&&s.records<3);
+const msgFewer=seen.find(s=>s.msg<3),firstFewer=seen.find(s=>s.head&&s.records<5);
 assert(msgFewer&&firstFewer,JSON.stringify(seen));
 assert(seen.some(s=>s.head&&s.records===2)&&seen.some(s=>s.head&&s.records===1),JSON.stringify(seen));
 assert(seen.some(s=>s.msg===1),JSON.stringify(seen));
@@ -121,18 +128,18 @@ console.log(JSON.stringify(seen.map(s=>[s.h,s.records,s.msg,s.two?2:1])));
 """)
         self.assertTrue(out.strip())
 
-    def test_the_backend_sends_three_records(self):
+    def test_the_backend_sends_five_records(self):
         from fleet import session_panel, session_work
         import session_shell as shell
         import human_wait_state
         import session_tidy
-        self.assertEqual(session_panel.MEMORY_ITEMS, 3)
+        self.assertEqual(session_panel.MEMORY_ITEMS, 5)
         now = datetime.datetime(2026, 11, 16, 10, 0, 0)
         rows = [{"ts": "2026-11-16T09:%02d:00" % (50 - n), "type": "decision", "headline": "기록 %d" % n,
                  "tier": "durable", "scope": "project"} for n in range(7)]
         items = session_panel.session_memory_items({"memory_recent": rows}, now)
-        self.assertEqual([item["text"] for item in items], ["기록 %d" % n for n in range(3)])
-        # The projection asks the journal for three.
+        self.assertEqual([item["text"] for item in items], ["기록 %d" % n for n in range(5)])
+        # The projection asks the journal for five.
         asked = []
 
         def recent(cwd, limit=2):
@@ -144,7 +151,7 @@ console.log(JSON.stringify(seen.map(s=>[s.h,s.records,s.msg,s.two?2:1])));
                 mock.patch.object(human_wait_state, "cached_statusline", return_value=((0, 0), "")), \
                 mock.patch.object(session_tidy, "waiting_notice_display", return_value=("", [], "")):
             shell.panel_projection("claude", "00000000-0000-4000-8000-000000001169", columns=50, rows=46)
-        self.assertEqual(asked, [3])
+        self.assertEqual(asked, [5])
 
 
 if __name__ == "__main__":

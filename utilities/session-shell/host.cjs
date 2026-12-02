@@ -757,14 +757,14 @@ const BACKLOG_KINDS=['fix','task','note','tbd'];
 // 11-26 (scheme A): a backlog item carries its kind, state, area and date as the backend read them (`session_status.panel_backlog_items`), so the
 // panel's drawing can take them as they are; a value that is not one the backend sends is left out.
 const BACKLOG_STATES=['discuss','ready','waiting'],BACKLOG_DAY=/^\d{4}-\d{2}-\d{2}$/;
-function listItems(v){return (Array.isArray(v?.items)?v.items:[]).filter(i=>i&&typeof i.text==='string').slice(0,3).map(i=>({mark:i.mark==='!'?'!':'',text:i.text,key:typeof i.key==='string'?i.key:'',
+function listItems(v,most=3){return (Array.isArray(v?.items)?v.items:[]).filter(i=>i&&typeof i.text==='string').slice(0,most).map(i=>({mark:i.mark==='!'?'!':'',text:i.text,key:typeof i.key==='string'?i.key:'',
   ...(BACKLOG_KINDS.includes(i.kind)?{kind:i.kind}:{}),...(BACKLOG_STATES.includes(i.state)?{state:i.state}:{}),
   ...(typeof i.area==='string'&&i.area.trim()?{area:i.area.trim().slice(0,80)}:{}),...(BACKLOG_DAY.test(String(i.date||''))?{date:i.date}:{})}));}
-// 11-22: the backlog's count of each kind (`fix`, `task`, `note`, `tbd`; 11-26 and of each state), as the document was read; a backend that does not send them has none and the part is drawn as it was.
+// 11-22: the backlog's count of each kind (`fix`, `task`, `note`, `tbd`; 11-26 and of each state; 12-02 its topics and all its jobs, `items`), as the document was read; a backend that does not send them has none and the part is drawn as it was.
 function listCounts(v){const c=v?.counts;if(!c||typeof c!=='object')return null;const out={};
   for(const name of BACKLOG_KINDS){if(!Number.isInteger(c[name])||c[name]<0)return null;out[name]=c[name];}
   for(const name of BACKLOG_STATES)if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];
-  if(Number.isInteger(c.topics)&&c.topics>=0)out.topics=c.topics;
+  for(const name of ['topics','items'])if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];
   return out;}
 function listTotal(v,items){return Math.max(items.length,Number.isInteger(v?.total)&&v.total>=0?v.total:0);}
 function statusDoc(){
@@ -775,7 +775,7 @@ function statusDoc(){
 function backlogDoc(){
   if(!(statusValue&&typeof statusValue.word==='string'))return null;
   const source=panelLists.backlog;
-  const items=listItems(Array.isArray(source?.topic_rows)?{items:source.topic_rows}:source);
+  const items=listItems(Array.isArray(source?.topic_rows)?{items:source.topic_rows}:source,5);   // (12-02: the records tab's five)
   return {word:'BACKLOG',has_doc:panelLists.backlog?.has_doc===true,items,total:listTotal(panelLists.backlog,items),more:panelLists.backlog?.more===true,...(listCounts(panelLists.backlog)?{counts:listCounts(panelLists.backlog)}:{})};}
 function askStatus(dirty=false,routes=statusRoutes()){
   if(statusAsking){statusAgain=true;statusAgainDirty=statusAgainDirty||dirty;return;}
