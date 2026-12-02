@@ -6520,7 +6520,74 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         with mock.patch("dispatch_replacement.owner_parked_gate",return_value=None):
             text = self.render([("owner","inspect-done-failure")])
         self.assertNotIn("paused at human gate",text)
-        self.assertEqual(text.count("capability-route.py start"),1,text)
+
+    def owner_completion(self, note, **metadata):
+        aid = unique_attempt_id("att-owner")
+        worktree = self.path.parent / "worktree"
+        worktree.mkdir(exist_ok=True)
+        self.jobs.write_text(row("done", aid, "parent", "task", note, process_metadata={
+            "dispatch_depth": "1", "worker_type": "owner", "route_file": str(self.path),
+            "route_id": self.route["route_id"], "route_hash": self.route["route_hash"],
+            "launch_started": "1", **metadata,
+        }).replace("\t/wt\t", f"\t{worktree}\t"))
+        return {"job_registry": str(self.jobs), "children": [{
+            "attempt_id": aid, "required_action": "inspect-done-failure",
+        }]}
+
+    def test_unanswered_blocked_owner_notice_offers_the_same_correction_across_adapters(self):
+        from dispatch_session_sweep import delivery_context
+        from parent_next_directive import correction_command
+
+        root = self.path.parent
+        reports = root / "reports"
+        reports.mkdir()
+        report = reports / "owner-report.md"
+        report.write_text("The person must choose the policy.\n")
+        log = root / "owner.jsonl"
+        log.write_text(json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+            "text": f"artifact: {report}\nverdict: BLOCKED\nblocker: Choose the policy."}}) + "\n"
+            + json.dumps({"type": "turn.completed"}) + "\n")
+        receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked",
+                                        artifact_root=str(reports), log_file=str(log))
+        codex = load_supervisor("codex-managed-gateway")
+        claude = load_supervisor("claude-session-supervisor")
+        followup = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+        command = correction_command(receipt["children"][0]["attempt_id"], self.jobs, agent_home=HERE.parent)
+        surfaces = {
+            "codex": codex.ManagedGateway._context_params("parent", receipt, "delivery-test")[
+                "additionalContext"]["hearting-completion"]["value"],
+            "claude": claude.completion_prompt(receipt, jobs=str(self.jobs)),
+            "opencode": delivery_context([(root, [{"receipt": receipt}])]),
+        }
+        for harness, notice in surfaces.items():
+            with self.subTest(harness=harness):
+                self.assertIn(followup, notice)
+                self.assertIn(str(report), notice)
+                self.assertIn("correction_command", notice)
+                self.assertIn(command + " --message-file <answer file>", notice)
+                self.assertLess(notice.index(str(report)), notice.index("correction_command"))
+                self.assertNotIn("Continue the existing work with its exact handle:", notice)
+                self.assertNotIn("capability-route.py start", notice)
+
+    def test_runtime_exit_and_capacity_notices_keep_the_original_start_text(self):
+        from parent_next_directive import resume_command
+        expected = (
+            "Continue the existing work with its exact handle:\n"
+            + resume_command(self.path, self.jobs, agent_home=HERE.parent)
+            + "\nThis reuses registered attempts and the shared outcome/cleanup controller. "
+              "It returns the current frame results and whether a native user question is ready. "
+              "Use those exact results; another cycle's artifact cannot replace a failed frame. "
+              "No replacement launch or manual workflow/cycle finalization is implied."
+        )
+        for note, failure_class in (("dead-runtime-exit", "runtime"), ("dead-capacity", "capacity")):
+            with self.subTest(note=note):
+                receipt = self.owner_completion(note, failure_class=failure_class)
+                self.assertEqual(JOIN.completion_followup_text(receipt, jobs=str(self.jobs)), expected)
+
+        # The same old body may still be present in an already delivered BLOCKED notice.
+        receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked")
+        self.assertEqual(JOIN.completion_followup_text(
+            receipt, jobs=str(self.jobs), include_provider_failure=False), expected)
 
     def test_depth_two_and_corrupt_context_keep_exact_inspection_fallback(self):
         self.jobs.write_text(self.record("stage",kind="stage",depth="2"))

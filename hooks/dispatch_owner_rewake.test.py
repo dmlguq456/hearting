@@ -653,19 +653,27 @@ class DispatchOwnerRewakeTest(unittest.TestCase):
         self.assertIn(f"--jobs {self.jobs}", message)
         self.assertNotIn("--status done", message)  # the start handle replaces the harvest command
 
-    def test_unparked_failure_keeps_the_harvest_receipt(self) -> None:
+    def test_unparked_blocked_owner_wake_names_the_log_and_correction(self) -> None:
         launch = rewake.parse_launch(self.payload())
         assert launch is not None
+        log = self.root / "owner.jsonl"
+        log.write_text("")
         self.jobs.write_text(
             "2026-08-06T00:00:00Z\tdone\t/repo\t/wt\towner\t"
             "attempt_schema_version=2,attempt_id=att-owner-1,failure_class=blocked,"
-            "note=dead-worker-blocked,worker_type=owner,launch_outcome=never-launched\n",
+            f"note=dead-worker-blocked,worker_type=owner,launch_started=1,log_file={log}\n",
             encoding="utf-8",
         )
         with mock.patch("dispatch_replacement.owner_parked_gate", return_value=None):
             message = rewake.receipt(launch, "ready", "terminal-quiescent", self.root)
         self.assertIn("required_action=inspect-done-failure", message)
         self.assertNotIn("owner-parked", message)
+        self.assertIn(str(log), message)
+        self.assertIn("correction_command", message)
+        self.assertLess(message.index(str(log)), message.index("correction_command"))
+        self.assertIn("correct --jobs", message)
+        self.assertIn("--attempt-id att-owner-1 --message-file <answer file>", message)
+        self.assertNotIn("capability-route.py start", message)
 
     def write_marker_bound_owner(self, *, status: str = "open", child: bool = False):
         evidence = self.root / "report.md"
