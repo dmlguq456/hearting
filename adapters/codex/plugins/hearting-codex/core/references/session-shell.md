@@ -514,11 +514,12 @@ ones this session has to answer; none: no number).
   tab: they live here.
 
 The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
-gives way as though the middle took eight rows, whatever the tab shows (the middle's own steps then fit what it shows in what is left), so
-switching tabs moves no row of the frame and a 30-row window still leaves the middle eight rows at least. A tab is one projection of what the
-model passes on before the rows are laid out (one height ladder for every tab). The window holds its tab (`work` in a new one, never saved, not
-carried to a successor host); only a press on a tab's name or on `+N` changes it; a new question, a failure or a new request does not. The
-bottom layout and the folded strip have no tabs and are as they were.
+gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the empty row under the tab row, the
+rule under REPO and the GIT row's held place, then go first where that lets the work tab's middle stand larger; the middle's own steps fit what it
+shows in what is left), so switching tabs moves no row of the frame and a 30-row window still leaves the middle eight rows at least. A tab is one
+projection of what the model passes on before the rows are laid out (one height ladder for every tab). The window holds its tab (`work` in a new
+one, never saved, not carried to a successor host); only a press on a tab's name or on `+N` changes it; a new question, a failure or a new request
+does not. The bottom layout and the folded strip have no tabs and are as they were.
 
 Under the head the panel is a few rows per section (11-15, popup design E), each
 a press away from its popup, where the section's own table reads whole: in order

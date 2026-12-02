@@ -146,8 +146,9 @@ const top=all.indexOf('│ ╭────── ↑100 ›─╮ │');
 assert.deepEqual(v.hits.filter(h=>h.row===top),[{row:top,left:2,right:17,action:'popup:ROUTE'}]);
 assert.deepEqual(v.hits.filter(h=>/^popup:ROUTE:/.test(h.action)).map(h=>h.row),[4,5,6,7,8,9,10]);
 // At 36 cells both whole notes stand at once, the title whole beside the upper one (12-01: beside the native area the tab row and its spacer
-// take two rows of the 33, so three more routes are below: `↓ 10 more`).
-for(const [side,height,n,scroll,upper,lower] of [[true,33,35,2,'│ ╭─ 35 ROUTE ─────── ↑ 2 more ›─╮ │','│ ╰────────────────── ↓ 10 more ─╯ │'],
+// take two rows of the 33, so three more routes are below: `↓ 10 more`; 12-02: the spacer and the rule under the head give way to the box
+// that scrolls, so two of them stand: `↓ 8 more`).
+for(const [side,height,n,scroll,upper,lower] of [[true,33,35,2,'│ ╭─ 35 ROUTE ─────── ↑ 2 more ›─╮ │','│ ╰─────────────────── ↓ 8 more ─╯ │'],
   [false,14,130,100,'│ ╭─ route 130 ──── ↑ 100 more ›─╮ │','│ ╰────────────────── ↓ 23 more ─╯ │']]){
  const w=lines(draw(36,height,many(n),{side,routeScroll:scroll}));
  assert(w.includes(upper)&&w.includes(lower),w.join('\n'));
