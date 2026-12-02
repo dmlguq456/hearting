@@ -4099,13 +4099,14 @@ class NeverStartedReplacementNormalStartTest(unittest.TestCase):
         self._register(aid)
         return aid
 
-    def _finish_blocked(self, aid):
+    def _finish_blocked(self, aid, *, terminal=None):
         self.owner_input.initialize_owner_input(self.jobs, aid, "codex-active-turn")
         channel = self.owner_input.OwnerInput(self.jobs, aid, "fixture-thread-" + aid,
                                                "codex-active-turn", lambda _event: None)
         self.assertTrue(channel.terminal_boundary())
         self.assertTrue(self.contract.close_attempt_row(
-            self.jobs, aid, "dead-worker-blocked", evidence={"failure_class": "blocked"}))
+            self.jobs, aid, terminal.note if terminal else "dead-worker-blocked",
+            evidence=terminal.evidence() if terminal else {"failure_class": "blocked"}))
         channel.close()
         state = self.owner_input.inspect(self.jobs, aid)
         self.assertFalse(state["accepting"])
@@ -4192,16 +4193,15 @@ class NeverStartedReplacementNormalStartTest(unittest.TestCase):
         return subprocess.CompletedProcess(command, 0, "registered=1 started=1 child_spawned=1\n", "")
 
     def _cli_start(self, runner=None):
-        import contextlib
-        import io
+        return self._cli(["start", "--route", str(self.path), "--jobs", str(self.jobs)], runner)
 
+    def _cli(self, args, runner=None):
         module = self.route_module
         stdout, stderr = io.StringIO(), io.StringIO()
         defaults = dict(W.start_work.__kwdefaults__ or {})
         W.start_work.__kwdefaults__ = {**defaults, "run": runner or self._controlled_runner}
         try:
-            with mock.patch.object(sys, "argv", [str(W.ROOT / "utilities/capability-route.py"),
-                    "start", "--route", str(self.path), "--jobs", str(self.jobs)]), \
+            with mock.patch.object(sys, "argv", [str(W.ROOT / "utilities/capability-route.py"), *args]), \
                     contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                 code = module.main()
         finally:
@@ -4210,6 +4210,106 @@ class NeverStartedReplacementNormalStartTest(unittest.TestCase):
         records = [json.loads(line) for line in stdout.getvalue().splitlines() if line.startswith("{")]
         self.assertTrue(records, stderr.getvalue() + stdout.getvalue())
         return records[-1]
+
+    def _blocked_result(self, aid):
+        from dispatch_supervisor_terminal import classify_codex_result
+
+        report = self.reports / f"{aid}.md"
+        report.write_text("The person must choose the policy.\n")
+        log = self.root / f"{aid}.jsonl"
+        text = f"artifact: {report}\nverdict: BLOCKED\nblocker: The person must choose the policy."
+        log.write_text(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
+                       + "\n" + json.dumps({"type": "turn.completed"}) + "\n")
+        self._finish_blocked(aid, terminal=classify_codex_result(text))
+        return str(report)
+
+    def _owner_kind(self, aid):
+        return self.replacement.created_as(self.jobs, W._rows(self.jobs)[aid][1])
+
+    def _observe_blocked_owner(self):
+        metadata = self._metadata
+        self._metadata = lambda aid, *args, **kwargs: {
+            **metadata(aid, *args, **kwargs),
+            "log_file": str(self.root / f"{aid}.jsonl"),
+            "artifact_root": str(self.reports),
+        }
+        initial = unique_attempt_id("att-policy-owner")
+        self._register(initial)
+        self._blocked_result(initial)
+        result = self._cli_start()
+        self.assertEqual(result["state"], "running")
+        owner = result["owner_attempt_id"]
+        self.assertNotEqual(owner, initial)
+        self.assertEqual(self._owner_kind(owner), "observed")
+        self.assertEqual(len(self.launches), 1)
+        return owner
+
+    def _assert_awaiting_answer(self, aid, report, launches):
+        for _ in range(2):
+            result = self._cli_start()
+            self.assertEqual((result["state"], result.get("reason"), len(self.launches)),
+                             ("needs-attention", "owner-blocked", launches))
+            self.assertEqual(result["required_action"], "answer-blocked-owner")
+            self.assertEqual(result["owner_attempt_id"], aid)
+            self.assertEqual(result["owner_report"], report)
+            self.assertIn("--attempt-id " + aid, result["correction_command"])
+        return result
+
+    def test_first_unanswered_blocked_owner_gets_one_observation(self):
+        owner = self._observe_blocked_owner()
+        self._assert_awaiting_answer(owner, self._blocked_result(owner), launches=1)
+
+    def test_observation_cannot_repeat_when_the_latest_claim_is_missing(self):
+        owner = self._observe_blocked_owner()
+        report = self._blocked_result(owner)
+        family = W._rows(self.jobs)[owner][1]["replacement_family_id"]
+        claim = self.replacement._record_path(self.jobs, family)
+        claim.rename(claim.with_suffix(".fixture-moved"))
+        self._assert_awaiting_answer(owner, report, launches=1)
+
+    def test_observation_cannot_repeat_after_an_intervening_runtime_replacement(self):
+        from dispatch_supervisor_terminal import classify_codex_result
+
+        owner = self._observe_blocked_owner()
+        crash = classify_codex_result("", process_exit=1)
+        self.assertTrue(self.contract.close_attempt_row(self.jobs, owner, crash.note, evidence=crash.evidence()))
+        resumed = self._cli_start()
+        self.assertEqual(resumed["state"], "running")
+        successor = resumed["owner_attempt_id"]
+        self.assertEqual(self._owner_kind(successor), "runtime")
+        self._assert_awaiting_answer(successor, self._blocked_result(successor), launches=2)
+
+    def test_correct_carries_the_answer_and_renews_one_observation(self):
+        import shlex
+
+        owner = self._observe_blocked_owner()
+        waiting = self._assert_awaiting_answer(owner, self._blocked_result(owner), launches=1)
+        answer = self.root / "answer.txt"
+        answer.write_text("Use the approved policy.")
+        result = self._cli(shlex.split(waiting["correction_command"])[2:] + ["--message-file", str(answer)])
+        self.assertEqual(result["state"], "running")
+        corrected = result["owner_attempt_id"]
+        self.assertEqual(self._owner_kind(corrected), "corrected")
+        self.assertIn(answer.read_text(), self.delivered_prompts[corrected])
+        self._blocked_result(corrected)
+        observed = self._cli_start()
+        self.assertEqual(observed["state"], "running")
+        successor = observed["owner_attempt_id"]
+        self.assertEqual(self._owner_kind(successor), "observed")
+        self._assert_awaiting_answer(successor, self._blocked_result(successor), launches=3)
+
+    def test_capacity_exit_still_starts_a_capacity_replacement(self):
+        from dispatch_supervisor_terminal import classify_runtime_failure
+
+        aid = unique_attempt_id("att-capacity-owner")
+        self._register(aid)
+        capacity = classify_runtime_failure(
+            "codex", event="turn.failed", process_exit=70, structured_code="usageLimitExceeded")
+        self.assertTrue(self.contract.close_attempt_row(self.jobs, aid, capacity.note, evidence=capacity.evidence()))
+        receipt = self._cli_start()
+        self.assertEqual(receipt["state"], "running")
+        self.assertEqual(self._owner_kind(receipt["owner_attempt_id"]), "capacity")
+        self.assertEqual(len(self.launches), 1)
 
     def _append_legacy_race_event(self, **event):
         path = self.root / "legacy-race-events.jsonl"

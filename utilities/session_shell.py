@@ -768,11 +768,13 @@ def _lifecycle_owner(harness: str, sid: str, env: dict):
     return current, env
 
 
-def lifecycle(harness: str, event: str, sid: str, *, env=None, source: str = "") -> None:
+def lifecycle(harness: str, event: str, sid: str, *, env=None, source: str = "",
+              seq: int | None = None) -> None:
     """Silent native hook report, separate from all prompt classification.
 
     A start carries the native's own start reason (``clear`` keeps the process and its
-    model, spec E9 rule 34 (f))."""
+    model, spec E9 rule 34 (f)). A caller can capture ``seq`` in monotonic
+    microseconds before a read that could outlast a later event."""
     env = os.environ if env is None else env
     native_model = env.get("HEARTING_SHELL_NATIVE_MODEL")
     if harness not in HARNESSES or not _SID.fullmatch(sid or ""):
@@ -792,9 +794,11 @@ def lifecycle(harness: str, event: str, sid: str, *, env=None, source: str = "")
     endpoint, token = env.get("HEARTING_SHELL_SOCKET"), env.get("HEARTING_SHELL_TOKEN")
     if not endpoint or not token:
         return
-    import time
+    if seq is None:
+        import time
+        seq = time.monotonic_ns() // 1000
     req = {"op": "event", "harness": harness, "sid": sid, "event": event,
-           "token": token, "pid": me["pid"], "start": me["start"], "seq": time.monotonic_ns() // 1000}
+           "token": token, "pid": me["pid"], "start": me["start"], "seq": seq}
     if isinstance(native_model, str) and 0 < len(native_model) <= 128 and all(ord(c) >= 32 and ord(c) != 127 for c in native_model):
         req["native_model"] = native_model
     if event == "start" and source in {"startup", "resume", "clear", "compact"}:
