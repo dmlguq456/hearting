@@ -1697,7 +1697,9 @@ They use the exact PID/start, group and tagged-descendant observation, preserve
 committed results and completed stage markers, and retain corrections for the
 same route's continuation. Live or unobservable processes retain protection
 from closure and replacement. A process reobserved as a zombie after an environment read
-denial has exited; a still-live denied environment remains unobservable.
+denial has exited; a still-live denied environment remains unobservable, and the start gate
+detail, replacement refusal and supervision notice of that wait name it `blocker_pid=<pid>`
+(the first seen, `+N` for more): maybe another task's process; look, not signal.
 `start` distinguishes running, exited and unobservable owners.
 
 ### §5.10c. Unit Route — One Unit, No Owner

@@ -807,7 +807,8 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
             return ContinuationDecision(False, "wait", ("owner-process-" if action == "owner" else
                 "replacement-process-") + process.state,
                 "same-command", "Once the exact owner and its unregistered children are seen to have exited "
-                "(registered resource runs may keep running).", process.reason)
+                "(registered resource runs may keep running).", process.reason
+                + (f":{process.blocker}" if getattr(process, "blocker", "") else ""))
     if action in {"replacement", "replacement-budget"}:
         if facts.get("competing_successor"):
             return ContinuationDecision(False, "protected", "automatic-replacement-exhausted", "report")

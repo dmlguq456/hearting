@@ -90,7 +90,8 @@ BAR = re.compile(r"│ ─*━+─* *│")
 
 
 def find(rows, word):
-    return next((i for i, row in enumerate(rows) if word in row), -1)
+    # 12-02: the tab row ends ` │ 기록` or, on an English screen, ` │ Records` (`session_shell_tab_names_en_1202.test.py`).
+    return next((i for i, row in enumerate(rows) if word in row or word == TAB_ROW and " │ Records" in row), -1)
 
 
 def heads(rows):

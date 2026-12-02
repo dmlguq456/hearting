@@ -29,6 +29,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('shell_succession_fixture', ROOT/'utilities/session_shell_pty.test.py')
 fixture = importlib.util.module_from_spec(spec); sys.modules[spec.name] = fixture; spec.loader.exec_module(fixture)
+# 12-02: the tab row ends in the records tab's name in the screen language (`… │ 기록`, `… │ Records`): both, from the catalog.
+TAB_ROW_ENDS = tuple(' │ '+word for word in json.loads((ROOT/'tools/i18n/messages.json').read_text(encoding='utf-8'))
+                     ['messages']['fleet.session_panel.tab_records'].values())
 
 NATIVE = r"""
 import json,os,select,subprocess,socket,sys,time,tty
@@ -489,16 +492,18 @@ class SessionShellSuccessionTest(unittest.TestCase):
         the one other change, see below).
         """
         differing = [index for index, (a, b) in enumerate(zip(after, before)) if a != b]
-        # 12-01: the tab row (`작업 │ 요청 │ 기록`) stands right under NOW, so the notice line, which is content of the block above it,
-        # pushes that row one down (the spacer under it gives the row up): the two rows that differ are the notice and the tab row moved.
-        if len(differing) == 2 and differing[1] == differing[0]+1 and after[differing[1]] == before[differing[0]] and '작업' in before[differing[0]]:
+        # 12-01: the tab row (`작업 │ 요청 │ 기록`; 12-02: in the screen language) stands right under NOW, so the notice line, which is
+        # content of the block above it, pushes that row one down (the spacer under it gives the row up): the two rows that differ are the
+        # notice and the tab row moved.
+        if len(differing) == 2 and differing[1] == differing[0]+1 and after[differing[1]] == before[differing[0]] \
+                and any(end in before[differing[0]] for end in TAB_ROW_ENDS):
             return bool(re.search(pattern, after[differing[0]]))
         # 12-02: the row under the tab row is its rule (`━` under the shown tab), so it moves down with the tab row: three rows differ.
         if len(differing) == 3 and differing[2] == differing[0]+2 and after[differing[1]:differing[2]+1] == before[differing[0]:differing[1]+1] \
-                and '작업' in before[differing[0]] and '━' in before[differing[1]]:
+                and any(end in before[differing[0]] for end in TAB_ROW_ENDS) and '━' in before[differing[1]]:
             return bool(re.search(pattern, after[differing[0]]))
         # 12-02: so the tab row stands after it as it stood; a notice standing in its place is not the one change.
-        if any(row not in after for row in before if '작업' in row):
+        if any(row not in after for row in before if any(end in row for end in TAB_ROW_ENDS)):
             return False
         if not differing or not re.search(pattern, after[differing[-1]]):
             return False

@@ -1115,7 +1115,9 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         # 11-15 (panel polish 1): the action under a question to answer here.
         "answer_action",
         # 11-17 (route row 5): a frame route whose two legs are done waits for the person's direction.
-        "direction_wait")}
+        "direction_wait",
+        # 12-02: the tab row's names (the panel draws `작업 │ 요청 │ 기록` when a backend sends none).
+        "tab_work", "tab_requests", "tab_records")}
     # Fixed words are English in every language (spec rule 3).
     labels.update(settings="Settings", routes="route", context="context", route_line="route line", worker_box="worker box",
                   rule_motion="rule motion")

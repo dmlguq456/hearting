@@ -2524,9 +2524,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // tab (`fromTab`), so the frame stays alike in every tab. Where the middle stands whole nothing changes.
     const atFrame=choices(),whole=middleNeed(),bare=()=>{keepSpacers=keepMetaGap=keepHeld=false;};
     const spare=view.tabs&&(keepSpacers||keepMetaGap||keepGit&&heldGitRows>0);
-    let gives=spare&&view.tab!=='work'&&render({...arguments[0],tab:'work'},true);
-    if(gives)bare();
+    let gives=spare&&view.tab!=='work'&&render({...arguments[0],tab:'work'},true),cap=0,most=null;
+    // (12-02, with the records and requests tabs' room: where the frame keeps those rows again a row or two higher, what such a tab shows beyond
+    // three, and the second rows, stand as they would there: a taller window never shows them less.)
+    if(gives){const held=need();bare();const freed=held-need();for(let j=1;j<freed&&!cap;j++)if(!render({...arguments[0],tab:'work',height:height+j},true))cap=freed-j;}
+    if(cap){const was=choices(),over=overBudget;overBudget=()=>need()>budget-cap;ladder();giveBack();most={memTwo,msgTwo,...take};overBudget=over;restore(was);}
     ladder();giveBack();
+    if(most){memTwo=Math.min(memTwo,most.memTwo);msgTwo=Math.min(msgTwo,most.msgTwo);for(const k of ['MEM','MESSAGES','BACKLOG'])take[k]=Math.min(take[k],Math.max(3,most[k]));}
     if(spare&&view.tab==='work'&&middleNeed()<whole){
       const shown=middleNeed(),laid=choices();restore(atFrame);bare();ladder();giveBack();
       gives=middleNeed()>shown;if(!gives)restore(laid);
