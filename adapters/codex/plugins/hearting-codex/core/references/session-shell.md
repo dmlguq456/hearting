@@ -501,7 +501,7 @@ the repository and the session together (and the two buttons), then GIT, PEERS, 
 
 **Tabs (12-01, the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures).** Beside the
 native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; one empty row then parts it from
-QUESTIONS): `작업 N │ 요청 N │ 기록`, the shown tab bright and bold, the others dim; `작업`'s `N` is the route box head's count, `요청`'s the
+QUESTIONS): `작업 N │ 요청 N │ 기록` (the screen language's names; English `Work N │ Requests N │ Records`), the shown tab bright and bold, the others dim; `작업`'s `N` is the route box head's count, `요청`'s the
 received requests still open or partial (none: no number; short of cells `작업`'s goes first; 12-02).
 - **작업 (work)**, a new window's tab: the route box, its `direct` and `dispatch` zones whole and its `request` zone folded to the one request
   that comes first (the order below) and `+N` on its rule (or the lower border), so the zone is three rows at most. A press on `+N` shows the
