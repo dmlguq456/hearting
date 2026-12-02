@@ -453,7 +453,7 @@ the two buttons stand on the bottom layout's first row alone, wherever this sect
 - **STATUS** is its head alone at every size: ` STATUS 5                  ›`, the number the whole count the board shows (what is in progress,
   `session_status.panel_items`'s `total`; none for zero). No item row and no press on an item.
 - **BACKLOG** shows `+N` for all distinct named topics with open work. A readable document with no such topic shows `+0`. A partial read appends `+` to the observed count. With no topic count available the panel omits the number. The expanded head and both folded buttons use this same value.
-  Under the head, up to five ranked topic names appear (three until 12-02). The highest-priority job in each campaign and topic determines its place; ties keep document order. Press a name to read its jobs and details on the board. Ungrouped jobs stay accessible on the board.
+  Under the head, up to five topic names appear (three until 12-02). Each campaign and topic stands by its first job in the panel's order (12-03: the smallest `priority:` first, a topic with no ranked job after; the newest `date:` first within that, then document order). Press a name to read its jobs and details on the board. Ungrouped jobs stay accessible on the board; a document with no topic lists its first jobs in that order instead.
 No document, or one that cannot be read: the word plain dim, no count, no item, a press still opens the popup; no artifact root: neither part.
 **One rule (11-22): the two parts never take a row from anything else**, and (11-26, the person: "나머지는 일단 그대로") B's forms move nothing else:
 the rows are allotted as they were before B, the forms B replaced still counted (`heldRows`: the GIT row's place; STATUS's first three items and
@@ -461,7 +461,7 @@ BACKLOG's first three, as many as each document has; each message's two rows), b
 then the parts fitted in that order (the empty rows, the BACKLOG rows, MESSAGES and MEM folding, the STATUS rows, then the two heads together;
 at no height is a BACKLOG row left short while an empty row is left). B's rows use fewer of those rows; what they leave goes, in this order, to
 the messages (one row each, as many as stood before), the SESSION rule over MODEL's own row (where the head had taken MODEL's row, below), the
-BACKLOG items the person ranked (the last go first short of rows), then the rule over the equipment (below: a rule gives way before what is read,
+BACKLOG items (the person's priority, then the newest; the last go first short of rows), then the rule over the equipment (below: a rule gives way before what is read,
 as the rule above the last row always did); what is left stands empty above MESSAGES, where the panel's free rows stand. So NOW, QUESTIONS, the
 route box, PEERS, MODEL, TITLE, MEM, RESOURCES, USAGE, the notices and the last row have the rows, the places and the form they have without
 B, and none has more; a message that had folded stays folded. Where the two heads do not stand the REPO row ends in the two buttons,
@@ -519,7 +519,7 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   `requestForms` form (two rows or one), scrolling short of rows. MESSAGES under it: five, long ones on two rows as MEM's (12-02; short
   of rows second rows go, oldest first, then to three).
 - **기록 (records)**: STATUS, BACKLOG and MEM under QUESTIONS, one after another, each as a section (the name at the row's start, `›` at its end):
-  STATUS its head alone, BACKLOG `BACKLOG 39 · 128 ›` (topics · jobs; `+39` without a job count) and the ranked items, MEM its records on up to
+  STATUS its head alone, BACKLOG `BACKLOG 39 · 128 ›` (topics · jobs; `+39` without a job count) and its first items (priority, then newest), MEM its records on up to
   two rows each (12-02: five of each; short of rows MEM's second rows go, oldest first, then both lists to three, then as before). The head under
   REPO lists neither part: they live here.
 

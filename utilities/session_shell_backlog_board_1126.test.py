@@ -143,11 +143,14 @@ class ReadingTest(unittest.TestCase):
 
 class PanelRowsTest(unittest.TestCase):
     def test_the_newest_discuss_first_then_the_other_newest_and_the_four_values(self):
-        # 11-26 (panel B; the person: "백로그는 사용자가 말한 우선순위로 최대 3개 정도만 띄우고"): the panel's rows are the items with a `priority:` line
-        # alone (the order the person gave, 1 first; the same number in the document's order), five at most (12-02), each with its four values; with none
-        # ranked the panel has no row (no date or Discuss fills a place). (The test's name is the scheme-A order it replaced.)
+        # 11-26 (panel B; the person: "백로그는 사용자가 말한 우선순위로 최대 3개 정도만 띄우고"): the panel's rows come by the `priority:` line
+        # (the order the person gave, 1 first), five at most (12-02), each with its four values. 12-03 ("애초에 백로그에 최근것 + 중요도가 모두
+        # 고려되어야할것 같은데"): the same number the newest first, then the unranked ones the newest first, so with none ranked the newest stand.
+        # (The test's name is the scheme-A order it replaced.)
         from fleet import session_status
-        self.assertEqual(session_status.panel_backlog_items(parse(SAMPLE), "")[0], [])
+        self.assertEqual([i["text"] for i in session_status.panel_backlog_items(parse(SAMPLE), "")[0]], [
+            "Sample panel head hides the count", "Sample routing note to keep", "Sample worker leg runs twice",      # 11-26, the document's order
+            "Sample question popup forgets the answer", "Sample route resume loses its stage"])
         ranked = (SAMPLE.replace("  state: waiting\n", "  state: waiting\n  priority: 1\n")                       # Sample undated job
                   .replace("  note: Sample note that says what was seen.\n", "  note: Sample note that says what was seen.\n  priority: 2\n")   # route resume
                   .replace("  area:  ROUTING\n", "  area:  ROUTING\n  priority: 2\n")                              # routing note
@@ -157,11 +160,14 @@ class PanelRowsTest(unittest.TestCase):
         self.assertEqual(total, 8)
         self.assertEqual([(i["text"], i["kind"], i["state"], i["area"], i["date"]) for i in items], [
             ("Sample undated job", "task", "waiting", "panel", ""),                                   # (its area the first-written name: `panel`)
-            ("Sample route resume loses its stage", "fix", "ready", "Routing", "2026-11-24"),         # 2, first in the document
-            ("Sample routing note to keep", "note", "", "Routing", "2026-11-26"),                     # 2, later (its area the first-written name)
-            ("Sample same title", "fix", "", "", "2026-11-20")])                                       # 7 (12-02: five at most, so the fourth stands)
+            ("Sample routing note to keep", "note", "", "Routing", "2026-11-26"),                     # 2, the newer (12-03; its area the first-written name)
+            ("Sample route resume loses its stage", "fix", "ready", "Routing", "2026-11-24"),         # 2, the older
+            ("Sample same title", "fix", "", "", "2026-11-20"),                                        # 7 (12-02: five at most, so the fourth stands)
+            ("Sample panel head hides the count", "task", "", "panel", "2026-11-26")])                # unranked, the newest (12-03)
         items, _ = session_status.panel_backlog_items(parse(ranked), "", first=99)
-        self.assertEqual([i["text"] for i in items], ["Sample undated job", "Sample route resume loses its stage", "Sample routing note to keep", "Sample same title"])
+        self.assertEqual([i["text"] for i in items], ["Sample undated job", "Sample routing note to keep", "Sample route resume loses its stage", "Sample same title",
+                                                      "Sample panel head hides the count", "Sample worker leg runs twice", "Sample question popup forgets the answer",
+                                                      "Sample wrong values everywhere"])      # (`priority: first` is no priority, and its day no day)
         # the key of a panel row is the board's key of the same item; the board neither shows nor takes the priority
         board = session_status.backlog_board(parse(ranked))
         self.assertTrue({i["key"] for i in items} <= {row[0] for row in board["items"]})
@@ -212,6 +218,71 @@ const items=st=>screen(st).filter(l=>/^(▶ |  )  (FIX|TASK|NOTE|TBD) /.test(l))
 
 
 @unittest.skipUnless(NODE, "needs node")
+class RecentRankTest(unittest.TestCase):
+    """12-03 (the person: "애초에 백로그에 최근것 + 중요도가 모두 고려되어야할것 같은데"): the panel's order of a job is its `priority:` (the
+    smaller first, an unranked job after every ranked one), then its `date:` (the newest first, none last), then the document's order."""
+    DAYS = (3, 17, 9, 25, 1, 30, 12, 21, 6, 14)
+    TEN = "## A\n" + "".join("- Job %02d\n  date: 2026-11-%02d\n" % (n, day) for n, day in enumerate(DAYS, 1))
+    NEWEST = ["Job 06", "Job 04", "Job 08", "Job 02", "Job 10", "Job 07", "Job 03", "Job 09", "Job 01", "Job 05"]
+
+    def texts(self, text, first=None):
+        from fleet import session_status
+        parsed = parse(text)
+        items, _total = session_status.panel_backlog_items(parsed, "", **({"first": first} if first else {}))
+        return [i["text"] for i in items]
+
+    def test_scene_1_a_backlog_nobody_ranked_shows_its_newest_jobs(self):
+        self.assertEqual(self.texts(self.TEN), self.NEWEST[:5])
+        self.assertEqual(self.texts(self.TEN, first=99), self.NEWEST)
+
+    def test_scene_2_the_same_rank_shows_the_newest_first(self):
+        self.assertEqual(self.texts(self.TEN.replace("\n  date:", "\n  priority: 1\n  date:"), first=99), self.NEWEST)
+
+    def test_scene_3_ranks_first_then_the_unranked_each_newest_first_and_cut(self):
+        doc = ("## A\n- r2 old\n  priority: 2\n  date: 2026-11-01\n- none new\n  date: 2026-11-30\n- r1 old\n  priority: 1\n  date: 2026-11-02\n"
+               "- r3\n  priority: 3\n  date: 2026-11-29\n## B\n- r2 new\n  priority: 2\n  date: 2026-11-28\n- r1 new\n  priority: 1\n  date: 2026-11-20\n"
+               "- none old\n  date: 2026-11-03\n")
+        order = ["r1 new", "r1 old", "r2 new", "r2 old", "r3", "none new", "none old"]
+        self.assertEqual(self.texts(doc, first=99), order)
+        self.assertEqual(self.texts(doc), order[:5])
+
+    def test_scene_4_no_date_goes_last_in_its_rank_and_an_unread_rank_is_no_rank(self):
+        doc = ("## A\n- no date\n  priority: 1\n- no such day\n  priority: 1\n  date: 2026-02-30\n- two dates\n  priority: 1\n  date: 2026-11-01\n"
+               "  date: 2026-11-02\n- dated\n  priority: 1\n  date: 2026-01-01\n- unranked\n  date: 2026-11-30\n")
+        self.assertEqual(self.texts(doc, first=99), ["dated", "no date", "no such day", "two dates", "unranked"])
+        for value in ("0", "-1", "+1", "1.5", "first", "1234567", "1 2"):
+            body = "## A\n- 하나\n  priority: %s\n  date: 2026-11-30\n- 둘\n  priority: 3\n  date: 2026-11-01\n- 셋\n  date: 2026-11-15\n" % value
+            self.assertEqual(self.texts(body), ["둘", "하나", "셋"], value)
+
+    def test_scene_5_a_topic_stands_by_its_first_job_and_unranked_topics_follow_newest_first(self):
+        from fleet import session_status
+        doc = ("## A\n### Old ranked\n- a1\n  priority: 1\n  date: 2026-10-01\n### Unranked new\n- a2\n  date: 2026-11-30\n"
+               "## B\n### Same rank newer\n- b1\n  priority: 1\n  date: 2026-11-20\n### Same rank older\n- b2\n  priority: 2\n  date: 2026-11-29\n"
+               "- b3\n  priority: 1\n  date: 2026-11-10\n### Unranked old\n- b4\n  date: 2026-11-02\n### Unranked undated\n- b5\n")
+        rows = session_status.panel_ranked_topics(parse(doc))
+        self.assertEqual([row["text"] for row in rows], ["Same rank newer", "Same rank older", "Old ranked", "Unranked new", "Unranked old"])
+        self.assertTrue(all(row["key"].startswith("t:") for row in rows))
+
+    def test_scene_6_the_same_document_read_twice_keeps_one_order(self):
+        from fleet import session_status
+        doc = "## A\n### T\n" + "".join("- Tie %d\n  priority: 2\n  date: 2026-11-11\n" % n for n in range(1, 8))
+        doc += "### U\n- Tie 8\n  priority: 2\n  date: 2026-11-11\n"
+        first, again = (session_status.panel_backlog_items(parse(doc), "") for _ in range(2))
+        self.assertEqual(first, again)
+        self.assertEqual([i["text"] for i in first[0]], ["Tie %d" % n for n in range(1, 6)])
+        self.assertEqual(session_status.panel_ranked_topics(parse(doc)), session_status.panel_ranked_topics(parse(doc)))
+        self.assertEqual([row["text"] for row in session_status.panel_ranked_topics(parse(doc))], ["T", "U"])
+
+    def test_scene_8_the_board_keeps_its_order_and_a_panel_key_opens_on_it(self):
+        from fleet import session_status
+        ranked = self.TEN.replace("\n  date:", "\n  priority: 1\n  date:")
+        boards = [session_status.backlog_board(parse(text)) for text in (self.TEN, ranked)]
+        self.assertEqual([row[0] for row in boards[0]["items"]], [row[0] for row in boards[1]["items"]])
+        items, total = session_status.panel_backlog_items(parse(self.TEN), "")
+        self.assertEqual(total, 10)
+        self.assertTrue({i["key"] for i in items} <= {row[0] for row in boards[0]["items"]})
+
+
 class BoardTest(unittest.TestCase):
     def setUp(self):
         from fleet import session_status

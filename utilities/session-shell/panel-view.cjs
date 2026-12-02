@@ -40,8 +40,8 @@ const MESSAGES_MAX=3,MESSAGES_TAB=5;
 // Every row a press opens ends in that one `›`. The line between CTX and TITLE is gone; `rule motion`'s light runs over the SESSION head's rule alone. Short of rows the SESSION head takes MODEL's value
 // and row (`SESSION Opus 5.5 xhigh ───`), so the rows give way in the order and at the heights they did. What a row shows is cut by the old rule in the cells the indent leaves.
 // 11-26 (panel B, the person's pick; `core/references/session-shell.md`, *Two groups*): beside the native area the REPO group is the one REPO row
-// (`REPO   trial (main ↑2 ↓5)  wt 12`, the Git words in parentheses; no GIT row), PEERS, `STATUS 5 ›` alone and the BACKLOG head with the items the person
-// ranked; the SESSION head is one rule without a word; one still rule stands over RESOURCES (over USAGE where the equipment is folded); a message is
+// (`REPO   trial (main ↑2 ↓5)  wt 12`, the Git words in parentheses; no GIT row), PEERS, `STATUS 5 ›` alone and the BACKLOG head with the items the backend
+// chose; the SESSION head is one rule without a word; one still rule stands over RESOURCES (over USAGE where the equipment is folded); a message is
 // one row with its time at the right end. The rows are still allotted by the forms before B (`heldRows`), so nothing else moves (the pool, below).
 // 11-16 (the person: "메모리도 메시지랑 같은 맥락이야"): MEM shows the newest MEM_MAX records at most, each its
 // dim head row and its headline on up to two rows (spec rule 46 (b)). 11-18 (the person: "MEM는 최대 최근 3개만 띄워도 되겠다"): three at most.
@@ -822,7 +822,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       for(let keep=total;keep>=1;keep--){const row=build(keep);if(size(row)<=room)return row;}
       return cut(build(1),room);
     };
-    // (11-26, panel B: STATUS lists nothing and BACKLOG lists the ranked items in the state-first form: `listHeadOf` and `backlogLine`, below.)
+    // (11-26, panel B: STATUS lists nothing and BACKLOG lists the items the backend chose in the state-first form: `listHeadOf` and `backlogLine`, below.)
     // 11-15 (the person: "현황은 REPO 옆에 버튼을 만드는게 나을거 같은데"), 11-20 ("현황은 미리보기 없이 버튼만 만들자"), 11-21 (the person: "버튼을 REPO의 아래에
     // 각각을 두고 +? 숫자 띄우고 백로그랑 현황을 나열하자" / "각각 3줄 정도씩 목록으로 만들고 추가분을 +? 형식으로"): beside the native area the REPO group ends in a STATUS
     // part and a BACKLOG part, each a section head (` STATUS +2        ›`, one cell in, no rule, a press opens that popup) and its first three items (one row each; a press
@@ -937,7 +937,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       {const peerParts=peerRow(inner-IND-labelWidth);if(peerParts.length){gitRows.add(top.length);top.push(labelled('PEERS',peerParts));}}
       // 11-21: the STATUS and BACKLOG parts: each a head and its items (what a part shows is chosen after the layout, below).
       // 11-26 (panel B; the person: "STATUS는 그냥 버튼만 만들고 목록은 없애는게 좋겠어. 백로그는 사용자가 말한 우선순위로 최대 3개 정도만 띄우고"): STATUS is
-      // its head alone, `STATUS 5 ›`, at every size; BACKLOG its head and the items the backend chose by the person's priority (three at most). The rows
+      // its head alone, `STATUS 5 ›`, at every size; BACKLOG its head and the items the backend chose (12-03: the person's priority, then the newest; three at most). The rows
       // the items took before B are held as they were (STATUS's first three items, BACKLOG's first three, as many as the document has), so the rest
       // of the panel keeps its rows; the BACKLOG items stand on those held rows (below, `held`).
       for(const [name,doc] of [['STATUS',statusDoc],['BACKLOG',backlogDoc]]){
@@ -2583,7 +2583,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // STATUS's and BACKLOG's first items and each message's second row counted, `heldRows`), so no other part of the panel stands elsewhere or shows
     // less or more. B's rows use fewer of them; what they leave (`pool`) goes, in this order, to the messages (one row each, as many as stood before:
     // they always have those rows), the SESSION rule over MODEL's own row (where the head had taken MODEL's row: it parts the two groups), the
-    // BACKLOG items the person ranked (the first ones; short of rows the last go), then the rule over the equipment (`RESOURCES`, or `USAGE` where
+    // BACKLOG items the backend chose (the first ones; short of rows the last go), then the rule over the equipment (`RESOURCES`, or `USAGE` where
     // the equipment is folded: a rule gives way before what is read, as the rule above the last row always did). What is left stands empty above
     // MESSAGES, where the panel's free rows stand (no other part takes it: a message that had folded stays folded, as the route box and the
     // question come first).
