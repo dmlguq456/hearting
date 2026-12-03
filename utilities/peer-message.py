@@ -5810,6 +5810,18 @@ def steward_target_slot(targets, target):
     return scoped if scoped in targets or collision else key
 
 
+def _write_steward_target(targets, entry):
+    """Keep the newest entry at the legacy slot, preserving other harnesses' evidence."""
+    key = entry.get("session_id") or entry.get("name") or "-"
+    slot = steward_target_slot(targets, entry)
+    if slot != key:
+        targets.pop(slot, None)
+        previous = targets.get(key)
+        if isinstance(previous, dict) and previous.get("harness") != entry.get("harness"):
+            targets[f"{previous.get('harness')}:{key}"] = previous
+    targets[key] = entry
+
+
 def steward_evidence_order(entry):
     revision = entry.get("revision")
     if isinstance(revision, int):
@@ -5865,7 +5877,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         if restoring and (key in targets or len(targets) >= _STEWARD_TARGETS_MAX
                           or steward_target_removed(data.get("removed_targets"), entry)):
             return False
-        if not restoring:
+        # A fresh, dated observation can win a target claim.
+        if not restoring and source in ("start", "watch") and steward_evidence_order(entry) >= 0:
             entry["revision"] = revision
         previous_entries = [targets.get(key)]
         if not restoring and to.get("session_id") and to.get("name"):
@@ -5890,16 +5903,16 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     break
         if start_ts is missing and source == "start":
             start_ts = ts
-        targets[key] = entry
         if start_ts is not missing:
-            targets[key]["start_ts"] = start_ts
+            entry["start_ts"] = start_ts
         if to.get("pane"):
-            targets[key]["pane"] = to["pane"]
+            entry["pane"] = to["pane"]
             # The server the pane was seen on (start, watch, wait) makes the pane id exact;
             # an entry without one stays on the check (steward_check._window_closed_target).
             if isinstance(to.get("server"), str) and to["server"]:
-                targets[key]["server"] = to["server"]
-            targets[key].update({field: to[field] for field in ("namespace", "start_process") if field in to})
+                entry["server"] = to["server"]
+            entry.update({field: to[field] for field in ("namespace", "start_process") if field in to})
+        _write_steward_target(targets, entry)
         data["targets"] = targets
         data["updated"] = max(ts, data.get("updated") or "") if restoring else ts
         data["revision"] = revision
@@ -6078,9 +6091,10 @@ def _apply_steward_selection(data, selection, ts, revision):
     for key, target in chosen.items():
         slot = steward_target_slot(targets, target)
         old = targets.get(slot) or current.get(key, {})
-        targets[slot] = {"harness": key[0], "session_id": key[1], "name": target.get("name"),
-                         "kind": "select", "ts": ts, "source": "explicit", "revision": revision,
-                         **{k: old[k] for k in ("pane", "server", "namespace", "start_process", "start_ts") if k in old}}
+        _write_steward_target(targets, {
+            "harness": key[0], "session_id": key[1], "name": target.get("name"),
+            "kind": "select", "ts": ts, "source": "explicit", "revision": revision,
+            **{k: old[k] for k in ("pane", "server", "namespace", "start_process", "start_ts") if k in old}})
     data["removed_targets"] = cuts
     _trim_steward_targets(targets, selecting=True)
     after = project(markers | {me: data})
