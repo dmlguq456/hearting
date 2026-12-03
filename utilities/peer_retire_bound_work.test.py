@@ -20,10 +20,15 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import dispatch_contract as dispatch
+import dispatch_completion_join as completion
 import dispatch_contract_process as processes
 import dispatch_pending_delivery as delivery
+import dispatch_seat_handover as handover
+import dispatch_terminal_commit as terminal
+import owner_route_binding
 import peer_obligations as obligations
 import route_parent_close as parent_close
+import session_tidy
 from route_identity import route_hash, route_id_from_hash
 from workflow_state import WorkflowLedger
 
@@ -38,6 +43,7 @@ spec.loader.exec_module(steward)
 class RetireBoundWorkTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}))
         self.jobs = self.root / "jobs.log"
         self.identity = dict(harness="codex", session_id="sid-fixture", name="fixture",
                              pane="w1:pFixture", native_pid=424242, native_start="2")
@@ -97,19 +103,21 @@ class RetireBoundWorkTest(unittest.TestCase):
                          "pruned")
         return delivery.tombstone_path(path)
 
-    def ready(self, *, executor=None, include_parent=True, retiring=False):
+    def ready(self, *, executor=None, include_parent=True, retiring=False, session_id=None):
+        session_id = session_id or self.identity["session_id"]
         with processes.process_table_scan_scope(fresh=True):
             work, state = obligations.bound_work_for_pane(
-                self.identity["pane"], "codex", self.identity["session_id"], jobs=self.jobs,
+                self.identity["pane"], "codex", session_id, jobs=self.jobs,
                 execution_attempt_ids=(executor,) if executor else (), include_parent=include_parent,
                 retiring=retiring)
-        self.assertEqual(state, "observed")
         if not retiring:
+            self.assertEqual(state, "observed")
             self.assertTrue(work)
         return obligations.pane_readiness(
             server="default", pane=self.identity["pane"], harness="codex",
-            session_id=self.identity["session_id"], pid_birth="424242:2", identity_verified=True,
-            native_turn="idle", bound_work=work, purpose="retire" if retiring else "completion")
+            session_id=session_id, pid_birth="424242:2", identity_verified=True,
+            native_turn="idle", bound_work=work, bindings_state=state,
+            purpose="retire" if retiring else "completion")
 
     def cancelled_row(self):
         return self.row("cancelled", note=parent_close.NOTE, failure_class="cancelled",
@@ -130,7 +138,7 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.outcome_path.write_text(json.dumps({**self.route, "terminal_gate_proven": True,
                                                 "terminal_owner_attempt_id": row["attempt_id"]}))
 
-    def assert_refused(self, state, blockers, detail):
+    def assert_refused(self, state, blockers, detail, *, reason=None):
         duty = {"id": "retire-fixture", "state": "pending", "intent": {"identity": self.identity}}
         store = SimpleNamespace(get=lambda _: duty, update=lambda *a, **kw: None)
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -150,8 +158,9 @@ class RetireBoundWorkTest(unittest.TestCase):
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = steward.cmd_retire(argparse.Namespace(target="fixture", _resume_request_id=duty["id"]))
         self.assertEqual(code, 0)
+        reason = reason or f"bound-registered-work-{state}"
         self.assertEqual(stdout.getvalue(),
-                         f"retired=false reason=bound-registered-work-{state} agent=codex name=fixture "
+                         f"retired=false reason={reason} agent=codex name=fixture "
                          "pane=w1:pFixture pending=true request_id=retire-fixture detail="
                          f"{detail}\n")
         self.assertEqual(stderr.getvalue(),
@@ -188,14 +197,48 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.assert_refused("pending", [(owner, "registered-route-open")],
                             "이 세션이 맡긴 route가 아직 열려 있어 답이나 실행을 기다립니다")
 
-    def test_retire_refuses_unread_delivery_on_a_closed_route(self):
-        row = self.row("unread")
+    def test_retire_holds_committed_delivery_before_materialization_until_pruned(self):
+        row = self.row("unread", note="dead-worker-blocked", failure_class="blocked")
         self.stamp_delivery(row)
         self.write_rows(("done", row))
         self.closed_pass(row)
-        self.create_delivery(row)
         self.assert_refused("pending", [(row, "registered-delivery-unread")],
                             "이 세션이 아직 받지 않은 결과가 있습니다")
+        path = completion.materialize_pending_delivery(self.jobs, self.fields("done", row))
+        self.assertIsNotNone(path)
+        self.assert_refused("pending", [(row, "registered-delivery-unread")],
+                            "이 세션이 아직 받지 않은 결과가 있습니다")
+        identity = self.root, row["parent_sid"], row["delivery_id"]
+        delivery.claim(*identity, claim_owner="fixture", lease_seconds=30)
+        delivery.ack(*identity, acked_by="fixture")
+        self.assertEqual(self.ready(retiring=True).state, "ready")
+        read = delivery.read
+
+        def prune_before_read(*args):
+            self.assertEqual(delivery._prune_record(path, path.stat().st_mtime, None, blocking=True),
+                             "pruned")
+            return read(*args)
+
+        with patch.object(delivery, "read", side_effect=prune_before_read):
+            self.assertEqual(self.ready(retiring=True).state, "ready")
+        tombstone = delivery.tombstone_path(path)
+        legacy = json.loads(tombstone.read_text())
+        del legacy["terminal_state"]
+        tombstone.write_text(json.dumps(legacy))
+        self.assertEqual(self.ready(retiring=True).state, "ready")
+
+    def test_retire_observes_the_same_owner_delivery_admission_as_the_queue(self):
+        row = self.row("withheld", workflow_completion="runtime-v1")
+        self.stamp_delivery(row)
+        self.write_rows(("done", row))
+        self.closed_pass(row)
+        for gate, expected in (("pending", "ready"), ("unknown", "unknown"), ("complete", "pending")):
+            with self.subTest(gate=gate), patch.object(
+                    terminal, "owner_completion_state", return_value=terminal.CompletionState(gate)):
+                if gate != "complete":
+                    self.assertIsNone(completion.materialize_pending_delivery(
+                        self.jobs, self.fields("done", row)))
+                self.assertEqual(self.ready(retiring=True).state, expected)
 
     def test_retire_finds_unread_delivery_without_a_pointer_on_the_row(self):
         row = self.row("extra", note="dead-worker-blocked", failure_class="blocked")
@@ -219,13 +262,14 @@ class RetireBoundWorkTest(unittest.TestCase):
 
     def test_retire_refuses_unverifiable_process_or_delivery(self):
         row = self.row("unverifiable")
-        self.stamp_delivery(row)
         self.write_rows(("done", row))
         self.closed_pass(row)
         with patch.object(processes, "_attempt_process_quiescence_impl", return_value=
                           processes.ProcessQuiescence("unverifiable", "fixture-unverifiable")):
             self.assert_refused("unknown", [(row, "registered-process-unknown")],
                                 "맡긴 일의 프로세스가 아직 실행 중인지 확인하지 못했습니다")
+        self.stamp_delivery(row)
+        self.write_rows(("done", row))
         path = self.create_delivery(row)
         path.write_text("{")
         self.assert_refused("unknown", [(row, "registered-delivery-unknown")],
@@ -243,6 +287,120 @@ class RetireBoundWorkTest(unittest.TestCase):
             "2026-12-02T", "2026-12-03T", 1)
         older = "\t".join(self.fields("done", old)) + "\n"
         self.jobs.write_text(later + older)
+        self.assertEqual(self.ready(retiring=True).state, "ready")
+
+    def test_retire_open_route_cannot_rank_a_row_with_an_unreadable_timestamp(self):
+        target = self.row("bad-timestamp")
+        sibling = self.row("sibling", parent_sid="sid-other")
+        for damaged in (target, sibling):
+            with self.subTest(row=damaged["attempt_id"]):
+                fields = []
+                for status, row in (("done", sibling), ("open", target)):
+                    entry = self.fields(status, row)
+                    if row is damaged:
+                        entry[0] = "unreadable-timestamp"
+                    fields.append(entry)
+                self.jobs.write_text("".join("\t".join(row) + "\n" for row in fields))
+                self.assert_refused("unknown", [(target, "registered-route-unknown")],
+                                    "맡긴 route가 아직 열려 있는지 확인하지 못했습니다")
+                self.closed_pass(target)
+                self.assertEqual(self.ready(retiring=True).state, "ready")
+                self.outcome_path.unlink()
+
+    def test_retire_conflicting_attempt_bindings_are_order_independent(self):
+        old = self.row("duplicate")
+        self.closed_pass(old)
+        other_route = {**self.route, "slug": "another-fixture"}
+        other_route["route_hash"] = route_hash(other_route)
+        other_route["route_id"] = route_id_from_hash(other_route["route_hash"])
+        other_path = self.root / (other_route["route_id"] + ".json")
+        other_path.write_text(json.dumps(other_route))
+        self.write_rows(("done", old), ("done", old))
+        self.assertEqual(self.ready(retiring=True).state, "ready")
+        for parent in (old["parent_sid"], "sid-other"):
+            new = {**old, "route_file": str(other_path), "route_id": other_route["route_id"],
+                   "route_hash": other_route["route_hash"], "parent_sid": parent}
+            for rows in ((("done", old), ("open", new)), (("open", new), ("done", old))):
+                with self.subTest(parent=parent, first=rows[0][0]):
+                    self.write_rows(*rows)
+                    self.assert_refused("unknown", [], "이 세션에 맡긴 일의 기록을 읽지 못했습니다",
+                                        reason="registered-bindings-unavailable")
+
+    def test_retire_refuses_a_malformed_registry_before_exit(self):
+        active = self.row("active-with-malformed-neighbor")
+        self.write_rows(("open", active))
+        with self.jobs.open("a") as stream:
+            stream.write("torn\tregistry\trow\n")
+        self.assert_refused("unknown", [], "이 세션에 맡긴 일의 기록을 읽지 못했습니다",
+                            reason="registered-bindings-unavailable")
+
+    def test_retire_route_free_review_and_verification_use_process_and_delivery(self):
+        for worker in ("review", "stage"):
+            with self.subTest(worker=worker):
+                row = self.row(worker, route=False, worker_type=worker, dispatch_depth="1",
+                               transport="headless", registered_worker="1",
+                               execution_surface="registered-headless", launch_lifecycle="detached")
+                self.stamp_delivery(row)
+                self.write_rows(("done", row))
+                path = completion.materialize_pending_delivery(self.jobs, self.fields("done", row))
+                self.assertIsNotNone(path)
+                self.assert_refused("pending", [(row, "registered-delivery-unread")],
+                                    "이 세션이 아직 받지 않은 결과가 있습니다")
+                self.prune_delivery(row, path)
+                self.assertEqual(self.ready(retiring=True).state, "ready")
+                self.write_rows(("open", row))
+                self.assertNotEqual(self.ready(retiring=True).state, "ready")
+                self.write_rows(("done", {**row, "route_hash": self.route["route_hash"]}))
+                self.assertEqual(self.ready(retiring=True).blockers,
+                                 ((row["attempt_id"], "", "registered-route-unknown"),))
+
+    def test_retire_open_owner_keeps_route_through_later_stages_and_handover(self):
+        owner_session = "sid-owner"
+        compiler = owner_route_binding.ROUTE
+        stamp = self.fields("open", {})[0]
+        nested = dict(parent_harness="claude", parent_transport="headless",
+                      parent_sandbox=compiler.WRAPPER_PARENT_SANDBOXES["claude"][0],
+                      child_harness="codex", launch_authority="conductor", status="supported",
+                      probe_source="fixture-probe", probe_time=stamp, failure_class="",
+                      checked_worktree=str(self.root), failure_scope="none", codex_command="ok",
+                      retry_on_isolated_worktree=0)
+        self.route = compiler.compose_route(
+            capability="autopilot-code", capability_mode="dev", shape="staged",
+            graph="execute,test,report", slug="fixture-staged", cwd=self.root,
+            artifact_root=self.root, spec_read="fixture", unassigned=True,
+            dispatch_evidence={"tuples": [nested]}, jobs=self.jobs)
+        self.route_path = self.root / (self.route["route_id"] + ".json")
+        self.outcome_path = self.route_path.with_suffix(".outcome.json")
+        self.route_path.write_text(json.dumps(self.route))
+        owner = self.row("route-owner", route=False, worker_type="owner", dispatch_depth="1",
+                         owner_route_file=str(self.route_path), owner_route_id=self.route["route_id"],
+                         owner_route_hash=self.route["route_hash"], session_id=owner_session,
+                         workflow_completion="runtime-v1", launch_started="1", registered_worker="1",
+                         execution_surface="registered-headless", transport="headless")
+        stage = self.row("other-stage", parent_sid=owner_session,
+                         parent_attempt_id=owner["attempt_id"], dispatch_depth="2", worker_type="stage")
+        expected = ((owner["attempt_id"], self.route["route_id"], "registered-route-open"),)
+        self.write_rows(("open", owner), ("done", stage))
+        binding, state = owner_route_binding.resolve_owner_route_lifecycle(
+            self.jobs, owner_attempt_id=owner["attempt_id"])
+        self.assertEqual((binding.route_id, state),
+                         (self.route["route_id"], "owner-route-launch-binding"))
+        self.assertEqual(self.ready(retiring=True).blockers, expected)
+        self.write_rows(("open", owner), ("open", stage))
+        self.scan = processes.ProcessTableScan({stage["attempt_id"]: ((424243, "30", "S"),)}, {})
+        self.assertEqual(self.ready(retiring=True).blockers, expected)
+        self.scan = processes.ProcessTableScan({}, {})
+        self.write_rows(("done", owner), ("done", {**stage, "worker_type": "review"}))
+        self.assertEqual(self.ready(retiring=True).blockers, expected)
+        successor = "sid-clear-successor"
+        ledger = session_tidy.state_root() / "sessions" / "fixture-handover.jsonl"
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text(json.dumps({
+            "ts": 2, "harness": "codex", "sid": successor, "event": "handover",
+            "from": {"harness": "codex", "sid": self.identity["session_id"]},
+            "bindings": [handover.binding_of(self.jobs, owner)], "source": "clear",
+        }) + "\n")
+        self.assertEqual(self.ready(retiring=True, session_id=successor).blockers, expected)
         self.assertEqual(self.ready(retiring=True).state, "ready")
 
     def test_closed_pass_with_pruned_parent_delivery_is_ready(self):

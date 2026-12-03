@@ -258,6 +258,13 @@ NO_PARENT_ATTEMPT = "-"
 PENDING_DELIVERY_LOG = "dispatch-pending-delivery.log"
 
 
+def route_free_delivery(metadata: dict) -> bool:
+    """A standalone review or verification stage addresses its own attempt."""
+    return (metadata.get("worker_type") in {"review", "stage"}
+            and metadata.get("dispatch_depth") == "1"
+            and not any(metadata.get(key) for key in ROUTE_IDENTITY_METADATA_KEYS))
+
+
 def pending_record_identity(
     metadata: dict[str, str], jobs: Path | None = None
 ) -> tuple[str, str, str]:
@@ -291,9 +298,7 @@ def pending_record_identity(
     # 2026-10-08: the first-NOW stage completed but no pending record could
     # be materialized, leaving the native courier retrying an absent ledger.
     worker_type = metadata.get("worker_type")
-    if (worker_type in {"review", "stage"}
-            and metadata.get("dispatch_depth") == "1"
-            and not any(metadata.get(key) for key in ROUTE_IDENTITY_METADATA_KEYS)):
+    if route_free_delivery(metadata):
         attempt_id = metadata.get("attempt_id", "")
         return (f"{worker_type}:{attempt_id}" if attempt_id else "", f"_{worker_type}",
                 parent_attempt_id or NO_PARENT_ATTEMPT)

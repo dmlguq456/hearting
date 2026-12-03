@@ -6,7 +6,7 @@ from __future__ import annotations
 import contextlib
 from contextlib import contextmanager
 import copy
-from datetime import datetime, timezone
+from datetime import datetime
 import fcntl
 from functools import cache
 import hashlib
@@ -1192,6 +1192,16 @@ def _write_atomic(path: Path, value: dict, *, dir_fd: int | None = None) -> None
                 os.unlink(temporary_name, dir_fd=dir_fd)
 
 
+def _registered_delivery_matches(record, delivery_id, attempt, metadata, carrier):
+    digest = metadata.get("delivery_receipt_digest")
+    revision = metadata.get("delivery_row_revision")
+    return (record.get("delivery_id") == delivery_id
+            and record.get("recipient_kind") == carrier
+            and attempt in record.get("attempt_ids", [])
+            and (not digest or record.get("receipt_digest") == digest)
+            and (not revision or (record.get("row_revisions") or {}).get(attempt) == revision))
+
+
 def _registered_terminal_state(root, storage, delivery_id, attempt_id, metadata,
                                carrier):
     """Return the state of an exactly bound terminal delivery source, if present."""
@@ -1205,17 +1215,9 @@ def _registered_terminal_state(root, storage, delivery_id, attempt_id, metadata,
     try:
         exact = pending.read(root, storage, delivery_id)
         if exact is not None:
-            if (exact.get("delivery_id") != delivery_id
-                    or exact.get("recipient_kind") != carrier
-                    or attempt_id not in (exact.get("attempt_ids") or [])
-                    or exact.get("state") not in {"acked", "rejected", "expired"}):
-                return None
-            expected_digest = metadata.get("delivery_receipt_digest")
-            expected_revision = metadata.get("delivery_row_revision")
-            if expected_digest and exact.get("receipt_digest") != expected_digest:
-                return None
-            if (expected_revision and (exact.get("row_revisions") or {}).get(attempt_id)
-                    != expected_revision):
+            if (exact.get("state") not in pending.TERMINAL_STATES
+                    or not _registered_delivery_matches(
+                        exact, delivery_id, attempt_id, metadata, carrier)):
                 return None
             pending.received_ack_identity(exact, storage, delivery_id)
             return exact["state"]
@@ -4169,54 +4171,81 @@ def execution_attempts_for_processes(processes: Iterable[dict]) -> tuple[str, ..
     return tuple(sorted(attempts))
 
 
-def _retire_deliveries(root, rows):
+def _retire_unmaterialized_delivery(jobs, status, metadata):
+    """Observe whether a result still has a producer waiting to publish it."""
+    from dispatch_completion_join import unpersistable_recipient_kind
+    from dispatch_terminal_commit import owner_completion_state
+
+    if metadata.get("delivery_intent") != "1" or unpersistable_recipient_kind(metadata):
+        return ""
+    if metadata.get("workflow_completion") == "runtime-v1":
+        # The queue withholds owner results while their terminal transaction is
+        # pending. The process and current route still guard work in progress.
+        state = owner_completion_state(jobs, status, metadata).state
+        if state in {"pending", "unknown"}:
+            return "unknown" if state == "unknown" else ""
+    return "pending"
+
+
+def _retire_deliveries(jobs, rows):
     """Current results can include batch notices with no delivery ID on the row."""
+    from dispatch_completion_join import materialize_backstop_due
     import dispatch_pending_delivery as pending
 
     scopes = {}
-    for _, metadata in rows:
-        scopes.setdefault(metadata["parent_sid"], {})[metadata["attempt_id"]] = metadata
+    for status, metadata in rows:
+        scopes.setdefault(metadata["parent_sid"], {})[metadata["attempt_id"]] = (status, metadata)
     unread, unknown = set(), set()
     for recipient, attempts in scopes.items():
         named = {}
-        for attempt, metadata in attempts.items():
-            if delivery_id := metadata.get("delivery_id"):
+        for attempt, (_, metadata) in attempts.items():
+            delivery_id = metadata.get("delivery_id", "")
+            if delivery_id.startswith("delivery-") and _SAFE_ID.fullmatch(delivery_id):
                 named.setdefault(delivery_id, set()).add(attempt)
+            elif metadata.get("delivery_intent") == "1":
+                unknown.add(attempt)
+        directory = pending.record_directory(jobs.parent, recipient)
         try:
-            paths = sorted(pending.record_directory(root, recipient).iterdir())
+            ids = {path.stem for path in directory.iterdir()
+                   if path.name.startswith("delivery-") and path.suffix == ".json"}
         except FileNotFoundError:
-            continue
+            ids = set()
         except OSError:
             unknown.update(attempts)
             continue
-        for path in paths:
-            if not path.name.startswith("delivery-") or path.suffix != ".json":
-                continue
-            expected = named.get(path.stem, set())
+        for delivery_id in sorted(ids | named.keys()):
+            expected = named.get(delivery_id, set())
             members = set()
             try:
-                if not stat.S_ISREG(path.lstat().st_mode):
-                    raise ValueError("delivery-record-not-regular")
-                record = pending.read(root, recipient, path.stem)
+                # Observe the backstop first. If a record is then gone, pruning
+                # wrote its marker before unlinking it. A newly published record
+                # still gets read even when the backstop no longer thinks it is due.
+                due = expected and materialize_backstop_due(jobs.parent, recipient, delivery_id)
+                with contextlib.suppress(FileNotFoundError):
+                    if not stat.S_ISREG((directory / (delivery_id + ".json")).lstat().st_mode):
+                        raise ValueError("delivery-record-not-regular")
+                record = pending.read(jobs.parent, recipient, delivery_id)
                 if record is None:
+                    if due:
+                        for attempt in expected:
+                            state = _retire_unmaterialized_delivery(jobs, *attempts[attempt])
+                            if state == "pending":
+                                unread.add(attempt)
+                            elif state == "unknown":
+                                unknown.add(attempt)
                     continue
                 members = set(record["attempt_ids"]) & attempts.keys()
                 if not (expected or members):
                     continue
-                pending.received_ack_identity(record, recipient, path.stem)
+                pending.received_ack_identity(record, recipient, delivery_id)
                 for attempt in expected:
-                    metadata = attempts[attempt]
-                    if (attempt not in members
-                            or record.get("recipient_kind") != metadata.get("parent_completion_delivery")
-                            or (metadata.get("delivery_receipt_digest") and record["receipt_digest"]
-                                != metadata["delivery_receipt_digest"])
-                            or (metadata.get("delivery_row_revision") and record["row_revisions"].get(attempt)
-                                != metadata["delivery_row_revision"])):
+                    _, metadata = attempts[attempt]
+                    if not _registered_delivery_matches(
+                            record, delivery_id, attempt, metadata,
+                            metadata.get("parent_completion_delivery")):
                         unknown.add(attempt)
                 if record["state"] in pending.OPEN_STATES:
                     unread.update(members - unknown)
-            except FileNotFoundError:  # The delivery may have been acknowledged and pruned.
-                continue
             except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
                 unknown.update(expected | members or attempts)
     return unread, unknown
@@ -4224,61 +4253,54 @@ def _retire_deliveries(root, rows):
 
 def _retire_bound_work(jobs, view, rows):
     """Check only live processes, open routes and current unread results."""
+    from dispatch_attempt_policy import TERMINAL_STATES
     from dispatch_contract import observed_attempt_liveness
+    from dispatch_completion_join import route_free_delivery
     from dispatch_notice_state import bound_route, closed_outcome
+    from dispatch_replacement import effective_attempts
     from owner_route_binding import CURRENT_ROUTE_STATUSES, resolve_owner_route_lifecycle
-    from route_authority import answerable_owner_end
-
-    bindings = {}
 
     def binding(metadata):
-        attempt = metadata.get("attempt_id")
-        if attempt not in bindings:
-            prefix = "" if metadata.get("route_file") else "owner_"
-            path, route, digest = (metadata.get(prefix + key, "")
-                                   for key in ("route_file", "route_id", "route_hash"))
-            if metadata.get("worker_type") == "owner" and (metadata.get("owner_route_file") or not path):
-                current, state = resolve_owner_route_lifecycle(jobs, owner_attempt_id=attempt)
-                if current is None or state not in CURRENT_ROUTE_STATUSES:
-                    raise ValueError("owner-route-unavailable")
-                path, route, digest = current.route_file, current.route_id, current.route_hash
-            if not all((path, route, digest)):
-                raise ValueError("registered-route-unavailable")
-            bindings[attempt] = path, route, digest
-        return bindings[attempt]
+        if metadata.get("worker_type") == "owner" and (
+                metadata.get("owner_route_file") or not metadata.get("route_file")):
+            current, state = resolve_owner_route_lifecycle(
+                jobs, owner_attempt_id=metadata["attempt_id"])
+            if current is None or state not in CURRENT_ROUTE_STATUSES:
+                raise ValueError("owner-route-unavailable")
+            return current.route_file, current.route_id, current.route_hash
+        prefix = "" if metadata.get("route_file") else "owner_"
+        return tuple(metadata.get(prefix + key, "") for key in ("route_file", "route_id", "route_hash"))
 
     @cache
-    def route_facts(path, route, digest):
+    def open_route(path, route, digest):
+        if not all((path, route, digest)):
+            raise ValueError("registered-route-unavailable")
         route_path, definition = bound_route(
             {"route_file": path, "route_id": route, "route_hash": digest}, jobs)
         outcome = closed_outcome(route_path, definition)
-        if outcome and not outcome.get("finish_pending"):
-            return True, None, None
+        return None if outcome and not outcome.get("finish_pending") else definition
+
+    @cache
+    def latest_attempt(path, route, digest, owner_attempt):
         candidates = {record.order: record for record in view.route_alias_candidates(route, digest)}
-        for record in view.completion_attempt_records(definition.get("owner_attempt_id", "")):
+        for record in view.completion_attempt_records(owner_attempt):
             candidates[record.order] = record
-        ranked, owners = [], []
+        ranked = []
         for record in candidates.values():
             candidate = record.completion_metadata()
+            attempt = candidate.get("attempt_id", "")
             try:
                 if binding(candidate) != (path, route, digest):
                     continue
             except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                 continue  # An unconfirmed sibling cannot supersede this attempt.
-            try:
-                timestamp = datetime.fromisoformat(record.fields[0])
-            except ValueError:
-                timestamp = datetime.min
-            item = (timestamp.replace(tzinfo=timezone.utc) if timestamp.tzinfo is None else timestamp,
-                    record.order, candidate.get("attempt_id", ""))
-            ranked.append(item)
-            if candidate.get("worker_type") == "owner":
-                started = (candidate.get("launch_started") == "1"
-                           or not candidate.get("replacement_original_attempt_id"))
-                owners.append((started, *item))
-        return False, max(ranked)[-1] if ranked else None, max(owners)[-1] if owners else None
+            timestamp = datetime.fromisoformat(record.fields[0])
+            if not timestamp.tzinfo or _conflicting_retire_rows(view, attempt):
+                raise ValueError("registered-route-order-unavailable")
+            ranked.append((timestamp, record.order, attempt))
+        return max(ranked)[-1] if ranked else None
 
-    unread, unknown = _retire_deliveries(jobs.parent, rows)
+    unread, unknown = _retire_deliveries(jobs, rows)
     for status, metadata in rows:
         attempt = metadata["attempt_id"]
         route = metadata.get("route_id") or metadata.get("owner_route_id", "")
@@ -4293,11 +4315,16 @@ def _retire_bound_work(jobs, view, rows):
             yield RetireWorkBlocker(attempt, route, "pending", "registered-delivery-unread")
             continue
         try:
-            path, route, digest = binding(metadata)
-            closed, latest, owner = route_facts(path, route, digest)
-            route_open = not closed and (
-                latest in {None, attempt} or (owner == attempt and answerable_owner_end(status, metadata)
-                                              and metadata.get("parent_close_requested") != "1"))
+            route_open = False
+            if status not in TERMINAL_STATES or not route_free_delivery(metadata):
+                path, route, digest = binding(metadata)
+                definition = open_route(path, route, digest)
+                if definition and metadata.get("worker_type") == "owner":
+                    current, _ = effective_attempts(jobs, {attempt})
+                    route_open = attempt in current
+                elif definition:
+                    latest = latest_attempt(path, route, digest, definition.get("owner_attempt_id", ""))
+                    route_open = latest in {None, attempt}
             route_known = True
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             route_open, route_known = False, False
@@ -4309,6 +4336,10 @@ def _retire_bound_work(jobs, view, rows):
             yield RetireWorkBlocker(attempt, route, "unknown", "registered-delivery-unknown")
         elif not route_known:
             yield RetireWorkBlocker(attempt, route, "unknown", "registered-route-unknown")
+
+
+def _conflicting_retire_rows(view, attempt):
+    return len({record.fields for record in view.completion_attempt_records(attempt)}) > 1
 
 
 def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
@@ -4511,7 +4542,7 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
         if not executor and not parent:
             continue
         attempt_id = metadata.get("attempt_id", "")
-        if not attempt_id:
+        if not attempt_id or (retiring and _conflicting_retire_rows(view, attempt_id)):
             return (), "unknown"
         if retiring and parent and not executor:
             retire_rows.append((status, metadata))
@@ -4558,13 +4589,9 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
                         recipient = metadata.get("parent_sid", "")
                         carrier = metadata.get("parent_completion_delivery")
                         delivery = pending.read(state_root, recipient, delivery_id)
-                        if (delivery and delivery.get("delivery_id") == delivery_id
-                                and delivery.get("recipient_digest") == pending.recipient_digest(recipient)
-                                and attempt_id in delivery.get("attempt_ids", [])
-                                and delivery.get("recipient_kind") == carrier
-                                and delivery.get("receipt_digest") == expected_digest
-                                and (delivery.get("row_revisions") or {}).get(attempt_id)
-                                    == expected_revision):
+                        if (delivery and _registered_delivery_matches(
+                                delivery, delivery_id, attempt_id, metadata, carrier)
+                                and delivery.get("recipient_digest") == pending.recipient_digest(recipient)):
                             delivery_state = (delivery.get("state") if delivery.get("state") in {
                                 "pending", "claimed", "queued", "unverified", "sent-ambiguous",
                                 "acked", "rejected", "expired"} else "unknown")
