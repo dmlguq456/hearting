@@ -403,6 +403,7 @@ utility-deferred	stage_dispatch_fallback.test.py
 utility-deferred	stage_session_contract.py
 utility-deferred	stage_session_runtime.py
 utility-deferred	stage_session_runtime.test.py
+utility-deferred	steward_assignments.py
 utility-deferred	steward_check.py
 utility-deferred	steward_session_end.test.py
 utility-deferred	subdivision_batch_admission.py
