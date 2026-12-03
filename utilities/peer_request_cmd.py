@@ -171,11 +171,10 @@ def _handed_over(steward, record):
 
 def _started_pane(steward, me, name):
     import peer_address
-    marker = steward.peer_message._steward_marker(me["harness"], me["session_id"])
     endpoint = peer_address.caller_endpoint(server=steward._HERDR_SESSION)
     panes = set()
     try:
-        for entry in steward.peer_message.steward_evidence_targets(marker):
+        for entry in steward.peer_message.steward_transport_targets(me["harness"], me["session_id"], starts=True):
             if (entry.get("source"), entry.get("harness"), entry.get("name")) != ("start", "codex", name):
                 continue
             pane = peer_address.started_pane_address(entry, endpoint)

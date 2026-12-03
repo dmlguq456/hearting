@@ -1192,8 +1192,6 @@ def _marker_relation(harness: str, sid: str, marker: dict, evidence: list[dict],
         "origin": {"harness": harness, "sid": sid},
         "holder": {"harness": harness, "sid": sid},
         "targets": [dict(target) for target in evidence],
-        "removed_targets": marker.get("removed_targets"),
-        **({"takeovers": marker["takeovers"]} if marker.get("takeovers") else {}),
         "lineage": [],
         "seat_key": marker.get("seat_key") or seat_key,
         "released": False,
@@ -1208,9 +1206,10 @@ def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str]
     This is a read-only projection. It never creates or copies a marker. Ordinary
     handover rows and session aliases are not role evidence.
     """
+    supplied = markers is not None
     try:
         pm = _peer_message()
-        if markers is None:
+        if not supplied:
             roots, _source = pm.steward_marker_roots()
             markers = pm.read_steward_markers(roots)
         if seat_key is not None:
@@ -1250,17 +1249,12 @@ def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str]
             marker_relations.append(relation)
         states, releases = _role_states(rows=rows, marker_relations=marker_relations)
     except Exception:  # noqa: BLE001 - unknown authority is never a new role
+        if supplied:
+            raise
         return []
-    markers_by_digest = {r["marker_digest"]: r for r in marker_relations}
     out = []
     for identity, saved in sorted(states.items()):
         relation = dict(saved)
-        digest = relation.get("marker_digest")
-        if isinstance(digest, str):  # older handovers inherit cuts only from the matching marker
-            marker = markers_by_digest.get(digest, {})
-            relation.setdefault("removed_targets", marker.get("removed_targets"))
-            if marker.get("takeovers"):
-                relation.setdefault("takeovers", marker["takeovers"])
         relation["released"] = relation.get("released") is True or identity in releases
         holder = relation.get("holder") or {}
         if ((harness is not None and holder.get("harness") != harness)
@@ -3197,6 +3191,36 @@ def _confirmed_clear(seat, harness: str, old: str, sid: str, event: str, source:
     if harness == "opencode" and event == "prompt":
         return not (origins | {source}) & {"startup", "resume", "select", "new"}
     return False
+
+
+def record_steward_succession(seat, harness, sid, event, source, now, *, confirmed=False):
+    """Bind an assignment's address even when there was no route or watch snapshot."""
+    from steward_assignments import Assignments
+    state = Assignments()
+    if not state.repositories:
+        return
+    st = _st()
+    if not confirmed and not state.covers(f"{harness}:{sid}"):
+        physical = st.physical_seat(seat)
+        with st.seat_lock(LINEAGE_WRITE_KEY):
+            rows = st._read_ledger_lines(physical, strict=True)
+            if event == "start" and source == "clear":
+                prior = st.plain_clear_predecessors(physical, harness, sid, rows=rows, limit=1)
+                old = prior[0] if prior else None
+            else:
+                # A reservation or OpenCode's proven first prompt is bound to this seat.
+                observed = [(row.get("harness"), row.get("sid")) for row in rows
+                            if row.get("event") in {"start", "prompt"}]
+                frontier = next((i for i, address in enumerate(observed) if address == (harness, sid)), 0)
+                previous = observed[frontier - 1] if frontier else (None, None)
+                old = previous[1] if previous[0] == harness and all(
+                    address == (harness, sid) for address in observed[frontier:]) else None
+            if (old and state.covers(f"{harness}:{old}") and _confirmed_clear(seat, harness, old, sid, event, source)):
+                st._append_ledger_entry(seat, dict(event="succession", source="steward-clear",
+                    harness=harness, sid=sid, ts=now, steward_from=old))
+                confirmed = True
+    if confirmed or event == "start" and any(not row.get("address") for row in state.sessions.values()):
+        _peer_message().reconcile_assignment_addresses(observe_births=event == "start")
 
 
 # ---------------------------------------------------------------------------

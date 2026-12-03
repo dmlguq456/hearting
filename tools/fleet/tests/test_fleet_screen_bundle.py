@@ -804,16 +804,14 @@ class SameRepositoryRoleTest(unittest.TestCase):
                  mock.patch.object(herdr, "_clear_gpu_session_aliases", return_value=[]), \
                  mock.patch.object(herdr_projection.os, "getcwd", return_value=str(self.repo)):
                 steward.enrich(rows)
-                # 11-17: a supervised steward keeps both groups — root leads inner, inner leads child.
-                self.assertEqual([t["session_id"] for t in root.steward_targets], ["inner"])
-                self.assertTrue(root.steward)
+                self.assertIsNone(root.steward_targets)
+                self.assertFalse(root.steward)
                 self.assertEqual([t["session_id"] for t in inner.steward_targets], ["child-new"])
                 self.assertEqual(child.steward_parents[0]["session_id"], "inner")
                 self.assertEqual(len(child.steward_parents), 1)
-                self.assertEqual([p["session_id"] for p in inner.steward_parents], ["root"])
-                self.assertEqual([t["session_id"] for t in steward.role_targets(
-                    "claude", "root", markers=markers, sessions=rows)], ["inner"])
-                self.assertTrue(herdr_projection.is_steward("claude", "root"))
+                self.assertIsNone(inner.steward_parents)
+                self.assertEqual(steward.role_targets("claude", "root", markers=markers, sessions=rows), [])
+                self.assertFalse(herdr_projection.is_steward("claude", "root"))
                 self.assertFalse(foreign.steward)
                 self.assertTrue(herdr_projection.is_steward(harness, "inner"))
                 self.assertEqual(markers, before)

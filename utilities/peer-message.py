@@ -20,7 +20,6 @@ import secrets
 import shlex
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 _UTILITIES_DIR = str(Path(__file__).resolve().parent)
@@ -5732,29 +5731,13 @@ def _fleet_steward():
 
 
 @contextlib.contextmanager
-def _steward_grant_lock(wait=10.0):
+def _steward_grant_lock(wait=10.0, *, root=None):
     """Serializes the repository census with the marker write across seats. Always taken
     inside the seat lock; a lock still held after ``wait`` seconds raises
     ``BlockingIOError``."""
-    directory = peer_state_root() / "peer-steward"
-    directory.mkdir(parents=True, exist_ok=True)
-    fd = os.open(directory / "grant.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        deadline = time.monotonic() + wait
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.05)
+    from steward_assignments import grant_lock
+    with grant_lock(peer_state_root() if root is None else root, wait):
         yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def _steward_check(name, *args, **kwargs):
@@ -5767,15 +5750,12 @@ def _steward_check(name, *args, **kwargs):
         return None
 
 
-def _is_explicit_self_entry(t):
-    return (t.get("source") == "explicit" and t.get("kind") == "explicit"
-            and t.get("harness") == "unknown" and t.get("name") == "-"
-            and t.get("session_id") is None and not t.get("pane"))
-
-
 def _has_explicit_self_entry(marker):
     try:
-        return any(_is_explicit_self_entry(t) for t in steward_evidence_targets(marker))
+        return any(t.get("source") == "explicit" and t.get("kind") == "explicit"
+                   and t.get("harness") == "unknown" and t.get("name") == "-"
+                   and t.get("session_id") is None and not t.get("pane")
+                   for t in steward_evidence_targets(marker))
     except Exception:
         return False
 
@@ -5812,42 +5792,8 @@ def mark_steward(harness, session_id, to, kind, ts, source=None):
 _SEAT_UNRESOLVED = object()
 
 
-def steward_target_slot(targets, target):
-    key = target.get("session_id") or target.get("name") or "-"
-    scoped = f"{target.get('harness')}:{key}"
-    old = targets.get(key)
-    collision = isinstance(old, dict) and old.get("harness") != target.get("harness")
-    return scoped if scoped in targets or collision else key
-
-
-def _write_steward_target(targets, entry):
-    """Keep the newest entry at the legacy slot, preserving other harnesses' evidence."""
-    key = entry.get("session_id") or entry.get("name") or "-"
-    slot = steward_target_slot(targets, entry)
-    if slot != key:
-        targets.pop(slot, None)
-        previous = targets.get(key)
-        if isinstance(previous, dict) and previous.get("harness") != entry.get("harness"):
-            targets[f"{previous.get('harness')}:{key}"] = previous
-    targets[key] = entry
-
-
-def steward_evidence_order(entry):
-    revision = entry.get("revision")
-    if isinstance(revision, int):
-        return revision
-    try:
-        return round(datetime.fromisoformat(str(entry.get("ts") or "").replace("Z", "+00:00")).timestamp() * 10**9)
-    except (ValueError, OverflowError, OSError):
-        return -1
-
-
-def _steward_marker_order(marker):
-    return steward_evidence_order({"revision": marker.get("revision"), "ts": marker.get("updated")})
-
-
 def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=None,
-                  steward_seat=_SEAT_UNRESOLVED, selection=None, restoring=False):
+                  steward_seat=_SEAT_UNRESOLVED, restoring=False):
     """Raise (or extend) the session's steward marker with one evidence entry.
 
     ``source`` is required and says why the entry counts (`explicit` | `watch` |
@@ -5859,7 +5805,6 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     The existing grant lock serializes the census and marker write. ``steward_seat`` is the caller's already-proven seat (a dict with
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
-    ``selection`` (from :func:`save_steward_selection`) also replaces the other targets.
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
@@ -5869,16 +5814,13 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     seat = None
     path = steward_marker_path(harness, session_id)
 
-    def write_locked(data, repository=None, ts=ts):
-        if (isinstance(data, dict) and selection is None and _has_explicit_self_entry(data)
-                and _is_explicit_self_entry(dict(to, source=source, kind=kind))
-                and (not seat_key or seat_key == data.get("seat_key"))):
-            return True  # acknowledge the existing role without changing snapshot identity
-        now = time.time_ns()
-        revision = max(now, _steward_marker_order(data) + 1) if isinstance(data, dict) else now
-        if selection is not None:
-            ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now // 10**9))
+    def write_locked(repository=None):
         path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            data = None
         if not isinstance(data, dict):
             data = {"schema_version": 1, "harness": harness, "session_id": session_id,
                     "since": ts, "generation": os.urandom(16).hex(), "targets": {}}
@@ -5890,57 +5832,47 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         targets = data.get("targets")
         if not isinstance(targets, dict):
             targets = {}
-        key = steward_target_slot(targets, to)
-        entry = {**{k: to.get(k) for k in ("harness", "session_id", "name")},
-                 "kind": kind, "ts": ts, "source": source}
-        if restoring and (key in targets or len(targets) >= _STEWARD_TARGETS_MAX
-                          or steward_target_removed(data.get("removed_targets"), entry)):
-            return False
-        # A fresh, dated observation can win a target claim.
-        if not restoring and source in ("start", "watch") and steward_evidence_order(entry) >= 0:
-            entry["revision"] = revision
+        key = to.get("session_id") or to.get("name") or "-"
         previous_entries = [targets.get(key)]
-        if not restoring and to.get("session_id") and to.get("name"):
+        if to.get("session_id") and to.get("name"):
             # A later observed SID completes the launch-time name-only entry.
-            for previous_key, previous in list(targets.items()):
-                if (previous_key != key and isinstance(previous, dict)
-                        and not previous.get("session_id")
-                        and previous.get("harness") == to.get("harness")
-                        and previous.get("name") == to.get("name")
-                        and previous.get("pane") in (None, to.get("pane"))):
-                    previous_entries.append(previous)
+            for previous_key, entry in list(targets.items()):
+                if (previous_key != key and isinstance(entry, dict)
+                        and not entry.get("session_id")
+                        and entry.get("harness") == to.get("harness")
+                        and entry.get("name") == to.get("name")
+                        and entry.get("pane") in (None, to.get("pane"))):
+                    previous_entries.append(entry)
                     targets.pop(previous_key)
         missing = object()
         start_ts = missing
-        for previous in previous_entries:
-            if isinstance(previous, dict) and previous.get("harness") == to.get("harness"):
-                if "start_ts" in previous:
-                    start_ts = previous["start_ts"]
+        for entry in previous_entries:
+            if isinstance(entry, dict) and entry.get("harness") == to.get("harness"):
+                if "start_ts" in entry:
+                    start_ts = entry["start_ts"]
                     break
-                if previous.get("source") == "start":
-                    start_ts = previous.get("ts")
+                if entry.get("source") == "start":
+                    start_ts = entry.get("ts")
                     break
         if start_ts is missing and source == "start":
             start_ts = ts
+        targets[key] = {"harness": to.get("harness"), "session_id": to.get("session_id"),
+                         "name": to.get("name"), "kind": kind, "ts": ts, "source": source}
         if start_ts is not missing:
-            entry["start_ts"] = start_ts
+            targets[key]["start_ts"] = start_ts
         if to.get("pane"):
-            entry["pane"] = to["pane"]
+            targets[key]["pane"] = to["pane"]
             # The server the pane was seen on (start, watch, wait) makes the pane id exact;
             # an entry without one stays on the check (steward_check._window_closed_target).
             if isinstance(to.get("server"), str) and to["server"]:
-                entry["server"] = to["server"]
-            entry.update({field: to[field] for field in ("namespace", "start_process") if field in to})
-        _write_steward_target(targets, entry)
+                targets[key]["server"] = to["server"]
+            targets[key].update({field: to[field] for field in ("namespace", "start_process") if field in to})
+        if len(targets) > _STEWARD_TARGETS_MAX:
+            oldest = sorted(targets, key=lambda k: targets[k].get("ts") or "")
+            for k in oldest[: len(targets) - _STEWARD_TARGETS_MAX]:
+                targets.pop(k, None)
         data["targets"] = targets
-        data["updated"] = max(ts, data.get("updated") or "") if restoring else ts
-        data["revision"] = revision
-        if selection is not None:
-            with tidy.seat_ledger_read_scope():
-                if not _apply_steward_selection(data, selection, ts, revision):
-                    return False  # replay of the same selection
-        else:
-            _trim_steward_targets(targets)
+        data["updated"] = ts
         # schema_version 2 = every entry carries `source`. A legacy file that keeps a
         # source-less entry stays at its own version (the rule is per entry anyway).
         if all(isinstance(e, dict) and e.get("source") is not None for e in targets.values()):
@@ -5957,6 +5889,11 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     def decide_and_write():
         try:
             with _steward_grant_lock():
+                from steward_assignments import Assignments
+                assigned = Assignments(peer_state_root())
+                if assigned.repositories and _grant_assignment(
+                        assigned, result, harness, session_id, to, kind, ts, source, target_cwd, restoring):
+                    return
                 try:
                     with open(path, encoding="utf-8") as fh:
                         marker = json.load(fh)
@@ -5964,7 +5901,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     marker = None
                 if isinstance(marker, dict) and _has_explicit_self_entry(marker):
                     result["status"] = "extended"
-                    result["written"] = write_locked(marker)
+                    result["written"] = write_locked()
                     return
                 fleet = _fleet_steward()
                 if fleet is None:
@@ -5978,14 +5915,14 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     repository = fleet.repository_for_session(harness, session_id, sessions=rows)
                     if repository is None:
                         result.update(status="granted", reason="repository-unknown")
-                        result["written"] = write_locked(marker)
+                        result["written"] = write_locked()
                         return
                     result["repository"] = Path(repository).parent.name
                     if source in ("watch", "start") and target_cwd:
                         target_repository = fleet._repository_key(target_cwd)
                         if target_repository and target_repository != repository:
                             result.update(status="granted", reason="foreign-target")
-                            result["written"] = write_locked(marker)
+                            result["written"] = write_locked()
                             return
                     supervision = fleet.repo_supervision(repository_key=repository, sessions=rows, agents=())
                 except Exception as exc:
@@ -6008,7 +5945,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     return
                 else:
                     result["status"] = "granted"
-                result["written"] = write_locked(marker, repository)
+                result["written"] = write_locked(repository)
         except BlockingIOError:
             result.update(status="unavailable", reason="grant-lock-timeout", written=False)
 
@@ -6036,117 +5973,46 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     return result
 
 
-def _trim_steward_targets(targets, *, selecting=False):
-    excess = len(targets) - _STEWARD_TARGETS_MAX
-    if excess > 0:
-        oldest = sorted(targets, key=lambda k: (_is_explicit_self_entry(targets[k]),
-                         selecting and targets[k].get("kind") == "select", steward_evidence_order(targets[k])))
-        for key in oldest[:excess]:
-            targets.pop(key)
-
-
-def _steward_removal_key(target):
-    sid = target.get("session_id")
-    return f"{target.get('harness')}:{sid}" if sid else f"{target.get('harness')}:name:{target.get('name')}"
-
-
-def steward_target_removed(removed, target, aliases=()):
-    """Apply a save's exclusion to the evidence ID and every proven ID of its session."""
-    if not isinstance(removed, dict):
-        return False
-    order = steward_evidence_order(target)
-    keys = [_steward_removal_key(target), target.get("session_id") or target.get("name") or "-"]
-    keys.extend(key for sid in aliases for key in (f"{target.get('harness')}:{sid}", sid))
-    for key in keys:
-        cut = removed.get(key)
-        if isinstance(cut, (int, str)) and order <= steward_evidence_order({"revision": cut, "ts": cut}):
-            return True
-    return False
-
-
-def _apply_steward_selection(data, selection, ts, revision):
-    """Project the current and proposed states under the grant lock before one publish."""
+def _grant_assignment(state, result, harness, sid, to, kind, ts, source, target_cwd, restoring):
     fleet = _fleet_steward()
-    markers = fleet.read_markers()
-    me = data["harness"], data["session_id"]
-    rows = selection["rows"]
-    seen_keys = {key for row in rows for key in fleet._session_keys(row)}
-    rows = rows + [row for row in fleet._registry_sessions()
-                   if not seen_keys.intersection(fleet._session_keys(row))]
-
-    def project(markers):
-        return fleet._role_winners(markers, rows, steward_evidence_targets,
-                                   fleet._read_relations_uncached(markers))[0]
-
-    before = project(markers)
-    current = {key: claim[2] for key, claim in before.items() if claim[1] == me}
-    stored = data.get("selection")
-    result, chosen, seen = selection["result"], selection["targets"], selection["seen_at"]
-    if isinstance(stored, dict) and stored.get("id") == result["save_id"] and set(current) == {
-            (t["harness"], t["session_id"]) for t in (stored.get("result") or {}).get("targets", ())}:
-        result.update(stored["result"])
-        selection["reused"] = True
+    rows = fleet._registry_sessions()
+    address = f"{harness}:{sid}"
+    owner = state.key(address)
+    repo = (fleet.exact_repository(harness, sid, rows) or state.roles.get(owner, {}).get("repo")
+            or state.targets.get(owner, {}).get("repo"))
+    if not state.covers(address, repo):
         return False
-    revision = max([revision, *(before[key][0][0] + 1 for key in chosen if key in before)])
-    data["revision"] = revision
-    dropping = (current.keys() | selection["seen_targets"]) - chosen.keys()
-    cuts = data.get("removed_targets")
-    cuts = dict(cuts) if isinstance(cuts, dict) else {}
-    for h, sid in dropping:  # keep the cutoff even when the old evidence lives in a handover
-        keys, cut = {f"{h}:{sid}"}, seen
-        if (h, sid) in current:
-            original = before[h, sid][4]
-            keys.add(_steward_removal_key(original))
-            keys.update(f"{h}:{alias}" for alias in before[h, sid][5])
-            if original.get("kind") == "select":
-                cut = revision
-        for key in keys:
-            previous = cuts.get(key)
-            cuts[key] = max(cut, steward_evidence_order({"revision": previous, "ts": previous}))
-    targets = data["targets"]
-    for slot, entry in list(targets.items()):
-        if not isinstance(entry, dict):
-            continue
-        key = entry.get("harness"), entry.get("session_id")
-        if entry.get("kind") == "select" or (key in dropping and steward_evidence_order(entry) <= seen):
-            targets.pop(slot)
-    for key, target in chosen.items():
-        slot = steward_target_slot(targets, target)
-        old = targets.get(slot) or current.get(key, {})
-        _write_steward_target(targets, {
-            "harness": key[0], "session_id": key[1], "name": target.get("name"),
-            "kind": "select", "ts": ts, "source": "explicit", "revision": revision,
-            **{k: old[k] for k in ("pane", "server", "namespace", "start_process", "start_ts") if k in old}})
-    data["removed_targets"] = cuts
-    _trim_steward_targets(targets, selecting=True)
-    after = project(markers | {me: data})
-    owned = [key for key in dict.fromkeys([*chosen, *after]) if key in after and after[key][1] == me]
-    taken = [key for key in owned if key in before and before[key][1] != me]
-    transfers = {f"{h}:{sid}": revision for h, sid in taken if (h, sid) in chosen}
-    if transfers:
-        data.setdefault("takeovers", {}).update(transfers)
-
-    def show(key):
-        return {"harness": key[0], "session_id": key[1], "tag": selection["tags"].get(key)}
-
-    result.update(saved_at=ts, targets=[show(key) for key in owned],
-                  added=[show(key) for key in owned if key not in current],
-                  removed=[show(key) for key in current if key not in owned],
-                  taken_over=[dict(show(key), previous=show(before[key][1])) for key in taken])
-    data["selection"] = {"id": result["save_id"], "ts": ts, "empty": selection["empty"], "result": result}
+    if restoring:
+        return True
+    followed = state.follow(_assignment_edges()) if not state.covers(address) else False
+    owner = state.key(address)
+    if state.address(owner) != address or repo not in state.repositories:
+        result.update(status="unavailable", reason="session-unresolved")
+        return True
+    result.update(status="extended" if state.held(owner) else "granted")
+    entry = dict(to, kind=kind, ts=ts, source=source)
+    if source != "explicit":
+        h, target = to.get("harness"), to.get("session_id")
+        target_key = state.key(f"{h}:{target}")
+        target_repo = fleet.exact_repository(h, state.address(target_key).split(":", 1)[1], rows)
+        target_repo = target_repo or fleet._repository_key(target_cwd) or state.targets.get(target_key, {}).get("repo")
+        if target_repo != repo or to.get("harness") not in _DISPLAY_HARNESSES:
+            result.update(reason="foreign-target" if target_repo else "repository-unknown")
+            return True
+        if source == "start":
+            entry["start_ts"] = ts
+    census = fleet.repo_supervision(repository_key=repo, sessions=rows, agents=(), _assigned=state)
+    result.update(repository=census["repository"], limit=census["limit"], holders=census["holders"],
+                  counted=census["counted"])
+    if not any(h["harness"] == harness and h["session_id"] == sid and h["counted"]
+               for h in census["holders"]) and census["counted"] >= census["limit"]:
+        result.update(status="limited")
+        return True
+    changed = state.activate(owner, repo, ts) if source == "explicit" else state.observe(owner, repo, entry)
+    if changed or followed:
+        state.publish()
+        result["written"] = changed
     return True
-
-
-def _steward_marker_files(harness, session_id):
-    """This session's marker file under every root the readers cover, the current one first."""
-    own = steward_marker_path(harness, session_id)
-    paths, seen = [], set()
-    for path in [own, *(Path(root) / "peer-steward" / own.parent.name / own.name
-                        for root in steward_marker_roots()[0])]:
-        if os.path.realpath(path) not in seen and (path == own or path.is_file()):
-            seen.add(os.path.realpath(path))
-            paths.append(path)
-    return paths
 
 
 def steward_candidates(harness, session_id, **kwargs):
@@ -6158,50 +6024,187 @@ def steward_candidates(harness, session_id, **kwargs):
         return {"ok": False, "reason": f"census-failed:{type(exc).__name__}"}
 
 
-def steward_selection_id(harness, session_id, targets):
-    return hashlib.sha256(json.dumps([harness, session_id, sorted(targets)]).encode()).hexdigest()[:16]
+def _assignment_edges():
+    import dispatch_seat_handover as handover
+    graph = handover.lineage_graph()
+    edges = {((h, old), (h, new)) for h, old, new in graph.edges}
+    edges.update(((row["harness"], row["steward_from"]), (row["harness"], row["sid"]))
+                 for rows in graph.ledger_rows.values() for row in rows
+                 if row.get("event") == "succession" and row.get("source") == "steward-clear"
+                 and usable_session_id(row.get("steward_from")) and usable_session_id(row.get("sid")))
+    unresolved = handover._unresolved_vertices(edges)
+    return {":".join(old): ":".join(new) for old, new in edges
+            if old not in unresolved and new not in unresolved}
 
 
-def save_steward_selection(harness, session_id, targets, *, steward_seat=_SEAT_UNRESOLVED):
-    """Hold the steward role and make ``targets`` (``[{harness, session_id}]``) its whole
-    target set in one save; the panel's request and `steward on --targets` both call this.
+def reconcile_assignment_addresses(*, observe_births=True):
+    from steward_assignments import Assignments, state_root
+    root = state_root()
+    state = Assignments(root)
+    if not state.repositories:
+        return state
+    births = list(_observed_assignment_births(state)) if observe_births else ()
+    edges = _assignment_edges()
+    if not births and not any(session.get("address") in edges for session in state.sessions.values()):
+        return state
+    with _steward_grant_lock(wait=1.0, root=root):
+        state = Assignments(root)
+        changed = state.follow(edges)
+        for key, address in births:
+            changed |= state.bind_launch(key, address)
+        if changed:
+            state.publish()
+    return state
 
-    A later start/watch/wait still adds a target; evidence older than the save cannot bring
-    back one it removed. A target another steward held is taken over, a self, ended,
-    other-repository or unknown target is skipped with its reason, and the existing limit
-    refuses a new holder. The same selection sent again returns the stored result unwritten."""
+
+def _import_assignments(state, repo, fleet, rows, agents, seen):
+    import dispatch_seat_handover as handover
+    markers = fleet.read_markers(strict=True)
+    relations = handover.resolved_steward_relations(include_released=True, markers=markers)
+    rows = fleet._context_rows(markers, relations, rows)
+    winners = fleet._role_winners(markers, rows, steward_evidence_targets, relations)
+    edges = _assignment_edges()
+    predecessors = {new: old for old, new in edges.items()}
+    owners, already_managed = set(), set(state.addresses)
+    observation = fleet.end_observation()
+    for h, sid in sorted({(row.harness, row.session_id) for row in rows if row.session_id}):
+        address = f"{h}:{sid}"
+        if (state.covers(address) or fleet.exact_repository(h, sid, rows) != repo
+                or not fleet.role_flag(h, sid, markers=markers, sessions=rows, _relations=relations,
+                                       _targets=fleet._owner_targets(winners, h, sid), _assigned=False,
+                                       observation=observation)):
+            continue
+        owner = state.seed(address, edges, predecessors)
+        marker = markers.get((h, sid), {})
+        state.activate(owner, repo, marker.get("updated") or marker.get("since"))
+        owners.add(owner)
+    for index, (child, (_, parent, entry, _)) in enumerate(sorted(winners.items(), key=lambda item: item[1][3])):
+        owner = state.key(":".join(parent))
+        address = ":".join(child)
+        if owner not in owners or fleet.exact_repository(*child, rows) != repo or address in already_managed:
+            continue
+        key = state.seed(address, edges, predecessors)
+        fresh = seen.get(child) != (parent, entry) and (entry.get("source") or entry.get("kind")) in {"start", "watch"}
+        state.assign(owner, key, repo, entry, kind="observe" if fresh else "import", index=index)
+        if not fresh:
+            state.targets[key]["order"][0] = 0
+        if fleet.session_liveness(*child, agents=agents, observation=observation, _assigned=False) == "ended":
+            state.lifetime(key, state.address(key), {"session_end": {"reason": "imported-end"}})
+    state.repositories[repo] = True
+
+
+def _observed_assignment_births(state):
+    """Match a SID-less start only through its retained endpoint, pane and birth."""
+    import pane_ownership
+    import peer_address
+    from steward_assignments import launch_key
+
+    for key, row in state.targets.items():
+        if not key.startswith("launch:") or state.address(key) or launch_key(row["entry"]) != key:
+            continue
+        entry = row["entry"]
+        endpoint = peer_address.caller_endpoint(server=entry["server"], namespace=entry.get("namespace"))
+        pane = peer_address.started_pane_address(entry, endpoint)
+        if not pane:
+            continue
+        matches = peer_address.pane_sessions(pane, endpoint)
+        if len(matches) != 1:
+            continue
+        found = matches[0]
+        process = pane_ownership._process(found["pid"])
+        if (process and entry["harness"] == found["harness"] and usable_session_id(found["sid"])
+                and [found["pid"], str(process[5])] == entry["start_process"]):
+            yield key, f"{found['harness']}:{found['sid']}"
+
+
+def save_steward_selection(harness, session_id, targets, *, steward_seat=_SEAT_UNRESOLVED,
+                           binding_current=None):
+    """Hold the role and save a replacement selection in one grant transaction."""
+    import dispatch_seat_handover as handover
+    import session_tidy as tidy
+    from steward_assignments import Assignments, identity, state_root
+
     harness = str(harness or "").lower()
-    empty = {"ok": False, "status": "refused", "reason": None, "save_id": None, "saved_at": None,
-             "targets": [], "added": [], "removed": [], "taken_over": [], "skipped": []}
-    wanted = []
+    failure = dict(ok=False, status="refused", reason=None, save_id=None, saved_at=None,
+                   targets=[], added=[], removed=[], taken_over=[], skipped=[])
+    wanted = {}
     for item in targets if isinstance(targets, list) else [None]:
-        if not isinstance(item, dict) or not usable_session_id(item.get("session_id")):
-            return dict(empty, reason="invalid-target")
-        key = (str(item.get("harness") or "").lower(), item["session_id"])
-        wanted += [key] if key not in wanted else []
-    if not session_id or len(wanted) >= _STEWARD_TARGETS_MAX:
-        return dict(empty, reason="invalid-request")
-    seen_at = max(time.time_ns(), _steward_marker_order(_steward_marker(harness, session_id) or {}))
-    view = steward_candidates(harness, session_id, include_rows=True)
-    if not view.get("ok"):
-        return dict(empty, status="unavailable", reason=view.get("reason"))
-    save_id = steward_selection_id(harness, session_id, wanted)
-    by_key = {(c["harness"], c["session_id"]): c for c in view["candidates"]}
-    result = dict(empty, ok=True, status="saved", save_id=save_id,
-                  skipped=[{"harness": h, "session_id": s, "reason": view["excluded"].get(f"{h}:{s}", "unknown-session")}
-                           for h, s in wanted if (h, s) not in by_key])
-    tags = {(c["harness"], c["session_id"]): c.get("tag") for c in [
-        *view["candidates"], *view["current"], *(c["steward"] for c in view["candidates"] if c["steward"])]}
-    selection = {"result": result, "seen_at": seen_at, "tags": tags, "empty": not wanted,
-                 "seen_targets": {(t["harness"], t["session_id"]) for t in view["current"]},
-                 "rows": view["_rows"], "targets": {key: by_key[key] for key in wanted if key in by_key}}
-    role = grant_steward(harness, session_id, {"harness": "unknown", "name": "-"}, "explicit", None,
-                         source="explicit", steward_seat=steward_seat, selection=selection)
-    if not role["written"] and not selection.get("reused"):
-        names = [h.get("name") or f"{h.get('harness')}:{str(h.get('session_id'))[:8]}"
-                 for h in role.get("holders") or () if h.get("counted")]
-        return dict(empty, status=role["status"], reason="steward-limit" if role["status"] == "limited"
-                    else role.get("reason"), limit=role.get("limit"), holders=names)
+        if (not isinstance(item, dict) or not isinstance(item.get("harness"), str)
+                or not item["harness"] or ":" in item["harness"]
+                or not usable_session_id(item.get("session_id"))):
+            return dict(failure, reason="invalid-target")
+        wanted[f"{item['harness'].lower()}:{item['session_id']}"] = None
+    if harness not in _DISPLAY_HARNESSES or not usable_session_id(session_id):
+        return dict(failure, reason="invalid-request")
+    address = f"{harness}:{session_id}"
+    try:
+        root = state_root()
+        initial = Assignments(root)
+        if len({initial.key(target) for target in wanted}) >= _STEWARD_TARGETS_MAX:
+            return dict(failure, reason="invalid-request")
+        view = steward_candidates(harness, session_id, include_rows=True)
+        if not view.get("ok"):
+            return dict(failure, status="unavailable", reason=view.get("reason"))
+        fleet = _fleet_steward()
+        tags = view["_tags"]
+        seat = handover.pane_seat(os.environ, harness, session_id) if steward_seat is _SEAT_UNRESOLVED else steward_seat
+        seat_key = seat.get("key") if isinstance(seat, dict) else getattr(seat, "key", None)
+        births = list(_observed_assignment_births(initial))
+        with tidy.seat_lock(seat_key) if seat_key else contextlib.nullcontext(), _steward_grant_lock(root=root):
+            state = Assignments(root)
+            addresses_changed = bool(state.repositories) and state.follow(_assignment_edges())
+            owner = state.key(address)
+            fresh = fleet._registry_sessions()
+            exact = {(row.harness, row.session_id) for row in fresh}
+            rows = fresh + [row for row in view["_rows"] if (row.harness, row.session_id) not in exact]
+            repo = fleet.exact_repository(harness, session_id, rows)
+            if not any((row.harness, row.session_id) == (harness, session_id) and row.cwd for row in rows):
+                repo = state.roles.get(owner, {}).get("repo") or state.targets.get(owner, {}).get("repo")
+            if (not repo or state.address(owner) != address or binding_current and not binding_current()):
+                return dict(failure, status="unavailable", reason="session-unresolved")
+            if repo not in state.repositories:
+                _import_assignments(state, repo, fleet, rows, view["_agents"], view["_winners"])
+                owner = state.key(address)
+                if state.address(owner) != address:
+                    return dict(failure, status="unavailable", reason="session-unresolved")
+            for launch, target in births:
+                addresses_changed |= state.bind_launch(launch, target)
+            census = fleet.repo_supervision(repository_key=repo, sessions=rows, agents=(), _assigned=state)
+            if (not (state.held(owner) and state.roles[owner]["repo"] == repo)
+                    and census["counted"] >= census["limit"]):
+                return dict(failure, status="limited", reason="steward-limit", limit=census["limit"],
+                            holders=[h["name"] or f"{h['harness']}:{h['session_id'][:8]}"
+                                     for h in census["holders"] if h["counted"]])
+            entries, skipped = {}, []
+            observation = fleet.end_observation()
+            for target in wanted:
+                key = state.key(target)
+                current = state.address(key)
+                h, sid = current.split(":", 1)
+                target_repo = fleet.exact_repository(h, sid, rows)
+                life = fleet.session_liveness(h, sid, agents=view["_agents"], observation=observation, _assigned=state)
+                reason = ("self" if key == owner else "ended" if life == "ended" or not state.alive(key)
+                          else "other-repository" if target_repo and target_repo != repo
+                          else "unknown-session" if not target_repo
+                          else "liveness-unknown" if life != "live" else None)
+                if reason:
+                    skipped.append(dict(identity(target), reason=reason))
+                else:
+                    metadata = next(row for row in rows if (row.harness, row.session_id) == (h, sid) and row.cwd)
+                    entries[key] = dict(identity(current), kind="select", source="explicit",
+                                        name=getattr(metadata, "runtime_name", None) or getattr(metadata, "_herdr_name", None))
+            ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            for entry in entries.values():
+                entry["ts"] = ts
+            result, changed = state.save(owner, repo, [state.key(key) for key in wanted], entries, skipped,
+                                         initial.sequence, ts, tags)
+            if changed or addresses_changed:
+                state.publish()
+    except BlockingIOError:
+        return dict(failure, status="unavailable", reason="grant-lock-timeout")
+    except (OSError, ValueError, TypeError, RuntimeError, AttributeError, KeyError) as exc:
+        return dict(failure, status="unavailable", reason=f"error:{type(exc).__name__}")
+    _steward_check("register", harness, session_id)
     return result
 
 
@@ -6237,13 +6240,15 @@ def is_steward_marker(marker):
     return bool(steward_evidence_targets(marker))
 
 
-def _iter_marker_files(base):
+def _iter_marker_files(base, *, strict=False):
     """Yield ``(harness, path, data)`` for every ``peer-steward/<harness>/*.json`` under
     the dispatch state root ``base``; ``data`` is None when the file is unreadable."""
     root = Path(base) / "peer-steward"
     try:
         harness_dirs = sorted(root.iterdir())
-    except OSError:
+    except OSError as exc:
+        if strict and not isinstance(exc, FileNotFoundError):
+            raise
         return
     for hdir in harness_dirs:
         # Duty stores share the marker root but contain no harness markers.
@@ -6254,6 +6259,8 @@ def _iter_marker_files(base):
                 with open(f, encoding="utf-8") as fh:
                     data = json.load(fh)
             except Exception:
+                if strict and hdir.name in _DISPLAY_HARNESSES:
+                    raise
                 data = None
             yield hdir.name, f, data if isinstance(data, dict) else None
 
@@ -6287,7 +6294,7 @@ def steward_marker_roots():
     return [peer_state_root()], "own-root"
 
 
-def read_steward_markers(roots=None):
+def read_steward_markers(roots=None, *, strict=False):
     """``{(harness, session_id): marker_dict}`` over every marker under the ledger
     root(s). ``roots`` = iterable of dispatch state roots (F-100c: Fleet passes every
     installed runtime's own root as well); default = this process's own root.
@@ -6298,13 +6305,13 @@ def read_steward_markers(roots=None):
     out = {}
     root_list = [Path(r) for r in roots] if roots else [peer_state_root()]
     for base in root_list:
-        for harness, _path, data in _iter_marker_files(base):
+        for harness, _path, data in _iter_marker_files(base, **({"strict": True} if strict else {})):
             if data is None or not data.get("session_id"):
                 continue
             if not is_steward_marker(data):
                 continue
             key = (harness, str(data["session_id"]))
-            if key not in out or _steward_marker_order(data) > _steward_marker_order(out[key]):
+            if key not in out or (data.get("updated") or "") > (out[key].get("updated") or ""):
                 out[key] = data
     return out
 
@@ -6531,42 +6538,54 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
     return sum(len(rows) for rows in relations_by_seat.values()), fresh
 
 
-def release_steward(harness, session_id):
-    """Release the role and this session's marker under every root (an old root's too);
-    ``removed`` names the targets it held. Supervision it receives stays."""
+def release_steward(harness, session_id, *, binding_current=None):
+    """Give up the role and its outgoing targets through the current repository's store."""
+    from steward_assignments import Assignments
     if harness not in _DISPLAY_HARNESSES:
-        return {"ok": False, "status": "refused", "reason": "unknown-harness", "removed": []}
-    try:
-        fleet = _fleet_steward()
-        before = [{"harness": t.get("harness"), "session_id": t["session_id"]} for t in fleet.role_targets(
-            harness, session_id, sessions=fleet._registry_sessions(), include_native=True) if t.get("session_id")]
-    except Exception:
-        before = []
+        return dict(ok=False, status="refused", reason="unknown-harness", removed=[])
+    path = steward_marker_path(harness, session_id)
+    address = f"{harness}:{session_id}"
     try:
         import dispatch_seat_handover as handover
-
-        seat = handover.pane_seat(os.environ, harness, session_id)
-        try:
-            selected, _fresh = _release_role_relations(harness, session_id, seat=seat)
-        except FileNotFoundError:
-            selected = 0
-        unlinked = 0
+        fleet = _fleet_steward()
+        rows = fleet._registry_sessions()
+        repo = fleet.exact_repository(harness, session_id, rows)
+        state = Assignments(peer_state_root())
+        selected, unlinked, removed = 0, False, None
+        if not state.covers(address, repo):
+            removed = [{"harness": target["harness"], "session_id": target["session_id"]}
+                       for target in fleet.role_targets(harness, session_id, sessions=rows,
+                                                        include_native=True, _assigned=state)]
+            seat = handover.pane_seat(os.environ, harness, session_id)
+            if binding_current and not binding_current():
+                return dict(ok=False, status="failed", reason="attachment-changed", removed=[])
+            selected, _ = _release_role_relations(harness, session_id, seat=seat)
         with _steward_grant_lock():
-            for path in _steward_marker_files(harness, session_id):
+            state = Assignments(peer_state_root())
+            if binding_current and not binding_current():
+                return dict(ok=False, status="failed", reason="attachment-changed", removed=[])
+            if state.covers(address, repo):
+                key = state.key(address)
+                removed = state.release(key) if state.address(key) == address else None
+                selected = removed is not None
+                if selected:
+                    state.publish()
+            else:
                 with contextlib.suppress(FileNotFoundError):
                     # destructive-ok: reason=caller-requested release after exact generation tombstone; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
                     path.unlink()
-                    unlinked += 1
+                    unlinked = True
+        released = selected or unlinked
+        if released:
+            _steward_check("settle_session", harness, session_id, reason="role-released")
+        return dict(ok=True, status="released" if released else "not-marked", reason=None, removed=removed or [])
+    except FileNotFoundError:
+        return dict(ok=True, status="not-marked", reason=None, removed=[])
     except Exception as exc:
-        return {"ok": False, "status": "failed", "reason": str(exc), "removed": []}
-    if not (unlinked or selected):
-        return {"ok": True, "status": "not-marked", "reason": None, "removed": []}
-    _steward_check("settle_session", harness, session_id, reason="role-released")
-    return {"ok": True, "status": "released", "reason": None, "removed": before}
+        return dict(ok=False, status="failed", reason=str(exc), removed=[])
 
 
 def cmd_release(args):
-    """Release this session's role generations before removing its marker projection."""
     result = release_steward(args.harness, args.session_id)
     if not result["ok"]:
         print(f"peer-message release failed: {result['reason']}", file=sys.stderr)
@@ -6655,7 +6674,29 @@ def _steward_marker(harness, session_id):
     return None
 
 
+def steward_transport_targets(harness, session_id, *, starts=False):
+    """Retained target transport evidence, including a proven SID-less start."""
+    from steward_assignments import Assignments, identity
+    state = Assignments(peer_state_root())
+    address = f"{harness}:{session_id}"
+    key = state.key(address)
+    if not state.covers(address):
+        return steward_evidence_targets(_steward_marker(harness, session_id))
+    if state.address(key) != address:
+        return []
+    if starts:
+        return [dict(row["start_entry"], **(identity(sid) if (sid := state.address(target)) else {}))
+                for target, row in state.targets.items() if row.get("start") == key and row.get("start_entry")]
+    return [*state.entries(key), *state.entries(key, unresolved=True)]
+
+
 def _steward_lifetime_marker(harness, session_id):
+    from steward_assignments import Assignments
+    state = Assignments(peer_state_root())
+    address = f"{harness}:{session_id}"
+    key = state.key(address)
+    if state.covers(address):
+        return state.sessions[key] if state.address(key) == address else None
     marker = _steward_marker(harness, session_id)
     if marker is not None:
         return marker
@@ -6676,11 +6717,24 @@ def _steward_lifetime_marker(harness, session_id):
 
 def _write_steward_lifetime(harness, session_id, *, ended=None, process=None):
     """Update an existing holder's receipt under the same lock as grants."""
+    from steward_assignments import Assignments
     with _steward_grant_lock(wait=1.0):
+        state = Assignments(peer_state_root())
+        address = f"{harness}:{session_id}"
+        key = state.key(address)
+        if state.covers(address):
+            if ended and process:
+                fleet = _fleet_steward()
+                if fleet and fleet.other_session_process_live(harness, session_id, process):
+                    return
+            facts = ({"session_end": {"reason": ended, "process": process}} if ended
+                     else {"session_end": None, "session_process": process})
+            if state.lifetime(key, address, facts):
+                state.publish()
+            return
         marker = _steward_lifetime_marker(harness, session_id)
         if marker is None:
             return
-        before = marker.copy()
         if ended is not None:
             marker["session_end"] = {"reason": ended, "at": time.time()}
             if process:
@@ -6692,8 +6746,6 @@ def _write_steward_lifetime(harness, session_id, *, ended=None, process=None):
             if process:
                 marker["session_process"] = process
         path = steward_marker_path(harness, session_id)
-        if marker == before and path.is_file():
-            return
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(marker, ensure_ascii=False))
@@ -6719,7 +6771,10 @@ def observe_steward_end(harness, session_id, *, reason):
 
 def observe_steward_resume(harness, session_id):
     """Called only by this session's lifecycle or a successful role grant."""
-    marker = _steward_lifetime_marker(harness, session_id)
+    try:
+        marker = _steward_lifetime_marker(harness, session_id)
+    except (OSError, ValueError):
+        return
     if marker is None:
         return
     if not marker.get("session_end") and marker.get("session_process"):
@@ -6737,9 +6792,16 @@ def observe_steward_resume(harness, session_id):
         pass
 
 
-def steward_session_end_proof(harness, session_id, *, observation=None):
+def steward_session_end_proof(harness, session_id, *, observation=None, _assigned=None):
     """Ended only from native SessionEnd or an exact, locally fenced process birth."""
-    marker = _steward_marker(harness, session_id) or {}
+    from steward_assignments import Assignments
+    state = Assignments(peer_state_root()) if _assigned is None else _assigned
+    address = f"{harness}:{session_id}"
+    if state and state.covers(address):
+        key = state.key(address)
+        marker = state.sessions[key] if state.address(key) == address else {}
+    else:
+        marker = _steward_marker(harness, session_id) or {}
     receipt = marker.get("session_end")
     process = receipt.get("process") if isinstance(receipt, dict) else marker.get("session_process")
 
@@ -6785,11 +6847,29 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
     ``roles="unresolved"`` and the rest still runs. ``OSError`` propagates so the
     caller can retry the whole (idempotent) routine."""
     import dispatch_seat_handover as handover
+    from steward_assignments import Assignments
 
     summary = {"roles": 0, "marker": "absent", "watches": 0, "skipped": 0}
     natural_end = reason == "session-ended"
     selected = 0
-    if natural_end:
+    state = Assignments(peer_state_root())
+    address = f"{harness}:{session_id}"
+    if state.covers(address):
+        if natural_end:
+            _write_steward_lifetime(harness, session_id, ended=reason)
+        elif reason != "cleared":
+            with _steward_grant_lock():
+                state = Assignments(peer_state_root())
+                key = state.key(address)
+                if state.address(key) == address:
+                    selected = int(state.release(key) is not None)
+                    ended = state.lifetime(key, address, {"session_end": {"reason": reason}})
+                    if selected or ended:
+                        state.publish()
+                    summary["roles"] = selected
+        else:
+            _steward_check("settle_session", harness, session_id, reason=reason)
+    elif natural_end:
         summary["marker"] = "retained"
     else:
         try:

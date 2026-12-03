@@ -268,10 +268,14 @@ def is_steward(harness: str, session_id: str, *, published_only: bool = False) -
     try:
         from fleet.collectors.herdr import _clear_gpu_session_aliases
         from fleet.collectors import steward as steward_collector
+        cwd = os.getcwd()
+        assigned = steward_collector.assignment_view()
+        address = f"{str(harness or '').lower()}:{session_id}"
+        if assigned.covers(address, steward_collector._repository_key(cwd)):
+            return steward_collector.role_flag(harness, session_id, cwd=cwd, _assigned=assigned)
         markers = steward_collector.read_markers()
         if not markers:
             return False
-        cwd = os.getcwd()
         harness_key = str(harness or "").lower()
         aliases = _clear_gpu_session_aliases(harness, session_id,
                                              os.environ.get("HERDR_PANE_ID"), cwd)

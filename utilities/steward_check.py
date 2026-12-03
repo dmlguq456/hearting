@@ -18,6 +18,7 @@ notice, so nothing keeps retrying toward the old holder.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -167,6 +168,18 @@ def _relations() -> list[dict]:
 def _role_held(harness: str, session_id: str) -> dict:
     """``{"held", "reason", "successor"}`` from the confirmed role relations (no herdr call)."""
     try:
+        from steward_assignments import Assignments
+        assigned = Assignments()
+        address = f"{harness}:{session_id}"
+        collector = _collector()
+        if assigned.repositories and (assigned.covers(address) or assigned.covers(address,
+                collector.exact_repository(harness, session_id, collector._registry_sessions()))):
+            key = assigned.key(address)
+            current = assigned.address(key)
+            held = assigned.held(key)
+            successor = tuple(current.split(":", 1)) if held and current != address else None
+            return dict(held=held and current == address, successor=successor,
+                        reason="holder-changed" if successor else "role-released" if not held else None)
         relations = _relations()
     except Exception:  # noqa: BLE001 - unknown authority never retires a duty
         return {"held": True, "reason": None, "successor": None}
@@ -655,13 +668,26 @@ def _observe_role(harness: str, session_id: str) -> dict:
     agents = ()
     censuses = {}
     flagged = False
+    saved_empty = False
     observation = _end_observation()
     if collector is not None:
         # Native registry rows only (as `_holder_cwd` and `grant_steward`): no Herdr agent list.
         rows = collector._registry_sessions()
-        resolved = collector.role_targets(harness, session_id, sessions=rows, include_native=True) or []
-        unresolved_reader = getattr(collector, "unresolved_role_targets", None)
-        unresolved = unresolved_reader(harness, session_id, sessions=rows) if callable(unresolved_reader) else []
+        from steward_assignments import Assignments
+        assigned = Assignments()
+        address = f"{harness}:{session_id}"
+        managed = assigned.covers(address)
+        if managed:
+            key = assigned.key(address)
+            current = assigned.address(key) == address
+            flagged = current and assigned.held(key)
+            saved_empty = flagged and assigned.roles[key].get("empty", False)
+            resolved = assigned.entries(key) if flagged else []
+            unresolved = assigned.entries(key, unresolved=True) if flagged else []
+        else:
+            resolved = collector.role_targets(harness, session_id, sessions=rows, include_native=True) or []
+            unresolved_reader = getattr(collector, "unresolved_role_targets", None)
+            unresolved = unresolved_reader(harness, session_id, sessions=rows) if callable(unresolved_reader) else []
         for target in [*resolved, *unresolved]:
             t_harness = str(target.get("harness") or "").lower()
             t_sid = target.get("session_id")
@@ -684,7 +710,12 @@ def _observe_role(harness: str, session_id: str) -> dict:
             state = (agent or {}).get("agent_status") or "unknown"
             liveness = (_session_liveness(t_harness, t_sid, agents, observation)
                         if t_sid else "unknown")
-            if liveness != "live" and _window_closed_target(target, censuses):
+            closed = liveness != "live" and _window_closed_target(target, censuses)
+            if managed and t_sid and (closed or liveness == "ended") and module:
+                with contextlib.suppress(OSError, ValueError):
+                    module._write_steward_lifetime(t_harness, t_sid, ended="target-ended")
+                continue
+            if closed:
                 continue  # its own window closed and it lives nowhere else: it ended there
             targets.append({
                 "name": str(target.get("name") or (t_sid or "-")[:8]),
@@ -694,7 +725,7 @@ def _observe_role(harness: str, session_id: str) -> dict:
                 **({"unresolved": True} if target.get("unresolved") else {}),
                 "owed": _pending_count(module, t_harness, t_sid)})
         try:  # `_role_flagged` from what is already read; no targets, no flag question
-            flagged = bool(resolved) and bool(collector.role_flag(
+            flagged = flagged if managed else bool(resolved) and bool(collector.role_flag(
                 harness, session_id, sessions=rows, _targets=resolved, observation=observation))
         except Exception:  # noqa: BLE001 - an unknown flag adds nothing
             flagged = False
@@ -711,7 +742,8 @@ def _observe_role(harness: str, session_id: str) -> dict:
     lab = _observe_lab(cwds)
     return {"targets": targets, "pending_messages": pending,
             "open_work": work, "user_decisions": decisions, "lab": lab,
-            "flagged": flagged, "parented_routes": count(view, session_id)}
+            "flagged": flagged, "parented_routes": count(view, session_id),
+            **({"saved_empty": True} if saved_empty else {})}
 
 
 def _registry_view():
@@ -1219,8 +1251,7 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
     new_lab = any(count > retained.get(rid, 0) for rid, count in current.items())
     quiet = _quiet(seen)
     signature = _quiet_signature(seen) if quiet and _none_live(seen) else _signature(action, seen)
-    if action == "release-if-idle" and _saved_empty_selection(store, harness, session_id):
-        # A steward saved with no targets is a choice (`save_steward_selection`), not idleness.
+    if action == "release-if-idle" and seen.get("saved_empty"):
         store.update(duty["id"], observation={**observation, "anchor": now, "reason": "saved-no-targets"})
         return
     if action == "release-if-idle":
@@ -1264,27 +1295,10 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
 
 # ---------------------------------------------------------------- reconcile
 
-def _marker_path(store, harness: str, session_id: str) -> Path:
-    safe = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in str(session_id or ""))
-    return Path(store.state_root) / "peer-steward" / str(harness or "unknown") / f"{safe or 'unknown'}.json"
-
-
 def _marker_exists(store, harness: str, session_id: str) -> bool:
-    return _marker_path(store, harness, session_id).exists()
-
-
-def _saved_empty_selection(store, harness: str, session_id: str) -> bool:
-    try:
-        marker = json.loads(_marker_path(store, harness, session_id).read_text(encoding="utf-8"))
-        selection = marker.get("selection")
-        if not isinstance(selection, dict):
-            return False
-        if "empty" in selection:
-            return selection["empty"] is True
-        module = _collector()._peer_message_module()
-        return bool(selection and module and selection.get("id") == module.steward_selection_id(harness, session_id, ()))
-    except (OSError, ValueError, AttributeError):
-        return False
+    safe = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in str(session_id or ""))
+    path = Path(store.state_root) / "peer-steward" / str(harness or "unknown") / f"{safe or 'unknown'}.json"
+    return path.exists()
 
 
 def reconcile_self(store=None, *, identity=None) -> None:
@@ -1301,8 +1315,14 @@ def reconcile_self(store=None, *, identity=None) -> None:
         resume = getattr(peer_message, "observe_steward_resume", None)
         st = _store(store)
         duty = st.get(duty_id(harness, session_id))
-        marker = _marker_exists(st, harness, session_id)
-        if not marker and not _active(duty):
+        from steward_assignments import Assignments
+        assigned = Assignments(st.state_root)
+        address = f"{harness}:{session_id}"
+        managed = assigned.covers(address)
+        if managed and resume:
+            resume(harness, session_id)
+        marker = not managed and _marker_exists(st, harness, session_id)
+        if not managed and not marker and not _active(duty):
             return
         if marker and _active(duty):
             if resume:
@@ -1319,7 +1339,7 @@ def reconcile_self(store=None, *, identity=None) -> None:
         return
 
 
-def reconcile_all(store) -> None:
+def reconcile_all(store, *, assigned=None, include_legacy=True) -> None:
     """Once per runner start: register every held, not-ended holder.
 
     It reads only the role relations and one record per holder, never a store
@@ -1327,14 +1347,18 @@ def reconcile_all(store) -> None:
     lost the role retires at its own next due point (`_due`). One reading of the
     session holders serves every holder; each ended one is read again before release."""
     try:
-        relations = _relations()
+        from steward_assignments import Assignments
+        if assigned is None:
+            assigned = Assignments(store.state_root)
+        relations = _relations() if include_legacy else ()
     except Exception:  # noqa: BLE001
         return
-    holders = {}
+    holders = {tuple(assigned.address(key).split(":", 1)) for key in assigned.roles if assigned.held(key)}
     for relation in relations:
         holder = relation.get("holder") or {}
-        if relation.get("released") is not True and holder.get("harness") and holder.get("sid"):
-            holders[(holder["harness"], holder["sid"])] = relation
+        if (relation.get("released") is not True and holder.get("harness") and holder.get("sid")
+                and not assigned.covers(f"{holder['harness']}:{holder['sid']}")):
+            holders.add((holder["harness"], holder["sid"]))
     if not holders:
         return
     agents = _agents()
@@ -1354,6 +1378,21 @@ def reconcile_all(store) -> None:
                     peer_message.release_closed_session(harness, session_id, reason="session-ended")
         except Exception:  # noqa: BLE001
             continue
+
+
+def reconcile_assignment_generation(store, previous):
+    """Recover roles committed before their duty could be registered."""
+    path = Path(store.state_root) / "peer-steward" / "assignments.json"
+    try:
+        info = path.stat()
+        generation = (info.st_ino, info.st_mtime_ns, info.st_size)
+        if generation != previous:
+            module = _collector()._peer_message_module()
+            assigned = module.reconcile_assignment_addresses()
+            reconcile_all(store, assigned=assigned, include_legacy=False)
+        return generation
+    except (OSError, ValueError, AttributeError):
+        return previous
 
 
 # ---------------------------------------------------------------- steward check command

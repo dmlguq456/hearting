@@ -2267,9 +2267,11 @@ def _backend_operation(request: dict) -> dict:
         peer = _peer_message()
         if op == "steward-candidates":
             return peer.steward_candidates(harness, sid)
+        def binding_current():
+            return binding.get("host_pid") == os.getppid() and valid_binding(binding)
         if op == "steward-release":
-            return peer.release_steward(harness, sid)
-        return peer.save_steward_selection(harness, sid, request.get("targets"))
+            return peer.release_steward(harness, sid, binding_current=binding_current)
+        return peer.save_steward_selection(harness, sid, request.get("targets"), binding_current=binding_current)
     if op == "selection":
         selected = _codex_selected_root(binding)
         return {"ok": bool(selected and selected.get("selected_sid")), **(selected or {})}

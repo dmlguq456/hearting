@@ -10,7 +10,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import importlib.util
 import contextlib
 import io
-import itertools
+import errno
 import json
 import random
 import time
@@ -24,8 +24,10 @@ spec = importlib.util.spec_from_file_location("cap_fixture_selection", HERE / "p
 f = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(f)
 pm, ps, fs = f.peer_message, f.peer_steward, f.fleet_steward
+from fleet.collectors import peer_messages                               # noqa: E402
 from fleet.model import Session                                          # noqa: E402
 from fleet.explorer import live                                          # noqa: E402
+from steward_assignments import Assignments                               # noqa: E402
 
 OLD = "2026-10-27T00:00:00Z"        # evidence taken before any save in these tests
 LATER = "2099-01-01T00:00:00Z"      # evidence taken after every save in these tests
@@ -69,8 +71,16 @@ class SelectionFixture(f.GrantFixture):
         return sorted((t["harness"], t["session_id"])
                       for t in fs.role_targets(harness, steward, sessions=list(self.rows)))
 
-    def marker(self, steward, harness="claude"):
-        return json.loads(pm.steward_marker_path(harness, steward).read_text(encoding="utf-8"))
+    def assignment(self):
+        return Assignments(pm.peer_state_root())
+
+    def write_legacy(self, steward, target, root=None):
+        path = (root or pm.peer_state_root()) / "peer-steward" / "claude" / f"{steward}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(schema_version=2, harness="claude", session_id=steward,
+            targets={target["session_id"]: dict(target, ts=OLD, source="watch", kind="watch")})),
+            encoding="utf-8")
+        return path
 
     def enriched(self):
         sessions = [Session(harness=row.harness, pid=n + 1, cwd=row.cwd, slug=row.session_id,
@@ -148,8 +158,8 @@ class SelectionSaveTest(SelectionFixture):
                "agent": {"harness": "claude", "session_id": "sess-b2", "name": "b", "pane": "-"}}
         ps._restore_watch_role("w-b", arm, identity=("stew-s0", "claude"))
         self.assertEqual(self.targets("stew-s0"), [("claude", "sess-a1"), ("opencode", "sess-c3")])
-        self.assertNotIn("sess-b2", self.marker("stew-s0")["targets"])
-        self.assertIn("claude:sess-b2", self.marker("stew-s0")["removed_targets"])
+        self.assertIsNone(self.assignment().targets["claude:sess-b2"]["owner"])
+        self.assertIn("sess-b2", json.loads(pm.steward_marker_path("claude", "stew-s0").read_bytes())["targets"])
 
     def test_04_a_session_started_after_the_save_is_added(self):
         a, d = self.add("sess-a1"), self.add("sess-d4", "codex")
@@ -163,7 +173,7 @@ class SelectionSaveTest(SelectionFixture):
         self.add("stew-s1")
         self.add("stew-s2")
         self.save("stew-s1", [t])
-        previous = pm.steward_marker_path("claude", "stew-s1").read_bytes()
+        self.assertFalse(pm.steward_marker_path("claude", "stew-s1").exists())
         result = self.save("stew-s2", [t])
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["taken_over"], [{"harness": "claude", "session_id": "sess-t1", "tag": "t1",
@@ -171,14 +181,13 @@ class SelectionSaveTest(SelectionFixture):
                                                               "tag": "s1"}}])
         self.assertEqual(self.targets("stew-s1"), [])
         self.assertEqual(self.targets("stew-s2"), [("claude", "sess-t1")])
-        self.assertEqual(pm.steward_marker_path("claude", "stew-s1").read_bytes(), previous)
+        self.assertFalse(pm.steward_marker_path("claude", "stew-s1").exists())
 
     def test_06_a_supervised_steward_has_its_incoming_and_outgoing_groups(self):
-        # Only evidence the existing paths already write: this fails on the old collector.
         s2, t = self.add("stew-s2"), self.add("sess-t1")
         self.add("stew-s1")
-        self.evidence("stew-s1", s2)
-        self.evidence("stew-s2", t, ts="2026-10-28T00:00:00Z")
+        self.assertTrue(self.save("stew-s1", [s2])["ok"])
+        self.assertTrue(self.save("stew-s2", [t])["ok"])
         sessions = self.enriched()
         self.assertEqual([p["session_id"] for p in sessions["stew-s2"].steward_parents or ()], ["stew-s1"])
         self.assertEqual([t["session_id"] for t in sessions["stew-s2"].steward_targets or ()], ["sess-t1"])
@@ -186,7 +195,7 @@ class SelectionSaveTest(SelectionFixture):
         self.assertEqual((peers["stew-s2"]["supervisors"], peers["stew-s2"]["targets"]),
                          ([["s1", "claude"]], [["t1", "claude"]]))
 
-    def test_07_release_frees_role_and_targets_keeps_incoming_and_reaches_an_old_root(self):
+    def test_07_release_frees_role_and_targets_keeps_incoming(self):
         s, t = self.add("stew-s5"), self.add("sess-t1")
         self.add("stew-s0")
         self.save("stew-s0", [s])
@@ -197,18 +206,7 @@ class SelectionSaveTest(SelectionFixture):
         self.assertEqual(self.targets("stew-s5"), [])
         self.assertFalse(fs.role_flag("claude", "stew-s5", sessions=list(self.rows)))
         self.assertEqual(self.targets("stew-s0"), [("claude", "stew-s5")])
-        # A marker only under an older root (an installed runtime's own) is released too.
-        old_root = self.base / "old-runtime" / "dispatch"
-        path = old_root / "peer-steward" / "codex" / "stew-q9.json"
-        path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"schema_version": 2, "harness": "codex", "session_id": "stew-q9",
-                                    "targets": {"-": {"harness": "unknown", "name": "-", "session_id": None,
-                                                      "kind": "explicit", "source": "explicit", "ts": OLD}}}))
-        from fleet.collectors import peer_messages
-        with mock.patch.object(peer_messages, "_state_roots", return_value=[str(pm.peer_state_root()), str(old_root)]):
-            self.assertIn(("codex", "stew-q9"), pm.read_steward_markers(pm.steward_marker_roots()[0]))
-            self.assertEqual(pm.release_steward("codex", "stew-q9")["status"], "released")
-        self.assertFalse(path.exists())
+        self.assertIsNone(self.assignment().targets["claude:sess-t1"]["owner"])
 
     def test_08_limit_refuses_and_ineligible_targets_are_skipped_with_reasons(self):
         a = self.add("sess-a1")
@@ -255,10 +253,11 @@ class SelectionSaveTest(SelectionFixture):
         a, b = self.add("sess-a1"), self.add("sess-b2")
         self.add("stew-s0")
         first = self.save("stew-s0", [a, b])
-        before = pm.steward_marker_path("claude", "stew-s0").read_bytes()
+        path = self.assignment().path
+        before = path.read_bytes(), path.stat().st_mtime_ns
         second = self.save("stew-s0", [b, a])
         self.assertEqual(first, second)
-        self.assertEqual(pm.steward_marker_path("claude", "stew-s0").read_bytes(), before)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
     def test_11_every_harness_saves_and_reads_alike(self):
         shapes = []
@@ -301,9 +300,8 @@ class ReviewFixesTest(SelectionFixture):
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         with self.view_then(lambda sid: self.evidence("stew-s0", d, source="start", ts=now)):
             result = self.save("stew-s0", [b])
-        written = self.marker("stew-s0")["targets"]
-        self.assertTrue({"sess-b2", "sess-d4", "pending-w"} <= set(written))
-        self.assertNotIn("sess-a1", written)
+        self.assertIsNone(self.assignment().targets["claude:sess-a1"]["owner"])
+        self.assertFalse(self.assignment().entries("claude:stew-s0", unresolved=True))
         self.assertEqual(sorted(t["session_id"] for t in result["targets"]), ["sess-b2", "sess-d4"])
         self.assertEqual([t["session_id"] for t in result["removed"]], ["sess-a1"])
         self.assertEqual(self.targets("stew-s0"), [("claude", "sess-b2"), ("codex", "sess-d4")])
@@ -369,45 +367,34 @@ class ReviewFixesTest(SelectionFixture):
         ledger = handover._st().state_root() / "sessions" / f"{seat}.jsonl"
         ledger.parent.mkdir(parents=True, exist_ok=True)
         ledger.write_text(json.dumps({"event": "handover", "harness": "claude", "from": predecessor, "sid": holder,
-                                      "seat_key": seat, "snapshot_id": "snap-" + seat,
+                                      "seat_key": seat, "snapshot_id": "snap-" + seat, "source": "clear",
                                       "steward": {"schema": 1, "roles": [held], "watches": []}}) + "\n",
                           encoding="utf-8")
 
     def test_r6_a_target_inherited_through_a_handover_leaves_with_the_save(self):
-        for n, copy_sid in ((1, "sess-t1"), (2, "sess-t2-old")):  # the copy may name an older alias
-            with self.subTest(copy=copy_sid):
-                holder, target, kept = f"stew-h{n}", f"sess-t{n}", self.add(f"sess-k{n}")
-                self.session(target, self.primary)
-                self.rows[-1].session_aliases = [copy_sid] if copy_sid != target else []
-                self.tags[target] = f"t{n}"
-                self.add(holder)
-                self.add(f"pred-p{n}")
-                self.handover(holder, f"pred-p{n}", f"seat-{n}", copy_sid)
-                self.assertEqual(self.targets(holder), [("claude", target)])
-                result = self.save(holder, [kept])
-                self.assertEqual([t["session_id"] for t in result["removed"]], [target])
-                self.assertEqual(self.targets(holder), [("claude", kept["session_id"])])
-                self.assertEqual(self.observed(holder), [("claude", kept["session_id"])])
-                self.assertEqual(self.enriched()[target].steward_parents, None)
-                before = pm.steward_marker_path("claude", holder).read_bytes()
-                self.assertEqual(self.save(holder, [kept]), result)
-                self.assertEqual(pm.steward_marker_path("claude", holder).read_bytes(), before)
+        target, kept = self.add("sess-t1"), self.add("sess-k1")
+        self.add("stew-h1")
+        self.add("pred-p1")
+        self.handover("stew-h1", "pred-p1", "seat-1", target["session_id"])
+        self.assertEqual(self.targets("stew-h1"), [("claude", "sess-t1")])
+        result = self.save("stew-h1", [kept])
+        self.assertEqual([t["session_id"] for t in result["removed"]], ["sess-t1"])
+        self.assertEqual(self.observed("stew-h1"), [("claude", "sess-k1")])
+        self.assertIsNone(self.enriched()["sess-t1"].steward_parents)
+        path = self.assignment().path
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        self.assertEqual(self.save("stew-h1", [kept]), result)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
     def test_r7_a_mutual_pair_keeps_exactly_one_relation(self):
-        self.add("pair-a")
-        self.add("pair-b")
-        later = "2026-10-27T00:00:05Z"
-        for case, ts_a, ts_b, winner in (("different", OLD, later, "pair-b"), ("same", OLD, OLD, "pair-b"),
-                                         ("none", None, None, "pair-b"), ("one", OLD, None, "pair-a")):
-            with self.subTest(case=case):
-                markers = {("claude", sid): {"session_id": sid, "targets": {other: dict(
-                    {"harness": "claude", "session_id": other, "kind": "watch", "source": "watch"},
-                    **({"ts": ts} if ts else {}))}}
-                    for sid, other, ts in (("pair-a", "pair-b", ts_a), ("pair-b", "pair-a", ts_b))}
-                found = {sid: fs.role_targets("claude", sid, markers=markers, sessions=list(self.rows), _relations=[])
-                         for sid in ("pair-a", "pair-b")}
-                self.assertEqual([sid for sid, targets in found.items() if targets], [winner])
-                self.assertEqual(len(found[winner]), 1)
+        a, b = self.add("pair-a"), self.add("pair-b")
+        self.assertTrue(self.save("pair-a", [b])["ok"])
+        self.assertTrue(self.save("pair-b", [a])["ok"])
+        self.assertEqual(self.targets("pair-a"), [])
+        self.assertEqual(self.targets("pair-b"), [("claude", "pair-a")])
+        self.assertTrue(self.save("pair-a", [b])["ok"])
+        self.assertEqual(self.targets("pair-a"), [("claude", "pair-b")])
+        self.assertEqual(self.targets("pair-b"), [])
 
     def test_r9_the_fleet_tree_walks_a_chain_from_its_head(self):
         from fleet import render_rows
@@ -441,8 +428,7 @@ class SecondReviewFixesTest(SelectionFixture):
     def same_second(self):
         second = int(time.time())
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(second))
-        ticks = itertools.count(second * 10**9 + 1)
-        with mock.patch.object(time, "time_ns", side_effect=lambda: next(ticks)), \
+        with mock.patch.object(time, "gmtime", return_value=time.gmtime(second)), \
                 mock.patch.object(ps, "_utc_now", return_value=stamp):
             yield
 
@@ -459,7 +445,7 @@ class SecondReviewFixesTest(SelectionFixture):
         before = [p.read_bytes() for p in paths]
         result = self.save("stew-new", [x])
         self.assertTrue(result["ok"], result)
-        self.assertEqual(result["taken_over"], [])
+        self.assertEqual([row["previous"]["session_id"] for row in result["taken_over"]], [])
         self.assertEqual([p.read_bytes() for p in paths], before)
         self.assertEqual(self.targets("stew-moved"), [])
         self.assertEqual(self.targets("stew-other"), [("codex", "sess-x")])
@@ -470,39 +456,26 @@ class SecondReviewFixesTest(SelectionFixture):
         self.assertEqual([(t["harness"], t["session_id"]) for t in result["removed"]], [("claude", "sess-x")])
         self.assertEqual(self.targets("stew-new"), [("codex", "sess-x")])
 
-    def test_r2_2_a_grant_in_another_root_survives_a_takeover(self):
-        from fleet.collectors import peer_messages
+    def test_r2_2_a_legacy_grant_in_another_root_is_imported_once(self):
         x, y = self.add("sess-x"), self.add("sess-y")
         self.add("stew-old")
         self.add("stew-new")
         primary, other = pm.peer_state_root(), self.base / "other-root"
-        with mock.patch.dict(os.environ, {"AGENT_PEER_LEDGER_ROOT": str(other)}):
-            self.assertTrue(self.save("stew-old", [x])["ok"])
-            old_path = pm.steward_marker_path("claude", "stew-old")
-        enabled, written = [], []
-        real = pm._iter_marker_files
-
-        def reads(root):
-            for harness, path, data in real(root):
-                if path == old_path and enabled and not written:
-                    with mock.patch.dict(os.environ, {"AGENT_PEER_LEDGER_ROOT": str(other)}):
-                        self.evidence("stew-old", y)
-                    written.append(old_path.read_bytes())
-                yield harness, path, data
-
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(peer_messages, "_state_roots", return_value=[primary, other]))
-            stack.enter_context(self.view_then(lambda sid: enabled.append(sid)))
-            for module in {pm, fs._peer_message_module()}:
-                stack.enter_context(mock.patch.object(module, "_iter_marker_files", side_effect=reads))
+        old_path = self.write_legacy("stew-old", x, other)
+        original = old_path.read_bytes()
+        with mock.patch.object(peer_messages, "_state_roots", return_value=[primary, other]):
+            self.assertIn(other, pm.steward_marker_roots()[0])
+            self.assertEqual(self.targets("stew-old"), [("claude", "sess-x")])
             result = self.save("stew-new", [x])
             self.assertTrue(result["ok"], result)
             self.assertEqual([t["session_id"] for t in result["taken_over"]], ["sess-x"])
-            self.assertEqual(written, [old_path.read_bytes()])
-            self.assertEqual(self.targets("stew-old"), [("claude", "sess-y")])
+            self.assertEqual(old_path.read_bytes(), original)
+            self.write_legacy("stew-old", y, other)
+            self.assertEqual(self.targets("stew-old"), [])
             self.assertEqual(self.targets("stew-new"), [("claude", "sess-x")])
+        self.assertFalse(Assignments(other).path.exists())
 
-    def test_r2_3_failed_own_publish_leaves_both_previous_holders_alone(self):
+    def test_r2_3_failed_publish_leaves_both_previous_holders_alone(self):
         x, y = self.add("sess-x"), self.add("sess-y")
         self.add("stew-a")
         self.add("stew-b")
@@ -511,17 +484,12 @@ class SecondReviewFixesTest(SelectionFixture):
         self.evidence("stew-b", y)
         paths = [pm.steward_marker_path("claude", sid) for sid in ("stew-a", "stew-b")]
         before = [path.read_bytes() for path in paths]
-        own = pm.steward_marker_path("claude", "stew-new")
-        own_tmp = own.with_suffix(".json.tmp")
-        own_tmp.mkdir()
-        self.assertEqual(self.save("stew-new", [x, y])["status"], "unavailable")
-        self.assertFalse(own.exists())
+        with mock.patch("dispatch_recipient_inbox.os.replace", side_effect=OSError(errno.ENOSPC, "full")):
+            self.assertEqual(self.save("stew-new", [x, y])["status"], "unavailable")
+        self.assertFalse(self.assignment().path.exists())
         self.assertEqual([path.read_bytes() for path in paths], before)
         self.assertEqual(self.targets("stew-a"), [("claude", "sess-x")])
         self.assertEqual(self.targets("stew-b"), [("claude", "sess-y")])
-
-        own_tmp.rmdir()
-        paths[1].with_suffix(".json.tmp").mkdir()
         result = self.save("stew-new", [x, y])
         self.assertTrue(result["ok"], result)
         self.assertEqual(len(result["taken_over"]), 2)
@@ -560,7 +528,7 @@ class SecondReviewFixesTest(SelectionFixture):
             self.assertEqual(self.targets("stew-owner"), [])
             self.assertEqual(self.observed("stew-owner"), [])
             # A genuine observation of the same alias in the same second can claim it.
-            marked = ps._mark_observed("claude", "sess-old-x", "old-x-name", from_identity=holder,
+            marked = ps._mark_observed("claude", "sess-x", "old-x-name", from_identity=holder,
                                        steward_seat=None)
             self.assertTrue(marked["written"], marked)
             self.assertEqual(self.targets("stew-owner"), [("claude", "sess-x")])
@@ -593,7 +561,10 @@ class SecondReviewFixesTest(SelectionFixture):
         self.assertEqual(self.targets("stew-h"), [("claude", "sess-x")])
         result = self.save("stew-h", [kept], seat=seat)
         self.assertEqual([t["session_id"] for t in result["removed"]], ["sess-x"])
-        self.assertIsNotNone(clear("stew-h", "stew-j", now + 10))
+        with tidy.seat_lock(seat.key):
+            tidy.record_event(seat, "claude", "stew-j", "start", source="clear",
+                              cwd=str(self.primary), now=now + 10)
+            handover.record_steward_succession(seat, "claude", "stew-j", "start", "clear", now + 10)
         self.assertEqual(self.targets("stew-j"), [("claude", "sess-keep")])
         self.assertEqual(self.observed("stew-j"), [("claude", "sess-keep")])
         peers = self.peers(self.enriched())
@@ -614,7 +585,7 @@ class SecondReviewFixesTest(SelectionFixture):
 
         def save_once(sid):
             first = self.save(sid, [y])
-            path = pm.steward_marker_path("claude", sid)
+            path = self.assignment().path
             return first, path.stat().st_mtime_ns, path.read_bytes()
 
         earlier = []
@@ -642,7 +613,7 @@ class SecondReviewFixesTest(SelectionFixture):
         self.add("stew-owner")
         with self.same_second():
             stamp = ps._utc_now()
-            self.evidence("stew-owner", x, ts=stamp)
+            self.assertTrue(self.save("stew-owner", [x])["ok"])
             with self.view_then(lambda sid: self.evidence(sid, x, ts=stamp)):
                 result = self.save("stew-owner", [y])
             self.assertEqual(result["saved_at"], stamp)
@@ -651,7 +622,7 @@ class SecondReviewFixesTest(SelectionFixture):
         self.assertEqual(result["removed"], [])
         self.assertEqual(self.targets("stew-owner"), [("claude", "sess-x"), ("claude", "sess-y")])
 
-    def test_r2_6_the_result_is_projected_after_the_marker_limit(self):
+    def test_r2_6_the_result_is_projected_after_the_target_limit(self):
         chosen = [self.add(f"sess-{n:02d}") for n in range(pm._STEWARD_TARGETS_MAX - 1)]
         late = self.add("sess-late")
         self.add("stew-owner")
@@ -677,7 +648,8 @@ class ThirdReviewFixesTest(SelectionFixture):
         with tidy.seat_lock(seat.key):
             tidy.record_event(seat, "claude", new, "start", source="clear", cwd=str(self.primary), now=at)
             row = handover.record_locked(seat, "claude", new, "start", "clear", at)
-        self.assertIsNotNone(row)
+            handover.record_steward_succession(seat, "claude", new, "start", "clear", at,
+                                               confirmed=bool(row))
         return row
 
     def take_over(self, seat=None):
@@ -706,14 +678,10 @@ class ThirdReviewFixesTest(SelectionFixture):
         grant = ps._mark_observed("claude", "sess-x", "worker", from_identity=("stew-new", "claude"),
                                   steward_seat=None)
         self.assertTrue(grant["written"], grant)
-        self.assertEqual(self.marker("stew-new")["targets"]["sess-x"]["kind"], "watch")
+        self.assertEqual(self.assignment().targets["claude:sess-x"]["entry"]["kind"], "watch")
         self.assert_displaced_role()
 
-        # The startup-pinned writer updates the target and marker timestamp, retaining unknown
-        # top-level fields. Its target has only the original second-resolution timestamp.
-        legacy = self.marker("stew-new")
-        legacy["targets"]["sess-x"] = dict(target, name="worker", ts=legacy["updated"], kind="watch", source="watch")
-        pm.steward_marker_path("claude", "stew-new").write_text(json.dumps(legacy), encoding="utf-8")
+        self.write_legacy("stew-new", target)
         self.assertEqual(self.targets("stew-new"), [("claude", "sess-x")])
         self.assert_displaced_role()
         removed = self.save("stew-new", [])
@@ -731,13 +699,13 @@ class ThirdReviewFixesTest(SelectionFixture):
         self.add("stew-next")
         for index in range(pm._STEWARD_TARGETS_MAX - 1):
             self.evidence("stew-new", self.add(f"r3-new-{index}"))
-        self.assertNotIn("sess-x", self.marker("stew-new")["targets"])
+        self.assertIsNone(self.assignment().targets["claude:sess-x"]["owner"])
         self.assert_displaced_role()
         self.clear(seat, "stew-new", "stew-next", time.time())
         self.assertNotIn(("claude", "sess-x"), self.targets("stew-next"))
         self.assert_displaced_role()
 
-    def test_r3_2_release_unlinks_the_marker_that_carries_the_takeover(self):
+    def test_r3_2_release_never_restores_the_previous_holder(self):
         self.take_over()
         new_path = pm.steward_marker_path("claude", "stew-new")
         with (
@@ -746,11 +714,10 @@ class ThirdReviewFixesTest(SelectionFixture):
         ):
             self.assertEqual(ps.cmd_steward(SimpleNamespace(state="off")), 0)
         self.assertFalse(new_path.exists())
-        self.assertEqual(self.targets("stew-old"), [("claude", "sess-x")])
+        self.assertEqual(self.targets("stew-old"), [])
 
     def test_r3_3_target_clear_uses_the_middle_alias_to_exclude_a_rearmed_watch(self):
         import session_tidy as tidy
-        from fleet.collectors import herdr
         pane = "test:r3-aliases"
         seat = tidy._pane_seat_of(pane, endpoint="")
         target = self.add("sess-x")
@@ -764,14 +731,12 @@ class ThirdReviewFixesTest(SelectionFixture):
         arm = {"steward": {"harness": "claude", "session_id": "stew-owner"}, "armed_ts": OLD,
                "agent": {"harness": "claude", "session_id": "sess-x-old", "name": "worker"}}
         ps._restore_watch_role("old-arm", arm, identity=("stew-owner", "claude"))
-        self.assertIn("sess-x-old", self.marker("stew-owner")["targets"])
+        self.assertIsNone(self.assignment().targets[self.assignment().key("claude:sess-x")]["owner"])
 
         self.clear(seat, "sess-x", "sess-x-next", time.time() + 10)
-        with mock.patch.object(tidy, "_pane_seat_of", return_value=seat):
-            aliases = herdr.pane_session_aliases("claude", "sess-x-next", pane, str(self.primary))
-        self.assertEqual(set(aliases), {"sess-x", "sess-x-old"})
+        self.assertEqual(self.assignment().address(self.assignment().key("claude:sess-x-old")),
+                         "claude:sess-x-next")
         self.rows[0].session_id = "sess-x-next"
-        self.rows[0].session_aliases = aliases
         self.tags["sess-x-next"] = "nx"
         self.assertEqual(self.targets("stew-owner"), [])
         self.assertEqual(self.observed("stew-owner"), [])
@@ -782,63 +747,42 @@ class ThirdReviewFixesTest(SelectionFixture):
         self.rows.pop(0)
         self.assertEqual(self.observed("stew-owner"), [])
 
-    def test_r3_4_unchanged_on_preserves_a_snapshot_but_actual_target_changes_do_not(self):
-        import dispatch_seat_handover as handover
+    def test_r3_4_unchanged_on_and_latest_targets_survive_clear(self):
         import session_tidy as tidy
         target = self.add("sess-x")
         self.add("stew-owner")
         self.add("stew-next")
-        self.add("stew-changed")
         self.add("stew-other")
-        at = time.time()
+        self.assertTrue(self.save("stew-owner", [])["ok"])
+        path = self.assignment().path
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        with _watch_fixture(self.base, ("stew-owner", "claude")):
+            self.assertEqual(ps.cmd_steward(SimpleNamespace(state="on", targets=None)), 0)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         seat = tidy.Seat("pane", "seat-r3-on")
-        marker = pm.steward_marker_path("claude", "stew-owner")
-        with (
-            _watch_fixture(self.base, ("stew-owner", "claude")),
-            mock.patch.object(handover, "pane_seat", return_value=seat),
-            mock.patch.object(time, "gmtime", return_value=time.gmtime(at)),
-        ):
-            args = SimpleNamespace(state="on", targets=None)
-            self.assertEqual(ps.cmd_steward(args), 0)
-            before = marker.read_bytes(), marker.stat().st_mtime_ns
+        at = time.time()
+        self.clear(seat, "stew-owner", "stew-next", at)
+        self.assertTrue(self.enriched()["stew-next"].steward)
+        self.clear(seat, "stew-next", "stew-other", at + 10,
+                   after_snapshot=lambda: self.evidence("stew-next", target))
+        self.assertEqual(self.targets("stew-other"), [("claude", "sess-x")])
 
-            def regrant():
-                self.assertEqual(ps.cmd_steward(args), 0)
-                self.assertEqual((marker.read_bytes(), marker.stat().st_mtime_ns), before)
-
-            row = self.clear(seat, "stew-owner", "stew-next", at, after_snapshot=regrant)
-            self.assertEqual(len(row["steward"]["roles"]), 1)
-            self.assertTrue(self.enriched()["stew-next"].steward)
-        changed_seat = tidy.Seat("pane", "seat-r3-on-changed")
-        granted = pm.grant_steward("claude", "stew-changed", {"harness": "unknown", "name": "-"},
-                                   "explicit", OLD, source="explicit", steward_seat=changed_seat)
-        self.assertTrue(granted["written"], granted)
-        row = self.clear(changed_seat, "stew-changed", "stew-other", at + 10,
-                         after_snapshot=lambda: self.evidence("stew-changed", target))
-        self.assertFalse((row.get("steward") or {}).get("roles"))
-
-    def test_r3_5_fresh_watch_after_clock_rollback_orders_past_legacy_removal(self):
+    def test_r3_5_fresh_watch_after_clock_rollback_ignores_old_restores(self):
         target = self.add("sess-x")
         self.add("stew-owner")
         self.evidence("stew-owner", target)
-        at = time.time_ns()
-        with mock.patch.object(time, "time_ns", return_value=at):
-            removed = self.save("stew-owner", [])
-        marker = self.marker("stew-owner")
-        marker.pop("revision")
-        marker["removed_targets"] = {"sess-x": removed["saved_at"]}
-        pm.steward_marker_path("claude", "stew-owner").write_text(json.dumps(marker), encoding="utf-8")
-        arm = {"steward": {"harness": "claude", "session_id": "stew-owner"}, "armed_ts": OLD,
+        removed = self.save("stew-owner", [])
+        earlier = time.strptime(removed["saved_at"], "%Y-%m-%dT%H:%M:%SZ")
+        import calendar
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(calendar.timegm(earlier) - 60))
+        self.write_legacy("stew-owner", target)
+        arm = {"steward": {"harness": "claude", "session_id": "stew-owner"},
                "agent": dict(target, name="worker")}
-        earlier = at - 60 * 10**9
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(earlier // 10**9))
-        with mock.patch.object(time, "time_ns", return_value=earlier):
-            ps._restore_watch_role("old-arm", arm, identity=("stew-owner", "claude"))
-            self.assertEqual(self.observed("stew-owner"), [])
-            self.evidence("stew-owner", target, ts=stamp)
+        ps._restore_watch_role("old-arm", arm, identity=("stew-owner", "claude"))
+        self.assertEqual(self.observed("stew-owner"), [])
+        self.evidence("stew-owner", target, ts=stamp)
         self.assertEqual(self.targets("stew-owner"), [("claude", "sess-x")])
         self.assertEqual(self.observed("stew-owner"), [("claude", "sess-x")])
-
 
 @contextlib.contextmanager
 def _watch_fixture(base, identity):

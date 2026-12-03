@@ -562,26 +562,15 @@ class StewardCheckIdleTest(CheckBase):
         return T0 + (index + 1) * INTERVAL + index * 200
 
     def test_a_steward_saved_with_no_targets_gets_no_release_reminder(self):
-        # An empty saved selection is the user's choice; only an unsaved empty role is told to release.
-        self.seen = {"targets": [], "pending_messages": 0}
-        marker = self.tmp / "peer-steward" / HARNESS / f"{SID}.json"
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps({"session_id": SID, "targets": {},
-                                      "selection": {"empty": True, "result": {"targets": [target()]}}}),
-                          encoding="utf-8")
+        self.seen = {"targets": [], "pending_messages": 0, "saved_empty": True}
         self.register()
         duty = self.step(T0 + INTERVAL)
         self.assertEqual(self.notify.call_count, 0)
         self.assertEqual(duty["observation"]["reason"], "saved-no-targets")
 
     def test_a_nonempty_saved_selection_reminds_once_its_last_target_is_gone(self):
-        marker = self.tmp / "peer-steward" / HARNESS / f"{SID}.json"
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps({"session_id": SID, "targets": {},
-                                      "selection": {"empty": False, "result": {"targets": [target()]}}}),
-                          encoding="utf-8")
         self.register()
-        self.seen = {"targets": [], "pending_messages": 0}
+        self.seen = {"targets": [], "pending_messages": 0, "saved_empty": False}
         duty = self.step(T0 + INTERVAL)
         self.assertEqual(self.notify.call_count, 1)
         self.assertEqual(self.notice()["required_action"], "release-if-idle")
