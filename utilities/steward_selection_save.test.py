@@ -665,6 +665,181 @@ class SecondReviewFixesTest(SelectionFixture):
                          self.targets("stew-owner"))
 
 
+class ThirdReviewFixesTest(SelectionFixture):
+    def clear(self, seat, old, new, at, after_snapshot=None):
+        import dispatch_seat_handover as handover
+        import session_tidy as tidy
+        with tidy.seat_lock(seat.key):
+            tidy.record_event(seat, "claude", old, "start", cwd=str(self.primary), now=at - 2)
+            handover.write_snapshot_locked(seat, "claude", old, now=at - 1)
+        if after_snapshot:
+            after_snapshot()
+        with tidy.seat_lock(seat.key):
+            tidy.record_event(seat, "claude", new, "start", source="clear", cwd=str(self.primary), now=at)
+            row = handover.record_locked(seat, "claude", new, "start", "clear", at)
+        self.assertIsNotNone(row)
+        return row
+
+    def take_over(self, seat=None):
+        target = self.add("sess-x")
+        self.add("stew-old")
+        self.add("stew-new")
+        self.evidence("stew-old", target, source="start")
+        result = self.save("stew-new", [target], seat=seat)
+        self.assertEqual([item["previous"]["session_id"] for item in result["taken_over"]], ["stew-old"])
+        return target
+
+    def assert_displaced_role(self):
+        sessions = self.enriched()
+        self.assertTrue(sessions["stew-old"].steward)
+        self.assertFalse(sessions["stew-old"].steward_targets)
+        self.assertTrue(_real_check()._role_flagged("claude", "stew-old"))
+        self.assertEqual(self.observed("stew-old"), [])
+        holders = fs.repo_supervision(cwd=str(self.primary), sessions=list(self.rows), agents=())["holders"]
+        self.assertIn(("stew-old", True, "role"),
+                      {(row["session_id"], row["counted"], row["basis"]) for row in holders})
+
+    def test_r3_1_takeover_survives_modern_and_legacy_watch_then_removal(self):
+        target = self.take_over()
+        old_path = pm.steward_marker_path("claude", "stew-old")
+        old_bytes = old_path.read_bytes()
+        grant = ps._mark_observed("claude", "sess-x", "worker", from_identity=("stew-new", "claude"),
+                                  steward_seat=None)
+        self.assertTrue(grant["written"], grant)
+        self.assertEqual(self.marker("stew-new")["targets"]["sess-x"]["kind"], "watch")
+        self.assert_displaced_role()
+
+        # The startup-pinned writer updates the target and marker timestamp, retaining unknown
+        # top-level fields. Its target has only the original second-resolution timestamp.
+        legacy = self.marker("stew-new")
+        legacy["targets"]["sess-x"] = dict(target, name="worker", ts=legacy["updated"], kind="watch", source="watch")
+        pm.steward_marker_path("claude", "stew-new").write_text(json.dumps(legacy), encoding="utf-8")
+        self.assertEqual(self.targets("stew-new"), [("claude", "sess-x")])
+        self.assert_displaced_role()
+        removed = self.save("stew-new", [])
+        self.assertEqual([item["session_id"] for item in removed["removed"]], ["sess-x"])
+        self.assert_displaced_role()
+        self.assertFalse(self.peers(self.enriched()).get("sess-x", {}).get("supervisors"))
+        self.rows.pop(0)
+        self.assert_displaced_role()
+        self.assertEqual(old_path.read_bytes(), old_bytes)
+
+    def test_r3_1_takeover_survives_target_eviction_and_holder_clear(self):
+        import session_tidy as tidy
+        seat = tidy.Seat("pane", "seat-r3-transfer")
+        self.take_over(seat=seat)
+        self.add("stew-next")
+        for index in range(pm._STEWARD_TARGETS_MAX - 1):
+            self.evidence("stew-new", self.add(f"r3-new-{index}"))
+        self.assertNotIn("sess-x", self.marker("stew-new")["targets"])
+        self.assert_displaced_role()
+        self.clear(seat, "stew-new", "stew-next", time.time())
+        self.assertNotIn(("claude", "sess-x"), self.targets("stew-next"))
+        self.assert_displaced_role()
+
+    def test_r3_2_release_unlinks_the_marker_that_carries_the_takeover(self):
+        self.take_over()
+        new_path = pm.steward_marker_path("claude", "stew-new")
+        with (
+            mock.patch.object(ps, "_current_session_identity", return_value=("stew-new", "claude")),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(ps.cmd_steward(SimpleNamespace(state="off")), 0)
+        self.assertFalse(new_path.exists())
+        self.assertEqual(self.targets("stew-old"), [("claude", "sess-x")])
+
+    def test_r3_3_target_clear_uses_the_middle_alias_to_exclude_a_rearmed_watch(self):
+        import session_tidy as tidy
+        from fleet.collectors import herdr
+        pane = "test:r3-aliases"
+        seat = tidy._pane_seat_of(pane, endpoint="")
+        target = self.add("sess-x")
+        self.add("stew-owner")
+        granted = pm.grant_steward("claude", "sess-x-old", {"harness": "unknown", "name": "-"},
+                                   "explicit", OLD, source="explicit", steward_seat=seat)
+        self.assertTrue(granted["written"], granted)
+        self.clear(seat, "sess-x-old", "sess-x", time.time())
+        self.evidence("stew-owner", target)
+        self.assertTrue(self.save("stew-owner", [])["ok"])
+        arm = {"steward": {"harness": "claude", "session_id": "stew-owner"}, "armed_ts": OLD,
+               "agent": {"harness": "claude", "session_id": "sess-x-old", "name": "worker"}}
+        ps._restore_watch_role("old-arm", arm, identity=("stew-owner", "claude"))
+        self.assertIn("sess-x-old", self.marker("stew-owner")["targets"])
+
+        self.clear(seat, "sess-x", "sess-x-next", time.time() + 10)
+        with mock.patch.object(tidy, "_pane_seat_of", return_value=seat):
+            aliases = herdr.pane_session_aliases("claude", "sess-x-next", pane, str(self.primary))
+        self.assertEqual(set(aliases), {"sess-x", "sess-x-old"})
+        self.rows[0].session_id = "sess-x-next"
+        self.rows[0].session_aliases = aliases
+        self.tags["sess-x-next"] = "nx"
+        self.assertEqual(self.targets("stew-owner"), [])
+        self.assertEqual(self.observed("stew-owner"), [])
+        self.assertFalse(self.peers(self.enriched()).get("sess-x-next", {}).get("supervisors"))
+
+        self.evidence("stew-owner", {"harness": "claude", "session_id": "sess-x-next"})
+        self.assertTrue(self.save("stew-owner", [])["removed"])
+        self.rows.pop(0)
+        self.assertEqual(self.observed("stew-owner"), [])
+
+    def test_r3_4_unchanged_on_preserves_a_snapshot_but_actual_target_changes_do_not(self):
+        import dispatch_seat_handover as handover
+        import session_tidy as tidy
+        target = self.add("sess-x")
+        self.add("stew-owner")
+        self.add("stew-next")
+        self.add("stew-changed")
+        self.add("stew-other")
+        at = time.time()
+        seat = tidy.Seat("pane", "seat-r3-on")
+        marker = pm.steward_marker_path("claude", "stew-owner")
+        with (
+            _watch_fixture(self.base, ("stew-owner", "claude")),
+            mock.patch.object(handover, "pane_seat", return_value=seat),
+            mock.patch.object(time, "gmtime", return_value=time.gmtime(at)),
+        ):
+            args = SimpleNamespace(state="on", targets=None)
+            self.assertEqual(ps.cmd_steward(args), 0)
+            before = marker.read_bytes(), marker.stat().st_mtime_ns
+
+            def regrant():
+                self.assertEqual(ps.cmd_steward(args), 0)
+                self.assertEqual((marker.read_bytes(), marker.stat().st_mtime_ns), before)
+
+            row = self.clear(seat, "stew-owner", "stew-next", at, after_snapshot=regrant)
+            self.assertEqual(len(row["steward"]["roles"]), 1)
+            self.assertTrue(self.enriched()["stew-next"].steward)
+        changed_seat = tidy.Seat("pane", "seat-r3-on-changed")
+        granted = pm.grant_steward("claude", "stew-changed", {"harness": "unknown", "name": "-"},
+                                   "explicit", OLD, source="explicit", steward_seat=changed_seat)
+        self.assertTrue(granted["written"], granted)
+        row = self.clear(changed_seat, "stew-changed", "stew-other", at + 10,
+                         after_snapshot=lambda: self.evidence("stew-changed", target))
+        self.assertFalse((row.get("steward") or {}).get("roles"))
+
+    def test_r3_5_fresh_watch_after_clock_rollback_orders_past_legacy_removal(self):
+        target = self.add("sess-x")
+        self.add("stew-owner")
+        self.evidence("stew-owner", target)
+        at = time.time_ns()
+        with mock.patch.object(time, "time_ns", return_value=at):
+            removed = self.save("stew-owner", [])
+        marker = self.marker("stew-owner")
+        marker.pop("revision")
+        marker["removed_targets"] = {"sess-x": removed["saved_at"]}
+        pm.steward_marker_path("claude", "stew-owner").write_text(json.dumps(marker), encoding="utf-8")
+        arm = {"steward": {"harness": "claude", "session_id": "stew-owner"}, "armed_ts": OLD,
+               "agent": dict(target, name="worker")}
+        earlier = at - 60 * 10**9
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(earlier // 10**9))
+        with mock.patch.object(time, "time_ns", return_value=earlier):
+            ps._restore_watch_role("old-arm", arm, identity=("stew-owner", "claude"))
+            self.assertEqual(self.observed("stew-owner"), [])
+            self.evidence("stew-owner", target, ts=stamp)
+        self.assertEqual(self.targets("stew-owner"), [("claude", "sess-x")])
+        self.assertEqual(self.observed("stew-owner"), [("claude", "sess-x")])
+
+
 @contextlib.contextmanager
 def _watch_fixture(base, identity):
     root = base / "watch-fixture"

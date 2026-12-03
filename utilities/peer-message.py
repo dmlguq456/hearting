@@ -5832,6 +5832,10 @@ def steward_evidence_order(entry):
         return -1
 
 
+def _steward_marker_order(marker):
+    return steward_evidence_order({"revision": marker.get("revision"), "ts": marker.get("updated")})
+
+
 def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=None,
                   steward_seat=_SEAT_UNRESOLVED, selection=None, restoring=False):
     """Raise (or extend) the session's steward marker with one evidence entry.
@@ -5856,9 +5860,14 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     path = steward_marker_path(harness, session_id)
 
     def write_locked(data, repository=None, ts=ts):
-        revision = time.time_ns()
+        if (isinstance(data, dict) and selection is None and _has_explicit_self_entry(data)
+                and _is_explicit_self_entry(dict(to, source=source, kind=kind))
+                and (not seat_key or seat_key == data.get("seat_key"))):
+            return True  # acknowledge the existing role without changing snapshot identity
+        now = time.time_ns()
+        revision = max(now, _steward_marker_order(data) + 1) if isinstance(data, dict) else now
         if selection is not None:
-            ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(revision // 10**9))
+            ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now // 10**9))
         path.parent.mkdir(parents=True, exist_ok=True)
         if not isinstance(data, dict):
             data = {"schema_version": 1, "harness": harness, "session_id": session_id,
@@ -6031,13 +6040,13 @@ def _steward_removal_key(target):
     return f"{target.get('harness')}:{sid}" if sid else f"{target.get('harness')}:name:{target.get('name')}"
 
 
-def steward_target_removed(removed, target, canonical_sid=None):
-    """Apply a save's exclusion to both the evidence ID and its proven canonical ID."""
+def steward_target_removed(removed, target, aliases=()):
+    """Apply a save's exclusion to the evidence ID and every proven ID of its session."""
     if not isinstance(removed, dict):
         return False
     order = steward_evidence_order(target)
-    keys = (_steward_removal_key(target), f"{target.get('harness')}:{canonical_sid}", canonical_sid,
-            target.get("session_id") or target.get("name") or "-")
+    keys = [_steward_removal_key(target), target.get("session_id") or target.get("name") or "-"]
+    keys.extend(key for sid in aliases for key in (f"{target.get('harness')}:{sid}", sid))
     for key in keys:
         cut = removed.get(key)
         if isinstance(cut, (int, str)) and order <= steward_evidence_order({"revision": cut, "ts": cut}):
@@ -6068,6 +6077,8 @@ def _apply_steward_selection(data, selection, ts, revision):
         result.update(stored["result"])
         selection["reused"] = True
         return False
+    revision = max([revision, *(before[key][0][0] + 1 for key in chosen if key in before)])
+    data["revision"] = revision
     dropping = (current.keys() | selection["seen_targets"]) - chosen.keys()
     cuts = data.get("removed_targets")
     cuts = dict(cuts) if isinstance(cuts, dict) else {}
@@ -6076,6 +6087,7 @@ def _apply_steward_selection(data, selection, ts, revision):
         if (h, sid) in current:
             original = before[h, sid][4]
             keys.add(_steward_removal_key(original))
+            keys.update(f"{h}:{alias}" for alias in before[h, sid][5])
             if original.get("kind") == "select":
                 cut = revision
         for key in keys:
@@ -6099,6 +6111,10 @@ def _apply_steward_selection(data, selection, ts, revision):
     _trim_steward_targets(targets, selecting=True)
     after = project(markers | {me: data})
     owned = [key for key in dict.fromkeys([*chosen, *after]) if key in after and after[key][1] == me]
+    taken = [key for key in owned if key in before and before[key][1] != me]
+    transfers = {f"{h}:{sid}": revision for h, sid in taken if (h, sid) in chosen}
+    if transfers:
+        data.setdefault("takeovers", {}).update(transfers)
 
     def show(key):
         return {"harness": key[0], "session_id": key[1], "tag": selection["tags"].get(key)}
@@ -6106,8 +6122,7 @@ def _apply_steward_selection(data, selection, ts, revision):
     result.update(saved_at=ts, targets=[show(key) for key in owned],
                   added=[show(key) for key in owned if key not in current],
                   removed=[show(key) for key in current if key not in owned],
-                  taken_over=[dict(show(key), previous=show(before[key][1]))
-                              for key in owned if key in before and before[key][1] != me])
+                  taken_over=[dict(show(key), previous=show(before[key][1])) for key in taken])
     data["selection"] = {"id": result["save_id"], "ts": ts, "empty": selection["empty"], "result": result}
     return True
 
@@ -6156,7 +6171,7 @@ def save_steward_selection(harness, session_id, targets, *, steward_seat=_SEAT_U
         wanted += [key] if key not in wanted else []
     if not session_id or len(wanted) >= _STEWARD_TARGETS_MAX:
         return dict(empty, reason="invalid-request")
-    seen_at = time.time_ns()
+    seen_at = max(time.time_ns(), _steward_marker_order(_steward_marker(harness, session_id) or {}))
     view = steward_candidates(harness, session_id, include_rows=True)
     if not view.get("ok"):
         return dict(empty, status="unavailable", reason=view.get("reason"))
@@ -6270,9 +6285,6 @@ def read_steward_markers(roots=None):
     A marker with no steward evidence (`steward_evidence_targets` empty) is left out,
     so every consumer is defended against leftovers of the old send-marks rule. The
     prune surface walks the files itself (`_iter_marker_files`) because it needs paths."""
-    def order(marker):
-        return steward_evidence_order({"revision": marker.get("revision"), "ts": marker.get("updated")})
-
     out = {}
     root_list = [Path(r) for r in roots] if roots else [peer_state_root()]
     for base in root_list:
@@ -6282,7 +6294,7 @@ def read_steward_markers(roots=None):
             if not is_steward_marker(data):
                 continue
             key = (harness, str(data["session_id"]))
-            if key not in out or order(data) > order(out[key]):
+            if key not in out or _steward_marker_order(data) > _steward_marker_order(out[key]):
                 out[key] = data
     return out
 
@@ -6658,6 +6670,7 @@ def _write_steward_lifetime(harness, session_id, *, ended=None, process=None):
         marker = _steward_lifetime_marker(harness, session_id)
         if marker is None:
             return
+        before = marker.copy()
         if ended is not None:
             marker["session_end"] = {"reason": ended, "at": time.time()}
             if process:
@@ -6669,6 +6682,8 @@ def _write_steward_lifetime(harness, session_id, *, ended=None, process=None):
             if process:
                 marker["session_process"] = process
         path = steward_marker_path(harness, session_id)
+        if marker == before and path.is_file():
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(marker, ensure_ascii=False))

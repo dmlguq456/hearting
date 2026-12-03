@@ -360,6 +360,11 @@ def _role_winners(markers, rows, evidence, relations=()):
             return None
         return next(iter(identities)), next(iter(repositories))
 
+    by_key = {key: one(candidates) for key, candidates in by_key.items()}
+    aliases = {}
+    for (_harness, sid), joined in by_key.items():
+        if joined:
+            aliases.setdefault(joined[0], []).append(sid)
     resolved = []
     try:
         import sys
@@ -372,7 +377,7 @@ def _role_winners(markers, rows, evidence, relations=()):
     except Exception:
         handover = None
         known_generations = set()
-    sources, cuts = [], {}
+    sources, cuts, takeovers = [], {}, {}
     for parent_key, marker in markers.items():
         if handover is not None:
             try:
@@ -381,7 +386,7 @@ def _role_winners(markers, rows, evidence, relations=()):
             except Exception:
                 pass
         try:
-            sources.append((parent_key, evidence(marker), marker.get("removed_targets")))
+            sources.append((parent_key, evidence(marker), marker.get("removed_targets"), marker.get("takeovers")))
         except Exception:
             continue
     for relation in relations:
@@ -389,34 +394,46 @@ def _role_winners(markers, rows, evidence, relations=()):
             continue
         holder = relation.get("holder") or {}
         sources.append(((str(holder.get("harness") or "").lower(), holder.get("sid")),
-                        relation.get("targets") or (), relation.get("removed_targets")))
-    for parent_key, targets, removed in sources:
-        parent = one(by_key.get(parent_key, ()))
+                        relation.get("targets") or (), relation.get("removed_targets"), relation.get("takeovers")))
+    for parent_key, targets, removed, taken in sources:
+        parent = by_key.get(parent_key)
         if parent is None:
             continue
         if removed:
             cuts.setdefault(parent[0], []).append(removed)
+        if taken:
+            takeovers.setdefault(parent[1], []).append((parent[0], taken))
         for target in targets:
             harness = str(target.get("harness") or "").lower()
             sid = target.get("session_id")
-            candidates = by_key.get((harness, sid), ()) if sid else by_name.get((harness, target.get("name")), ())
-            child = one(candidates)
-            if child is None or child[1] != parent[1]:
-                continue
-            resolved.append((parent[0], child[0], target))
+            child = by_key.get((harness, sid)) if sid else one(by_name.get((harness, target.get("name")), ()))
+            if child is None or child[1] == parent[1]:
+                resolved.append((parent[0], child[0] if child else None, target, parent[1]))
     mod = _peer_message_module()
     removed_by_save = getattr(mod, "steward_target_removed", None)
+
+    def target_aliases(child):
+        return aliases.get(child, (child[1],)) if child else ()
+
     if removed_by_save is not None:
-        resolved = [(parent, child, target) for parent, child, target in resolved
-                    if not any(removed_by_save(cut, target, child[1]) for cut in cuts.get(parent, ()))]
-    starts = {(parent, child) for parent, child, target in resolved
-              if target.get("source") == "start" or "start_ts" in target}
-    claims = {}
-    for parent, child, target in resolved:
+        resolved = [(parent, child, target, repo) for parent, child, target, repo in resolved
+                    if not any(removed_by_save(cut, target, target_aliases(child))
+                               for cut in cuts.get(parent, ()))]
+    starts = {(parent, child) for parent, child, target, _repo in resolved
+              if child and (target.get("source") == "start" or "start_ts" in target)}
+    claims, displaced = {}, set()
+    for parent, child, target, repo in resolved:
         # Waiting for the launcher does not turn its worker into a supervisor.
         # Use canonical, same-repo endpoints so names and resumed IDs agree.
         if parent == child or ((target.get("source") or target.get("kind")) == "watch"
                                and (child, parent) in starts):
+            continue
+        known_sids = target_aliases(child)
+        if removed_by_save and any(owner != parent and removed_by_save(cut, target, known_sids)
+                                   for owner, cut in takeovers.get(repo, ())):
+            displaced.add(parent)
+            continue
+        if child is None:
             continue
         raw_ts = str(target.get("ts") or "")
         instant = mod.steward_evidence_order(target)
@@ -426,9 +443,9 @@ def _role_winners(markers, rows, evidence, relations=()):
         first = (mod.steward_evidence_order({"ts": raw_ts}), raw_ts)
         order = min(first, previous[3]) if previous else first
         if previous is None or rank > previous[0]:
-            owners[parent] = (rank, parent, dict(target, session_id=child[1]), order, target)
+            owners[parent] = (rank, parent, dict(target, session_id=child[1]), order, target, known_sids)
         else:
-            owners[parent] = (*previous[:3], order, previous[4])
+            owners[parent] = (*previous[:3], order, *previous[4:])
     winners = {child: max(owners.values(), key=lambda claim: claim[0])
                for child, owners in claims.items()}
     # A steward may itself be supervised (11-17): it keeps its incoming and outgoing
@@ -436,8 +453,8 @@ def _role_winners(markers, rows, evidence, relations=()):
     edges = {child: claim for child, claim in winners.items()
              if not (winners.get(claim[1], (None, None))[1] == child
                      and winners[claim[1]][0] > claim[0])}
-    displaced = {parent for child, claim in edges.items() if claim[2].get("kind") == "select"
-                 for parent in claims[child] if parent != claim[1]}
+    displaced.update(parent for child, claim in edges.items() if claim[2].get("kind") == "select"
+                     for parent in claims[child] if parent != claim[1])
     return edges, displaced
 
 
@@ -593,9 +610,14 @@ def unresolved_role_targets(harness, session_id, *, sessions=None):
     names = {(row.harness, getattr(row, "runtime_name", None)) for row in rows}
     targets = []
     seen = set()
-    relations = [r for r in read_relations() if not r.get("released")
-                 and r.get("holder") == {"harness": harness, "sid": session_id}]
+    active = [r for r in read_relations() if not r.get("released")]
+    relations = [r for r in active if r.get("holder") == {"harness": harness, "sid": session_id}]
     cuts = [r["removed_targets"] for r in relations if r.get("removed_targets")]
+    transfers = [((r.get("holder") or {}), r["takeovers"]) for r in active
+                 if r.get("takeovers") and r not in relations]
+    if transfers and (repo := repository_for_session(harness, session_id, sessions=rows)):
+        cuts.extend(cut for owner, cut in transfers
+                    if repository_for_session(owner.get("harness"), owner.get("sid"), sessions=rows) == repo)
     removed = getattr(_peer_message_module(), "steward_target_removed", None)
     for relation in relations:
         for target in relation.get("targets") or ():

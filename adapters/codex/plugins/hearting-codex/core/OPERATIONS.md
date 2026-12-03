@@ -3728,14 +3728,17 @@ start/watch/wait evidence written during candidate lookup can stay within the
 marker limit. Unresolved name evidence can resolve when its session appears.
 The steward's own marker records the selection and the removed target identities.
 Fleet, PEERS and the periodic check resolve the newest same-repository claim for
-each exact harness and session. A takeover leaves the other steward's marker
-intact and the role held. A removed target stays excluded through confirmed
-handovers and old watch recovery. A new start/watch/wait can add it again in the
-same second. The grant lock covers the before-and-after projection, including the
-marker limit, and the single marker write. Self, ended, other-repository,
+each exact harness and session. The receiving steward's marker keeps the takeover
+order through later observations, target removal and confirmed handovers. It
+excludes older claims while preserving the previous steward's role. Releasing the
+receiving steward deletes its marker, so an older claim may become visible.
+Removal applies across the target's confirmed aliases. A fresh start/watch/wait
+can add it again, even in the same second. The grant lock covers the before-and-after
+projection, including the marker limit, and the single marker write. Self, ended, other-repository,
 `liveness-unknown` and unknown targets are skipped with a reason. The existing
 limit refuses a new holder. Repeating an unchanged selection returns the stored
-result. The periodic check skips the release reminder when the last selection
+result. Repeating `steward on` for the same role and seat preserves its marker.
+The periodic check skips the release reminder when the last selection
 was intentionally empty.
 `steward candidates` and `steward-candidates` list the same-repository live
 sessions in tag order with harness, title, current steward and `selected`, which

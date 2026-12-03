@@ -1193,6 +1193,7 @@ def _marker_relation(harness: str, sid: str, marker: dict, evidence: list[dict],
         "holder": {"harness": harness, "sid": sid},
         "targets": [dict(target) for target in evidence],
         "removed_targets": marker.get("removed_targets"),
+        **({"takeovers": marker["takeovers"]} if marker.get("takeovers") else {}),
         "lineage": [],
         "seat_key": marker.get("seat_key") or seat_key,
         "released": False,
@@ -1250,13 +1251,16 @@ def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str]
         states, releases = _role_states(rows=rows, marker_relations=marker_relations)
     except Exception:  # noqa: BLE001 - unknown authority is never a new role
         return []
-    cuts_by_digest = {r["marker_digest"]: r["removed_targets"] for r in marker_relations}
+    markers_by_digest = {r["marker_digest"]: r for r in marker_relations}
     out = []
     for identity, saved in sorted(states.items()):
         relation = dict(saved)
         digest = relation.get("marker_digest")
         if isinstance(digest, str):  # older handovers inherit cuts only from the matching marker
-            relation.setdefault("removed_targets", cuts_by_digest.get(digest))
+            marker = markers_by_digest.get(digest, {})
+            relation.setdefault("removed_targets", marker.get("removed_targets"))
+            if marker.get("takeovers"):
+                relation.setdefault("takeovers", marker["takeovers"])
         relation["released"] = relation.get("released") is True or identity in releases
         holder = relation.get("holder") or {}
         if ((harness is not None and holder.get("harness") != harness)
