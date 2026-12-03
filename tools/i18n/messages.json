@@ -2570,6 +2570,14 @@
    "en": "its screen is too large for its input box to be read · it goes in once the window is smaller",
    "ko": "화면이 너무 커서 입력창을 읽지 못함 · 창을 줄이면 받음"
   },
+  "peer.delivery.hold_screen_unknown": {
+   "en": "the receiving window's input could not be checked · check that window and start a new turn when ready",
+   "ko": "받는 창의 입력칸을 확인하지 못함 · 그 창을 확인하고 준비되면 새 차례 시작"
+  },
+  "peer.delivery.hold_start_refused": {
+   "en": "Codex declined to start a new turn · start a new turn in the receiving window when ready",
+   "ko": "Codex가 새 차례를 열지 않음 · 받는 창에서 준비되면 새 차례 시작"
+  },
   "peer.delivery.hold_unobserved": {
    "en": "its rest is not confirmed",
    "ko": "쉬는 것이 확인되지 않음"
@@ -2577,6 +2585,10 @@
   "peer.delivery.hold_unsettled": {
    "en": "its input has not settled · type once in that window to deliver it",
    "ko": "입력이 가라앉지 않음 · 그 창에 한 번 입력하면 받음"
+  },
+  "peer.delivery.hold_user_queue": {
+   "en": "a message queued by a person is ahead · let it run or remove it in the receiving window",
+   "ko": "사람이 넣은 글이 큐에서 앞에 있음 · 받는 창에서 그 글을 먼저 보내거나 큐에서 빼기"
   },
   "peer.delivery.queued": {
    "en": "delivered",

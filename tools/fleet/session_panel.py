@@ -3,7 +3,7 @@ import functools
 import re
 from pathlib import Path
 from .config import ui_text
-from .session_line import route_text, status_lines, _clean_model, _model_key, _effort_text, _eff_key, _percent, _level
+from .session_line import pending_wait, route_text, status_lines, _clean_model, _model_key, _effort_text, _eff_key, _percent, _level
 from .session_handle import sanitize_title
 from .token_budget import compaction_imminent
 from .render_stages import route_stage_key
@@ -502,6 +502,8 @@ def _request_delivery(row, gone=False):
     # `awaiting delivery` and why), not `sent`.
     word = {"pending": "waiting", "unverified": "sent", "queued": "delivered",
             "received": "seen"}.get(state)
+    if state == "queued" and pending_wait(row):
+        word = "waiting"
     if gone and word in ("waiting", "sent", "delivered"):
         word = "gone"
     return word
@@ -526,7 +528,6 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
     a route's doer (:func:`doer_paint`). A session that is gone keeps its name alone.
     """
     from .model import DONE_AFTERGLOW_MIN
-    from .session_line import pending_wait
     rows = []
     for view in views or ():
         record = view.get("record") if isinstance(view, dict) else None
@@ -575,14 +576,14 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
             repo = known.get("repo")
             if isinstance(repo, str) and repo and repo != own_repo:
                 doer["repo"] = repo
-        delivery = _request_delivery(deliveries.get(current.get("transfer_ref")),
-                                     gone=bool(view.get("gone")))
+        delivery_row = deliveries.get(current.get("transfer_ref"))
+        delivery = _request_delivery(delivery_row, gone=bool(view.get("gone")))
         word = lambda key: ui_text("fleet.session_panel." + key)  # noqa: E731
         work = word("request_state_" + state)
         # A reserved message whose seal is not there is shown, never dropped (not confirmed).
         unconfirmed = [e for e in record.get("sending") or () if isinstance(e, dict)]
         # Folded: what this session still waits to see (a sent request not yet seen), else the work.
-        waiting = pending_wait(deliveries.get(current.get("transfer_ref"))) if delivery == "waiting" else None
+        waiting = pending_wait(delivery_row) if delivery == "waiting" else None
         delivery_text = (waiting[0] if waiting else word("request_delivery_" + delivery)) if delivery else ""
         status = (delivery_text
                   if side == "out" and state in ("open", "partial") and delivery in ("waiting", "sent", "delivered")
@@ -637,6 +638,8 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
             **({"news": True} if side == "out" and event_at is not None
                and 0 <= now - event_at < DONE_AFTERGLOW_MIN * 60 else {}),
             **({"status_head": waiting[1]} if waiting and status == waiting[0] else {}),
+            **({"delivery_held": True} if waiting and status == waiting[0]
+               and delivery_row["state"] == "queued" else {}),
             "details": details, "body": body_lines[:_REQUEST_BODY_LINES],
             "body_more": len(body_lines) > _REQUEST_BODY_LINES,
             "body_label": word("request_body"), **doer})
