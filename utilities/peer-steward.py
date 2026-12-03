@@ -817,28 +817,21 @@ def _recorded_target_server(from_harness, from_sid, to):
     if not from_sid or not to.get("pane"):
         return None
     try:
-        with open(peer_message.steward_marker_path(from_harness, from_sid), encoding="utf-8") as fh:
-            targets = json.load(fh).get("targets")
+        targets = peer_message.steward_transport_targets(from_harness, from_sid)
     except (OSError, ValueError, TypeError, AttributeError):
         return None
-    if not isinstance(targets, dict):
-        return None
-    key = to.get("session_id") or to.get("name") or "-"
-    entries = [targets.get(key)]
-    if to.get("session_id") and to.get("name"):
-        entries += [entry for other, entry in targets.items()
-                    if other != key and isinstance(entry, dict)
-                    and not entry.get("session_id") and entry.get("name") == to["name"]]
-    for entry in entries:
+    for entry in targets:
         if (isinstance(entry, dict) and entry.get("harness") == to.get("harness")
                 and entry.get("pane") == to["pane"]
+                and (entry.get("session_id") == to.get("session_id") if entry.get("session_id")
+                     else to.get("name") and entry.get("name") == to["name"])
                 and isinstance(entry.get("server"), str) and entry["server"]):
             return entry["server"]
     return None
 
 
 def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pane=None,
-                   target_cwd=None, steward_seat=_SEAT_UNPROVEN, server=None):
+                   target_cwd=None, steward_seat=_SEAT_UNPROVEN, server=None, restoring=False):
     """F-100c-2 — the ONE place `source=watch` steward evidence is written: after
     the shared observer answered about a real target (`wait` returned a typed state other than
     agent-not-found, or `watch` armed its watcher). The `kind=watch` ledger row itself
@@ -863,7 +856,7 @@ def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pa
         steward_seat = _steward_seat(from_harness, from_sid)
     result = peer_message.grant_steward(from_harness, from_sid, to, "watch", _utc_now(),
                                         source="watch", target_cwd=target_cwd,
-                                        steward_seat=steward_seat)
+                                        steward_seat=steward_seat, restoring=restoring)
     _print_steward_limited(result)
     return result
 
@@ -8152,6 +8145,7 @@ def cmd_obligation_runner(args):
     terminal_handoff_scan = True
     terminal_handoff_duties = []
     recover_steward_roles = True
+    assignment_generation = None
     while True:
         start_readiness_worker()
         if not _runner_lock_current(store, args.lock_fd):
@@ -8186,6 +8180,8 @@ def cmd_obligation_runner(args):
             except Exception:
                 pass
             recover_steward_roles = False
+        with contextlib.suppress(Exception):
+            assignment_generation = _steward_check_module().reconcile_assignment_generation(store, assignment_generation)
         store.begin_read_pass()
         read_context = PeerReadContext(registry_append_only=True)
         notice_discovery_observed = _discover_session_notice_duties(store, read_context=read_context)
@@ -9585,7 +9581,7 @@ def _restore_watch_role(watch_id, arm, *, identity=None):
     _mark_observed(agent["harness"], agent.get("session_id"), agent.get("name"),
                    from_identity=(sid, harness), pane=agent.get("pane"),
                    target_cwd=agent.get("cwd"), steward_seat=arm.get("steward_seat"),
-                   server=arm.get("server"))
+                   server=arm.get("server"), restoring=True)
 
 
 def _restore_own_watch_roles(harness, sid):
@@ -9604,6 +9600,16 @@ def cmd_steward(args):
     if not sid:
         print("steward=unchanged reason=no-session-identity")
         return 1
+    if args.state == "candidates":
+        print(json.dumps(peer_message.steward_candidates(harness, sid), ensure_ascii=False))
+        return 0
+    if args.state == "on" and getattr(args, "targets", None) is not None:
+        # `--targets harness:sid ...` (none = no targets) saves the whole selection at once.
+        result = peer_message.save_steward_selection(harness, sid, [
+            dict(zip(("harness", "session_id"), item.split(":", 1))) for item in args.targets])
+        print(json.dumps(result, ensure_ascii=False))
+        _ensure_steward_runner({"written": result["ok"]})
+        return 0 if result["ok"] else 1
     if args.state == "on":
         ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         result = peer_message.grant_steward(harness, sid, {"harness": "unknown", "name": "-"},
@@ -9611,10 +9617,12 @@ def cmd_steward(args):
         if result["status"] == "limited":
             print(peer_message.format_steward_limited(result))
             return 1
-        ok = result["written"]
+        ok = result["status"] in ("granted", "extended")
         if ok:
             _restore_own_watch_roles(harness, sid)
-        _ensure_steward_runner(result)
+            if not result["written"]:
+                peer_message._steward_check("register", harness, sid, ensure_runner=False)
+        _ensure_steward_runner({"written": ok})
         print(f"steward={'on' if ok else 'unchanged'} harness={harness} session_id={sid}")
         if ok:
             try:
@@ -9795,7 +9803,8 @@ def build_parser():
     p_continue.set_defaults(func=cmd_continue)
 
     p_mode = sub.add_parser("steward")
-    p_mode.add_argument("state", choices=("on", "off", "check"))
+    p_mode.add_argument("state", choices=("on", "off", "check", "candidates"))
+    p_mode.add_argument("--targets", nargs="*", default=None, metavar="HARNESS:SESSION_ID")
     p_mode.set_defaults(func=cmd_steward)
 
     return parser

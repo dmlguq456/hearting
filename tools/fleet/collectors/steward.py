@@ -37,20 +37,26 @@ def _utilities_dir():
     return Path(__file__).resolve().parents[3] / "utilities"
 
 
-def read_markers():
+def read_markers(*, strict=False):
     """``{(harness, session_id): marker}`` over every ledger root the board reads (the
     F-98d resolver chain plus each installed runtime's own root); empty on any failure."""
     mod = _peer_message_module()
     if mod is None:
+        if strict:
+            raise OSError("steward-reader-unavailable")
         return {}
     try:
         from . import peer_messages as _pm
         roots = _pm._state_roots()
     except Exception:
+        if strict:
+            raise
         roots = None
     try:
-        return mod.read_steward_markers(roots or None) or {}
+        return mod.read_steward_markers(roots or None, **({"strict": True} if strict else {})) or {}
     except Exception:
+        if strict:
+            raise
         return {}
 
 
@@ -341,7 +347,19 @@ def _native_role_sessions(markers, rows, relations=()):
     return out
 
 
-def _role_winners(markers, rows, evidence, relations=()):
+def assignment_view():
+    from steward_assignments import Assignments
+    return Assignments()
+
+
+def exact_repository(harness, session_id, rows):
+    """Resolve repository proof without Fleet's display aliases."""
+    repositories = {_repository_key(row.cwd) for row in rows
+                    if (row.harness, row.session_id) == (harness, session_id) and row.cwd}
+    return next(iter(repositories)) if len(repositories) == 1 else None
+
+
+def _role_winners(markers, rows, evidence, relations=(), *, assigned=None):
     """Newest evidenced same-repo supervisor per canonical target; no marker mutation."""
     from .peer_messages import _parse_ts
     by_key, by_name, repos = {}, {}, {}
@@ -359,7 +377,10 @@ def _role_winners(markers, rows, evidence, relations=()):
         repositories = {repos[id(row)] for row in candidates}
         if len(identities) != 1 or len(repositories) != 1 or None in repositories:
             return None
-        return next(iter(identities)), next(iter(repositories))
+        address, repository = next(iter(identities)), next(iter(repositories))
+        if assigned and assigned.covers(":".join(address), repository):
+            return None
+        return address, repository
 
     resolved = []
     try:
@@ -374,6 +395,8 @@ def _role_winners(markers, rows, evidence, relations=()):
         handover = None
         known_generations = set()
     for parent_key, marker in markers.items():
+        if assigned and isinstance(marker, dict) and marker.get("repository") in assigned.repositories:
+            continue
         if handover is not None:
             try:
                 if handover.steward_marker_generation(marker) in known_generations:
@@ -397,6 +420,10 @@ def _role_winners(markers, rows, evidence, relations=()):
             resolved.append((parent[0], child[0], target))
     for relation in relations:
         if relation.get("released") is True:
+            continue
+        origin = relation.get("origin") or {}
+        original = markers.get((origin.get("harness"), origin.get("sid"))) or {}
+        if assigned and original.get("repository") in assigned.repositories:
             continue
         holder = relation.get("holder") or {}
         parent_key = (str(holder.get("harness") or "").lower(), holder.get("sid"))
@@ -438,7 +465,15 @@ def _role_winners(markers, rows, evidence, relations=()):
     # same-repository target is a supervisor. Relations between those actors
     # are communication, not another layer of supervision. Keep marker bytes.
     supervisors = {claim[1] for claim in winners.values()}
-    return {child: claim for child, claim in winners.items() if child not in supervisors}
+    winners = {child: claim for child, claim in winners.items() if child not in supervisors}
+    for key, row in (assigned.project().items() if assigned else ()):
+        if not (address := assigned.address(key)):
+            continue
+        child = tuple(address.split(":", 1))
+        parent = tuple(assigned.address(row["owner"]).split(":", 1))
+        winners[child] = (None, parent, dict(row["entry"], harness=child[0], session_id=child[1]),
+                          tuple(row["order"]))
+    return winners
 
 
 def _owner_targets(winners, harness, session_id):
@@ -474,13 +509,21 @@ def self_role_candidate(harness, session_id, *, aliases=(), markers=None, relati
 
 
 def role_targets(harness, session_id, *, aliases=(), markers=None, cwd=None, sessions=None,
-                 _winners=None, include_native=False, _relations=None):
+                 _winners=None, include_native=False, _relations=None, _assigned=None):
     """One same-repository role lookup for Fleet and herdr, with proven prior ids.
 
     Current snapshot rows override registry history for their exact join keys.
     A name-only marker can join an unambiguous existing native/herdr name; it
     never guesses a repository from a project basename or a display tag.
     """
+    assigned = assignment_view() if _assigned is None else _assigned
+    harness = str(harness or "").lower()
+    address = f"{harness}:{session_id}"
+    if assigned and assigned.covers(address, _repository_key(cwd) if assigned.repositories else None):
+        key = assigned.key(address)
+        if assigned.address(key) != address:
+            return []
+        return assigned.entries(key) if _winners is None else _owner_targets(_winners, harness, session_id)
     if markers is None:
         markers = read_markers()
     # ``enrich`` supplies one relation snapshot for the whole refresh; direct
@@ -523,13 +566,95 @@ def role_targets(harness, session_id, *, aliases=(), markers=None, cwd=None, ses
     rows = [own] + [row for row in rows if not own_keys.intersection(_session_keys(row))]
     if read_native and not native_loaded:
         rows += _native_role_sessions(markers, rows, relations)
-    winners = _role_winners(markers, rows, evidence, relations)
+    winners = _role_winners(markers, rows, evidence, relations, assigned=assigned)
     return _owner_targets(winners, harness, session_id)
+
+
+def steward_candidates(harness, session_id, *, sessions=None, markers=None, relations=None,
+                       agents=None, include_rows=False):
+    """The sessions this steward may pick, in a stable order: same repository, live, not
+    itself; each with its Fleet tag, title, current steward and whether this one holds it.
+    ``current`` is this steward's targets now; ``excluded`` keeps why others are not listed."""
+    from ..herdr_projection import session_title
+    from ..session_tags import assigned_tag
+    markers = read_markers() if markers is None else markers
+    relations = read_relations() if relations is None else relations
+    rows = _context_rows(markers, relations, sessions)
+    evidence = getattr(_peer_message_module(), "steward_evidence_targets", None)
+    assigned = assignment_view()
+    winners = _role_winners(markers, rows, evidence, relations, assigned=assigned) if evidence else {}
+    address = f"{harness}:{session_id}"
+    owner = assigned.key(address)
+    repository = (exact_repository(harness, session_id, rows) or assigned.roles.get(owner, {}).get("repo")
+                  if assigned.covers(address) else repository_for_session(harness, session_id, sessions=rows))
+    observation = end_observation()
+    if agents is None:
+        try:
+            from . import herdr
+            agents = herdr.list_agents() or ()
+        except Exception:
+            agents = ()
+
+    tags = {}
+
+    def tag(key):
+        if key in tags:
+            return tags[key]
+        try:
+            found = assigned_tag(*key)
+        except Exception:
+            found = None
+        tags[key] = str(found) if found else None
+        return tags[key]
+    candidates, excluded, seen = [], {}, set()
+    for row in rows:
+        key = (str(row.harness or "").lower(), row.session_id)
+        if not key[1] or key in seen:
+            continue
+        seen.add(key)
+        target = ":".join(key)
+        lineage = assigned.key(target)
+        reason = ("self" if lineage == owner else "ended" if assigned.address(lineage) != target
+                  else "other-repository"
+                  if not repository or _repository_key(row.cwd) != repository else
+                  {"live": None, "ended": "ended"}.get(
+                      session_liveness(*key, agents=agents, observation=observation, _assigned=assigned),
+                      "liveness-unknown"))
+        if reason:
+            excluded[f"{key[0]}:{key[1]}"] = reason
+            continue
+        parent = winners[key][1] if key in winners else None
+        try:
+            title = session_title(*key)
+        except Exception:
+            title = ""
+        candidates.append({"harness": key[0], "session_id": key[1], "tag": tag(key), "title": title,
+                           "name": getattr(row, "runtime_name", None) or getattr(row, "_herdr_name", None),
+                           "steward": {"harness": parent[0], "session_id": parent[1], "tag": tag(parent)}
+                           if parent else None, "selected": parent == (harness, session_id)})
+    candidates.sort(key=lambda c: (c["tag"] is None, str(c["tag"] or ""), c["harness"], c["session_id"]))
+    current = [{"harness": str(t.get("harness") or "").lower(), "session_id": t["session_id"], "tag": tag(
+        (str(t.get("harness") or "").lower(), t["session_id"]))}
+        for t in _owner_targets(winners, harness, session_id) if t.get("session_id")]
+    if include_rows:
+        for child, (_, parent, _, _) in winners.items():
+            tag(child)
+            tag(parent)
+    return {"candidates": candidates, "current": current, "excluded": excluded,
+            **({"_rows": rows, "_agents": agents,
+                "_tags": {":".join(key): value for key, value in tags.items()},
+                "_winners": {child: (claim[1], claim[2]) for child, claim in winners.items()}}
+               if include_rows else {})}
 
 
 def unresolved_role_targets(harness, session_id, *, sessions=None):
     """Keep the holder's unjoined evidence visible as uncertainty, never a winning edge."""
     rows = _registry_sessions() if sessions is None else list(sessions)
+    assigned = assignment_view()
+    address = f"{harness}:{session_id}"
+    if assigned.covers(address, exact_repository(harness, session_id, rows)):
+        key = assigned.key(address)
+        return assigned.entries(key, unresolved=True) if assigned.address(key) == address else []
     keys = {key for row in rows for key in _session_keys(row)}
     names = {(row.harness, getattr(row, "runtime_name", None)) for row in rows}
     targets = []
@@ -556,7 +681,7 @@ def unresolved_role_targets(harness, session_id, *, sessions=None):
 
 
 def role_flag(harness, session_id, *, aliases=(), markers=None, cwd=None, sessions=None,
-              _targets=None, _relations=None, observation=None):
+              _targets=None, _relations=None, observation=None, _assigned=None):
     """One display decision: exact self-role evidence or same-repository targets.
 
     The CLI's unknown/- sentinel is a flag on the current session, never a
@@ -565,6 +690,13 @@ def role_flag(harness, session_id, *, aliases=(), markers=None, cwd=None, sessio
     """
     if not session_id:
         return False
+    assigned = assignment_view() if _assigned is None else _assigned
+    harness = str(harness or "").lower()
+    address = f"{harness}:{session_id}"
+    if assigned and assigned.repositories and assigned.covers(address, _repository_key(cwd) or exact_repository(
+            harness, session_id, sessions or ())):
+        key = assigned.key(address)
+        return assigned.address(key) == address and assigned.held(key)
     if markers is None:
         markers = read_markers()
     relations = read_relations() if _relations is None else _relations
@@ -574,12 +706,14 @@ def role_flag(harness, session_id, *, aliases=(), markers=None, cwd=None, sessio
         return False
     harness = str(harness or "").lower()
     end_proof = getattr(mod, "steward_session_end_proof", None)
-    if end_proof is not None and end_proof(harness, session_id, observation=observation) == "ended":
+    if end_proof is not None and end_proof(harness, session_id, observation=observation,
+                                          **({"_assigned": assigned} if assigned and assigned.repositories else {})) == "ended":
         return False
     for sid in (session_id, *aliases):
         marker = markers.get((harness, sid))
         if (not isinstance(marker, dict) or marker.get("session_id") != sid
-                or marker.get("harness", harness) != harness):
+                or marker.get("harness", harness) != harness
+                or assigned and marker.get("repository") in assigned.repositories):
             continue
         if any(target.get("source") == "explicit" and target.get("kind") == "explicit"
                and target.get("harness") == "unknown" and target.get("name") == "-"
@@ -598,7 +732,7 @@ def role_flag(harness, session_id, *, aliases=(), markers=None, cwd=None, sessio
             return True
     targets = _targets if _targets is not None else role_targets(
         harness, session_id, aliases=aliases, markers=markers, cwd=cwd, sessions=sessions,
-        _relations=relations)
+        _relations=relations, _assigned=assigned)
     return bool(targets)
 
 
@@ -810,7 +944,7 @@ def other_session_process_live(harness, session_id, ended_process, *, observatio
     return False
 
 
-def session_liveness(harness, session_id, *, agents=None, observation=None):
+def session_liveness(harness, session_id, *, agents=None, observation=None, _assigned=None):
     """``"live"`` | ``"ended"`` | ``"unknown"``. Only proof of exit says ``ended``:
     a herdr row means live; Claude, Codex and OpenCode then answer from the processes that
     hold the session (``_process_proof``); otherwise the registry record's process is checked
@@ -822,7 +956,8 @@ def session_liveness(harness, session_id, *, agents=None, observation=None):
     mod = _peer_message_module()
     end_proof = getattr(mod, "steward_session_end_proof", None)
     if end_proof is not None:
-        proof = end_proof(harness, session_id, observation=observation)
+        proof = end_proof(harness, session_id, observation=observation,
+                          **({"_assigned": _assigned} if _assigned is not None else {}))
         if proof in {"live", "ended"}:
             return proof
     if agents is None:
@@ -926,7 +1061,7 @@ def _holder_name(harness, session_id, rows):
 
 
 def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None, agents=None,
-                  observation=None, _rows=None, _read=None):
+                  observation=None, _rows=None, _read=None, _assigned=None):
     """Distinct current holders attributed to ``repository_key``.
 
     A holder belongs to the repository when its role shows there (``basis="role"``,
@@ -935,6 +1070,21 @@ def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None
     a session whose exit is proven."""
     if not repository_key:
         return []
+    assigned = assignment_view() if _assigned is None else _assigned
+    if assigned and repository_key in assigned.repositories:
+        rows = _registry_sessions() if sessions is None else sessions
+        holders = []
+        for key, role in assigned.roles.items():
+            if not role["active"] or role["repo"] != repository_key:
+                continue
+            harness, sid = assigned.address(key).split(":", 1)
+            life = ("ended" if not assigned.held(key) else "live" if session_liveness(
+                harness, sid, agents=agents, observation=observation, _assigned=assigned) == "live" else "unknown")
+            holders.append(dict(harness=harness, session_id=sid, basis="role", counted=assigned.held(key),
+                                name=_holder_name(harness, sid, rows), liveness=life, seat_key=None,
+                                last_activity=role.get("ts"), activity_basis="role-marker",
+                                count_reason="end-unproven" if life == "unknown" else life))
+        return holders
     markers = read_markers() if markers is None else markers
     relations = read_relations() if relations is None else relations
     mod = _peer_message_module()
@@ -944,7 +1094,7 @@ def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None
     rows = (_read["rows"] if _read is not None else
             _context_rows(markers, relations, sessions) if _rows is None else _rows)
     winners = (_read["winners"] if _read is not None else
-               _role_winners(markers, rows, evidence, relations))
+               _role_winners(markers, rows, evidence, relations, assigned=assigned))
     if agents is None:
         try:
             from . import herdr
@@ -958,14 +1108,14 @@ def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None
         holder = relation.get("holder") or {}
         harness = str(holder.get("harness") or "").lower()
         sid = holder.get("sid")
-        if not sid or (harness, sid) in seen:
+        if not sid or (harness, sid) in seen or assigned and assigned.covers(f"{harness}:{sid}"):
             continue
         row_repository = (_read["repositories"].get((harness, sid)) if _read is not None else
                           repository_for_session(harness, sid, sessions=rows))
         basis = None
         if row_repository == repository_key and role_flag(
                 harness, sid, markers=markers, sessions=rows, _relations=relations,
-                _targets=_owner_targets(winners, harness, sid)):
+                _targets=_owner_targets(winners, harness, sid), _assigned=assigned):
             basis = "role"
         elif row_repository is None or row_repository == repository_key:
             origin = relation.get("origin") or {}
@@ -1003,14 +1153,14 @@ def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None
 
 
 def repo_supervision(cwd=None, *, repository_key=None, limit=None, markers=None, relations=None,
-                     sessions=None, agents=None, observation=None, _read=None):
+                     sessions=None, agents=None, observation=None, _read=None, _assigned=None):
     """The one count of current supervisors in a repository (linked worktrees fold
     into their primary). The grant limit and the Fleet display both call this."""
     key = repository_key or _repository_key(cwd)
     limit = _steward_limit() if limit is None else limit
     holders = _repo_holders(key, markers=markers, relations=relations, sessions=sessions,
                             agents=agents,
-                            _read=_read,
+                            _read=_read, _assigned=_assigned,
                             observation=end_observation() if observation is None else observation)
     counted = sum(1 for holder in holders if holder["counted"])
     return {"repository": Path(key).parent.name if key else None, "repository_key": key,
@@ -1019,9 +1169,10 @@ def repo_supervision(cwd=None, *, repository_key=None, limit=None, markers=None,
 
 
 def supervision_by_repository(sessions=None, *, limit=None, markers=None, relations=None,
-                              agents=None, observation=None):
+                              agents=None, observation=None, _assigned=None):
     """``{repository_key: repo_supervision(...)}`` for every repository that has a
     holder; a thin loop with no counting rule of its own."""
+    assigned = assignment_view() if _assigned is None else _assigned
     markers = read_markers() if markers is None else markers
     relations = read_relations() if relations is None else relations
     rows = _context_rows(markers, relations, sessions)
@@ -1029,7 +1180,7 @@ def supervision_by_repository(sessions=None, *, limit=None, markers=None, relati
     mod = _peer_message_module()
     evidence = getattr(mod, "steward_evidence_targets", None) if mod is not None else None
     read = {"rows": rows, "repositories": {},
-            "winners": _role_winners(markers, rows, evidence, relations) if evidence else {}}
+            "winners": _role_winners(markers, rows, evidence, relations, assigned=assigned) if evidence else {}}
     from . import dispatch
     scope = dispatch._COLLECTION_INPUTS.get()
     repository_options = {}
@@ -1041,14 +1192,14 @@ def supervision_by_repository(sessions=None, *, limit=None, markers=None, relati
         if index is not None:
             repository_options['_cwds_by_session'] = index
             scope[('steward-repository-cwds',)] = index
-    keys = set()
+    keys = {role["repo"] for role in assigned.roles.values() if role["active"]} if assigned else set()
     for relation in relations:
         if relation.get("released") is True:
             continue
         holder = relation.get("holder") or {}
         harness = str(holder.get("harness") or "").lower()
         sid = holder.get("sid")
-        if not sid:
+        if not sid or assigned and assigned.covers(f"{harness}:{sid}"):
             continue
         holder_key = (harness, sid)
         if holder_key not in read["repositories"]:
@@ -1066,7 +1217,7 @@ def supervision_by_repository(sessions=None, *, limit=None, markers=None, relati
             keys.add(key)
     return {key: repo_supervision(repository_key=key, limit=limit, markers=markers,
                                   relations=relations, sessions=rows, agents=agents,
-                                  observation=observation, _read=read)
+                                  observation=observation, _read=read, _assigned=assigned)
             for key in sorted(keys)}
 
 
@@ -1080,9 +1231,9 @@ def last_supervision():
     return _last_supervision
 
 
-def _record_supervision(context, markers, relations, *, observation=None):
+def _record_supervision(context, markers, relations, *, observation=None, _assigned=None):
     global _last_supervision
-    if not relations:
+    if not relations and not (_assigned and _assigned.roles):
         _last_supervision = {}
         return
     try:
@@ -1093,7 +1244,7 @@ def _record_supervision(context, markers, relations, *, observation=None):
     try:
         _last_supervision = supervision_by_repository(
             context, limit=_steward_limit(), markers=markers, relations=relations, agents=agents,
-            observation=end_observation() if observation is None else observation)
+            observation=end_observation() if observation is None else observation, _assigned=_assigned)
     except Exception:
         _last_supervision = None
 
@@ -1102,10 +1253,14 @@ def enrich(sessions, markers=None, *, record_supervision=True):
     for s in sessions:
         s.steward = False
         s.steward_targets = s.steward_parents = None
+    try:
+        assigned = assignment_view()
+    except (OSError, ValueError):
+        return  # an unreadable authority must not resurrect legacy claims
     if markers is None:
         markers = read_markers()
     relations = read_relations()
-    if not markers and not relations:
+    if not markers and not relations and not assigned.roles:
         if record_supervision:
             _record_supervision((), markers, relations)
         return
@@ -1116,25 +1271,29 @@ def enrich(sessions, markers=None, *, record_supervision=True):
     context += _native_role_sessions(markers, context, relations)
     observation = end_observation()
     if record_supervision:
-        _record_supervision(context, markers, relations, observation=observation)
+        _record_supervision(context, markers, relations, observation=observation, _assigned=assigned)
     mod = _peer_message_module()
     evidence = getattr(mod, "steward_evidence_targets", None) if mod is not None else None
     if evidence is None:
         return
-    winners = _role_winners(markers, context, evidence, relations)
+    winners = _role_winners(markers, context, evidence, relations, assigned=assigned)
     # target key → the stewards that named it. Built from the SAME evidence entries the
     # forward projection uses, so "who watches me" can never claim a relation that the
     # steward's own row does not also show.
-    parents_by_key = {}
+    parents_by_key = {child: [dict(harness=parent[0], session_id=parent[1],
+                                  name=_holder_name(*parent, context), source=entry.get("source"),
+                                  ts=entry.get("ts"))]
+                      for child, (rank, parent, entry, _) in winners.items() if rank is None}
     for s in sessions:
         keys = _session_keys(s)
         targets = role_targets(s.harness, s.session_id, markers=markers,
                                aliases=[sid for _harness, sid in keys[1:]],
                                cwd=getattr(s, "cwd", None), sessions=context, _winners=winners,
-                               _relations=relations)
+                               _relations=relations, _assigned=assigned)
         s.steward = role_flag(s.harness, s.session_id, markers=markers,
                               aliases=[sid for _harness, sid in keys[1:]], _targets=targets,
-                              _relations=relations, observation=observation)
+                              _relations=relations, observation=observation, _assigned=assigned,
+                              cwd=getattr(s, "cwd", None) if assigned.repositories else None)
         if not targets:
             continue
         # `steward_evidence_targets` returns oldest-first — the stable order the
@@ -1142,7 +1301,7 @@ def enrich(sessions, markers=None, *, record_supervision=True):
         s.steward_targets = list(targets)
         for target in targets:
             target_sid = target.get("session_id")
-            if not target_sid:
+            if not target_sid or assigned.covers(f"{target.get('harness')}:{target_sid}"):
                 continue
             parent = {"harness": str(getattr(s, "harness", "") or "").lower(),
                       "session_id": getattr(s, "session_id", None),
@@ -1155,7 +1314,10 @@ def enrich(sessions, markers=None, *, record_supervision=True):
     for s in sessions:
         parents = []
         seen = set()
-        for key in _session_keys(s):
+        address = f"{s.harness}:{s.session_id}"
+        keys = ([(s.harness, s.session_id)] if assigned.repositories and assigned.covers(
+            address, _repository_key(getattr(s, "cwd", None))) else _session_keys(s))
+        for key in keys:
             for parent in parents_by_key.get(key, ()):
                 identity = (parent["harness"], parent["session_id"])
                 if identity in seen or identity == (str(getattr(s, "harness", "") or "").lower(),

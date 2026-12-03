@@ -3714,8 +3714,8 @@ Existing projection events refresh the bounded metadata lifetime. No new
 collector, question store, timer or user configuration is needed. The existing
 birth-bound native attachment and pane-owner check runs immediately before each
 report; a missing or changed binding leaves the previous display to expire.
-No new role probe or execution authority follows from this projection. Fleet
-reads one steward per target: the newest same-repository start/watch/explicit
+No new role probe or execution authority follows from this projection. The legacy
+marker view reads one steward per target using the newest same-repository start/watch/explicit
 evidence wins, with a stable identity tie-break. A session's watch of the
 same-repository steward that started it is reply-wait communication, not
 steward-role evidence. The common lookup excludes that reverse watch after
@@ -3724,10 +3724,33 @@ wait/wake behavior stay intact. Each target entry retains its first `start_ts`
 through later watch/explicit updates and name-only-to-SID completion, so the
 common lookup can still identify the launcher after the latest evidence changes.
 Existing `source=start` entries remain readable without migration.
-Sessions with their own winning
-targets form separate steward groups; steward-to-steward relations
-remain communication (`✉`). This shared projection is a display handover, not a
-refusal or marker rewrite. Steward groups share one connector column under
+Until a repository first saves a selection, its steward markers and confirmed
+handovers still determine supervision. Sessions with their own winning targets
+form separate steward groups and watch one another for communication (`✉`).
+
+`peer-steward steward on --targets <harness>:<session_id>...` (no value saves an
+empty selection) and the session shell's `steward-save` use the same transaction.
+The first successful save imports that repository's current roles and targets into
+`peer-steward/assignments.json` under the shared peer state root. Linked worktrees
+share their repository's assignments. The existing `grant.lock` serializes a
+save, a fresh start/watch/wait, a release, and a confirmed session succession.
+An older running release may still record a watch in its own markers. After the
+first save, reopen that session for new watches to update the assignments.
+
+Each target has one steward. Taking a target over leaves the previous steward's
+role active. Dropping or releasing the target leaves it unassigned. An assigned
+steward can lead and receive supervision, and the later assignment wins a mutual
+pair. A confirmed `/clear` carries either endpoint to its new session ID.
+Fresh observations committed during a save's candidate lookup can fill remaining
+space after the selection, up to 31 targets. Watch recovery carries on the watch
+itself without editing assignments. The result reports the effective committed
+targets, actual changes, takeovers, and reasons for skipped targets. The existing
+limit applies to new holders. Repeating an unchanged selection returns its saved
+receipt. The periodic check skips the release reminder for an explicitly empty
+selection until the steward takes a new target.
+`steward candidates` and `steward-candidates` list live sessions in the same
+repository in tag order. Their current steward and selection come from the same
+view as Fleet, PEERS, the periodic check and the holder limit. Steward groups share one connector column under
 the first character inside `[id]`, drawn as a dashed `┆` on every row rather than
 a box border. Session detail text and box left edges clear that
 column by two spaces, even without a connector; model, routing, NOW and box
@@ -3778,8 +3801,9 @@ Owner stage/status labels share one right-aligned position: the owner/child
 divider when worker or resource children exist (including folded workers),
 otherwise the closing rail. The other rail stays bare; worker layouts retain
 their existing columns. Fleet ignores a marker whose entries carry no role source;
-`peer-message prune-steward-markers [--apply]` lists/removes those, and `peer-steward.py steward off` (or `peer-message release`)
-clears a marker.
+`peer-message prune-steward-markers [--apply]` lists or removes those. Use
+`peer-steward.py steward off`, `peer-message release`, or `steward-release` in the
+session shell to release a role. Supervision the session receives stays.
 
 `peer-steward start` settles from the requested pane's actual agent when native
 startup reports a timeout or busy pane. A matching harness, requested directory

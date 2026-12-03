@@ -1199,16 +1199,19 @@ def _marker_relation(harness: str, sid: str, marker: dict, evidence: list[dict],
 
 
 def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str] = None, *,
-                                seat_key: Optional[str] = None, include_released: bool = False) -> list[dict]:
+                                seat_key: Optional[str] = None, include_released: bool = False,
+                                markers=None) -> list[dict]:
     """Resolve valid original role evidence to its confirmed current same-seat holder.
 
     This is a read-only projection. It never creates or copies a marker. Ordinary
     handover rows and session aliases are not role evidence.
     """
+    supplied = markers is not None
     try:
         pm = _peer_message()
-        roots, _source = pm.steward_marker_roots()
-        markers = pm.read_steward_markers(roots)
+        if not supplied:
+            roots, _source = pm.steward_marker_roots()
+            markers = pm.read_steward_markers(roots)
         if seat_key is not None:
             rows = _transition_rows(seat_key)
         else:
@@ -1246,6 +1249,8 @@ def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str]
             marker_relations.append(relation)
         states, releases = _role_states(rows=rows, marker_relations=marker_relations)
     except Exception:  # noqa: BLE001 - unknown authority is never a new role
+        if supplied:
+            raise
         return []
     out = []
     for identity, saved in sorted(states.items()):
@@ -3186,6 +3191,36 @@ def _confirmed_clear(seat, harness: str, old: str, sid: str, event: str, source:
     if harness == "opencode" and event == "prompt":
         return not (origins | {source}) & {"startup", "resume", "select", "new"}
     return False
+
+
+def record_steward_succession(seat, harness, sid, event, source, now, *, confirmed=False):
+    """Bind an assignment's address even when there was no route or watch snapshot."""
+    from steward_assignments import Assignments
+    state = Assignments()
+    if not state.repositories:
+        return
+    st = _st()
+    if not confirmed and not state.covers(f"{harness}:{sid}"):
+        physical = st.physical_seat(seat)
+        with st.seat_lock(LINEAGE_WRITE_KEY):
+            rows = st._read_ledger_lines(physical, strict=True)
+            if event == "start" and source == "clear":
+                prior = st.plain_clear_predecessors(physical, harness, sid, rows=rows, limit=1)
+                old = prior[0] if prior else None
+            else:
+                # A reservation or OpenCode's proven first prompt is bound to this seat.
+                observed = [(row.get("harness"), row.get("sid")) for row in rows
+                            if row.get("event") in {"start", "prompt"}]
+                frontier = next((i for i, address in enumerate(observed) if address == (harness, sid)), 0)
+                previous = observed[frontier - 1] if frontier else (None, None)
+                old = previous[1] if previous[0] == harness and all(
+                    address == (harness, sid) for address in observed[frontier:]) else None
+            if (old and state.covers(f"{harness}:{old}") and _confirmed_clear(seat, harness, old, sid, event, source)):
+                st._append_ledger_entry(seat, dict(event="succession", source="steward-clear",
+                    harness=harness, sid=sid, ts=now, steward_from=old))
+                confirmed = True
+    if confirmed or event == "start" and any(not row.get("address") for row in state.sessions.values()):
+        _peer_message().reconcile_assignment_addresses(observe_births=event == "start")
 
 
 # ---------------------------------------------------------------------------

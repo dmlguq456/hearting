@@ -561,6 +561,21 @@ class StewardCheckIdleTest(CheckBase):
     def due(self, index):
         return T0 + (index + 1) * INTERVAL + index * 200
 
+    def test_a_steward_saved_with_no_targets_gets_no_release_reminder(self):
+        self.seen = {"targets": [], "pending_messages": 0, "saved_empty": True}
+        self.register()
+        duty = self.step(T0 + INTERVAL)
+        self.assertEqual(self.notify.call_count, 0)
+        self.assertEqual(duty["observation"]["reason"], "saved-no-targets")
+
+    def test_a_nonempty_saved_selection_reminds_once_its_last_target_is_gone(self):
+        self.register()
+        self.seen = {"targets": [], "pending_messages": 0, "saved_empty": False}
+        duty = self.step(T0 + INTERVAL)
+        self.assertEqual(self.notify.call_count, 1)
+        self.assertEqual(self.notice()["required_action"], "release-if-idle")
+        self.assertEqual(duty["observation"]["reason"], "release-if-idle")
+
     def test_no_target_sends_one_short_release_reminder_then_no_turn(self):
         self.seen = {"targets": [], "pending_messages": 0}
         self.register()

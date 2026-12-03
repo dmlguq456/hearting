@@ -4100,6 +4100,8 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                     # Keep the shared writer's confirmed edge in this exact native ledger
                     # as well as its physical seat ledger for current seat-scoped readers.
                     _append_ledger_entry(physical_seat(seat), handed)
+                handover.record_steward_succession(seat, harness, sid, event, source, now,
+                                                   confirmed=bool(handed or appended))
         if (seat.kind in ("pane", "native")
                 and ((event == "start" and source == "clear") or handed or appended)):
             with contextlib.suppress(BaseException):    # a hook never fails for the seat number

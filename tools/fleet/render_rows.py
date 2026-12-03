@@ -924,10 +924,11 @@ def _sort_group_sessions(ss):
 
 
 def _steward_hierarchy(rows):
-    """Flat supervisor groups over enriched role targets and proven session joins.
+    """Supervisor groups over enriched role targets and proven session joins.
 
-    The shared role collector has already removed supervisor-to-supervisor
-    relations. Each session is emitted once, with no probing or nested lanes.
+    A supervised steward keeps its own targets (11-17), so a chain is walked from
+    its unsupervised head; a cycle still ends. Each session is emitted once, with
+    no probing.
     """
     from .collectors.steward import _session_keys
     unique = {}
@@ -965,8 +966,9 @@ def _steward_hierarchy(rows):
                 edges.setdefault(id(s), []).append(child)
                 visit(child)
 
+    supervised = {id(child) for children in targets.values() for child in children}
     stewards = sorted((s for s in rows if getattr(s, "steward", False)),
-                      key=lambda s: repr(_live_session_identity(s)))
+                      key=lambda s: (id(s) in supervised, repr(_live_session_identity(s))))
     for s in stewards + rows:
         visit(s)
     return ordered, edges
