@@ -13,6 +13,7 @@ import importlib.util
 import io
 import multiprocessing
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -184,25 +185,36 @@ class AssignmentTest(fixture.SelectionFixture):
         self.add("owner-a")
         self.save("owner-a", [x])
         context = multiprocessing.get_context("fork")
-        ready, resume = context.Event(), context.Event()
+        ready, resume, waiting_for_lock = context.Event(), context.Event(), context.Event()
 
         def save_later():
+            lock = pm._steward_grant_lock
+
+            @contextmanager
+            def child_lock(*args, **kwargs):
+                waiting_for_lock.set()
+                with lock(*args, **kwargs):
+                    yield
+
             def pause(_):
                 ready.set()
                 if not resume.wait(10):
                     raise TimeoutError("no release")
 
-            with self.view_then(pause):
+            with self.view_then(pause), mock.patch.object(pm, "_steward_grant_lock", side_effect=child_lock):
                 return self.save("owner-a", [x])
 
         proc, outcome = self.fork(save_later)
         self.assertTrue(ready.wait(10))
         self.assertTrue(self.save("owner-a", [y])["ok"])
-        self.evidence("owner-a", z, source="start", ts=fixture.OLD)
         root = pm.peer_state_root()
         with grant_lock(root):
             resume.set()
+            self.assertTrue(waiting_for_lock.wait(10))
             self.assertFalse(outcome.poll(0.3))
+            # The parent already holds the same lock the child's save is waiting on.
+            with mock.patch.object(pm, "_steward_grant_lock", side_effect=lambda **_: nullcontext()):
+                self.evidence("owner-a", z, source="start", ts=fixture.OLD)
             self.assertEqual(self.targets("owner-a"), [("claude", "target-y"), ("claude", "target-z")])
         last = self.receive(proc, outcome)
         self.assertEqual([t["session_id"] for t in last["added"]], ["target-x"])
@@ -370,10 +382,9 @@ class AssignmentTest(fixture.SelectionFixture):
               mock.patch("session_notice.notify", return_value={"state": "pending"}) as notify):
             check._due(duty, store, observation, "claude", "owner-a", 10000)
             self.assertEqual(notify.call_count, 0)
-            self.assertTrue(self.save("owner-a", [x])["ok"])
+            self.evidence("owner-a", x)
             self.unknown.add("target-x")
             self.assertEqual(self.targets("owner-a"), [("claude", "target-x")])
-            self.evidence("owner-a", x)
             pm._write_steward_lifetime("claude", "target-x", ended="session-ended")
             self.rows = [r for r in self.rows if r.session_id != "target-x"]
             self.assertEqual(self.targets("owner-a"), [])
