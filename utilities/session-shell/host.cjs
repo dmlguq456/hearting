@@ -751,7 +751,7 @@ function statusRoutes(panel=panelModel){return [...new Set((Array.isArray(panel.
 function statusHeld(){const v=statusValue;
   return v&&typeof v==='object'?{word:String(v.word||''),title:String(v.title||''),has_doc:v.has_doc===true,path:String(v.path||''),slot:String(v.slot||'')}:null;}
 // 11-20: the panel draws the button alone (the word, and whether a document stands: dim when none); the document's lists are the popup's.
-// The name of the folder this window's status document is in (the backlog's read is asked for it; 11-26: its order is the dates', whichever folder).
+// The name of the folder this window's status document is in (the backlog's read is asked for it; 12-03: its order is the person's priority, then the newest, whichever folder).
 function ownFolder(){const p=statusValue&&typeof statusValue.path==='string'?statusValue.path:'';return p?path.basename(path.dirname(p)):'';}
 const BACKLOG_KINDS=['fix','task','note','tbd'];
 // 11-26 (scheme A): a backlog item carries its kind, state, area and date as the backend read them (`session_status.panel_backlog_items`), so the

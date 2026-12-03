@@ -7,7 +7,7 @@ the sort of a backlog line in the document's promise, its two readers and the pa
 2. `session_status.parse_backlog` and `artifact_entrance._backlog` read it by one rule (`utilities/backlog_items.py`): on the same documents (a table of cases, and many
    random ones) they give the same count of each sort and of each state.
 3. The panel's BACKLOG head tells the sorts and its rows stand behind a four-cell word; every row of every picture has the panel's width.
-   11-26 (panel B): the head is `BACKLOG +N · Discuss n`, its rows only the ranked ones, state first (`· Ready   TASK 11-26 title`).
+   11-26 (panel B): the head is `BACKLOG +N · Discuss n`, its rows the ranked ones first, state first (`· Ready   TASK 11-26 title`); 12-03: then the newest.
 4. (The board, the BACKLOG popup, is tested in `utilities/session_shell_backlog_board_1126.test.py`; the entrance's backlog line,
    `N total · FIX n · TASK n · NOTE n · Discuss n · updated …`, with the entrance's own suite, `utilities/artifact_entrance.test.py`.)
 """
@@ -220,13 +220,14 @@ for(const name of Object.keys(docs))for(const width of [59,44,30])for(const heig
   const {ls}=at({width,height,backlog:host(docs[name])});pictures++;
   assert(ls.every(l=>cells(l)===width),name+' '+width+'x'+height+'\n'+ls.map(l=>cells(l)+' '+l).join('\n'));}
 assert.equal(pictures,63);
-// the ranked document at 44 wide, tall: the head tells what is not shown and the Discuss count; the three chosen rows stand in the person's order
-// (priority 1, 2, 3), state first, then the kind word, the date (`YY-MM-DD` another year, `MM-DD` this year, `—` none; the column as wide as the
-// widest date shown, so the titles stand in one column), the title
+// the ranked document at 44 wide, tall: the head tells what is not shown and the Discuss count; the three ranked rows stand in the person's order
+// (priority 1, 2, 3), then (12-03) the unranked ones, the dated first; state first, then the kind word, the date (`YY-MM-DD` another year, `MM-DD`
+// this year, `—` none; the column as wide as the widest date shown, so the titles stand in one column), the title
 {const {a,ls}=at({width:44,height:40,backlog:host(docs.ranked)});
  assert(/^BACKLOG \+0 +›$/.test(head(a)),ls.join('\n'));
- const r=rows(a);assert.equal(r.length,3,a.join('\n'));
- assert(r[0].startsWith('  · Ready   TASK 25-03-04 시험용')&&r[1].startsWith('  · Discuss FIX  11-20    시험용')&&r[2].startsWith('  · —       NOTE —        시험용 참고'),r.join('\n'));}
+ const r=rows(a);assert.equal(r.length,5,a.join('\n'));
+ assert(r[0].startsWith('  · Ready   TASK 25-03-04 시험용')&&r[1].startsWith('  · Discuss FIX  11-20    시험용')&&r[2].startsWith('  · —       NOTE —        시험용 참고'),r.join('\n'));
+ assert(r[3].startsWith('  · —       FIX  11-20    시험용 문서')&&r[4].startsWith('  · —       TBD  —        시험용 아직'),r.join('\n'));}
 // the year the backend names decides which date has no year: in 2025 the old one is `03-04` and this year's is `26-11-20`
 {const {a}=at({width:44,height:40,backlog:host(docs.ranked,2025)});const r=rows(a);
  assert(r[0].startsWith('  · Ready   TASK 03-04    ')&&r[1].startsWith('  · Discuss FIX  26-11-20 '),r.join('\n'));}
@@ -247,10 +248,12 @@ for (const width of [26,28,30,44]) {
   const {a}=at({width,height:40,backlog:host(docs.ranked)});
   assert(/^BACKLOG \+0 +›$/.test(head(a)),head(a));
 }
-// a document nobody ranked has the head alone (no row): the whole count is `+N`, Discuss 0 is told
+// a document nobody ranked (12-03): its jobs under the head, the dated first, then the undated in the document's order, five at most
 {const {a}=at({width:44,height:40,backlog:host(docs.legacy)});
- assert(/^BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0,a.join('\n'));}
-for(const name of ['notes','tbd_notes']){const {a}=at({width:44,height:40,backlog:host(docs[name])});assert(/^BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0);}
+ assert(/^BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));const r=rows(a);assert.equal(r.length,5,a.join('\n'));
+ assert(r[0].startsWith('  · —       TBD  11-20 시험용 문서')&&r[1].includes('시험용 목록을')&&r[4].includes('시험용 아직'),r.join('\n'));}
+for(const [name,first] of [['notes','참고 하나'],['tbd_notes','참고']]){const {a}=at({width:44,height:40,backlog:host(docs[name])});
+ assert(/^BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,2);assert(rows(a)[0].includes(first),a.join('\n'));}
 // an empty document and no document
 {const {a}=at({width:44,height:40,backlog:host(docs.empty)});assert(/^BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0);}   // (no `+N`: no ` · ` before Discuss)
 {const {a,v}=at({width:44,height:40,backlog:{word:'BACKLOG',has_doc:false,items:[],total:0}});assert(/^BACKLOG +›$/.test(head(a)),a.join('\n'));
@@ -259,6 +262,35 @@ for(const name of ['notes','tbd_notes']){const {a}=at({width:44,height:40,backlo
 // Older readers did not supply a topic count: omit the badge instead of showing an item count.
 {const {a}=at({width:44,height:40,backlog:backlog(3,14,false)});assert(a.some(l=>/^BACKLOG +›$/.test(l)),a.join('\n'));}
 """, self.docs())
+
+    def test_scene_7_an_unranked_backlog_draws_its_newest_jobs_as_ranked_ones_are_drawn(self):
+        # 12-03 (the person: "애초에 백로그에 최근것 + 중요도가 모두 고려되어야할것 같은데"): ten jobs nobody ranked, from the backend's answer
+        # to the panel's own drawing, stand under the BACKLOG head newest first, five in the records tab, each row to the letter the row the same
+        # job had when it was ranked (`priority: 1` on every job: the order is the same, so the pictures are). A document with no topic sends no
+        # `topic_rows`, so the host draws these items (`host.cjs` `backlogDoc`; through the host: `session_shell_repo_lists_1121`).
+        from unittest import mock
+        from fleet import session_status
+        ten = "## A\n" + "".join("- Job %02d\n  kind: %s\n  state: %s\n  date: 2026-11-%02d\n" % (n, ("fix", "task", "note")[n % 3], ("discuss", "ready", "waiting")[n % 3], day)
+                                 for n, day in enumerate((3, 17, 9, 25, 1, 30, 12, 21, 6, 14), 1))
+        docs = {}
+        with tempfile.TemporaryDirectory(prefix="bk7") as folder:
+            for name, text in (("plain", ten), ("ranked", ten.replace("\n  date:", "\n  priority: 1\n  date:"))):
+                (Path(folder) / "backlog.md").write_text(text, encoding="utf-8")
+                with mock.patch.object(session_status, "_root", lambda cwd, now: folder):
+                    sent = session_status.panel_lists(folder, {"path": "", "has_doc": False}, {})["backlog"]
+                self.assertNotIn("topic_rows", sent)
+                docs[name] = {"word": "BACKLOG", **{key: sent[key] for key in ("has_doc", "items", "total", "counts")}}
+        self.node(r"""
+const docs=JSON.parse(process.argv[2]);
+const host=d=>({...d,year:2026,items:d.items.map(i=>({mark:'',text:i.text,key:i.key,kind:i.kind,state:i.state,area:i.area,date:i.date}))});
+const at=(o)=>inside(draw({tab:'records',...o,status:status(),routes:1,messages:2,mem:1}));
+const rows=a=>a.filter(l=>/^  · /.test(l));
+for(const width of [36,44]){
+  const a=at({width,height:40,backlog:host(docs.plain)}),r=rows(a),h=a.findIndex(l=>/^BACKLOG/.test(l));
+  assert.equal(r.length,5,a.join('\n'));assert.equal(a[h+1],r[0],a.join('\n'));
+  assert.deepEqual(r.map(l=>/Job \d+/.exec(l)[0]),['Job 06','Job 04','Job 08','Job 02','Job 10'],a.join('\n'));
+  assert.deepEqual(r,rows(at({width,height:40,backlog:host(docs.ranked)})));}
+""", docs)
 
     def test_topic_badge_counts_all_topics_in_each_panel_layout(self):
         self.node(r"""
