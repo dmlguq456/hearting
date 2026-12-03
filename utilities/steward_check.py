@@ -532,12 +532,13 @@ def _pending_count(module, harness: str, session_id) -> int:
     become the next check's work."""
     if module is None or not session_id:
         return 0
+    from peer_request import codex_queue_hold
     try:
         rows = module.pending_messages({"harness": harness, "session_id": session_id})
     except Exception:  # noqa: BLE001
         return 0
     return len([row for row in rows or ()
-                if row.get("state") == "pending"
+                if (row.get("state") == "pending" or codex_queue_hold(row))
                 and (row.get("from") or {}).get("harness") != "runtime"])
 
 
