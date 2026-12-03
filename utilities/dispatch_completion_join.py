@@ -1524,9 +1524,42 @@ def unit_leg_reason_line(metadata) -> str:
     return f"Reason: {reason}"
 
 
-def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failure: bool = True) -> str:
+def blocked_owner_followup(row: ChildRow | None, *, jobs, agent_home=ROOT, ignore_answer=False) -> str:
+    """Give an unanswered BLOCKED owner outside a parked gate its existing answer handle."""
+    from dispatch_replacement import _blocked_handoff, _retained_corrections
+    from parent_next_directive import correction_command
+    if (row is None or row.status != "done" or row.metadata.get("worker_type") != "owner"
+            or row.metadata.get("note") != "dead-worker-blocked"
+            or (not ignore_answer and _retained_corrections(jobs, row.attempt_id))):
+        return ""
+    log = row.metadata.get("log_file")
+    path = _blocked_handoff(row.raw.split("\t"), row.metadata)
+    if not path and log and log != "-" and os.path.isfile(log):
+        path = log
+    where = (f"Read the owner's result at {path}." if path else
+             "Inspect the owner's result with this command.\n"
+             + completion_harvest_command(row.attempt_id, "inspect-done-failure", jobs=str(jobs)))
+    return (f"Owner {row.attempt_id} ended BLOCKED. {where}\n"
+            "Get the person's answer, put it in a file, and run correction_command.\n"
+            f"{correction_command(row.attempt_id, jobs, agent_home=agent_home)} --message-file <answer file>")
+
+
+# Current body first. The remaining variants are only for exact delivery matching.
+COMPLETION_MATCH_VARIANTS = ({}, {"include_provider_failure": False}, {"ignore_answer": True})
+
+
+def completion_match_followups(receipt: dict, *, jobs: str, current: str | None = None) -> tuple[str, ...]:
+    """Keep the current send body first and render the other match variants."""
+    if current is None:
+        current = completion_followup_text(receipt, jobs=jobs)
+    return (current, *(completion_followup_text(receipt, jobs=jobs, **options)
+                       for options in COMPLETION_MATCH_VARIANTS[1:]))
+
+
+def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failure: bool = True,
+                             ignore_answer: bool = False) -> str:
     if not include_provider_failure:
-        return _completion_work_followup(receipt, jobs=jobs)
+        return _completion_work_followup(receipt, jobs=jobs, legacy=True)  # exact shipped body for replay matching
     lines = []
     refused = False
     for child in receipt.get("children") or ():
@@ -1537,11 +1570,11 @@ def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failu
                 refused = refused or content_refusal(kind)
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)
-    lines.append(_completion_work_followup(receipt, jobs=jobs))
+    lines.append(_completion_work_followup(receipt, jobs=jobs, ignore_answer=ignore_answer))
     return "\n".join(lines)
 
 
-def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
+def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False, ignore_answer: bool = False) -> str:
     if settled_parent_close(receipt.get("children")):
         return ("Parent-requested close has settled. No harvest, next-stage launch, "
                 "route restart, or manual finalization is required.")
@@ -1553,6 +1586,7 @@ def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
     summaries = []
     kept_notes = []
     parked_notes = []
+    blocked_notes = {}
     unit_reports, other_work = [], False
     if jobs:
         from route_identity import route_hash
@@ -1605,8 +1639,15 @@ def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
                             f"Owner {child['attempt_id']} paused at human gate {parked['gate']} "
                             f"({parked['status']}); this is not a failure. The start handle below returns "
                             "the exact release command, or starts the continuation once the gate is released.")
+                    elif not legacy and (blocked := blocked_owner_followup(row, jobs=jobs, ignore_answer=ignore_answer)):
+                        blocked_notes[work_commands[child["attempt_id"]]] = blocked
             except (OSError, ValueError, KeyError, JoinContractError):
                 continue  # Legacy/corrupt context retains the exact inspection surface below.
+    if blocked_notes:
+        remaining = [child for child in receipt["children"]
+                     if work_commands.get(child["attempt_id"]) not in blocked_notes]
+        return "\n".join(blocked_notes.values()) + ("\n" + _completion_work_followup(
+            {**receipt, "children": remaining}, jobs=jobs, ignore_answer=ignore_answer) if remaining else "")
     gap_starts = _group_gap_starts(receipt, jobs)
     commands = list(dict.fromkeys(work_commands.get(child["attempt_id"]) or gap_starts.get(child["attempt_id"]) or
                 completion_harvest_command(child["attempt_id"], child["required_action"],

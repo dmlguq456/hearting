@@ -433,9 +433,10 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 - **`date:` line.** `YYYY-MM-DD`, the day the job came up; a date that does not exist or two
   different dates is no date (shown `—`).
 - **`priority:` line.** A session writes it only where the person said the order: a positive whole
-  number, 1 first (`priority: 1`); the same number again keeps the document's order. The panel's
-  BACKLOG part shows the ranked jobs alone, the first three; a job without one is not shown there
-  (it stays on the board, which neither sorts by nor changes the number). The value read is 1 to
+  number, 1 first (`priority: 1`); within the same number the newest `date:` comes first (no date
+  last, then the document's order). The panel's BACKLOG part shows the first jobs in this order; a
+  job without one follows the ranked ones, the newest first (the board neither sorts by nor changes
+  the number). The value read is 1 to
   999999; another value (`0`, a sign, a fraction, a word, seven digits or more) or two different
   numbers is no priority.
   A wrong value in any of these lines leaves only that cell undecided; the document still opens.

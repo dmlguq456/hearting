@@ -9,6 +9,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import importlib.util
+import itertools
 import sys
 import unittest
 from pathlib import Path
@@ -9315,6 +9316,217 @@ class ReceiverStateRetentionCycleTest(_TmpRootMixin, unittest.TestCase):
             self.assertEqual(len(self.server.params("thread/queue/start")), 1)
             self.assertEqual(len(self.server.params("thread/queue/add")), 1)
         self.assertEqual(self.sent, [], "Codex never receives shell input")
+
+    @contextlib.contextmanager
+    def _codex_hook_world(self):
+        """Run the hook's actual socket message against the host lifecycle in a fake seat."""
+        import session_shell as shell
+
+        self.server = self._AppServer()
+        self.codex_screen = [[["›", False]], []]
+        self.shell_events = []
+        sid = "codex-thread"
+        native = {"pid": os.getpid(), "start": "1"}
+        env = {"HEARTING_SHELL_SOCKET": "fixture.sock", "HEARTING_SHELL_TOKEN": "fixture-token"}
+        run = subprocess.run  # _world replaces the terminal command runner below.
+        host_js = Path(__file__).with_name("session-shell") / "host.cjs"
+        host_fixture = r"""
+const fs = require('node:fs'), vm = require('node:vm');
+const text = fs.readFileSync(process.argv[1], 'utf8');
+const code = text.slice(text.indexOf('async function lifecycle(req)'), text.indexOf('async function request(req)'));
+const {event, state, sequence, native, sid} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const noop = () => {};
+const host = {state, sequence, sid, harness: 'codex', token: 'fixture-token', rootNative: native,
+  processRow: pid => pid === native.pid ? native : null, descends: () => true, sameTerminal: () => true,
+  lastEnter: 0, clock: 0, currentDelivery: null, upgradeNote: '', projection: noop, queueDisplay: noop,
+  status: () => ({}), setImmediate: noop};
+vm.createContext(host);
+vm.runInContext(code, host);
+host.lifecycle(event).then(reply => console.log(JSON.stringify({reply, state: host.state, sequence: host.sequence})));
+"""
+
+        def receive_event(raw):
+            event = json.loads(raw)
+            result = run(["node", "-e", host_fixture, str(host_js)], text=True, capture_output=True,
+                         input=json.dumps(dict(event=event, state=self.host.status["state"],
+                                               sequence=self.shell_sequence, native=native, sid=sid)),
+                         timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            settled = json.loads(result.stdout)
+            self.shell_sequence = settled["sequence"]
+            self.host.status["state"] = settled["state"]
+            self.shell_events.append((event["event"], settled["reply"].get("reason")))
+            self.shell_stream.recv.return_value = json.dumps(settled["reply"]).encode() + b"\n"
+
+        def owner(harness, session_id, _env):
+            if self.host.exact_binding(harness, session_id)[0]:
+                return native, env
+
+        def control(binding, operation, **fields):
+            if operation == "status" and self.host.status["ok"]:
+                readiness = shell._input_readiness(binding, {
+                    "state": self.host.status["state"], "screen": self.codex_screen,
+                })
+                self.readiness_reason = readiness["reason"]
+                self.host.status["empty"] = readiness.get("ready") is True
+            return self.host.control(binding, operation, **fields)
+
+        self.shell_sequence = 0
+        self.shell_stream = mock.MagicMock()
+        self.shell_stream.__enter__.return_value = self.shell_stream
+        self.shell_stream.sendall.side_effect = receive_event
+        fake_socket = SimpleNamespace(AF_UNIX=shell.socket.AF_UNIX, SOCK_STREAM=shell.socket.SOCK_STREAM,
+                                      socket=mock.Mock(return_value=self.shell_stream))
+        with self._codex_world("codex", sid, empty=False), \
+             mock.patch.object(shell, "_lifecycle_owner", side_effect=owner), \
+             mock.patch.object(shell, "valid_binding", return_value=True), \
+             mock.patch.object(shell, "socket", fake_socket), \
+             mock.patch.object(shell, "control", side_effect=control) as shell_control:
+            self.host.status["state"] = "working"
+            rc, line, ref = self._prompt("codex", sid, text="[gate] synthetic peer message")
+            self.assertEqual(rc, 0, line)
+            self.assertIn("reason=native-queue-held-interrupted:screen-unknown", line)
+            yield ref
+            self.assertEqual(len(self.server.params("thread/queue/add")), 1)
+            self.assertTrue(all(call.args[1] == "status" for call in shell_control.call_args_list))
+            self.host.native.assert_not_called()
+            writes = {"send-text", "send-keys", "paste-buffer", "paste"}
+            self.assertFalse(any(writes.intersection(call.args[0])
+                                 for call in peer_steward.subprocess.run.call_args_list))
+
+    def _run_codex_hook(self, event, *, turn_id="turn-live"):
+        path = Path(__file__).resolve().parents[1] / "adapters" / "codex" / "hooks" / f"{event}-lifecycle.py"
+        spec = importlib.util.spec_from_file_location(f"codex_{event}_fixture", path)
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        payload = {"session_id": "codex-thread", "turn_id": turn_id}
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(mock.patch("sys.stdin", io.StringIO(json.dumps(payload))))
+            patches.enter_context(mock.patch.object(hook, "_worker", return_value=False))
+            record = patches.enter_context(mock.patch("turn_change_record.launch"))
+            clear = patches.enter_context(mock.patch("fleet.interaction.clear_wait"))
+            for target in ("session_tidy_idle.launch_observer", "session_summary_trigger.launch_trigger",
+                           "artifact_checkpoint_trigger.launch_for_session"):
+                patches.enter_context(mock.patch(target))
+            self.assertEqual(hook.main(), 0)
+            record.assert_called_once_with("end", "codex", dict(payload, interrupted=True)
+                                           if event == "interrupt" else payload)
+            clear.assert_called_once_with("codex-thread", "codex")
+
+    def _assert_codex_still_queued(self, ref, reason="screen-unknown"):
+        self._pass()
+        row = peer_steward.peer_message._read_pending(ref)
+        self.assertEqual((row["state"], row["receipt"]),
+                         ("queued", "native-queue-held-interrupted:" + reason))
+        self.assertEqual(self.server.params("thread/queue/start"), [])
+
+    def test_codex_interrupt_releases_one_queue_item_at_empty_composer(self):
+        with self._codex_hook_world() as ref:
+            self._run_codex_hook("interrupt")
+            self._pass()
+            self._pass()
+            row = peer_steward.peer_message._read_pending(ref)
+            self.assertEqual((self.shell_events, self.host.status["state"], self.readiness_reason,
+                              len(self.server.params("thread/queue/start")), row["receipt"]),
+                             ([("stop", None)], "idle", None, 1, "native-queue-started"))
+            self.assertEqual(self.server.params("thread/queue/start"), [
+                {"threadId": "codex-thread", "queuedSubmissionId": "queued-1"}])
+
+    def test_codex_interrupt_keeps_a_draft_held(self):
+        with self._codex_hook_world() as ref:
+            self.codex_screen = [[["› draft text", False]], []]
+            self._run_codex_hook("interrupt")
+            self._assert_codex_still_queued(ref)
+            self.assertEqual(self.readiness_reason, "draft")
+
+    def test_codex_interrupt_keeps_an_open_form_held(self):
+        with self._codex_hook_world() as ref:
+            self.codex_screen = [[["Do you want to proceed?", False]], [["Enter to select", False]]]
+            self._run_codex_hook("interrupt")
+            self._assert_codex_still_queued(ref)
+            self.assertEqual(self.readiness_reason, "form-open")
+
+    def test_codex_interrupt_keeps_a_focused_shell_menu_held(self):
+        with self._codex_hook_world() as ref:
+            self.host.status["focused"] = True
+            self._run_codex_hook("interrupt")
+            self._assert_codex_still_queued(ref)
+            self.assertTrue(self.host.status["empty"])
+
+    def test_codex_interrupt_keeps_a_user_queue_ahead(self):
+        with self._codex_hook_world() as ref:
+            user_item = {"id": "queued-human", "clientUserMessageId": "human", "input": []}
+            self.server.queue.insert(0, user_item)
+            self._run_codex_hook("interrupt")
+            self._assert_codex_still_queued(ref, reason="user-queue")
+            self.assertEqual(self.server.queue[0], user_item)
+
+    def test_codex_interrupt_keeps_an_unreadable_screen_held(self):
+        with self._codex_hook_world() as ref:
+            self.codex_screen = None  # clipped screen payload
+            self._run_codex_hook("interrupt")
+            self._assert_codex_still_queued(ref)
+            self.assertEqual(self.readiness_reason, "screen-unavailable")
+
+    def test_codex_late_interrupt_does_not_revert_a_new_prompt(self):
+        import codex_queue_delivery
+        import session_shell as shell
+
+        with self._codex_hook_world() as ref:
+            def rpc(path, method, params, **kwargs):
+                result = self.server(path, method, params, **kwargs)
+                if method == "thread/turns/list":
+                    # The old reply is already in flight when the newer prompt arrives.
+                    self.server.turn_id, self.server.turn_status = "turn-new", "inProgress"
+                    shell.lifecycle("codex", "prompt", "codex-thread")
+                return result
+
+            with mock.patch.object(codex_queue_delivery, "_rpc", side_effect=rpc), \
+                 mock.patch("time.monotonic_ns", side_effect=itertools.count(1_000, 1_000)):
+                self._run_codex_hook("interrupt")
+            self._pass()
+            self.assertEqual(self.shell_events, [("prompt", None), ("stop", "stale-event")])
+            self.assertEqual(self.host.status["state"], "working")
+            self.assertEqual(self.server.params("thread/queue/start"), [])
+            self.assertEqual(peer_steward.peer_message._read_pending(ref)["state"], "queued")
+
+    def test_codex_interrupt_reports_only_the_latest_interrupted_turn(self):
+        with self._codex_hook_world() as ref:
+            self._run_codex_hook("interrupt", turn_id="turn-old")
+            self.server.turn_status = "completed"
+            self._run_codex_hook("interrupt")
+            self.server.turn_status = "interrupted"
+            self.assertEqual(self.shell_events, [])
+            self.shell_stream.sendall.assert_not_called()
+            self._assert_codex_still_queued(ref)
+
+    def test_codex_interrupt_with_no_shell_still_runs_cleanup(self):
+        with self._codex_hook_world() as ref, \
+             mock.patch("peer_steward_native.native_lifetime", return_value="live"):
+            self.host.seats.clear()
+            self._run_codex_hook("interrupt")
+            self.shell_stream.sendall.assert_not_called()
+            self._assert_codex_still_queued(ref)
+
+    def test_codex_interrupt_with_unresponsive_shell_still_runs_cleanup(self):
+        with self._codex_hook_world() as ref:
+            self.host.status.update(ok=False)
+            self.shell_stream.recv.side_effect = TimeoutError("no shell reply")
+            self._run_codex_hook("interrupt")
+            self.shell_stream.recv.assert_called_once()
+            self._assert_codex_still_queued(ref)
+
+    def test_codex_stop_keeps_the_same_idle_report(self):
+        with self._codex_hook_world() as ref:
+            turns = len(self.server.params("thread/turns/list"))
+            self._run_codex_hook("stop")
+            self.assertEqual(len(self.server.params("thread/turns/list")), turns)
+            self._pass()
+            self._pass()
+            self.assertEqual(self.shell_events, [("stop", None)])
+            self.assertEqual(self.host.status["state"], "idle")
+            self.assertEqual(len(self.server.params("thread/queue/start")), 1)
+            self.assertEqual(peer_steward.peer_message._read_pending(ref)["receipt"], "native-queue-started")
 
     # --- 5.4 carrier rule ---------------------------------------------------------
     def test_verified_endpoint_holds_get_exactly_one_carrier(self):

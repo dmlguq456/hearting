@@ -506,13 +506,19 @@ def native_completion_body(storage_key: str, records: list[dict], receipt: dict,
 
 
 def native_batch_unit_body(root: Path, storage_key: str, records: list[dict], *,
-                           include_provider_failure: bool = True) -> str:
+                           include_provider_failure: bool = True, ignore_answer: bool = False) -> str:
     """Render one producer-identical sibling batch unit."""
     import dispatch_session_sweep as sweep
     members = sorted(records, key=lambda record: record["delivery_id"])
     return sweep.delivery_context([(root, [
         {**record, "attempts": 0, sweep.STORAGE_KEY: storage_key} for record in members])],
-        include_provider_failure=include_provider_failure)
+        include_provider_failure=include_provider_failure, ignore_answer=ignore_answer)
+
+
+def native_batch_unit_bodies(root: Path, storage_key: str, records: list[dict]) -> list[str]:
+    from dispatch_completion_join import COMPLETION_MATCH_VARIANTS
+    return list(dict.fromkeys(native_batch_unit_body(root, storage_key, records, **options)
+                              for options in COMPLETION_MATCH_VARIANTS))
 
 
 def prior_followup_text(current: str) -> str | None:
@@ -531,9 +537,10 @@ def prior_followup_text(current: str) -> str | None:
 
 
 def native_completion_bodies(storage_key: str, records: list[dict], receipt: dict,
-                             current: str, legacy: str) -> list[str]:
+                             followups: tuple[str, ...]) -> list[str]:
     """Render the current body first, followed by exact previously shipped forms."""
-    followups = dict.fromkeys((current, legacy, prior_followup_text(current), prior_followup_text(legacy)))
+    current, legacy, unanswered = followups
+    followups = dict.fromkeys((current, legacy, prior_followup_text(current), prior_followup_text(legacy), unanswered))
     return [native_completion_body(storage_key, records, receipt, followup)
             for followup in followups if followup is not None]
 
@@ -551,7 +558,7 @@ def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict |
     bounds connection initialization and every paginated list RPC.
     """
     import dispatch_pending_delivery as pending
-    from dispatch_completion_join import completion_followup_text
+    from dispatch_completion_join import completion_match_followups
     from dispatch_recipient_receipt import IDENTITY_KEY, MARKER_RE, identity_binding
 
     seeds = seed if isinstance(seed, list) else [seed]
@@ -585,9 +592,8 @@ def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict |
                 jobs = receipt.get("job_registry") if isinstance(receipt, dict) else None
                 if not isinstance(jobs, str) or not jobs:
                     continue
-                current = completion_followup_text(receipt, jobs=jobs)
-                previous = completion_followup_text(receipt, jobs=jobs, include_provider_failure=False)
-                bodies = native_completion_bodies(storage_key, [fresh], receipt, current, previous)
+                bodies = native_completion_bodies(storage_key, [fresh], receipt,
+                                                completion_match_followups(receipt, jobs=jobs))
                 candidates.append((
                     [fresh], native_client_message_id(storage_key, [fresh["delivery_id"]]), bodies))
         if not candidates:
@@ -640,14 +646,10 @@ def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict |
             if not valid:
                 continue
             try:
-                rendered = native_batch_unit_body(root, storage_key, members)
-                if not _peer_text_input(content, rendered):
-                    rendered = native_batch_unit_body(root, storage_key, members, include_provider_failure=False)
+                bodies = native_batch_unit_bodies(root, storage_key, members)
             except Exception:
                 continue
-            if not _peer_text_input(content, rendered):
-                continue
-            candidates.append((members, client_id, [rendered]))
+            candidates.append((members, client_id, bodies))
         deleted = 0
         for member_records, client_id, candidate_bodies in candidates:
             if deleted >= MAX_QUEUE_RETIREMENTS:
