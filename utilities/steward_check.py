@@ -1218,7 +1218,7 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
     new_lab = any(count > retained.get(rid, 0) for rid, count in current.items())
     quiet = _quiet(seen)
     signature = _quiet_signature(seen) if quiet and _none_live(seen) else _signature(action, seen)
-    if action == "release-if-idle" and _saved_selection(store, harness, session_id):
+    if action == "release-if-idle" and _saved_empty_selection(store, harness, session_id):
         # A steward saved with no targets is a choice (`save_steward_selection`), not idleness.
         store.update(duty["id"], observation={**observation, "anchor": now, "reason": "saved-no-targets"})
         return
@@ -1272,10 +1272,16 @@ def _marker_exists(store, harness: str, session_id: str) -> bool:
     return _marker_path(store, harness, session_id).exists()
 
 
-def _saved_selection(store, harness: str, session_id: str) -> bool:
+def _saved_empty_selection(store, harness: str, session_id: str) -> bool:
     try:
         marker = json.loads(_marker_path(store, harness, session_id).read_text(encoding="utf-8"))
-        return isinstance(marker.get("selection"), dict)
+        selection = marker.get("selection")
+        if not isinstance(selection, dict):
+            return False
+        if "empty" in selection:
+            return selection["empty"] is True
+        module = _collector()._peer_message_module()
+        return bool(selection and module and selection.get("id") == module.steward_selection_id(harness, session_id, ()))
     except (OSError, ValueError, AttributeError):
         return False
 

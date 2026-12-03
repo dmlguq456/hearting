@@ -1192,6 +1192,7 @@ def _marker_relation(harness: str, sid: str, marker: dict, evidence: list[dict],
         "origin": {"harness": harness, "sid": sid},
         "holder": {"harness": harness, "sid": sid},
         "targets": [dict(target) for target in evidence],
+        "removed_targets": marker.get("removed_targets"),
         "lineage": [],
         "seat_key": marker.get("seat_key") or seat_key,
         "released": False,
@@ -1199,7 +1200,8 @@ def _marker_relation(harness: str, sid: str, marker: dict, evidence: list[dict],
 
 
 def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str] = None, *,
-                                seat_key: Optional[str] = None, include_released: bool = False) -> list[dict]:
+                                seat_key: Optional[str] = None, include_released: bool = False,
+                                markers=None) -> list[dict]:
     """Resolve valid original role evidence to its confirmed current same-seat holder.
 
     This is a read-only projection. It never creates or copies a marker. Ordinary
@@ -1207,8 +1209,9 @@ def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str]
     """
     try:
         pm = _peer_message()
-        roots, _source = pm.steward_marker_roots()
-        markers = pm.read_steward_markers(roots)
+        if markers is None:
+            roots, _source = pm.steward_marker_roots()
+            markers = pm.read_steward_markers(roots)
         if seat_key is not None:
             rows = _transition_rows(seat_key)
         else:
@@ -1247,9 +1250,13 @@ def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str]
         states, releases = _role_states(rows=rows, marker_relations=marker_relations)
     except Exception:  # noqa: BLE001 - unknown authority is never a new role
         return []
+    cuts_by_digest = {r["marker_digest"]: r["removed_targets"] for r in marker_relations}
     out = []
     for identity, saved in sorted(states.items()):
         relation = dict(saved)
+        digest = relation.get("marker_digest")
+        if isinstance(digest, str):  # older handovers inherit cuts only from the matching marker
+            relation.setdefault("removed_targets", cuts_by_digest.get(digest))
         relation["released"] = relation.get("released") is True or identity in releases
         holder = relation.get("holder") or {}
         if ((harness is not None and holder.get("harness") != harness)

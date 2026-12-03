@@ -823,7 +823,7 @@ def _recorded_target_server(from_harness, from_sid, to):
         return None
     if not isinstance(targets, dict):
         return None
-    key = to.get("session_id") or to.get("name") or "-"
+    key = peer_message.steward_target_slot(targets, to)
     entries = [targets.get(key)]
     if to.get("session_id") and to.get("name"):
         entries += [entry for other, entry in targets.items()
@@ -838,7 +838,7 @@ def _recorded_target_server(from_harness, from_sid, to):
 
 
 def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pane=None,
-                   target_cwd=None, steward_seat=_SEAT_UNPROVEN, server=None):
+                   target_cwd=None, steward_seat=_SEAT_UNPROVEN, server=None, restored_at=None):
     """F-100c-2 — the ONE place `source=watch` steward evidence is written: after
     the shared observer answered about a real target (`wait` returned a typed state other than
     agent-not-found, or `watch` armed its watcher). The `kind=watch` ledger row itself
@@ -861,9 +861,10 @@ def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pa
     # asking Herdr about other panes (`_steward_seat`); `watch` has already done so.
     if steward_seat is _SEAT_UNPROVEN:
         steward_seat = _steward_seat(from_harness, from_sid)
-    result = peer_message.grant_steward(from_harness, from_sid, to, "watch", _utc_now(),
+    result = peer_message.grant_steward(from_harness, from_sid, to, "watch",
+                                        _utc_now() if restored_at is None else restored_at,
                                         source="watch", target_cwd=target_cwd,
-                                        steward_seat=steward_seat)
+                                        steward_seat=steward_seat, restoring=restored_at is not None)
     _print_steward_limited(result)
     return result
 
@@ -9553,16 +9554,10 @@ def _restore_watch_role(watch_id, arm, *, identity=None):
     agent = arm.get("agent") or {}
     if not agent.get("harness") or not (agent.get("session_id") or agent.get("name")):
         return
-    try:  # a save after this watch was armed removed its target: the arm cannot restore it
-        with open(peer_message.steward_marker_path(harness, sid), encoding="utf-8") as fh:
-            if peer_message.steward_target_removed(json.load(fh), agent, arm.get("armed_ts") or ""):
-                return
-    except (OSError, ValueError):
-        pass
     _mark_observed(agent["harness"], agent.get("session_id"), agent.get("name"),
                    from_identity=(sid, harness), pane=agent.get("pane"),
                    target_cwd=agent.get("cwd"), steward_seat=arm.get("steward_seat"),
-                   server=arm.get("server"))
+                   server=arm.get("server"), restored_at=arm.get("armed_ts") or "")
 
 
 def _restore_own_watch_roles(harness, sid):

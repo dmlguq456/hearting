@@ -125,7 +125,7 @@ def read_relations():
     return value
 
 
-def _read_relations_uncached():
+def _read_relations_uncached(markers=None):
     """Read confirmed current holders without projecting a marker onto a successor SID."""
     try:
         import sys
@@ -133,7 +133,7 @@ def _read_relations_uncached():
         if str(utilities) not in sys.path:
             sys.path.insert(0, str(utilities))
         import dispatch_seat_handover
-        return dispatch_seat_handover.resolved_steward_relations(include_released=True)
+        return dispatch_seat_handover.resolved_steward_relations(include_released=True, markers=markers)
     except Exception:
         return []
 
@@ -342,8 +342,7 @@ def _native_role_sessions(markers, rows, relations=()):
 
 
 def _role_winners(markers, rows, evidence, relations=()):
-    """Newest evidenced same-repo supervisor per canonical target; no marker mutation."""
-    from .peer_messages import _parse_ts
+    """Winning same-repository edges and existing roles displaced by a saved edge."""
     by_key, by_name, repos = {}, {}, {}
     for row in rows:
         repos[id(row)] = _repository_key(getattr(row, "cwd", None))
@@ -373,6 +372,7 @@ def _role_winners(markers, rows, evidence, relations=()):
     except Exception:
         handover = None
         known_generations = set()
+    sources, cuts = [], {}
     for parent_key, marker in markers.items():
         if handover is not None:
             try:
@@ -380,13 +380,22 @@ def _role_winners(markers, rows, evidence, relations=()):
                     continue
             except Exception:
                 pass
+        try:
+            sources.append((parent_key, evidence(marker), marker.get("removed_targets")))
+        except Exception:
+            continue
+    for relation in relations:
+        if relation.get("released") is True:
+            continue
+        holder = relation.get("holder") or {}
+        sources.append(((str(holder.get("harness") or "").lower(), holder.get("sid")),
+                        relation.get("targets") or (), relation.get("removed_targets")))
+    for parent_key, targets, removed in sources:
         parent = one(by_key.get(parent_key, ()))
         if parent is None:
             continue
-        try:
-            targets = evidence(marker)
-        except Exception:
-            continue
+        if removed:
+            cuts.setdefault(parent[0], []).append(removed)
         for target in targets:
             harness = str(target.get("harness") or "").lower()
             sid = target.get("session_id")
@@ -395,25 +404,13 @@ def _role_winners(markers, rows, evidence, relations=()):
             if child is None or child[1] != parent[1]:
                 continue
             resolved.append((parent[0], child[0], target))
-    for relation in relations:
-        if relation.get("released") is True:
-            continue
-        holder = relation.get("holder") or {}
-        parent_key = (str(holder.get("harness") or "").lower(), holder.get("sid"))
-        parent = one(by_key.get(parent_key, ()))
-        if parent is None:
-            continue
-        for target in relation.get("targets") or ():
-            harness = str(target.get("harness") or "").lower()
-            sid = target.get("session_id")
-            candidates = by_key.get((harness, sid), ()) if sid else by_name.get((harness, target.get("name")), ())
-            child = one(candidates)
-            if child is None or child[1] != parent[1]:
-                continue
-            resolved.append((parent[0], child[0], target))
+    mod = _peer_message_module()
+    removed_by_save = getattr(mod, "steward_target_removed", None)
+    if removed_by_save is not None:
+        resolved = [(parent, child, target) for parent, child, target in resolved
+                    if not any(removed_by_save(cut, target, child[1]) for cut in cuts.get(parent, ()))]
     starts = {(parent, child) for parent, child, target in resolved
               if target.get("source") == "start" or "start_ts" in target}
-    removed_by_save = getattr(_peer_message_module(), "steward_target_removed", None)
     claims = {}
     for parent, child, target in resolved:
         # Waiting for the launcher does not turn its worker into a supervisor.
@@ -421,35 +418,33 @@ def _role_winners(markers, rows, evidence, relations=()):
         if parent == child or ((target.get("source") or target.get("kind")) == "watch"
                                and (child, parent) in starts):
             continue
-        # Evidence older than the holder's save that removed this target, also a handover's
-        # copy naming an older alias of it.
-        if removed_by_save is not None and any(removed_by_save(markers.get(parent), item) is True
-                                               for item in (target, dict(target, session_id=child[1]))):
-            continue
         raw_ts = str(target.get("ts") or "")
-        instant = _parse_ts(raw_ts)
-        instant = instant if instant is not None else float("-inf")
+        instant = mod.steward_evidence_order(target)
         rank = (instant, *parent)
         owners = claims.setdefault(child, {})
         previous = owners.get(parent)
-        first = (instant, raw_ts)
+        first = (mod.steward_evidence_order({"ts": raw_ts}), raw_ts)
         order = min(first, previous[3]) if previous else first
         if previous is None or rank > previous[0]:
-            owners[parent] = (rank, parent, dict(target, session_id=child[1]), order)
+            owners[parent] = (rank, parent, dict(target, session_id=child[1]), order, target)
         else:
-            owners[parent] = (*previous[:3], order)
+            owners[parent] = (*previous[:3], order, previous[4])
     winners = {child: max(owners.values(), key=lambda claim: claim[0])
                for child, owners in claims.items()}
     # A steward may itself be supervised (11-17): it keeps its incoming and outgoing
     # groups. Only a mutual pair is one relation, the newer edge. Keep marker bytes.
-    return {child: claim for child, claim in winners.items()
-            if not (winners.get(claim[1], (None, None))[1] == child
-                    and winners[claim[1]][0] > claim[0])}
+    edges = {child: claim for child, claim in winners.items()
+             if not (winners.get(claim[1], (None, None))[1] == child
+                     and winners[claim[1]][0] > claim[0])}
+    displaced = {parent for child, claim in edges.items() if claim[2].get("kind") == "select"
+                 for parent in claims[child] if parent != claim[1]}
+    return edges, displaced
 
 
-def _owner_targets(winners, harness, session_id):
+def _owner_targets(projection, harness, session_id):
+    winners, _displaced = projection
     targets = [claim for claim in winners.values() if claim[1] == (harness, session_id)]
-    return [entry for _rank, _parent, entry, _order in sorted(targets, key=lambda claim: claim[3])]
+    return [claim[2] for claim in sorted(targets, key=lambda claim: claim[3])]
 
 
 def self_role_candidate(harness, session_id, *, aliases=(), markers=None, relations=None):
@@ -480,7 +475,7 @@ def self_role_candidate(harness, session_id, *, aliases=(), markers=None, relati
 
 
 def role_targets(harness, session_id, *, aliases=(), markers=None, cwd=None, sessions=None,
-                 _winners=None, include_native=False, _relations=None):
+                 _winners=None, include_native=False, _relations=None, _displaced=False):
     """One same-repository role lookup for Fleet and herdr, with proven prior ids.
 
     Current snapshot rows override registry history for their exact join keys.
@@ -505,7 +500,7 @@ def role_targets(harness, session_id, *, aliases=(), markers=None, cwd=None, ses
     if not has_marker and not has_relation:
         return []
     if _winners is not None:
-        return _owner_targets(_winners, harness, session_id)
+        return (harness, session_id) in _winners[1] if _displaced else _owner_targets(_winners, harness, session_id)
     rows = _projection_sessions() if sessions is None else list(sessions)
     own_keys = {(harness, sid) for sid in [session_id, *aliases] if sid}
     read_native = sessions is None or include_native
@@ -530,11 +525,11 @@ def role_targets(harness, session_id, *, aliases=(), markers=None, cwd=None, ses
     if read_native and not native_loaded:
         rows += _native_role_sessions(markers, rows, relations)
     winners = _role_winners(markers, rows, evidence, relations)
-    return _owner_targets(winners, harness, session_id)
+    return (harness, session_id) in winners[1] if _displaced else _owner_targets(winners, harness, session_id)
 
 
 def steward_candidates(harness, session_id, *, sessions=None, markers=None, relations=None,
-                       agents=None):
+                       agents=None, include_rows=False):
     """The sessions this steward may pick, in a stable order: same repository, live, not
     itself; each with its Fleet tag, title, current steward and whether this one holds it.
     ``current`` is this steward's targets now; ``excluded`` keeps why others are not listed."""
@@ -544,7 +539,8 @@ def steward_candidates(harness, session_id, *, sessions=None, markers=None, rela
     relations = read_relations() if relations is None else relations
     rows = _context_rows(markers, relations, sessions)
     evidence = getattr(_peer_message_module(), "steward_evidence_targets", None)
-    winners = _role_winners(markers, rows, evidence, relations) if evidence else {}
+    projection = _role_winners(markers, rows, evidence, relations) if evidence else ({}, set())
+    winners, _displaced = projection
     repository = repository_for_session(harness, session_id, sessions=rows)
     observation = end_observation()
     if agents is None:
@@ -585,8 +581,9 @@ def steward_candidates(harness, session_id, *, sessions=None, markers=None, rela
     candidates.sort(key=lambda c: (c["tag"] is None, str(c["tag"] or ""), c["harness"], c["session_id"]))
     current = [{"harness": str(t.get("harness") or "").lower(), "session_id": t["session_id"], "tag": tag(
         (str(t.get("harness") or "").lower(), t["session_id"]))}
-        for t in _owner_targets(winners, harness, session_id) if t.get("session_id")]
-    return {"candidates": candidates, "current": current, "excluded": excluded}
+        for t in _owner_targets(projection, harness, session_id) if t.get("session_id")]
+    return {"candidates": candidates, "current": current, "excluded": excluded,
+            **({"_rows": rows} if include_rows else {})}
 
 
 def unresolved_role_targets(harness, session_id, *, sessions=None):
@@ -596,13 +593,16 @@ def unresolved_role_targets(harness, session_id, *, sessions=None):
     names = {(row.harness, getattr(row, "runtime_name", None)) for row in rows}
     targets = []
     seen = set()
-    for relation in read_relations():
-        holder = relation.get("holder") or {}
-        if relation.get("released") or (holder.get("harness"), holder.get("sid")) != (harness, session_id):
-            continue
+    relations = [r for r in read_relations() if not r.get("released")
+                 and r.get("holder") == {"harness": harness, "sid": session_id}]
+    cuts = [r["removed_targets"] for r in relations if r.get("removed_targets")]
+    removed = getattr(_peer_message_module(), "steward_target_removed", None)
+    for relation in relations:
         for target in relation.get("targets") or ():
             h, sid, name = target.get("harness"), target.get("session_id"), target.get("name")
             if target.get("source") not in {"start", "watch"}:
+                continue
+            if removed and any(removed(cut, target) for cut in cuts):
                 continue
             if (sid and (h, sid) in keys) or (name and (h, name) in names):
                 continue
@@ -618,7 +618,7 @@ def unresolved_role_targets(harness, session_id, *, sessions=None):
 
 
 def role_flag(harness, session_id, *, aliases=(), markers=None, cwd=None, sessions=None,
-              _targets=None, _relations=None, observation=None):
+              _targets=None, _relations=None, observation=None, _winners=None):
     """One display decision: exact self-role evidence or same-repository targets.
 
     The CLI's unknown/- sentinel is a flag on the current session, never a
@@ -661,7 +661,9 @@ def role_flag(harness, session_id, *, aliases=(), markers=None, cwd=None, sessio
     targets = _targets if _targets is not None else role_targets(
         harness, session_id, aliases=aliases, markers=markers, cwd=cwd, sessions=sessions,
         _relations=relations)
-    return bool(targets)
+    return bool(targets) or bool(role_targets(
+        harness, session_id, aliases=aliases, markers=markers, cwd=cwd, sessions=sessions,
+        _relations=relations, _winners=_winners, _displaced=True))
 
 
 # --- per-repository supervision count (grant limit + Fleet display) -----------------
@@ -1027,7 +1029,7 @@ def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None
         basis = None
         if row_repository == repository_key and role_flag(
                 harness, sid, markers=markers, sessions=rows, _relations=relations,
-                _targets=_owner_targets(winners, harness, sid)):
+                _targets=_owner_targets(winners, harness, sid), _winners=winners):
             basis = "role"
         elif row_repository is None or row_repository == repository_key:
             origin = relation.get("origin") or {}
@@ -1091,7 +1093,7 @@ def supervision_by_repository(sessions=None, *, limit=None, markers=None, relati
     mod = _peer_message_module()
     evidence = getattr(mod, "steward_evidence_targets", None) if mod is not None else None
     read = {"rows": rows, "repositories": {},
-            "winners": _role_winners(markers, rows, evidence, relations) if evidence else {}}
+            "winners": _role_winners(markers, rows, evidence, relations) if evidence else ({}, set())}
     from . import dispatch
     scope = dispatch._COLLECTION_INPUTS.get()
     repository_options = {}
@@ -1196,7 +1198,7 @@ def enrich(sessions, markers=None, *, record_supervision=True):
                                _relations=relations)
         s.steward = role_flag(s.harness, s.session_id, markers=markers,
                               aliases=[sid for _harness, sid in keys[1:]], _targets=targets,
-                              _relations=relations, observation=observation)
+                              _relations=relations, observation=observation, _winners=winners)
         if not targets:
             continue
         # `steward_evidence_targets` returns oldest-first — the stable order the
