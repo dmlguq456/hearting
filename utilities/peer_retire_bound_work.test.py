@@ -97,17 +97,19 @@ class RetireBoundWorkTest(unittest.TestCase):
                          "pruned")
         return delivery.tombstone_path(path)
 
-    def ready(self, *, executor=None, include_parent=True):
+    def ready(self, *, executor=None, include_parent=True, retiring=False):
         with processes.process_table_scan_scope(fresh=True):
             work, state = obligations.bound_work_for_pane(
                 self.identity["pane"], "codex", self.identity["session_id"], jobs=self.jobs,
-                execution_attempt_ids=(executor,) if executor else (), include_parent=include_parent)
+                execution_attempt_ids=(executor,) if executor else (), include_parent=include_parent,
+                retiring=retiring)
         self.assertEqual(state, "observed")
-        self.assertTrue(work)
+        if not retiring:
+            self.assertTrue(work)
         return obligations.pane_readiness(
             server="default", pane=self.identity["pane"], harness="codex",
             session_id=self.identity["session_id"], pid_birth="424242:2", identity_verified=True,
-            native_turn="idle", bound_work=work)
+            native_turn="idle", bound_work=work, purpose="retire" if retiring else "completion")
 
     def cancelled_row(self):
         return self.row("cancelled", note=parent_close.NOTE, failure_class="cancelled",
@@ -128,11 +130,7 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.outcome_path.write_text(json.dumps({**self.route, "terminal_gate_proven": True,
                                                 "terminal_owner_attempt_id": row["attempt_id"]}))
 
-    def test_retire_refusal_lists_each_blocker_on_stderr(self):
-        active, missing, finished = self.row("live"), self.row("missing", route=False), self.row("ready")
-        self.scan = processes.ProcessTableScan({active["attempt_id"]: ((424243, "30", "S"),)}, {})
-        self.stamp_delivery(missing)
-        self.write_rows(("open", active), ("done", missing), ("done", finished))
+    def assert_refused(self, state, blockers, detail):
         duty = {"id": "retire-fixture", "state": "pending", "intent": {"identity": self.identity}}
         store = SimpleNamespace(get=lambda _: duty, update=lambda *a, **kw: None)
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -143,7 +141,8 @@ class RetireBoundWorkTest(unittest.TestCase):
                 patch.object(obligations, "execution_attempts_for_processes", return_value=()), \
                 patch.multiple(steward, _herdr_missing=lambda: False,
                     _retire_target=lambda _: ("idle", self.identity, 0, None),
-                    _retire_cutover=lambda _: False, _retire_subject_state=lambda _: "present",
+                    _retire_handover=lambda *a, **kw: "none",
+                    _retire_subject_state=lambda _: "present",
                     _native_opencode_turn=lambda *_a, **_kw: None, _record=lambda **_kw: None,
                     _retire_foreground=unittest.mock.Mock(side_effect=AssertionError("exit reached")),
                     _pane_send=unittest.mock.Mock(side_effect=AssertionError("key sent")),
@@ -152,13 +151,99 @@ class RetireBoundWorkTest(unittest.TestCase):
             code = steward.cmd_retire(argparse.Namespace(target="fixture", _resume_request_id=duty["id"]))
         self.assertEqual(code, 0)
         self.assertEqual(stdout.getvalue(),
-                         "retired=false reason=bound-registered-work-unknown agent=codex name=fixture "
+                         f"retired=false reason=bound-registered-work-{state} agent=codex name=fixture "
                          "pane=w1:pFixture pending=true request_id=retire-fixture detail="
-                         "그 창에 맡긴 일이 아직 열려 있습니다. 그 일이 끝난 뒤 같은 retire를 다시 부르세요\n")
+                         f"{detail}\n")
         self.assertEqual(stderr.getvalue(),
-                         f"attempt={active['attempt_id']} route={self.route['route_id']} reason=attempt-descendant-live\n"
-                         f"attempt={missing['attempt_id']} route=- reason=registered-closure-unknown\n",
+                         "".join(f"attempt={row['attempt_id']} route={row.get('route_id', '-')} "
+                                 f"reason={reason}\n" for row, reason in blockers),
                          f"\nretire console:\n{stderr.getvalue()}{stdout.getvalue()}")
+
+    def test_retire_refuses_a_live_process_on_a_closed_route(self):
+        active = self.row("live")
+        self.closed_pass(active)
+        self.scan = processes.ProcessTableScan({active["attempt_id"]: ((424243, "30", "S"),)}, {})
+        self.write_rows(("done", active))
+        self.assert_refused("pending", [(active, "registered-process-live")],
+                            "이 세션이 맡긴 일의 프로세스가 아직 실행 중입니다")
+
+    def test_retire_refuses_an_open_route_with_a_quiescent_process(self):
+        row = self.row("wait")
+        self.write_rows(("open", row))
+        self.assert_refused("pending", [(row, "registered-route-open")],
+                            "이 세션이 맡긴 route가 아직 열려 있어 답이나 실행을 기다립니다")
+
+    def test_retire_refuses_an_open_blocked_owner_even_when_acked(self):
+        owner = self.row("owner-blocked", note="dead-worker-blocked", failure_class="blocked",
+                         worker_type="owner")
+        self.stamp_delivery(owner)
+        self.create_delivery(owner)
+        identity = self.root, owner["parent_sid"], owner["delivery_id"]
+        delivery.claim(*identity, claim_owner="fixture", lease_seconds=30)
+        delivery.ack(*identity, acked_by="fixture")
+        # A later stage row must not hide the owner still waiting for an answer.
+        stage = self.row("stage", parent_sid="sid-owner")
+        self.write_rows(("done", owner), ("done", stage))
+        self.assertEqual(self.ready().state, "ready")
+        self.assert_refused("pending", [(owner, "registered-route-open")],
+                            "이 세션이 맡긴 route가 아직 열려 있어 답이나 실행을 기다립니다")
+
+    def test_retire_refuses_unread_delivery_on_a_closed_route(self):
+        row = self.row("unread")
+        self.stamp_delivery(row)
+        self.write_rows(("done", row))
+        self.closed_pass(row)
+        self.create_delivery(row)
+        self.assert_refused("pending", [(row, "registered-delivery-unread")],
+                            "이 세션이 아직 받지 않은 결과가 있습니다")
+
+    def test_retire_finds_unread_delivery_without_a_pointer_on_the_row(self):
+        row = self.row("extra", note="dead-worker-blocked", failure_class="blocked")
+        self.write_rows(("done", row))
+        self.closed_pass(row)
+        batch_notice = dict(row)
+        self.stamp_delivery(batch_notice)
+        self.create_delivery(batch_notice)
+        self.assertEqual(self.ready().state, "ready")
+        self.assert_refused("pending", [(row, "registered-delivery-unread")],
+                            "이 세션이 아직 받지 않은 결과가 있습니다")
+
+    def test_retire_refusal_lists_each_blocker_on_stderr(self):
+        active, missing, finished = self.row("live"), self.row("missing", route=False), self.row("ready")
+        self.closed_pass(finished)
+        self.scan = processes.ProcessTableScan({active["attempt_id"]: ((424243, "30", "S"),)}, {})
+        self.write_rows(("open", active), ("done", missing), ("done", finished))
+        self.assert_refused("unknown", [(active, "registered-process-live"),
+                                        (missing, "registered-route-unknown")],
+                            "그 창에 맡긴 일이 아직 열려 있습니다. 그 일이 끝난 뒤 같은 retire를 다시 부르세요")
+
+    def test_retire_refuses_unverifiable_process_or_delivery(self):
+        row = self.row("unverifiable")
+        self.stamp_delivery(row)
+        self.write_rows(("done", row))
+        self.closed_pass(row)
+        with patch.object(processes, "_attempt_process_quiescence_impl", return_value=
+                          processes.ProcessQuiescence("unverifiable", "fixture-unverifiable")):
+            self.assert_refused("unknown", [(row, "registered-process-unknown")],
+                                "맡긴 일의 프로세스가 아직 실행 중인지 확인하지 못했습니다")
+        path = self.create_delivery(row)
+        path.write_text("{")
+        self.assert_refused("unknown", [(row, "registered-delivery-unknown")],
+                            "이 세션의 결과 전달 기록을 확인하지 못했습니다")
+
+    def test_retire_only_checks_current_attempt_on_open_route(self):
+        old = self.row("old", note="dead-worker-blocked", failure_class="blocked")
+        current = self.row("current", parent_sid="sid-other")
+        self.write_rows(("done", old), ("open", current))
+        self.assertEqual(self.ready(retiring=True).state, "ready")
+        self.write_rows(("open", current), ("done", old))
+        self.assertEqual(self.ready(retiring=True).blockers,
+                         ((old["attempt_id"], self.route["route_id"], "registered-route-open"),))
+        later = ("\t".join(self.fields("open", current)) + "\n").replace(
+            "2026-12-02T", "2026-12-03T", 1)
+        older = "\t".join(self.fields("done", old)) + "\n"
+        self.jobs.write_text(later + older)
+        self.assertEqual(self.ready(retiring=True).state, "ready")
 
     def test_closed_pass_with_pruned_parent_delivery_is_ready(self):
         row = self.row("closed-pass")
@@ -178,14 +263,15 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.prune_delivery(row, self.create_delivery(row))
         self.assertEqual(self.ready().state, "unknown")
 
-    def test_failed_attempt_with_pruned_delivery_stays_unknown(self):
-        # Revisit this expectation when addressing failed-attempt readiness (case D).
+    def test_failed_attempt_with_pruned_delivery_blocks_watch_but_allows_retire(self):
         row = self.row("blocked", note="dead-worker-blocked", failure_class="blocked")
         self.stamp_delivery(row)
         self.write_rows(("done", row))
         self.closed_pass(row)
         self.prune_delivery(row, self.create_delivery(row))
         self.assertEqual(self.ready().state, "unknown")
+        self.outcome_path.write_text(json.dumps({**self.route, "terminal_gate_proven": False}))
+        self.assertEqual(self.ready(retiring=True).state, "ready")
 
     def test_missing_or_mismatched_proof_waits_and_current_record_wins(self):
         row = self.row("missing-proof")

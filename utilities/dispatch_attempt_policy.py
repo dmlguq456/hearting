@@ -246,6 +246,16 @@ class RegisteredWorkObservation:
 
 
 @dataclass(frozen=True)
+class RetireWorkBlocker:
+    """Work still held by the parent seat when it asks to retire."""
+
+    attempt_id: str
+    route_id: str
+    state: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class PaneObservation:
     """Native pane evidence; it does not invent a registered attempt or result."""
 
@@ -258,7 +268,7 @@ class PaneObservation:
     native_turn: str
     form_state: str = "unknown"
     draft_state: str = "unknown"
-    bound_work: tuple[RegisteredWorkObservation, ...] = ()
+    bound_work: tuple[RegisteredWorkObservation | RetireWorkBlocker, ...] = ()
     bindings_state: str = "observed"
     provenance: tuple[tuple[str, str], ...] = ()
 
@@ -370,20 +380,22 @@ def _registered_readiness(observation: RegisteredWorkObservation) -> CompletionR
 
 
 def completion_readiness(
-    observation: RegisteredWorkObservation | PaneObservation,
+    observation: RegisteredWorkObservation | RetireWorkBlocker | PaneObservation,
     *, purpose: str = "completion",
 ) -> CompletionReadiness:
     """Project registered work or a native pane into one provenance-preserving result.
 
     Native idle/done means only that the interactive turn is ready. A bound
-    registered attempt is evaluated through its already computed policy decision
-    and can keep the pane pending or unknown. Input considers only executor
-    bindings; completion and retirement also consider registered children.
+    registered attempt can keep the pane pending or unknown. Input considers
+    executor bindings. Completion and retirement also consider registered children.
     """
-    if purpose not in {"completion", "input"}:
+    if purpose not in {"completion", "input", "retire"}:
         raise ValueError("readiness-purpose-invalid")
     if isinstance(observation, RegisteredWorkObservation):
         return _registered_readiness(observation)
+    if isinstance(observation, RetireWorkBlocker):
+        return CompletionReadiness(observation.state, "registered-work", None,
+                                   "wait-live-work", observation.reason)
     if not isinstance(observation, PaneObservation):
         raise TypeError("completion-readiness-observation-invalid")
     identity = (("server", observation.server), ("pane", observation.pane),
@@ -415,8 +427,8 @@ def completion_readiness(
         return CompletionReadiness(state, "native-turn", None, "wait-native-turn",
                                    "native-turn-" + turn, provenance,
                                    identity, observation.form_state, observation.draft_state)
-    work = [item for item in observation.bound_work
-            if purpose == "completion" or item.pane_relation != "parent"]
+    work = [item for item in observation.bound_work if purpose != "input" or (
+        isinstance(item, RegisteredWorkObservation) and item.pane_relation != "parent")]
     work_results = [completion_readiness(item) for item in work]
     provenance += tuple(pair for result in work_results for pair in result.provenance)
     blockers = tuple((item.attempt_id, item.route_id, result.reason)

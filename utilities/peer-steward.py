@@ -1577,18 +1577,11 @@ def _retire_handover(duty, *, wait=None):
 
 
 def _retire_cutover(duty):
-    """Move a proven successor's parent duties before deciding whether to exit.
-
-    A valid mark with no eligible route is still a confirmed succession. Its
-    past notification uncertainty is not an executor in the retiring pane.
-    The normal input projection continues to protect native turns and actual
-    registered executors; delivery records and their ACKs remain untouched.
-    """
+    """Move a proven successor's duties before checking what the seat still holds."""
     try:
-        result = _retire_handover(duty, wait=0)
+        _retire_handover(duty, wait=0)
     except Exception:
-        return False
-    return isinstance(result, str) and (result == "none" or result.isdecimal())
+        pass
 
 
 def _observed_start_agent(args, deadline=None, wait=False):
@@ -2923,7 +2916,7 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
     old_server = _HERDR_SESSION
     _HERDR_SESSION = None if server == "default" else server
     try:
-        cutover = _retire_cutover(duty)
+        _retire_cutover(duty)
         subject = _retire_subject_state(duty)
         if subject == "gone":
             _complete_gone_retire(store, duty)
@@ -2945,7 +2938,7 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
         readiness = _pane_readiness(ident["pane"], state,
                                     expected_harness=ident["harness"],
                                     expected_sid=observed["session_id"],
-                                    purpose="input" if cutover else "completion",
+                                    purpose="retire",
                                     read_context=read_context,
                                     unselected_seat=_retire_booked_foreground(duty))
         if readiness.state != "ready":
@@ -2971,6 +2964,10 @@ _RETIRE_WAITS = {
     "retire-already-pending": "exit", "retire-duty-already-claimed": "exit",
     "exit-send-unknown": "exit", "exit-send-failed": "exit", "exit-result-unobserved": "exit",
     "shell-return-unverified": "exit", "agent-still-running": "exit", "pane-close-failed": "exit",
+    "registered-bindings-unavailable": "bindings-unknown",
+    "registered-process-live": "process-live", "registered-process-unknown": "process-unknown",
+    "registered-route-open": "route-open", "registered-route-unknown": "route-unknown",
+    "registered-delivery-unread": "delivery-unread", "registered-delivery-unknown": "delivery-unknown",
 }
 
 
@@ -3038,10 +3035,12 @@ def _finish_retire(store, duty, target, ident, reason, retired=False, handover=N
             to_session_id=ident["session_id"], to_pane=ident["pane"],
             summary_text=summary, receipt=receipt,
             status="sent" if retired else "unknown" if pending else "failed")
+    work_reasons = {work_reason for _, _, work_reason in blockers}
+    wait_reason = next(iter(work_reasons)) if len(work_reasons) == 1 else reason
     print(f"retired={str(retired).lower()} reason={reason} agent={ident['harness']} "
           f"name={ident['name']} pane={ident['pane']}{tail}"
           + (f" pending=true request_id={duty_id}" if pending and duty_id else "")
-          + (f" detail={_retire_wait_detail(reason)}" if pending and not retired else ""))
+          + (f" detail={_retire_wait_detail(wait_reason)}" if pending and not retired else ""))
     return 0 if retired or pending else 1
 
 
@@ -3137,7 +3136,7 @@ def cmd_retire(args):
     phase = (duty.get("observation") or {}).get("phase", "waiting")
     if phase != "waiting":
         return finish("retire-already-pending", pending=True)
-    cutover = _retire_cutover(duty)
+    _retire_cutover(duty)
     subject = _retire_subject_state(duty)
     if subject == "gone":
         if _complete_gone_retire(store, duty):
@@ -3158,7 +3157,7 @@ def cmd_retire(args):
     # target's name finds no shell seat, and the framed pane would read as an empty box.
     readiness = _pane_readiness(pane, state, expected_harness=harness,
                                 expected_sid=ident["session_id"],
-                                purpose="input" if cutover else "completion",
+                                purpose="retire",
                                 unselected_seat=booked_foreground)
     if readiness.state != "ready":
         return finish(readiness.reason, pending=True, blockers=readiness.blockers)
@@ -5308,6 +5307,7 @@ def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, 
                                     pane or "", harness or "", sid or "",
                                     execution_attempt_ids=execution_ids,
                                     include_parent=purpose != "input",
+                                    retiring=purpose == "retire",
                                     read_context=read_context,
                                     registry_append_only=(registry_append_only or bool(
                                         read_context and read_context.registry_append_only)),

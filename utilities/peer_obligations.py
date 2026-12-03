@@ -6,7 +6,9 @@ from __future__ import annotations
 import contextlib
 from contextlib import contextmanager
 import copy
+from datetime import datetime, timezone
 import fcntl
+from functools import cache
 import hashlib
 import importlib.util
 import json
@@ -30,6 +32,7 @@ except ImportError:  # a partial tree without it (e.g. a fixture release): no re
 from dispatch_attempt_policy import (
     PaneObservation,
     RegisteredWorkObservation,
+    RetireWorkBlocker,
     completion_readiness,
     decide_attempt,
     terminal_conflict_pending,
@@ -4120,7 +4123,7 @@ def pane_readiness(
     native_turn: str,
     form_state: str = "unknown",
     draft_state: str = "unknown",
-    bound_work: tuple[RegisteredWorkObservation, ...] = (),
+    bound_work: tuple[RegisteredWorkObservation | RetireWorkBlocker, ...] = (),
     bindings_state: str = "observed",
     provenance: tuple[tuple[str, str], ...] = (),
     purpose: str = "completion",
@@ -4166,20 +4169,164 @@ def execution_attempts_for_processes(processes: Iterable[dict]) -> tuple[str, ..
     return tuple(sorted(attempts))
 
 
+def _retire_deliveries(root, rows):
+    """Current results can include batch notices with no delivery ID on the row."""
+    import dispatch_pending_delivery as pending
+
+    scopes = {}
+    for _, metadata in rows:
+        scopes.setdefault(metadata["parent_sid"], {})[metadata["attempt_id"]] = metadata
+    unread, unknown = set(), set()
+    for recipient, attempts in scopes.items():
+        named = {}
+        for attempt, metadata in attempts.items():
+            if delivery_id := metadata.get("delivery_id"):
+                named.setdefault(delivery_id, set()).add(attempt)
+        try:
+            paths = sorted(pending.record_directory(root, recipient).iterdir())
+        except FileNotFoundError:
+            continue
+        except OSError:
+            unknown.update(attempts)
+            continue
+        for path in paths:
+            if not path.name.startswith("delivery-") or path.suffix != ".json":
+                continue
+            expected = named.get(path.stem, set())
+            members = set()
+            try:
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    raise ValueError("delivery-record-not-regular")
+                record = pending.read(root, recipient, path.stem)
+                if record is None:
+                    continue
+                members = set(record["attempt_ids"]) & attempts.keys()
+                if not (expected or members):
+                    continue
+                pending.received_ack_identity(record, recipient, path.stem)
+                for attempt in expected:
+                    metadata = attempts[attempt]
+                    if (attempt not in members
+                            or record.get("recipient_kind") != metadata.get("parent_completion_delivery")
+                            or (metadata.get("delivery_receipt_digest") and record["receipt_digest"]
+                                != metadata["delivery_receipt_digest"])
+                            or (metadata.get("delivery_row_revision") and record["row_revisions"].get(attempt)
+                                != metadata["delivery_row_revision"])):
+                        unknown.add(attempt)
+                if record["state"] in pending.OPEN_STATES:
+                    unread.update(members - unknown)
+            except FileNotFoundError:  # The delivery may have been acknowledged and pruned.
+                continue
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+                unknown.update(expected | members or attempts)
+    return unread, unknown
+
+
+def _retire_bound_work(jobs, view, rows):
+    """Check only live processes, open routes and current unread results."""
+    from dispatch_contract import observed_attempt_liveness
+    from dispatch_notice_state import bound_route, closed_outcome
+    from owner_route_binding import CURRENT_ROUTE_STATUSES, resolve_owner_route_lifecycle
+    from route_authority import answerable_owner_end
+
+    bindings = {}
+
+    def binding(metadata):
+        attempt = metadata.get("attempt_id")
+        if attempt not in bindings:
+            prefix = "" if metadata.get("route_file") else "owner_"
+            path, route, digest = (metadata.get(prefix + key, "")
+                                   for key in ("route_file", "route_id", "route_hash"))
+            if metadata.get("worker_type") == "owner" and (metadata.get("owner_route_file") or not path):
+                current, state = resolve_owner_route_lifecycle(jobs, owner_attempt_id=attempt)
+                if current is None or state not in CURRENT_ROUTE_STATUSES:
+                    raise ValueError("owner-route-unavailable")
+                path, route, digest = current.route_file, current.route_id, current.route_hash
+            if not all((path, route, digest)):
+                raise ValueError("registered-route-unavailable")
+            bindings[attempt] = path, route, digest
+        return bindings[attempt]
+
+    @cache
+    def route_facts(path, route, digest):
+        route_path, definition = bound_route(
+            {"route_file": path, "route_id": route, "route_hash": digest}, jobs)
+        outcome = closed_outcome(route_path, definition)
+        if outcome and not outcome.get("finish_pending"):
+            return True, None, None
+        candidates = {record.order: record for record in view.route_alias_candidates(route, digest)}
+        for record in view.completion_attempt_records(definition.get("owner_attempt_id", "")):
+            candidates[record.order] = record
+        ranked, owners = [], []
+        for record in candidates.values():
+            candidate = record.completion_metadata()
+            try:
+                if binding(candidate) != (path, route, digest):
+                    continue
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                continue  # An unconfirmed sibling cannot supersede this attempt.
+            try:
+                timestamp = datetime.fromisoformat(record.fields[0])
+            except ValueError:
+                timestamp = datetime.min
+            item = (timestamp.replace(tzinfo=timezone.utc) if timestamp.tzinfo is None else timestamp,
+                    record.order, candidate.get("attempt_id", ""))
+            ranked.append(item)
+            if candidate.get("worker_type") == "owner":
+                started = (candidate.get("launch_started") == "1"
+                           or not candidate.get("replacement_original_attempt_id"))
+                owners.append((started, *item))
+        return False, max(ranked)[-1] if ranked else None, max(owners)[-1] if owners else None
+
+    unread, unknown = _retire_deliveries(jobs.parent, rows)
+    for status, metadata in rows:
+        attempt = metadata["attempt_id"]
+        route = metadata.get("route_id") or metadata.get("owner_route_id", "")
+        try:
+            process = observed_attempt_liveness(status, metadata).process_state
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            process = "unknown"
+        if process == "live":
+            yield RetireWorkBlocker(attempt, route, "pending", "registered-process-live")
+            continue
+        if attempt in unread:
+            yield RetireWorkBlocker(attempt, route, "pending", "registered-delivery-unread")
+            continue
+        try:
+            path, route, digest = binding(metadata)
+            closed, latest, owner = route_facts(path, route, digest)
+            route_open = not closed and (
+                latest in {None, attempt} or (owner == attempt and answerable_owner_end(status, metadata)
+                                              and metadata.get("parent_close_requested") != "1"))
+            route_known = True
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            route_open, route_known = False, False
+        if route_open:
+            yield RetireWorkBlocker(attempt, route, "pending", "registered-route-open")
+        elif process != "quiescent":
+            yield RetireWorkBlocker(attempt, route, "unknown", "registered-process-unknown")
+        elif attempt in unknown:
+            yield RetireWorkBlocker(attempt, route, "unknown", "registered-delivery-unknown")
+        elif not route_known:
+            yield RetireWorkBlocker(attempt, route, "unknown", "registered-route-unknown")
+
+
 def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
                         jobs: str | Path | None = None,
                         execution_attempt_ids: tuple[str, ...] = (),
                         include_parent: bool = True,
+                        retiring: bool = False,
                         read_context=None,
                         registry_append_only: bool = False,
                         authority_out: dict | None = None,
                         selected_rows: list[dict] | tuple[dict, ...] | None = None,
                         expected_handover_keys: list | tuple | None = None,
-                        ) -> tuple[tuple[RegisteredWorkObservation, ...], str]:
+                        ) -> tuple[tuple[RegisteredWorkObservation | RetireWorkBlocker, ...], str]:
     """Read exact executor, registered-parent or handed-over attempt bindings.
 
     Input readiness considers executor bindings only, so it passes
     ``include_parent=False`` and skips observing every parented attempt.
+    Retirement checks current live work for each child held by the seat.
     """
     from dispatch_contract import (
         observed_attempt_liveness,
@@ -4213,6 +4360,8 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
             return (), "observed"
         if view.malformed_rows:
             return (), "unknown"
+    elif retiring:
+        return (), "unknown"  # Retirement needs the current registry, including route peers.
     else:
         view = None
         if not isinstance(selected_rows, (list, tuple)):
@@ -4335,7 +4484,8 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
     if authority_out is not None:
         authority_out["rows"] = authority_rows if authority_complete else None
 
-    result: list[RegisteredWorkObservation] = []
+    result: list[RegisteredWorkObservation | RetireWorkBlocker] = []
+    retire_rows = []
     for status, record in (candidates[key] for key in sorted(candidates)):
         if isinstance(record, dict):
             metadata = record["metadata"]
@@ -4363,6 +4513,9 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
         attempt_id = metadata.get("attempt_id", "")
         if not attempt_id:
             return (), "unknown"
+        if retiring and parent and not executor:
+            retire_rows.append((status, metadata))
+            continue
         live = observed_attempt_liveness(status, metadata)
         decision = decide_attempt(
             status, metadata, process_state=live.process_state,
@@ -4378,7 +4531,7 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
             except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                 pass
         if parent and not (executor and cancelled):
-            # Parent watch/retire readiness is derived from the exact result
+            # Parent watch readiness is derived from the exact result
             # delivery below; owner closure is a separate completion controller.
             closure_state = "pending"
         else:
@@ -4439,4 +4592,6 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
             provenance=(("jobs", str(jobs_path)), ("registry_status", status),
                         ("registry_state_root", str(state_root))),
         ))
+    if retire_rows:
+        result.extend(_retire_bound_work(jobs_path, view, retire_rows))
     return tuple(result), "observed"
