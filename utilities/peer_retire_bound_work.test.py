@@ -9,6 +9,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
 import argparse
 import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -23,7 +24,10 @@ import dispatch_contract as dispatch
 import dispatch_completion_join as completion
 import dispatch_contract_process as processes
 import dispatch_pending_delivery as delivery
+import dispatch_registry_cache as registry_cache
+import dispatch_replacement as replacement
 import dispatch_seat_handover as handover
+import dispatch_supervision as supervision
 import dispatch_terminal_commit as terminal
 import owner_route_binding
 import peer_obligations as obligations
@@ -103,11 +107,11 @@ class RetireBoundWorkTest(unittest.TestCase):
                          "pruned")
         return delivery.tombstone_path(path)
 
-    def ready(self, *, executor=None, include_parent=True, retiring=False, session_id=None):
+    def ready(self, *, executor=None, include_parent=True, retiring=False, session_id=None, jobs=None):
         session_id = session_id or self.identity["session_id"]
         with processes.process_table_scan_scope(fresh=True):
             work, state = obligations.bound_work_for_pane(
-                self.identity["pane"], "codex", session_id, jobs=self.jobs,
+                self.identity["pane"], "codex", session_id, jobs=jobs or self.jobs,
                 execution_attempt_ids=(executor,) if executor else (), include_parent=include_parent,
                 retiring=retiring)
         if not retiring:
@@ -227,18 +231,131 @@ class RetireBoundWorkTest(unittest.TestCase):
         tombstone.write_text(json.dumps(legacy))
         self.assertEqual(self.ready(retiring=True).state, "ready")
 
-    def test_retire_observes_the_same_owner_delivery_admission_as_the_queue(self):
-        row = self.row("withheld", workflow_completion="runtime-v1")
-        self.stamp_delivery(row)
-        self.write_rows(("done", row))
-        self.closed_pass(row)
-        for gate, expected in (("pending", "ready"), ("unknown", "unknown"), ("complete", "pending")):
-            with self.subTest(gate=gate), patch.object(
-                    terminal, "owner_completion_state", return_value=terminal.CompletionState(gate)):
-                if gate != "complete":
-                    self.assertIsNone(completion.materialize_pending_delivery(
-                        self.jobs, self.fields("done", row)))
-                self.assertEqual(self.ready(retiring=True).state, expected)
+    def terminal_fixture(self):
+        spec = importlib.util.spec_from_file_location(
+            "retire_terminal_fixture", Path(__file__).with_name("dispatch_terminal_commit.test.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = module.OwnerTerminalPlacementReplayTest()
+        self.addCleanup(fixture.doCleanups)
+        return fixture
+
+    def test_retire_refuses_forward_owner_delivery_before_the_queue_exists(self):
+        fixtures = self.terminal_fixture()
+        def close_before_checkpoint(*args, **kwargs):
+            terminal._default_close_route(*args, **kwargs)
+            raise RuntimeError("interrupted before recording the close checkpoint")
+
+        for interruption, checkpoint in (("", "claimed"), ("close-after", "route-closed"),
+                                         ("finalize-after", "producer-finalized")):
+            with self.subTest(checkpoint=checkpoint):
+                fixture, _, route, path, jobs, owner, _, metadata = fixtures._settled(
+                    "codex", "owner-report.md")
+                request = terminal.TerminalCommitRequest(path, owner, jobs, fixture.root)
+                services = (terminal.TerminalCommitServices(crash_after=interruption) if interruption
+                            else terminal.TerminalCommitServices(close_route=close_before_checkpoint))
+                result = terminal.settle_terminal_commit(request, services)
+                self.assertEqual(result.result, "recoverable", result)
+                self.assertTrue(json.loads(path.with_suffix(".outcome.json").read_text())[
+                    "terminal_gate_proven"])
+                state = terminal.owner_completion_state(jobs, "done", metadata)
+                self.assertEqual((state.state, state.reason), ("pending", checkpoint))
+                self.assertEqual(metadata["delivery_intent"], "1")
+                recipient, delivery_id = metadata["parent_sid"], metadata["delivery_id"]
+                identity = jobs.parent, recipient, delivery_id
+                self.assertTrue(completion.materialize_backstop_due(*identity))
+                self.assertEqual(self.ready(retiring=True, session_id=recipient, jobs=jobs).blockers,
+                                 ((owner, route["route_id"], "registered-delivery-unread"),))
+                self.assertIsNotNone(completion.materialize_after_terminal_close(jobs, owner))
+                self.assertEqual(delivery.read(*identity)["state"], "pending")
+                self.assertEqual(self.ready(retiring=True, session_id=recipient, jobs=jobs).state, "pending")
+                delivery.claim(*identity, claim_owner="fixture", lease_seconds=30)
+                delivery.ack(*identity, acked_by="fixture")
+                self.assertEqual(self.ready(retiring=True, session_id=recipient, jobs=jobs).state, "ready")
+
+    def test_retire_held_finalize_only_waits_for_actual_unread_supervision(self):
+        _, jobs, request, bad, metadata = self.terminal_fixture()._invalid_output_owner()
+        recipient = metadata["parent_sid"]
+        owner = metadata["attempt_id"]
+        result = terminal.settle_terminal_commit(request)
+        self.assertEqual(result.result, "needs-owner", result)
+        state = terminal.owner_completion_state(jobs, "done", metadata)
+        self.assertEqual((state.state, state.reason), ("blocked", "producer-finalize-refused"))
+        self.assertIsNone(completion.materialize_after_terminal_close(jobs, owner))
+        self.assertIsNone(completion.materialize_pending_delivery(
+            jobs, completion.exact_attempt_row(jobs, owner).raw.split("\t")))
+        notice, = supervision.materialize(jobs, {owner}, reason="workflow-completion-pending")
+        self.assertEqual(self.ready(retiring=True, session_id=recipient, jobs=jobs).state, "pending")
+        identity = jobs.parent, recipient, notice["delivery_id"]
+        delivery.claim(*identity, claim_owner="fixture", lease_seconds=30)
+        delivery.ack(*identity, acked_by="fixture")
+        self.assertEqual(self.ready(retiring=True, session_id=recipient, jobs=jobs).state, "ready")
+        bad.rename(bad.with_name("good-name.txt"))
+        self.assertEqual(self.ready(retiring=True, session_id=recipient, jobs=jobs).state, "pending")
+        self.assertIsNotNone(completion.materialize_after_terminal_close(jobs, owner))
+
+    def test_retire_claim_cannot_publish_through_a_proven_legacy_close(self):
+        fixture, _, route, path, jobs, owner, _, metadata = self.terminal_fixture()._settled(
+            "codex", "owner-report.md")
+        request = terminal.TerminalCommitRequest(path, owner, jobs, fixture.root)
+        held = terminal.settle_terminal_commit(
+            request, terminal.TerminalCommitServices(crash_after="claim-after"))
+        self.assertEqual(held.result, "recoverable", held)
+        self.assertEqual(terminal.owner_completion_state(jobs, "done", metadata).reason, "claimed")
+        outcome, written = terminal._route_module().close_route(route, path, allow_unproven=False, jobs=jobs)
+        self.assertTrue(written)
+        self.assertTrue(outcome["terminal_gate_proven"])
+        self.assertNotIn("terminal_commit_id", outcome)
+        retry = terminal.settle_terminal_commit(request)
+        self.assertIn("route-close-outcome-conflict", retry.detail)
+        state = terminal.owner_completion_state(jobs, "done", metadata)
+        self.assertEqual((state.state, state.reason), ("blocked", "route-close-outcome-conflict"))
+        self.assertIsNone(completion.materialize_after_terminal_close(jobs, owner))
+        self.assertEqual(self.ready(retiring=True, session_id=metadata["parent_sid"], jobs=jobs).state,
+                         "ready")
+
+    def test_retire_keeps_the_source_owner_during_a_replacement_registration(self):
+        source = self.row("replacement-source", worker_type="owner", dispatch_depth="1",
+                          note="dead-worker-blocked", failure_class="blocked")
+        self.stamp_delivery(source)
+        self.prune_delivery(source, self.create_delivery(source))
+        original = source["attempt_id"]
+        logical = {"root_route_id": self.route["route_id"], "node": "__owner__"}
+        family = replacement._digest(logical)
+        successor = "att-" + hashlib.sha256(("replacement:" + family).encode()).hexdigest()[:48]
+        claim = {"schema": replacement.SCHEMA, "family_id": family, "logical_node": logical,
+                 "original_attempt_id": original, "replacement_attempt_id": successor, "ordinal": 1}
+        digest = replacement._digest(claim)
+        replacement._reserve_source(self.jobs, original, family)
+        replacement._once(replacement._record_path(self.jobs, family), claim)
+        source.update(replacement_family_id=family, replacement_attempt_id=successor,
+                      replacement_claim_digest=digest)
+        self.write_rows(("done", source))
+        before = ((original, self.route["route_id"], "registered-route-open"),)
+        self.assertEqual(self.ready(retiring=True).blockers, before)
+        target = self.row("replacement-target", attempt_id=successor, worker_type="owner",
+                          dispatch_depth="1", automatic_retry_of=original, launch_started="1",
+                          replacement_original_attempt_id=original, replacement_family_id=family,
+                          replacement_claim_digest=digest)
+        next_registry = self.root / "jobs.next"
+        next_registry.write_text(self.jobs.read_text() + "\t".join(self.fields("open", target)) + "\n")
+
+        observe = registry_cache.registry_view
+
+        def launch_after_candidates(jobs, **kwargs):
+            view = observe(jobs, **kwargs)
+            if Path(jobs) == self.jobs and next_registry.exists():
+                self.assertFalse(view.completion_attempt_records(successor))
+                next_registry.replace(self.jobs)
+                self.scan = processes.ProcessTableScan({successor: ((424243, "30", "S"),)}, {})
+            return view
+
+        with patch.object(registry_cache, "registry_view", side_effect=launch_after_candidates):
+            self.assertEqual(self.ready(retiring=True).blockers, before)
+        self.assertFalse(next_registry.exists())
+        self.assertEqual(replacement.effective_attempts(self.jobs, {original})[0], {successor})
+        self.assertEqual(self.ready(retiring=True).blockers,
+                         ((successor, self.route["route_id"], "registered-process-live"),))
 
     def test_retire_finds_unread_delivery_without_a_pointer_on_the_row(self):
         row = self.row("extra", note="dead-worker-blocked", failure_class="blocked")

@@ -2521,8 +2521,25 @@ def _owner_completion_state_scoped(jobs, status, metadata, *, selected_registry_
         facts["commit_exists"] = path.exists()
         if facts["commit_exists"]:
             state = json.loads(path.read_text())
+            if not isinstance(state, dict):
+                raise ValueError("terminal-checkpoint-invalid")
             facts["checkpoint"] = state.get("state")
-            if facts["checkpoint"] == "route-closed":
+            if facts["checkpoint"] == "claimed":
+                from capability_route_close import _outcome_replay_matches
+                from dispatch_notice_state import closed_outcome
+                route = json.loads(request.route_file.read_text())
+                outcome = closed_outcome(request.route_file, route)
+                if outcome and outcome.get("terminal_gate_proven") is True:
+                    identity = dict(route_id=route["route_id"], route_hash=route["route_hash"],
+                                    owner_attempt_id=request.owner_attempt_id)
+                    marker, binding = state["terminal_marker_digest"], state["producer_binding_digest"]
+                    commit = terminal_commit_id(**identity, marker_digest=marker, producer_digest=binding)
+                    if state["terminal_commit_id"] != commit:
+                        raise ValueError("terminal-checkpoint-binding-mismatch")
+                    facts["claimed_close_conflict"] = not _outcome_replay_matches(
+                        outcome, **identity, terminal_commit_id=commit,
+                        terminal_marker_digest=marker, producer_binding_digest=binding)
+            elif facts["checkpoint"] == "route-closed":
                 # A deterministic finalize refusal whose recorded lineage
                 # evidence still holds is a proven-permanent block: the same
                 # settle would produce the same refusal.

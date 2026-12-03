@@ -494,6 +494,8 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                 if facts.get("gate_only"):
                     return ContinuationDecision(not missing, "proved" if not missing else state, reason,
                         "continue" if not missing else "needs-owner", census=missing)
+            elif facts.get("claimed_close_conflict"):
+                state, reason = "blocked", "route-close-outcome-conflict"
             elif (facts.get("checkpoint") == "route-closed"
                     and facts.get("finalize_refusal_held")):
                 # The last finalize was refused for a reason more settling

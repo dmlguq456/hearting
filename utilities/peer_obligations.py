@@ -4171,25 +4171,13 @@ def execution_attempts_for_processes(processes: Iterable[dict]) -> tuple[str, ..
     return tuple(sorted(attempts))
 
 
-def _retire_unmaterialized_delivery(jobs, status, metadata):
-    """Observe whether a result still has a producer waiting to publish it."""
-    from dispatch_completion_join import unpersistable_recipient_kind
-    from dispatch_terminal_commit import owner_completion_state
-
-    if metadata.get("delivery_intent") != "1" or unpersistable_recipient_kind(metadata):
-        return ""
-    if metadata.get("workflow_completion") == "runtime-v1":
-        # The queue withholds owner results while their terminal transaction is
-        # pending. The process and current route still guard work in progress.
-        state = owner_completion_state(jobs, status, metadata).state
-        if state in {"pending", "unknown"}:
-            return "unknown" if state == "unknown" else ""
-    return "pending"
-
-
 def _retire_deliveries(jobs, rows):
     """Current results can include batch notices with no delivery ID on the row."""
-    from dispatch_completion_join import materialize_backstop_due
+    from dispatch_completion_join import (
+        materialize_backstop_due,
+        owner_delivery_admission,
+        unpersistable_recipient_kind,
+    )
     import dispatch_pending_delivery as pending
 
     scopes = {}
@@ -4228,8 +4216,11 @@ def _retire_deliveries(jobs, rows):
                 if record is None:
                     if due:
                         for attempt in expected:
-                            state = _retire_unmaterialized_delivery(jobs, *attempts[attempt])
-                            if state == "pending":
+                            status, metadata = attempts[attempt]
+                            if metadata.get("delivery_intent") != "1" or unpersistable_recipient_kind(metadata):
+                                continue
+                            state = owner_delivery_admission(jobs, status, metadata)
+                            if state in {"ready", "pending"}:
                                 unread.add(attempt)
                             elif state == "unknown":
                                 unknown.add(attempt)
@@ -4367,7 +4358,7 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
     )
     from dispatch_terminal_commit import owner_completion_state
     from dispatch_seat_handover import owns as seat_owns, effective_parent_harness
-    from dispatch_registry_cache import registry_view
+    from dispatch_registry_cache import registry_read_scope, registry_view
 
     if jobs is None:
         state_root = resolve_dispatch_state_root(resolve_agent_home())
@@ -4620,5 +4611,8 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
                         ("registry_state_root", str(state_root))),
         ))
     if retire_rows:
-        result.extend(_retire_bound_work(jobs_path, view, retire_rows))
+        with registry_read_scope(pinned=view):
+            if registry_view(jobs_path) is not view:
+                return (), "unknown"
+            result.extend(_retire_bound_work(jobs_path, view, retire_rows))
     return tuple(result), "observed"
