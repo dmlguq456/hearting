@@ -3341,11 +3341,19 @@ intermediate parent to launch new work while the handover chain is readable.
 An owner's terminal row and an acknowledged completion message do not close its
 route. Its verified open route still passes to the successor until the route's
 outcome is committed; an acknowledged message is never delivered again.
-For parent-related watch and retire readiness, a running attempt remains pending;
-a finished attempt remains pending while its exact result delivery is open.
+For parent-related watch readiness, a running attempt or open result delivery
+remains pending.
 An exact ACK or explicit no-delivery decision makes the committed outcome ready
 without waiting for route closure. Missing or unreadable delivery evidence stays
 unknown, and executor readiness keeps its existing closure rules.
+
+For retirement, registered work held by the session blocks exit while a process
+is live, the current attempt on an open route can still await an answer or
+execution, or a result for the session is still in delivery. An open route with
+a BLOCKED owner can still await an answer after its result is acknowledged.
+Retire waits if it cannot verify the process, route or current delivery records.
+Once those checks find no live work, historical results need no closure or ACK
+proof. The refusal names the work and the reason it still holds the session.
 
 Route-free session notices keep their original storage SID, delivery id, receipt
 digest and ACK identity while the current recipient follows the confirmed same-

@@ -2439,7 +2439,7 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
                             self.meta, self.jobs_path), successor)
                         native.assert_not_called()
                         if subject == "same":
-                            self.assertEqual(ready.call_args.kwargs["purpose"], "input")
+                            self.assertEqual(ready.call_args.kwargs["purpose"], "retire")
                         # The same accepted mark survives a busy pass; replay
                         # still proves the recipient without another request.
                         self.assertTrue(peer_steward._seat_successor_path("w1:pNew").exists())
@@ -2475,18 +2475,10 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
                     native.assert_not_called()
                 self.assert_authority("old-sid")
 
-    def test_normal_retire_keeps_past_notification_states_and_protects_actual_executors(self):
-        from dispatch_attempt_policy import AttemptDecision, RegisteredWorkObservation
-        history = tuple(RegisteredWorkObservation(
-            attempt_id="past-" + str(i),
-            decision=AttemptDecision("succeeded", "advance", "owner", "completed"),
-            process_state="quiescent", evidence_state="terminal",
-            pane_relation="parent", delivery_state="unknown",
-            provenance=(("pending_state", state), ("membership", member)))
-            for i, (state, member) in enumerate((("rejected", "exact"),
-                ("acked", "replacement-one"), ("acked", "replacement-two"))))
-        for executor in (None, "live", "unknown"):
-            with self.subTest(executor=executor), tempfile.TemporaryDirectory() as root, \
+    def test_normal_retire_checks_executors_and_still_held_results_after_handover(self):
+        from dispatch_attempt_policy import AttemptDecision, RegisteredWorkObservation, RetireWorkBlocker
+        for blocker in (None, "live", "unknown", "unread-result"):
+            with self.subTest(blocker=blocker), tempfile.TemporaryDirectory() as root, \
                  mock.patch.dict(os.environ, {"XDG_STATE_HOME": root,
                                               "AGENT_PEER_LEDGER_ROOT": root}):
                 store, duty = self.booking("claude", "codex")
@@ -2495,17 +2487,20 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
                 duty["intent"]["identity"]["foreground"].update(group=4242, argv=["claude"])
                 peer_steward.peer_obligations._write_atomic(store._record_path(duty["id"]), duty)
                 world = _RetireWorld(harness="claude")
-                bound = history
-                if executor:
-                    bound += (RegisteredWorkObservation(
+                bound = ()
+                if blocker == "unread-result":
+                    bound = (RetireWorkBlocker("still-addressed", "rt-other", "pending",
+                                               "registered-delivery-unread"),)
+                elif blocker:
+                    bound = (RegisteredWorkObservation(
                         attempt_id="actual-executor", decision=AttemptDecision(
-                            "running" if executor == "live" else "unknown", "wait", "owner", "active"),
-                        process_state=executor, evidence_state="unknown", pane_relation="executor"),)
+                            "running" if blocker == "live" else "unknown", "wait", "owner", "active"),
+                        process_state=blocker, evidence_state="unknown", pane_relation="executor"),)
                 candidate = {"pane": "w1:pNew", "harness": "codex", "session_id": "new-sid"}
                 pending = []
-                for i, item in enumerate(history):
+                for i, state in enumerate(("rejected", "acked", "acked")):
                     path = Path(root) / ("past-delivery-" + str(i) + ".json")
-                    path.write_text(json.dumps(dict(item.provenance)))
+                    path.write_text(json.dumps({"pending_state": state}))
                     pending.append((path, path.read_bytes()))
                 with mock.patch.object(peer_steward, "_prompt_current_candidate",
                                        return_value=(candidate, None)), \
@@ -2515,9 +2510,9 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
                                                 resume_request_id=duty["id"])
                 self.assertEqual(rc, 0, line)
                 self.assert_authority()
-                self.assertTrue(any(call.kwargs.get("include_parent") is False
-                                    for call in observed.call_args_list))
-                if executor:
+                self.assertTrue(observed.call_args.kwargs["retiring"])
+                self.assertTrue(observed.call_args.kwargs["include_parent"])
+                if blocker:
                     self.assertEqual(world.actions(), [], line)
                     self.assertNotEqual(store.get(duty["id"])["state"], "complete")
                 else:

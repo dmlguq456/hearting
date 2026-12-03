@@ -258,6 +258,13 @@ NO_PARENT_ATTEMPT = "-"
 PENDING_DELIVERY_LOG = "dispatch-pending-delivery.log"
 
 
+def route_free_delivery(metadata: dict) -> bool:
+    """A standalone review or verification stage addresses its own attempt."""
+    return (metadata.get("worker_type") in {"review", "stage"}
+            and metadata.get("dispatch_depth") == "1"
+            and not any(metadata.get(key) for key in ROUTE_IDENTITY_METADATA_KEYS))
+
+
 def pending_record_identity(
     metadata: dict[str, str], jobs: Path | None = None
 ) -> tuple[str, str, str]:
@@ -291,9 +298,7 @@ def pending_record_identity(
     # 2026-10-08: the first-NOW stage completed but no pending record could
     # be materialized, leaving the native courier retrying an absent ledger.
     worker_type = metadata.get("worker_type")
-    if (worker_type in {"review", "stage"}
-            and metadata.get("dispatch_depth") == "1"
-            and not any(metadata.get(key) for key in ROUTE_IDENTITY_METADATA_KEYS)):
+    if route_free_delivery(metadata):
         attempt_id = metadata.get("attempt_id", "")
         return (f"{worker_type}:{attempt_id}" if attempt_id else "", f"_{worker_type}",
                 parent_attempt_id or NO_PARENT_ATTEMPT)
@@ -380,6 +385,16 @@ def log_delivery_refusal(jobs: Path, attempt_id: str, reason: str) -> None:
     _log_pending_delivery_refusal(jobs, attempt_id, reason)
 
 
+def owner_delivery_admission(jobs: Path, status: str, metadata: dict) -> str:
+    """Observe whether the owner result can publish now, wait, or is held."""
+    if metadata.get("workflow_completion") == "runtime-v1":
+        from dispatch_terminal_commit import owner_completion_state
+        state = owner_completion_state(jobs, status, metadata).state
+        if state in {"pending", "unknown", "blocked"}:
+            return state
+    return "ready"
+
+
 def materialize_pending_delivery(jobs: Path, row_fields: list[str]) -> Path | None:
     """Carrier-independent idempotent materializer (SD-111 P2 round 2 C-1).
 
@@ -401,11 +416,8 @@ def materialize_pending_delivery(jobs: Path, row_fields: list[str]) -> Path | No
     if len(row_fields) != 6:
         raise JoinContractError("delivery-receipt-invalid")
     metadata = parse_registry_metadata(row_fields[5])
-    if metadata.get("workflow_completion") == "runtime-v1":
-        from dispatch_terminal_commit import owner_completion_pending
-        if owner_completion_pending(jobs, row_fields[1], metadata):
-            return None
-    if metadata.get("delivery_intent") != "1":
+    if (metadata.get("delivery_intent") != "1"
+            or owner_delivery_admission(jobs, row_fields[1], metadata) != "ready"):
         return None
     required = (
         "delivery_id", "delivery_recipient_kind", "delivery_receipt_digest",
@@ -484,11 +496,8 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str) -> Path | None
             from dispatch_owner_input import materialize_unresolved
             materialize_unresolved(jobs, attempt_id)
         if row.metadata.get("workflow_completion") == "runtime-v1":
-            from dispatch_terminal_commit import owner_completion_state, settle_owner_completion
-            # A held deterministic finalize refusal means this settle would
-            # re-drive the same refusal; only a lineage or runtime change
-            # clears the hold (the next finish/join judges again).
-            if owner_completion_state(jobs, row.status, row.metadata).reason == "producer-finalize-refused":
+            from dispatch_terminal_commit import settle_owner_completion
+            if owner_delivery_admission(jobs, row.status, row.metadata) == "blocked":
                 return None
             settlement = settle_owner_completion(jobs, row.status, row.metadata)
             if settlement is not None and settlement.result != "completed":
