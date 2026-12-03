@@ -3,8 +3,8 @@
 The panel's BACKLOG part, its board (the popup) and the artifact entrance read the document through this module and no
 other way, so the three count the same jobs and see the same kind, state, area, date and priority.  It reads lines it is given:
 it opens no file, writes nothing, warns of nothing and refuses nothing.  A value that is wrong leaves that one cell
-undecided (kind ``None``: drawn ``TBD``; state, area or date ``None``: drawn ``—`` or ``No area``; priority ``None``: the job is
-not among the panel's chosen ones); the document still opens.
+undecided (kind ``None``: drawn ``TBD``; state, area or date ``None``: drawn ``—`` or ``No area``; priority ``None``: the panel puts
+the job after the ranked ones, the newest first); the document still opens.
 
 ``parse(lines, detail=True)`` is ``{"title", "updated", "updated_text", "groups"}``: ``groups`` is ``[{"line", "heading", "topics", "jobs"}]``
 in the document's order (``line`` the heading line, its blanks cut; ``heading`` the text after ``##``; ``topics`` the topic names that hold at least
