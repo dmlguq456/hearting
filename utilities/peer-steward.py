@@ -5580,7 +5580,7 @@ def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=Non
         return None
 
 
-def _ensure_sender_delay_notice(row, store=None):
+def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
     """Persist and enqueue one normal peer message for an overdue original ref.
 
     ``store`` is the runner's own store, inside its read pass. Only the branch that
@@ -5606,6 +5606,48 @@ def _ensure_sender_delay_notice(row, store=None):
     try:
         default_store = peer_obligations.ObligationStore()
         existing = default_store.get(notice_id)
+        if not existing:
+            if row.get("sender_notice_at"):
+                return None
+            # The hook may have claimed the warning during the duty lookup.
+            try:
+                latest = peer_message._read_pending(original_ref)
+            except (OSError, ValueError):
+                latest = None
+            if (latest or {}).get("sender_notice_at"):
+                return None
+            with peer_message.pending_lock(original_ref):
+                try:
+                    current = peer_message._read_pending(original_ref)
+                except (OSError, ValueError):
+                    current = None
+                if (current or {}).get("state") == "received":
+                    return None
+                existing = default_store.get(notice_id)
+                if not existing:
+                    if due_only and current is None and row.get("state"):
+                        return None  # The previously read row no longer confirms the delay.
+                    row = current or row
+                    if row.get("sender_notice_at") or (due_only and not _sender_delay_notice_due(row)):
+                        return None
+                    created = float(row.get("created") or time.time())
+                    sent_at = datetime.datetime.fromtimestamp(
+                        created, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                    body = (f"[notice] Your peer message ref {original_ref} is still pending "
+                            f"delivery; it was sent at {sent_at}.")
+                    import peer_request
+                    held = peer_request.hold_words(row)
+                    if held:
+                        body += f" {held}."
+                    duty = default_store.create(
+                        notice_id, "message", identity,
+                        {"delay_notice_for": original_ref, "target": sender.get("name") or sender.get("session_id"),
+                         "body_digest": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                         "body": body, "from": recipient, "to": sender})
+                    # Remember the courier's claim even after its terminal duty is pruned.
+                    if current and current["ref"] == original_ref:
+                        peer_message._save_pending(dict(current, sender_notice_at=time.time(),
+                                                        sender_notice_receipt="delay-enqueued"))
         if existing:
             shared = (store if store is not None
                       and store.state_root == default_store.state_root else None)
@@ -5614,21 +5656,7 @@ def _ensure_sender_delay_notice(row, store=None):
             else:
                 peer_obligations.ensure_normal_runner(_store=shared)
             return existing
-        created = float(row.get("created") or time.time())
-        sent_at = datetime.datetime.fromtimestamp(
-            created, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        body = (f"[notice] Your peer message ref {original_ref} is still pending "
-                f"delivery; it was sent at {sent_at}.")
-        import peer_request
-        held = peer_request.hold_words(row)
-        if held:
-            body += f" {held}."
-        duty = peer_obligations.ObligationStore().create(
-            notice_id, "message", identity,
-            {"delay_notice_for": original_ref, "target": sender.get("name") or sender.get("session_id"),
-             "body_digest": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-             "body": body, "from": recipient, "to": sender})
-        text, notice_ref = peer_message.prepare_peer_message(
+        _text, notice_ref = peer_message.prepare_peer_message(
             body, recipient, sender, defer=True,
             refs=["delay-notice:" + original_ref, original_ref],
             receipt="sender-delay-notice")
@@ -5645,14 +5673,18 @@ def _ensure_sender_delay_notice(row, store=None):
         return None
 
 
-def _ensure_sender_delay_notice_if_due(row, store=None):
-    """Retain the existing one-hour sender notice for an unresolved pending row."""
+def _sender_delay_notice_due(row):
+    from peer_request import codex_queue_hold
+    seconds = 5 * 60 if codex_queue_hold(row) else _FLUSH_STUCK_HOURS * 3600
     try:
-        age = max(0.0, time.time() - float(row.get("created") or time.time()))
+        return time.time() - float(row.get("created") or time.time()) >= seconds
     except (TypeError, ValueError):
-        age = 0.0
-    if age >= _FLUSH_STUCK_HOURS * 3600:
-        return _ensure_sender_delay_notice(row, store)
+        return False
+
+
+def _ensure_sender_delay_notice_if_due(row, store=None):
+    if _sender_delay_notice_due(row):
+        return _ensure_sender_delay_notice(row, store, due_only=True)
     return None
 
 
@@ -5884,6 +5916,7 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         harness == "codex" and row.get("state") == "queued"
         and str(row.get("receipt") or "").startswith("native-queue-held-interrupted"))
     reason = "awaiting-native-receiver"
+    notice_row = None
     if row.get("state") == "pending" and harness in {"claude", "opencode"}:
         # The sender's record says why the window keeps it: the receiving host's word, or a
         # window outside the shell (taken at the next prompt typed there).
@@ -5900,21 +5933,17 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             row = dict(row, held={"reason": hold})
     elif harness == "codex" and (row.get("state") == "pending" or held_codex_restart):
         pane = (intent.get("identity") or {}).get("pane") or row.get("original_target")
-        peer_message.deliver_pending_codex(
+        outcome = peer_message.deliver_pending_codex(
             ref, timeout=0.25, start_interrupted=_codex_shell_start_gate(attachment),
             **_codex_submission(sid, attachment, pane))
+        if not held_codex_restart and outcome and outcome.get("status") == "queued":
+            notice_row = dict(row, state="queued", receipt=outcome.get("reason"))
     elif row.get("state") in {"queued", "unverified"}:
-        # Accepted or ambiguous: never resent. The one-hour sender notice still applies.
-        _ensure_sender_delay_notice_if_due(row, store)
         recorded = duty.get("observation") or {}
         if recorded.get("ref") == ref and recorded.get("transport_state") == row["state"]:
+            _ensure_sender_delay_notice_if_due(row, store)
             return  # The recorded acceptance evidence is unchanged; nothing is rewritten.
-    # Otherwise Claude/OpenCode outside a shell consume their rows at their native callback.
-    # An exact receive is acknowledged by the next pass's received branch, so this
-    # pass does not read the row again.
-    age = max(0.0, time.time() - float(row.get("created") or time.time()))
-    if age >= _FLUSH_STUCK_HOURS * 3600:
-        _ensure_sender_delay_notice(row, store)
+    _ensure_sender_delay_notice_if_due(notice_row or row, store)
     checkpoint(state="pending", observation={"ref": ref, "state": row.get("state"),
                                              "reason": reason})
 

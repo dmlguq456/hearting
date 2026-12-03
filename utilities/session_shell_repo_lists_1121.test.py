@@ -452,26 +452,28 @@ class BackendTest(unittest.TestCase):
         self.assertEqual([[i["text"] for i in g["items"]] for g in parsed["groups"]], [["1"], ["2", "3"]])
 
     def test_the_panels_backlog_items_are_the_newest_whatever_the_window_and_the_count_is_the_whole_documents(self):
-        # 11-26 (panel B; the person: "백로그는 사용자가 말한 우선순위로 최대 3개 정도만 띄우고"): only the items with a `priority:` line, the smallest first,
-        # the same number in the document's order, three at most, whichever this window's campaign is; the count is the whole document's.
+        # 11-26 (panel B; the person: "백로그는 사용자가 말한 우선순위로 최대 3개 정도만 띄우고"): the items with a `priority:` line, the smallest first,
+        # whichever this window's campaign is; the count is the whole document's. 12-03 ("애초에 백로그에 최근것 + 중요도가 모두 고려되어야할것 같은데"):
+        # the same number the newest first (no date last, then the document's order), then the unranked ones the same way, five at most.
         parsed = self.status.parse_backlog(RANKED.splitlines())
         for own in ("2026-11-02_some-campaign", "2026-10-01_other-campaign", "", "2026-11-02_some-campaign-2"):
             items, total = self.status.panel_backlog_items(parsed, own)
-            self.assertEqual([i["text"] for i in items], ["일 둘", "일 하나", "다른 일"], own)
+            self.assertEqual([i["text"] for i in items], ["일 둘", "일 하나", "다른 일", "정해지지 않은 일"], own)
             self.assertEqual(total, 4)
         self.assertTrue(all(i["mark"] == "" and i["key"].startswith("i:") for i in items))
-        self.assertEqual([(i["date"], i["kind"], i["state"], i["area"]) for i in items], [("", "tbd", "", ""), ("2026-11-20", "tbd", "", ""), ("", "tbd", "", "")])
+        self.assertEqual([(i["date"], i["kind"], i["state"], i["area"]) for i in items], [("", "tbd", "", ""), ("2026-11-20", "tbd", "", ""), ("", "tbd", "", ""), ("", "tbd", "", "")])
         self.assertTrue(all("priority" not in i for i in items))                  # the number is not drawn, so it is not sent
-        # No item ranked: none chosen (no date or Discuss fills a place). Five at most (12-02; three until then).
-        self.assertEqual(self.status.panel_backlog_items(self.status.parse_backlog(BACKLOG.splitlines()), "")[0], [])
+        # No item ranked (12-03): the dated one first, then the undated in the document's order. Five at most (12-02; three until then).
+        self.assertEqual([i["text"] for i in self.status.panel_backlog_items(self.status.parse_backlog(BACKLOG.splitlines()), "")[0]], ["일 하나", "일 둘", "다른 일", "정해지지 않은 일"])
         four = RANKED.replace("- 정해지지 않은 일\n", "- 정해지지 않은 일\n  priority: 1\n")
         self.assertEqual([i["text"] for i in self.status.panel_backlog_items(self.status.parse_backlog(four.splitlines()), "")[0]], ["일 둘", "정해지지 않은 일", "일 하나", "다른 일"])
-        # A wrong value leaves the item unranked and the document opens (0, a sign, a fraction, a word, two different numbers); the same number twice is it.
+        # A wrong value leaves the item unranked, after the ranked one (12-03), and the document opens (0, a sign, a fraction, a word, two different
+        # numbers); the same number twice is it.
         for value in ("0", "-1", "1.5", "first", "1 2"):
             body = "## A\n- 하나\n  priority: %s\n- 둘\n  priority: 3\n" % value
-            self.assertEqual([i["text"] for i in self.status.panel_backlog_items(self.status.parse_backlog(body.splitlines()), "")[0]], ["둘"], value)
+            self.assertEqual([i["text"] for i in self.status.panel_backlog_items(self.status.parse_backlog(body.splitlines()), "")[0]], ["둘", "하나"], value)
         body = "## A\n- 하나\n  priority: 2\n  priority: 1\n- 둘\n  priority: 3\n  priority: 3\n"
-        self.assertEqual([i["text"] for i in self.status.panel_backlog_items(self.status.parse_backlog(body.splitlines()), "")[0]], ["둘"])
+        self.assertEqual([i["text"] for i in self.status.panel_backlog_items(self.status.parse_backlog(body.splitlines()), "")[0]], ["둘", "하나"])
 
     def test_the_panels_status_items_are_the_list_screens_order_what_runs_with_its_keys_and_no_question(self):
         for page in (STATUS_PAGE, STATUS_PAGE_OLD):              # the older page, with its `기다리는 것`, gives the same items
@@ -533,16 +535,17 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(self.status.panel_lists(self.cwd, hand, {})["status"]["items"], [])
 
     def test_a_change_of_the_windows_campaign_folder_reads_the_backlog_again_and_its_order_stays_the_dates(self):
-        # (11-26, panel B: the order is the person's, the same for every folder.)
+        # (11-26, panel B: the order is the person's, the same for every folder; 12-03: the unranked one follows, and a document with no topic
+        # shows its jobs through the host as well.)
         self.backlog(RANKED)
         mine, other = self.page("2026-11-02_some-campaign"), self.page("2026-10-01_other-campaign")
         first = self.status.panel_lists(self.cwd, mine, {}, now=time.time())
         have = {"status": first["status"]["sign"], "backlog": first["backlog"]["sign"]}
-        self.assertEqual([i["text"] for i in first["backlog"]["items"]], ["일 둘", "일 하나", "다른 일"])
+        self.assertEqual([i["text"] for i in first["backlog"]["items"]], ["일 둘", "일 하나", "다른 일", "정해지지 않은 일"])
         # The same backlog.md, the window in another campaign's folder: not "same" (the sign names the folder), and (11-26) the order is the person's.
         second = self.status.panel_lists(self.cwd, other, have, now=time.time())
         self.assertNotEqual(second["backlog"], {"same": True})
-        self.assertEqual([i["text"] for i in second["backlog"]["items"]], ["일 둘", "일 하나", "다른 일"])
+        self.assertEqual([i["text"] for i in second["backlog"]["items"]], ["일 둘", "일 하나", "다른 일", "정해지지 않은 일"])
         self.assertNotEqual(second["backlog"]["sign"], first["backlog"]["sign"])
         # (the sign is still one opaque text; the same folder again is "same")
         self.assertIsInstance(second["backlog"]["sign"], str)
@@ -563,10 +566,10 @@ vm.runInContext(cut('let statusValue=null,','// At a projection:')+'\nthis.api={
 const settle=()=>new Promise(r=>setTimeout(r,10)),texts=()=>ctx.api.backlogDoc().items.map(i=>i.text);
 (async()=>{
   ctx.askStatus();await settle();
-  same([ctx.api.ownFolder(),texts()],['2026-11-02_some-campaign',[]]);
+  same([ctx.api.ownFolder(),texts()],['2026-11-02_some-campaign',['일 둘','일 하나','다른 일','정해지지 않은 일']]);
   ctx.askStatus();await settle();
   assert(asked[1].have.backlog);
-  same([ctx.api.ownFolder(),texts()],['2026-10-01_other-campaign',[]]);
+  same([ctx.api.ownFolder(),texts()],['2026-10-01_other-campaign',['일 둘','일 하나','다른 일','정해지지 않은 일']]);
 })().catch(e=>{console.error(e);process.exit(1);});
 """, str(SHELL), str(path)], capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -453,7 +453,7 @@ the two buttons stand on the bottom layout's first row alone, wherever this sect
 - **STATUS** is its head alone at every size: ` STATUS 5                  ›`, the number the whole count the board shows (what is in progress,
   `session_status.panel_items`'s `total`; none for zero). No item row and no press on an item.
 - **BACKLOG** shows `+N` for all distinct named topics with open work. A readable document with no such topic shows `+0`. A partial read appends `+` to the observed count. With no topic count available the panel omits the number. The expanded head and both folded buttons use this same value.
-  Under the head, up to five ranked topic names appear (three until 12-02). The highest-priority job in each campaign and topic determines its place; ties keep document order. Press a name to read its jobs and details on the board. Ungrouped jobs stay accessible on the board.
+  Under the head, up to five topic names appear (three until 12-02). Each campaign and topic stands by its first job in the panel's order (12-03: the smallest `priority:` first, a topic with no ranked job after; the newest `date:` first within that, then document order). Press a name to read its jobs and details on the board. Ungrouped jobs stay accessible on the board; a document with no topic lists its first jobs in that order instead, each row `  · Ready   TASK 11-26 Fit long titles`: the dim dot, the state in seven cells (Discuss and Waiting the caution yellow, bold; Ready dim; none `—`), the kind in four (FIX yellow, TASK green, NOTE and TBD dim), the date (`MM-DD` this year, `YY-MM-DD` another, `—` none; as wide as the widest the rows show), from 55 cells inside the area in eight, then the title; the priority is not drawn.
 No document, or one that cannot be read: the word plain dim, no count, no item, a press still opens the popup; no artifact root: neither part.
 **One rule (11-22): the two parts never take a row from anything else**, and (11-26, the person: "나머지는 일단 그대로") B's forms move nothing else:
 the rows are allotted as they were before B, the forms B replaced still counted (`heldRows`: the GIT row's place; STATUS's first three items and
@@ -461,7 +461,7 @@ BACKLOG's first three, as many as each document has; each message's two rows), b
 then the parts fitted in that order (the empty rows, the BACKLOG rows, MESSAGES and MEM folding, the STATUS rows, then the two heads together;
 at no height is a BACKLOG row left short while an empty row is left). B's rows use fewer of those rows; what they leave goes, in this order, to
 the messages (one row each, as many as stood before), the SESSION rule over MODEL's own row (where the head had taken MODEL's row, below), the
-BACKLOG items the person ranked (the last go first short of rows), then the rule over the equipment (below: a rule gives way before what is read,
+BACKLOG items (the person's priority, then the newest; the last go first short of rows), then the rule over the equipment (below: a rule gives way before what is read,
 as the rule above the last row always did); what is left stands empty above MESSAGES, where the panel's free rows stand. So NOW, QUESTIONS, the
 route box, PEERS, MODEL, TITLE, MEM, RESOURCES, USAGE, the notices and the last row have the rows, the places and the form they have without
 B, and none has more; a message that had folded stays folded. Where the two heads do not stand the REPO row ends in the two buttons,
@@ -519,7 +519,7 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   `requestForms` form (two rows or one), scrolling short of rows. MESSAGES under it: five, long ones on two rows as MEM's (12-02; short
   of rows second rows go, oldest first, then to three).
 - **기록 (records)**: STATUS, BACKLOG and MEM under QUESTIONS, one after another, each as a section (the name at the row's start, `›` at its end):
-  STATUS its head alone, BACKLOG `BACKLOG 39 · 128 ›` (topics · jobs; `+39` without a job count) and the ranked items, MEM its records on up to
+  STATUS its head alone, BACKLOG `BACKLOG 39 · 128 ›` (topics · jobs; `+39` without a job count) and its first items (priority, then newest), MEM its records on up to
   two rows each (12-02: five of each; short of rows MEM's second rows go, oldest first, then both lists to three, then as before). The head under
   REPO lists neither part: they live here.
 
@@ -988,9 +988,9 @@ own ledger shard and its 200-character summary), one row each beside the native 
 line and the time at the right end), two under it (the head and the text's first line, below); the MESSAGES popup reads each with its head (the
 arrow in its direction's color, the other session's number, then dim harness,
 `HH:MM` today or `MM-DD`, the record's kind and a sent one's delivery state:
-`delivered`/`sent` dim, `not delivered` (the recipient was never resolved; no age) in the caution color,
-`failed` red; a sent one whose pending row is still `pending` reads `awaiting delivery` and why, `peer-steward show`'s
-words, whole in the popup, on a row of its own where the head's row is too short) and, two cells in, the text in the body color from its first
+`delivered`/`sent` dim, `not delivered` when delivery is unknown (no age) in the caution color,
+`failed` red. An outgoing message still pending or held in the Codex queue reads `awaiting delivery` and why,
+whole in the popup, on a row of its own where the head's row is too short) and, two cells in, the text in the body color from its first
 meaningful words (leading bracket frames and heading marks left out, nothing
 else changed), the newest first; the panel draws the same head and that text's first line. Five
 show in the panel at most, however many rows are left (`MESSAGES +2` counts the rest); short of
@@ -1310,12 +1310,13 @@ when its turn ends, and one whose state is not known gives no reason either.
 A message or request still on its way has the same kind of reason on the sender's side: each
 courier pass keeps on its pending row (`held`) the word the receiving host gave for keeping it
 (`busy`, `form`, `draft`, `paste`, `unsettled`, `unobserved`) or that the window is outside the
-shell or on an older release, and `peer-steward show <request>` and the one-hour notice to the
-sender say `awaiting delivery` with it (`peer_request.delivery_word`). The panel's MESSAGES sent row and the route box's
-request line say the same (11-17): the backend reads the pending row of each visible sent message once (at most eight, no
-collection of its own, the file watched) and words it with `peer.delivery.waiting` and `peer_request.hold_words`; Fleet's
-session page and the NOW popup's message rows read the same function. A row from before the reason was kept reads the word
-alone; a message that went in, was seen or failed reads as before.
+shell or on an older release. A Codex receipt that says its message is held in the queue after an interrupted
+turn also means `awaiting delivery`. `peer-steward show <request>`, the panel's request and MESSAGES rows,
+Fleet's session page and the NOW message rows show the reason when known. The panel reads and watches the
+pending row of each visible outgoing message marked `sent` or `unknown`, up to eight. The existing sender
+notice is due five minutes after sending if the message is still held in that Codex queue, or after one
+hour for other unresolved messages. It includes the known reason. An exact receipt before the notice
+is created skips it, and the courier and the sender's hook share one notice per message.
 Fleet's QUESTIONS row and the panel's line draw the same parts from the same function
 (`session_block.sent_answer_line`): a secret answer `•••`, no control or direction
 characters; nothing offers to send it again. Answering returns

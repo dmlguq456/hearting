@@ -712,7 +712,7 @@ BACKLOG_WORDS = {"updated": "updated", "old": "old document", "none": "No backlo
 # is `task`; none, another value or two different values is no kind, drawn `TBD`), its state (`discuss`, `ready`, `waiting`; else none, `—`),
 # its one area (case and runs of blanks folded; the first name written is the group's name; none or two different is `No area`) and its date
 # (`YYYY-MM-DD`, a real one; else none, `—`); the optional `priority:` line (11-26, panel B) is the order the person gave (a positive whole number,
-# 1 first; else none: the panel does not choose the item).  A wrong value leaves that cell undecided and the document opens.
+# 1 first; else none: the panel puts the item after the ranked ones, the newest first).  A wrong value leaves that cell undecided and the document opens.
 KIND_MARKS = {"fix": "FIX", "task": "TASK", "note": "NOTE", None: "TBD"}
 KIND_STYLES = {"fix": "lvl_y", "task": "lvl_g", "note": "dim", None: "dim"}
 STATE_MARKS = {"discuss": "Discuss", "ready": "Ready", "waiting": "Waiting", None: "—"}
@@ -999,31 +999,36 @@ def panel_items(parsed, first=PANEL_ITEMS):
     return items, total
 
 
+def _panel_order(item):
+    """A job's place on the panel (12-03): its ``priority:`` (the smaller first; none after every ranked job), then its ``date:`` (the newest
+    first; none last), then the document's order."""
+    rank, day = item.get("priority"), item.get("date")
+    return (rank is None, rank or 0, day is None, -int(day.replace("-", "")) if day else 0, item["at"])
+
+
 def panel_backlog_items(parsed, own, first=BACKLOG_ITEMS):
     """``(items, total)`` of the backlog for the panel's rows (11-26, panel B; the person: "백로그는 사용자가 말한 우선순위로 최대 3개 정도만
-    띄우고"): only the items with a ``priority:`` line (a positive whole number: the order the person gave), the smallest first, the same
-    number in the document's order, ``first`` of them at most.  An item with no priority is never chosen (no date or Discuss fills a place):
-    with none the panel shows the part's head alone.
+    띄우고"; 12-03: "애초에 백로그에 최근것 + 중요도가 모두 고려되어야할것 같은데"): every item in ``_panel_order`` (the ranked ones, the
+    smallest ``priority:`` first, then the unranked ones; the newest first within each), ``first`` of them at most.
 
     Each item is ``{mark, kind, state, area, date, text, key}``: ``kind`` is ``fix``, ``task``, ``note`` or ``tbd``; ``state`` ``discuss``,
     ``ready``, ``waiting`` or ``""``; ``area`` the area's name or ``""``; ``date`` ``YYYY-MM-DD`` or ``""`` (the panel's drawing takes the
     four values as they are; the priority itself is not drawn, so it is not sent); ``key`` is the item's key on the board.  ``own`` is not
-    used: the order is the person's, the same for every folder."""
-    ranked = [row for row in _backlog_rows(parsed) if row[1].get("priority")]
-    chosen = sorted(ranked, key=lambda row: (row[1]["priority"], row[1]["at"]))[:first]
+    used: the order is the document's, the same for every folder."""
+    chosen = sorted(_backlog_rows(parsed), key=lambda row: _panel_order(row[1]))[:first]
     items = [{"mark": "", "kind": item["kind"] or "tbd", "state": item["state"] or "", "area": item["area"] or "", "date": item["date"] or "",
               "text": transcript.clean(item["text"])[:PANEL_TEXT], "key": key} for _campaign, item, key in chosen]
     return items, backlog_total(parsed)
 
 
 def panel_ranked_topics(parsed):
-    """One preview per named topic with a ranked item. Use its best rank and the first item at that rank."""
+    """One preview per named topic, placed by its first job in ``_panel_order`` (12-03: a topic with no ranked job follows, newest first)."""
     ranks = {}
     for group in parsed["groups"]:
         for item in group["items"]:
-            if item.get("topic") and item.get("priority"):
+            if item.get("topic"):
                 key = (group["name"], item["topic"])
-                order = (item["priority"], item["at"])
+                order = _panel_order(item)
                 if key not in ranks or order < ranks[key]:
                     ranks[key] = order
     chosen = sorted(ranks, key=ranks.get)[:BACKLOG_ITEMS]
@@ -1072,7 +1077,7 @@ def panel_lists(cwd, view, have=None, now=None):
             out["status"] = {"sign": sign, "items": items, "total": total}
         own = own_folder(view)
         sign = _sign(backlog_path(root))
-        # (the sign names this window's folder too, as the read is asked for it; since 11-26 the order is the person's, the same for every folder)
+        # (the sign names this window's folder too, as the read is asked for it; since 12-03 the order is priority, then the newest, the same for every folder)
         sign = sign and f"{sign}|{own}"
         if sign is not None and have.get("backlog") == sign:
             out["backlog"] = {"same": True}
@@ -1088,7 +1093,7 @@ def panel_lists(cwd, view, have=None, now=None):
                 topics = backlog_topics(parsed)
                 counts["topics"] = len(topics)
                 counts["items"] = total     # 12-02: the records tab's BACKLOG head, `topics · items`
-                topic_rows = panel_ranked_topics(parsed) if topics else []
+                topic_rows = panel_ranked_topics(parsed) if topics else None    # (12-03: a document with no topic shows its jobs)
             out["backlog"] = {"sign": sign, "has_doc": has, "items": items, "total": total, "more": more is True, "counts": counts}
             if topic_rows is not None:
                 out["backlog"]["topic_rows"] = topic_rows
