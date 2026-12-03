@@ -196,7 +196,11 @@ class OneWriteTest(Case):
                 self.assertIn("is not read as an order", done.stderr)
                 self.assertEqual(self.file.read_bytes(), before)
         help_text = " ".join(add(self.project, "--help").stdout.split())
-        self.assertIn("only when the person gave the order", help_text)
+        self.assertIn(
+            "--priority PRIORITY 1 for work the person requested, 2 for defects that stop work, "
+            "3 for the rest. Keep or raise any priority the person set.",
+            help_text,
+        )
         self.assertIn("example: hearting run backlog add 'Panel shows the wrong count'", help_text)
         missing = add(self.project, "Ranked", "--source-file", str(self.home / "missing.txt"), ok=False)
         self.assertEqual((missing.returncode, missing.stderr.count("\n")), (1, 1), missing.stderr)

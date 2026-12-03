@@ -216,7 +216,9 @@ def main(argv=None):
     put.add_argument("--kind", choices=B.KINDS)
     put.add_argument("--area", help="the part of the repo it mainly lands in")
     put.add_argument("--state", choices=B.STATES)
-    put.add_argument("--priority", type=_rank, help="only when the person gave the order: 1 first")
+    put.add_argument("--priority", type=_rank,
+                     help="1 for work the person requested, 2 for defects that stop work, 3 for the rest. "
+                          "Keep or raise any priority the person set.")
     for name, meaning in (("source", "where it came from, such as the person's words"), ("note", "what was seen, and what was said")):
         group = put.add_mutually_exclusive_group()
         group.add_argument(f"--{name}", help=meaning)
