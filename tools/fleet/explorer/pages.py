@@ -290,7 +290,7 @@ def _session_peer_view(vm, tag):
 def request_line_parts(request):
     """``✓ → [a3] codex · 21:10 · 최종 답 21:21`` and the title: one request on one row, its
     state glyph (a closed one's ``✓``/``✕``, else the direction), the other session, when it
-    was opened and its work state in the shell panel's words."""
+    was opened and its delivery wait or work state in the shell panel's words."""
     glyph = str(request.get("glyph") or request.get("way") or "→")
     way = str(request.get("way") or "→")
     parts = [(glyph, "lvl_r" if glyph == "✕" else "lvl_g" if glyph == "✓" else "zone_request")]
@@ -303,7 +303,8 @@ def request_line_parts(request):
     opened = str(request.get("opened") or "")
     if opened:
         parts.append((" · " + opened, "dim"))
-    state = str(request.get("state_text") or request.get("status") or "")
+    state = request.get("status") if request.get("delivery_held") else request.get("state_text")
+    state = str(state or request.get("status") or "")
     if state:
         parts.append((" · " + state, "lvl_r" if request.get("kind") == "request-rejected" else "dim"))
     return parts

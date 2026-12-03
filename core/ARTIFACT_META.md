@@ -432,8 +432,9 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   list it).
 - **`date:` line.** `YYYY-MM-DD`, the day the job came up; a date that does not exist or two
   different dates is no date (shown `—`).
-- **`priority:` line.** A session writes it only where the person said the order: a positive whole
-  number, 1 first (`priority: 1`); within the same number the newest `date:` comes first (no date
+- **`priority:` line.** A session may assign 1 to work the person requested, 2 to defects that stop
+  work, and 3 to the rest, without lowering a priority the person set. Order is by positive whole
+  number, 1 first (`priority: 1`), then by newest `date:` (no date
   last, then the document's order). The panel's BACKLOG part shows the first jobs in this order; a
   job without one follows the ranked ones, the newest first (the board neither sorts by nor changes
   the number). The value read is 1 to
@@ -496,14 +497,15 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   `###` topic, the job's block as it was, then `closed:`), append only — never inserted in the middle,
   never rewritten. It is read as one history together with the older `backlog-closed-*.md` files, which
   are never written; only the open `backlog.md` decides what is still open.
-- **Readers.** The panel's BACKLOG part, its board and the entrance only read it; no code writes it.
+- **Readers.** The panel's BACKLOG part, its board and the entrance only read it. It is written by
+  `hearting run backlog add` (one job in this form, `utilities/backlog.py`) or by hand, which needs only this rule.
   All three read the jobs, their lines and their topics by this one rule (`utilities/backlog_items.py`)
   and count each kind (`FIX`, `TASK`, `NOTE`, `TBD`) and state the same. With a topic in the document
   the board opens grouped by topic (`o`; `k`, `a`, `d` the other groupings), an opened job's lines carry
   its `topic`, and the board's head and the entrance say both numbers (`39 topics · 99 items`,
   `주제 39 · 할 일 99`); without one they say `0 topics · 99 items`. The entrance reads it by
-  name, never through a link, at most 1 MiB, the panel's own limit. No command, setting or step is
-  added.
+  name, never through a link, at most 1 MiB, the panel's own limit. Reading it needs no command, setting
+  or step.
 
 ### Optional local artifact viewer
 
