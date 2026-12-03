@@ -161,6 +161,7 @@ def add(args):
     path, backup, now = root / NAME, root / f".{NAME}.bak", datetime.datetime.now()
     campaign, topic = (args.campaign or "").strip() or "Unassigned", " ".join((args.topic or "").split()) or None
     place = f"{campaign} / {topic or 'No topic'}"
+    backup_warning = ""
     with open(root / f".{NAME}.lock", "a") as lock:
         _hold(lock)
         for _try in range(TRIES):
@@ -178,8 +179,13 @@ def add(args):
                     continue
                 # A hand edit can still land between this last check and the rename.
                 os.replace(staged[-1], path)
-                if old is not None:
-                    os.replace(staged.pop(0), backup)  # Keep the staged recovery copy if its rename fails.
+                staged.pop()
+                if staged:
+                    backup_tmp = staged.pop()  # Keep the staged recovery copy if its rename fails.
+                    try:
+                        os.replace(backup_tmp, backup)
+                    except OSError:
+                        backup_warning = f" Warning: backup {backup} was not updated. Previous contents are in {backup_tmp}."
                 break
             finally:
                 for tmp in staged:
@@ -190,7 +196,7 @@ def add(args):
     said += f" under {place}."
     if len(result) > MAX_BACKLOG_BYTES:
         said += f" The file is over the {MAX_BACKLOG_BYTES >> 20} MiB the panel reads, so jobs past it do not show there: close finished ones."
-    return said, parsed
+    return said + backup_warning, parsed
 
 
 def _rank(value):

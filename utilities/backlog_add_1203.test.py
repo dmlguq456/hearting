@@ -14,6 +14,7 @@ that keeps changing is left alone; 12. a held lock is waited for a while, then n
 reader would not find, `갱신` moves and the file's mode stays; 14. a file over the readers' limit is written and said, and a root
 that cannot be written to is one line, not a traceback. After the second review: 15. a hand edit at either side of the backup
 rename stays; 16. an empty file replaces an older backup; 17. an intervening mode change or symlink is respected.
+After the third review: 18. a failed backup rename reports the successful addition and the preserved recovery file.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -89,9 +90,9 @@ class Case(unittest.TestCase):
     def parsed(self):
         return B.parse(self.file.read_text(encoding="utf-8").splitlines())
 
-    def inside(self, script, *argv):
+    def inside(self, script, *argv, cwd=None):
         """The command run in a process whose ``script`` changes one thing first (``sys.argv[1]`` is the utilities folder)."""
-        return subprocess.run([sys.executable, "-c", script, str(ROOT / "utilities"), *argv], cwd=self.project, env=env(),
+        return subprocess.run([sys.executable, "-c", script, str(ROOT / "utilities"), *argv], cwd=cwd or self.project, env=env(),
                               capture_output=True, text=True, timeout=120)
 
     def assertOneInsertion(self, old, new):
@@ -341,6 +342,20 @@ backlog.main(["add", "Added by the command"])
 """
 
 
+FAIL_RENAME = """import errno, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import backlog
+real = os.replace
+def replace(src, target):
+    if Path(target).name == sys.argv[2]:
+        raise OSError(errno.EIO, os.strerror(errno.EIO), str(target))
+    real(src, target)
+os.replace = replace
+backlog.main(["add", sys.argv[3]])
+"""
+
+
 class AfterReviewTest(Case):
     def test_11_a_hand_edit_saved_while_a_job_is_put_in_is_kept(self):
         add(self.project, "Kept job")
@@ -449,6 +464,54 @@ class AfterReviewTest(Case):
         self.assertTrue(self.file.is_symlink())
         self.assertEqual(self.file.read_bytes(), old)
         self.assertEqual(backup.read_bytes(), kept)
+
+    def test_18_a_backup_failure_reports_the_addition_and_recovery_path(self):
+        title = "Added with a backup failure"
+        old, kept = DOC.encode("utf-8"), b"Older backup\n"
+        for failure_at in ("directory", ".backlog.md.bak", "backlog.md"):
+            with self.subTest(failure_at=failure_at), tempfile.TemporaryDirectory(dir=self.home) as scratch:
+                project = Path(scratch)
+                root = project / ".agent_reports"
+                root.mkdir()
+                body, backup = root / "backlog.md", root / ".backlog.md.bak"
+                body.write_bytes(old)
+                if failure_at == "directory":
+                    backup.mkdir()
+                    done = add(project, title, ok=False)
+                    self.assertTrue(backup.is_dir())
+                    backup.rmdir()
+                else:
+                    backup.write_bytes(kept)
+                    done = self.inside(FAIL_RENAME, failure_at, title, cwd=project)
+                    self.assertEqual(backup.read_bytes(), kept)
+
+                staged = list(root.glob("..backlog.md.bak.*.tmp"))
+                if failure_at == "backlog.md":
+                    self.assertEqual((done.returncode, done.stdout, done.stderr.count("\n")), (1, "", 1), done.stderr)
+                    self.assertTrue(done.stderr.endswith("; nothing written\n"), done.stderr)
+                    self.assertEqual(body.read_bytes(), old)
+                    self.assertEqual(staged, [])
+                    continue
+
+                self.assertEqual((done.returncode, done.stderr, done.stdout.count("\n")), (0, "", 1), done.stdout)
+                self.assertTrue(done.stdout.startswith(f'Added "{title}" to {body}'), done.stdout)
+                self.assertIn(f"backup {backup} was not updated", done.stdout)
+                self.assertEqual(len(staged), 1)
+                self.assertIn(f"Previous contents are in {staged[0]}.", done.stdout)
+                self.assertEqual(staged[0].read_bytes(), old)
+                saved = body.read_bytes()
+                self.assertEqual(len(where(B.parse(saved.decode("utf-8").splitlines()), title)), 1)
+
+                retry = add(project, title)
+                self.assertIn("is already open", retry.stdout)
+                self.assertIn("nothing added", retry.stdout)
+                self.assertEqual(body.read_bytes(), saved)
+                if failure_at == "directory":
+                    self.assertFalse(backup.exists())
+                else:
+                    self.assertEqual(backup.read_bytes(), kept)
+                self.assertEqual(list(root.glob("..backlog.md.bak.*.tmp")), staged)
+                self.assertEqual(staged[0].read_bytes(), old)
 
 
 class StartDocumentTest(unittest.TestCase):
