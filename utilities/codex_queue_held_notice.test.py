@@ -288,6 +288,7 @@ class CodexQueueHeldNoticeTest(unittest.TestCase):
                     mock.patch.object(hook.subprocess, "run", side_effect=run_ack), \
                     mock.patch.object(sys, "argv", [str(path), "prompt"]), \
                     contextlib.redirect_stdout(output):
+                hook._STARTED = time.monotonic()
                 hook.main()
 
             body = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
