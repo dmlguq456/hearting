@@ -701,8 +701,8 @@ def _process_proof(harness, session_id, observation):
     tap, launch argument) under a complete census while it exists in native
     history/transcripts, a Codex rollout nobody holds open, or an OpenCode session no
     client shows and no running runtime can still be running. Only a complete observation
-    can say ``ended``; an unreadable table or a PID namespace that hides processes is
-    ``unknown``."""
+    can say ``ended``, except an unshown OpenCode session last written before this boot;
+    an unreadable table or a PID namespace that hides processes is ``unknown``."""
     try:
         if harness == "claude":
             census = observation.claude()
@@ -725,13 +725,15 @@ def _process_proof(harness, session_id, observation):
             return "unknown"
         if session_id in seen["visible"]:
             return "live"
-        if not seen["complete"]:
-            return "unknown"
         from . import opencode
         activity = opencode.session_activity(session_id)
         if activity is None:
             return "unknown"
         updated, idle = activity
+        if seen.get("boot_ms") is not None and updated < seen["boot_ms"]:
+            return "ended"  # the boot fence the marker's own process proof uses
+        if not seen["complete"]:
+            return "unknown"
         started = seen["earliest_start_ms"]
         if started is None or updated < started or (idle is not None and idle >= updated):
             return "ended"

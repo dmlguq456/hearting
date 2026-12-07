@@ -1287,6 +1287,8 @@ function stewardRows(t,inner){
   // Under the buttons, why a row sent failed (its number in its harness hue, then the reason), and how a row went that the list no
   // longer has (a target let go whose window is closed).
   for(const d of done)if(!d.ok||!t.list.some(x=>stewardKey(x)===stewardKey(d)))rows.push([mark(d),{text:' '},number(d),dim(d.reason?' · '+stewardWhy(d.reason):' '+d.harness)]);
+  // Piece E: a row whose notice of the change its session has not taken yet (a person typing there), as of this list's reading.
+  for(const x of t.list)if(x.notice)rows.push([dim('✉ '),number(x),dim(' · '+label('steward_notice_waiting','notice waiting'))]);
   const note=t.busy==='read'?'⠏':t.busy?'⠏ '+(t.busy==='off'?label('steward_turning_off','turning off'):label('steward_saving','saving')):
     t.error?'✕ '+stewardWhy(t.error):t.steward?'':label('steward_turn_on','SAVE turns supervision on');
   if(note)rows.push([dim(note)]);
