@@ -468,6 +468,21 @@ class PeerStewardWiringTest(GrantFixture):
                          ["steward=unchanged harness=claude session_id=s1 reason=check-registration-failed"])
         self.assertFalse(self.marker_exists("s1"))
 
+    def test_steward_on_whose_marker_write_raises_names_that_error(self):
+        """No session row: the grant notes `repository-unknown`, then the write itself fails."""
+        marker, replace = peer_message.steward_marker_path("claude", "s1"), os.replace
+
+        def full(source, target, *args, **kwargs):
+            if Path(target) == marker:
+                raise OSError(28, "full")
+            return replace(source, target, *args, **kwargs)
+        with self.identity("s1"), mock.patch.object(peer_message.os, "replace", side_effect=full), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="on")), 1)
+        self.assertEqual(out.getvalue().splitlines(),
+                         ["steward=unchanged harness=claude session_id=s1 reason=error:OSError"])
+        self.assertFalse(self.marker_exists("s1"))
+
     def test_steward_check_command_delegates_to_the_schedule_module(self):
         with self.identity("s1"):
             self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="check")), 0)

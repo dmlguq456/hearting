@@ -1202,8 +1202,8 @@ class StewardCheckRetireTest(CheckBase):
 class StewardCheckChosenAgainTest(CheckBase):
     """Scene 11: a check notice made before the steward chose its targets again is not sent.
 
-    The role is read from a real marker through the real relation ledger; the notice goes
-    through the real carrier."""
+    The role and its targets are read from a real marker through the real relation ledger and
+    collector; the notice goes through the real carrier."""
 
     def setUp(self):
         super().setUp()
@@ -1282,12 +1282,64 @@ class StewardCheckChosenAgainTest(CheckBase):
     def test_a_notice_made_without_a_target_reading_stays_as_before(self):
         self.choose("x")
         self.register()
-        with mock.patch.object(SC, "_relations", side_effect=OSError("ledger unreadable")):
+        with mock.patch.object(SC, "_collector", return_value=None):
             self.step(T0 + INTERVAL)
         self.assertIsNone(self.obs()["targets"])
         self.choose("x", "y")
         self.assertTrue(session_notice.notice_is_current(self.record()))
         self.assertEqual(self.delivered(), 1)
+
+    def test_a_quiet_role_whose_notice_was_dropped_still_gets_one(self):
+        """Review of #2202: every target finished and the tidy notice waiting, a target taken
+        and let go again. The dropped notice takes back its quiet mark, so the next due check
+        sends one notice; then the unchanged quiet role stays quiet. Runner or carrier first."""
+        self.seen = {"targets": [target(state="done")], "pending_messages": 0}
+        for first in ("runner", "carrier"):
+            with self.subTest(first=first):
+                self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
+                SC._THROTTLE.clear()
+                self.notify.reset_mock()
+                self.choose("x")
+                self.register()
+                self.step(T0 + INTERVAL)
+                self.assertEqual(self.notice()["required_action"], "tidy-and-release")
+                self.choose("x", "y")  # taken ...
+                if first == "runner":
+                    self.assertEqual(self.step(T0 + INTERVAL + 100)["observation"]["reason"], "targets-changed")
+                    self.choose("x")  # ... and let go
+                    self.assertEqual(self.delivered(), 0)
+                else:
+                    self.assertEqual(self.delivered(), 0)
+                    self.choose("x")  # ... and let go before the runner looks
+                    self.assertEqual(self.step(T0 + INTERVAL + 100)["observation"]["reason"], "notice-rejected")
+                anchor = self.obs()["anchor"]
+                self.step(anchor + INTERVAL)
+                self.assertEqual((self.notify.call_count, self.delivered()), (2, 1))
+                self.step(anchor + INTERVAL + 100)
+                self.assertEqual(self.step(anchor + 2 * INTERVAL + 100)["observation"]["reason"], "quiet-no-change")
+                self.assertEqual((self.notify.call_count, self.delivered()), (2, 0))
+
+    def test_a_dropped_notice_takes_back_the_lab_runs_it_announced(self):
+        self.seen = {"targets": [target(state="done")], "pending_messages": 0}
+        lab = {"r-old": 1}
+        with mock.patch.object(SC, "_lab_summary", side_effect=lambda seen, notified: ("LAB: 1", "", dict(lab))):
+            self.choose("x")
+            self.register()
+            self.step(T0 + INTERVAL)
+            self.assertEqual(self.delivered(), 1)
+            self.step(T0 + INTERVAL + 100)
+            lab["r-new"] = 1  # a new run, announced by the next notice alone
+            anchor = self.obs()["anchor"]
+            self.step(anchor + INTERVAL)
+            self.assertEqual([rid for rid, _count in self.obs()["lab_notified"]], ["r-old", "r-new"])
+            self.choose("x", "y")
+            self.step(anchor + INTERVAL + 100)
+            self.assertEqual([rid for rid, _count in self.obs()["lab_notified"]], ["r-old"])
+            self.choose("x")
+            self.assertEqual(self.delivered(), 0)
+            anchor = self.obs()["anchor"]
+            self.step(anchor + INTERVAL)  # the same quiet state, the run still unannounced
+            self.assertEqual((self.notify.call_count, self.delivered()), (3, 1))
 
 
 class StewardCheckRecordTakeOverTest(CheckBase):
@@ -1334,6 +1386,34 @@ class StewardCheckRecordTakeOverTest(CheckBase):
         self.assertEqual(self.store.get(duty), before)  # not removed, not half written
         self.assertEqual(self.store.list(kinds=[SC.DUTY_KIND])[0]["id"], duty)  # the runner still has it
         self.assertEqual(self.register(now=T0 + 60)["intent"]["carrier"], SC.duty_intent(HARNESS)["carrier"])
+
+    def test_an_oversized_newer_or_unreadable_record_stays_and_registration_fails(self):
+        """Not removed: an upgrade's newer record is not the older code's to delete."""
+        self.register()
+        record, path = self.duty(), self.store._record_path(SC.duty_id(HARNESS, SID))
+        bodies = {"oversized": {**record, "observation": {"pad": "x" * (130 * 1024)}},
+                  "newer-schema": {**record, "schema_version": record["schema_version"] + 1},
+                  "read-error": record}
+        real_read, real_bytes = peer_obligations._read_record, Path.read_bytes
+
+        def read_record(target):  # this one record's read fails with EIO
+            if Path(target) == path:
+                raise peer_obligations.ObligationError("peer-obligation-record-invalid")
+            return real_read(target)
+
+        def read_bytes(target):
+            if target == path:
+                raise OSError(5, "Input/output error")
+            return real_bytes(target)
+        for case, body in bodies.items():
+            with self.subTest(case=case):
+                path.write_text(json.dumps(body), encoding="utf-8")
+                with mock.patch.object(peer_obligations, "_read_record",
+                                       side_effect=read_record if case == "read-error" else real_read), \
+                        mock.patch.object(Path, "read_bytes", autospec=True,
+                                          side_effect=read_bytes if case == "read-error" else real_bytes):
+                    self.assertIsNone(self.register(now=T0 + 50))
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), body)
 
     def test_an_unreadable_record_gives_way_to_a_new_one(self):
         duty = SC.duty_id(HARNESS, SID)

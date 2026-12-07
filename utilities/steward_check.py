@@ -165,21 +165,23 @@ def _relations() -> list[dict]:
     return dispatch_seat_handover.resolved_steward_relations(include_released=False)
 
 
-def _chosen_targets(relations: list[dict], harness: str, session_id: str) -> str:
-    """Which targets this holder's role names, as a short digest. A `watch`, `start`,
-    `unwatch` or an emptied list changes it; a target's state, a rewatch or `steward on` does not."""
-    names = sorted({f"{t.get('harness')}:{t.get('session_id') or t.get('name')}"
-                    for relation in relations if relation.get("released") is not True
-                    and ((relation.get("holder") or {}).get("harness"),
-                         (relation.get("holder") or {}).get("sid")) == (harness, session_id)
-                    for t in relation.get("targets") or () if isinstance(t, dict)
-                    and (t.get("harness"), t.get("name")) != ("unknown", "-")})
+def _seen_targets(harness: str, session_id: str):
+    """The targets the check looks at (same-repository `role_targets` and unjoined ones, as in
+    `_observe_role`) as a short digest, None when unknown. A wait on another repository's session,
+    a target's state, an id joining an already joined name or `steward on` leave it as it is."""
+    try:
+        collector = _collector()
+        rows = collector._registry_sessions()
+        targets = [*collector.role_targets(harness, session_id, sessions=rows, include_native=True),
+                   *collector.unresolved_role_targets(harness, session_id, sessions=rows)]
+    except Exception:  # noqa: BLE001 - unknown is no change
+        return None
+    names = sorted({f"{t.get('harness')}:{t.get('session_id') or t.get('name')}" for t in targets})
     return hashlib.sha256(repr(names).encode("utf-8")).hexdigest()[:16]
 
 
 def _role_held(harness: str, session_id: str) -> dict:
-    """``{"held", "reason", "successor", "targets"}`` from the confirmed role relations (no
-    herdr call); ``targets`` is `_chosen_targets` of a held role, else None (unknown)."""
+    """``{"held", "reason", "successor"}`` from the confirmed role relations (no herdr call)."""
     try:
         relations = _relations()
     except Exception:  # noqa: BLE001 - unknown authority never retires a duty
@@ -188,8 +190,7 @@ def _role_held(harness: str, session_id: str) -> dict:
         holder = relation.get("holder") or {}
         if relation.get("released") is not True and (
                 holder.get("harness"), holder.get("sid")) == (harness, session_id):
-            return {"held": True, "reason": None, "successor": None,
-                    "targets": _chosen_targets(relations, harness, session_id)}
+            return {"held": True, "reason": None, "successor": None}
     for relation in relations:
         origin = relation.get("origin") or {}
         holder = relation.get("holder") or {}
@@ -1044,17 +1045,23 @@ def notice_is_current(record: dict) -> bool:
         if (observation.get("epoch") != epoch
                 or observation.get("notice_delivery_id") != record.get("delivery_id")):
             return False
-        role = _role_held(harness, session_id)
-        return bool(role["held"]) and not _targets_changed(observation, role)
+        return bool(_role_held(harness, session_id)["held"]) and not _targets_changed(observation, harness, session_id)
     except Exception:  # noqa: BLE001 - unknown evidence stays recoverable
         return True
 
 
-def _targets_changed(observation: dict, role: dict) -> bool:
-    """The steward chose its targets again since the notice was made (taken, let go, or
-    an emptied list). Unknown on either side is no change."""
-    made, current = observation.get("targets"), role.get("targets")
-    return made is not None and current is not None and made != current
+def _targets_changed(observation: dict, harness: str, session_id: str) -> bool:
+    """The steward chose its targets again since the notice was made; unknown is no change."""
+    made = observation.get("targets")
+    return made is not None and _seen_targets(harness, session_id) not in (None, made)
+
+
+def _unsent(observation: dict) -> dict:
+    """A notice that was not delivered takes back what it marked sent: the quiet state before
+    it and the LAB runs it announced (the tail it added), so the next due check sends one."""
+    quiet, count = observation.get("unsent") or (observation.get("quiet_signature"), 0)
+    lab = observation.get("lab_notified") or []
+    return {**observation, "quiet_signature": quiet, "lab_notified": lab[:max(0, len(lab) - count)]}
 
 
 # ---------------------------------------------------------------- duty lifecycle
@@ -1084,19 +1091,23 @@ def duty_intent(harness: str):
 
 
 def _take_over_record(st, duty: str, identity: dict, intent: dict) -> dict:
-    """This holder's own record, unreadable or left with another intent (say, before its
-    carrier was renamed), gives way under the duty lock. A readable one is rewritten in
-    place with its schedule, so it is gone only once the new one is written; an unreadable
-    file holds no check to keep. No stored record refuses the role for good."""
+    """This holder's own record with another intent (say, a renamed carrier) is rewritten in
+    place with its schedule under the duty lock, so it is gone only once the new one is written;
+    one that is not JSON at all gives way. An oversized, newer-schema or unreadable one stays."""
     immutable = {"kind": DUTY_KIND, "identity": identity, **intent}
     fd = st._lock(duty)
     try:
         path = st._record_path(duty)
         try:
             current = st.get(duty)
-        except ValueError:  # ObligationError: unreadable
-            path.unlink(missing_ok=True)
-            current = None
+        except ValueError as unreadable:  # ObligationError
+            try:
+                json.loads(path.read_bytes())  # a read error raises here and removes nothing
+            except ValueError:  # no version's record: it holds no check to keep
+                path.unlink(missing_ok=True)
+                current = None
+            else:
+                raise unreadable
         if current is not None and current.get("intent") != immutable:
             st._write_record(path, {**current, "intent": immutable,
                                     "revision": int(current.get("revision") or 0) + 1})
@@ -1235,13 +1246,15 @@ def _advance_notified(duty, store, observation, harness, session_id, now) -> Non
             _retire_for_role(duty, store, role, now)
         elif _session_liveness(harness, session_id) == "ended":
             _retire(duty, store, "session-ended", now=now)
-        elif _targets_changed(observation, role):
+        elif _targets_changed(observation, harness, session_id):
             # A notice made before the steward chose again is not sent; as after a carrier
             # drops it, the next check counts from now.
-            store.update(duty["id"], observation={**observation, "phase": "scheduled", "anchor": now,
+            store.update(duty["id"], observation={**_unsent(observation), "phase": "scheduled", "anchor": now,
                                                   "notice_delivery_id": None, "reason": "targets-changed"})
             _retire_notice(session_id, delivery_id, duty["id"])
     else:  # rejected, expired or gone: schedule from now
+        if state == "rejected" and record.get("expiry_reason") == "notice-obligation-resolved":
+            observation = _unsent(observation)  # the carrier found it made before a new choice
         store.update(duty["id"], observation={**observation, "phase": "scheduled",
                                               "anchor": now, "reason": f"notice-{state or 'missing'}"})
 
@@ -1270,13 +1283,14 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
             **observation, "anchor": now, "skipped": int(observation.get("skipped") or 0) + 1,
             "reason": "no-steward-flag", "cause": _role_flag_cause(harness, session_id)})
         return
+    chosen = _seen_targets(harness, session_id)  # read before what the notice says
     seen = _observe_role(harness, session_id)
     waiting_since = _track_waiting(observation.get("waiting_since"), seen["targets"], now)
     observation = {**observation, "waiting_since": waiting_since}
     action = _classify(seen)
     retained = dict(observation.get("lab_notified") or [])
     line, names, current = _lab_summary(seen, retained)
-    new_lab = any(count > retained.get(rid, 0) for rid, count in current.items())
+    raised = {rid for rid, count in current.items() if count > retained.get(rid, 0)}
     quiet = _quiet(seen)
     signature = _quiet_signature(seen) if quiet and _none_live(seen) else _signature(action, seen)
     if action == "release-if-idle":
@@ -1290,21 +1304,24 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
     cycle = int(observation.get("cycle") or 0)
     key = _notice_key(harness, session_id, observation["epoch"], cycle)
     text = _notice_text(text, seen, action, key, waiting_since, now, line, names)
-    if quiet and signature == observation.get("quiet_signature") and not new_lab:
+    if quiet and signature == observation.get("quiet_signature") and not raised:
         store.update(duty["id"], observation={
             **observation, "anchor": now, "skipped": int(observation.get("skipped") or 0) + 1,
             "reason": "quiet-no-change"})
         return
     # List order survives the store's sorted JSON keys. Evict the oldest announcements first.
-    # The nameplates seen now go last, so the cut below never drops one that is still visible.
-    retained.update({rid: max(count, retained.pop(rid, 0)) for rid, count in current.items()})
+    # The nameplates seen now go last (the cut never drops a visible one), those this notice
+    # announces last of all: the tail `_unsent` takes back.
+    for rid, count in sorted(current.items(), key=lambda item: item[0] in raised):
+        retained[rid] = max(count, retained.pop(rid, 0))
     lab_notified = list(retained.items())[-_MAX_LAB_MEMORY:]
     delivery_id = _delivery_id(key)
     # Record the intent first so a carrier claiming right away already finds the
     # duty vouching for this exact notice.
     sent = {**observation, "phase": "notified", "cycle": cycle + 1, "notified_at": now,
-            "notice_delivery_id": delivery_id, "reason": action, "targets": role.get("targets"),
-            "quiet_signature": signature if quiet else None, "lab_notified": lab_notified}
+            "notice_delivery_id": delivery_id, "reason": action, "targets": chosen,
+            "quiet_signature": signature if quiet else None, "lab_notified": lab_notified,
+            "unsent": [observation.get("quiet_signature"), len(raised)]}
     store.update(duty["id"], observation=sent)
     _THROTTLE[(duty["id"], "notified")] = now
     try:

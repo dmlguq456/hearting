@@ -5961,7 +5961,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                             return
                     supervision = fleet.repo_supervision(repository_key=repository, sessions=rows, agents=())
                 except Exception as exc:
-                    result.update(status="unavailable", reason=f"census-failed:{type(exc).__name__}")
+                    result.update(status="unavailable", reason=("error:" if result["status"] == "granted" else "census-failed:") + type(exc).__name__)
                     return
                 result["limit"] = supervision["limit"]
                 result["holders"] = supervision["holders"]
@@ -6000,7 +6000,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                 decide_and_write()
     except Exception as exc:
         result.update(status="unavailable", written=False,
-                      reason=result["reason"] or f"error:{type(exc).__name__}")
+                      reason=f"error:{type(exc).__name__}")  # not an earlier grant's note
         return result
     if result["status"] in ("granted", "extended") and result["written"]:
         observe_steward_resume(harness, session_id)
