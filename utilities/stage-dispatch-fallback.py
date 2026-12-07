@@ -2418,8 +2418,6 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     args.parent = args.parent or self_slug
     if not args.parent:
         return fail("parent-identity-missing", 73, child_spawned="0")
-    args.slug = args.slug or f"{args.parent}-{args.node}"
-
     try:
         args.route = args.route.resolve()
         raw_route = json.loads(args.route.read_text(encoding="utf-8"))
@@ -2430,6 +2428,16 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 contract_version=str(raw_contract or 1),child_spawned="0",
             )
         route, node = load_node(args.route, args.node, args.action, args.jobs)
+        if args.action == "start" and not args.review_dialogue:
+            from dispatch_contract import _route_module
+            continued = _route_module().scope_stage_continuation(
+                raw_route, args.route, args.node, args.jobs, os.environ)
+            if continued:
+                args.route, args.node = continued
+                route, node = load_node(args.route, args.node, args.action, args.jobs)
+                print(f"scope_continuation_route={args.route}\nscope_continuation_node={args.node}",
+                      file=sys.stderr)
+        args.slug = args.slug or f"{args.parent}-{args.node}"
         args.reviewed_evidence = drop_inapplicable(node, args.reviewed_evidence)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         detail = str(exc)

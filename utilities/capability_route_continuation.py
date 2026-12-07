@@ -711,6 +711,66 @@ def partial_group_continuation(
 def _continuation_id(payload):
     return "cont-"+hashlib.sha256(canonical(payload)).hexdigest()[:32]
 
+
+def approved_scope_change(route, owner_attempt=None):
+    """The latest explicitly approved execute unit for this code route."""
+    import dispatch_replacement as replacement
+    from dispatch_owner_input import execute_selection
+    from dispatch_registry_cache import registry_view
+    from route_authority import current_route_owner
+
+    execute = next((n for n in route.get("nodes", []) if n["id"] == "execute"
+                    and n.get("completion_gate") == "code-execute" and n.get("unit_choices")), None)
+    if route.get("capability") != "autopilot-code" or execute is None:
+        return None
+    try:
+        jobs = _continuation_source_jobs(route)
+    except ValueError:
+        return None
+    if not jobs.is_file():
+        return None
+    if owner_attempt is None:
+        rows = {}
+        for record in registry_view(jobs).route_alias_candidates(route["route_id"]):
+            metadata = record.completion_metadata()
+            if metadata.get("worker_type") == "owner" and metadata.get("attempt_id"):
+                rows[metadata["attempt_id"]] = (record.fields[1], metadata)
+        owner = current_route_owner(route, jobs, rows)
+        owner_attempt = (owner or {}).get("attempt_id") or route.get("owner_attempt_id")
+    items = replacement.owner_scope_corrections(
+        jobs, owner_attempt, route=route, worktree=route.get("cwd"), include_retained=True)
+    for item in reversed(items):
+        if item.get("parent_approved_execute") is not True:
+            continue
+        unit = execute_selection(item["text"])
+        if unit in execute["unit_choices"] and unit != execute.get("unit"):
+            return {**{key: item[key] for key in ("attempt_id", "id", "digest")}, "unit": unit}
+        return None
+    return None
+
+
+def scope_change_input(route, source_route):
+    """Verify a continuation's role change against the original approved input."""
+    change = route.get("approved_scope_change")
+    if change is None:
+        return None
+    from dispatch_replacement import owner_scope_corrections
+    from dispatch_owner_input import execute_selection
+
+    if (not isinstance(change, dict) or set(change) != {"attempt_id", "id", "digest", "unit"}
+            or not all(isinstance(value, str) and value for value in change.values())):
+        raise ValueError("continuation-scope-change-invalid")
+    jobs = _continuation_source_jobs(source_route)
+    items = owner_scope_corrections(jobs, change["attempt_id"], route=source_route,
+                                    worktree=source_route["cwd"], include_retained=True)
+    for item in items:
+        if (item["id"] == change["id"] and item["digest"] == change["digest"]
+                and item["attempt_id"] == change["attempt_id"]
+                and item.get("parent_approved_execute") is True
+                and execute_selection(item["text"]) == change["unit"]):
+            return item
+    raise ValueError("continuation-scope-change-unproven")
+
 def _continuation_release_authority(raise_entry, release_entry, binding):
     """Return authority while conservatively interpreting legacy interviews."""
     raise_evidence=raise_entry.get("evidence") if isinstance(raise_entry,dict) else {}
@@ -877,6 +937,22 @@ def _verify_continuation_route(route):
             raise ValueError("continuation-new-node-contract-invalid")
         if descriptor.get("realized_contract_hash") != _continuation_contract_hash(node):
             raise ValueError("continuation-realized-node-contract-invalid")
+    if route.get("approved_scope_change") is not None:
+        from capability_route_markers import _continuation_node_projection
+        _child, parent, *_ancestors = verified_route_lineage(route, observe=True)
+        scope_change_input(route, parent)
+        source = next((node for node in parent["nodes"] if node["id"] == "execute"), None)
+        realized = next((node for node in route["nodes"] if node["id"] == "execute"), None)
+        if not source or not realized:
+            raise ValueError("continuation-scope-execute-missing")
+        expected = _continuation_node_projection(source, reused, route["approved_scope_change"])
+        if route.get("dispatch_evidence_override") is True and expected.get("dispatch_depth") == 2:
+            from capability_route_dispatch import _fallback_chain
+            expected["fallback_hops"] = _fallback_chain(
+                route.get("dispatch_evidence"), route.get("dispatch_contract_version"),
+                expected_worktree=route.get("cwd"), require_scope=True)
+        if expected != realized:
+            raise ValueError("continuation-scope-execute-contract-invalid")
     expected_continuation_id=_continuation_id({
         "source_route_id":route.get("source_route_id"),
         "source_route_hash":route.get("source_route_hash"),
@@ -889,6 +965,8 @@ def _verify_continuation_route(route):
            if route.get("dispatch_evidence_override") is True else {}),
         **({"ancestor_revision_digest":route.get("ancestor_revision_digest")}
            if route.get("ancestor_plan_refresh") is not None else {}),
+        **({"approved_scope_change": route["approved_scope_change"]}
+           if route.get("approved_scope_change") is not None else {}),
     })
     if route.get("ancestor_plan_refresh") is not None:
         if route.get("ancestor_revision_digest")!=_sha256_record(route["ancestor_plan_refresh"]):
@@ -950,6 +1028,7 @@ def publish_continuation_route(route,source_route,output_path):
     if route.get("requested_boundary_blocker") or route.get("first_runnable_blocker"):
         raise ValueError("continuation-boundary-blocked")
     def checked_write():
+        scope_change_input(route, source_route)
         if route.get("ancestor_plan_refresh") is not None:
             verified_ancestor_plan_refresh(route)
         node_ids=[row["node_id"] for row in route.get("reused_nodes",[])]

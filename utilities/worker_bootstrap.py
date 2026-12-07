@@ -952,6 +952,48 @@ def sealed_intent_prompt(args) -> str:
     return work_intent.request_block(route, getattr(args, "route_node", None))
 
 
+def owner_correction_prompt(args, *, caller=None) -> str:
+    """Apply the bound owner's corrections to a new stage or called unit."""
+    from dispatch_owner_input import OwnerInput
+    from dispatch_replacement import owner_scope_corrections
+
+    jobs = getattr(args, "jobs_path", None) or getattr(args, "jobs", None)
+    if caller:
+        if not getattr(args, "worktree", None):
+            return ""
+        return OwnerInput.scope_text(owner_scope_corrections(
+            jobs, caller, worktree=args.worktree, require_live_caller=True))
+    route_file = getattr(args, "route_file", None)
+    if not route_file or getattr(args, "worker_type", None) in {"owner", "frame"}:
+        return ""
+    try:
+        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if (route.get("route_id") != getattr(args, "route_id", None)
+            or (getattr(args, "route_hash", None) and route.get("route_hash") != args.route_hash)):
+        return ""
+    parent = getattr(args, "parent_attempt_id", None)
+    items = {}
+    if route.get("continuation_contract_version") == 1:
+        from route_lineage import RouteLineageError, verified_route_lineage
+        from capability_route_continuation import scope_change_input
+        try:
+            lineage = verified_route_lineage(route, observe=True)
+        except RouteLineageError:
+            if route.get("approved_scope_change"):
+                raise
+            lineage = [route]
+        for child, source in reversed(list(zip(lineage, lineage[1:]))):
+            selected = scope_change_input(child, source)
+            if selected:
+                items[selected["id"], selected["digest"]] = selected
+    if parent:
+        for item in owner_scope_corrections(jobs, parent, route=route, worktree=route.get("cwd")):
+            items[item["id"], item["digest"]] = item
+    return OwnerInput.scope_text(items.values())
+
+
 def released_task_prompt(args) -> str:
     """Carry the same released task across owner/stage and runtime boundaries.
 
@@ -966,17 +1008,18 @@ def released_task_prompt(args) -> str:
     route_id = getattr(args, "route_id", None) or getattr(binding, "route_id", None)
     if not route_id:
         return ""
+    corrections = owner_correction_prompt(args)
     import frame_interview as interview
     import workflow_state as workflow
 
     jobs = getattr(args, "jobs", None)
     if jobs is not None and not Path(jobs).expanduser().exists():
-        return sealed_intent_prompt(args)  # A fresh registry preview has no recorded release.
+        return sealed_intent_prompt(args) + corrections  # No recorded release in a fresh preview.
     ledger = workflow.WorkflowLedger(route_id, jobs=jobs)
     resolution = workflow.human_gate_resolution(ledger.journal(), "frame-review")
     if resolution["status"] != "proceed" or not resolution.get("interview"):
         # No release on this route (a leg, quick or staged route): the intent sealed at start.
-        return sealed_intent_prompt(args)
+        return sealed_intent_prompt(args) + corrections
     artifact = str(resolution.get("artifact") or "")
     try:
         source = Path(artifact)
@@ -1006,7 +1049,7 @@ def released_task_prompt(args) -> str:
         "expand nor shrink it. Quick examples and concise reporting are procedure "
         "defaults, not scope changes. Cite "
         "applicable decision ids in the output.\n\n"
-        f"{intent}\n"
+        f"{intent}\n{corrections}"
     )
 
 

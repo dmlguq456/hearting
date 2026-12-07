@@ -536,6 +536,59 @@ class ReleasedTaskPromptTest(unittest.TestCase):
         return SimpleNamespace(**{"worker_type": "stage", "route_id": self.route_id,
                                   "jobs": self.jobs, **overrides})
 
+    def test_only_bound_delivered_corrections_reach_new_stage_and_unit_prompts(self):
+        import dispatch_owner_input as owner_input
+        import dispatch_contract
+
+        parent = unique_attempt_id("att-scope-parent")
+        other = unique_attempt_id("att-unrelated-owner")
+        route_file = self.root / "route.json"
+        route = {"route_id": self.route_id, "route_hash": "scope-hash", "cwd": str(self.root),
+                 "work_request": {"text": "DO NOT INSTALL"}}
+        route_file.write_text(json.dumps(route))
+        self.write_journal()
+        self.jobs.write_text(
+            f"2026-12-07T00:00:00Z\topen\t{self.root}\t{self.root}\towner\t"
+            f"attempt_id={parent},worker_type=owner,dispatch_depth=1,launch_started=1,"
+            f"owner_route_id={self.route_id},owner_route_hash=scope-hash\n"
+            f"2026-12-07T00:00:01Z\topen\t{self.root}\t{self.root}\tother\t"
+            f"attempt_id={other},worker_type=owner,dispatch_depth=1,launch_started=1,"
+            "owner_route_id=rt-unrelated,owner_route_hash=other-hash\n")
+        args = self.args(route_file=route_file, route_node="test", parent_attempt_id=parent,
+                         worktree=self.root)
+        ordinary = WB.sealed_intent_prompt(args)
+        self.assertEqual(WB.released_task_prompt(args).encode(), ordinary.encode())
+
+        item = {"id": "fixture-approval", "text": "Install and restore only fixture-device using fixture-input.txt."}
+        item["digest"] = owner_input._digest(item["text"])
+        receipt = owner_input._path(self.jobs, parent)
+        receipt.parent.mkdir(parents=True)
+
+        def store(state):
+            receipt.write_text(json.dumps({"schema_version": 1, "attempt_id": parent,
+                                           "requests": [{**item, "state": state}]}))
+
+        for state in ("queued", "sending", "delivery-unknown", "undelivered", "retained"):
+            with self.subTest(state=state):
+                store(state)
+                self.assertEqual(WB.released_task_prompt(args).encode(), ordinary.encode())
+        for state in ("accepted", "turn-completed"):
+            with self.subTest(state=state):
+                store(state)
+                stage = WB.released_task_prompt(args)
+                with mock.patch.object(dispatch_contract, "_parent_liveness_evidence",
+                                       return_value=(True, "fixture-parent", None)):
+                    called_unit = WB.owner_correction_prompt(args, caller=parent)
+                self.assertEqual(stage, ordinary + called_unit)
+                for token in (item["id"], "fixture-device", "fixture-input.txt",
+                              "Only for the targets and actions explicitly approved",
+                              "All other restrictions"):
+                    self.assertIn(token, called_unit)
+        self.assertEqual(WB.released_task_prompt(self.args(
+            route_file=route_file, route_node="test", parent_attempt_id=other)).encode(), ordinary.encode())
+        args.worktree = self.root / "different-worktree"
+        self.assertEqual(WB.owner_correction_prompt(args, caller=parent), "")
+
     def test_legacy_context_uses_only_recorded_actor_and_does_not_rewrite_history(self):
         legacy = dict(self.answers)
         del legacy["actor_kind"]

@@ -2944,6 +2944,94 @@ class TestContinuation(unittest.TestCase):
   }
   args.update(overrides)
   return R.build_continuation_route(source,**args)
+ def test_approved_role_change_restarts_execute_and_preserves_source_evidence(self):
+  import uuid
+  from types import SimpleNamespace
+  import dispatch_owner_input as owner_input
+  from dispatch_mode_contract import validate_route_mode_axes
+  from dispatch_stage_advance import runnable_successors
+  with tempfile.TemporaryDirectory() as tmp:
+   base=Path(tmp); repo=self._git_repo(base)
+   artifact=base/"artifacts"
+   source=R.compose_route(
+    capability="autopilot-code",capability_mode="dev",shape="team",
+    graph="plan,execute,impl-review,test",slug="scope-demo",cwd=repo,
+    artifact_root=artifact,intensity="standard",parent_harness="codex",
+    children=["codex"],dispatch_evidence=self._dispatch(repo),tracking="untracked",
+    unassigned=True)
+   source_file=R.canonical_route_path(artifact,source["route_id"])
+   R.write_once(source_file,source)
+   self._complete_prefix(source,"impl-review",base/"evidence",
+                         attempt_namespace=uuid.uuid4().hex)
+   marker=R.completion_dir(source["route_id"],jobs=self._jobs)/"execute.json"
+   original_marker=marker.read_bytes()
+   original_route=source_file.read_bytes()
+   done=frozenset({"plan","execute"})
+   self.assertEqual(runnable_successors(source,done,frozenset())[0]["id"],"impl-review")
+   boundary=dict(resume_from_node="impl-review",requested_boundary="impl-review")
+   plain=self._build(source,**boundary)
+   self.assertEqual(plain["first_runnable_node"],"impl-review")
+   self.assertEqual(self._build(source,resume_from_node="execute",
+                                requested_boundary="execute")["nodes"][0]["unit"],"dev/backend")
+   attempt=f"att-scope-owner-{uuid.uuid4().hex}"
+   with self._jobs.open("a",encoding="utf-8") as registry:
+    registry.write(f"2026-12-07T00:00:00Z\topen\t{repo}\t{repo}\tscope-owner\t"
+     f"attempt_schema_version=2,attempt_id={attempt},dispatch_depth=1,worker_type=owner,"
+     f"harness=codex,launch_started=1,parent_sid=scope-parent,note=dead-worker-blocked,"
+     f"owner_route_id={source['route_id']},owner_route_hash={source['route_hash']},"
+     f"owner_route_file={source_file},capability=autopilot-code,capability_mode=dev,intensity=standard,"
+     f"registered_worker=1,execution_surface=registered-headless,unit=_kernel/owner,artifact_root={artifact}\n")
+   owner_input.initialize_owner_input(self._jobs,attempt,"claude-next-turn")
+   self._jobs.write_text(self._jobs.read_text().replace("\topen\t","\tdone\t",1))
+   text="Approved frontend implementation for the existing feature.\nexecute:dev/frontend"
+   with mock.patch.object(owner_input.route_authority,"caller_identity",return_value=("codex","outside")):
+    self.assertTrue(owner_input.submit(self._jobs,attempt,text,"relayed")["retained"])
+   self.assertEqual(self._build(source,**boundary),plain)
+   with mock.patch.object(owner_input.route_authority,"caller_identity",return_value=("codex","scope-parent")):
+    self.assertTrue(owner_input.submit(self._jobs,attempt,text,"approved")["retained"])
+   resumed=self._build(source,**boundary)
+   self.assertEqual(self._build(source,**boundary),resumed)
+   self.assertEqual(resumed["approved_scope_change"]["id"],"approved")
+   self.assertEqual(resumed["first_runnable_node"],"execute")
+   execute,review,*_=resumed["nodes"]
+   self.assertEqual(execute["unit"],"dev/frontend")
+   self.assertEqual(review["depends_on"],["execute"])
+   self.assertEqual(execute["write_scope"],source["nodes"][1]["write_scope"])
+   self.assertEqual([row["node_id"] for row in resumed["reused_nodes"]],["plan"])
+   validate_route_mode_axes(SimpleNamespace(capability_mode="dev",route_node="execute",
+                                            unit="dev/frontend"),resumed)
+   output=R.canonical_route_path(artifact,resumed["route_id"])
+   R.publish_continuation_route(resumed,source,output)
+   R.verify_route(resumed)
+   self.assertEqual(runnable_successors(resumed,frozenset(),frozenset())[0]["id"],"execute")
+   self.assertEqual(runnable_successors(resumed,frozenset({"execute"}),frozenset())[0]["id"],"impl-review")
+
+   # The same scope input delivered in a live owner turn reaches the ordinary
+   # stage start. Asking for the old review enters the corrected execute.
+   lines=self._jobs.read_text().splitlines(keepends=True)
+   self._jobs.write_text("".join(line.replace("\tdone\t","\topen\t",1)
+                                if f"attempt_id={attempt}," in line else line for line in lines))
+   receipt=owner_input._path(self._jobs,attempt)
+   state=json.loads(receipt.read_text())
+   state["requests"][-1]["state"]="accepted"
+   receipt.write_text(json.dumps(state))
+   environment={
+    "AGENT_DISPATCH_ATTEMPT_ID":attempt,"AGENT_DISPATCH_JOBS":str(self._jobs),
+    "AGENT_DISPATCH_WORKER_TYPE":"owner","AGENT_DISPATCH_DEPTH":"1",
+    "AGENT_DISPATCH_ATTEMPT_SCHEMA_VERSION":"2","AGENT_DISPATCH_REGISTERED_WORKER":"1",
+    "AGENT_DISPATCH_EXECUTION_SURFACE":"registered-headless",
+   }
+   with mock.patch.dict(os.environ,environment):
+    start=R.scope_stage_continuation(source,source_file,"impl-review",self._jobs,os.environ)
+    self.assertEqual(R.scope_stage_continuation(source,source_file,"execute",self._jobs,os.environ),start)
+   self.assertIsNotNone(start)
+   start_file,start_node=start
+   self.assertEqual(start_node,"execute")
+   started=R.verify_route(json.loads(start_file.read_text()))
+   self.assertEqual(started["nodes"][0]["unit"],"dev/frontend")
+   self.assertEqual(marker.read_bytes(),original_marker)
+   self.assertEqual(source_file.read_bytes(),original_route)
+
  def test_continuation_optional_checked_evidence_updates_tuple_without_changing_source(self):
   with tempfile.TemporaryDirectory() as tmp:
    artifact=Path(tmp)/"artifacts"

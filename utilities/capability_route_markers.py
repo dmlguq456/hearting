@@ -1367,7 +1367,7 @@ def _answered_fix_revisions(route, jobs):
     return dispatch_replacement.answered_fix_revisions(jobs, route.get("route_id"))
 
 
-def _continuation_node_projection(parent_node, reused_nodes):
+def _continuation_node_projection(parent_node, reused_nodes, scope_change=None):
     """Project a reviewed node through the continuation builder's exact rewrite.
 
     Dependency changes are authorized only by the source completion evidence,
@@ -1381,6 +1381,12 @@ def _continuation_node_projection(parent_node, reused_nodes):
     }
     satisfied = [dependency for dependency in source_dependencies if dependency in reused_by_id]
     expected = json.loads(json.dumps(parent_node))
+    if scope_change and parent_node.get("id") == "execute":
+        from capability_route_compose import select_stage_unit
+        if (parent_node.get("completion_gate") != "code-execute"
+                or scope_change["unit"] not in (parent_node.get("unit_choices") or [])):
+            raise ValueError("continuation-scope-execute-unit-invalid")
+        select_stage_unit(expected, scope_change["unit"])
     expected["depends_on"] = [dependency for dependency in source_dependencies if dependency not in reused_by_id]
     if satisfied:
         expected["source_depends_on"] = source_dependencies
@@ -1471,10 +1477,13 @@ def review_lineage_routes(route, node_id):
                 or child_node.get("source_contract_hash") != _continuation_contract_hash(parent_node)
                 or edge.get("realized_contract_hash") != _continuation_contract_hash(child_node)):
             raise ValueError("owner-closure-lineage-node-mismatch")
-        # Topology rewriting may remove only dependencies proven by that exact
-        # reused prefix; all other assignment, assurance, gate and scope fields
-        # remain byte-for-byte equal to the source node.
-        expected_node = _continuation_node_projection(parent_node, reused)
+        # Only the proven prefix and a verified implementation-role change
+        # can affect this projection. All work scopes and gates stay sealed.
+        from capability_route_continuation import scope_change_input
+        scope_change = current.get("approved_scope_change")
+        if scope_change and node_id == "execute":
+            scope_change_input(current, parent)
+        expected_node = _continuation_node_projection(parent_node, reused, scope_change)
         if current.get("dispatch_evidence_override") is True and expected_node.get("dispatch_depth")==2:
             expected_node["fallback_hops"]=_fallback_chain(
                 current.get("dispatch_evidence"),current.get("dispatch_contract_version") or DISPATCH_CONTRACT_VERSION,

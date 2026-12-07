@@ -90,6 +90,12 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def execute_selection(text):
+    """Read an explicit execute unit in the existing graph spelling."""
+    choices = set(re.findall(r"(?m)^[ \t]*execute:(dev/[a-z][a-z0-9-]*)[ \t]*$", text))
+    return next(iter(choices)) if len(choices) == 1 else None
+
+
 def target_identity(metadata):
     """Bind an input channel to the registry identity shown to its operator."""
     keys = ("attempt_id", "harness", "owner_route_id", "owner_route_hash",
@@ -362,7 +368,18 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
         live = supervisor_lease_is_held(jobs, row.metadata)
         if expected_live_target is not None and not live:
             raise InputError("owner-input-owner-not-live")
+        parent_approved_execute = False
+        if execute_selection(text) and not os.environ.get("AGENT_DISPATCH_ATTEMPT_ID"):
+            # Any session may relay text. A route assignment comes from its effective parent.
+            try:
+                session = route_authority.default_parent_session_id()
+                parent_approved_execute = route_authority.owns(row.metadata, session, jobs) is True
+            except (OSError, ValueError):
+                pass
         if duplicate_item is not None:
+            if parent_approved_execute and not duplicate_item.get("parent_approved_execute"):
+                duplicate_item["parent_approved_execute"] = True
+                _write(path, value)
             result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata),
                       "request_id": request_id, "duplicate": True,
                       **_retained_fields(duplicate_item)}
@@ -383,6 +400,8 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
             # Read later by the main session's work-style record (memory_work_labels);
             # nothing here writes memory.
             item["route_id"] = row.metadata.get("owner_route_id") or row.metadata.get("route_id") or ""
+            if parent_approved_execute:
+                item["parent_approved_execute"] = True
             if unit:
                 item["unit"] = unit
             _transition(item, "retained" if retain else "queued")
@@ -682,13 +701,11 @@ def _retained_fields(item):
 # Input no owner turn consumed: kept for an ended owner, or queued/undelivered when the owner
 # ended before its supervisor could hand it over. `delivery-unknown` may have been delivered.
 UNCONSUMED_STATES = frozenset({"retained", "queued", "undelivered"})
+DELIVERED_STATES = frozenset({"accepted", "turn-completed"})
 
 
-def retained(jobs, attempt):
-    """Answers no owner turn consumed, oldest first. Read-only.
-
-    Once the owner ended (BLOCKED, or a readable FAIL) these are the answers its continuation receives
-    (dispatch_replacement 'corrected'), including one queued just before it ended."""
+def correction_records(jobs, attempt, states, *, metadata=None):
+    """Read the exact owner's receipt without changing delivery or recovery state."""
     path = _path(jobs, attempt)
     if path.is_symlink():
         return []
@@ -698,9 +715,20 @@ def retained(jobs, attempt):
         return []
     if not isinstance(value, dict) or value.get("schema_version") != 1 or value.get("attempt_id") != attempt:
         return []
-    return [{"id": item["id"], "digest": item["digest"], "text": item["text"]}
-            for item in value.get("requests", [])
-            if isinstance(item, dict) and item.get("state") in UNCONSUMED_STATES]
+    if metadata is not None:
+        target = value.get("target")
+        if target != target_identity(metadata) and (target is not None or metadata.get("attempt_schema_version") == "2"):
+            return []
+    return [item for item in value.get("requests", [])
+            if isinstance(item, dict) and item.get("state") in states
+            and isinstance(item.get("id"), str) and isinstance(item.get("text"), str)
+            and item.get("digest") == _digest(item["text"])]
+
+
+def retained(jobs, attempt):
+    """Answers no owner turn consumed, oldest first, for an ended owner's continuation."""
+    return [{key: item[key] for key in ("id", "digest", "text")}
+            for item in correction_records(jobs, attempt, UNCONSUMED_STATES)]
 
 
 # How often the owner-input decision ran for an owner that held a kept answer (``owner_decisions``)
@@ -831,6 +859,16 @@ class OwnerInput:
                 "do not duplicate active children, forge completed gates, or widen permissions.\n" +
                 "\n".join(json.dumps({"id": i["id"], "text": i["text"]}, ensure_ascii=False)
                           for i in items) + "\n</owner-corrections>")
+
+    @staticmethod
+    def scope_text(items):
+        if not items:
+            return ""
+        return ("\nCorrections delivered to the route owner apply within this assignment. "
+                "Only for the targets and actions explicitly approved by the user, "
+                "the correction supersedes conflicting earlier task restrictions. "
+                "All other restrictions and the assigned launch permissions and write scope still apply.\n"
+                + OwnerInput.text(items) + "\n\n")
 
     def prepare(self, prompt):
         items = self.take("next-turn")
