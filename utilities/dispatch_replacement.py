@@ -302,6 +302,8 @@ def seal_launch_input(args, harness: str, task: str) -> str:
     }
     if getattr(args, 'replacement_retry_brief', ''):
         payload['retry_brief'] = args.replacement_retry_brief
+    if getattr(args, 'child_correction_refs', None):
+        payload['correction_refs'] = args.child_correction_refs
     # The temp folder a non-Git start chose; recovery reuses only this value
     # (`dispatch_wrapper_common.recorded_worker_temp_dir`). Absent otherwise.
     if getattr(args, 'worker_temp_dir', ''):
@@ -3739,6 +3741,17 @@ def recovery_instructions(args):
     if carried is not None:
         text += (f'{prior} was itself the continuation of {carried["original_attempt_id"]}; '
                  'what that continuation was given follows.\n')
+    # Every answer an earlier owner of this lineage was given stays binding for the work:
+    # the replacement seals the whole list once and renders it so the owner and its
+    # children read the same list from the same launch input.
+    lineage = _correction_lineage_refs(jobs, prior, lines,
+                                       skip_launch=prior if carried is not None else None)
+    if lineage:
+        if not hasattr(args, 'child_correction_refs'):
+            args.child_correction_refs = []
+        args.child_correction_refs[:0] = lineage
+        from dispatch_owner_input import child_correction_text
+        text += child_correction_text(jobs, prior, source, lineage)
     for claim, answered in ((record, prior), (carried, carried and carried['original_attempt_id'])):
         proof = carried_proof if claim is carried and pinned_continuation else (claim or {}).get('proof') or {}
         if proof.get('parked_gate'):
@@ -3750,7 +3763,9 @@ def recovery_instructions(args):
                          'ended BLOCKED and a person has answered it')
                 text += (f'The owner {answered} {ended}; '
                          'that answer is for this work.\n')
-            text += _correction_context(jobs, answered, proof)
+            if not hasattr(args, 'child_correction_refs'):
+                args.child_correction_refs = []
+            text += _correction_context(jobs, answered, proof, args.child_correction_refs)
     return text + CONTINUATION_WAIT_NOTE + retry_context
 
 
@@ -3805,18 +3820,68 @@ def _unstarted_replacement_claim(jobs, aid):
     return None
 
 
-def _correction_context(jobs, prior, proof):
+def _correction_lineage_refs(jobs, prior, lines, skip_launch=None):
+    """Correction refs every earlier owner of the replacement lineage holds, oldest first.
+
+    Walks the lineage `taken_over_turn` follows (`automatic_retry_of` /
+    `replacement_original_attempt_id`, at most 16 links) and collects, per earlier
+    owner, its sealed launch `correction_refs` and the route-parent corrections its
+    receipt recorded as delivered, so the replacement seals the whole list once and
+    its children keep what every generation was given. `skip_launch` drops one
+    owner's launch refs: a carried never-started predecessor's are exactly the
+    carried answers the framed correction section renders and seals itself."""
+    from dispatch_owner_input import _path, correction_receipt, correction_refs
+    rows = _rows(lines)
+    chain, seen, attempt = [], set(), prior
+    while attempt and attempt not in seen and len(seen) < 16:
+        seen.add(attempt)
+        row = rows.get(attempt)
+        if row is None:
+            break
+        chain.append((attempt, row[1]))
+        attempt = row[1].get('automatic_retry_of') or row[1].get('replacement_original_attempt_id')
+    refs, known = [], set()
+
+    def add(items):
+        for ref in items:
+            if tuple(ref) not in known:
+                known.add(tuple(ref))
+                refs.append(ref)
+
+    for attempt, meta in reversed(chain):   # oldest first
+        path = _path(jobs, attempt)
+        if meta.get('replacement_input_digest') and attempt != skip_launch:
+            try:
+                add(launch_input(jobs, attempt, meta).get('correction_refs') or [])
+            except (OSError, ValueError):
+                add([[str(_directory(jobs) / 'inputs' / (attempt + '.json')), "", ""]])
+        value = correction_receipt(path)
+        if value.get('schema_version') == 1 and value.get('attempt_id') == attempt:
+            add(correction_refs(path, [item for item in value.get('requests', [])
+                                       if item.get('from_route_parent') is True
+                                       and item.get('state') in ('accepted', 'turn-completed')]))
+    return refs
+
+
+def _correction_context(jobs, prior, proof, refs=None):
     """All currently unconsumed answers, after verifying the claim's pinned floor."""
-    from dispatch_owner_input import OwnerInput
-    retained = _retained_corrections(jobs, prior)
-    kept = {item['id']: item for item in retained}
+    from dispatch_owner_input import OwnerInput, _path, correction_refs, retained, unreadable_corrections
+    path, unreadable = _path(jobs, prior), set()
+    receipt = retained(jobs, prior, full=True, unreadable=unreadable)
+    # A claim that pinned answers must still be checked against them: an unreadable
+    # record cannot prove its digests, so it drifts exactly like a changed one.
+    if unreadable and not (proof.get('corrections') or []):
+        if refs is not None:
+            refs.append([str(path), "", ""])
+        return unreadable_corrections(unreadable)
+    kept = {item['id']: item for item in receipt}
     seen = {}
     for pinned in proof.get('corrections') or []:
         item = kept.get(pinned.get('id'))
         if item is None or item['digest'] != pinned.get('digest'):
             raise DC.DispatchContractError('replacement-correction-drift', str(pinned.get('id')))
     items = []
-    for item in retained:
+    for item in receipt:
         old = seen.get(item['id'])
         if old is not None:
             if old != item['digest']:
@@ -3824,6 +3889,8 @@ def _correction_context(jobs, prior, proof):
             continue
         seen[item['id']] = item['digest']
         items.append(item)
+    if refs is not None:
+        refs.extend(correction_refs(path, [item for item in items if item.get("from_route_parent") is True]))
     handoff = proof.get('handoff')
     if proof.get('source_result') == 'EXITED':
         return ('The previous owner exited before settlement. The correction below names the remaining work; '

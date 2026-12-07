@@ -12,6 +12,7 @@ import fcntl
 import importlib.util
 import io
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -21,7 +22,8 @@ spec = importlib.util.spec_from_file_location('cap_unwatch_fixture', Path(__file
 f = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(f)
 
-WATCH_IDS = {'child-a': 'a' * 16, 'child-b': 'b' * 16, 'child-c': 'c' * 16}
+WATCH_IDS = {'child-a': 'a' * 16, 'child-b': 'b' * 16, 'child-c': 'c' * 16, 'again-a': 'd' * 16}
+PID_BASE = 4_100_000_000  # above any pid_max: no live process is ever read for these rows
 
 
 class UnwatchTest(f.GrantFixture):
@@ -39,9 +41,9 @@ class UnwatchTest(f.GrantFixture):
             self.assertTrue(result['written'], result)
         self.marker_path = f.peer_message.steward_marker_path('claude', 'owner')
 
-    def arm(self, sid):
-        watch_id = WATCH_IDS[sid]
-        self.paths(sid).arm.write_text(json.dumps({
+    def arm(self, sid, key=None):
+        watch_id = WATCH_IDS[key or sid]
+        self.ps._watch_paths(watch_id, self.root).arm.write_text(json.dumps({
             'schema_version': 1, 'watch_id': watch_id, 'target': 'codex:' + sid, 'server': 'default',
             'armed_ts': f.TS, 'refs': [], 'until': ['idle'],
             'steward': {'harness': 'claude', 'session_id': 'owner'},
@@ -80,12 +82,39 @@ class UnwatchTest(f.GrantFixture):
                                               steward_seat=None)
         self.assertTrue(result['written'], result)
 
-    def windows(self, table):
-        """`pane_sessions`: the one session each (window, server) holds now."""
-        def sessions(window, endpoint):
-            sid = table.get((window, endpoint['server']))
-            return [{'harness': 'codex', 'sid': sid, 'pid': 1, 'env': {}}] if sid else []
-        return mock.patch('peer_address.pane_sessions', side_effect=sessions)
+    def windows(self, table, threads=None):
+        """A fake process table read through the real window rule: each (window, server)
+        holds the native Codex rows listed (a SID, ``""`` while unseen, or a list of them).
+        ``threads`` is the Codex service's daemon read, the root threads each TUI process
+        holds; the real collector rules read it. No Herdr call."""
+        config, rows, threads = os.environ['XDG_CONFIG_HOME'], [], threads or {}
+        for (window, server), sids in table.items():
+            for sid in (sids if isinstance(sids, list) else [sids]):
+                rows.append({'harness': 'codex', 'sid': sid, 'pid': PID_BASE + len(rows), 'binding': None,
+                             'env': {'HERDR_PANE_ID': window, 'HERDR_SESSION': server,
+                                     'XDG_CONFIG_HOME': config}})
+        self.table = mock.MagicMock(return_value=rows)
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch('peer_address.native_sessions', self.table))
+        # Each TUI listens on its own port; every thread it holds names that port.
+        origins = {thread: (9000 + pid - PID_BASE, 'cli') for pid, held in threads.items() for thread in held}
+        from fleet.collectors import procscan
+        start = procscan.read_proc_start
+        for name, fake in (('codex._daemon_thread_origins', lambda *a, **k: dict(origins)),
+                           ('codex._tcp_listener_snapshot',
+                            lambda port, scan=None: (frozenset({port}), frozenset({PID_BASE + port - 9000}))),
+                           ('codex._live_tui_start', lambda pid: '1' if pid in threads else None),
+                           ('codex._daemon_endpoint_current', lambda origins: True),
+                           ('procscan.read_proc_start', lambda pid: '1' if pid in threads else start(pid))):
+            stack.enter_context(mock.patch('fleet.collectors.' + name, side_effect=fake))
+        fake = self.base / 'fakebin' / 'herdr'  # an isolated Herdr that only records a call
+        if not fake.exists():
+            fake.parent.mkdir(exist_ok=True)
+            fake.write_text(f'#!/bin/sh\necho "$*" >> {self.base}/herdr.calls\nexit 1\n')
+            fake.chmod(0o755)
+            self.addCleanup(lambda: self.assertFalse((self.base / 'herdr.calls').exists()))
+        stack.enter_context(mock.patch.dict(os.environ, {'PATH': f"{fake.parent}{os.pathsep}{os.environ.get('PATH', '')}"}))
+        return stack
 
     def recover(self, watch_id):
         """`rearm` with a live observer, then `steward on`: both re-mark open watches."""
@@ -247,6 +276,335 @@ class UnwatchTest(f.GrantFixture):
         result = f.peer_message.grant_steward('claude', 'owner', f.EXPLICIT_TO, 'explicit', f.TS,
                                               source='explicit', steward_seat=None)
         self.assertEqual(result['status'], 'extended')
+
+
+    def test_a_watch_armed_during_the_release_keeps_its_entry(self):
+        # `watch codex:child-a` arms again after the release's first pass, and grants
+        # before the release takes the grant lock: the later watch wins, entry and all.
+        original, armed = self.ps.peer_message._steward_grant_lock, []
+
+        @contextlib.contextmanager
+        def grant_lock(*args, **kwargs):
+            if not armed:
+                armed.append(True)
+                self.arm('child-a', key='again-a')
+                self.mark('child-a', pane='%a')
+            with original(*args, **kwargs):
+                yield
+
+        with mock.patch.object(self.ps.peer_message, '_steward_grant_lock', grant_lock):
+            result = self.ps.release_steward_target('claude', 'owner', 'codex', 'child-a')
+        self.assertEqual((result['status'], result['watches'], result['marker'], result['reason']),
+                         ('released', 1, 'kept', 'rewatched'))
+        self.assertEqual(json.loads(self.paths('child-a').receipt.read_text())['state'], 'released')
+        self.assertFalse(self.ps._watch_ending(self.paths('again-a')))
+        self.assertEqual(self.targets(), {'child-a', 'child-b'})
+        # The next release ends that watch and drops its entry together.
+        self.assertEqual(self.unwatch('codex:child-a'), (0, 'steward-target=released harness=codex '
+                                                            'session_id=child-a watches=1 marker=removed'))
+        self.assertTrue(self.ps._watch_ending(self.paths('again-a')))
+        self.assertEqual(self.targets(), {'child-b'})
+
+    def test_rearm_reports_every_pending_end_even_with_a_live_observer(self):
+        self.hold_observer_lock('child-b')
+        with mock.patch.object(self.ps, '_wake_watch_observer', return_value=True):
+            self.assertTrue(self.ps.settle_steward_exited_watch(WATCH_IDS['child-b'], reason='steward-exited'))
+        before = self.marker_path.read_bytes()
+        for observer, spawned in ((True, 0), (False, 1)):
+            with self.subTest(observer=observer), self.as_owner(), \
+                    mock.patch.object(self.ps, '_watcher_present', return_value=observer), \
+                    mock.patch.object(self.ps, '_spawn_watch_observer', return_value=True) as spawn, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(self.ps.cmd_rearm(SimpleNamespace(watch_id=WATCH_IDS['child-b'])), 0)
+                self.assertEqual(out.getvalue().strip(), f"watch_id={WATCH_IDS['child-b']} state=pending "
+                                                         f"reason=steward-exited receipt={self.paths('child-b').receipt}")
+                self.assertEqual(spawn.call_count, spawned)
+        self.assertEqual(self.marker_path.read_bytes(), before)
+        with self.as_owner(), mock.patch.object(self.ps, '_watcher_present', return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.ps.cmd_rearm(SimpleNamespace(watch_id=WATCH_IDS['child-a']))
+        self.assertIn(f"watch_id={WATCH_IDS['child-a']} state=alive", out.getvalue())
+
+    def test_launch_entries_use_the_window_rule_on_one_process_table_read(self):
+        import peer_address
+        self.mark(None, source='start', name='job-y', pane='w1:p4')
+        self.mark(None, source='start', name='job-z', pane='w1:p5')
+        # job-y's window shows one session on two rows; job-z's shows two sessions.
+        table = {('w1:p4', 'default'): ['child-y', 'child-y'], ('w1:p5', 'default'): ['child-y', 'child-z']}
+        with self.windows(table):
+            self.assertEqual(self.unwatch('codex:child-y'), (
+                0, 'steward-target=released harness=codex session_id=child-y watches=0 marker=removed'))
+            self.assertEqual(self.table.call_count, 1)
+            self.assertEqual(peer_address.resolve('w1:p4', server='default'),
+                             ({'harness': 'codex', 'session_id': 'child-y', 'pane': 'w1:p4'}, None))
+            self.assertEqual(peer_address.resolve('w1:p5', server='default'), (None, 'target-pane-ambiguous'))
+        self.assertEqual(self.targets(), {'child-a', 'child-b', 'job-z'})
+
+    def test_codex_start_whose_session_id_shows_late_is_released_by_that_id(self):
+        def start(name, pane):
+            self.ps._mark_started(SimpleNamespace(kind='codex', name=name, pane=pane, cwd=str(self.primary)),
+                                  '', 'bypass')
+
+        unseen = {('w1:p6', 'default'): '', ('w1:p7', 'default'): ''}
+        with self.windows(unseen), self.as_owner(), mock.patch.object(self.ps, '_record'):
+            start('job-q', 'w1:p6')  # neither window shows its Codex session id at start
+            start('job-r', 'w1:p7')
+        launched = {key: (entry['session_id'], entry['pane']) for key, entry in self.marker()['targets'].items()}
+        self.assertEqual((launched['job-q'], launched['job-r']), (('', 'w1:p6'), ('', 'w1:p7')))
+        none = 'steward-target=none harness=codex session_id={} watches=0 marker=absent reason=not-supervised'
+        released = 'steward-target=released harness=codex session_id={} watches=0 marker=removed'
+        with self.windows(unseen):  # seen nowhere yet: nothing ties an entry to the id
+            self.assertEqual(self.unwatch('codex:thread-q'), (0, none.format('thread-q')))
+        # The Codex service now names thread-q as job-q's process's one root thread (thread-x
+        # is another process's); its window still shows no id.
+        with self.windows(unseen, {PID_BASE: ['thread-q'], PID_BASE + 7: ['thread-x']}):
+            self.assertEqual(self.unwatch('codex:thread-x'), (0, none.format('thread-x')))
+            self.assertEqual(self.unwatch('codex:thread-q'), (0, released.format('thread-q')))
+        # job-r's window shows its id now.
+        with self.windows({('w1:p6', 'default'): '', ('w1:p7', 'default'): 'thread-r'}):
+            self.assertEqual(self.unwatch('codex:thread-r'), (0, released.format('thread-r')))
+        self.assertEqual(self.targets(), {'child-a', 'child-b'})
+
+    def test_a_codex_window_holding_two_root_threads_keeps_its_start_entry(self):
+        # job-q's TUI also holds thread z (`/resume`): its window shows no id, and the Codex
+        # service names that one process as the owner of both threads.
+        q, z = '019a0000-0000-7000-8000-0000000000a1', '019a0000-0000-7000-8000-0000000000a2'
+        with self.windows({('w1:p6', 'default'): ''}), self.as_owner(), mock.patch.object(self.ps, '_record'):
+            self.ps._mark_started(SimpleNamespace(kind='codex', name='job-q', pane='w1:p6', cwd=str(self.primary)),
+                                  '', 'bypass')
+        none = 'steward-target=none harness=codex session_id={} watches=0 marker=absent reason=not-supervised'
+        with self.windows({('w1:p6', 'default'): ''}, {PID_BASE: [q, z]}):
+            from fleet.collectors import codex
+            self.assertEqual((codex.process_for_thread(q), codex.process_for_thread(z)),
+                             ((PID_BASE, '1'), (PID_BASE, '1')))
+            self.assertEqual(self.unwatch('codex:' + z), (0, none.format(z)))
+            self.assertEqual(self.unwatch('codex:' + q), (0, none.format(q)))
+        self.assertIn('job-q', self.targets())
+        # Once that process holds q alone, the window's thread is decided: the entry goes.
+        with self.windows({('w1:p6', 'default'): ''}, {PID_BASE: [q]}):
+            self.assertEqual(self.unwatch('codex:' + q), (0, 'steward-target=released harness=codex '
+                                                             f'session_id={q} watches=0 marker=removed'))
+        self.assertEqual(self.targets(), {'child-a', 'child-b'})
+
+    def test_a_window_that_cannot_be_read_keeps_its_launch_entry_and_is_not_released(self):
+        self.mark('child-y')
+        self.mark(None, source='start', name='job-y', pane='w1:p4')
+        with self.windows({('w1:p4', 'default'): 'child-y'}), \
+                mock.patch('peer_address.pane_sessions', side_effect=OSError('window table')):
+            self.assertEqual(self.unwatch('codex:child-y'), (1, 'steward-target=failed harness=codex '
+                                                                'session_id=child-y watches=0 marker=absent '
+                                                                'reason=release-request-failed:OSError'))
+        self.assertEqual(self.targets(), {'child-a', 'child-b', 'child-y', 'job-y'})
+
+
+class OldIdAfterClearTest(f.GrantFixture):
+    """Scene 9: after a /clear handed A1's role to A2, only A2 (the holder) can let it go."""
+
+    def setUp(self):
+        super().setUp()
+        import dispatch_seat_handover as handover
+        import session_tidy as tidy
+        self.ho, self.tidy, self.ps = handover, tidy, f.peer_steward
+        self.seat = tidy.Seat('pane', 'b1' * 8)
+        for sid in ('a1', 'a2'):
+            self.session(sid, self.primary)
+        for sid in ('x', 'y'):
+            self.watch(sid, self.seat)
+        self.marker_path = f.peer_message.steward_marker_path('claude', 'a1')
+
+    def watch(self, sid, seat):
+        """A1 arms a watch on codex:<sid> from ``seat`` and gains (or extends) its role."""
+        self.session(sid, self.primary, harness='codex')
+        root = self.ps._watch_root()
+        root.mkdir(parents=True, exist_ok=True)
+        agent = {'harness': 'codex', 'session_id': sid, 'name': sid, 'pane': '%' + sid}
+        (root / f'{sid * 16}.json').write_text(json.dumps({
+            'schema_version': 1, 'watch_id': sid * 16, 'target': 'codex:' + sid,
+            'server': 'default', 'armed_ts': f.TS, 'refs': [], 'until': ['idle'],
+            'steward': {'harness': 'claude', 'session_id': 'a1'},
+            'steward_seat': seat.as_dict(), 'agent': agent}))
+        result = f.peer_message.grant_steward('claude', 'a1', agent, 'watch', f.TS,
+                                              source='watch', steward_seat=seat)
+        self.assertTrue(result['written'], result)
+
+    def resumed(self):
+        """After the handover A1 is resumed in another window (seat2) and watches z there."""
+        self.hand_over()
+        self.seat2 = self.tidy.Seat('pane', 'c2' * 8)
+        self.watch('z', self.seat2)
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2', 'z': 'a1'})
+
+    def snapshot(self):
+        """A1's /clear booked: the seat snapshot carries its role and watches."""
+        with self.tidy.seat_lock(self.seat.key):
+            self.ho.write_snapshot_locked(self.seat, 'claude', 'a1', now=time.time() - 1)
+        self.tidy._append_ledger_entry(self.seat, {'ts': time.time(), 'harness': 'claude',
+                                                   'sid': 'a2', 'event': 'start', 'source': 'clear'})
+
+    def commit(self, lock=None):
+        """A2's start hook confirms the /clear under the seat lock and adopts what is held."""
+        with (lock or self.tidy.seat_lock)(self.seat.key):
+            return self.ho._record_locked(self.seat, 'claude', 'a2', 'start', 'clear', time.time())
+
+    def hand_over(self):
+        self.snapshot()
+        row = self.commit()
+        self.assertEqual(len(row['steward']['roles']), 1)
+        self.assertEqual(len(row['steward']['watches']), 2)
+
+    def open_roles(self):
+        return sorted((r['holder']['sid'], tuple(sorted(t['session_id'] for t in r['targets'])))
+                      for r in self.ho.resolved_steward_relations())
+
+    def winners(self):
+        won = f.fleet_steward._role_winners(
+            f.peer_message.read_steward_markers(), list(self.rows),
+            f.peer_message.steward_evidence_targets,
+            self.ho.resolved_steward_relations(include_released=True))
+        return {child[1]: claim[1][1] for child, claim in won.items()}
+
+    def run_as(self, sid, func, args):
+        out = io.StringIO()
+        with mock.patch.object(self.ps, '_current_session_identity', return_value=(sid, 'claude')), \
+                contextlib.redirect_stdout(out):
+            rc = func(args)
+        return rc, out.getvalue().strip().splitlines()
+
+    def off(self, sid):
+        return self.run_as(sid, self.ps.cmd_steward, SimpleNamespace(state='off'))
+
+    def unwatch(self, sid, target):
+        return self.run_as(sid, self.ps.cmd_unwatch, SimpleNamespace(target=target))
+
+    def receipts(self):
+        return sorted(p.name for p in self.ps._watch_root().glob('*.receipt.json'))
+
+    def settled(self, sid):
+        return [c for c in self.check.calls if c[0] == 'settle_session' and c[1][1] == sid]
+
+    def test_old_id_off_leaves_the_holders_role_and_targets(self):
+        self.hand_over()
+        before = self.marker_path.read_bytes()
+        self.assertEqual(self.off('a1'), (0, ['handed-over holder=claude:a2',
+                                              'steward=handed-over holder=claude:a2']))
+        self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2'})
+        self.assertEqual(self.marker_path.read_bytes(), before)
+        self.assertEqual((self.receipts(), self.settled('a1')), ([], []))
+
+    def test_old_id_unwatch_changes_nothing_and_revives_no_holder(self):
+        self.hand_over()
+        before = self.marker_path.read_bytes()
+        self.assertEqual(self.unwatch('a1', 'codex:x'), (0, [
+            'steward-target=none harness=codex session_id=x watches=0 marker=kept '
+            'reason=handed-over holder=claude:a2']))
+        self.assertEqual(self.marker_path.read_bytes(), before)
+        self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2'})
+        self.assertEqual(self.receipts(), [])
+
+    def test_the_holders_unwatch_and_off_work_as_before(self):
+        self.hand_over()
+        # Moving inherited targets is scene 5 (the next slice); the holder's unwatch is unchanged.
+        self.assertEqual(self.unwatch('a2', 'codex:x'), (0, [
+            'steward-target=none harness=codex session_id=x watches=0 marker=absent '
+            'reason=not-supervised']))
+        self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
+        self.assertEqual(self.off('a2'), (0, ['released', 'steward=off harness=claude session_id=a2']))
+        self.assertEqual((self.open_roles(), self.winners()), ([], {}))
+        self.assertEqual(len(self.settled('a2')), 1)
+
+    def test_off_without_a_handover_releases_as_before(self):
+        self.assertEqual(self.winners(), {'x': 'a1', 'y': 'a1'})
+        self.assertEqual(self.off('a1'), (0, ['released', 'steward=off harness=claude session_id=a1']))
+        self.assertFalse(self.marker_path.exists())
+        self.assertEqual((self.open_roles(), self.winners()), ([], {}))
+        self.assertEqual(len(self.settled('a1')), 1)
+
+    def test_old_id_off_released_before_the_clear_commits_is_not_handed_over(self):
+        self.snapshot()
+        real = self.ps.peer_message._release_role_relations
+        committed = []
+
+        def clear_commits_right_after_the_release(*args, **kwargs):
+            answer = real(*args, **kwargs)
+            committed.append(self.commit())    # the seat lock is free again
+            return answer
+
+        with mock.patch.object(self.ps.peer_message, '_release_role_relations',
+                               side_effect=clear_commits_right_after_the_release):
+            self.assertEqual(self.off('a1'), (0, ['released', 'steward=off harness=claude session_id=a1']))
+        self.assertFalse(((committed[0] or {}).get('steward') or {}).get('roles'))
+        self.assertFalse(self.marker_path.exists())
+        self.assertEqual((self.open_roles(), self.winners()), ([], {}))
+
+    def test_clear_committed_while_old_off_waits_for_the_seat_lock_leaves_a_holder(self):
+        self.snapshot()
+        real = self.tidy.seat_lock
+        seen = []
+
+        def seat_lock(key, **kwargs):
+            caller = sys._getframe(1).f_code.co_name
+            if key == self.seat.key and not seen and caller == '_release_role_relations':
+                seen.append(self.open_roles())  # off chose A1's role before this lock
+                seen.append(self.commit(lock=real))
+            return real(key, **kwargs)
+
+        with mock.patch.object(self.tidy, 'seat_lock', seat_lock):
+            self.assertEqual(self.off('a1'), (0, ['handed-over holder=claude:a2',
+                                                  'steward=handed-over holder=claude:a2']))
+        self.assertEqual(seen[0], [('a1', ('x', 'y'))])
+        self.assertEqual(len(seen[1]['steward']['roles']), 1)
+        self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2'})
+        self.assertTrue(self.marker_path.exists())
+
+    def test_resumed_old_id_unwatch_releases_its_own_target(self):
+        self.resumed()
+        self.assertEqual(self.unwatch('a1', 'codex:z'), (0, [
+            'steward-target=released harness=codex session_id=z watches=1 marker=removed']))
+        self.assertEqual(self.receipts(), ['z' * 16 + '.receipt.json'])
+        self.assertIn(('a2', ('x', 'y')), self.open_roles())
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2'})
+
+    def test_resumed_old_id_off_closes_its_own_role_and_a_new_watch_opens_again(self):
+        self.resumed()
+        self.assertEqual(self.off('a1'), (0, ['released', 'steward=off harness=claude session_id=a1']))
+        self.assertFalse(self.marker_path.exists())
+        self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2'})
+        self.assertEqual(len(self.settled('a1')), 1)
+        self.watch('w', self.seat2)           # a fresh generation, not born released
+        self.assertEqual(self.open_roles(), [('a1', ('w',)), ('a2', ('x', 'y'))])
+        self.assertEqual(self.winners(), {'w': 'a1', 'x': 'a2', 'y': 'a2'})
+
+    def test_without_a_seat_snapshot_the_kept_marker_is_what_names_the_successors_seat(self):
+        self.hand_over()
+        self.ho._snapshot_path(self.seat.key).unlink()
+        saved = self.marker_path.read_bytes()
+        self.marker_path.unlink()
+        self.assertEqual(self.open_roles(), [])           # removing it would hide A2's role
+        self.marker_path.write_bytes(saved)
+        self.assertEqual(self.off('a1')[1], ['handed-over holder=claude:a2',
+                                             'steward=handed-over holder=claude:a2'])
+        self.assertEqual(self.marker_path.read_bytes(), saved)
+        self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2'})
+
+    def test_resumed_old_id_off_removes_a_marker_that_no_longer_names_the_successors_seat(self):
+        self.resumed()
+        snapshot = self.ho._snapshot_path(self.seat.key)
+        saved = snapshot.read_bytes()
+        snapshot.unlink()
+        # The resumed grant moved A1's marker to seat2, so without seat1's snapshot A2's
+        # relation is out of view before the off already; keeping the marker cannot help.
+        self.assertEqual(self.open_roles(), [('a1', ('x', 'y', 'z'))])
+        self.assertEqual(self.off('a1'), (0, ['released', 'steward=off harness=claude session_id=a1']))
+        self.assertFalse(self.marker_path.exists())
+        self.assertEqual(self.open_roles(), [])
+        snapshot.write_bytes(saved)                         # the seat's own snapshot names it
+        self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2'})
 
 
 if __name__ == '__main__':

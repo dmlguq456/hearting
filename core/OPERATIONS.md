@@ -1624,6 +1624,12 @@ start path. Other ended owners still report
 follows the replacement lineage to the owner doing the work now.
 Corrections preserve route, completion and cleanup evidence; completed-prefix
 reuse uses the existing `continuation` compiler rather than a fresh recipe.
+Subsequent stages and called units receive the effective parent's delivered
+`correct` messages in receipt order. The owner launch records which retained
+answers or follow-up request it received. Child prompts keep the newest text
+within their byte budget and point to the existing receipts for older text.
+Unreadable correction records are listed by path.
+A correction adds no role to an open route: for a team route with a `unit_choices` node, the `correct` receipt's `new_role_route` (and a `route-worker-unit-mismatch` refusal for a unit among those choices, filled with it) prints the `compose --start --shape team --graph <node>:<unit>,… --parent-cycle <this route's cycle> --cwd <its worktree>` command that the parent session runs after this route ends, once it has confirmed the user's approval; nothing runs it for them.
 
 Newly compiled owner continuation budgets use one finite workload formula that
 accounts for declared nodes, unique retry boundaries, the review-round cap and
@@ -2960,6 +2966,12 @@ receipt, signature and storage identities remain anchored to their original
 registration. Ordinary messages, cards, registered bindings and Fleet display
 aliases create no role. A release revokes only its recorded
 generation of the exact confirmed relation and its physical/logical ledger mirrors.
+Only the session that holds a role now lets it go. A predecessor that holds no open role
+of its own after a confirmed handover changes nothing: `steward off` keeps its marker
+(which can be what still names the successor's seat) and answers
+`steward=handed-over holder=<harness:session_id>`, and `peer-steward unwatch` answers
+`steward-target=none … reason=handed-over holder=<harness:session_id>`. An old session
+resumed with a role of its own again is a holder: its `off` and `unwatch` release that role.
 Storage filenames are not role identities: canonical seat, exact edge/snapshot,
 origin and holder (including harness), marker and targets agree before
 mirrors collapse. Historical release uses its canonical ledger, actor and
@@ -2992,7 +3004,8 @@ repository is communication and yields no request. While that request
 is undelivered no second one is made, a long gap still yields one request and no
 catch-up, and a visible human-answer wait defers it. The carrier's screen check keeps
 drafts, open questions and approval forms untouched, and a steward stopped with Esc
-still receives the request; `steward off` is how a steward is stopped. `last_checked`
+still receives the request; `steward off` in the session holding the role is how a
+steward is stopped. `last_checked`
 records only a run of `peer-steward steward check`; creating the notice, queue
 acceptance and native receipt are not a completed check. A harness whose transport is
 unconfirmed stays unconfirmed. `steward check` shows only the caller's own
@@ -3780,7 +3793,8 @@ divider when worker or resource children exist (including folded workers),
 otherwise the closing rail. The other rail stays bare; worker layouts retain
 their existing columns. Fleet ignores a marker whose entries carry no role source;
 `peer-message prune-steward-markers [--apply]` lists/removes those, and `peer-steward.py steward off` (or `peer-message release`)
-clears a marker.
+clears the marker of a session that held its role (a predecessor whose role a handover moved
+keeps it and answers `steward=handed-over holder=…`).
 
 `peer-steward start` settles from the requested pane's actual agent when native
 startup reports a timeout or busy pane. A matching harness, requested directory

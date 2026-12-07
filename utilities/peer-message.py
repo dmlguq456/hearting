@@ -5766,6 +5766,41 @@ def _steward_check(name, *args, **kwargs):
         return None
 
 
+def _check_on(harness, session_id):
+    """Put this holder's steward check on (``steward_check.register``) before its marker is
+    written; False only when that registration failed. Without the schedule module or a
+    completion carrier for the harness there is no check, and a grant proceeds as before.
+    The holder's own check record, unreadable or left with another intent, gives way to a
+    new one: no stored record refuses the role for good."""
+    try:
+        import steward_check
+    except ImportError:
+        return True
+    try:
+        from harness_capabilities import parent_completion
+        import peer_obligations
+        carrier = parent_completion(harness).get("carrier")
+        if not carrier or steward_check.register(harness, session_id, ensure_runner=False) is not None:
+            return True
+        store, duty = peer_obligations.ObligationStore(), steward_check.duty_id(harness, session_id)
+        try:
+            current = store.get(duty)
+        except peer_obligations.ObligationError:
+            current = {}
+        if current is None or current.get("intent") == {
+                "kind": steward_check.DUTY_KIND, "identity": {"harness": harness, "session_id": session_id},
+                "carrier": carrier, "schema": 1}:
+            return False  # a passing failure; the next grant tries again
+        fd = store._lock(duty)
+        try:
+            store._record_path(duty).unlink(missing_ok=True)
+        finally:
+            os.close(fd)
+        return steward_check.register(harness, session_id, ensure_runner=False) is not None
+    except Exception:  # noqa: BLE001 - an unknown outcome writes no marker
+        return False
+
+
 def _has_explicit_self_entry(marker):
     try:
         return any(t.get("source") == "explicit" and t.get("kind") == "explicit"
@@ -5832,6 +5867,10 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     path = steward_marker_path(harness, session_id)
 
     def write_locked(repository=None):
+        # The check goes on first, so a marker never shows a steward without one.
+        if not _check_on(harness, session_id):
+            result.update(status="unavailable", reason="check-registration-failed")
+            return False
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with open(path, encoding="utf-8") as fh:
@@ -5984,7 +6023,6 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         return result
     if result["status"] in ("granted", "extended") and result["written"]:
         observe_steward_resume(harness, session_id)
-        _steward_check("register", harness, session_id, ensure_runner=False)
     return result
 
 
@@ -6249,14 +6287,13 @@ def _record_validated_receiver_notice(trailer, recipient, project, summary, refs
     return _record(args, exact_receiver_evidence=proof)
 
 
-def _release_role_relations(harness, session_id, *, seat=None, holder_only=False):
-    """Revoke the role generations ``session_id`` is bound to; return ``(selected, fresh)``.
+def _release_role_relations(harness, session_id, *, seat=None):
+    """Revoke the role generations ``session_id`` holds; return ``(selected, fresh)``.
 
     ``selected`` counts the relations chosen for release (already-released ones are
-    idempotent), ``fresh`` counts those this call actually revoked. ``holder_only``
-    narrows the choice to relations this session currently holds, so a role that was
-    already handed to a successor (origin is this session, holder is not) stays.
-    A relation without a seat key is skipped. Failures raise ``RuntimeError``.
+    idempotent), ``fresh`` counts those this call actually revoked. Only the holder lets
+    a role go: one already handed to a successor (origin is this session, holder is not)
+    stays. A relation without a seat key is skipped. Failures raise ``RuntimeError``.
     """
     import dispatch_seat_handover as handover
     import session_tidy as tidy
@@ -6278,11 +6315,8 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
             relations += [row for row in scoped if handover._role_identity(row) not in known]
     relations_by_seat = {}
     for relation in relations:
-        origin = relation.get("origin") or {}
         holder = relation.get("holder") or {}
-        held = holder.get("harness") == harness and holder.get("sid") == session_id
-        originated = origin.get("harness") == harness and origin.get("sid") == session_id
-        if held or (originated and not holder_only):
+        if (holder.get("harness"), holder.get("sid")) == (harness, session_id):
             key = relation.get("seat_key") or getattr(seat, "key", None)
             if key and relation.get("generation"):
                 bound = dict(relation, seat_key=str(key))
@@ -6292,18 +6326,17 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
     for key, selected in sorted(relations_by_seat.items()):
         with tidy.seat_lock(key):
             ledger_seat = tidy.Seat("pane", key)
-            if holder_only:
-                # The choice above was read outside the seat lock. A same-seat handover
-                # committed meanwhile moved the role to its successor, and a release row
-                # written now would bind to that successor's role. Release only what this
-                # session still holds as the lock sees it.
-                current = handover.resolved_steward_relations(seat_key=key, include_released=True)
-                held_now = {handover._role_identity(row) for row in current
-                            if (row.get("holder") or {}).get("harness") == harness
-                            and (row.get("holder") or {}).get("sid") == session_id}
-                selected = [relation for relation in selected
-                            if handover._role_identity(relation) in held_now]
-                relations_by_seat[key] = selected
+            # The choice above was read outside the seat lock. A same-seat handover
+            # committed meanwhile moved the role to its successor, and a release row
+            # written now would bind to that successor's role. Release only what this
+            # session still holds as the lock sees it.
+            current = handover.resolved_steward_relations(seat_key=key, include_released=True)
+            held_now = {handover._role_identity(row) for row in current
+                        if (row.get("holder") or {}).get("harness") == harness
+                        and (row.get("holder") or {}).get("sid") == session_id}
+            selected = [relation for relation in selected
+                        if handover._role_identity(relation) in held_now]
+            relations_by_seat[key] = selected
             for relation in selected:
                 if not handover.record_steward_release(
                         ledger_seat, harness, session_id,
@@ -6314,15 +6347,42 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
     return sum(len(rows) for rows in relations_by_seat.values()), fresh
 
 
+def open_roles_of(harness, session_id):
+    """Open role relations this session originated or holds: while any is left, its marker stays.
+
+    One held by another session went to a confirmed ``/clear`` successor; only that holder
+    lets it go, and the kept marker keeps the role's seat discoverable."""
+    import dispatch_seat_handover as handover
+    me = {"harness": harness, "sid": session_id}
+    return [row for row in handover.resolved_steward_relations(include_released=False)
+            if me in (row.get("origin"), row.get("holder"))]
+
+
+def steward_successor(harness, session_id):
+    """``harness:sid`` holding a role this session handed over, while it holds no open role itself.
+
+    An old ID resumed with a role of its own again is a holder, not a predecessor."""
+    holders = [row.get("holder") or {} for row in open_roles_of(harness, session_id)]
+    if not holders or {"harness": harness, "sid": session_id} in holders:
+        return None
+    return f"{holders[0].get('harness')}:{holders[0].get('sid')}"
+
+
 def cmd_release(args):
-    """Release this session's role generations before removing its marker projection."""
+    """Release the roles this session holds before removing its marker projection."""
     path = steward_marker_path(args.harness, args.session_id)
     try:
         import dispatch_seat_handover as handover
 
         seat = handover.pane_seat(os.environ, args.harness, args.session_id)
+        # Chosen again under each seat lock: a role a /clear moved first is left to its holder.
         selected, _fresh = _release_role_relations(args.harness, args.session_id, seat=seat)
-
+        # Handed over only when it let nothing of its own go: a released marker never stays.
+        holder = None if selected else steward_successor(args.harness, args.session_id)
+        if holder:
+            args.holder = holder
+            print(f"handed-over holder={holder}")
+            return 0
         try:
             # destructive-ok: reason=caller-requested release after exact generation tombstone; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
             with _steward_grant_lock():
@@ -6541,11 +6601,14 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
     """Settle a closed holder; natural exit retains resumable role history.
 
     Explicit retire/clear let go of the roles it is the holder of,
-    its marker when no role of it remains, its steward-check duty, and the watches it
-    supervised. One routine for retire, a confirmed ``/clear`` and a confirmed lost window.
+    its marker when no role of it remains, the steward-check duty of a role it released,
+    and the watches it supervised. One routine for retire, a confirmed ``/clear`` and a
+    confirmed lost window.
 
     Only relations this session *holds* are revoked; a role already handed to a
-    confirmed successor stays with that successor. A relation failure is reported as
+    confirmed successor stays with that successor, and this session's check duty is then
+    retired by the steward-check runner (`_role_held` reads ``holder-changed``) and
+    registered for the successor. A relation failure is reported as
     ``roles="unresolved"`` and the rest still runs. ``OSError`` propagates so the
     caller can retry the whole (idempotent) routine."""
     import dispatch_seat_handover as handover
@@ -6557,18 +6620,14 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
         summary["marker"] = "retained"
     else:
         try:
-            selected, fresh = _release_role_relations(harness, session_id, holder_only=True)
+            selected, fresh = _release_role_relations(harness, session_id)
             summary["roles"] = selected
         except RuntimeError:
             selected, fresh = 0, 0
             summary["roles"] = "unresolved"
         path = steward_marker_path(harness, session_id)
         if path.exists():
-            remaining = [
-                row for row in handover.resolved_steward_relations(include_released=False)
-                if any((row.get(field) or {}) == {"harness": harness, "sid": session_id}
-                       for field in ("origin", "holder"))]
-            if remaining or summary["roles"] == "unresolved":
+            if open_roles_of(harness, session_id) or summary["roles"] == "unresolved":
                 summary["marker"] = "kept"
             else:
                 try:

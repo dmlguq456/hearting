@@ -2,7 +2,6 @@
 
 Split out of `peer-steward.py`, which re-exports every name defined here.
 """
-import contextlib
 import datetime
 import fcntl
 import hashlib
@@ -614,27 +613,21 @@ def _read_json(path):
         return None
 
 
-@contextlib.contextmanager
-def _observation_lock(paths):
-    """Serialize one read-check-write of a watch observation; yields the current one."""
+def _publish_observation(paths, observation):
+    """Every observation write, one at a time under the watch's observation lock; a stale
+    non-terminal one never replaces a pending end request (retire, closed steward,
+    release). Returns what is stored."""
     fd = _open_lock(paths.lock.with_name(paths.lock.stem + ".observation.lock"))
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         current = _read_json(paths.observation)
-        yield current if isinstance(current, dict) else {}
-    finally:
-        os.close(fd)
-
-
-def _publish_observation(paths, observation):
-    """Every observation write; a stale non-terminal one never replaces a pending end
-    request (retire, closed steward, release). Returns what is stored."""
-    with _observation_lock(paths) as current:
-        if (current.get("state") == "terminal_pending"
+        if (isinstance(current, dict) and current.get("state") == "terminal_pending"
                 and observation.get("state") != "terminal_pending"):
             return current
         _write_json_atomic(paths.observation, observation)
         return observation
+    finally:
+        os.close(fd)
 
 
 def _pid_identity_ok(pid, pid_start):

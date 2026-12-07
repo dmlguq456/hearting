@@ -269,7 +269,7 @@ from capability_route_worktree import (  # noqa: F401
     _prepared_record_worktree, _primary_worktree, _read_preparation_record,
     _record_route_chain, _recorded_preparation_roots, _ref_namespace_conflict, _registry_rows,
     _release_owned_branch, _remote_default_base, _resolve_compose_plan, _result_location_line,
-    _session_campaign_key, _session_latest_route, _stage_route_owner, _worktree_collision,
+    _direct_work_text, _session_campaign_key, _session_latest_route, _stage_route_owner, _worktree_collision,
     _worktree_cwd, _worktree_git, attempt_route_file, caller_open_route,
     compose_campaign_snapshot, compose_command_snapshot, compose_receipt,
     prepare_isolated_worktree, publish_composed_route, resolve_route_argument,
@@ -2224,6 +2224,9 @@ def main():
         if not slug_named:
             a.slug=compose_default_slug(compose_task,field=_compose_slug_field(a, shape, route_plan_binding),
                                         shape=shape)
+        if shape == "direct" and a.prompt_file is None and route_plan_binding is None:
+            # A direct record opened without a task (the commit refusal's command) still names its work.
+            compose_task = _direct_work_text(a.slug, cwd)
         pins,pin_warnings=_filter_top_pins(pins)
         owner_pin=(pins.get("owner") or {}).get("harness")
         compose_args=dict(
@@ -2244,7 +2247,7 @@ def main():
             profile_demands=json.loads(Path(a.profile_demands).read_text()) if a.profile_demands else None,
             explicit_profiles=json.loads(Path(a.explicit_profiles).read_text()) if a.explicit_profiles else None,
             profile=a.profile,
-            work_request={"text":compose_task,"owner_harness":owner_pin} if a.prompt_file else None,
+            work_request={"text":compose_task,"owner_harness":owner_pin} if a.prompt_file or compose_task else None,
             selection_pins=pins or None,route_plan=route_plan_binding,
             execution_scope=a.execution_scope,
             capability_source=capability_source,
@@ -2486,6 +2489,10 @@ def main():
             # queued): the answer continues the route now, in the same call, through the
             # one shared start (a replacement owner receives it).
             result=_continue_after_answer(jobs,attempt,result)
+        if a.message_file and isinstance(frame_raw,dict):
+            from parent_next_directive import new_role_route
+            if line:=new_role_route(frame_raw,agent_home=ROOT):
+                result["new_role_route"]=line   # another role starts its own route; shown, never run here
         print(json.dumps(result,ensure_ascii=False))
         from start_receipt import print_next_line
         print_next_line(result)
