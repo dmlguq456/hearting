@@ -335,6 +335,8 @@ def _print_steward_limited(result):
     """A refused steward grant never fails the command that asked for it; it only says so."""
     if isinstance(result, dict) and result.get("status") == "limited":
         print(peer_message.format_steward_limited(result), file=sys.stderr)
+    elif isinstance(result, dict) and result.get("reason") == "check-registration-failed":
+        print("steward=unavailable reason=check-registration-failed", file=sys.stderr)
 
 
 def _ensure_steward_runner(result):
