@@ -2890,6 +2890,32 @@ print(json.dumps({"queued": bool(queued), "kind": ((duty or {}).get("intent") or
                 self.assertIn("delay = min(15.0, delay * 1.7)", source)
 
 
+class UnwatchRewatchTest(_WatchMixin, unittest.TestCase):
+    """`unwatch` then `watch` of one target before the old observer settles (PR #2190 review)."""
+
+    def test_rewatch_before_the_old_observer_settles_arms_a_new_watch(self):
+        first = self._fields(self._run("watch", self.target, env=self._env("held")).stdout)
+        old_id, observer = first["watch_id"], int(first["pid"])
+        self._wait_for_lock(old_id)
+        os.kill(observer, signal.SIGSTOP)  # the old observer has not taken the request yet
+        try:
+            released = self._run("unwatch", self.target, env=self._env("held"))
+            again = self._fields(self._run("watch", self.target, env=self._env("held")).stdout)
+        finally:
+            os.kill(observer, signal.SIGCONT)
+        self.assertIn("steward-target=released harness=claude session_id=sid-peer watches=1 "
+                      "marker=removed", released.stdout)
+        self.assertEqual(again["state"], "armed")
+        self.assertNotEqual(again["watch_id"], old_id)
+        self.assertEqual(self._wait_for_receipt(old_id)["state"], "released")
+        marker = json.loads(peer_steward.peer_message.steward_marker_path(
+            "claude", "steward-1").read_text())
+        self.assertIn("sid-peer", marker["targets"])
+        self.assertFalse((self.watch_root / f"{again['watch_id']}.receipt.json").exists())
+        self._release()
+        self._wait_for_receipt(again["watch_id"])
+
+
 class WorkerStartedRunnerWatchTest(_WatchMixin, unittest.TestCase):
     """The shared runner is one service of this user. A registered Claude worker's hook may
     start it while that worker reads its own private home (``CLAUDE_CONFIG_DIR`` = its

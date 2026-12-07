@@ -5809,7 +5809,7 @@ _SEAT_UNRESOLVED = object()
 
 
 def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=None,
-                  steward_seat=_SEAT_UNRESOLVED):
+                  steward_seat=_SEAT_UNRESOLVED, admit=None):
     """Raise (or extend) the session's steward marker with one evidence entry.
 
     ``source`` is required and says why the entry counts (`explicit` | `watch` |
@@ -5821,6 +5821,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     The existing grant lock serializes the census and marker write. ``steward_seat`` is the caller's already-proven seat (a dict with
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
+    ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`).
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
@@ -5905,6 +5906,9 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     def decide_and_write():
         try:
             with _steward_grant_lock():
+                if admit is not None and not admit():
+                    result["reason"] = "admission-withdrawn"
+                    return
                 try:
                     with open(path, encoding="utf-8") as fh:
                         marker = json.load(fh)
