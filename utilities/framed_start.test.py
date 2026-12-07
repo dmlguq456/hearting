@@ -1801,10 +1801,13 @@ class FirstLegStateReplayTest(StartBase):
         self.settle()
         route, leg_path = self.leg()
         cycle = self.finish_leg(route, leg_path)
+        projected = RP.project_next_leg(route, cycle)
+        self.assertNotIn("--pin", shlex.split(projected["compose_command"]))
         again = self.replay()
         self.assertEqual((again["state"], again["required_action"]), ("inline", "execute-inline"), again)
         self.assertEqual(again["plan_advanced"]["leg"], 1)
         second, second_path = self.started_leg(again)
+        self.assertNotIn("selection_pins", second)
         self.assertEqual((again["route_id"], second["route_plan"]["index"]), (second["route_id"], 1))
         self.assertEqual(again["cwd"], second["cwd"])
         self.assertIn(second["cwd"], again["next_step"])
@@ -1828,6 +1831,128 @@ class FirstLegStateReplayTest(StartBase):
         self.assertEqual((len(self.leg_routes()), len(self.cursor())), (before, 1))
         self.assertEqual(len(P.list_cycle_records(self.root)), cycle_count)
         self.assertEqual(artifact_journal.target(self.root, second["route_id"]), target)
+
+    REVIEW = {**CODE_STAGED, "graph": ["plan", "execute", "impl-review", "test", "report"]}
+
+    @staticmethod
+    def pin(route, target, harness, source="fixture"):
+        import route_authority
+        route_authority.record_pin_change(
+            route, target=target, pin={"harness": harness, "model": None, "effort": None},
+            by={"harness": "claude", "session_id": "parent"}, source=source, tuples=[], candidates=[])
+
+    @staticmethod
+    def worker_pins(route):
+        """The worker pin each kind of depth-2 launch reads on `route` (CONVENTIONS §2.1)."""
+        import route_authority
+        return {route_authority.sealed_pin_harness(route, worker_type=kind)
+                for kind in ("stage", "review", "support", "test")}
+
+    def finished_first(self, legs):
+        self.set_briefs(legs, legs)
+        self.set_interview({"legs": legs})
+        self.settle()
+        prior, path = self.leg()
+        return prior, path, self.finish_leg(prior, path)
+
+    def test_an_approved_next_leg_inherits_pins_by_target_and_reuses_the_decision(self):
+        prior, path, cycle = self.finished_first([DIRECT, self.REVIEW])
+        self.pin(self.route, "owner", "opencode")
+        self.pin(self.route, "worker", "codex")
+        self.pin(prior, "owner", "claude")
+        decision_before = self.record_path().read_bytes()
+        argv = shlex.split(RP.project_next_leg(prior, cycle)["compose_command"])
+        self.assertEqual([argv[i + 1] for i, value in enumerate(argv) if value == "--pin"],
+                         ["owner=claude", "worker=codex"])
+        with mock.patch("human_wait_state.register_messages") as questions, \
+                mock.patch("dispatch_contract.raise_preview_gate_for_node") as gate, \
+                mock.patch.object(W, "join_selected_attempts", return_value={"state": "timeout", "children": []}):
+            receipt = W.start_work(prior, path, self.jobs, run=self.fake_run)
+            self.assertEqual(receipt["state"], "running", receipt)
+            leg, leg_path = self.started_leg(receipt)
+            import route_authority
+            self.assertEqual(route_authority.sealed_pin_harness(leg, worker_type="owner"), "claude")
+            self.assertEqual(self.worker_pins(leg), {"codex"})
+            from model_profile import route_selection_pin
+            for kind in ("stage", "review"):
+                self.assertEqual(route_selection_pin(leg_path, worker_type=kind, adapter="codex")["status"],
+                                 "harness-only")
+            self.assertEqual(R.proposal_readiness.call_args.args[0]["selection_pins"]["worker"]["harness"], "codex")
+            repeated = W.start_work(prior, path, self.jobs, run=self.fake_run)
+            self.assertEqual(repeated["owner_attempt_id"], receipt["owner_attempt_id"])
+        questions.assert_not_called()
+        gate.assert_not_called()
+        self.assertEqual(len(self.leg_calls), 1)
+        self.assertEqual(self.record_path().read_bytes(), decision_before)
+        self.assertEqual(len(self.cursor()), 1)
+
+    def test_an_inherited_worker_pin_reaches_every_depth2_node_of_the_next_leg(self):
+        # Pinned on the frame before the plan starts: both legs place every depth-2 node on it, as
+        # the first leg always did; a pin given to the next leg itself is every depth-2 worker's too.
+        legs = [CODE_STAGED, self.REVIEW]
+        self.set_briefs(legs, legs)
+        self.set_interview({"legs": legs})
+        self.pin(self.route, "worker", "codex")
+        self.settle()
+        prior, path = self.leg()
+        self.finish_leg(prior, path)
+        leg, _leg_path = W._plan_leg(prior, self.jobs, 1)
+        for route in (prior, leg):
+            depth2 = [node for node in route["nodes"] if node.get("dispatch_depth") == 2]
+            self.assertTrue(depth2)
+            self.assertEqual({node["harness_affinity"] for node in depth2}, {"codex"})
+            self.assertEqual(self.worker_pins(route), {"codex"})
+        self.assertIn("impl-review", {node["id"] for node in leg["nodes"]})
+        self.pin(leg, "worker", "opencode")
+        self.assertEqual(self.worker_pins(leg), {"opencode"})
+
+    def test_a_prepared_next_leg_follows_a_changed_inherited_pin_but_keeps_its_own(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        prior, _path, cycle = self.finished_first([DIRECT, self.REVIEW])
+        self.pin(self.route, "worker", "claude")
+        prepared, prepared_path = W._plan_leg(prior, self.jobs, 1)
+        self.assertEqual(self.worker_pins(prepared), {"claude"})
+        sealed = prepared_path.read_bytes()
+        decision = self.record_path().read_bytes()
+        with patch_split(R, "_pin_change_probe", return_value=([T.nested("claude", "codex")], [])) as probe:
+            self.pin(self.route, "worker", "codex")              # the frame's pin changes
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                again = list(executor.map(lambda _: W._plan_leg(prior, self.jobs, 1), range(2)))
+            self.assertEqual(again, [(prepared, prepared_path), (prepared, prepared_path)])
+            self.assertEqual((self.worker_pins(prepared), probe.call_count), ({"codex"}, 1))
+            self.pin(prior, "worker", "opencode")                # then the leg before it
+            W._plan_leg(prior, self.jobs, 1)
+            self.assertEqual((self.worker_pins(prepared), probe.call_count), ({"opencode"}, 2))
+            self.pin(prepared, "worker", "claude")               # a person moves the leg itself
+            self.assertIn("--pin worker=opencode", RP.project_next_leg(prior, cycle)["compose_command"])
+            W._plan_leg(prior, self.jobs, 1)
+            self.assertEqual((self.worker_pins(prepared), probe.call_count), ({"claude"}, 2))
+        self.assertEqual(self.leg_calls, [])
+        self.assertEqual(len(self.cursor()), 1)
+        self.assertEqual(prepared_path.read_bytes(), sealed)
+        self.assertEqual(self.record_path().read_bytes(), decision)
+
+    def test_a_started_next_leg_keeps_the_pin_it_started_with(self):
+        import route_authority
+
+        prior, path, _cycle = self.finished_first([DIRECT, self.REVIEW])
+        self.pin(prior, "worker", "codex")
+        with patch_split(R, "_pin_change_probe", return_value=([T.nested("claude", "codex")], [])) as probe, \
+                mock.patch.object(W, "join_selected_attempts", return_value={"state": "timeout", "children": []}):
+            started = W.start_work(prior, path, self.jobs, run=self.fake_run)
+            self.assertEqual(started["state"], "running", started)
+            leg, leg_path = self.started_leg(started)
+            sealed = leg_path.read_bytes()
+            self.pin(prior, "worker", "opencode")
+            followed = W.start_work(prior, path, self.jobs, run=self.fake_run)
+            self.assertEqual(followed["owner_attempt_id"], started["owner_attempt_id"])
+            self.assertEqual(W._plan_leg(prior, self.jobs, 1)[1], leg_path)
+        probe.assert_not_called()
+        self.assertEqual(self.worker_pins(leg), {"codex"})
+        self.assertEqual(route_authority.pin_changes(leg), [])
+        self.assertEqual(leg_path.read_bytes(), sealed)
+        self.assertEqual((len(self.leg_calls), len(self.cursor())), (1, 1))
 
     def test_the_next_legs_own_start_arms_its_resume_and_the_finished_leg_arms_none(self):
         self.set_briefs([DIRECT, self.SECOND], [DIRECT, self.SECOND])
