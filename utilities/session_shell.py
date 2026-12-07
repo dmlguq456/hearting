@@ -1712,7 +1712,10 @@ def _panel_steward(binding, request):
                 reasons[key] = reasons["on"]
             elif change["want"]:
                 start = len(out.getvalue())
-                steward.cmd_watch(steward.build_parser().parse_args(["watch", "%s:%s" % key]))
+                # The steward's seat is this window's: the pane proof runs as its confirmed native TUI.
+                watch = steward.build_parser().parse_args(["watch", "%s:%s" % key])
+                watch.steward_caller = binding.get("native_pid")
+                steward.cmd_watch(watch)
                 reasons[key] = refused(out.getvalue()[start:], "not-watched")
             else:
                 reasons[key] = "not-released"

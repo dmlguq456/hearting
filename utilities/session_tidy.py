@@ -777,10 +777,12 @@ def codex_pane_for_session(sid: str, cwd: str = "", source: str = "") -> str:
 
 
 def resolve_seat(harness: Optional[str], cwd=None, env=None, sid: Optional[str] = None,
-                 source: str = "", *, project: bool = True, hook: bool = False) -> Seat:
+                 source: str = "", *, project: bool = True, hook: bool = False,
+                 pid: Optional[int] = None) -> Seat:
     """The pane, native or project seat; ``project=False`` skips the project key (an empty one).
     ``hook``: the caller is the runtime's own hook for ``sid`` (a Codex daemon hook carries no
-    thread id of its own; see ``pane_ownership.codex_caller_binding``)."""
+    thread id of its own; see ``pane_ownership.codex_caller_binding``). ``pid``: the pane proof
+    runs as this process (``verified_pane``), not as the caller."""
     env = os.environ if env is None else env
     live_caller = env is os.environ
     # Outside Herdr, the caller's tmux pane is the hint; the same live proof decides.
@@ -821,13 +823,13 @@ def resolve_seat(harness: Optional[str], cwd=None, env=None, sid: Optional[str] 
     if (live_caller or harness != "codex") and not endpoint_unproven:
         hint = pane
         pane = verified_pane(pane, harness, sid, executable=_herdr_executable(),
-                             server=server, socket_path=socket_path)
+                             server=server, socket_path=socket_path, pid=pid)
         tmux_hint = terminal_tmux_pane(env)
         if not pane and tmux_hint and tmux_hint != hint:
             # A tmux server started under herdr hands its panes a herdr pane id that is not
             # theirs; the pane's own tmux hint gets the same live proof.
             hint, pane = tmux_hint, verified_pane(tmux_hint, harness, sid, executable=_herdr_executable(),
-                                                  server=server, socket_path=socket_path)
+                                                  server=server, socket_path=socket_path, pid=pid)
         if steps:
             steps.update(pane_hint=steps["pane_hint"] or bool(hint), verified_pane=pane or "")
     if pane:

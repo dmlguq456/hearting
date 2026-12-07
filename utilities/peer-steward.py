@@ -3481,6 +3481,13 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
         paths.observation.unlink()
     except FileNotFoundError:
         pass
+    if reason == _TARGET_RELEASED:  # the steward's own act: its `unwatch` or panel already said so
+        import dispatch_seat_handover as handover
+        steward = receipt["steward"]
+        # Bounded like the release's own seat lock; not acknowledged in time, the notice goes out as before.
+        if handover.acknowledge_watch(watch_id, steward.get("harness"), steward.get("session_id"),
+                                      "steward-release", wait=1.0) in ("created", "already"):
+            return receipt
     _prepare_watch_notice(watch_id, arm, receipt)
     return receipt
 
@@ -3739,7 +3746,7 @@ def cmd_watch(args):
     else:
         steward_sid, steward_harness = _current_session_identity()
         steward_project = _project_of(os.getcwd())
-    steward_seat = _steward_seat(steward_harness, steward_sid)
+    steward_seat = _steward_seat(steward_harness, steward_sid, getattr(args, "steward_caller", None))
     target = args.target
     until = list(args.until or [])
     wake = args.wake
@@ -4067,6 +4074,7 @@ def cmd_watch(args):
             "deadline": deadline,
             "observer_protocol": 3,
             "wake": wake,
+            "wake_requested": args.wake,
             "watcher": {},
             "rearmed_from": getattr(args, "rearmed_from", None) or None,
             "rearm_count": int(args.rearm_count or 0),
@@ -4674,6 +4682,9 @@ def cmd_watch_run(args):
         })
         os._exit(0)
     finally:
+        # A wake the runner sends late stays pending to the exit, as before the handler: with the
+        # default action back it would kill this observer before its receipt notice (12-07).
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
         if previous_wakeup is not None:
             with contextlib.suppress(ValueError, OSError):
                 signal.set_wakeup_fd(previous_wakeup)
