@@ -9,18 +9,27 @@ carrier (Claude's hook, Codex's queue, OpenCode's plugin), and one armed with `-
 (나) A release (`unwatch`, a panel SAVE that unchecks, TURN OFF) is the steward's own act: its receipt stays, but the
 steward is not woken or told by the watch; it has the command's output, or the panel's one notice.
 
+(다) The panel backend descends from the shell host, not from the steward's TUI, so the steward's own pane proof refused it
+and a panel watch was armed with no seat, which makes no notice at all. It proves the seat from the window binding it
+checked, running that proof as the binding's TUI: the same seat the steward's own `watch` records (`PanelSeatTest`).
+
 Real `peer-steward` processes against a real native target (`_WatchMixin`: real observer and shared runner, a fake Herdr
-nobody may call), the real hook for Claude, and the panel's real `_panel_steward`. Fixed by stand-ins: the steward's seat
-proof and the Codex queue socket (present on both paths), the panel's list (read from the steward marker), and every
-receiving end (`Shell`: each steward window's shell host and Codex's native queue, recorded; nothing reaches a window).
+nobody may call), the real hook for Claude, and the panel's real `_panel_steward`. Stand-ins: the panel's list (read from
+the steward marker) and every receiving end (`Shell`: each steward window's shell host and Codex's native queue, recorded;
+nothing reaches a window). `PanelWakeTest` also fixes the steward's seat and the Codex queue socket as present on both
+paths; `PanelSeatTest` proves the seat from a real session-shell attachment and binds a real queue socket.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import contextlib
 import importlib.util
 import json
+import shutil
 import signal
+import socket
 import subprocess
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -35,7 +44,11 @@ if FIXTURE is None:
     _FIXTURE_SPEC.loader.exec_module(FIXTURE)
 _WatchMixin, peer_steward, _HERE = FIXTURE._WatchMixin, FIXTURE.peer_steward, FIXTURE._HERE
 sys.modules.setdefault(peer_steward.__name__, peer_steward)
+import pane_ownership  # noqa: E402
 import session_shell  # noqa: E402
+
+# The shared fixture admits any pane (`verified_pane` -> the pane) for its older tests; the seat tests use the real proof.
+REAL_PANE_PROOF = pane_ownership.verified_pane
 
 HOOK = _HERE.parent / "hooks" / "peer-steward-rewake.py"
 STEWARD = {"claude": "steward-1", "codex": "019a0000-0000-7000-8000-0000000000cc", "opencode": "ses-oc-steward"}
@@ -49,7 +62,7 @@ sys.path.insert(0, sys.argv[1])
 spec = importlib.util.spec_from_file_location("ps", sys.argv[1] + "/peer-steward.py")
 ps = importlib.util.module_from_spec(spec); spec.loader.exec_module(ps)
 seat = json.loads(sys.argv[2])
-ps._steward_seat = lambda harness, sid: seat
+ps._steward_seat = lambda harness, sid, caller=None: seat
 ps._codex_queue_present = lambda: True
 sys.exit(ps.main(sys.argv[3:]))
 """
@@ -93,7 +106,7 @@ class Shell:
         return {"status": "queued", "reason": "native-queue-accepted"}
 
 
-class PanelWakeTest(_WatchMixin, unittest.TestCase):
+class _Panel(_WatchMixin):
     def setUp(self):
         super().setUp()
         self.second = self.native_seat("sid-peer2", pane="w1:p8", status="working")
@@ -133,14 +146,21 @@ class PanelWakeTest(_WatchMixin, unittest.TestCase):
         return {"steward": bool(marker) and peer_steward.peer_message.is_steward_marker(marker),
                 "rows": [{"harness": h, "sid": s, "tag": None, "held": (h, s) in held} for h, s in TARGETS]}
 
+    # Tests 1 to 8 fix the steward's seat and the Codex queue as present; tests 9 and 10 prove both (`PanelSeatTest`).
+    proven = False
+
+    def backend_env(self):
+        return self.steward_env(None)
+
     def panel(self, harness, request):
         """The real `_panel_steward` in the panel backend: its environment names no harness session."""
-        steward = peer_steward
-        with mock.patch.dict(os.environ, self.steward_env(None), clear=True), \
+        steward, fixed = peer_steward, contextlib.ExitStack()
+        if not self.proven:
+            fixed.enter_context(mock.patch.object(steward, "_steward_seat", lambda h, s, caller=None: seat(h)))
+            fixed.enter_context(mock.patch.object(steward, "_codex_queue_present", lambda: True))
+        with fixed, mock.patch.dict(os.environ, self.backend_env(), clear=True), \
                 mock.patch.dict(sys.modules, {"hearting_shell_peer_steward": steward}), \
                 mock.patch.object(steward, "_current_session_identity", steward._current_session_identity), \
-                mock.patch.object(steward, "_steward_seat", lambda h, s: seat(h)), \
-                mock.patch.object(steward, "_codex_queue_present", lambda: True), \
                 mock.patch.object(steward, "_from_name", lambda h, s: "steward"), \
                 mock.patch.object(steward, "_prompt_codex_native_owner", lambda sid: None), \
                 mock.patch.object(steward, "_prompt_codex_owner_conflict", lambda sid: False), \
@@ -152,9 +172,13 @@ class PanelWakeTest(_WatchMixin, unittest.TestCase):
                 mock.patch("fleet.session_tags.assigned_tag", lambda h, s: None), \
                 mock.patch("session_tidy.codex_pane_for_session", lambda *a, **k: None), \
                 mock.patch("fleet.session_panel.steward_choices", self.choices):
-            answer = session_shell._panel_steward({"harness": harness, "sid": STEWARD[harness]}, request)
+            answer = session_shell._panel_steward(self.attachment(harness), request)
         self.assertTrue(answer["ok"], answer)
         return answer
+
+    def attachment(self, harness):
+        """The window binding the backend checked before this request (`valid_binding`, its host the parent)."""
+        return {"harness": harness, "sid": STEWARD[harness]}
 
     def panel_watch(self, harness, target=TARGETS[0]):
         before = {path.stem for path in self._arm_records()}
@@ -226,6 +250,8 @@ class PanelWakeTest(_WatchMixin, unittest.TestCase):
         out, err = proc.communicate(payload, timeout=timeout)
         return proc.returncode, out, err
 
+
+class PanelWakeTest(_Panel, unittest.TestCase):
     # -- (가) one carrier for each way a watch is armed ------------------------------------------------------------
 
     def test_1_a_panel_watch_wakes_a_claude_or_opencode_steward_through_the_courier(self):
@@ -381,6 +407,123 @@ class PanelWakeTest(_WatchMixin, unittest.TestCase):
             time.sleep(0.001)
         self.assertEqual((self._wait_for_receipt(watch_id)["state"], self.proc_stat(pid)[2]), ("idle", 0))
         self.one_duty(watch_id)
+
+
+class PanelSeatTest(_Panel, unittest.TestCase):
+    """The panel backend descends from the shell host, not from the steward's TUI, so the steward's own pane proof refused it
+    and every panel watch was armed without a seat: no notice at all. It now proves the seat from the window binding it
+    checked, as that TUI, the same proof the steward's own `watch` runs; from that record an idle target makes the notice.
+
+    Real processes make the session-shell attachment: this test process is its PTY owner (broker), one child its host and one
+    its native TUI (a process named as the harness's TUI, as the readers know one; Claude's with its own session record). Only
+    the terminal's answer about the window is synthetic (`_pane_process_info`: the broker leads the pane's foreground), and
+    the Codex App Server queue is a real socket in the window's Codex home."""
+
+    proven = True
+    PANE = "w1:p7"
+    # Herdr exports its socket with the pane id: the seat key carries that endpoint.
+    WINDOW = {"HERDR_PANE_ID": PANE, "HERDR_SOCKET_PATH": "/tmp/hbt-x/herdr.sock"}
+
+    def setUp(self):
+        super().setUp()
+        proof = mock.patch.object(pane_ownership, "verified_pane", REAL_PANE_PROOF)
+        proof.start()
+        self.addCleanup(proof.stop)
+        self.po = pane_ownership
+        self.broker = session_shell.process(os.getpid())
+        self.host = self.spawn("sleep")
+        claude = self.native_seat(STEWARD["claude"], pane=self.PANE)
+        self.natives = {"claude": session_shell.process(claude.pid), "codex": self.spawn("codex"),
+                        "opencode": self.spawn("opencode")}
+        self.bindings = {harness: self.publish(harness) for harness in HARNESSES}
+        self.info = {"pane_id": self.PANE, "foreground_process_group_id": self.broker["pid"],
+                     "foreground_processes": [{"pid": self.broker["pid"]}, {"pid": self.host["pid"]}]}
+        window = mock.patch.object(pane_ownership, "_pane_process_info",
+                                   side_effect=lambda pane, **_kw: self.info if pane == self.PANE else None)
+        window.start()
+        self.addCleanup(window.stop)
+        self.codex_home = Path(tempfile.mkdtemp(prefix="cx", dir="/tmp"))  # short: a socket path has 107 bytes
+        self.addCleanup(shutil.rmtree, self.codex_home, True)
+        (self.codex_home / "app-server-control").mkdir()
+        queue = socket.socket(socket.AF_UNIX)
+        self.addCleanup(queue.close)
+        queue.bind(str(self.codex_home / "app-server-control" / "app-server-control.sock"))
+
+    def spawn(self, name):
+        """A child of this test process named ``name`` (its own pid, stopped by this test)."""
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("AGENT_", "HERDR_", "TMUX"))}
+        proc = subprocess.Popen([name, "3600"], executable="/bin/sleep", env={**env, **self.WINDOW},
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (proc.kill(), proc.wait(timeout=5)))
+        deadline = time.monotonic() + 5
+        while Path(f"/proc/{proc.pid}/cmdline").read_bytes().split(b"\0")[0] != name.encode():
+            self.assertLess(time.monotonic(), deadline, f"{name} never started")
+            time.sleep(0.01)
+        return session_shell.process(proc.pid)
+
+    def publish(self, harness):
+        native = self.natives[harness]
+        value = {"schema": session_shell.SCHEMA, "harness": harness, "sid": STEWARD[harness], "incarnation": "a" * 32,
+                 "socket": "/tmp/hbt-x/native.sock", "host_pid": self.host["pid"], "host_start": self.host["start"],
+                 "native_pid": native["pid"], "native_start": native["start"],
+                 "broker_pid": self.broker["pid"], "broker_start": self.broker["start"]}
+        path = session_shell.binding_path(harness, value["host_pid"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+        self.addCleanup(path.unlink, True)
+        self.assertTrue(session_shell.valid_binding(value))
+        return value
+
+    def attachment(self, harness):
+        return dict(self.bindings[harness])
+
+    def backend_env(self):
+        # The backend inherits the window's environment (the shell's, plus the shell's own names): its pane, its Codex home.
+        return {**self.steward_env(None), **self.WINDOW, "CODEX_HOME": str(self.codex_home)}
+
+    def direct_seat(self, harness):
+        """The seat the same steward proves for its own `watch`: a tool command under its TUI, in the same window. This
+        process stands for that command, so its nearest runtime is the TUI (which has its terminal); the proof is real."""
+        record = self.po._process(self.natives[harness]["pid"])
+        tui = (*record[:3], record[3] or 34816, *record[4:])
+        runtime, worker = self.po._caller_runtime, self.po._registered_worker
+        with mock.patch.dict(os.environ, {**self.steward_env(harness), **self.WINDOW,
+                                          "CODEX_HOME": str(self.codex_home)}, clear=True), \
+                mock.patch.object(self.po, "_caller_runtime",
+                                  lambda pid, h: (tui, False) if pid == os.getpid() else runtime(pid, h)), \
+                mock.patch.object(self.po, "_registered_worker", lambda pid: pid != os.getpid() and worker(pid)):
+            return peer_steward._steward_seat(harness, STEWARD[harness])
+
+    def test_9_a_panel_watch_records_the_seat_the_steward_proves_for_its_own_watch(self):
+        for harness in HARNESSES:
+            with self.subTest(harness):
+                direct = self.direct_seat(harness)
+                self.assertIn((direct or {}).get("kind"), {"pane", "native"}, direct)
+                self.assertTrue(direct.get("key") and direct.get("endpoint"), direct)
+                arm = self.arm(self.panel_watch(harness))
+                self.assertEqual(arm["steward_seat"], direct)
+                # Codex: with the seat proved here, its App Server queue carries the notice.
+                self.assertEqual((arm["wake"], arm["wake_requested"]), ("queue" if harness == "codex" else "none", "auto"))
+        # A window binding the pane does not join (its foreground is not this attachment's owner) proves no seat.
+        self.info = {**self.info, "foreground_process_group_id": self.host["pid"]}
+        arm = self.arm(self.panel_watch("claude", TARGETS[1]))
+        self.assertEqual((arm["steward_seat"], arm["wake"]), (None, "none"))
+
+    def test_10_from_that_record_an_idle_target_makes_one_notice_and_duty(self):
+        for harness in HARNESSES:
+            with self.subTest(harness):
+                watch_id = self.panel_watch(harness)
+                self.assertIn(self.arm(watch_id)["steward_seat"]["kind"], {"pane", "native"})
+                self.finish(watch_id)
+                duty = self.one_duty(watch_id)
+                self.assertEqual([row["refs"] for row in self.rows(harness, "peer-watch:")], [[f"peer-watch:{watch_id}"]])
+                self.assertEqual(self.undelivered(harness), [])
+                self.run_duty(duty)  # the steward window idle and empty; Codex: its thread's queue
+                ref = duty["intent"]["ref"]
+                carried = self.ends.queued if harness == "codex" else [i[1] for i in self.ends.injected]
+                self.assertEqual(carried.count(ref), 1)
+                self._env("held")
 
 
 if __name__ == "__main__":

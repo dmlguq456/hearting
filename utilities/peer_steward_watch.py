@@ -439,8 +439,10 @@ def _watch_monotonic_deadline(arm, *, wall=None, monotonic=None, boot_id=None):
         return None
 
 
-def _steward_seat(harness, sid):
+def _steward_seat(harness, sid, caller=None):
     """The caller's own pane/native seat, proved without asking Herdr about other panes.
+    ``caller``: the native TUI of a session-shell attachment already confirmed for ``sid`` (the
+    panel backend, no descendant of it, saves for its window); the pane proof runs as that TUI.
 
     Herdr is asked about one pane only: the caller's own, when the caller runs in a
     Herdr window (`HERDR_PANE_ID`). A tmux pane (`TMUX_PANE`) is read through tmux, and a
@@ -472,7 +474,7 @@ def _steward_seat(harness, sid):
             if not window:
                 return None
         import dispatch_seat_handover
-        seat = dispatch_seat_handover.pane_seat(harness=harness, sid=sid)
+        seat = dispatch_seat_handover.pane_seat(harness=harness, sid=sid, pid=caller)
         return seat.as_dict() if seat is not None and seat.kind in {"pane", "native"} else None
     except Exception:
         return None

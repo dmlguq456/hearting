@@ -1810,12 +1810,12 @@ def _seat_of(key: str, snapshot: Optional[dict] = None):
     return st.Seat("pane", key)
 
 
-def pane_seat(env=None, harness: Optional[str] = None, sid: Optional[str] = None):
+def pane_seat(env=None, harness: Optional[str] = None, sid: Optional[str] = None, pid: Optional[int] = None):
     """The proven pane or exact native seat; project seats never hand over."""
     st = _st()
     env = os.environ if env is None else env
     detected, own_sid = st.session_from_env(harness, env)
-    seat = st.resolve_seat(harness or detected, env=env, sid=sid or own_sid, project=False)
+    seat = st.resolve_seat(harness or detected, env=env, sid=sid or own_sid, project=False, pid=pid)
     return seat if seat.kind in ("pane", "native") else None
 
 

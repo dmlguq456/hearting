@@ -3744,7 +3744,7 @@ def cmd_watch(args):
     else:
         steward_sid, steward_harness = _current_session_identity()
         steward_project = _project_of(os.getcwd())
-    steward_seat = _steward_seat(steward_harness, steward_sid)
+    steward_seat = _steward_seat(steward_harness, steward_sid, getattr(args, "steward_caller", None))
     target = args.target
     until = list(args.until or [])
     wake = args.wake
