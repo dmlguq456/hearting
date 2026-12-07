@@ -4244,6 +4244,7 @@ def _retire_deliveries(jobs, rows):
 
 def _retire_bound_work(jobs, view, rows):
     """Check only live processes, open routes and current unread results."""
+    from capacity_auto_resume import _epoch, _route_finished
     from dispatch_attempt_policy import TERMINAL_STATES
     from dispatch_contract import observed_attempt_liveness
     from dispatch_completion_join import route_free_delivery
@@ -4263,13 +4264,34 @@ def _retire_bound_work(jobs, view, rows):
         return tuple(metadata.get(prefix + key, "") for key in ("route_file", "route_id", "route_hash"))
 
     @cache
-    def open_route(path, route, digest):
+    def capacity_timers():
+        with contextlib.suppress(FileNotFoundError):
+            return tuple((jobs.parent / "capacity-resume").iterdir())
+        return ()
+
+    @cache
+    def open_route(path, route, digest, attempt):
         if not all((path, route, digest)):
             raise ValueError("registered-route-unavailable")
         route_path, definition = bound_route(
             {"route_file": path, "route_id": route, "route_hash": digest}, jobs)
         outcome = closed_outcome(route_path, definition)
-        return None if outcome and not outcome.get("finish_pending") else definition
+        if not outcome or outcome.get("finish_pending"):
+            return definition
+        for timer in capacity_timers():
+            if not timer.name.startswith(route + "-") or timer.suffix != ".json":
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                record = json.loads(timer.read_text())
+                if (record["schema"] == "capacity-resume-v1" and record.get("state") == "armed"
+                        and record.get("cause") == "capacity" and record.get("route_id") == route
+                        and record.get("route_file") == str(route_path.resolve())
+                        and record.get("jobs") == str(jobs)
+                        and record.get("source_attempt_id") in {"", attempt}
+                        and record.get("unit_route_hash", digest) == digest
+                        and _epoch(record.get("retry_at")) is not None):
+                    return None if _route_finished(record) else definition
+        return None
 
     @cache
     def latest_attempt(path, route, digest, owner_attempt):
@@ -4309,7 +4331,7 @@ def _retire_bound_work(jobs, view, rows):
             route_open = False
             if status not in TERMINAL_STATES or not route_free_delivery(metadata):
                 path, route, digest = binding(metadata)
-                definition = open_route(path, route, digest)
+                definition = open_route(path, route, digest, attempt)
                 if definition and metadata.get("worker_type") == "owner":
                     current, _ = effective_attempts(jobs, {attempt})
                     route_open = attempt in current

@@ -2529,7 +2529,12 @@ def _owner_completion_state_scoped(jobs, status, metadata, *, selected_registry_
                 from dispatch_notice_state import closed_outcome
                 route = json.loads(request.route_file.read_text())
                 outcome = closed_outcome(request.route_file, route)
-                if outcome and outcome.get("terminal_gate_proven") is True:
+                if outcome:
+                    if (type(outcome.get("terminal_gate_proven")) is not bool
+                            or any(outcome.get(key) is not None and not isinstance(outcome[key], str)
+                                   for key in ("terminal_commit_id", "terminal_owner_attempt_id",
+                                               "terminal_marker_digest", "producer_binding_digest"))):
+                        raise ValueError("route-close-outcome-invalid")
                     identity = dict(route_id=route["route_id"], route_hash=route["route_hash"],
                                     owner_attempt_id=request.owner_attempt_id)
                     marker, binding = state["terminal_marker_digest"], state["producer_binding_digest"]
@@ -2538,7 +2543,8 @@ def _owner_completion_state_scoped(jobs, status, metadata, *, selected_registry_
                         raise ValueError("terminal-checkpoint-binding-mismatch")
                     facts["claimed_close_conflict"] = not _outcome_replay_matches(
                         outcome, **identity, terminal_commit_id=commit,
-                        terminal_marker_digest=marker, producer_binding_digest=binding)
+                        terminal_marker_digest=marker, producer_binding_digest=binding,
+                        allow_partial_history=True)
             elif facts["checkpoint"] == "route-closed":
                 # A deterministic finalize refusal whose recorded lineage
                 # evidence still holds is a proven-permanent block: the same
