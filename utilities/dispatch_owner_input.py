@@ -705,7 +705,12 @@ DELIVERED_STATES = frozenset({"accepted", "turn-completed"})
 
 
 def correction_records(jobs, attempt, states, *, metadata=None):
-    """Read the exact owner's receipt without changing delivery or recovery state."""
+    """Read owner input without changing delivery or recovery state.
+
+    Scope consumers pass the registered owner to verify the receipt and its
+    text. The retained-input reader preserves the stored digest for recovery's
+    existing claim-pin comparison.
+    """
     path = _path(jobs, attempt)
     if path.is_symlink():
         return []
@@ -721,8 +726,8 @@ def correction_records(jobs, attempt, states, *, metadata=None):
             return []
     return [item for item in value.get("requests", [])
             if isinstance(item, dict) and item.get("state") in states
-            and isinstance(item.get("id"), str) and isinstance(item.get("text"), str)
-            and item.get("digest") == _digest(item["text"])]
+            and all(isinstance(item.get(key), str) for key in ("id", "digest", "text"))
+            and (metadata is None or item["digest"] == _digest(item["text"]))]
 
 
 def retained(jobs, attempt):
