@@ -2962,6 +2962,32 @@ class UnwatchRewatchTest(_WatchMixin, unittest.TestCase):
         self.assertEqual(self._wait_for_receipt(armed["watch_id"])["state"], "released")
         self.assertFalse(self._marked())
 
+    def test_a_watch_settled_before_its_grant_still_leaves_its_entry(self):
+        # Only a release refuses the grant. The observer settling first (the target turned
+        # idle, or the watch timed out or lost its pane) leaves the entry a finished watch keeps.
+        mark, marker = peer_steward._mark_observed, peer_steward.peer_message.steward_marker_path("claude", "steward-1")
+        for reason, state in (("watch-deadline", "timeout"), ("pane-exited", "pane-exited"), (None, "idle")):
+            seen = {path.stem for path in self._arm_records()}
+
+            def grant(*args, **kwargs):
+                watch_id = next(path.stem for path in self._arm_records() if path.stem not in seen)
+                if reason is None:
+                    self._wait_for_lock(watch_id)
+                    self._release()
+                else:
+                    peer_steward._write_terminal_watch_receipt(
+                        watch_id, json.loads((self.watch_root / f"{watch_id}.json").read_text()), reason)
+                self.assertEqual(self._wait_for_receipt(watch_id)["state"], state)
+                return mark(*args, **kwargs)
+
+            with self.subTest(state=state), mock.patch.dict(os.environ, self._env("held"), clear=True), \
+                    mock.patch.object(peer_steward, "_mark_observed", grant), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = peer_steward.cmd_watch(peer_steward.build_parser().parse_args(["watch", self.target]))
+                self.assertEqual((rc, self._fields(out.getvalue())["state"]), (0, "armed"))
+                self.assertTrue(self._marked())
+            marker.unlink(missing_ok=True)
+
 
 class WorkerStartedRunnerWatchTest(_WatchMixin, unittest.TestCase):
     """The shared runner is one service of this user. A registered Claude worker's hook may

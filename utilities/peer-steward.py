@@ -3402,10 +3402,13 @@ _WATCH_WAKE_FD = None
 _TARGET_RELEASED = "target-released"  # `unwatch`: the steward let go of one target
 
 
-def _watch_ending(paths):
-    """An end request (read first: its receipt precedes its removal) or a receipt."""
-    return ((_read_json(paths.observation) or {}).get("state") == "terminal_pending"
-            or paths.receipt.exists())
+def _watch_ending(paths, reason=None):
+    """An end request (read first: its receipt precedes its removal) or a receipt, of
+    ``reason`` when one is given."""
+    pending = _read_json(paths.observation) or {}
+    if pending.get("state") == "terminal_pending" and reason in (None, pending.get("reason")):
+        return True
+    return paths.receipt.exists() and reason in (None, (_read_json(paths.receipt) or {}).get("reason"))
 
 
 def _watch_wakeup_signal(_signum, _frame):
@@ -4148,12 +4151,13 @@ def cmd_watch(args):
             to_name=target, kind="watch", ref=args.ref, receipt=watch_id,
             from_identity=(steward_sid, steward_harness, steward_project),
         )
-        # The watcher is armed on a target herdr resolved above: steward evidence.
+        # The watcher is armed on a target herdr resolved above: steward evidence. Only a
+        # release refuses it; a watch already settled (idle, timeout) keeps its entry.
         resolved_name = agent["name"] if agent["name"] != "-" else target
         _mark_observed(agent["harness"], agent["session_id"], resolved_name,
                        from_identity=(steward_sid, steward_harness), pane=agent["pane"],
                        target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat,
-                       server=server, admit=lambda: not _watch_ending(paths))
+                       server=server, admit=lambda: not _watch_ending(paths, _TARGET_RELEASED))
     finally:
         if claim_fd is not None:
             os.close(claim_fd)
@@ -9606,27 +9610,29 @@ def _restore_own_watch_roles(harness, sid):
 def _launch_entries_of(marker, target_harness, target_sid):
     """Name-only `start` entries of this target: the window each recorded, on its own Herdr
     server or tmux socket (else the caller's), holds this one session now by the rule a window
-    address resolves with (`peer_address.pane_seat`), all on one process-table read. A Codex
-    window that shows no session id yet counts when the Codex service names its process as
-    this thread's (`peer_address.presence`)."""
+    address resolves with (`peer_address.window_seat`), all on one process-table read. A Codex
+    window that shows no session id yet counts only when the Codex service, read fresh, gives
+    its process this one root thread. A window that cannot be read raises: its entry stays."""
     import peer_address
     targets = marker.get("targets") if isinstance(marker, dict) else None
     entries = [(key, entry) for key, entry in (targets.items() if isinstance(targets, dict) else ())
                if isinstance(entry, dict) and entry.get("harness") == target_harness
                and not entry.get("session_id") and entry.get("pane")]
-    sessions, owner = (peer_address.native_sessions() if entries else ()), None
-    if entries and target_harness == "codex":
-        with contextlib.suppress(Exception):
-            peer_address._tools_path()
-            from fleet.collectors import codex
-            owner = codex.process_for_thread(target_sid)
+    sessions = peer_address.native_sessions() if entries else ()
+
+    def codex_thread(rows):
+        peer_address._tools_path()
+        from fleet.collectors import codex
+        return {codex._daemon_session_for_process(row["pid"], row["env"], fresh=True) for row in rows}
     found = {}
     for key, entry in entries:
         endpoint = peer_address.caller_endpoint(server=entry.get("server") or _HERDR_SESSION)
         window = peer_address.started_pane_address({**entry, "server": endpoint["server"]}, endpoint)
-        seat = peer_address.pane_seat(window, endpoint, sessions)[0] if window else None
+        seat, reason = peer_address.window_seat(window, endpoint, sessions) if window else (None, None)
+        if reason == "target-observation-unavailable":
+            raise OSError(reason)
         if seat and seat[0] == target_harness and (seat[1] == target_sid or (
-                not seat[1] and owner and owner[0] in {row["pid"] for row in seat[2]})):
+                not seat[1] and target_harness == "codex" and codex_thread(seat[2]) == {target_sid})):
             found[key] = entry
     return found
 
@@ -9638,7 +9644,8 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     grant lock, its SID and launch entries leave the marker, and a last entry gives way to
     `steward on`'s explicit self entry; a watch armed meanwhile keeps them (the later act wins).
     Rerunning the same call finishes a partial release.
-    Returns ``{"status": released|none|failed, "watches", "marker", "reason"}``."""
+    Returns ``{"status": released|none|failed, "watches", "marker": removed|kept|absent|failed,
+    "reason"}``."""
     result = {"status": "none", "watches": 0, "marker": "absent", "reason": None}
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
@@ -9665,9 +9672,11 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             targets = targets if isinstance(targets, dict) else {}
             # A `watch` writes its arm before its grant, so one armed since the pass above
             # is open here: its entries stay, and the marker still matches the open watches.
+            if set(open_watches()) - set(asked):
+                result.update(marker="kept", reason="rewatched")
             drop = [key for key, entry in targets.items() if isinstance(entry, dict) and (
                 (entry.get("harness"), entry.get("session_id")) == (target_harness, target_sid)
-                or launched.get(key) == entry)] if not set(open_watches()) - set(asked) else []
+                or launched.get(key) == entry)] if result["marker"] != "kept" else []
             if drop:
                 for key in drop:
                     targets.pop(key)
@@ -9687,7 +9696,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     if result["watches"] or result["marker"] == "removed":
         result["status"] = "released"
     else:
-        result["reason"] = "not-supervised"
+        result["reason"] = result["reason"] or "not-supervised"
     return result
 
 

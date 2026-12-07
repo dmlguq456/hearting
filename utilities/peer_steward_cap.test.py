@@ -416,6 +416,43 @@ class PeerStewardWiringTest(GrantFixture):
             self.assertEqual(real._store().get(real.duty_id("claude", "s1"))["state"], "pending")
             self.assertEqual(screen(), (["kid"], True))
 
+    def test_a_stale_or_unreadable_check_record_gives_way_and_a_passing_failure_says_so(self):
+        """No stored check record refuses the role for good; a passing failure is one line."""
+        spec = importlib.util.spec_from_file_location("steward_check", _HERE / "steward_check.py")
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        import peer_obligations
+        from harness_capabilities import parent_completion
+        self.session("s1", self.primary)
+        self.session("kid", self.primary, harness="codex")
+        kid = {"harness": "codex", "session_id": "kid", "name": "kid"}
+        with mock.patch.dict(sys.modules, {"steward_check": real}):
+            store, duty = real._store(), real.duty_id("claude", "s1")
+            for stale in ("another-intent", "unreadable"):
+                with self.subTest(stale=stale):
+                    store._record_path(duty).unlink(missing_ok=True)
+                    if stale == "another-intent":  # e.g. written before a carrier was renamed
+                        store.create(duty, real.DUTY_KIND, {"harness": "claude", "session_id": "s1"},
+                                     {"carrier": "renamed-carrier", "schema": 1})
+                    else:
+                        store._record_path(duty).write_text("{", encoding="utf-8")
+                    self.assertTrue(self.grant("s1", source="watch", to=kid, steward_seat=None)["written"])
+                    record = store.get(duty)
+                    self.assertEqual((record["state"], record["intent"]["carrier"]),
+                                     ("pending", parent_completion("claude")["carrier"]))
+                    self.assertEqual(fleet_steward.role_flag("claude", "s1", sessions=list(self.rows)), True)
+            # A passing store failure refuses the grant; `watch`/`wait` and `start` say so.
+            peer_message.steward_marker_path("claude", "s1").unlink()
+            with mock.patch.object(peer_obligations.ObligationStore, "create", side_effect=OSError(28, "full")), \
+                    mock.patch.object(peer_steward, "_current_session_identity", return_value=("s1", "claude")), \
+                    mock.patch.object(peer_steward, "_record"), contextlib.redirect_stderr(io.StringIO()) as err:
+                peer_steward._mark_observed("codex", "kid", "kid", steward_seat=None)
+                peer_steward._mark_started(SimpleNamespace(kind="codex", name="kid", pane=None,
+                                                           cwd=str(self.primary)), "kid", "bypass")
+            self.assertEqual(err.getvalue().splitlines(),
+                             ["steward=unavailable reason=check-registration-failed"] * 2)
+            self.assertFalse(self.marker_exists("s1"))
+
     def test_steward_check_command_delegates_to_the_schedule_module(self):
         with self.identity("s1"):
             self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="check")), 0)

@@ -299,7 +299,7 @@ def pane_sessions(target, endpoint, sessions=None):
     return [row for row in matches if row.get("binding") is not None or not _service_hosted(row["pid"])]
 
 
-def pane_seat(target, endpoint, sessions=None):
+def window_seat(target, endpoint, sessions=None):
     """The one native seat ``(harness, sid, rows)`` a window holds now, else ``(None, reason)``.
 
     ``sid`` is ``""`` while that session's id is not seen; ``sessions`` is one already-read
@@ -315,7 +315,7 @@ def pane_seat(target, endpoint, sessions=None):
 
 
 def _resolve_pane(target, endpoint):
-    seat, reason = pane_seat(target, endpoint)
+    seat, reason = window_seat(target, endpoint)
     if seat is None or not seat[1]:
         return None, reason or "target-session-unresolved"
     return _identity(seat[0], seat[1], pane=target), None
