@@ -504,7 +504,7 @@ def resume_recovered_resource_owner(route, ledger):
                 submitted = INPUT.submit(armed["jobs"], owner,
                     f"The recovered resource watch proved {node} completed successfully for run {row['run_id']}. "
                     "Continue the same sealed route from its resource completion marker and pending successors. "
-                    "Preserve this run; do not launch its payload again.", request_id=request)
+                    "Preserve this run; do not launch its payload again.", request_id=request, runtime_notice=True)
                 if submitted.get("retained"):
                     # No parent SID injection or second resume scheduler here.
                     # The existing carrier claims this notice and owns continuation.
