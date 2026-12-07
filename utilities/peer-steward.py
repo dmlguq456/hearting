@@ -3155,10 +3155,12 @@ def cmd_retire(args):
         return finish(reason or f"agent-{retire_state}-{state_source}", pending=True)
     # From here the booked pane and its booked attachment are read as themselves: a
     # target's name finds no shell seat, and the framed pane would read as an empty box.
-    readiness = _pane_readiness(pane, state, expected_harness=harness,
-                                expected_sid=ident["session_id"],
-                                purpose="retire",
-                                unselected_seat=booked_foreground)
+    def retire_readiness():
+        return _pane_readiness(pane, state, expected_harness=harness, expected_pane=pane,
+                               expected_sid=ident["session_id"], purpose="retire",
+                               unselected_seat=booked_foreground)
+
+    readiness = retire_readiness()
     if readiness.state != "ready":
         return finish(readiness.reason, pending=True, blockers=readiness.blockers)
     identity = _retire_foreground(pane, harness)
@@ -3187,6 +3189,10 @@ def cmd_retire(args):
     duty = claimed
     sent = 0
     try:
+        readiness = retire_readiness()
+        if readiness.state != "ready":
+            _retire_send_stopped(store, duty_id, readiness.reason, sent)
+            return finish(readiness.reason, pending=True, blockers=readiness.blockers)
         for index, (operation, value) in enumerate(_RETIRE_ACTIONS[harness]):
             stop = (_retire_input_arrived(pane, harness, ident, identity, booked_foreground,
                                           seen.get("epoch"))

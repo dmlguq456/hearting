@@ -245,6 +245,10 @@ Additional code-entry gates:
 - for app mode, treat design tokens and handoff artifacts as source contracts, not suggestions;
 - for destructive DB/schema/migration work, explain the command and risk, but do not auto-run destructive operations without explicit user approval;
 - for every approved start whose selected graph changes source, use the common preparation boundary in `core/OPERATIONS.md` before collecting eligibility evidence, sealing, publishing, or launching. It applies to direct and team work, explicit or omitted primary cwd, first source-changing framed legs, and successor/printed next-leg starts. A framed start also prepares its read cwd: on an implicit linked cwd, dirty or unmerged state is retained for frame reading without approving a source-changing leg to use it; that leg still needs the existing proposed `cwd` approval. The first source-changing leg carries forward the frame's newly allocated worktree when that allocation is sealed. New independent work starts from the commit SHA resolved by a successful fetch of the remote default; when there are no remotes, it uses the primary worktree's current `HEAD` commit without fetching. Explicit approved task worktrees and exact saved route/cursor/receipt/continuation state retain their existing changes and identity. Probe the final cwd and seal only tuples whose `checked_worktree` exactly matches the route `cwd`. Source-changing preparation failure prevents publication and launch and remains retryable through the same start; framed-start preparation failure records a one-line reason and continues from the original cwd.
+- a sealed Git route can reopen its approved worktree after device numbers change.
+  Recheck the canonical paths, inodes, Git directory links, and any saved filesystem
+  and directory-handle identity. Older seals use the saved paths and inodes with
+  the live Git common directory link. Live paths must still name the open directories.
 - after main/orchestrator merges, verifies the integrated tree, and pushes the
   integration ref, invoke the guarded worktree cleanup check/apply path; never
   infer cleanup eligibility from a runtime session-end event.

@@ -39,6 +39,14 @@ The route records a field like every route. It is the unit head's `field:` (`fie
 
 The node writes only under the cycle's `units/unit/**`: its report and, for a `writes: output` unit, the files it makes (its first instruction names that folder as the unit text's `{output_dir}`, `{out_dir}` or assigned artifact path). No unit route creates a new worktree or commits: the leg reads the caller's. What a leg made is material, not a checked result; bringing it into the source is the caller's.
 
+### Local verification
+
+On Linux, standalone Codex `qa/test` and `qa/code-review` can bind and connect
+to TCP listeners they create inside their command network namespace. The proxy
+denies host localhost and outbound destinations for these units. The
+verification runner reports when an NVIDIA device is hidden. The requesting
+session can run its approved host check and include the output in the brief.
+
 ## Launch and end
 
 - **Launch.** The depth-0 session (no owner above it) starts the leg through the same path that starts a frame leg: `compose --start --unit <family/name> --prompt-file <brief>` seals the route and starts the one attempt, `capability-route.py start --route <id>` starts or follows it again, and a second start launches nothing twice. A leg ended on a negative verdict or a pass may be asked for another turn (below). The worker's first instruction is the unit's text (stance and body), the dispatch facts, a few of the kernel's safety lines (its role, guards and scope, what it leaves to the supervisor, scratch), the brief as written, the node's declared scope and how to end; nothing the owner reads is added. The model grade is the one a team route gives that unit (the grade the shipped recipes declare for it; `--profile` wins).
