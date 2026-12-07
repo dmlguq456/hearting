@@ -1376,13 +1376,16 @@ def _unlink_torn_ack(path: Path, identity) -> bool:
 
 
 def resolved_watch_references(harness: Optional[str] = None, sid: Optional[str] = None, *,
-                              seat_key: Optional[str] = None) -> list[dict]:
-    """Return exact, unresolved watch duties and their current confirmed recipient."""
+                              seat_key: Optional[str] = None, strict: bool = False) -> list[dict]:
+    """Return exact, unresolved watch duties and their current confirmed recipient
+    (``strict``: a failed read raises instead of reading as none)."""
     try:
         pm = _peer_message()
         states = _watch_states(seat_key)
         roots = _watch_roots(pm)
     except Exception:  # noqa: BLE001
+        if strict:
+            raise
         return []
     arms: dict[str, dict] = {}
     for root in roots:
