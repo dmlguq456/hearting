@@ -1132,7 +1132,9 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
             self.jobs, self.route["route_id"], self.review_node["id"], route=self.route)
         same_source_prompt = DISPATCH_NODE.round_protocol_block(
             same_a.budget, prior_rows, "review", self.review_node["id"])
-        self.assertIn("This is a correction round", same_source_prompt)
+        # Two PASS verdicts leave no 🔴 list open: the spent budget is not a correction round.
+        self.assertIn("independent first review", same_source_prompt)
+        self.assertNotIn("This is a correction round", same_source_prompt)
 
         # A pre-change PASS attempt finishes after B. Its exact launch binding
         # is retained and must not overwrite the canonical B completion.

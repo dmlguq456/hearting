@@ -952,6 +952,45 @@ def sealed_intent_prompt(args) -> str:
     return work_intent.request_block(route, getattr(args, "route_node", None))
 
 
+def owner_correction_prompt(args, *, caller=None) -> str:
+    """Render input for a child of the exact registered route owner."""
+    from dispatch_completion_join import JoinContractError, exact_attempt_row
+    from dispatch_owner_input import child_correction_text
+    from dispatch_replacement import _directory, launch_input
+    from owner_route_binding import CURRENT_ROUTE_STATUSES, resolve_owner_route_lifecycle
+
+    jobs = getattr(args, "jobs_path", None) or getattr(args, "jobs", None)
+    attempt = caller or getattr(args, "parent_attempt_id", None)
+    if not jobs or not attempt:
+        return ""
+    jobs = Path(jobs)
+    try:
+        owner = exact_attempt_row(jobs, attempt)
+        meta = owner.metadata
+        if (owner.status not in {"open", "running"} or meta.get("launch_started") != "1"
+                or (meta.get("worker_type"), meta.get("dispatch_depth")) != ("owner", "1")):
+            return ""
+        binding, status = resolve_owner_route_lifecycle(jobs, owner_attempt_id=attempt)
+        if not binding or status not in CURRENT_ROUTE_STATUSES:
+            return ""
+        if caller:
+            from dispatch_contract import _parent_liveness_evidence
+            if (Path(owner.raw.split("\t")[3]).resolve() != Path(args.worktree).resolve()
+                    or not _parent_liveness_evidence(jobs, meta)[0]):
+                return ""
+        elif (binding.route_id, binding.route_hash) != (args.route_id, getattr(args, "route_hash", None)):
+            return ""
+    except (JoinContractError, OSError, ValueError):
+        return ""
+    refs = []
+    if meta.get("replacement_input_digest"):
+        try:
+            refs = launch_input(jobs, attempt, meta).get("correction_refs", [])
+        except (OSError, ValueError):
+            refs = [[str(_directory(jobs) / "inputs" / f"{attempt}.json"), "", ""]]
+    return child_correction_text(jobs, attempt, meta, refs)
+
+
 def released_task_prompt(args) -> str:
     """Carry the same released task across owner/stage and runtime boundaries.
 
@@ -966,17 +1005,18 @@ def released_task_prompt(args) -> str:
     route_id = getattr(args, "route_id", None) or getattr(binding, "route_id", None)
     if not route_id:
         return ""
+    corrections = owner_correction_prompt(args) if getattr(args, "worker_type", None) != "owner" else ""
     import frame_interview as interview
     import workflow_state as workflow
 
     jobs = getattr(args, "jobs", None)
     if jobs is not None and not Path(jobs).expanduser().exists():
-        return sealed_intent_prompt(args)  # A fresh registry preview has no recorded release.
+        return sealed_intent_prompt(args) + corrections  # A preview may have no recorded release.
     ledger = workflow.WorkflowLedger(route_id, jobs=jobs)
     resolution = workflow.human_gate_resolution(ledger.journal(), "frame-review")
     if resolution["status"] != "proceed" or not resolution.get("interview"):
         # No release on this route (a leg, quick or staged route): the intent sealed at start.
-        return sealed_intent_prompt(args)
+        return sealed_intent_prompt(args) + corrections
     artifact = str(resolution.get("artifact") or "")
     try:
         source = Path(artifact)
@@ -1006,7 +1046,7 @@ def released_task_prompt(args) -> str:
         "expand nor shrink it. Quick examples and concise reporting are procedure "
         "defaults, not scope changes. Cite "
         "applicable decision ids in the output.\n\n"
-        f"{intent}\n"
+        f"{intent}\n{corrections}"
     )
 
 

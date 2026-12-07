@@ -3356,6 +3356,29 @@ class DispatchBatchTest(unittest.TestCase):
                 rows, _independence, _diagnostics = self._assign_gated(route)
                 self.assertNotIn("claude", {row[1] for row in rows})
 
+    def test_a_later_plan_legs_worker_pin_places_every_member(self):
+        # CONVENTIONS §2.1: a worker pin is every depth-2 worker of its route, on any leg of a plan.
+        for index in (0, 1):
+            for kind in ("stage-worker", "review-worker"):
+                with self.subTest(index=index, kind=kind):
+                    route = self._pinned_balanced_route(pin="claude")
+                    route["route_plan"] = {"index": index}
+                    for node in route["nodes"]:
+                        node["kind"] = kind
+                    rows, _, _ = self._assign_gated(route)
+                    self.assertEqual({row[1] for row in rows}, {"claude"})
+                    rows, _, _ = self._assign_gated(route, limits={"claude": {"reset_epoch": 9999999999}})
+                    self.assertNotIn("claude", {row[1] for row in rows})
+
+    def test_an_unpinned_later_plan_leg_places_as_its_first(self):
+        placed = []
+        for index in (0, 1):
+            route = self._pinned_balanced_route()
+            route["route_plan"] = {"index": index}
+            placed.append(self._assign_gated(route))
+        self.assertEqual(placed[0], placed[1])
+        self.assertNotIn("claude", {row[1] for row in placed[1][0]})
+
     def test_a_sealed_worker_pin_at_its_limit_or_without_evidence_keeps_todays_placement(self):
         route = self._pinned_balanced_route(pin="claude")
         rows, _independence, diagnostics = self._assign_gated(

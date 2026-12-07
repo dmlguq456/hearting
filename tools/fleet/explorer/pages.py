@@ -512,7 +512,7 @@ def _linked_sessions(vm, tag):
 def _peer_groups(vm, tag):
     """``[(supervisor tag, [supervised tags])]`` for the PEERS line of ``tag``'s window: each supervisor with this session as
     the supervised one, then this session with the sessions it supervises. The relation is the registered steward
-    one between live sessions of one repository, as the steward columns read it (``peer_edges["supervision"]``)."""
+    one between live sessions wherever each is registered now, as the panel reads it (``peer_edges["supervision"]``)."""
     edges = vm.peer_edges if isinstance(vm.peer_edges, Mapping) else {}
     supervision = edges.get("supervision") if isinstance(edges.get("supervision"), Mapping) else {}
     groups = [(str(steward), [tag]) for steward, targets in supervision.items()

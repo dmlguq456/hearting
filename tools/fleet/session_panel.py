@@ -1120,7 +1120,11 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         # 11-17 (route row 5): a frame route whose two legs are done waits for the person's direction.
         "direction_wait",
         # 12-02: the tab row's names (the panel draws `작업 │ 요청 │ 기록` when a backend sends none).
-        "tab_work", "tab_requests", "tab_records")}
+        "tab_work", "tab_requests", "tab_records",
+        # 12-07: the steward popup's keys, lines and reasons (its title and buttons are fixed words, as a section's name).
+        "popup_steward", "steward_none", "steward_turn_on", "steward_saving", "steward_turning_off", "steward_failed",
+        *("steward_" + why for why in ("limited", "target_gone", "not_on", "not_watched", "not_released", "not_off",
+                                       "action_pending", "action_unavailable")))}
     # Fixed words are English in every language (spec rule 3).
     labels.update(settings="Settings", routes="route", context="context", route_line="route line", worker_box="worker box",
                   rule_motion="rule motion")
@@ -1182,3 +1186,26 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
             "session": session_status(values, max(20, columns - 4)),
             "brief": session_brief(values),
             "status": status_lines(values, max(20, columns - 4), wrap_long=True)}
+
+
+def steward_choices(harness, sid):
+    """The steward popup's list (12-07, panel supervision piece D): this repository's open sessions but this one (a linked
+    worktree is the same repository) and every target this session holds wherever its folder is registered now (plan
+    scene 6), a held one checked. Fleet's number is for the eye; a row is its harness and session id."""
+    from .collectors import herdr, steward
+    from .session_tags import assigned_tag
+    me, rows = (harness, sid), steward._projection_sessions()
+    repository = steward.repository_for_session(harness, sid, sessions=rows)
+    agents, seen = herdr.list_agents(), steward.end_observation()
+    evidence = getattr(steward._peer_message_module(), "steward_evidence_targets", None)
+    targets = steward.role_targets(harness, sid, sessions=rows, include_native=True)
+    held = {(str(target.get("harness") or "").lower(), target.get("session_id"))
+            for target in [*(evidence(steward.read_markers().get(me)) if evidence else ()), *targets]
+            if target.get("session_id")}
+    live = {(row.harness, row.session_id) for row in rows if row.session_id and repository
+            and steward._repository_key(row.cwd) == repository
+            and steward.session_liveness(row.harness, row.session_id, agents=agents, observation=seen) != "ended"}
+    keys = sorted((key for key in (live | held) - {me} if key[0] in ("claude", "codex", "opencode")),
+                  key=lambda key: (str(assigned_tag(*key) or "~"), key))
+    return {"steward": bool(steward.role_flag(harness, sid, sessions=rows, _targets=targets)),
+            "rows": [{"harness": h, "sid": s, "tag": assigned_tag(h, s), "held": (h, s) in held} for h, s in keys]}

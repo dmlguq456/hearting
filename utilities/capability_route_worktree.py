@@ -1310,6 +1310,13 @@ def _session_latest_route(artifact_root, event="compose"):
     return None
 
 
+def _direct_work_text(slug, cwd):
+    """The words of a direct record opened without a task (the commit refusal's command): what the
+    record is for, its slug in its folder. The gate refuses only where this session holds no route,
+    so any earlier request of the session's belongs to another folder and is not carried here."""
+    return f"{slug} in {Path(cwd or '.').resolve().name}\n"
+
+
 def _session_campaign_key(artifact_root):
     """The campaign key of this session's latest route in the same artifact root, or None.
 

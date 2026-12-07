@@ -4954,6 +4954,37 @@ class FallbackTest(unittest.TestCase):
     # a pin for another target is not a worker pin
     route["selection_pins"]={"contract_version":1,"owner":{"harness":"claude","model":None,"effort":None}}
     self.assertEqual(self.skipped(self.ordered(route,node)[0]),([],[]))
+ def test_a_later_plan_legs_worker_pin_filters_every_step(self):
+  # CONVENTIONS §2.1: a worker pin is every depth-2 worker of its route, on any leg of a plan.
+  for allocation in (False,True):
+   for kind in ("pipeline-stage","review-worker"):
+    with self.subTest(allocation=allocation,kind=kind):
+     route=self.pin_route("codex",allocation)
+     route["route_plan"]={"index":1}
+     hops,_context=self.ordered(route,{**self.pin_node("claude"),"kind":kind})
+     self.assertEqual(self.launchable(hops),["codex"])
+ def test_a_later_plan_legs_review_tries_its_pinned_harness_past_a_model_hold(self):
+  # A sealed worker pin is not moved by automatic provider/model eligibility, on any leg:
+  # the review step tries the pinned OpenCode instead of skipping it as held.
+  import dispatch_capacity_evidence as CE
+  hold="limited(provider-model-unverified:openai-provider-model-unverified)"
+  for index in (0,1):
+   with self.subTest(index=index):
+    self.tearDown();self.setUp()
+    with self.dispatch_env():
+     path=self.route(tuples=[self.tuple(harness,"supported") for harness in ("codex","claude","opencode")])
+     route=json.loads(path.read_text(encoding="utf-8"))
+     del route["dispatch_allocation"]
+     route["selection_pins"]={"contract_version":1,"worker":{"harness":"opencode","model":None,"effort":None}}
+     route["route_plan"]={"decision":"plans/decision.json","digest":"sha256:"+"0"*64,"index":index}
+     route["route_hash"]=R.route_hash(route)
+     route["route_id"]=R.ROUTE_IDENTITY.route_id_from_hash(route["route_hash"])
+     path.write_text(json.dumps(route),encoding="utf-8")
+     with mock.patch.object(CE,"model_hold",side_effect=lambda harness,profile,**_: hold if harness=="opencode" else None):
+      code,printed=self.run_review_inline(path)
+    trace=next(line for line in printed if line.startswith("attempt_trace="))
+    self.assertNotIn("skipped-usage-",trace)
+    self.assertIn("/opencode/conductor:direct:exit-65",trace)   # tried, the fixture wrapper's exit
  def test_a_failed_pinned_harness_stops_with_worker_pin_unavailable(self):
   with self.dispatch_env():
    path,route,_node=self.standard_route()
