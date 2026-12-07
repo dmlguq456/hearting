@@ -258,14 +258,23 @@ word, 2026-11-11, restored 2026-11-15; without MESSAGES MEM keeps to the bottom,
 neither the rows left over are below the last section). The top border carries Fleet's row head for this
 session on the left: the state glyph (a spinner while it works or an answer is
 being typed in for the person, `●` idle, `◑` waiting on a dialog or question),
-the session number (`[e9]`), the harness name in its Fleet hue and, for a
-steward, Fleet's `⚑` followed by two cells before the line (a steward's number takes Fleet's steward color, fixed,
-as on Fleet's session row); the state has no word, its glyph and number share the
+the session number (`[e9]`), beside it the steward button (12-07, panel supervision piece D: a steward's `⚑`, else a dim
+`⚐`, either followed by one more cell, as `⚑` is drawn two cells wide in some terminals) and the harness name in its Fleet hue
+(a steward's number takes Fleet's steward color, fixed, as on Fleet's session row); the state has no word, its glyph and number share the
 state's color (11-18: but a spinning glyph is in the session's harness color, `hb_*`: Claude 209, Codex 147, OpenCode 153; the same for every
 working spinner on a line that names its harness: a route's owner and worker rows and a frame leg here, Fleet's SESSIONS rows, route rows and
 PEERS cards; a route's first-line `●`, a stopped, waiting or finished mark and a line with no known harness keep the state's color), and the three
-glyph shapes still differ in `mono` and under `NO_COLOR`. Short of cells the steward mark goes first, then the harness, then
-the number; the glyph stays. Right of that head the border is the line alone:
+glyph shapes still differ in `mono` and under `NO_COLOR`. Short of cells the harness goes first, then the glyph; the number
+and the flag stay. A press on the flag opens the steward popup: this repository's open sessions but this window (a linked
+worktree is the same repository) and every target the session holds wherever its folder is registered now, held ones
+checked, each row its number (in its harness hue), its harness and a check box (no state). Space or Enter checks a row or
+presses SAVE or TURN OFF (↑↓ Tab move, Esc closes; no key reaches the native). SAVE sends only the rows whose check differs
+from the list as read, by harness and session id, through the existing steward commands alone (`steward on` before a first
+target, and refused it arms no watch; `watch` for a new check, `release_steward_target` for one taken off), after this window
+and the targets are read again; TURN OFF lets every target go, then `steward off` (a target not let go stops it there). Each
+row sent is then told ✓ or ✕ from the relation read again (a release that failed stays ✕), never from a command's exit code,
+and the flag follows at once; the work is waited for however long it takes. Its keys, lines and reasons are the panel's
+words (`labels`, English or Korean); the title and the two buttons are fixed words. Right of that head the border is the line alone:
 the gear `⚙` stands on the panel's last row inside, three cells left of the fold button `▾`
 at its right end, beside 5h/7d and the model windows (`5h … │ 7d … │
 fable 70%`, the model word in its model color), and that row stays however

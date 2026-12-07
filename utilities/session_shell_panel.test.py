@@ -425,7 +425,8 @@ const text=v=>v.rows.map(r=>r.map(x=>x.text).join(''));
 // Spec rule 29 (a): Fleet's session-row head on the left of the top border (glyph,
 // number, harness); no state word; HEARTING only in settings. Spec rule 49 (a): no gear on the
 // border; it stands at the right end of the last row inside, the fold button `▾` at its right end.
-for(const [state,want] of [['idle','┌ ● [e9] claude ─'],['working','┌ ⠙ [e9] claude ─'],['blocked','┌ ◑ [e9] claude ─'],['unknown','┌ [e9] claude ─'],[undefined,'┌ [e9] claude ─']]){
+// (12-07, panel supervision piece D: the steward button, a dim `⚐` when not supervising, stands beside the number.)
+for(const [state,want] of [['idle','┌ ● [e9] ⚐  claude ─'],['working','┌ ⠙ [e9] ⚐  claude ─'],['blocked','┌ ◑ [e9] ⚐  claude ─'],['unknown','┌ [e9] ⚐  claude ─'],[undefined,'┌ [e9] ⚐  claude ─']]){
  const rows=text(paint({state,frame:1,model:{tag:'[e9]'}}));assert(rows[0].startsWith(want),state+' '+rows[0]);
  assert(!/running|idle|waiting/.test(rows[0]),rows[0]);
  assert(rows[0].endsWith('─┐')&&!rows[0].includes('⚙')&&!rows.join('').includes('Settings')&&!rows.join('').includes('HEARTING'),rows[0]);
@@ -440,8 +441,9 @@ for(const [frame,key] of [[0,'tag_steward'],[10,'tag_steward_dim']]){
  assert(!number.beat&&number.foreground===219&&number.bold&&!number.dim,frame+' '+JSON.stringify(number));
  assert(v.animated,'an idle steward still keeps the beat');
 }
-// Narrow: (11-18: two cells stand after the flag) the steward mark goes first, then the harness, then the number; the glyph stays.
-for(const [width,want] of [[21,'┌ ● [e9] claude ⚑  ─'],[20,'┌ ● [e9] claude ─'],[17,'┌ ● [e9] ─']]){
+// Narrow: (11-18: two cells stand after the flag) (12-07: the flag beside the number, the steward button) the harness goes first, then
+// the glyph; the number and the flag stay.
+for(const [width,want] of [[21,'┌ ● [e9] ⚑  claude ─'],[20,'┌ ● [e9] ⚑  ─'],[13,'┌ [e9] ⚑  ─']]){
  const row=text(view.render({width,height:12,side:true,sid:'s',harness:'claude',configuration:{},model:{tag:'[e9]',steward:true},state:'idle',questions:()=>[]}))[0];
  assert(row.startsWith(want),width+' '+row);
 }
