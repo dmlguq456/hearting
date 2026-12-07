@@ -2530,11 +2530,15 @@ def _owner_completion_state_scoped(jobs, status, metadata, *, selected_registry_
                 route = json.loads(request.route_file.read_text())
                 outcome = closed_outcome(request.route_file, route)
                 if outcome:
-                    if (type(outcome.get("terminal_gate_proven")) is not bool
-                            or any(outcome.get(key) is not None and not isinstance(outcome[key], str)
-                                   for key in ("terminal_commit_id", "terminal_owner_attempt_id",
-                                               "terminal_marker_digest", "producer_binding_digest"))):
+                    if type(outcome.get("terminal_gate_proven")) is not bool:
                         raise ValueError("route-close-outcome-invalid")
+                    if "terminal_owner_attempt_id" in outcome:
+                        owner = _component(outcome["terminal_owner_attempt_id"], "owner")
+                        if owner == "-":
+                            raise ValueError("route-close-outcome-invalid")
+                    for key in ("terminal_commit_id", "terminal_marker_digest", "producer_binding_digest"):
+                        if key in outcome and not re.fullmatch(r"sha256:[0-9a-f]{64}", outcome[key]):
+                            raise ValueError("route-close-outcome-invalid")
                     identity = dict(route_id=route["route_id"], route_hash=route["route_hash"],
                                     owner_attempt_id=request.owner_attempt_id)
                     marker, binding = state["terminal_marker_digest"], state["producer_binding_digest"]
