@@ -1202,8 +1202,9 @@ class StewardCheckRetireTest(CheckBase):
 class StewardCheckChosenAgainTest(CheckBase):
     """Scene 11: a check notice made before the steward chose its targets again is not sent.
 
-    The role and its targets are read from a real marker through the real relation ledger and
-    collector; the notice goes through the real carrier."""
+    The role and its targets are read from a real marker through the real relation ledger; the
+    notice goes through the real carrier. Only the session rows and their repositories (the
+    collector's registry reading) are given here."""
 
     def setUp(self):
         super().setUp()
@@ -1214,6 +1215,20 @@ class StewardCheckChosenAgainTest(CheckBase):
         real = mock.patch.object(SC, "_role_held", side_effect=REAL_ROLE_HELD)
         real.start()
         self.addCleanup(real.stop)
+        self.rows = [SimpleNamespace(harness=HARNESS, session_id=SID, cwd="/repo/home")]
+        self.repos = {"/repo/home": "home", "/repo/far": "far"}
+        rows = SimpleNamespace(_registry_sessions=lambda: list(self.rows),
+                               _repository_key=lambda cwd: self.repos.get(cwd))
+        collector = mock.patch.object(SC, "_collector", return_value=rows)
+        collector.start()
+        self.addCleanup(collector.stop)
+
+    def mark(self, **entries):
+        """Marker entries as given (a `start` keeps only a name until its id is seen)."""
+        marker = self.tmp / "peer-steward" / HARNESS / f"{SID}.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"schema_version": 2, "harness": HARNESS, "session_id": SID,
+                                      "generation": "g-chosen", "targets": entries}), encoding="utf-8")
 
     def choose(self, *sids, ts="2026-10-27T01:00:00Z"):
         """The marker as `watch` and `unwatch` leave it; an emptied list keeps `steward on`'s entry."""
@@ -1319,6 +1334,91 @@ class StewardCheckChosenAgainTest(CheckBase):
                 self.assertEqual(self.step(anchor + 2 * INTERVAL + 100)["observation"]["reason"], "quiet-no-change")
                 self.assertEqual((self.notify.call_count, self.delivered()), (2, 0))
 
+    def test_a_notice_already_out_keeps_the_carriers_verdict(self):
+        """Review of #2202 r2 (A, A', D): a quiet role's tidy notice that also announces a new LAB
+        run is out (`sent-ambiguous`) when a target is taken and let go and one row reading comes
+        back empty. Received, it keeps what it marked sent: no second tidy notice, no run again.
+        A claimed one the carrier then turns down is taken back as before: one current notice."""
+        self.seen = {"targets": [target(state="done")], "pending_messages": 0}
+        with mock.patch.object(SC, "_lab_summary", side_effect=lambda seen, notified: ("LAB: 1", "", {"r-new": 1})):
+            for verdict in ("received", "turned-down"):
+                with self.subTest(verdict=verdict):
+                    self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
+                    SC._THROTTLE.clear()
+                    self.notify.reset_mock()
+                    self.choose("x")
+                    self.register()
+                    self.step(T0 + INTERVAL)
+                    delivery_id = self.obs()["notice_delivery_id"]
+                    pending_delivery.claim(self.tmp, SID, delivery_id, claim_owner="hook", lease_seconds=3600)
+                    if verdict == "received":
+                        pending_delivery.mark_sent_ambiguous(self.tmp, SID, delivery_id, claim_owner="hook")
+                    self.choose("x", "y")  # taken ...
+                    self.assertEqual(self.step(T0 + INTERVAL + 100)["observation"]["phase"], "notified")
+                    self.choose("x")  # ... and let go
+                    rows, self.rows = self.rows, []  # one empty row reading
+                    self.assertEqual(self.step(T0 + INTERVAL + 200)["observation"]["phase"], "notified")
+                    self.rows = rows
+                    if verdict == "received":
+                        pending_delivery.ack(self.tmp, SID, delivery_id, acked_by="transcript")
+                    else:
+                        self.choose("x", "y")
+                        from dispatch_notice_state import keep_claim
+                        self.assertFalse(keep_claim(self.tmp, SID, delivery_id,
+                                                    pending_delivery.read(self.tmp, SID, delivery_id), "hook"))
+                    reason = self.step(T0 + INTERVAL + 300)["observation"]["reason"]
+                    self.assertEqual(reason, "notice-acked" if verdict == "received" else "notice-rejected")
+                    anchor = self.obs()["anchor"]
+                    for index in (1, 2, 3):
+                        self.step(anchor + index * (INTERVAL + 200))
+                        self.step(anchor + index * (INTERVAL + 200) + 100)
+                    self.assertEqual(self.notify.call_count, 1 if verdict == "received" else 2)
+
+    def test_a_target_ending_restarting_or_an_unread_row_is_no_new_choice(self):
+        """Review of #2202 r2 (C, C'): the waiting notice still goes when a launched target ends
+        and its row goes, a target clears or restarts under its name, or the holder's own row or
+        repository is not read once. Nobody chose again; only a row in another repository is
+        left out, and a wait there changes nothing either."""
+        start = {"harness": "codex", "session_id": None, "name": "W", "kind": "start", "source": "start",
+                 "ts": "2026-10-27T01:00:00Z", "start_ts": "2026-10-27T01:00:00Z", "pane": "%w"}
+        watch = {"harness": "codex", "session_id": "sid-k1", "name": "K", "kind": "watch", "source": "watch",
+                 "ts": "2026-10-27T01:00:00Z"}
+        far = {"harness": "codex", "session_id": "sid-far", "name": "far", "kind": "watch", "source": "watch",
+               "ts": "2026-10-27T02:00:00Z"}
+        for case in ("start-ended", "id-joined", "cleared", "restarted", "own-row-unread",
+                     "own-repository-unread", "wait-elsewhere"):
+            with self.subTest(case=case):
+                self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
+                SC._THROTTLE.clear()
+                self.rows = [SimpleNamespace(harness=HARNESS, session_id=SID, cwd="/repo/home"),
+                             SimpleNamespace(harness="codex", session_id="sid-w1", cwd="/repo/home", runtime_name="W"),
+                             SimpleNamespace(harness="codex", session_id="sid-k1", cwd="/repo/home", runtime_name="K"),
+                             SimpleNamespace(harness="codex", session_id="sid-far", cwd="/repo/far", runtime_name="far")]
+                self.repos["/repo/home"] = "home"
+                self.mark(W=start, **{"sid-k1": watch})
+                self.register()
+                self.step(T0 + INTERVAL)
+                record = self.record()
+                if case == "start-ended":
+                    del self.rows[1]
+                elif case == "id-joined":  # a `wait` saw the launched window's id
+                    self.mark(**{"sid-w1": dict(start, session_id="sid-w1")}, **{"sid-k1": watch})
+                elif case == "cleared":
+                    self.rows[2] = SimpleNamespace(harness="codex", session_id="sid-k2", cwd="/repo/home",
+                                                   runtime_name="K")
+                elif case == "restarted":
+                    self.rows.insert(2, SimpleNamespace(harness="codex", session_id="sid-w2", cwd="/repo/home",
+                                                        runtime_name="W"))
+                elif case == "own-row-unread":
+                    del self.rows[0]
+                elif case == "own-repository-unread":
+                    self.repos["/repo/home"] = None
+                else:
+                    self.mark(W=start, **{"sid-k1": watch, "sid-far": far})
+                self.assertTrue(session_notice.notice_is_current(record))
+                self.assertEqual(self.step(T0 + INTERVAL + 100)["observation"]["phase"], "notified")
+                self.assertEqual(self.delivered(), 1)
+
     def test_a_dropped_notice_takes_back_the_lab_runs_it_announced(self):
         self.seen = {"targets": [target(state="done")], "pending_messages": 0}
         lab = {"r-old": 1}
@@ -1387,13 +1487,15 @@ class StewardCheckRecordTakeOverTest(CheckBase):
         self.assertEqual(self.store.list(kinds=[SC.DUTY_KIND])[0]["id"], duty)  # the runner still has it
         self.assertEqual(self.register(now=T0 + 60)["intent"]["carrier"], SC.duty_intent(HARNESS)["carrier"])
 
-    def test_an_oversized_newer_or_unreadable_record_stays_and_registration_fails(self):
-        """Not removed: an upgrade's newer record is not the older code's to delete."""
+    def test_a_record_this_code_cannot_read_gives_way_but_a_read_error_fails_once(self):
+        """As before this PR, a record this code cannot read is replaced by a new one, so no
+        stored record refuses the role. Only a read that fails with an I/O error removes
+        nothing: this registration fails and the next one, once the file reads, goes on."""
         self.register()
         record, path = self.duty(), self.store._record_path(SC.duty_id(HARNESS, SID))
-        bodies = {"oversized": {**record, "observation": {"pad": "x" * (130 * 1024)}},
-                  "newer-schema": {**record, "schema_version": record["schema_version"] + 1},
-                  "read-error": record}
+        bodies = {"read-error": record, "oversized": {**record, "observation": {"pad": "x" * (130 * 1024)}},
+                  "another-schema": {**record, "schema_version": record["schema_version"] + 1},
+                  "broken": "{"}
         real_read, real_bytes = peer_obligations._read_record, Path.read_bytes
 
         def read_record(target):  # this one record's read fails with EIO
@@ -1407,13 +1509,16 @@ class StewardCheckRecordTakeOverTest(CheckBase):
             return real_bytes(target)
         for case, body in bodies.items():
             with self.subTest(case=case):
-                path.write_text(json.dumps(body), encoding="utf-8")
-                with mock.patch.object(peer_obligations, "_read_record",
-                                       side_effect=read_record if case == "read-error" else real_read), \
-                        mock.patch.object(Path, "read_bytes", autospec=True,
-                                          side_effect=read_bytes if case == "read-error" else real_bytes):
-                    self.assertIsNone(self.register(now=T0 + 50))
-                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), body)
+                path.write_text(body if isinstance(body, str) else json.dumps(body), encoding="utf-8")
+                if case == "read-error":
+                    with mock.patch.object(peer_obligations, "_read_record", side_effect=read_record), \
+                            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes):
+                        self.assertIsNone(self.register(now=T0 + 50))
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8")), body)  # kept
+                fresh = self.register(now=T0 + 60)
+                self.assertEqual((fresh["state"], fresh["intent"]["carrier"], fresh["observation"]["anchor"]),
+                                 ("pending", SC.duty_intent(HARNESS)["carrier"],
+                                  T0 if case == "read-error" else T0 + 60))
 
     def test_an_unreadable_record_gives_way_to_a_new_one(self):
         duty = SC.duty_id(HARNESS, SID)

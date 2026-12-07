@@ -453,6 +453,58 @@ class PeerStewardWiringTest(GrantFixture):
                              ["steward=unavailable reason=check-registration-failed"] * 2)
             self.assertFalse(self.marker_exists("s1"))
 
+    def test_steward_on_and_watch_replace_a_check_record_this_code_cannot_read(self):
+        """As before #2202: an oversized, other-schema or broken check record gives way to a new
+        one and `steward on` and `watch` go on. A read failing with an I/O error keeps the file
+        and refuses only that grant."""
+        spec = importlib.util.spec_from_file_location("steward_check", _HERE / "steward_check.py")
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        import peer_obligations
+        from harness_capabilities import parent_completion
+        self.session("s1", self.primary)
+        kid = {"harness": "codex", "session_id": "kid", "name": "kid"}
+        with mock.patch.dict(sys.modules, {"steward_check": real}), \
+                mock.patch.object(peer_steward, "_ensure_steward_runner"):
+            store, duty = real._store(), real.duty_id("claude", "s1")
+            path = store._record_path(duty)
+            self.assertTrue(self.grant("s1", source="watch", to=kid, steward_seat=None)["written"])
+            good = store.get(duty)
+            for case, body in (("oversized", json.dumps({**good, "observation": {"pad": "x" * (130 * 1024)}})),
+                               ("another-schema", json.dumps({**good, "schema_version": good["schema_version"] + 1})),
+                               ("broken", "{")):
+                for how in ("steward on", "watch"):
+                    with self.subTest(case=case, how=how):
+                        path.write_text(body, encoding="utf-8")
+                        if how == "steward on":
+                            with self.identity("s1"), contextlib.redirect_stdout(io.StringIO()) as out:
+                                self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="on")), 0)
+                            self.assertIn("steward=on harness=claude session_id=s1", out.getvalue())
+                        else:
+                            self.assertTrue(self.grant("s1", source="watch", to=kid, steward_seat=None)["written"])
+                        record = store.get(duty)
+                        self.assertEqual((record["state"], record["intent"]["carrier"]),
+                                         ("pending", parent_completion("claude")["carrier"]))
+            body = path.read_text(encoding="utf-8")
+            read_record, read_bytes = peer_obligations._read_record, Path.read_bytes
+
+            def failing_record(target):
+                if Path(target) == path:
+                    raise peer_obligations.ObligationError("peer-obligation-record-invalid")
+                return read_record(target)
+
+            def failing_bytes(target):
+                if target == path:
+                    raise OSError(5, "Input/output error")
+                return read_bytes(target)
+            with mock.patch.object(peer_obligations, "_read_record", side_effect=failing_record), \
+                    mock.patch.object(Path, "read_bytes", autospec=True, side_effect=failing_bytes), \
+                    self.identity("s1"), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="on")), 1)
+            self.assertEqual(out.getvalue().splitlines(),
+                             ["steward=unchanged harness=claude session_id=s1 reason=check-registration-failed"])
+            self.assertEqual(path.read_text(encoding="utf-8"), body)
+
     def test_steward_on_that_cannot_put_its_check_on_says_why(self):
         """A failed check registration leaves `steward on` off and names the reason."""
         spec = importlib.util.spec_from_file_location("steward_check", _HERE / "steward_check.py")

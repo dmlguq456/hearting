@@ -406,6 +406,32 @@ class UnwatchTest(f.GrantFixture):
                     self.assertEqual(check.delivered(), 0)
         self.assertNotIn('kid-name-runner', self.targets())  # the name-only entries took their ids
 
+    def test_a_waiting_notice_survives_a_launched_target_ending_or_an_unread_own_row(self):
+        """Review of #2202 r2 (C, C') on the real collector: every target finished and the tidy
+        notice waiting, a target `start` named before its id was seen ends and its session row
+        goes, or the holder's own row is not read once. Nobody chose again: the notice arrives."""
+        check = self.real_check(state='done')
+        for case in ('start-ended', 'own-row-unread'):
+            for first in ('runner', 'carrier'):
+                with self.subTest(case=case, first=first):
+                    name = f'w-{case}-{first}'
+                    row = SimpleNamespace(harness='codex', session_id='sid-' + name, cwd=str(self.primary),
+                                          runtime_name=name)
+                    self.rows.append(row)
+                    to = {'harness': 'codex', 'name': name, 'pane': '%' + name}
+                    self.assertTrue(f.peer_message.grant_steward('claude', 'owner', to, 'start', f.TS,
+                                                                 source='start', steward_seat=None)['written'])
+                    check.register()
+                    check.waiting_notice()
+                    gone = [row] if case == 'start-ended' else [r for r in self.rows if r.session_id == 'owner']
+                    for each in gone:
+                        self.rows.remove(each)
+                    if first == 'runner':
+                        self.assertEqual(check.runner(100)['reason'], 'tidy-and-release')  # kept
+                    self.assertEqual(check.delivered(), 1)
+                    if case == 'own-row-unread':
+                        self.rows.extend(gone)
+
     def test_a_watch_armed_during_the_release_keeps_its_entry(self):
         # `watch codex:child-a` arms again after the release's first pass, and grants
         # before the release takes the grant lock: the later watch wins, entry and all.
