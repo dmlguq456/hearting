@@ -3484,8 +3484,10 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
     if reason == _TARGET_RELEASED:  # the steward's own act: its `unwatch` or panel already said so
         import dispatch_seat_handover as handover
         steward = receipt["steward"]
-        handover.acknowledge_watch(watch_id, steward.get("harness"), steward.get("session_id"), "steward-release")
-        return receipt
+        # Bounded like the release's own seat lock; not acknowledged in time, the notice goes out as before.
+        if handover.acknowledge_watch(watch_id, steward.get("harness"), steward.get("session_id"),
+                                      "steward-release", wait=1.0) in ("created", "already"):
+            return receipt
     _prepare_watch_notice(watch_id, arm, receipt)
     return receipt
 

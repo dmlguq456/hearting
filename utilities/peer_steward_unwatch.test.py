@@ -457,11 +457,11 @@ class OldIdAfterClearTest(f.GrantFixture):
         with (lock or self.tidy.seat_lock)(self.seat.key):
             return self.ho._record_locked(self.seat, 'claude', new, 'start', 'clear', time.time())
 
-    def hand_over(self):
+    def hand_over(self, watches=2):
         self.snapshot()
         row = self.commit()
         self.assertEqual(len(row['steward']['roles']), 1)
-        self.assertEqual(len(row['steward']['watches']), 2)
+        self.assertEqual(len(row['steward']['watches']), watches)
 
     def open_roles(self):
         return sorted((r['holder']['sid'], tuple(sorted(t['session_id'] for t in r['targets'])))
@@ -734,7 +734,8 @@ class OldIdAfterClearTest(f.GrantFixture):
 
     def test_old_id_unwatch_overtaken_by_a_whole_clear_leaves_no_ghost(self):
         before = self.marker_path.read_bytes()
-        with self.while_waiting_for_the_seat_lock(self.hand_over):
+        # x's watch, released and acknowledged by A1 before the /clear booked, is no duty to hand over.
+        with self.while_waiting_for_the_seat_lock(lambda: self.hand_over(watches=1)):
             self.assertEqual(self.unwatch('a1', 'codex:x'), (0, [
                 'steward-target=none harness=codex session_id=x watches=1 marker=kept '
                 'reason=handed-over holder=claude:a2']))
