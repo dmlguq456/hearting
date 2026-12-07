@@ -6249,14 +6249,13 @@ def _record_validated_receiver_notice(trailer, recipient, project, summary, refs
     return _record(args, exact_receiver_evidence=proof)
 
 
-def _release_role_relations(harness, session_id, *, seat=None, holder_only=False):
-    """Revoke the role generations ``session_id`` is bound to; return ``(selected, fresh)``.
+def _release_role_relations(harness, session_id, *, seat=None):
+    """Revoke the role generations ``session_id`` holds; return ``(selected, fresh)``.
 
     ``selected`` counts the relations chosen for release (already-released ones are
-    idempotent), ``fresh`` counts those this call actually revoked. ``holder_only``
-    narrows the choice to relations this session currently holds, so a role that was
-    already handed to a successor (origin is this session, holder is not) stays.
-    A relation without a seat key is skipped. Failures raise ``RuntimeError``.
+    idempotent), ``fresh`` counts those this call actually revoked. Only the holder lets
+    a role go: one already handed to a successor (origin is this session, holder is not)
+    stays. A relation without a seat key is skipped. Failures raise ``RuntimeError``.
     """
     import dispatch_seat_handover as handover
     import session_tidy as tidy
@@ -6278,11 +6277,8 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
             relations += [row for row in scoped if handover._role_identity(row) not in known]
     relations_by_seat = {}
     for relation in relations:
-        origin = relation.get("origin") or {}
         holder = relation.get("holder") or {}
-        held = holder.get("harness") == harness and holder.get("sid") == session_id
-        originated = origin.get("harness") == harness and origin.get("sid") == session_id
-        if held or (originated and not holder_only):
+        if (holder.get("harness"), holder.get("sid")) == (harness, session_id):
             key = relation.get("seat_key") or getattr(seat, "key", None)
             if key and relation.get("generation"):
                 bound = dict(relation, seat_key=str(key))
@@ -6292,18 +6288,17 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
     for key, selected in sorted(relations_by_seat.items()):
         with tidy.seat_lock(key):
             ledger_seat = tidy.Seat("pane", key)
-            if holder_only:
-                # The choice above was read outside the seat lock. A same-seat handover
-                # committed meanwhile moved the role to its successor, and a release row
-                # written now would bind to that successor's role. Release only what this
-                # session still holds as the lock sees it.
-                current = handover.resolved_steward_relations(seat_key=key, include_released=True)
-                held_now = {handover._role_identity(row) for row in current
-                            if (row.get("holder") or {}).get("harness") == harness
-                            and (row.get("holder") or {}).get("sid") == session_id}
-                selected = [relation for relation in selected
-                            if handover._role_identity(relation) in held_now]
-                relations_by_seat[key] = selected
+            # The choice above was read outside the seat lock. A same-seat handover
+            # committed meanwhile moved the role to its successor, and a release row
+            # written now would bind to that successor's role. Release only what this
+            # session still holds as the lock sees it.
+            current = handover.resolved_steward_relations(seat_key=key, include_released=True)
+            held_now = {handover._role_identity(row) for row in current
+                        if (row.get("holder") or {}).get("harness") == harness
+                        and (row.get("holder") or {}).get("sid") == session_id}
+            selected = [relation for relation in selected
+                        if handover._role_identity(relation) in held_now]
+            relations_by_seat[key] = selected
             for relation in selected:
                 if not handover.record_steward_release(
                         ledger_seat, harness, session_id,
@@ -6314,15 +6309,40 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
     return sum(len(rows) for rows in relations_by_seat.values()), fresh
 
 
+def open_roles_of(harness, session_id):
+    """Open role relations this session originated or holds: while any is left, its marker stays.
+
+    One held by another session went to a confirmed ``/clear`` successor; only that holder
+    lets it go, and the kept marker keeps the role's seat discoverable."""
+    import dispatch_seat_handover as handover
+    me = {"harness": harness, "sid": session_id}
+    return [row for row in handover.resolved_steward_relations(include_released=False)
+            if me in (row.get("origin"), row.get("holder"))]
+
+
+def steward_successor(harness, session_id):
+    """``harness:sid`` of the session now holding a role this one handed over, else ``None``."""
+    for row in open_roles_of(harness, session_id):
+        holder = row.get("holder") or {}
+        if holder != {"harness": harness, "sid": session_id}:
+            return f"{holder.get('harness')}:{holder.get('sid')}"
+    return None
+
+
 def cmd_release(args):
-    """Release this session's role generations before removing its marker projection."""
+    """Release the roles this session holds before removing its marker projection."""
     path = steward_marker_path(args.harness, args.session_id)
     try:
         import dispatch_seat_handover as handover
 
         seat = handover.pane_seat(os.environ, args.harness, args.session_id)
+        # Chosen again under each seat lock: a role a /clear moved first is left to its holder.
         selected, _fresh = _release_role_relations(args.harness, args.session_id, seat=seat)
-
+        holder = steward_successor(args.harness, args.session_id)
+        if holder:
+            args.holder = holder
+            print(f"handed-over holder={holder}")
+            return 0
         try:
             # destructive-ok: reason=caller-requested release after exact generation tombstone; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
             with _steward_grant_lock():
@@ -6557,18 +6577,14 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
         summary["marker"] = "retained"
     else:
         try:
-            selected, fresh = _release_role_relations(harness, session_id, holder_only=True)
+            selected, fresh = _release_role_relations(harness, session_id)
             summary["roles"] = selected
         except RuntimeError:
             selected, fresh = 0, 0
             summary["roles"] = "unresolved"
         path = steward_marker_path(harness, session_id)
         if path.exists():
-            remaining = [
-                row for row in handover.resolved_steward_relations(include_released=False)
-                if any((row.get(field) or {}) == {"harness": harness, "sid": session_id}
-                       for field in ("origin", "holder"))]
-            if remaining or summary["roles"] == "unresolved":
+            if open_roles_of(harness, session_id) or summary["roles"] == "unresolved":
                 summary["marker"] = "kept"
             else:
                 try:
