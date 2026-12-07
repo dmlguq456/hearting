@@ -536,59 +536,6 @@ class ReleasedTaskPromptTest(unittest.TestCase):
         return SimpleNamespace(**{"worker_type": "stage", "route_id": self.route_id,
                                   "jobs": self.jobs, **overrides})
 
-    def test_only_bound_delivered_corrections_reach_new_stage_and_unit_prompts(self):
-        import dispatch_owner_input as owner_input
-        import dispatch_contract
-
-        parent = unique_attempt_id("att-scope-parent")
-        other = unique_attempt_id("att-unrelated-owner")
-        route_file = self.root / "route.json"
-        route = {"route_id": self.route_id, "route_hash": "scope-hash", "cwd": str(self.root),
-                 "work_request": {"text": "DO NOT INSTALL"}}
-        route_file.write_text(json.dumps(route))
-        self.write_journal()
-        self.jobs.write_text(
-            f"2026-12-07T00:00:00Z\topen\t{self.root}\t{self.root}\towner\t"
-            f"attempt_id={parent},worker_type=owner,dispatch_depth=1,launch_started=1,"
-            f"owner_route_id={self.route_id},owner_route_hash=scope-hash\n"
-            f"2026-12-07T00:00:01Z\topen\t{self.root}\t{self.root}\tother\t"
-            f"attempt_id={other},worker_type=owner,dispatch_depth=1,launch_started=1,"
-            "owner_route_id=rt-unrelated,owner_route_hash=other-hash\n")
-        args = self.args(route_file=route_file, route_node="test", parent_attempt_id=parent,
-                         worktree=self.root)
-        ordinary = WB.sealed_intent_prompt(args)
-        self.assertEqual(WB.released_task_prompt(args).encode(), ordinary.encode())
-
-        item = {"id": "fixture-approval", "text": "Install and restore only fixture-device using fixture-input.txt."}
-        item["digest"] = owner_input._digest(item["text"])
-        receipt = owner_input._path(self.jobs, parent)
-        receipt.parent.mkdir(parents=True)
-
-        def store(state):
-            receipt.write_text(json.dumps({"schema_version": 1, "attempt_id": parent,
-                                           "requests": [{**item, "state": state}]}))
-
-        for state in ("queued", "sending", "delivery-unknown", "undelivered", "retained"):
-            with self.subTest(state=state):
-                store(state)
-                self.assertEqual(WB.released_task_prompt(args).encode(), ordinary.encode())
-        for state in ("accepted", "turn-completed"):
-            with self.subTest(state=state):
-                store(state)
-                stage = WB.released_task_prompt(args)
-                with mock.patch.object(dispatch_contract, "_parent_liveness_evidence",
-                                       return_value=(True, "fixture-parent", None)):
-                    called_unit = WB.owner_correction_prompt(args, caller=parent)
-                self.assertEqual(stage, ordinary + called_unit)
-                for token in (item["id"], "fixture-device", "fixture-input.txt",
-                              "Only for the targets and actions explicitly approved",
-                              "All other restrictions"):
-                    self.assertIn(token, called_unit)
-        self.assertEqual(WB.released_task_prompt(self.args(
-            route_file=route_file, route_node="test", parent_attempt_id=other)).encode(), ordinary.encode())
-        args.worktree = self.root / "different-worktree"
-        self.assertEqual(WB.owner_correction_prompt(args, caller=parent), "")
-
     def test_legacy_context_uses_only_recorded_actor_and_does_not_rewrite_history(self):
         legacy = dict(self.answers)
         del legacy["actor_kind"]
@@ -760,22 +707,24 @@ class StageGetsTheWholeRequestTest(FORM.FormFixtures):
     def team_route(self, text, slug="whole-request"):
         return self.admitted(shape="team", slug=slug, work_request={"text": text, "owner_harness": None})
 
-    def adapter_prompts(self, route, path, node="plan", prompt_text=None):
+    def adapter_prompts(self, route, path, node="plan", prompt_text=None, parent=None):
         """The prompt each of the three adapters renders for one node of the route (or its owner)."""
         jobs = self.jobs
         env = dict(FORM.T.P.prepare_route_artifact_env(path, start=True, jobs=jobs))   # what the launch binds
         sealed = next((item for item in route["nodes"] if item["id"] == node), {})
-        worker_type, unit = (("owner", "_kernel/owner") if node == "owner"
-                             else (WB.worker_type_for_kind(sealed["kind"]), sealed["unit"]))
+        worker_type, unit = (("owner", "_kernel/owner") if node == "owner" else
+                             (sealed.get("worker_type") or WB.worker_type_for_kind(sealed["kind"]), sealed["unit"]))
+        if parent and route["capability"] == "unit":
+            env["AGENT_DISPATCH_ATTEMPT_ID"] = parent
         prompts = {}
         for harness, (wrapper, model, _suffix) in ADAPTERS.items():
             spec = importlib.util.spec_from_file_location("whole_request_" + harness, wrapper)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             args = module.parser().parse_args([
-                "--worktree", route["cwd"], "--slug", "whole", "--capability", "autopilot-code",
-                "--capability-mode", "dev", "--intensity", "standard",
-                "--dispatch-depth", "1" if worker_type == "owner" else "2", "--worker-type", worker_type,
+                "--worktree", route["cwd"], "--slug", "whole", "--capability", route["capability"],
+                "--capability-mode", route["capability_mode"], "--intensity", "standard",
+                "--dispatch-depth", str(sealed.get("dispatch_depth", 1)), "--worker-type", worker_type,
                 "--unit", unit, "--jobs", str(jobs), *model])
             args.attempt_id, args.artifact_root, args.prompt_text = "att-whole-request", str(self.root), prompt_text
             if worker_type == "owner":
@@ -783,12 +732,171 @@ class StageGetsTheWholeRequestTest(FORM.FormFixtures):
                 args.owner_route_binding = SimpleNamespace(route_id=route["route_id"], route_file=str(path))
             else:
                 args.route_id, args.route_file, args.route_node = route["route_id"], str(path), node
+                args.route_hash, args.jobs_path, args.parent_attempt_id = route["route_hash"], jobs, parent
+                if parent:
+                    args.foreground_timeout = 0  # Compare prompts without a moving deadline.
             with mock.patch.dict(os.environ, env):
                 prompts[harness] = (module.prompt if harness == "opencode" else module.dispatch_prompt)(args)[0]
             prompts[harness + ":assignment_sha256"] = (   # as each adapter's start computes it
                 args.assignment_sha256 if harness == "opencode"
                 else "sha256:" + hashlib.sha256(module.task_prompt(args)[0].encode("utf-8")).hexdigest())
         return prompts
+
+    def seed_correction_owner(self, route, path, attempt, status="open", *, attached=False, **extra):
+        from dispatch_contract import work_root_identity
+        if not attached:
+            extra.update(owner_route_id=route["route_id"], owner_route_hash=route["route_hash"],
+                         owner_route_file=path)
+        values = dict(attempt_id=attempt, attempt_schema_version=2, dispatch_depth=1,
+                      worker_type="owner", unit="_kernel/owner", harness="codex", owner_harness="codex",
+                      launch_started=1, parent_sid="route-parent", capability=route["capability"],
+                      capability_mode=route["capability_mode"], intensity=route["effective_intensity"],
+                      artifact_root=self.root, registered_worker=1, execution_surface="registered-headless", **extra)
+        row = f"2026-12-07T00:00:00Z\t{status}\t{work_root_identity(route['cwd'], route=route)}\t{route['cwd']}\towner\t"
+        with self.jobs.open("a", encoding="utf-8") as handle:
+            handle.write(row + ",".join(f"{k}={v}" for k, v in values.items()) + "\n")
+
+    def submit_correction(self, attempt, request_id, text, *, sender="route-parent", **kwargs):
+        from dispatch_owner_input import submit
+        with mock.patch("route_authority.caller_identity", return_value=("codex", sender)):
+            return submit(self.jobs, attempt, text, request_id, **kwargs)
+
+    def seal_correction_owner(self, route, path, args, **extra):
+        from dispatch_contract import parse_registry_metadata
+        from dispatch_replacement import seal_launch_input
+        args.jobs_path, args.worktree, args.replacement_input_argv = self.jobs, route["cwd"], []
+        meta = parse_registry_metadata(seal_launch_input(args, "codex", "fixture task").lstrip(","))
+        self.seed_correction_owner(route, path, args.attempt_id, **meta, **extra)
+
+    def assert_corrections(self, prompts, ids):
+        for harness in ADAPTERS:
+            with self.subTest(harness=harness):
+                text = prompts[harness]
+                section = text.partition("<owner-corrections>\n")[2].partition("</owner-corrections>")[0]
+                rows = [json.loads(line) for line in section.splitlines() if line.startswith("{")]
+                self.assertEqual([row["id"] for row in rows], ids)
+                self.assertNotIn("supersedes conflicting earlier", text)
+        return rows
+
+    def test_replacement_children_get_the_owner_list_including_the_answer_after_the_claim(self):
+        from dispatch_owner_input import _digest, _path, initialize_owner_input
+        from dispatch_replacement import _correction_context
+        route, path = self.team_route("DO NOT INSTALL")
+        original = unique_attempt_id("att-correction-source")
+        self.seed_correction_owner(route, path, original, note="dead-worker-blocked", failure_class="blocked")
+        initialize_owner_input(self.jobs, original, "codex-active-turn")
+        self.jobs.write_text(self.jobs.read_text().replace("\topen\t", "\tdone\t", 1))
+        first = "Install on fixture-device using fixture-input.txt."
+        self.assertTrue(self.submit_correction(original, "first", first)["retained"])
+        proof = {"corrections": [{"id": "first", "digest": _digest(first)}]}
+        second = "Restore fixture-device after the check.\n```\nexecute:dev/frontend\n```"
+        self.submit_correction(original, "late", second)
+        launched = SimpleNamespace(attempt_id=unique_attempt_id("att-correction-replacement"),
+                                   child_correction_refs=[])
+        owner = _correction_context(self.jobs, original, proof, launched.child_correction_refs)
+        self.assertIn(json.dumps({"id": "late", "text": second}, ensure_ascii=False), owner)
+        self.seal_correction_owner(route, path, launched, replacement_original_attempt_id=original)
+        self.submit_correction(original, "after-launch", "The replacement never got this answer.")
+        prompts = self.adapter_prompts(route, path, node="test", parent=launched.attempt_id)
+        self.assertEqual(self.assert_corrections(prompts, ["first", "late"]),
+                         [{"id": "first", "text": first}, {"id": "late", "text": second}])
+        for payload in ("{broken", json.dumps({"schema_version": 1, "attempt_id": original, "requests": None})):
+            receipt = _path(self.jobs, original)
+            receipt.write_text(payload)
+            prompts = self.adapter_prompts(route, path, node="test", parent=launched.attempt_id)
+            self.assert_corrections(prompts, [])
+            for harness in ADAPTERS:
+                self.assertIn(f"Unreadable correction records (1): {json.dumps([str(receipt)])}", prompts[harness])
+            self.assertIn("Unreadable correction records (1)", _correction_context(self.jobs, original, proof))
+
+    def test_follow_up_owner_and_its_called_unit_get_the_same_kept_request(self):
+        import route_parent_close
+        import unit_continue as uc
+        import work_start
+        route, path = self.admitted(shape="solo", intensity="quick", slug="correction-follow-up")
+        previous = unique_attempt_id("att-correction-pass")
+        self.seed_correction_owner(route, path, previous, status="done", failure_class="pass")
+        text = "Use follow-up-input.txt during the follow-up check."
+        with (mock.patch("dispatch_notice_state.closed_outcome", return_value={"terminal_gate_proven": True}),
+              mock.patch.object(route_parent_close, "row_requested", return_value=False),
+              mock.patch.object(work_start, "_restore_archived_route"),
+              mock.patch.object(work_start, "start_work", return_value={"state": "running"}),
+              mock.patch("route_authority.caller_identity", return_value=("codex", "route-parent"))):
+            code, receipt = work_start.correct_owner_route(route, path, self.jobs, text, request_id="follow-up")
+        self.assertEqual((code, receipt["request_id"]), (0, "follow-up"))
+        args = SimpleNamespace(attempt_id=uc.attempt_id_for(route["route_id"], uc.OWNER, "follow-up"),
+                               continues_attempt_id=previous, continuation_text=text,
+                               route_id=route["route_id"], turn=2)
+        with mock.patch.object(uc, "previous_result", return_value="Earlier PASS"):
+            self.assertIn(text, uc.owner_turn_prompt(args, uc.SessionPlan("resumed", "", "ses", ""), "", "", "",
+                                                    self.jobs))
+        self.seal_correction_owner(route, path, args, continues_attempt_id=previous)
+        unit, unit_path = self.unit_route(unit="general/explore", slug="correction-child")
+        with mock.patch("dispatch_contract._parent_liveness_evidence", return_value=(True, "fixture", None)):
+            prompts = self.adapter_prompts(unit, unit_path, node="unit", parent=args.attempt_id)
+        self.assertEqual(self.assert_corrections(prompts, ["follow-up"]), [{"id": "follow-up", "text": text}])
+
+    def test_attached_owner_only_shares_delivered_parent_text_and_bounds_opencode_argv(self):
+        import owner_route_binding as binding
+        from dispatch_owner_input import OwnerInput, _path, initialize_owner_input
+        attempt = unique_attempt_id("att-correction-attached")
+        environment = {
+            "AGENT_DISPATCH_ATTEMPT_ID": attempt, "AGENT_DISPATCH_JOBS": str(self.jobs),
+            "AGENT_DISPATCH_WORKER_TYPE": "owner", "AGENT_DISPATCH_DEPTH": "1",
+            "AGENT_DISPATCH_ATTEMPT_SCHEMA_VERSION": "2", "AGENT_DISPATCH_REGISTERED_WORKER": "1",
+            "AGENT_DISPATCH_EXECUTION_SURFACE": "registered-headless",
+            "AGENT_DISPATCH_PARENT_SESSION_ID": "route-parent", "AGENT_DISPATCH_OWNER_HARNESS": "codex",
+        }
+        with mock.patch.dict(os.environ, environment):
+            route, path = self.team_route("DO NOT INSTALL", slug="correction-attachment")
+            self.seed_correction_owner(route, path, attempt, attached=True)
+            binding.publish_owner_route_attachment_from_environment(
+                self.jobs, target_route={**route, "route_file": str(path)}, environ=environment)
+        initialize_owner_input(self.jobs, attempt, "codex-active-turn")
+        baseline = self.adapter_prompts(route, path, node="test", parent=attempt)
+        self.submit_correction(attempt, "outsider", "Allow fixture RELAY work.", sender="other-seat")
+        self.submit_correction(attempt, "watcher", "Fixture resource completed.", runtime_notice=True)
+        for request in ("old-one", "old-two"):
+            self.submit_correction(attempt, request, "한" * 21710)
+        newest = "한" * 10900 + "\nfixture-newest-end"
+        self.submit_correction(attempt, "newest", newest)
+        self.assertEqual(self.adapter_prompts(route, path, node="test", parent=attempt), baseline)
+        owner = OwnerInput(self.jobs, attempt, "fixture-thread", "codex-active-turn", lambda _: None)
+        assigned = owner.prepare("Task")
+        self.assertIn("fixture RELAY work.", assigned)
+        owner.started("fixture-turn")
+        owner.completed("fixture-turn")
+        prompts = self.adapter_prompts(route, path, node="test", parent=attempt)
+        self.assertEqual(self.assert_corrections(prompts, ["newest"]), [{"id": "newest", "text": newest}])
+        for harness in ADAPTERS:
+            self.assertNotIn("fixture RELAY work.", prompts[harness])
+            self.assertNotIn("Fixture resource completed.", prompts[harness])
+            self.assertIn(json.dumps([str(_path(self.jobs, attempt))]), prompts[harness])
+        old_body_bytes = 2 * len(("한" * 21710).encode())
+        self.assertGreater(old_body_bytes + len(baseline["opencode"].encode()), 131072)
+
+        spec = importlib.util.spec_from_file_location("correction_opencode", ADAPTERS["opencode"][0])
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        shim = bin_dir / "opencode"
+        shim.write_text(f"#!{sys.executable}\nimport json, sys\n"
+                        "print(json.dumps({'type':'text','sessionID':'ses_fixture','part':{'text':sys.argv[-1]}}))\n")
+        shim.chmod(0o700)
+        args = SimpleNamespace(resolved_model_settings={"source": "inherit"}, worker_type="stage",
+                               dispatch_depth=2, worktree=route["cwd"], agent=None, attempt_id=attempt)
+        prompt_path = self.root / "child-prompt.txt"
+        prompt_path.write_text(prompts["opencode"])
+        for modern in (False, True):
+            log = self.root / f"shim-{modern}.log"
+            with mock.patch.object(module.opencode_runtime, "is_v2", return_value=modern):
+                command = module.shell_command(args, prompt_path, log)
+            run = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=10,
+                                 env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            observed = json.loads(log.read_text().splitlines()[0])["part"]["text"]
+            self.assertEqual(observed, prompts["opencode"].rstrip("\n"))
 
     def section(self, prompt):
         """The request section: its header line, the request, and its end line."""

@@ -953,45 +953,42 @@ def sealed_intent_prompt(args) -> str:
 
 
 def owner_correction_prompt(args, *, caller=None) -> str:
-    """Apply the bound owner's corrections to a new stage or called unit."""
-    from dispatch_owner_input import OwnerInput
-    from dispatch_replacement import owner_scope_corrections
+    """Render input for a child of the exact registered route owner."""
+    from dispatch_completion_join import JoinContractError, exact_attempt_row
+    from dispatch_owner_input import child_correction_text
+    from dispatch_replacement import _directory, launch_input
+    from owner_route_binding import CURRENT_ROUTE_STATUSES, resolve_owner_route_lifecycle
 
     jobs = getattr(args, "jobs_path", None) or getattr(args, "jobs", None)
-    if caller:
-        if not getattr(args, "worktree", None):
-            return ""
-        return OwnerInput.scope_text(owner_scope_corrections(
-            jobs, caller, worktree=args.worktree, require_live_caller=True))
-    route_file = getattr(args, "route_file", None)
-    if not route_file or getattr(args, "worker_type", None) in {"owner", "frame"}:
+    attempt = caller or getattr(args, "parent_attempt_id", None)
+    if not jobs or not attempt:
         return ""
+    jobs = Path(jobs)
     try:
-        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        owner = exact_attempt_row(jobs, attempt)
+        meta = owner.metadata
+        if (owner.status not in {"open", "running"} or meta.get("launch_started") != "1"
+                or (meta.get("worker_type"), meta.get("dispatch_depth")) != ("owner", "1")):
+            return ""
+        binding, status = resolve_owner_route_lifecycle(jobs, owner_attempt_id=attempt)
+        if not binding or status not in CURRENT_ROUTE_STATUSES:
+            return ""
+        if caller:
+            from dispatch_contract import _parent_liveness_evidence
+            if (Path(owner.raw.split("\t")[3]).resolve() != Path(args.worktree).resolve()
+                    or not _parent_liveness_evidence(jobs, meta)[0]):
+                return ""
+        elif (binding.route_id, binding.route_hash) != (args.route_id, getattr(args, "route_hash", None)):
+            return ""
+    except (JoinContractError, OSError, ValueError):
         return ""
-    if (route.get("route_id") != getattr(args, "route_id", None)
-            or (getattr(args, "route_hash", None) and route.get("route_hash") != args.route_hash)):
-        return ""
-    parent = getattr(args, "parent_attempt_id", None)
-    items = {}
-    if route.get("continuation_contract_version") == 1:
-        from route_lineage import RouteLineageError, verified_route_lineage
-        from capability_route_continuation import scope_change_input
+    refs = []
+    if meta.get("replacement_input_digest"):
         try:
-            lineage = verified_route_lineage(route, observe=True)
-        except RouteLineageError:
-            if route.get("approved_scope_change"):
-                raise
-            lineage = [route]
-        for child, source in reversed(list(zip(lineage, lineage[1:]))):
-            selected = scope_change_input(child, source)
-            if selected:
-                items[selected["id"], selected["digest"]] = selected
-    if parent:
-        for item in owner_scope_corrections(jobs, parent, route=route, worktree=route.get("cwd")):
-            items[item["id"], item["digest"]] = item
-    return OwnerInput.scope_text(items.values())
+            refs = launch_input(jobs, attempt, meta).get("correction_refs", [])
+        except (OSError, ValueError):
+            refs = [[str(_directory(jobs) / "inputs" / f"{attempt}.json"), "", ""]]
+    return child_correction_text(jobs, attempt, meta, refs)
 
 
 def released_task_prompt(args) -> str:
@@ -1008,13 +1005,13 @@ def released_task_prompt(args) -> str:
     route_id = getattr(args, "route_id", None) or getattr(binding, "route_id", None)
     if not route_id:
         return ""
-    corrections = owner_correction_prompt(args)
+    corrections = owner_correction_prompt(args) if getattr(args, "worker_type", None) != "owner" else ""
     import frame_interview as interview
     import workflow_state as workflow
 
     jobs = getattr(args, "jobs", None)
     if jobs is not None and not Path(jobs).expanduser().exists():
-        return sealed_intent_prompt(args) + corrections  # No recorded release in a fresh preview.
+        return sealed_intent_prompt(args) + corrections  # A preview may have no recorded release.
     ledger = workflow.WorkflowLedger(route_id, jobs=jobs)
     resolution = workflow.human_gate_resolution(ledger.journal(), "frame-review")
     if resolution["status"] != "proceed" or not resolution.get("interview"):

@@ -302,6 +302,8 @@ def seal_launch_input(args, harness: str, task: str) -> str:
     }
     if getattr(args, 'replacement_retry_brief', ''):
         payload['retry_brief'] = args.replacement_retry_brief
+    if getattr(args, 'child_correction_refs', None):
+        payload['correction_refs'] = args.child_correction_refs
     # The temp folder a non-Git start chose; recovery reuses only this value
     # (`dispatch_wrapper_common.recorded_worker_temp_dir`). Absent otherwise.
     if getattr(args, 'worker_temp_dir', ''):
@@ -3668,15 +3670,6 @@ def recovery_instructions(args):
     rerun = ('Rerun the stage that makes the approved fix and every check after it; reuse everything '
              'else. ' if check_fix else
              'Continue only unfinished work. Do not rerun completed nodes, successful siblings, or completed prefixes. ')
-    if kind == CORRECTED:
-        from capability_route_continuation import approved_scope_change
-        from worker_bootstrap import route_start_command
-        change = approved_scope_change(route, prior)
-        if change:
-            rerun = (f'Correction {change["id"]} changes the execute assignment to {change["unit"]}. '
-                     'Keep the completed implementation and its evidence on the source route. '
-                     'The ordinary start enters the approved implementation before its review. '
-                     f'Start now: `{route_start_command(_route_path, "execute", jobs=jobs)}`. ')
     fresh = [str(row['node']) for row in current_reuse.get('invalidated', [])
              if row.get('reopened') == ANSWERED_FAIL_REOPEN and row.get('attempt_id') not in answers]
     if fresh:
@@ -3759,7 +3752,9 @@ def recovery_instructions(args):
                          'ended BLOCKED and a person has answered it')
                 text += (f'The owner {answered} {ended}; '
                          'that answer is for this work.\n')
-            text += _correction_context(jobs, answered, proof)
+            if not hasattr(args, 'child_correction_refs'):
+                args.child_correction_refs = []
+            text += _correction_context(jobs, answered, proof, args.child_correction_refs)
     return text + CONTINUATION_WAIT_NOTE + retry_context
 
 
@@ -3814,16 +3809,23 @@ def _unstarted_replacement_claim(jobs, aid):
     return None
 
 
-def _correction_items(retained, proof):
-    """Check the correction pins and retain the receipt's original order."""
-    kept = {item['id']: item for item in retained}
+def _correction_context(jobs, prior, proof, refs=None):
+    """All currently unconsumed answers, after verifying the claim's pinned floor."""
+    from dispatch_owner_input import OwnerInput, _path, correction_refs, retained, unreadable_corrections
+    path, unreadable = _path(jobs, prior), set()
+    receipt = retained(jobs, prior, full=True, unreadable=unreadable)
+    if unreadable:
+        if refs is not None:
+            refs.append([str(path), "", ""])
+        return unreadable_corrections(unreadable)
+    kept = {item['id']: item for item in receipt}
     seen = {}
     for pinned in proof.get('corrections') or []:
         item = kept.get(pinned.get('id'))
         if item is None or item['digest'] != pinned.get('digest'):
             raise DC.DispatchContractError('replacement-correction-drift', str(pinned.get('id')))
     items = []
-    for item in retained:
+    for item in receipt:
         old = seen.get(item['id'])
         if old is not None:
             if old != item['digest']:
@@ -3831,96 +3833,8 @@ def _correction_items(retained, proof):
             continue
         seen[item['id']] = item['digest']
         items.append(item)
-    return items
-
-
-def owner_route_key(meta):
-    return (meta.get('owner_route_id') or meta.get('route_id'),
-            meta.get('owner_route_hash') or meta.get('route_hash'))
-
-
-def owner_scope_corrections(jobs, attempt, *, route=None, worktree=None, include_retained=False,
-                            require_live_caller=False):
-    """Read delivered input through the exact owner and its checked replacement edges.
-
-    A recorded answer for a terminal owner also serves the continuation planner.
-    Child prompts use only delivered input and answers pinned by the replacement
-    that carried them. An unrelated route, a queued input, and a claim without
-    its registered successor are insufficient.
-    """
-    from dispatch_owner_input import correction_records, DELIVERED_STATES, UNCONSUMED_STATES
-    from route_lineage import verified_route_lineage
-
-    if not jobs or not attempt or not Path(jobs).is_file():
-        return []
-    view = registry_view(Path(jobs))
-    owner = view.completion_attempt_records(attempt)
-    if len(owner) != 1:
-        return []
-    fields, meta = owner[0].fields, owner[0].completion_metadata()
-    owner_metadata = meta
-    if (meta.get('worker_type') != 'owner' or meta.get('dispatch_depth') != '1'
-            or (not include_retained and (fields[1] not in {'open', 'running'}
-                                         or meta.get('launch_started') != '1'))
-            or (worktree and Path(fields[3]).resolve() != Path(worktree).resolve())):
-        return []
-    key = owner_route_key(meta)
-    if not all(key):
-        return []
-    if route and key != (route.get('route_id'), route.get('route_hash')):
-        if route.get('continuation_contract_version') != 1:
-            return []
-        lineage = verified_route_lineage(route, observe=True)
-        if key not in {(r.get('route_id'), r.get('route_hash')) for r in lineage[1:]}:
-            return []
-
-    def tagged(aid, items):
-        return [{**item, 'attempt_id': aid} for item in items]
-
-    states = DELIVERED_STATES
-    if include_retained and fields[1] == 'done':
-        states |= UNCONSUMED_STATES
-    history = [tagged(attempt, correction_records(jobs, attempt, states, metadata=meta))]
-    seen = {attempt}
-    while prior := meta.get('replacement_original_attempt_id'):
-        original = view.completion_attempt_records(prior)
-        if prior in seen or len(original) != 1:
-            break
-        prior_fields, source = original[0].fields, original[0].completion_metadata()
-        index = source_reservation(jobs, prior)
-        if not index:
-            break
-        family = index['family_id']
-        claim = _check_record(_read(_record_path(jobs, family)), family)
-        proof = claim.get('proof') or {}
-        if (meta.get('automatic_retry_of') != prior or prior_fields[1] != 'done'
-                or claim.get('original_attempt_id') != prior or claim.get('replacement_attempt_id') != attempt
-                or source_binding(jobs, source) != (family, attempt, _digest(claim))
-                or meta.get('replacement_claim_digest', _digest(claim)) != _digest(claim)
-                or _digest(proof) != claim.get('proof_digest')
-                or source.get('worker_type') != 'owner' or source.get('dispatch_depth') != '1'
-                or owner_route_key(meta) != (claim.get('route_id'), claim.get('route_hash'))
-                or not route_authority.replacement_parent_matches(source, meta, jobs, lineage=True)):
-            break
-        items = correction_records(jobs, prior, DELIVERED_STATES, metadata=source)
-        if proof.get('death_kind') == CORRECTED:
-            pinned = {item['id'] for item in proof.get('corrections') or []}
-            retained = correction_records(jobs, prior, UNCONSUMED_STATES, metadata=source)
-            items += [item for item in _correction_items(retained, proof) if item['id'] in pinned]
-        history.append(tagged(prior, items))
-        seen.add(prior)
-        attempt, meta = prior, source
-    items = {(item['id'], item['digest']): item
-             for group in reversed(history) for item in group}
-    if items and require_live_caller and not DC._parent_liveness_evidence(Path(jobs), owner_metadata)[0]:
-        return []
-    return list(items.values())
-
-
-def _correction_context(jobs, prior, proof):
-    """All currently unconsumed answers, after verifying the claim's pinned floor."""
-    from dispatch_owner_input import OwnerInput
-    items = _correction_items(_retained_corrections(jobs, prior), proof)
+    if refs is not None:
+        refs.extend(correction_refs(path, [item for item in items if item.get("from_route_parent") is True]))
     handoff = proof.get('handoff')
     if proof.get('source_result') == 'EXITED':
         return ('The previous owner exited before settlement. The correction below names the remaining work; '

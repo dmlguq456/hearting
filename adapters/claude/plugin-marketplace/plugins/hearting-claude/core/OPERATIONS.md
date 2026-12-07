@@ -1621,15 +1621,13 @@ registered parent's authority. A confirmed holder continues through the existing
 start path. Other ended owners still report
 `owner-input-unavailable-retain-correction`. An answer sent with an older attempt id
 follows the replacement lineage to the owner doing the work now.
-New stages and units called by an owner receive the corrections delivered to
-that owner through its exact input and replacement lineage. A correction
-supersedes earlier scope only for the targets and actions the user approved.
-The launch retains its existing permission and write-scope checks.
-When the effective parent relays an approved implementation role in the
-existing graph spelling on its own line (for example `execute:dev/frontend`),
-the next stage start or ordinary `continuation` opens the changed implementation
-before its review. The continuation reuses the verified prefix and preserves
-the original implementation and its evidence on the source route.
+Corrections preserve route, completion and cleanup evidence; completed-prefix
+reuse uses the existing `continuation` compiler rather than a fresh recipe.
+Subsequent stages and called units receive the effective parent's delivered
+`correct` messages in receipt order. The owner launch records which retained
+answers or follow-up request it received. Child prompts keep the newest text
+within their byte budget and point to the existing receipts for older text.
+Unreadable correction records are listed by path.
 
 Newly compiled owner continuation budgets use one finite workload formula that
 accounts for declared nodes, unique retry boundaries, the review-round cap and

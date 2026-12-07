@@ -590,16 +590,10 @@ def build_continuation_route(
     artifact_root,lineage_operation="resume",thread_id=None,new_thread_id=None,
     forked_from_id=None,last_turn_id=None,ephemeral=False,
     partial_group=None,dispatch_evidence=None,
-    owner_attempt=None,
 ):
     """Generate one official route suffix without invoking the generic compiler."""
     source_nodes=source_route.get("nodes") or []
     node_ids=[str(node.get("id")) for node in source_nodes]
-    from capability_route_continuation import approved_scope_change
-    scope_change=approved_scope_change(source_route, owner_attempt) if partial_group is None else None
-    if (scope_change and resume_from_node in node_ids
-            and node_ids.index("execute") < node_ids.index(resume_from_node)):
-        resume_from_node="execute"
     requested_blocker=(
         None if requested_boundary in node_ids else "requested-boundary-unknown"
     )
@@ -661,8 +655,6 @@ def build_continuation_route(
         identity.update({"dispatch_evidence_override":True,"dispatch_evidence":dispatch_evidence})
     if inherited_refresh is not None:
         identity["ancestor_revision_digest"]=_sha256_record(inherited_refresh)
-    if scope_change is not None:
-        identity["approved_scope_change"]=scope_change
     continuation_id=_continuation_id(identity)
     edge={
         "edge_version":1,
@@ -711,7 +703,7 @@ def build_continuation_route(
     descriptors=[]
     for offset,source_node in enumerate(source_nodes[resume_index:]):
         source_contract_hash=_continuation_contract_hash(source_node)
-        node=_continuation_node_projection(source_node,reused,scope_change)
+        node=_continuation_node_projection(source_node,reused)
         if dispatch_evidence is not None and node.get("dispatch_depth")==2:
             node["fallback_hops"]=_fallback_chain(
                 dispatch_evidence,source_route.get("dispatch_contract_version") or DISPATCH_CONTRACT_VERSION,
@@ -846,56 +838,6 @@ def build_continuation_route(
         route.get("capability"),route.get("cwd"),route.get("capability_mode"),owner_attempt_id,
     )
     return route
-
-
-def scope_stage_continuation(source, source_path, node_id, jobs, environ):
-    """An owner's ordinary next start enters its approved implementation suffix."""
-    from capability_route_continuation import approved_scope_change
-    from owner_route_binding import (
-        CURRENT_ROUTE_STATUSES, publish_owner_route_advance_from_environment,
-        resolve_owner_route_lifecycle,
-    )
-    from dispatch_replacement import _children_quiescent, registry_rows
-
-    attempt = environ.get("AGENT_DISPATCH_ATTEMPT_ID")
-    if environ.get("AGENT_DISPATCH_DEPTH") != "1" or not attempt:
-        return None
-    node_ids = [node["id"] for node in source.get("nodes", [])]
-    if ("execute" not in node_ids or node_id not in node_ids
-            or node_ids.index(node_id) < node_ids.index("execute")):
-        return None
-    if not approved_scope_change(source, attempt):
-        return None
-    bound_jobs = _continuation_source_jobs(source)
-    if jobs is not None and Path(jobs).resolve() != bound_jobs.resolve():
-        return None
-    current, status = resolve_owner_route_lifecycle(bound_jobs, owner_attempt_id=attempt)
-    if current is None or status not in CURRENT_ROUTE_STATUSES:
-        return None
-    if (current.route_id, current.route_hash) != (source["route_id"], source["route_hash"]):
-        # Later starts may still name the source file printed before adoption.
-        path = Path(current.route_file)
-        route = verify_route(json.loads(path.read_text(encoding="utf-8")))
-        if (route.get("approved_scope_change") and
-                (route.get("source_route_id"), route.get("source_route_hash")) ==
-                (source["route_id"], source["route_hash"])):
-            return path, node_id
-        return None
-    _children_quiescent(registry_rows(bound_jobs), attempt)
-    route = build_continuation_route(
-        source, resume_from_node="execute", requested_boundary="execute",
-        reason="approved-implementation-scope", artifact_root=source["artifact_root"],
-        owner_attempt=attempt,
-    )
-    if not route.get("approved_scope_change"):
-        return None  # An input moved while this start was read.
-    target = canonical_route_path(source["artifact_root"], route["route_id"])
-    publish_continuation_route(route, source, target)
-    publish_owner_route_advance_from_environment(
-        bound_jobs, source_route={**source, "route_file": str(source_path)},
-        target_route={**route, "route_file": str(target)}, environ=environ)
-    return target, route["first_runnable_node"]
-
 
 _STAGE_FALLBACK=None
 
@@ -2655,7 +2597,6 @@ def main():
                 ephemeral=a.ephemeral,partial_group=partial,
                 dispatch_evidence=(json.loads(Path(a.dispatch_evidence).read_text(encoding="utf-8"))
                                    if a.dispatch_evidence else None),
-                owner_attempt=os.environ.get("AGENT_DISPATCH_ATTEMPT_ID"),
             )
         except ValueError:
             # Every other refusal on this command prints the zeroed receipt line

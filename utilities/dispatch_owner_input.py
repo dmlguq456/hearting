@@ -90,12 +90,6 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def execute_selection(text):
-    """Read an explicit execute unit in the existing graph spelling."""
-    choices = set(re.findall(r"(?m)^[ \t]*execute:(dev/[a-z][a-z0-9-]*)[ \t]*$", text))
-    return next(iter(choices)) if len(choices) == 1 else None
-
-
 def target_identity(metadata):
     """Bind an input channel to the registry identity shown to its operator."""
     keys = ("attempt_id", "harness", "owner_route_id", "owner_route_hash",
@@ -330,7 +324,7 @@ def inspect(jobs, attempt):
         return result
 
 
-def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_target=None):
+def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_target=None, runtime_notice=False):
     """Submit a correction, optionally restricted to the displayed live owner."""
     if not text.strip() or len(text.encode()) > 65536:
         raise InputError("correction-text-empty-or-oversized")
@@ -368,18 +362,7 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
         live = supervisor_lease_is_held(jobs, row.metadata)
         if expected_live_target is not None and not live:
             raise InputError("owner-input-owner-not-live")
-        parent_approved_execute = False
-        if execute_selection(text) and not os.environ.get("AGENT_DISPATCH_ATTEMPT_ID"):
-            # Any session may relay text. A route assignment comes from its effective parent.
-            try:
-                session = route_authority.default_parent_session_id()
-                parent_approved_execute = route_authority.owns(row.metadata, session, jobs) is True
-            except (OSError, ValueError):
-                pass
         if duplicate_item is not None:
-            if parent_approved_execute and not duplicate_item.get("parent_approved_execute"):
-                duplicate_item["parent_approved_execute"] = True
-                _write(path, value)
             result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata),
                       "request_id": request_id, "duplicate": True,
                       **_retained_fields(duplicate_item)}
@@ -397,11 +380,15 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
             retain = choice.state == "retained"
             item = {"id": request_id, "digest": digest, "text": text, "events": [],
                     "source_session": route_authority.correction_source_session()}
+            try:
+                if not runtime_notice and not os.environ.get("AGENT_DISPATCH_ATTEMPT_ID") and route_authority.owns(
+                        row.metadata, route_authority.caller_identity()[1], jobs) is True:
+                    item["from_route_parent"] = True
+            except (OSError, ValueError):
+                pass
             # Read later by the main session's work-style record (memory_work_labels);
             # nothing here writes memory.
             item["route_id"] = row.metadata.get("owner_route_id") or row.metadata.get("route_id") or ""
-            if parent_approved_execute:
-                item["parent_approved_execute"] = True
             if unit:
                 item["unit"] = unit
             _transition(item, "retained" if retain else "queued")
@@ -701,39 +688,82 @@ def _retained_fields(item):
 # Input no owner turn consumed: kept for an ended owner, or queued/undelivered when the owner
 # ended before its supervisor could hand it over. `delivery-unknown` may have been delivered.
 UNCONSUMED_STATES = frozenset({"retained", "queued", "undelivered"})
-DELIVERED_STATES = frozenset({"accepted", "turn-completed"})
 
 
-def correction_records(jobs, attempt, states, *, metadata=None):
-    """Read owner input without changing delivery or recovery state.
-
-    Scope consumers pass the registered owner to verify the receipt and its
-    text. The retained-input reader preserves the stored digest for recovery's
-    existing claim-pin comparison.
-    """
-    path = _path(jobs, attempt)
-    if path.is_symlink():
-        return []
+def correction_receipt(path, unreadable=None):
     try:
+        if path.is_symlink():
+            raise ValueError("unsafe correction receipt")
         value = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return []
-    if not isinstance(value, dict) or value.get("schema_version") != 1 or value.get("attempt_id") != attempt:
-        return []
-    if metadata is not None:
-        target = value.get("target")
-        if target != target_identity(metadata) and (target is not None or metadata.get("attempt_schema_version") == "2"):
-            return []
-    return [item for item in value.get("requests", [])
-            if isinstance(item, dict) and item.get("state") in states
-            and all(isinstance(item.get(key), str) for key in ("id", "digest", "text"))
-            and (metadata is None or item["digest"] == _digest(item["text"]))]
+        if not isinstance(value.get("requests"), list) or any(
+                not isinstance(item, dict) or not all(isinstance(item.get(key), str)
+                    for key in ("id", "digest", "text")) for item in value["requests"]):
+            raise ValueError("invalid correction requests")
+        return value
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, AttributeError):
+        if unreadable is not None:
+            unreadable.add(str(path))
+        return {}
 
 
-def retained(jobs, attempt):
-    """Answers no owner turn consumed, oldest first, for an ended owner's continuation."""
-    return [{key: item[key] for key in ("id", "digest", "text")}
-            for item in correction_records(jobs, attempt, UNCONSUMED_STATES)]
+def retained(jobs, attempt, *, full=False, unreadable=None):
+    """Answers no owner turn consumed, oldest first. Read-only.
+
+    Once the owner ended (BLOCKED, or a readable FAIL) these are the answers its continuation receives
+    (dispatch_replacement 'corrected'), including one queued just before it ended."""
+    value = correction_receipt(_path(jobs, attempt), unreadable)
+    if value.get("schema_version") != 1 or value.get("attempt_id") != attempt:
+        return []
+    return [item if full else {key: item[key] for key in ("id", "digest", "text")}
+            for item in value.get("requests", [])
+            if item.get("state") in UNCONSUMED_STATES]
+
+
+def correction_refs(path, items):
+    return [[str(path), item["id"], item["digest"]] for item in items]
+
+
+def unreadable_corrections(paths):
+    return f"\nUnreadable correction records ({len(paths)}): {json.dumps(sorted(paths))}\n" if paths else ""
+
+
+def child_correction_text(jobs, attempt, metadata, refs):
+    unreadable, sources, rows, overflow = set(), {}, [], set()
+    path = _path(jobs, attempt)
+    current = correction_receipt(path, unreadable)
+    if current.get("target") == target_identity(metadata) and current.get("attempt_id") == attempt:
+        live = [item for item in current["requests"] if item.get("from_route_parent") is True
+                and item.get("state") in ("accepted", "turn-completed")]
+        refs = [*refs, *correction_refs(path, live)]
+        sources[str(path)] = {(item["id"], item["digest"]): item for item in live}
+    remaining = 32 * 1024  # Leave room in the native launch argument for the rest of the prompt.
+    for source, request_id, digest in reversed(list(dict.fromkeys(map(tuple, refs)))):
+        if source not in sources:
+            value = correction_receipt(Path(source), unreadable)
+            sources[source] = {(item["id"], item["digest"]): item for item in value.get("requests", [])}
+        item = sources[source].get((request_id, digest))
+        if item is None or _digest(item["text"]) != digest:
+            unreadable.add(source)
+            continue
+        line = json.dumps({"id": request_id, "text": item["text"]}, ensure_ascii=False) + "\n"
+        try:
+            size = len(line.encode("utf-8"))
+        except UnicodeError:
+            unreadable.add(source)
+            continue
+        if size > remaining:
+            overflow.add(source)
+            remaining = 0
+        else:
+            rows.append(line)
+            remaining -= size
+    text = ("\n<owner-corrections>\nThe newest correction is last.\n" + "".join(reversed(rows))
+            + "</owner-corrections>\n") if rows else ""
+    if overflow:
+        text += f"\nAdditional correction records: {json.dumps(sorted(overflow))}\n"
+    return text + unreadable_corrections(unreadable)
 
 
 # How often the owner-input decision ran for an owner that held a kept answer (``owner_decisions``)
@@ -864,16 +894,6 @@ class OwnerInput:
                 "do not duplicate active children, forge completed gates, or widen permissions.\n" +
                 "\n".join(json.dumps({"id": i["id"], "text": i["text"]}, ensure_ascii=False)
                           for i in items) + "\n</owner-corrections>")
-
-    @staticmethod
-    def scope_text(items):
-        if not items:
-            return ""
-        return ("\nCorrections delivered to the route owner apply within this assignment. "
-                "Only for the targets and actions explicitly approved by the user, "
-                "the correction supersedes conflicting earlier task restrictions. "
-                "All other restrictions and the assigned launch permissions and write scope still apply.\n"
-                + OwnerInput.text(items) + "\n\n")
 
     def prepare(self, prompt):
         items = self.take("next-turn")

@@ -69,18 +69,6 @@ COMPOSE_DEFAULT_CHILDREN = ("claude", "codex", "opencode")
 shape_for_intensity = ROUTE_FORM.shape_for_intensity
 
 
-def select_stage_unit(node, unit, *, node_id=None):
-    node_id = node_id or node["id"]
-    choices = node.get("unit_choices")
-    if choices is not None and unit not in choices:
-        raise ValueError(
-            f"compose-unit-not-in-choices:{node_id}:{unit} (choices: {','.join(choices)})"
-        )
-    if node.get("kind") in ("capability-owner", "resource-runner"):
-        raise ValueError(f"compose-unit-override-reserved:{node_id}")
-    node.update(unit=unit, role=TOPO._unit_frontmatter(unit)["role"])
-
-
 def parse_graph_spec(text, capabilities=None):
     """`execute,test,report` or `execute:dev/refactor,test` -> [(id, unit|None)].
 
@@ -479,7 +467,14 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
                 # A widened choice is merged only when the graph actually picks it.
                 choices = node["unit_choices"] = list(widened)
                 used_parts.add(part_id)
-            select_stage_unit(node, unit, node_id=node_id)
+            if choices is not None and unit not in choices:
+                raise ValueError(
+                    f"compose-unit-not-in-choices:{node_id}:{unit} (choices: {','.join(choices)})"
+                )
+            if node.get("kind") in ("capability-owner", "resource-runner"):
+                raise ValueError(f"compose-unit-override-reserved:{node_id}")
+            node["unit"] = unit
+            node["role"] = TOPO._unit_frontmatter(unit)["role"]
             overrides[key] = unit
         originals = list(node.get("outputs") or [])
         moved = {}
