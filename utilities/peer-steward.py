@@ -9693,6 +9693,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
                 # destructive-ok: reason=atomic publish of the narrowed steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
                 os.replace(tmp, path)
                 result["marker"] = "removed"
+                peer_message._steward_check("chose_again", steward_harness, steward_sid)
     except (OSError, ValueError) as exc:
         result.update(status="failed", marker="failed",
                       reason=f"marker-write-failed:{type(exc).__name__}")

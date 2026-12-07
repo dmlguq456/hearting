@@ -5921,6 +5921,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             json.dump(data, fh, ensure_ascii=False)
         # destructive-ok: reason=atomic publish of the rewritten steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
         os.replace(tmp, path)
+        if source != "explicit" and not any(previous_entries):  # a new target: the steward chose again
+            _steward_check("chose_again", harness, session_id, target_cwd=target_cwd, repository=data.get("repository"))
         return True
 
     def decide_and_write():

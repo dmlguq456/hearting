@@ -1200,230 +1200,94 @@ class StewardCheckRetireTest(CheckBase):
 
 
 class StewardCheckChosenAgainTest(CheckBase):
-    """Scene 11: a check notice made before the steward chose its targets again is not sent.
+    """Scene 11: when the steward chooses its targets again (`chose_again`, called by the grant
+    and the release that change the marker), a check notice still pending is taken back.
 
-    The role and its targets are read from a real marker through the real relation ledger; the
-    notice goes through the real carrier. Only the session rows and their repositories (the
-    collector's registry reading) are given here."""
+    The notice goes through the real carrier; delivery checks nothing of the targets."""
 
-    def setUp(self):
-        super().setUp()
-        environ = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp / "state"),
-                                               "HOME": str(self.tmp / "home")})
-        environ.start()
-        self.addCleanup(environ.stop)
-        real = mock.patch.object(SC, "_role_held", side_effect=REAL_ROLE_HELD)
-        real.start()
-        self.addCleanup(real.stop)
-        self.rows = [SimpleNamespace(harness=HARNESS, session_id=SID, cwd="/repo/home")]
-        self.repos = {"/repo/home": "home", "/repo/far": "far"}
-        rows = SimpleNamespace(_registry_sessions=lambda: list(self.rows),
-                               _repository_key=lambda cwd: self.repos.get(cwd))
-        collector = mock.patch.object(SC, "_collector", return_value=rows)
-        collector.start()
-        self.addCleanup(collector.stop)
-
-    def mark(self, **entries):
-        """Marker entries as given (a `start` keeps only a name until its id is seen)."""
-        marker = self.tmp / "peer-steward" / HARNESS / f"{SID}.json"
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps({"schema_version": 2, "harness": HARNESS, "session_id": SID,
-                                      "generation": "g-chosen", "targets": entries}), encoding="utf-8")
-
-    def choose(self, *sids, ts="2026-10-27T01:00:00Z"):
-        """The marker as `watch` and `unwatch` leave it; an emptied list keeps `steward on`'s entry."""
-        targets = {sid: {"harness": "codex", "session_id": sid, "name": sid, "kind": "watch",
-                         "source": "watch", "ts": ts} for sid in sids}
-        if not sids:
-            targets["-"] = {"harness": "unknown", "name": "-", "session_id": None,
-                            "kind": "explicit", "source": "explicit", "ts": ts}
-        marker = self.tmp / "peer-steward" / HARNESS / f"{SID}.json"
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps({"schema_version": 2, "harness": HARNESS, "session_id": SID,
-                                      "generation": "g-chosen", "targets": targets}), encoding="utf-8")
+    def chose_again(self, now, **where):
+        with mock.patch.object(SC, "_now", return_value=now):
+            SC.chose_again(HARNESS, SID, **where)
 
     def delivered(self):
         claimed, _count = sweep.sweep_deliver(self.tmp, CARRIER, SID)
         sweep.ack_delivered(self.tmp, SID, claimed, acked_by="test")
         return len(claimed)
 
-    def test_taken_let_go_or_emptied_drops_the_pending_notice_and_one_current_notice_follows(self):
-        for name, before, after in (("taken", ("x",), ("x", "y")), ("let-go", ("x", "y"), ("x",)),
-                                    ("emptied", ("x",), ())):
-            for first in ("runner", "carrier"):
-                with self.subTest(change=name, first=first):
-                    self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
-                    self.notify.reset_mock()
-                    self.choose(*before)
-                    self.register()
-                    self.step(T0 + INTERVAL)
-                    delivery_id = self.obs()["notice_delivery_id"]
-                    record = SC._notice_record(SID, delivery_id)
-                    self.assertTrue(session_notice.notice_is_current(record))
-                    self.choose(*after)
-                    self.assertFalse(session_notice.notice_is_current(record))
-                    if first == "runner":
-                        self.step(T0 + INTERVAL + 100)
-                        self.assertEqual((self.obs()["phase"], self.obs()["reason"]),
-                                         ("scheduled", "targets-changed"))
-                    self.assertEqual(self.delivered(), 0)  # the old notice never arrives
-                    self.assertEqual(SC._notice_record(SID, delivery_id)["state"], "rejected")
-                    self.step(T0 + INTERVAL + 200)
-                    self.assertEqual(self.obs()["phase"], "scheduled")
-                    anchor = self.obs()["anchor"]  # the next check counts from the new choice
-                    self.assertEqual(self.step(anchor + INTERVAL - 1)["observation"]["phase"], "scheduled")
-                    self.step(anchor + INTERVAL)
-                    self.assertEqual((self.notify.call_count, self.delivered()), (2, 1))
-                    self.step(anchor + INTERVAL + 100)
-                    self.assertEqual(self.delivered(), 0)  # one, not two
-                    SC._THROTTLE.clear()
-
-    def test_an_unchanged_choice_keeps_the_pending_notice(self):
-        self.choose("x")
-        self.register()
-        self.step(T0 + INTERVAL)
-        record = self.record()
-        self.choose("x", ts="2026-10-27T02:00:00Z")  # a rewatch of the same target
-        with open(self.tmp / "peer-steward" / HARNESS / f"{SID}.json", encoding="utf-8") as fh:
-            marker = json.load(fh)
-        marker["targets"]["-"] = {"harness": "unknown", "name": "-", "session_id": None,
-                                  "kind": "explicit", "source": "explicit", "ts": "2026-10-27T03:00:00Z"}
-        (self.tmp / "peer-steward" / HARNESS / f"{SID}.json").write_text(json.dumps(marker))  # `steward on`
-        self.assertTrue(session_notice.notice_is_current(record))
-        self.step(T0 + INTERVAL + 100)
-        self.assertEqual(self.obs()["phase"], "notified")
-        self.assertEqual(self.delivered(), 1)
-
-    def test_a_notice_made_without_a_target_reading_stays_as_before(self):
-        self.choose("x")
-        self.register()
-        with mock.patch.object(SC, "_collector", return_value=None):
-            self.step(T0 + INTERVAL)
-        self.assertIsNone(self.obs()["targets"])
-        self.choose("x", "y")
-        self.assertTrue(session_notice.notice_is_current(self.record()))
-        self.assertEqual(self.delivered(), 1)
-
-    def test_a_quiet_role_whose_notice_was_dropped_still_gets_one(self):
-        """Review of #2202: every target finished and the tidy notice waiting, a target taken
-        and let go again. The dropped notice takes back its quiet mark, so the next due check
-        sends one notice; then the unchanged quiet role stays quiet. Runner or carrier first."""
-        self.seen = {"targets": [target(state="done")], "pending_messages": 0}
-        for first in ("runner", "carrier"):
-            with self.subTest(first=first):
+    def test_a_pending_notice_is_taken_back_and_one_current_notice_follows(self):
+        """Live or finished targets: the old notice never arrives (the carrier is refused), the next
+        due check sends one, and a quiet role then stays quiet."""
+        for state in ("working", "done"):
+            with self.subTest(state=state):
                 self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
                 SC._THROTTLE.clear()
                 self.notify.reset_mock()
-                self.choose("x")
+                self.seen = {"targets": [target(state=state)], "pending_messages": 0}
                 self.register()
                 self.step(T0 + INTERVAL)
-                self.assertEqual(self.notice()["required_action"], "tidy-and-release")
-                self.choose("x", "y")  # taken ...
-                if first == "runner":
-                    self.assertEqual(self.step(T0 + INTERVAL + 100)["observation"]["reason"], "targets-changed")
-                    self.choose("x")  # ... and let go
-                    self.assertEqual(self.delivered(), 0)
-                else:
-                    self.assertEqual(self.delivered(), 0)
-                    self.choose("x")  # ... and let go before the runner looks
-                    self.assertEqual(self.step(T0 + INTERVAL + 100)["observation"]["reason"], "notice-rejected")
-                anchor = self.obs()["anchor"]
-                self.step(anchor + INTERVAL)
+                record = self.record()
+                self.chose_again(T0 + INTERVAL + 50)
+                self.assertEqual((self.obs()["phase"], self.obs()["reason"], self.obs()["anchor"]),
+                                 ("scheduled", "targets-changed", T0 + INTERVAL + 50))
+                self.assertEqual(SC._notice_record(SID, record["delivery_id"])["state"], "rejected")
+                self.assertFalse(session_notice.notice_is_current(record))
+                self.assertEqual(self.delivered(), 0)
+                self.chose_again(T0 + INTERVAL + 60)  # nothing pending: nothing more
+                self.assertEqual(self.obs()["anchor"], T0 + INTERVAL + 50)
+                self.step(T0 + 2 * INTERVAL + 49)
+                self.assertEqual(self.notify.call_count, 1)
+                self.step(T0 + 2 * INTERVAL + 50)
                 self.assertEqual((self.notify.call_count, self.delivered()), (2, 1))
-                self.step(anchor + INTERVAL + 100)
-                self.assertEqual(self.step(anchor + 2 * INTERVAL + 100)["observation"]["reason"], "quiet-no-change")
-                self.assertEqual((self.notify.call_count, self.delivered()), (2, 0))
+                self.step(T0 + 2 * INTERVAL + 150)
+                self.step(T0 + 3 * INTERVAL + 200)
+                self.assertEqual(self.notify.call_count, 2 if state == "done" else 3)
 
-    def test_a_notice_already_out_keeps_the_carriers_verdict(self):
-        """Review of #2202 r2 (A, A', D): a quiet role's tidy notice that also announces a new LAB
-        run is out (`sent-ambiguous`) when a target is taken and let go and one row reading comes
-        back empty. Received, it keeps what it marked sent: no second tidy notice, no run again.
-        A claimed one the carrier then turns down is taken back as before: one current notice."""
+    def test_a_notice_already_out_is_left_to_the_carrier(self):
+        """A quiet role's tidy notice that also announces a new LAB run is claimed and sent
+        (`sent-ambiguous`) when the steward chooses again: nothing is taken back. Received, it
+        keeps what it marked sent: no second tidy notice and no run announced again."""
         self.seen = {"targets": [target(state="done")], "pending_messages": 0}
         with mock.patch.object(SC, "_lab_summary", side_effect=lambda seen, notified: ("LAB: 1", "", {"r-new": 1})):
-            for verdict in ("received", "turned-down"):
-                with self.subTest(verdict=verdict):
+            for out in ("claimed", "sent-ambiguous"):
+                with self.subTest(out=out):
                     self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
                     SC._THROTTLE.clear()
                     self.notify.reset_mock()
-                    self.choose("x")
                     self.register()
                     self.step(T0 + INTERVAL)
                     delivery_id = self.obs()["notice_delivery_id"]
                     pending_delivery.claim(self.tmp, SID, delivery_id, claim_owner="hook", lease_seconds=3600)
-                    if verdict == "received":
+                    if out == "sent-ambiguous":
                         pending_delivery.mark_sent_ambiguous(self.tmp, SID, delivery_id, claim_owner="hook")
-                    self.choose("x", "y")  # taken ...
-                    self.assertEqual(self.step(T0 + INTERVAL + 100)["observation"]["phase"], "notified")
-                    self.choose("x")  # ... and let go
-                    rows, self.rows = self.rows, []  # one empty row reading
-                    self.assertEqual(self.step(T0 + INTERVAL + 200)["observation"]["phase"], "notified")
-                    self.rows = rows
-                    if verdict == "received":
-                        pending_delivery.ack(self.tmp, SID, delivery_id, acked_by="transcript")
-                    else:
-                        self.choose("x", "y")
-                        from dispatch_notice_state import keep_claim
-                        self.assertFalse(keep_claim(self.tmp, SID, delivery_id,
-                                                    pending_delivery.read(self.tmp, SID, delivery_id), "hook"))
-                    reason = self.step(T0 + INTERVAL + 300)["observation"]["reason"]
-                    self.assertEqual(reason, "notice-acked" if verdict == "received" else "notice-rejected")
-                    anchor = self.obs()["anchor"]
+                    self.chose_again(T0 + INTERVAL + 50)
+                    self.assertEqual((self.obs()["phase"], pending_delivery.read(self.tmp, SID, delivery_id)["state"]),
+                                     ("notified", out))
+                    pending_delivery.ack(self.tmp, SID, delivery_id, acked_by="transcript")
+                    self.assertEqual(self.step(T0 + INTERVAL + 100)["observation"]["reason"], "notice-acked")
                     for index in (1, 2, 3):
-                        self.step(anchor + index * (INTERVAL + 200))
-                        self.step(anchor + index * (INTERVAL + 200) + 100)
-                    self.assertEqual(self.notify.call_count, 1 if verdict == "received" else 2)
+                        self.step(T0 + INTERVAL + 100 + index * (INTERVAL + 10))
+                    self.assertEqual((self.notify.call_count, self.obs()["reason"]), (1, "quiet-no-change"))
 
-    def test_a_target_ending_restarting_or_an_unread_row_is_no_new_choice(self):
-        """Review of #2202 r2 (C, C'): the waiting notice still goes when a launched target ends
-        and its row goes, a target clears or restarts under its name, or the holder's own row or
-        repository is not read once. Nobody chose again; only a row in another repository is
-        left out, and a wait there changes nothing either."""
-        start = {"harness": "codex", "session_id": None, "name": "W", "kind": "start", "source": "start",
-                 "ts": "2026-10-27T01:00:00Z", "start_ts": "2026-10-27T01:00:00Z", "pane": "%w"}
-        watch = {"harness": "codex", "session_id": "sid-k1", "name": "K", "kind": "watch", "source": "watch",
-                 "ts": "2026-10-27T01:00:00Z"}
-        far = {"harness": "codex", "session_id": "sid-far", "name": "far", "kind": "watch", "source": "watch",
-               "ts": "2026-10-27T02:00:00Z"}
-        for case in ("start-ended", "id-joined", "cleared", "restarted", "own-row-unread",
-                     "own-repository-unread", "wait-elsewhere"):
-            with self.subTest(case=case):
-                self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
-                SC._THROTTLE.clear()
-                self.rows = [SimpleNamespace(harness=HARNESS, session_id=SID, cwd="/repo/home"),
-                             SimpleNamespace(harness="codex", session_id="sid-w1", cwd="/repo/home", runtime_name="W"),
-                             SimpleNamespace(harness="codex", session_id="sid-k1", cwd="/repo/home", runtime_name="K"),
-                             SimpleNamespace(harness="codex", session_id="sid-far", cwd="/repo/far", runtime_name="far")]
-                self.repos["/repo/home"] = "home"
-                self.mark(W=start, **{"sid-k1": watch})
-                self.register()
-                self.step(T0 + INTERVAL)
-                record = self.record()
-                if case == "start-ended":
-                    del self.rows[1]
-                elif case == "id-joined":  # a `wait` saw the launched window's id
-                    self.mark(**{"sid-w1": dict(start, session_id="sid-w1")}, **{"sid-k1": watch})
-                elif case == "cleared":
-                    self.rows[2] = SimpleNamespace(harness="codex", session_id="sid-k2", cwd="/repo/home",
-                                                   runtime_name="K")
-                elif case == "restarted":
-                    self.rows.insert(2, SimpleNamespace(harness="codex", session_id="sid-w2", cwd="/repo/home",
-                                                        runtime_name="W"))
-                elif case == "own-row-unread":
-                    del self.rows[0]
-                elif case == "own-repository-unread":
-                    self.repos["/repo/home"] = None
-                else:
-                    self.mark(W=start, **{"sid-k1": watch, "sid-far": far})
-                self.assertTrue(session_notice.notice_is_current(record))
-                self.assertEqual(self.step(T0 + INTERVAL + 100)["observation"]["phase"], "notified")
-                self.assertEqual(self.delivered(), 1)
+    def test_a_target_in_another_repository_takes_nothing_back(self):
+        """A wait or watch there is communication; an unknown repository on either side is a choice."""
+        repositories = {"/repo/home": "home", "/repo/far": "far"}
+        collector = SimpleNamespace(_repository_key=lambda cwd: repositories.get(cwd))
+        with mock.patch.object(SC, "_collector", return_value=collector):
+            for cwd, repository, kept in (("/repo/far", "home", True), ("/repo/home", "home", False),
+                                          ("/repo/unknown", "home", False), ("/repo/far", None, False)):
+                with self.subTest(cwd=cwd, repository=repository):
+                    self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
+                    SC._THROTTLE.clear()
+                    self.register()
+                    self.step(T0 + INTERVAL)
+                    self.chose_again(T0 + INTERVAL + 50, target_cwd=cwd, repository=repository)
+                    self.assertEqual(self.obs()["phase"], "notified" if kept else "scheduled")
+                    self.assertEqual(self.delivered(), 1 if kept else 0)
 
     def test_a_dropped_notice_takes_back_the_lab_runs_it_announced(self):
         self.seen = {"targets": [target(state="done")], "pending_messages": 0}
         lab = {"r-old": 1}
         with mock.patch.object(SC, "_lab_summary", side_effect=lambda seen, notified: ("LAB: 1", "", dict(lab))):
-            self.choose("x")
             self.register()
             self.step(T0 + INTERVAL)
             self.assertEqual(self.delivered(), 1)
@@ -1432,13 +1296,10 @@ class StewardCheckChosenAgainTest(CheckBase):
             anchor = self.obs()["anchor"]
             self.step(anchor + INTERVAL)
             self.assertEqual([rid for rid, _count in self.obs()["lab_notified"]], ["r-old", "r-new"])
-            self.choose("x", "y")
-            self.step(anchor + INTERVAL + 100)
+            self.chose_again(anchor + INTERVAL + 50)
             self.assertEqual([rid for rid, _count in self.obs()["lab_notified"]], ["r-old"])
-            self.choose("x")
             self.assertEqual(self.delivered(), 0)
-            anchor = self.obs()["anchor"]
-            self.step(anchor + INTERVAL)  # the same quiet state, the run still unannounced
+            self.step(anchor + 2 * INTERVAL + 50)  # the same quiet state, the run still unannounced
             self.assertEqual((self.notify.call_count, self.delivered()), (3, 1))
 
 

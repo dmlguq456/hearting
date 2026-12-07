@@ -277,15 +277,16 @@ class UnwatchTest(f.GrantFixture):
                                               source='explicit', steward_seat=None)
         self.assertEqual(result['status'], 'extended')
 
-    def real_check(self, state='working'):
-        """The real check, carrier, collector and relation ledger over this fixture's marker
-        writes; only what the check observes of its targets (`_observe_role`: one `state`) and
-        session liveness are fixed. ``register()`` starts a fresh duty."""
+    def real_check(self, state='working', holder=('claude', 'owner')):
+        """The real check, carrier and relation ledger over this fixture's marker writes, for one
+        holder; only what the check observes of its targets (`_observe_role`: one `state`), session
+        liveness and the clock are fixed. ``register()`` starts a fresh duty."""
         spec = importlib.util.spec_from_file_location('steward_check', Path(__file__).with_name('steward_check.py'))
         real = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(real)
         import dispatch_session_sweep as sweep
         import peer_obligations
+        from harness_capabilities import parent_completion
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(mock.patch.dict(sys.modules, {'steward_check': real}))
@@ -293,26 +294,26 @@ class UnwatchTest(f.GrantFixture):
             stack.enter_context(mock.patch.object(peer_obligations, name, return_value=False))
         seen = {'targets': [{'name': 'w', 'harness': 'codex', 'session_id': 'child-a',
                              'state': state, 'liveness': 'live'}], 'pending_messages': 0}
+        store, duty, clock = real._store(), real.duty_id(*holder), [1_000_000.0]
         for name, value in (('_observe_role', lambda h, s: dict(seen)), ('_role_flagged', lambda h, s: True),
                             ('_human_wait_open', lambda h, s, now: False),
                             ('_session_liveness', lambda *a, **k: 'live'),
-                            ('_release_if_window_closed', lambda *a, **k: False)):
+                            ('_release_if_window_closed', lambda *a, **k: False), ('_now', lambda: clock[0])):
             stack.enter_context(mock.patch.object(real, name, side_effect=value))
-        store, duty, clock = real._store(), real.duty_id('claude', 'owner'), [1_000_000.0]
-        check = SimpleNamespace(real=real, notices=[])
+        check, carrier = SimpleNamespace(real=real), parent_completion(holder[0])['carrier']
 
         def register():
             store._record_path(duty).unlink(missing_ok=True)
-            self.assertIsNotNone(real.register('claude', 'owner', now=clock[0], ensure_runner=False))
+            self.assertIsNotNone(real.register(*holder, now=clock[0], ensure_runner=False))
 
         def runner(step):
             clock[0] += step
             real.advance(store.get(duty), store, now=clock[0])
             return store.get(duty)['observation']
 
-        def delivered():
-            claimed, _count = sweep.sweep_deliver(real._notice_root(), 'claude-parent-runtime', 'owner')
-            sweep.ack_delivered(real._notice_root(), 'owner', claimed, acked_by='test')
+        def delivered():  # what the holder's carrier hands over now
+            claimed, _count = sweep.sweep_deliver(real._notice_root(), carrier, holder[1])
+            sweep.ack_delivered(real._notice_root(), holder[1], claimed, acked_by='test')
             return len(claimed)
 
         def waiting_notice():
@@ -323,114 +324,118 @@ class UnwatchTest(f.GrantFixture):
         check.register, check.runner, check.delivered, check.waiting_notice = register, runner, delivered, waiting_notice
         return check
 
-    def test_a_check_notice_made_before_the_steward_chose_again_is_not_sent(self):
-        """Scene 11 on the real marker writes and the real check, carrier and relation ledger:
-        a check notice waiting while `watch` takes a target, `unwatch` lets one go or empties
-        the list is never delivered, and the next due check sends one notice. An unchanged
-        list (a rewatch, `steward on`) still gets the waiting notice."""
-        check = self.real_check()
-        check.register()
-        runner, delivered, waiting_notice = check.runner, check.delivered, check.waiting_notice
-        waiting_notice()
-        self.mark('child-a')  # the same target watched again
-        self.assertEqual(f.peer_message.grant_steward('claude', 'owner', f.EXPLICIT_TO, 'explicit', f.TS,
-                                                      source='explicit', steward_seat=None)['status'], 'extended')
-        self.assertEqual(delivered(), 1)
-        self.assertEqual(runner(100)['reason'], 'notice-acked')
-        for change in ('taken', 'let-go', 'emptied'):
-            with self.subTest(change=change):
-                old = waiting_notice()
-                if change == 'taken':
-                    self.mark('child-c')
-                else:
-                    for sid in (('child-a',) if change == 'let-go' else ('child-b', 'child-c')):
-                        self.assertEqual(self.unwatch('codex:' + sid)[0], 0)
-                if change == 'taken':  # the carrier reaches it first
-                    self.assertEqual(delivered(), 0)
-                    self.assertEqual(runner(100)['reason'], 'notice-rejected')
-                else:  # the runner reaches it first
-                    self.assertEqual(runner(100)['reason'], 'targets-changed')
-                    self.assertEqual(delivered(), 0)
-                self.assertEqual(check.real._notice_record('owner', old)['state'], 'rejected')
-                waiting_notice()
-                self.assertEqual(delivered(), 1)  # one notice, made from the list as it is now
-                self.assertEqual(runner(100)['reason'], 'notice-acked')
-        self.assertEqual(self.targets(), {'-'})
+    def test_a_pending_check_notice_is_taken_back_when_the_steward_chooses_again(self):
+        """Scene 11 on the real marker writes, for a Claude, Codex and OpenCode holder, with live
+        or finished targets: while a check notice waits, `watch`/`wait` taking a new target of this
+        repository, `unwatch` letting one go or emptying the list takes it back then and there. The
+        carrier never hands it over, the next due check sends one notice, and a quiet role then
+        stays quiet. A wait on another repository's session takes nothing back."""
+        self.settings(limit=4)
+        for harness in ('claude', 'codex', 'opencode'):
+            holder = (harness, 'holder-' + harness)
+            self.session(holder[1], self.primary, harness=harness)
+            for tsid in ('a', 'b', 'c', 'far'):
+                self.session(f'{tsid}-{harness}', self.primary if tsid != 'far' else self.other, harness='codex')
 
-    def test_a_quiet_role_gets_one_tidy_notice_through_a_contact_wait_an_id_or_a_new_choice(self):
-        """Review of #2202: every target finished and the tidy notice waiting. A watch or wait
-        on another repository's session, or an id joining a start target the collector already
-        joined by name, is no new choice: the waiting notice arrives. A target taken and let
-        go again drops it, and the next due check sends one. Each way the holder gets exactly
-        one tidy notice, then none while nothing changes; the runner or the carrier first."""
+            def watch(tsid, cwd=self.primary):  # what `watch` and `wait` both call
+                self.ps._mark_observed('codex', f'{tsid}-{holder[0]}', tsid, holder[::-1], target_cwd=str(cwd),
+                                       steward_seat=None)
+
+            def let_go(*tsids):  # `unwatch`, the panel's check taken off or TURN OFF's releases
+                for tsid in tsids:
+                    self.assertEqual(self.ps.release_steward_target(*holder, 'codex', f'{tsid}-{holder[0]}')
+                                     ['marker'], 'removed')
+            watch('a')
+            watch('b')
+            for state in ('working', 'done'):
+                check = self.real_check(state=state, holder=holder)
+                for change, act in (('taken', lambda: watch('c')), ('let-go', lambda: let_go('a')),
+                                    ('emptied', lambda: let_go('b', 'c')), ('wait-elsewhere', lambda: watch('far', self.other))):
+                    with self.subTest(holder=harness, state=state, change=change):
+                        if change == 'taken':
+                            watch('a')
+                            watch('b')
+                        check.register()
+                        old = check.waiting_notice()
+                        with self.as_owner():
+                            act()
+                        if change == 'wait-elsewhere':
+                            self.assertEqual(check.delivered(), 1)  # no choice: the waiting notice goes
+                            continue
+                        self.assertEqual(check.real._notice_record(holder[1], old)['state'], 'rejected')
+                        self.assertEqual(check.delivered(), 0)  # the carrier never hands it over
+                        self.assertEqual(check.runner(100)['reason'], 'targets-changed')
+                        check.waiting_notice()
+                        self.assertEqual(check.delivered(), 1)  # one notice, made from the list as it is now
+                        self.assertEqual(check.runner(100)['reason'], 'notice-acked')
+                        if state == 'done':
+                            self.assertEqual(check.runner(check.real.interval_seconds() + 1000)['reason'],
+                                             'quiet-no-change')
+                            self.assertEqual(check.delivered(), 0)
+
+    def test_a_change_the_steward_did_not_choose_leaves_the_waiting_notice(self):
+        """Every target finished and the tidy notice waiting. A wait or watch on another
+        repository's Claude, Codex or OpenCode session, the same target watched again, an id
+        joining a launched target, `steward on` again, `rearm`, a target ending, clearing or
+        restarting (in this or another repository), or the holder's own row, repository or the
+        session list unread: none is a choice, and the waiting notice arrives as before."""
         check = self.real_check(state='done')
+        self.session('far-a', self.other, harness='codex')
+        self.mark('far-a')  # a target in another repository, then ended or cleared below
+        launch = {'harness': 'codex', 'name': 'launched', 'pane': '%l'}
+        self.rows.append(SimpleNamespace(harness='codex', session_id='sid-launched', cwd=str(self.primary),
+                                         runtime_name='launched'))
+        self.assertTrue(f.peer_message.grant_steward('claude', 'owner', launch, 'start', f.TS, source='start',
+                                                     steward_seat=None)['written'])
 
-        def contact_wait(first):  # what `wait` and `watch` both call
-            self.session('far-' + first, self.other, harness='codex')
-            self.ps._mark_observed('codex', 'far-' + first, 'far', ('owner', 'claude'),
+        def wait_elsewhere(harness):
+            self.session(f'far-{harness}', self.other, harness=harness)
+            self.ps._mark_observed(harness, f'far-{harness}', 'far', ('owner', 'claude'),
                                    target_cwd=str(self.other), steward_seat=None)
 
-        def id_joins_name(first):  # a `wait` on the window a `start` launched
-            self.mark('kid-' + first, name='kid-name-' + first, pane='%k', server=None)
+        def rows(change):
+            def act():
+                self.rows[:] = change(list(self.rows))
+            return act
+        shapes = {
+            'wait-elsewhere-claude': lambda: wait_elsewhere('claude'),
+            'wait-elsewhere-codex': lambda: wait_elsewhere('codex'),
+            'wait-elsewhere-opencode': lambda: wait_elsewhere('opencode'),
+            'watched-again': lambda: self.mark('child-a'),
+            'id-joins-launched': lambda: self.mark('sid-launched', name='launched', pane='%l', server=None),
+            'steward-on-again': lambda: f.peer_message.grant_steward('claude', 'owner', f.EXPLICIT_TO, 'explicit',
+                                                                     f.TS, source='explicit', steward_seat=None),
+            'rearm': lambda: self.recover(WATCH_IDS['child-a']),
+            'target-ended': rows(lambda r: [x for x in r if x.session_id != 'sid-launched']),
+            'target-cleared-or-restarted': rows(lambda r: r + [SimpleNamespace(
+                harness='codex', session_id='sid-launched-2', cwd=str(self.primary), runtime_name='launched')]),
+            'foreign-target-ended': rows(lambda r: [x for x in r if x.session_id != 'far-a']),
+            'own-row-unread': rows(lambda r: [x for x in r if x.session_id != 'owner']),
+            'session-list-unread': rows(lambda r: []),
+        }
+        for shape, act in shapes.items():
+            with self.subTest(shape=shape):
+                saved = list(self.rows)
+                check.register()
+                check.waiting_notice()
+                with self.as_owner():
+                    act()
+                self.assertEqual(check.runner(100)['reason'], 'tidy-and-release')  # still waiting
+                self.assertEqual(check.delivered(), 1)
+                if shape in ('own-row-unread', 'session-list-unread'):
+                    self.rows[:] = saved
 
-        def taken_and_let_go(first):
-            self.mark('child-y')
-        for shape in (contact_wait, id_joins_name, taken_and_let_go):
-            for first in ('runner', 'carrier'):
-                with self.subTest(shape=shape.__name__, first=first):
-                    if shape is id_joins_name:  # the collector joins the start entry by its name
-                        self.rows.append(SimpleNamespace(harness='codex', session_id='kid-' + first,
-                                                         cwd=str(self.primary), runtime_name='kid-name-' + first))
-                        to = {'harness': 'codex', 'name': 'kid-name-' + first, 'pane': '%k'}
-                        self.assertTrue(f.peer_message.grant_steward('claude', 'owner', to, 'start', f.TS,
-                                                                     source='start', steward_seat=None)['written'])
-                    check.register()
-                    notice = check.real._notice_record('owner', check.waiting_notice())
-                    self.assertEqual(notice['receipt']['required_action'], 'tidy-and-release')
-                    with self.as_owner():
-                        shape(first)
-                    dropped = shape is taken_and_let_go
-                    if first == 'runner':
-                        self.assertEqual(check.runner(100)['reason'],
-                                         'targets-changed' if dropped else 'tidy-and-release')
-                    if dropped:
-                        self.assertEqual(check.delivered(), 0)  # made before the new choice
-                        self.assertEqual(self.unwatch('codex:child-y')[0], 0)  # let go again
-                        if first == 'carrier':
-                            self.assertEqual(check.runner(100)['reason'], 'notice-rejected')
-                        check.waiting_notice()
-                    self.assertEqual(check.delivered(), 1)  # the one tidy notice
-                    self.assertEqual(check.runner(100)['reason'], 'notice-acked')
-                    self.assertEqual(check.runner(check.real.interval_seconds() + 1000)['reason'],
-                                     'quiet-no-change')
-                    self.assertEqual(check.delivered(), 0)
-        self.assertNotIn('kid-name-runner', self.targets())  # the name-only entries took their ids
-
-    def test_a_waiting_notice_survives_a_launched_target_ending_or_an_unread_own_row(self):
-        """Review of #2202 r2 (C, C') on the real collector: every target finished and the tidy
-        notice waiting, a target `start` named before its id was seen ends and its session row
-        goes, or the holder's own row is not read once. Nobody chose again: the notice arrives."""
-        check = self.real_check(state='done')
-        for case in ('start-ended', 'own-row-unread'):
-            for first in ('runner', 'carrier'):
-                with self.subTest(case=case, first=first):
-                    name = f'w-{case}-{first}'
-                    row = SimpleNamespace(harness='codex', session_id='sid-' + name, cwd=str(self.primary),
-                                          runtime_name=name)
-                    self.rows.append(row)
-                    to = {'harness': 'codex', 'name': name, 'pane': '%' + name}
-                    self.assertTrue(f.peer_message.grant_steward('claude', 'owner', to, 'start', f.TS,
-                                                                 source='start', steward_seat=None)['written'])
-                    check.register()
-                    check.waiting_notice()
-                    gone = [row] if case == 'start-ended' else [r for r in self.rows if r.session_id == 'owner']
-                    for each in gone:
-                        self.rows.remove(each)
-                    if first == 'runner':
-                        self.assertEqual(check.runner(100)['reason'], 'tidy-and-release')  # kept
-                    self.assertEqual(check.delivered(), 1)
-                    if case == 'own-row-unread':
-                        self.rows.extend(gone)
+    def test_a_failing_take_back_never_changes_a_grant_or_a_release(self):
+        check = self.real_check()
+        check.register()
+        check.waiting_notice()
+        with mock.patch.object(check.real, 'chose_again', side_effect=OSError('store down')):
+            result = f.peer_message.grant_steward('claude', 'owner', {'harness': 'codex', 'session_id': 'child-c',
+                                                  'name': 'child-c'}, 'watch', f.TS, source='watch', steward_seat=None)
+            self.assertEqual((result['status'], result['written'], result['reason']), ('extended', True, None))
+            self.assertEqual(self.unwatch('codex:child-a'), (0, 'steward-target=released harness=codex '
+                                                                'session_id=child-a watches=1 marker=removed'))
+        self.assertEqual(check.delivered(), 1)  # nothing was taken back
 
     def test_a_watch_armed_during_the_release_keeps_its_entry(self):
         # `watch codex:child-a` arms again after the release's first pass, and grants

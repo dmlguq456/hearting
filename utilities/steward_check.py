@@ -14,8 +14,7 @@ state and then no further model turn while its state is unchanged, and a role wi
 nothing left gets one short release reminder. Only
 ``peer-steward steward check`` records ``last_checked``. A released role, a
 changed holder or a proven-ended session retires the duty and its undelivered
-notice, so nothing keeps retrying toward the old holder. A notice made before the
-steward chose its targets again and not yet out is dropped; the next check counts from then.
+notice, so nothing keeps retrying toward the old holder; choosing again retires a pending one.
 """
 from __future__ import annotations
 
@@ -165,34 +164,17 @@ def _relations() -> list[dict]:
     return dispatch_seat_handover.resolved_steward_relations(include_released=False)
 
 
-def _chosen_targets(role: dict, harness: str, session_id: str):
-    """Which targets the role names (its ``own`` relation entries) as a digest, None when unknown.
-    Keyed by name, so an id joining one keeps the key. One whose session row sits in another
-    repository is left out (a wait there is communication); that needs the holder's own row."""
-    collector = _collector()
-    try:
-        cwds = {(row.harness, key): row.cwd for row in collector._registry_sessions()
-                for key in (row.session_id, getattr(row, "runtime_name", None)) if key}
-        home = collector._repository_key(cwds.get((harness, session_id)))
-    except Exception:  # noqa: BLE001 - unknown is no change
-        return None
-    names = sorted({f"{t.get('harness')}:{t.get('name') or t.get('session_id')}"
-                    for relation in role.get("own") or () for t in relation.get("targets") or ()
-                    if (t.get("harness"), t.get("name")) != ("unknown", "-") and collector._repository_key(
-                        cwds.get((t.get("harness"), t.get("session_id") or t.get("name")))) in (None, home)})
-    return hashlib.sha256(repr(names).encode("utf-8")).hexdigest()[:16] if home and "own" in role else None
-
-
 def _role_held(harness: str, session_id: str) -> dict:
-    """``{"held", "reason", "successor"}`` (and ``own`` relations when held), no herdr call."""
+    """``{"held", "reason", "successor"}`` from the confirmed role relations (no herdr call)."""
     try:
         relations = _relations()
     except Exception:  # noqa: BLE001 - unknown authority never retires a duty
         return {"held": True, "reason": None, "successor": None}
-    own = [relation for relation in relations if relation.get("released") is not True and (
-        (relation.get("holder") or {}).get("harness"), (relation.get("holder") or {}).get("sid")) == (harness, session_id)]
-    if own:
-        return {"held": True, "reason": None, "successor": None, "own": own}
+    for relation in relations:
+        holder = relation.get("holder") or {}
+        if relation.get("released") is not True and (
+                holder.get("harness"), holder.get("sid")) == (harness, session_id):
+            return {"held": True, "reason": None, "successor": None}
     for relation in relations:
         origin = relation.get("origin") or {}
         holder = relation.get("holder") or {}
@@ -1048,16 +1030,9 @@ def notice_is_current(record: dict) -> bool:
         if (observation.get("epoch") != epoch
                 or observation.get("notice_delivery_id") != record.get("delivery_id")):
             return False
-        role = _role_held(harness, session_id)
-        return bool(role["held"]) and not _targets_changed(observation, role, harness, session_id)
+        return bool(_role_held(harness, session_id)["held"])
     except Exception:  # noqa: BLE001 - unknown evidence stays recoverable
         return True
-
-
-def _targets_changed(observation: dict, role: dict, harness: str, session_id: str) -> bool:
-    """The steward chose its targets again since the notice was made; unknown is no change."""
-    made = observation.get("targets")
-    return made is not None and _chosen_targets(role, harness, session_id) not in (None, made)
 
 
 def _unsent(observation: dict) -> dict:
@@ -1066,6 +1041,19 @@ def _unsent(observation: dict) -> dict:
     quiet, count = observation.get("unsent") or (observation.get("quiet_signature"), 0)
     lab = observation.get("lab_notified") or []
     return {**observation, "quiet_signature": quiet, "lab_notified": lab[:max(0, len(lab) - count)]}
+
+
+def chose_again(harness: str, session_id: str, *, target_cwd=None, repository=None) -> None:
+    """The steward took a new target or let one go: a check notice still pending is taken back and
+    unsent, and the next check counts from now. One already out, or none, is left alone."""
+    if target_cwd and repository and _collector()._repository_key(target_cwd) not in (None, repository):
+        return  # a wait or watch on another repository's session is communication
+    st = _store()
+    duty = st.get(duty_id(harness, session_id))
+    observation = (duty or {}).get("observation") or {}
+    if _active(duty) and _retire_notice(session_id, observation.get("notice_delivery_id"), duty["id"]):
+        st.update(duty["id"], expected_phases={"notified"}, observation={**_unsent(observation), "phase": "scheduled",
+                  "anchor": _now(), "notice_delivery_id": None, "reason": "targets-changed"})
 
 
 # ---------------------------------------------------------------- duty lifecycle
@@ -1246,14 +1234,9 @@ def _advance_notified(duty, store, observation, harness, session_id, now) -> Non
             _retire_for_role(duty, store, role, now)
         elif _session_liveness(harness, session_id) == "ended":
             _retire(duty, store, "session-ended", now=now)
-        elif (_targets_changed(observation, role, harness, session_id)
-              and _retire_notice(session_id, delivery_id, duty["id"])):
-            # Taken back before it went out; one already out keeps the carrier's verdict.
-            store.update(duty["id"], observation={**_unsent(observation), "phase": "scheduled", "anchor": now,
-                                                  "notice_delivery_id": None, "reason": "targets-changed"})
     else:  # rejected, expired or gone: schedule from now
         if state == "rejected" and record.get("expiry_reason") == "notice-obligation-resolved":
-            observation = _unsent(observation)  # the carrier found it made before a new choice
+            observation = _unsent(observation)  # taken back (`chose_again`) or turned down: never received
         store.update(duty["id"], observation={**observation, "phase": "scheduled",
                                               "anchor": now, "reason": f"notice-{state or 'missing'}"})
 
@@ -1282,7 +1265,6 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
             **observation, "anchor": now, "skipped": int(observation.get("skipped") or 0) + 1,
             "reason": "no-steward-flag", "cause": _role_flag_cause(harness, session_id)})
         return
-    chosen = _chosen_targets(role, harness, session_id)  # read before what the notice says
     seen = _observe_role(harness, session_id)
     waiting_since = _track_waiting(observation.get("waiting_since"), seen["targets"], now)
     observation = {**observation, "waiting_since": waiting_since}
@@ -1309,8 +1291,7 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
             "reason": "quiet-no-change"})
         return
     # List order survives the store's sorted JSON keys. Evict the oldest announcements first.
-    # The nameplates seen now go last (the cut never drops a visible one), those this notice
-    # announces last of all: the tail `_unsent` takes back.
+    # The nameplates seen now go last (the cut never drops a visible one), this notice's new ones last.
     for rid, count in sorted(current.items(), key=lambda item: item[0] in raised):
         retained[rid] = max(count, retained.pop(rid, 0))
     lab_notified = list(retained.items())[-_MAX_LAB_MEMORY:]
@@ -1318,7 +1299,7 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
     # Record the intent first so a carrier claiming right away already finds the
     # duty vouching for this exact notice.
     sent = {**observation, "phase": "notified", "cycle": cycle + 1, "notified_at": now,
-            "notice_delivery_id": delivery_id, "reason": action, "targets": chosen,
+            "notice_delivery_id": delivery_id, "reason": action,
             "quiet_signature": signature if quiet else None, "lab_notified": lab_notified,
             "unsent": [observation.get("quiet_signature"), len(raised)]}
     store.update(duty["id"], observation=sent)
