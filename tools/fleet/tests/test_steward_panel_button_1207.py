@@ -92,7 +92,7 @@ class Relation:
 
     def __init__(self, steward, held, open_, refuse=(), fail=(), role=True, off=True):
         self.steward, self.held, self.open, self.refuse, self.calls = steward, set(held), list(open_), set(refuse), []
-        self.fail, self.role, self.off = set(fail), role, off
+        self.fail, self.role, self.off, self.notices = set(fail), role, off, []
         harnesses = {A: "claude", B: "opencode", C: "codex", D: "claude"}
         self.key = {sid: (harnesses[sid], sid) for sid in harnesses}
         relation = self
@@ -111,7 +111,14 @@ class Relation:
 
             @staticmethod
             def build_parser():
-                return SimpleNamespace(parse_args=lambda argv: SimpleNamespace(cmd=argv[0], target=argv[1]))
+                return SimpleNamespace(parse_args=lambda argv: SimpleNamespace(cmd=argv[0], target=argv[1], text=argv[2:3], ref=argv[4:]))
+
+            @staticmethod
+            def cmd_prompt(args, resolved_recipient=None):
+                # (Piece E's notices: `peer-steward prompt` by harness and session id; see test_steward_panel_notify_1207.)
+                relation.notices.append((args.target, *args.text, *args.ref, resolved_recipient))
+                print("prompted=queued target=%s ref=r%d" % (args.target, len(relation.notices)))
+                return 0
 
             @staticmethod
             def cmd_watch(args):

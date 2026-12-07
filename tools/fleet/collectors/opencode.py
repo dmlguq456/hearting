@@ -1015,15 +1015,16 @@ def _unseen_clients(servers, clients):
 
 
 def session_visibility(pids=None):
-    """``{"complete", "visible", "earliest_start_ms"}`` for the live OpenCode processes, or
-    None when the process table cannot be listed.
+    """``{"complete", "visible", "earliest_start_ms", "boot_ms"}`` for the live OpenCode
+    processes, or None when the process table cannot be listed.
 
     ``visible`` holds every session a running OpenCode client shows (its TUI selection
     record, `--session`, or `run --session`). ``complete`` is False when some process
     could not be classified, a `serve`/`web` runtime has a connection that is not a known
     client, a table was unreadable, or the caller is outside the initial PID namespace:
     then a session missing from ``visible`` is not proven unshown. ``earliest_start_ms``
-    is the oldest running OpenCode process's start (epoch ms), None when none runs."""
+    is the oldest running OpenCode process's start (epoch ms), None when none runs;
+    ``boot_ms`` is this boot's start (epoch ms), None when unreadable."""
     from . import procscan
     if pids is None:
         try:
@@ -1073,7 +1074,8 @@ def session_visibility(pids=None):
             complete = False  # a TUI/attach that has not chosen a session yet
     if servers and complete:
         complete = _unseen_clients(servers, clients)
-    return {"complete": complete, "visible": frozenset(visible), "earliest_start_ms": earliest}
+    return {"complete": complete, "visible": frozenset(visible), "earliest_start_ms": earliest,
+            "boot_ms": None if boot is None else boot * 1000}
 
 
 def session_activity(session_id):

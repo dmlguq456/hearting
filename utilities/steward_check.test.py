@@ -1532,9 +1532,10 @@ class StewardCheckProcessProofTest(CheckBase):
         self.observation = _StubObservation(codex={"complete": complete,
                                                    "open": frozenset(open_sids)})
 
-    def opencode_seen(self, *, visible=(), complete=True, earliest=5_000):
+    def opencode_seen(self, *, visible=(), complete=True, earliest=5_000, boot_ms=None):
         self.observation = _StubObservation(opencode={
-            "complete": complete, "visible": frozenset(visible), "earliest_start_ms": earliest})
+            "complete": complete, "visible": frozenset(visible), "earliest_start_ms": earliest,
+            "boot_ms": boot_ms})
 
     def claude_seen(self, **states):
         """The Claude census, with each recipient's state fixed (default ``unknown``)."""
@@ -1583,6 +1584,27 @@ class StewardCheckProcessProofTest(CheckBase):
         self.assertEqual(duty["observation"]["phase"], "notified")
         self.opencode_seen(complete=False)
         self.assertEqual(self.due("opencode", self.OPENCODE_SID)["state"], "pending")
+
+    def test_s4b_opencode_holder_last_written_before_this_boot_retires_anyway(self):
+        # The session's activity is 1_000 (setUp); a TUI with no session makes it incomplete.
+        self.opencode_seen(complete=False, boot_ms=2_000)
+        duty = self.due("opencode", self.OPENCODE_SID)
+        self.assertEqual((duty["state"], duty["observation"]["reason"]),
+                         ("complete", "session-ended"))
+
+    def test_s4c_shown_or_after_boot_or_unread_opencode_holder_keeps_the_duty(self):
+        from fleet.collectors import opencode
+        for case, sid, seen, activity in (
+                ("shown", "ses_shown000000000000000", dict(boot_ms=2_000), (1_000, None)),
+                ("after-boot", "ses_afterboot00000000000", dict(boot_ms=500), (1_000, None)),
+                ("boot-unknown", "ses_bootunknown000000000", dict(boot_ms=None), (1_000, None)),
+                ("unread", "ses_unread00000000000000", dict(boot_ms=2_000), None)):
+            with self.subTest(case=case), \
+                    mock.patch.object(opencode, "session_activity", return_value=activity):
+                self.opencode_seen(complete=False, visible=[sid] if case == "shown" else (), **seen)
+                self.assertEqual(self.steward._process_proof("opencode", sid, self.observation),
+                                 "live" if case == "shown" else "unknown")
+                self.assertEqual(self.due("opencode", sid)["state"], "pending")
 
     def test_s5_reconcile_all_shares_one_observation_and_skips_the_ended(self):
         sids = {"codex-ended": self.CODEX_SID, "opencode-ended": self.OPENCODE_SID,
