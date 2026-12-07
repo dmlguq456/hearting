@@ -2966,6 +2966,12 @@ receipt, signature and storage identities remain anchored to their original
 registration. Ordinary messages, cards, registered bindings and Fleet display
 aliases create no role. A release revokes only its recorded
 generation of the exact confirmed relation and its physical/logical ledger mirrors.
+Only the session that holds a role now lets it go. A predecessor that holds no open role
+of its own after a confirmed handover changes nothing: `steward off` keeps its marker
+(which can be what still names the successor's seat) and answers
+`steward=handed-over holder=<harness:session_id>`, and `peer-steward unwatch` answers
+`steward-target=none … reason=handed-over holder=<harness:session_id>`. An old session
+resumed with a role of its own again is a holder: its `off` and `unwatch` release that role.
 Storage filenames are not role identities: canonical seat, exact edge/snapshot,
 origin and holder (including harness), marker and targets agree before
 mirrors collapse. Historical release uses its canonical ledger, actor and
@@ -2998,7 +3004,8 @@ repository is communication and yields no request. While that request
 is undelivered no second one is made, a long gap still yields one request and no
 catch-up, and a visible human-answer wait defers it. The carrier's screen check keeps
 drafts, open questions and approval forms untouched, and a steward stopped with Esc
-still receives the request; `steward off` is how a steward is stopped. `last_checked`
+still receives the request; `steward off` in the session holding the role is how a
+steward is stopped. `last_checked`
 records only a run of `peer-steward steward check`; creating the notice, queue
 acceptance and native receipt are not a completed check. A harness whose transport is
 unconfirmed stays unconfirmed. `steward check` shows only the caller's own
@@ -3786,7 +3793,8 @@ divider when worker or resource children exist (including folded workers),
 otherwise the closing rail. The other rail stays bare; worker layouts retain
 their existing columns. Fleet ignores a marker whose entries carry no role source;
 `peer-message prune-steward-markers [--apply]` lists/removes those, and `peer-steward.py steward off` (or `peer-message release`)
-clears a marker.
+clears the marker of a session that held its role (a predecessor whose role a handover moved
+keeps it and answers `steward=handed-over holder=…`).
 
 `peer-steward start` settles from the requested pane's actual agent when native
 startup reports a timeout or busy pane. A matching harness, requested directory

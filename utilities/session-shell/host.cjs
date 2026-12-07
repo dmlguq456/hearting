@@ -422,8 +422,9 @@ function readAction(extra,operation='action',own=false) {
       [path.join(__dirname,'..','session_shell.py'),'backend'],{stdio:['pipe','pipe','ignore']});
     if(!own){actionWorker=worker;queueProjection();}
     const finish=value=>{if(!settled){settled=true;clearTimeout(timer);resolve(value);}};
-    // A read that outlives its 12 seconds ends then (a person's answer is left to finish: it holds the one slot).
-    const timer=setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
+    // A read that outlives its 12 seconds ends then (a person's answer is left to finish: it holds the one slot). 12-07: the steward
+    // popup's work is waited for however long it takes, so its rows are the relation as the work left it (the popup closes meanwhile).
+    const timer=operation==='steward'?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
     worker.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
     worker.stdin.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
     worker.on('close',()=>{if(actionWorker===worker){actionWorker=undefined;queueProjection();checkRelease();}finish({ok:false,reason:'action-unavailable'});});
@@ -825,6 +826,7 @@ function tableGuide(kind){
     // 11-26: the backlog's board names its own keys too (`k/a/d` group, `t` state, `/` find, Home/End); 11-29 adds `o` (topic).
     :kind==='BACKLOG'&&table?.board&&table.screen!=='full'?label('popup_backlog','↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End')
     :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open'):'';
+  if(kind==='STEWARD')return [label('popup_steward','↑↓ · Space/Enter check or press · Esc close')];
   const fold=label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel');
   return [own,label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',fold)].filter(Boolean);
 }
@@ -845,6 +847,7 @@ function tableTitle(kind){
   // `NOW · <counts>` for the list; `NOW · <time> <kind>` for the part being read.
   if(kind==='NOW'){const v=table?.page?table.read:table?.list,more=String(v?.title||'');return more?[dim('NOW · '),{text:more}]:[dim('NOW')];}
   if(kind==='MEM')return [dim('MEM')];
+  if(kind==='STEWARD')return [dim(label('steward_title','Supervision')+' '),{text:String(m.tag||'')}];
   return [dim('MESSAGES')];
 }
 // `as read at 14:05 · reading again` (the words are the panel's; no time known: what follows the ` · `).
@@ -862,6 +865,7 @@ function tableRows(inner){
   if(t.kind==='MESSAGES')return [...panelView.messagesBody({model:panelModel,columns:inner,cellWidth}),...actionLines];
   if(t.kind==='MEM')return panelView.memoryBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='NOW')return nowRows(t);
+  if(t.kind==='STEWARD')return stewardRows(t,inner);
   if(!t.loaded)return [[{text:t.error?label('popup_unread','could not read'):'⠏',dim:true}]];
   if(listed(t.kind))t.hits=[];
   // 11-26: the backlog's board makes its entries from its rows by its own state (grouping, state shown, what is found) at this width.
@@ -944,7 +948,7 @@ function popupNow(){
     table.space=space;
     title=tableTitle(table.kind);
     body=[...all.slice(table.scroll,table.scroll+space),...guide];
-    view=panelView.popup({cols,rows,band,kind,title,body,sections:names,current,model:panelModel,configuration:displayConfiguration,cellWidth,background:terminalBackground,
+    view=panelView.popup({cols,rows,band,kind,title,body,sections:table.kind==='STEWARD'?[]:names,current,model:panelModel,configuration:displayConfiguration,cellWidth,background:terminalBackground,
       fixedTop:table.kind==='ROUTE'&&table.page});
     // The table's own press targets, moved to where its rows stand on the screen.
     const first=view.frame.top+1,left=view.frame.left+2;
@@ -1231,6 +1235,63 @@ function followOpen(t){
   const row=Math.min(...rows),space=t.space;
   if(row<t.scroll||row>=t.scroll+space)t.scroll=row;
 }
+// 12-07 (panel supervision, piece D): the steward popup, opened by the flag beside the number. Its list is the backend's
+// (`op: steward`): this repository's open sessions but this window, and every target this session holds, held ones checked;
+// a number is for the eye, a row is its harness and session id. SAVE sends only the rows whose check differs from the list
+// as read, TURN OFF lets the role go; the answer is the relation read again, with a ✓ or ✕ for each row sent. Its keys are its
+// own (↑↓ Tab move, Space or Enter checks a row or presses a button, Esc closes): nothing reaches the native's input.
+function stewardTable(){return {kind:'STEWARD',rows:[],hits:[],scroll:0,width:panelView.popupWidth(cols,'table'),list:null,checked:new Set(),opened:new Set(),sel:0,busy:'',done:null,error:''};}
+const stewardKey=x=>x.harness+':'+x.sid;
+// Why a row or the work failed, in the panel's words (`steward_<reason>`; a reason without its own words is `steward_failed`).
+const stewardWhy=code=>label('steward_'+String(code).replace(/-/g,'_'),label('steward_failed','not applied'));
+function stewardAsk(t,step,extra={}){
+  t.busy=step;t.error='';queueDisplay();const selected=selection;
+  return readAction({step,...extra},'steward').then(r=>{
+    // The flag follows the relation read again at once, the popup standing or not.
+    if(step!=='read'&&selected===selection&&r&&r.ok&&typeof r.steward==='boolean'){panelModel={...panelModel,steward:r.steward};queueProjection();}
+    if(table!==t)return;t.busy='';
+    if(!r||!r.ok||!Array.isArray(r.rows)){t.error=String(r&&r.reason||'unread');queueDisplay();return;}
+    t.list=r.rows;t.steward=r.steward===true;t.done=Array.isArray(r.results)?r.results:null;t.error=String(r.note||'');
+    t.opened=new Set(r.rows.filter(x=>x.held).map(stewardKey));t.checked=new Set(t.opened);t.sel=Math.min(t.sel,r.rows.length+1);
+    queueDisplay();
+  });
+}
+function stewardPress(t,at){
+  if(t.busy||!t.list)return;
+  const n=t.list.length;t.sel=at;
+  if(at<n){const k=stewardKey(t.list[at]);if(t.checked.has(k))t.checked.delete(k);else t.checked.add(k);t.done=null;}
+  else if(at===n)stewardAsk(t,'save',{changes:t.list.filter(x=>t.checked.has(stewardKey(x))!==t.opened.has(stewardKey(x))).map(x=>({harness:x.harness,sid:x.sid,want:t.checked.has(stewardKey(x))}))});
+  else if(at===n+1&&t.steward)stewardAsk(t,'off');
+  queueDisplay();
+}
+function stewardInput(t,key){
+  const last=(t.list?t.list.length:0)+(t.steward?1:0);
+  if(key==='\x1b[A'||key==='\x1b[Z')t.sel=Math.max(0,t.sel-1);
+  else if(key==='\x1b[B'||key==='\t')t.sel=Math.min(last,t.sel+1);
+  else if(key===' '||key==='\r'||key==='\n'){stewardPress(t,t.sel);return;}
+  const n=t.list?t.list.length:0,row=t.sel<n?t.sel:Math.max(n,1);
+  if(t.space)t.scroll=row<t.scroll?row:row>=t.scroll+t.space?row-t.space+1:t.scroll;
+  queueDisplay();
+}
+function stewardRows(t,inner){
+  const S=panelModel.styles||{},dim=v=>({text:v,dim:true}),mark=d=>({text:d.ok?'✓':'✕',...(S[d.ok?'lvl_g':'lvl_r']||{})});
+  if(!t.list)return [[dim(t.error?'✕ '+stewardWhy(t.error):'⠏')]];
+  const done=t.done||[],n=t.list.length,lead=i=>({text:t.sel===i?'▶ ':'  ',...(t.sel===i&&i<n?{tint:true}:{})});
+  const number=x=>({text:'['+(x.tag||String(x.sid).slice(0,8))+']',...(S['hb_'+x.harness]||{})}),sent=x=>done.find(d=>stewardKey(d)===stewardKey(x));
+  const rows=n?t.list.map((x,i)=>[lead(i),{text:t.checked.has(stewardKey(x))?'[x] ':'[ ] '},number(x),dim(' '+x.harness),...(sent(x)?[{text:'  '},mark(sent(x))]:[])])
+    :[[dim('  '+label('steward_none','no other open session here'))]];
+  t.hits=t.list.map((x,i)=>({row:i,left:0,right:inner-1,action:['steward',i]}));
+  const at=rows.length,off='[TURN OFF]';
+  rows.push([lead(n),{text:'[SAVE]',bold:true},{text:'  '},lead(n+1),t.steward?{text:off}:dim(off)]);
+  t.hits.push({row:at,left:0,right:9,action:['steward',n]},{row:at,left:10,right:21,action:['steward',n+1]});
+  // Under the buttons, why a row sent failed (its number in its harness hue, then the reason), and how a row went that the list no
+  // longer has (a target let go whose window is closed).
+  for(const d of done)if(!d.ok||!t.list.some(x=>stewardKey(x)===stewardKey(d)))rows.push([mark(d),{text:' '},number(d),dim(d.reason?' · '+stewardWhy(d.reason):' '+d.harness)]);
+  const note=t.busy==='read'?'⠏':t.busy?'⠏ '+(t.busy==='off'?label('steward_turning_off','turning off'):label('steward_saving','saving')):
+    t.error?'✕ '+stewardWhy(t.error):t.steward?'':label('steward_turn_on','SAVE turns supervision on');
+  if(note)rows.push([dim(note)]);
+  return rows;
+}
 // Opening a popup (a press on its section, Ctrl+], ←→ inside one). The keys are its own from now on.
 // A route pressed on the panel (or entered from NOW) opens its page (`page`); a section name, Ctrl+] and ←→ open the table.
 function openPopup(name,open='',page=false){
@@ -1238,6 +1299,7 @@ function openPopup(name,open='',page=false){
   heldStop(name);
   // (11-28: a press on one row of the panel's question box opens on that row's question, `open`.)
   if(name==='QUESTIONS'){table=null;block.enter(open);queueDisplay();return;}
+  if(name==='STEWARD'){if(block.focused)block.leave();table=stewardTable();stewardAsk(table,'read');return;}
   const was=table,pageFirst=name==='ROUTE'&&page===true&&!!open;
   // The routes popup opens with the pressed route unfolded, else the most pressing one.
   if(name==='ROUTE'&&!open)open=String((rankedRoutes()[0]||{}).id||'');
@@ -2017,6 +2079,7 @@ function panelAction(action){
   // 11-15 (popup design E): a press on a section (its head or a row, beside or in the folded strip)
   // opens its popup over the window; nothing opens in place.
   if(action==='question'||action.startsWith('question:')){openPopup('QUESTIONS',action.slice(9));return;}
+  if(action==='steward'&&!settings){openPopup('STEWARD');return;}
   // 11-27: a press on the RESOURCES head opens its rows, or folds them again.
   if(action==='resources'&&!settings){resourcesOpen=!resourcesOpen;queueDisplay();return;}
   // 12-01: a press on a tab's name shows that tab; the box it shows starts at its top.
@@ -2134,6 +2197,7 @@ function popupMouse(code,x,y,release){
     const [verb,second]=target.action;
     if(table.kind==='ROUTE'&&verb==='route'&&second){if(table.open===second)enterRow();else{table.open=second;table.page=false;table.follow=true;askTable();}}
     else if(verb==='status'&&second&&statusListing(table))statusActivate(table,second);
+    else if(verb==='steward')stewardPress(table,second);
   }
   return true;
 }
@@ -2320,6 +2384,7 @@ function tableInput(data){
         text=text.slice(2);continue;
       }
       const key=csi[0].replace('\x1bO','\x1b[');text=text.slice(csi[0].length);
+      if(table.kind==='STEWARD'){stewardInput(table,key);continue;}
       // 11-26: Home and End on the backlog's board: its first and its last item (the group opens with it).
       if(/^\x1b\[(?:H|F|[1478]~)$/.test(key)&&boardOn(table)){if(backlogBoard.ends(table.board,table.boardState,table,/F|4~|8~/.test(key)))boardChanged(table);continue;}
       if(key==='\x1b[A')moveRow(-1);else if(key==='\x1b[B')moveRow(1);
@@ -2331,6 +2396,7 @@ function tableInput(data){
       continue;
     }
     const c=text[0];text=text.slice(1);
+    if(table.kind==='STEWARD'){stewardInput(table,c);continue;}
     // 11-26: the backlog's board: while a title or an area is being found every key is the finder's; else `k`/`a`/`d` group, `t` the state, `/` finds.
     if(boardOn(table)&&backlogBoard.typing(table.boardState)){
       const named=c==='\t'?'tab':c==='\r'||c==='\n'?'enter':c==='\x7f'||c==='\x08'?'backspace':'';

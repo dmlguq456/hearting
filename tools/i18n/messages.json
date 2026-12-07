@@ -2014,6 +2014,10 @@
    "en": "↑↓ · Enter open",
    "ko": "↑↓ · Enter 열기"
   },
+  "fleet.session_panel.popup_steward": {
+   "en": "↑↓ · Space/Enter check or press · Esc close",
+   "ko": "↑↓ · Space/Enter 체크·누르기 · Esc 닫기"
+  },
   "fleet.session_panel.popup_unfold": {
    "en": "p open panel",
    "ko": "p 패널 펼치기"
@@ -2313,6 +2317,58 @@
   "fleet.session_panel.state_working": {
    "en": "Working",
    "ko": "진행 중"
+  },
+  "fleet.session_panel.steward_action_pending": {
+   "en": "another action is running",
+   "ko": "다른 작업이 진행 중"
+  },
+  "fleet.session_panel.steward_action_unavailable": {
+   "en": "no answer",
+   "ko": "응답 없음"
+  },
+  "fleet.session_panel.steward_failed": {
+   "en": "not applied",
+   "ko": "적용하지 못함"
+  },
+  "fleet.session_panel.steward_limited": {
+   "en": "steward limit",
+   "ko": "감독 수 한도"
+  },
+  "fleet.session_panel.steward_none": {
+   "en": "no other open session here",
+   "ko": "같은 저장소에 다른 세션 없음"
+  },
+  "fleet.session_panel.steward_not_off": {
+   "en": "could not turn off",
+   "ko": "감독을 끄지 못함"
+  },
+  "fleet.session_panel.steward_not_on": {
+   "en": "could not turn on",
+   "ko": "감독을 켜지 못함"
+  },
+  "fleet.session_panel.steward_not_released": {
+   "en": "could not let go",
+   "ko": "내려놓지 못함"
+  },
+  "fleet.session_panel.steward_not_watched": {
+   "en": "could not watch",
+   "ko": "감시를 걸지 못함"
+  },
+  "fleet.session_panel.steward_saving": {
+   "en": "saving",
+   "ko": "저장 중"
+  },
+  "fleet.session_panel.steward_target_gone": {
+   "en": "window closed",
+   "ko": "창이 닫힘"
+  },
+  "fleet.session_panel.steward_turn_on": {
+   "en": "SAVE turns supervision on",
+   "ko": "SAVE를 누르면 감독이 켜짐"
+  },
+  "fleet.session_panel.steward_turning_off": {
+   "en": "turning off",
+   "ko": "끄는 중"
   },
   "fleet.session_panel.summary": {
    "en": "Summary",
