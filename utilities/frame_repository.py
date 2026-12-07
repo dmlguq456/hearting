@@ -61,10 +61,12 @@ def _device_inode(stamp):
 
 
 def _git_directories(root, fd):
-    """Resolve Git's live worktree and common directories from the pinned cwd."""
+    """Resolve Git's live worktree and common directories."""
+    options = {"cwd": root}
+    if Path("/proc/self/fd").is_dir():
+        options.update(cwd=f"/proc/self/fd/{fd}", pass_fds=(fd,))
     probe = subprocess.run(["git", "rev-parse", "--absolute-git-dir", "--git-common-dir"],
-                           cwd=f"/proc/self/fd/{fd}", pass_fds=(fd,),
-                           text=True, capture_output=True, timeout=10)
+                           text=True, capture_output=True, timeout=10, **options)
     paths = probe.stdout.removesuffix("\n").split("\n")
     if probe.returncode == 0 and len(paths) == 2 and all(paths):
         return tuple((root / path).resolve() for path in paths)

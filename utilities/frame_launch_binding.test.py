@@ -451,6 +451,15 @@ raise SystemExit(launch())
                          self.source["git_common_dir"]["path"])
         self.launch(self.saved_source(legacy=False), 65)
 
+    def test_git_link_can_be_read_without_proc_fd_paths(self):
+        is_dir = Path.is_dir
+
+        def available(path):
+            return path != Path("/proc/self/fd") and is_dir(path)
+
+        with mock.patch.object(Path, "is_dir", available):
+            self.assertEqual(B.capture_source(self.worktree), self.source)
+
     def test_persistent_identity_rejects_a_different_filesystem_or_object(self):
         identity = {"filesystem": ["ext4", 11], "handle_type": 1, "handle": "ab"}
         for changed in ({"filesystem": ["ext4", 12]}, {"handle": "ac"}):
