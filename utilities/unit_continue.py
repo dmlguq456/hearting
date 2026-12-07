@@ -606,6 +606,10 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
                 f"woken ({reason}), so you start fresh; write this turn's report under your artifact_output_dir."
                 f"\n\n{request}")
     if resumed:
+        if getattr(args, "automatic_retry_of", None):
+            # The woken session holds the later request itself, but its children read this
+            # launch's refs: carry that request's ref through the replacement lineage too.
+            taken_over_turn(jobs, args.automatic_retry_of, args=args)
         return (f"This continues the earlier owner's work on the same route, in its own session, as a new attempt. "
                 f"{OWNER_SCOPE} The dispatch facts below are this attempt's. Read the context that follows, then "
                 f"continue; end with the final handoff as before.\n\n{metadata_block}{recovery}")
