@@ -3398,6 +3398,7 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
         return finish("agent-still-running", pending=True)
     return finish("retire-declined-background-work" + (stopped or ""), pending=True)
 _WATCH_WAKE_FD = None
+_TARGET_RELEASED = "target-released"  # `unwatch`: the steward let go of one target
 
 
 def _watch_wakeup_signal(_signum, _frame):
@@ -3427,7 +3428,7 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
         "watch-deadline": "timeout", "wait-timeout": "timeout",
         "steward-exited": "steward-exited", "steward-replaced": "superseded",
         "session-ended": "session-ended", "session-replaced": "session-replaced",
-        "herdr-unavailable": "herdr-unavailable",
+        "herdr-unavailable": "herdr-unavailable", _TARGET_RELEASED: "released",
     }.get(reason, "pane-exited")
     receipt = {
         "schema_version": _WATCH_SCHEMA, "watch_id": watch_id,
@@ -9588,6 +9589,10 @@ def _restore_watch_role(watch_id, arm, *, identity=None):
     agent = arm.get("agent") or {}
     if not agent.get("harness") or not (agent.get("session_id") or agent.get("name")):
         return
+    # A released target's watch may still await its observer's receipt; never re-mark it.
+    observation = _read_json(_watch_paths(watch_id).observation) or {}
+    if (observation.get("state"), observation.get("reason")) == ("terminal_pending", _TARGET_RELEASED):
+        return
     _mark_observed(agent["harness"], agent.get("session_id"), agent.get("name"),
                    from_identity=(sid, harness), pane=agent.get("pane"),
                    target_cwd=agent.get("cwd"), steward_seat=arm.get("steward_seat"),
@@ -9599,6 +9604,87 @@ def _restore_own_watch_roles(harness, sid):
     for watch_id, arm in _watch_entries(root):
         if not _watch_paths(watch_id, root).receipt.exists():
             _restore_watch_role(watch_id, arm, identity=(sid, harness))
+
+
+def release_steward_target(steward_harness, steward_sid, target_harness, target_sid, *, pane=None):
+    """Let go of one target and keep the role: the inverse of `watch` (`peer-steward unwatch`).
+
+    Asks each open watch of this steward on the target to end (the per-watch terminal
+    request `settle_steward_exited_watch` makes), then drops only that target's marker
+    entry under the grant lock. A last entry gives way to the explicit self entry
+    `steward on` writes, so the role stays on. Both steps are idempotent, so after a
+    failed marker write the same call finishes the release. ``pane`` also matches a
+    launch-time name-only entry in that window.
+    Returns ``{"status": released|none|failed, "watches", "marker", "reason"}``."""
+    result = {"status": "none", "watches": 0, "marker": "absent", "reason": None}
+    root = _watch_root()
+    try:
+        for watch_id, arm in _watch_entries(root):
+            if not isinstance(arm, dict):
+                continue
+            steward, agent = arm.get("steward") or {}, arm.get("agent") or {}
+            if ((steward.get("harness"), steward.get("session_id")) == (steward_harness, steward_sid)
+                    and (agent.get("harness"), agent.get("session_id")) == (target_harness, target_sid)
+                    and not _watch_paths(watch_id, root).receipt.exists()
+                    and settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED)):
+                result["watches"] += 1
+    except OSError as exc:
+        # The marker stays until every watch carries its end request, or recovery re-marks it.
+        result.update(status="failed", reason=f"watch-request-failed:{type(exc).__name__}")
+        return result
+    path = peer_message.steward_marker_path(steward_harness, steward_sid)
+    try:
+        with peer_message._steward_grant_lock():
+            marker = _read_json(path)
+            targets = marker.get("targets") if isinstance(marker, dict) else None
+            targets = targets if isinstance(targets, dict) else {}
+            drop = [key for key, entry in targets.items() if isinstance(entry, dict)
+                    and entry.get("harness") == target_harness
+                    and (entry.get("session_id") == target_sid or (
+                        pane and not entry.get("session_id") and entry.get("pane") == pane))]
+            if drop:
+                for key in drop:
+                    targets.pop(key)
+                if not peer_message.is_steward_marker(marker):
+                    targets["-"] = {"harness": "unknown", "session_id": None, "name": "-",
+                                    "kind": "explicit", "ts": _utc_now(), "source": "explicit"}
+                marker["updated"] = _utc_now()
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_text(json.dumps(marker, ensure_ascii=False), encoding="utf-8")
+                # destructive-ok: reason=atomic publish of the narrowed steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+                os.replace(tmp, path)
+                result["marker"] = "removed"
+    except (OSError, ValueError) as exc:
+        result.update(status="failed", marker="failed",
+                      reason=f"marker-write-failed:{type(exc).__name__}")
+        return result
+    if result["watches"] or result["marker"] == "removed":
+        result["status"] = "released"
+    else:
+        result["reason"] = "not-supervised"
+    return result
+
+
+def cmd_unwatch(args):
+    """Stop supervising one target (`harness:session_id` or a window address); the role stays."""
+    sid, harness = _current_session_identity()
+    if not sid:
+        print("steward-target=unchanged reason=no-session-identity")
+        return 1
+    try:
+        import peer_address
+        target, reason = peer_address.resolve(args.target, server=_HERDR_SESSION or "default")
+    except Exception:
+        target, reason = None, "target-observation-unavailable"
+    if not isinstance(target, dict):
+        print(f"steward-target=none target={args.target} reason={reason or 'target-not-found'}")
+        return 0
+    result = release_steward_target(harness, sid, target["harness"], target["session_id"],
+                                    pane=target.get("pane"))
+    print(f"steward-target={result['status']} harness={target['harness']} "
+          f"session_id={target['session_id']} watches={result['watches']} marker={result['marker']}"
+          + (f" reason={result['reason']}" if result["reason"] else ""))
+    return 1 if result["status"] == "failed" else 0
 
 
 def cmd_steward(args):
@@ -9803,6 +9889,10 @@ def build_parser():
     p_mode = sub.add_parser("steward")
     p_mode.add_argument("state", choices=("on", "off", "check"))
     p_mode.set_defaults(func=cmd_steward)
+
+    p_unwatch = sub.add_parser("unwatch", help="stop supervising one target; the role stays on")
+    p_unwatch.add_argument("target", help="harness:session_id or a window address")
+    p_unwatch.set_defaults(func=cmd_unwatch)
 
     return parser
 
