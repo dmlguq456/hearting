@@ -403,8 +403,9 @@ face's fixed color, never the terminal's dim; with no color, weight alone, as be
 session state. Short of cells the last numbers go from the back and the count of the ones a group lost stands
 inside that group (`[3b] ⚑  ─ +2`), never after another group's; a group keeps its head (`[x] ⚑  ─`) while that fits, else the
 group goes whole and no count is put on the groups left; a window with no relation has no row. The relation
-is the one Fleet already uses (registered steward relations between live sessions of the same repository), handed
-over by the shared cache producer as `session_peers` (at most as many keys as the cache keeps, cut at the producer):
+is the one Fleet already uses (registered steward relations between live sessions, wherever each is registered now, so a
+watched session whose folder moves to another repository keeps both lines; each end found by its harness and session id
+together, since two harnesses can hold one id, 12-07), handed over by the shared cache producer as `session_peers` (at most as many keys as the cache keeps, cut at the producer):
 no new read and no new file. The numbers are plain text, no
 press. The bottom layout carries the row after Git and gives it up with the optional rows. Only `↑N` and `↓N` take a color, Fleet's own (`lvl_g` green, `lvl_r`
 red), on the Git row, the bottom layout's head and Claude's statusline alike;

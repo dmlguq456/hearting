@@ -3466,6 +3466,41 @@ def _with_next_leg(route, result):
     return {**result, "next_leg": leg} if leg else result
 
 
+def _planned_leg_started(route, path, jobs):
+    if path.with_suffix(".outcome.json").exists():
+        return True
+    if route["effective_intensity"] == "direct":
+        from artifact_journal import target
+        return target(route["artifact_root"], route["route_id"]) is not None
+    return any(route["route_id"] in {meta.get("route_id"), meta.get("owner_route_id")}
+               and (meta.get("launch_started") == "1" or
+                    (status in {"open", "running"} and meta.get("launch_claimed") != "0") or
+                    (status not in {"open", "running"} and not _never_started(status, meta)))
+               for status, meta in _rows(jobs).values())
+
+
+def _inherited_worker_pin(route):
+    """The leg's worker pin is still the one it inherited: sealed, or last recorded by its plan."""
+    own = [row for row in route_authority.pin_changes(route) if row["target"] == "worker"]
+    return not own or own[-1].get("source") == "approved-plan"
+
+
+def _refresh_planned_worker_pin(route, path, jobs, pin, module):
+    """Until its owner starts, a prepared leg follows a changed pin of the leg or frame before
+    it; a pin given to the leg itself stays."""
+    if (not pin or pin == route_authority.selection_pin_rows(route).get("worker")
+            or not _inherited_worker_pin(route) or _planned_leg_started(route, path, jobs)):
+        return
+    harness, session = route_authority.caller_identity()
+    tuples, candidates = module._pin_change_probe(route, jobs, "worker", pin["harness"], harness)
+    from dispatch_wrapper_common import jobs_lock
+    with jobs_lock(Path(jobs)):
+        if _inherited_worker_pin(route) and not _planned_leg_started(route, path, jobs):
+            route_authority.record_pin_change(
+                route, target="worker", pin=pin, by={"harness": harness, "session_id": session},
+                source="approved-plan", tuples=tuples, candidates=candidates)
+
+
 def _plan_leg(route, jobs, index):
     """`(route, path)` of leg `index` of the approved plan `route` belongs to: the one already
     recorded in the plan cursor, or compiled now from the previous leg and recorded.
@@ -3487,24 +3522,28 @@ def _plan_leg(route, jobs, index):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path.with_name(lock_path.name + ".lock"), "a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        pins = RP.next_leg_selection_pins(route, decision, root)
         for row in RP.plan_cursor(root, frame_route_id, binding["digest"]):
             if row["index"] == index:
                 leg_path = root / row["route_file"]
-                return module.verify_route(json.loads(leg_path.read_text(encoding="utf-8"))), leg_path
+                leg_route = module.verify_route(json.loads(leg_path.read_text(encoding="utf-8")))
+                _refresh_planned_worker_pin(leg_route, leg_path, jobs, pins.get("worker"), module)
+                return leg_route, leg_path
         cycle = RP.completed_cycle(route)
         if cycle is None:
             raise ValueError("route-plan-previous-leg-not-sealed")
         context = decision["first_leg_compose"]["context"]
         prompt = Path(context["prompt_file"])
+        launch_context = {**route, "selection_pins": pins} if pins else route
         readiness = {}
 
         def probe(cwd=None):
             key = cwd or route["cwd"]
             if key not in readiness:
-                readiness[key] = module.proposal_readiness({**route, "cwd": key}, jobs)
+                readiness[key] = module.proposal_readiness({**launch_context, "cwd": key}, jobs)
             return readiness[key]
         leg_route = module.compile_first_leg(
-            binding["leg"], frame_route=route, frame_cycle_id=cycle["cycle_id"], context=context,
+            binding["leg"], frame_route=launch_context, frame_cycle_id=cycle["cycle_id"], context=context,
             binding=binding, index=index, readiness=probe,
             work_request={"text": prompt.read_text(encoding="utf-8"), "owner_harness": context.get("owner")})
         leg_path = Path(module.canonical_route_path(str(root), leg_route["route_id"]))
