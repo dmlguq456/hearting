@@ -827,6 +827,23 @@ def _record_digest(value: object) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
+def _pinned_capacity_replacement(peers, continuation, manifest, harness):
+    """Capacity stops may move within the same route to its current worker pin."""
+    import route_identity
+    from route_authority import sealed_pin_harness
+
+    route_id = continuation["source_route_id"]
+    if manifest["route_id"] != route_id:
+        return False
+    try:
+        route = json.loads(Path(peers[0]["route"]).read_text(encoding="utf-8"))
+        return (route["route_id"] == route_id
+                and route["route_hash"] == continuation["source_route_hash"] == route_identity.route_hash(route)
+                and sealed_pin_harness(route, worker_type="review") == harness)
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _validate_partial_replacement(
     replacement_manifest: dict[str, object],
     replacement_manifest_digest: str,
@@ -919,7 +936,6 @@ def _validate_partial_replacement(
         gap_member = replacement_by_node[gap]
         if (
             not isinstance(excluded, list)
-            or source_by_node[gap].get("harness") not in excluded
             or gap_member.get("harness") in excluded
             or (gap_member.get("harness"), gap_member.get("fallback_hop"),
                 gap_member.get("fallback_ordinal"))
@@ -1023,9 +1039,15 @@ def _validate_partial_replacement(
     elif metadata.get("retry_attempt_id"):
         raise ValueError("partial continuation recovery claim ignored")
     from route_authority import batch_gap_death
-    if step == 1 and reassigned and batch_gap_death(fields) != "harness":
-        # Only a launched original that died on its harness, process ended, is placed again at step 1.
-        raise ValueError("partial continuation predecessor not proven resultless")
+    predecessor_death = ""
+    if reassigned:
+        source_death = batch_gap_death(fields, allow_capacity=True)
+        if step == 1:
+            predecessor_death = source_death
+            if predecessor_death not in {"harness", "capacity"}:
+                raise ValueError("partial continuation predecessor not proven resultless")
+        if source_death != "capacity" and source_by_node[gap].get("harness") not in excluded:
+            raise ValueError("partial continuation successor placement invalid")
     if step > 1:
         # The predecessor is exactly the previous sealed successor, and it ended
         # without a result (never started, or died and its process ended).
@@ -1044,9 +1066,14 @@ def _validate_partial_replacement(
         if (
             previous_seal.get("replacement_attempt_id") != replacement_seal["predecessor_attempt_id"]
             or len(predecessor_rows) != 1
-            or batch_gap_death(predecessor_rows[0]) not in {"unstarted", "harness", "parent"}
         ):
             raise ValueError("partial continuation predecessor not proven resultless")
+        predecessor_death = batch_gap_death(predecessor_rows[0], allow_capacity=True)
+        if predecessor_death not in {"unstarted", "harness", "parent", "capacity"}:
+            raise ValueError("partial continuation predecessor not proven resultless")
+    if predecessor_death == "capacity" and not _pinned_capacity_replacement(
+            peers, continuation, replacement_manifest, replacement_by_node[gap]["harness"]):
+        raise ValueError("partial continuation predecessor not proven resultless for current worker pin")
     if replacement_manifest_digest == source_digest:
         raise ValueError("partial continuation manifest was not superseded")
     return source_manifest, source_digest, source_leg_digests, source_attempt

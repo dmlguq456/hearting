@@ -651,6 +651,7 @@ def discover_unstarted_partial_group(jobs: Path, route: dict, nodes: list[dict],
     directory = jobs.resolve().parent / "automatic-replacements" / "batch-inputs"
     if not directory.is_dir():
         return None, None
+    allow_capacity = bool(sealed_pin_harness(route, worker_type="review"))
     by_id, ordered = {}, []
     for line in jobs.read_text(encoding="utf-8", errors="replace").splitlines():
         fields = line.split("\t")
@@ -687,7 +688,8 @@ def discover_unstarted_partial_group(jobs: Path, route: dict, nodes: list[dict],
             if not expected:
                 valid = False
                 break
-            kind = (batch_gap_death(fields) if fields[1] in {"done", "cancelled", "killed"}
+            kind = (batch_gap_death(fields, allow_capacity=allow_capacity)
+                    if fields[1] in {"done", "cancelled", "killed"}
                     and metadata.get("note") != "completed-marker" else "")
             if kind in GAP_DEATHS or kind in {"live", "unverifiable"}:
                 no_starts.append((member, kind))
@@ -717,7 +719,8 @@ def discover_unstarted_partial_group(jobs: Path, route: dict, nodes: list[dict],
             if metadata.get("attempt_id") == member["attempt_id"]) + 1:]
             if metadata.get("route_id") == route.get("route_id")
             and metadata.get("route_node") == member.get("route_node")]
-        if any(fields[1] in {"done", "cancelled", "killed"} and not batch_gap_death(fields, observe=False)
+        if any(fields[1] in {"done", "cancelled", "killed"} and not batch_gap_death(
+                   fields, observe=False, allow_capacity=allow_capacity)
                for fields, _metadata in later):
             continue  # a later attempt of this node ended with a result: the ordinary round path owns it
         if kind in {"live", "unverifiable"}:
@@ -738,7 +741,7 @@ def discover_unstarted_partial_group(jobs: Path, route: dict, nodes: list[dict],
             continue
         except (KeyError, TypeError):
             continue
-        chain = partial_gap_lineage(jobs, partial, observe=False)
+        chain = partial_gap_lineage(jobs, partial, observe=False, allow_capacity=allow_capacity)
         known = {*chain["prior_successors"], str((chain["seal"] or {}).get("replacement_attempt_id", ""))}
         if any(fields[1] not in {"done", "cancelled", "killed"} and metadata.get("attempt_id") not in known
                for fields, metadata in later):
@@ -1036,6 +1039,7 @@ def assign_harnesses(
     fixed: dict[str, tuple[str, str, int]] | None = None,
     excluded: dict[str, set[str]] | None = None,
     closure_harnesses: dict[str, str] | None = None,
+    pin_only_node: str | None = None,
 ) -> tuple[list[tuple[dict[str, object], str, str, int]], str, dict[str, object]]:
     """Pick a harness per node. Side-effect free unless `recheck` (a launch that will start),
     which may send the usage gate's Claude probe; never writes the ledger.
@@ -1058,7 +1062,8 @@ def assign_harnesses(
     # candidates (policy, usage limit, checked tuple) still include the pinned harness gets only that
     # one. A pin the leg cannot use leaves the leg's candidates alone. `dispatch-node` applies the
     # same rule at launch, so the two always agree on the harness.
-    worker_pin = sealed_pin_harness(route, worker_type="stage")
+    worker_selection = selection_pin_rows(route).get("worker", {})
+    worker_pin = worker_selection.get("harness")
     pinned_legs: set[int] = set()
     enabled = None
     pool = None  # v1/v2 declared ordering, not an enabled-harness ceiling
@@ -1086,8 +1091,17 @@ def assign_harnesses(
             raise BatchError("explicit-adapter-disabled-by-user-policy", worker_pin)
         unstarted = (excluded or {}).get(str(node.get("id")), set())
         from dispatch_capacity_evidence import active_limits
-        quota_limits = (active_limits(jobs, profile=node.get("model_profile"), recheck=recheck)
-                        if jobs is not None else {})
+        pin_only = worker_pin and str(node.get("id")) == pin_only_node
+        pin_model = worker_selection.get("model") if pin_only else None
+        quota_limits = (active_limits(
+            jobs, profile=node.get("model_profile"), recheck=recheck and (not pin_only or worker_pin == "claude"),
+            **({"models": {worker_pin: pin_model}} if pin_model else {})) if jobs is not None else {})
+        if pin_only and worker_pin in quota_limits:
+            proof = quota_limits[worker_pin]
+            error = BatchError("batch-pending-hard-limit",
+                               f"node={node['id']} harness={worker_pin} quota-until-{proof['reset_epoch']}")
+            error.next_action = "same-command"
+            raise error
         node_policy = node.get("harness_policy")
         policy_members = (
             {name for band in ("primary", "relief", "last_resort")
@@ -1095,6 +1109,8 @@ def assign_harnesses(
             if isinstance(node_policy, dict) else None
         )
         for adapter in SUPPORTED_BATCH_HARNESSES:
+            if pin_only and adapter != worker_pin:
+                continue
             if ((adapter not in enabled and not (adapter == worker_pin and admitted_pin))
                     or (adapter != worker_pin and isinstance(pool, list) and adapter not in pool)):
                 exclusions.setdefault(adapter, set()).add("disabled-by-user-policy")
@@ -1537,7 +1553,7 @@ def partial_successor_attempt_id(partial: dict, predecessor_attempt_id: str, ste
     }).split(":", 1)[1][:48]
 
 
-GAP_DEATHS = frozenset({"unstarted", "harness", "parent"})
+GAP_DEATHS = frozenset({"unstarted", "harness", "parent", "capacity"})
 PEER_RETRY_WHEN = "every peer leg has ended with a current PASS marker and its process has exited"
 
 
@@ -1550,7 +1566,7 @@ def gap_wait_error(kind: str, detail: str) -> BatchError:
     return error
 
 
-def gap_continuation_fields(jobs: Path, legs: list[dict], results: list[dict]) -> dict:
+def gap_continuation_fields(jobs: Path, route: dict, legs: list[dict], results: list[dict]) -> dict:
     """`same-command` when the one failed leg ended without a result: once its peers
     pass, the group's next start continues it (discover_unstarted_partial_group)."""
     failed = [result for result in results if result.get("launch_state") == "failed"]
@@ -1562,19 +1578,22 @@ def gap_continuation_fields(jobs: Path, legs: list[dict], results: list[dict]) -
         return {}
     rows = [fields for fields in (line.split("\t") for line in lines) if len(fields) == 6
             and parse_registry_metadata(fields[5]).get("attempt_id") == failed[0].get("attempt_id")]
-    if len(rows) != 1 or batch_gap_death(rows[0]) not in GAP_DEATHS | {"live", "unverifiable"}:
+    pinned = bool(sealed_pin_harness(route, worker_type="review"))
+    if (len(rows) != 1
+            or batch_gap_death(rows[0], allow_capacity=pinned) not in GAP_DEATHS | {"live", "unverifiable"}):
         return {}
     return {"next_action": "same-command", "retry_when": PEER_RETRY_WHEN}
 
 
 def partial_gap_lineage(jobs: Path, partial: dict, *, lines: list[str] | None = None,
-                        observe: bool = True, widened: bool = True) -> dict:
+                        observe: bool = True, widened: bool = True, allow_capacity: bool = False) -> dict:
     """Follow one gap's sealed successors past attempts that ended without a result.
 
     A launched original that died (`route_authority.batch_gap_death` "harness") is
     placed again from step 1 without its harness; one that never started or that its
     parent took down keeps its harness at step 1. Each sealed successor that again
-    ends without a result adds its harness to the exclusions and moves the chain on.
+    ends without a result moves the chain on. Usage stops keep their harness eligible
+    once its active limit clears and place the gap using the current pin.
     A successor that is registered, live, has a result, or has no row yet ends the walk
     (`end` names which: "", "live", "unverifiable" or "result"). An explicit continuation
     route (`widened=False`) keeps its sealed placement: only no-start attempts move it on.
@@ -1596,7 +1615,7 @@ def partial_gap_lineage(jobs: Path, partial: dict, *, lines: list[str] | None = 
         if len(found) != 1:
             return "", "", ""
         fields, metadata = found[0]
-        kind = (batch_gap_death(fields, observe=observe)
+        kind = (batch_gap_death(fields, observe=observe, allow_capacity=widened and allow_capacity)
                 if fields[1] in {"done", "cancelled", "killed"} else "open")
         return kind, str(metadata.get("batch_harness") or metadata.get("harness") or ""), str(
             metadata.get("note", ""))
@@ -1607,9 +1626,10 @@ def partial_gap_lineage(jobs: Path, partial: dict, *, lines: list[str] | None = 
     if (source_kind == "unstarted" or widened and source_kind == "harness") and source_harness:
         excluded.append(source_harness)
         reasons[source_harness] = source_note
-    reassign = widened and source_kind == "harness" and not any(  # an earlier retry claim keeps its seal
+    reassign = widened and source_kind in {"harness", "capacity"} and not any(  # an earlier retry claim keeps its seal
         meta.get("retry_attempt_id") for _f, meta in rows.get(str(partial["failed_source_attempt_id"]), ()))
     step, seal, passed, predecessor = 1, None, [], str(partial["failed_source_attempt_id"])
+    predecessor_kind = source_kind
     while True:
         path = _partial_seal_path(jobs, partial, step)
         try:
@@ -1620,6 +1640,7 @@ def partial_gap_lineage(jobs: Path, partial: dict, *, lines: list[str] | None = 
             raise BatchError("partial-continuation-seal-invalid", str(path)) from exc
         state = {"step": step, "seal": seal, "excluded": sorted(set(excluded)), "widened": widened,
                  "excluded_reasons": reasons, "prior_successors": passed,
+                 "allow_capacity": allow_capacity, "predecessor_death": predecessor_kind,
                  "reassign": reassign or step > 1, "source_death": source_kind}
         if seal is None:
             return {**state, "predecessor_attempt_id": predecessor, "end": ""}
@@ -1629,10 +1650,12 @@ def partial_gap_lineage(jobs: Path, partial: dict, *, lines: list[str] | None = 
             ended = kind == "" and len(rows.get(attempt, [])) == 1
             return {**state, "predecessor_attempt_id": str(seal.get("predecessor_attempt_id", "")),
                     "end": kind if kind in {"live", "unverifiable"} else "result" if ended else ""}
-        excluded.append(harness)
-        reasons.setdefault(harness, note)
+        if kind != "capacity":
+            excluded.append(harness)
+            reasons.setdefault(harness, note)
         passed.append(attempt)
         predecessor = attempt
+        predecessor_kind = kind
         step += 1
 
 
@@ -1640,7 +1663,8 @@ def _seal_partial_successor(jobs, partial, lines, lineage, gap_assignment, *, ap
                             first_attempt=""):
     """Seal one placed-again successor under the registry lock (see partial_gap_lineage)."""
     current = partial_gap_lineage(jobs, partial, lines=lines, observe=False,
-                                  widened=lineage.get("widened", True))
+                                  widened=lineage.get("widened", True),
+                                  allow_capacity=lineage.get("allow_capacity", False))
     if current["step"] != lineage["step"]:
         error = BatchError("partial-continuation-lineage-advanced",
                            f"step={lineage['step']}:current={current['step']}")
@@ -3305,7 +3329,9 @@ def main(argv: list[str] | None = None) -> int:
                            "family_exclusions": {}, "capacity": {},
                            "degradation_cause": "", "sole_gate": "not-applicable",
                            "allocation_source": "sealed-source-manifest"}
-            partial_lineage = partial_gap_lineage(jobs, partial, widened=args.continuation is None)
+            partial_lineage = partial_gap_lineage(
+                jobs, partial, widened=args.continuation is None,
+                allow_capacity=bool(sealed_pin_harness(route, worker_type="review")))
             if partial_lineage["widened"] and partial_lineage["end"] in {"live", "unverifiable"}:
                 raise gap_wait_error(partial_lineage["end"], str(partial["gap_leg_id"]))
             sealed = partial_lineage["seal"]
@@ -3330,7 +3356,9 @@ def main(argv: list[str] | None = None) -> int:
                                for node, adapter, hop, ordinal in assignments
                                if str(node["id"]) != gap_id},
                         excluded={gap_id: {harness: partial_lineage["excluded_reasons"].get(harness, "")
-                                           for harness in partial_lineage["excluded"]}}, **closure_kw)
+                                           for harness in partial_lineage["excluded"]}},
+                        **({"pin_only_node": gap_id} if partial_lineage["predecessor_death"] == "capacity" else {}),
+                        **closure_kw)
                     placed = {gap_id: next((adapter, hop, ordinal)
                               for node, adapter, hop, ordinal in chosen
                               if str(node["id"]) == gap_id)}
@@ -3476,6 +3504,7 @@ def main(argv: list[str] | None = None) -> int:
             extra["degradation_reason"] = degradation_reason
         return fail(
             reason,
+            75 if reason == "batch-pending-hard-limit" else
             78 if reason in PRELAUNCH_PROCESS_BLOCK_REASONS else 65,
             detail=detail,
             **extra,
@@ -3665,7 +3694,7 @@ def main(argv: list[str] | None = None) -> int:
     # A launched original's successor reviews the original's sealed input.
     launched_source = (str(partial["failed_source_attempt_id"]) if partial is not None
                        and (partial_lineage or {}).get("widened")
-                       and partial_lineage.get("source_death") in {"harness", "parent"} else None)
+                       and partial_lineage.get("source_death") in {"harness", "parent", "capacity"} else None)
     if prior_input is not None:
         manifest, manifest_digest, leg_digests = verify_manifest(prior_input["manifest"])
         for leg in legs:
@@ -4162,7 +4191,7 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, KeyError, TypeError):
             pass
     if not success and not interrupted_signal and receipt.get("review_verdict") != "FAIL":
-        receipt.update(gap_continuation_fields(jobs, legs, results))
+        receipt.update(gap_continuation_fields(jobs, route, legs, results))
     if continuation_record is not None and replacement_seal is not None:
         receipt.update({
             "continuation_id": continuation_record["continuation_id"],

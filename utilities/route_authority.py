@@ -363,13 +363,13 @@ PARENT_DEATH_NOTES = frozenset({"dead-interrupted", "dead-parent-terminated",
                                 "dead-parent-exited", "dead-parent-orphaned"})
 
 
-def batch_gap_death(fields, *, observe=True) -> str:
+def batch_gap_death(fields, *, observe=True, allow_capacity=False) -> str:
     """How a group `start` continues one member's terminal registry row (the single
     chain's `terminal_attempt_state` order: process first, then `decide_attempt`).
 
     "unstarted": strict no-start proof; "parent": a parent-caused death; "harness": any
-    other resultless death the chain moves past; "live"/"unverifiable": the row is closed
-    but its process has not ended; "": a result, a stop, a usage limit, an open row.
+    other resultless death the chain moves past; "capacity": a usage stop the pinned
+    group may continue; "live"/"unverifiable": the row closed before process settlement.
     `observe=False` skips the process scan for a caller that already observed it."""
     from dispatch_contract import attempt_row_terminal_never_started, parse_registry_metadata
     if attempt_row_terminal_never_started(fields):
@@ -378,7 +378,8 @@ def batch_gap_death(fields, *, observe=True) -> str:
         return ""
     meta = parse_registry_metadata(fields[5])
     decision = _attempt_decision("done", meta, process_state="quiescent")
-    if (not decision.retry_allowed or decision.retry_kind == "capacity"  # a usage limit waits
+    capacity = decision.retry_kind == "capacity"
+    if (not decision.retry_allowed or (capacity and not allow_capacity)
             or any(meta.get(key) for key in ("terminal_conflict", "terminal_conflicts_b64",
                                              "conflicting_terminal_note", "conflicting_failure_class"))):
         return ""  # a retained contradictory result is not a resultless death (as the strict no-start proof)
@@ -391,6 +392,8 @@ def batch_gap_death(fields, *, observe=True) -> str:
             return "live" if decision.action == "wait" else "unverifiable"
         if not decision.retry_allowed:
             return ""
+    if capacity:
+        return "capacity"
     return "parent" if meta.get("note") in PARENT_DEATH_NOTES else "harness"
 
 
@@ -1804,6 +1807,14 @@ RECOVERY_SELECTION_VALUES = frozenset({
     "resolved_completion_delivery", "model", "reasoning", "resolved_model_settings",
     "execution_surface", "fallback_hop", "model_role",
 })
+REVIEW_RECOVERY_ADAPTER_OPTIONS = frozenset({
+    "--sandbox", "--approval", "--permission-mode", "--agent", "--require-hook-trust",
+    "--model", "--reasoning", "--effort", "--variant",
+})
+REVIEW_RECOVERY_EVIDENCE_OPTIONS = frozenset({
+    "--fallback-hop", "--fallback-ordinal", "--nested-eligibility", "--eligibility-source",
+    "--eligibility-failure-class", "--eligibility-probe",
+})
 
 
 def recovery_task(record, source, history):
@@ -2068,10 +2079,14 @@ def require_recovery_work(candidate, history, *, route=None, worker_type=None,
     if transition and new.get("model_profile") != transition["to"]:
         raise _contract_error("replacement-input-tuple-mismatch", "resolved")
     ignored = RECOVERY_SELECTION_VALUES if route else frozenset()
+    moved_review = bool(pinned and worker_type == "review" and not unit
+                        and pinned != history.get("harness"))
     cross_runtime = (bool(route) and candidate.get("harness") != history.get("harness")
-                     and (owner or frame_peer or unit))
+                     and (owner or frame_peer or unit or moved_review))
     if cross_runtime:
-        ignored = ignored | {"sandbox", "permission_mode", "parent_sandbox", "parent_transport"}
+        ignored = ignored | {"sandbox", "permission_mode"}
+        if not moved_review:
+            ignored = ignored | {"parent_sandbox", "parent_transport"}
     for key in sorted(set(old) | set(new)):
         expected = (parent_values or {}).get(key, old.get(key))
         if expected == new.get(key) or key in ignored:
@@ -2129,7 +2144,7 @@ def require_recovery_work(candidate, history, *, route=None, worker_type=None,
         added = {key for key in granted if key not in sealed and key not in recorded
                  and _adapter_policy_field(key)}
         granted = {key: value for key, value in granted.items() if key not in added}
-    # Cross-harness owner/frame recovery goes through the ordinary access-grant launcher.
+    # Cross-harness recovery goes through the ordinary access-grant launcher.
     # Its runtime permission spelling differs, while the exact approved request
     # and addresses above remain bound. Same-harness grants stay comparable.
     if not cross_runtime and granted != sealed:
@@ -2142,6 +2157,8 @@ def require_recovery_work(candidate, history, *, route=None, worker_type=None,
         ignored_options = {"--continues-attempt-id", "--turn", "--continuation-text"} if unit else set()
         if unit and cross_runtime:
             ignored_options.update({"--sandbox", "--permission-mode", "--parent-sandbox", "--parent-transport"})
+        if moved_review:
+            ignored_options.update(REVIEW_RECOVERY_ADAPTER_OPTIONS | REVIEW_RECOVERY_EVIDENCE_OPTIONS)
         if (_work_options(candidate.get("argv", []), harness=candidate.get("harness"), ignore=ignored_options)
                 != _work_options(history.get("argv", []), harness=history.get("harness"), ignore=ignored_options)):
             raise _contract_error("replacement-argv-mismatch")
@@ -3006,7 +3023,7 @@ def same_sealed_work(previous, current, *, recovery=None) -> bool:
     The work is the identity keys and the work options of ``argv``; selection options
     (model, route file, ...) and the retry brief follow the current launch. The permissions
     granted are equal, or differ only inside the approved task addresses
-    (``_grants_within_approval``). An owner recovery may also move the harness."""
+    (``_grants_within_approval``). A pinned recovery may also move the harness."""
     old_applied = previous.get("applied_permissions") or {}
     new_applied = current.get("applied_permissions") or {}
     selected_key = "opencode_selected_agent_permission"
@@ -3034,14 +3051,18 @@ def same_sealed_work(previous, current, *, recovery=None) -> bool:
     if exact or recovery is None:
         return exact
     record, source, history, route = recovery
-    if (source.get("worker_type") != "owner"
-            or any(previous.get(key) != current.get(key) for key in RESEAL_STABLE_KEYS
-                   if key not in {"harness", "argv", "retry_brief"})
+    worker_type = source.get("worker_type")
+    if (worker_type != "owner"
+            and (worker_type != "review" or not sealed_pin_harness(route, worker_type="review"))):
+        return False
+    if (any(previous.get(key) != current.get(key) for key in RESEAL_STABLE_KEYS
+            if key not in {"harness", "argv", "retry_brief"})
             or current.get("task") != recovery_task(record, source, history)):
         return False
     from dispatch_contract import DispatchContractError
     try:
-        require_recovery_work(current, history, route=route, worker_type="owner", access=record.get("execution_access"))
+        require_recovery_work(current, history, route=route, worker_type=worker_type,
+                              access=record.get("execution_access"))
     except DispatchContractError:
         return False
     return True

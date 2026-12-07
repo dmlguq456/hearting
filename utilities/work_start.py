@@ -1186,6 +1186,12 @@ def _capacity_wait(result, aid, node, refusal, resume, clock):
     return waiting
 
 
+UNIT_RESUME_GUIDANCE = (
+    "The same start retains the route's recorded choices and approvals. "
+    "If the user has already chosen a different reviewer, add --pin worker=<harness> to resume_command."
+)
+
+
 def _capacity_pause(result, attention, resume, *, unit=False):
     """The same route waits for its harness capacity before it can continue."""
     waiting = {**result, "state": "waiting-capacity", "reason": UNIT_CAPACITY_PAUSE if unit else "owner-capacity-wait",
@@ -1208,8 +1214,8 @@ def _capacity_pause(result, attention, resume, *, unit=False):
     waiting.pop("parent_next_command", None)
     if unit:
         waiting.update(parent_next="bounded-wait", parent_next_command=resume + " --wait",
-                       next_step="The unit worker stopped at a usage limit. The same route can continue "
-                           "when capacity returns. Use parent_next_command to follow that route.")
+                       next_step="The unit worker stopped at a usage limit. "
+                           "Use parent_next_command to follow the same route. " + UNIT_RESUME_GUIDANCE)
     return waiting
 
 
@@ -3496,15 +3502,17 @@ def _plan_leg(route, jobs, index):
             raise ValueError("route-plan-previous-leg-not-sealed")
         context = decision["first_leg_compose"]["context"]
         prompt = Path(context["prompt_file"])
+        pins = RP.next_leg_selection_pins(route, decision, root)
+        launch_context = {**route, "selection_pins": pins} if pins else route
         readiness = {}
 
         def probe(cwd=None):
             key = cwd or route["cwd"]
             if key not in readiness:
-                readiness[key] = module.proposal_readiness({**route, "cwd": key}, jobs)
+                readiness[key] = module.proposal_readiness({**launch_context, "cwd": key}, jobs)
             return readiness[key]
         leg_route = module.compile_first_leg(
-            binding["leg"], frame_route=route, frame_cycle_id=cycle["cycle_id"], context=context,
+            binding["leg"], frame_route=launch_context, frame_cycle_id=cycle["cycle_id"], context=context,
             binding=binding, index=index, readiness=probe,
             work_request={"text": prompt.read_text(encoding="utf-8"), "owner_harness": context.get("owner")})
         leg_path = Path(module.canonical_route_path(str(root), leg_route["route_id"]))
@@ -3823,7 +3831,7 @@ def _arm_capacity_resume(result, path, jobs):
             if waits_to_cap else
             f"runs resume_command once at {armed['resume_at']} and then leaves this session one notice of the ")
     next_step = (f"The unit worker stopped at a usage limit. The runtime {when}result. "
-                 "resume_command stays valid to try earlier." if result.get("reason") == UNIT_CAPACITY_PAUSE else
+                 + UNIT_RESUME_GUIDANCE if result.get("reason") == UNIT_CAPACITY_PAUSE else
                  f"The runtime {when}result; tell the user the work is paused until then. "
                  "Nothing failed. resume_command stays valid if the user wants to resume earlier.")
     return {**result, "auto_resume": armed, "required_action": "wait-for-auto-resume",

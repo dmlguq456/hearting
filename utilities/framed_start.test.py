@@ -1801,10 +1801,13 @@ class FirstLegStateReplayTest(StartBase):
         self.settle()
         route, leg_path = self.leg()
         cycle = self.finish_leg(route, leg_path)
+        projected = RP.project_next_leg(route, cycle)
+        self.assertNotIn("--pin", shlex.split(projected["compose_command"]))
         again = self.replay()
         self.assertEqual((again["state"], again["required_action"]), ("inline", "execute-inline"), again)
         self.assertEqual(again["plan_advanced"]["leg"], 1)
         second, second_path = self.started_leg(again)
+        self.assertNotIn("selection_pins", second)
         self.assertEqual((again["route_id"], second["route_plan"]["index"]), (second["route_id"], 1))
         self.assertEqual(again["cwd"], second["cwd"])
         self.assertIn(second["cwd"], again["next_step"])
@@ -1828,6 +1831,47 @@ class FirstLegStateReplayTest(StartBase):
         self.assertEqual((len(self.leg_routes()), len(self.cursor())), (before, 1))
         self.assertEqual(len(P.list_cycle_records(self.root)), cycle_count)
         self.assertEqual(artifact_journal.target(self.root, second["route_id"]), target)
+
+    def test_an_approved_next_review_inherits_pins_by_target_and_reuses_the_decision(self):
+        import route_authority as authority
+
+        review = {**CODE_STAGED, "graph": ["plan", "execute", "impl-review", "test", "report"]}
+        legs = [DIRECT, review]
+        self.set_briefs(legs, legs)
+        self.set_interview({"legs": legs})
+        self.settle()
+        prior, path = self.leg()
+        cycle = self.finish_leg(prior, path)
+        for route, target, harness in (
+            (self.route, "owner", "opencode"),
+            (self.route, "worker", "codex"),
+            (prior, "owner", "claude"),
+        ):
+            authority.record_pin_change(
+                route, target=target, pin={"harness": harness, "model": None, "effort": None},
+                by={"harness": "claude", "session_id": "parent"}, source="fixture", tuples=[], candidates=[])
+        decision_before = self.record_path().read_bytes()
+        argv = shlex.split(RP.project_next_leg(prior, cycle)["compose_command"])
+        self.assertEqual([argv[i + 1] for i, value in enumerate(argv) if value == "--pin"],
+                         ["owner=claude", "worker=codex"])
+        with mock.patch("human_wait_state.register_messages") as questions, \
+                mock.patch("dispatch_contract.raise_preview_gate_for_node") as gate, \
+                mock.patch.object(W, "join_selected_attempts", return_value={"state": "timeout", "children": []}):
+            receipt = W.start_work(prior, path, self.jobs, run=self.fake_run)
+            self.assertEqual(receipt["state"], "running", receipt)
+            leg, _ = self.started_leg(receipt)
+            self.assertEqual(authority.sealed_pin_harness(leg, worker_type="review"), "codex")
+            self.assertEqual(authority.sealed_pin_harness(leg, worker_type="owner"), "claude")
+            reviewers = [node for node in leg["nodes"] if node["kind"] == "review-worker"]
+            self.assertEqual([node["harness_affinity"] for node in reviewers], ["codex"])
+            self.assertEqual(R.proposal_readiness.call_args.args[0]["selection_pins"]["worker"]["harness"], "codex")
+            repeated = W.start_work(prior, path, self.jobs, run=self.fake_run)
+            self.assertEqual(repeated["owner_attempt_id"], receipt["owner_attempt_id"])
+        questions.assert_not_called()
+        gate.assert_not_called()
+        self.assertEqual(len(self.leg_calls), 1)
+        self.assertEqual(self.record_path().read_bytes(), decision_before)
+        self.assertEqual(len(self.cursor()), 1)
 
     def test_the_next_legs_own_start_arms_its_resume_and_the_finished_leg_arms_none(self):
         self.set_briefs([DIRECT, self.SECOND], [DIRECT, self.SECOND])

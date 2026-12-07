@@ -1621,6 +1621,81 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(Path(cmd[cmd.index('--prompt-file')+1]).read_text(),'the raw task')
         self.assertEqual(cmd.count('--start'),1)
 
+    def test_pending_review_replay_rebinds_the_checked_tuple_and_keeps_the_assignment(self):
+        parent = {"parent_harness": "codex", "parent_transport": "headless",
+                  "parent_sandbox": "workspace-write", "launch_authority": "conductor"}
+        checked = {**parent, "child_harness": "codex", "status": "supported",
+                   "probe_source": "fixture-current-pin"}
+        self.route["dispatch_evidence"] = {"tuples": []}
+        self.route.update(schema_version=2, effective_intensity="standard")
+        self.route["nodes"] = [{"id": "impl-review", "kind": "review-worker", "dispatch_depth": 2,
+                                "fallback_hops": [{"fallback_hop": "same-harness-headless", "ordinal": 1,
+                                                   "candidates": []}]}]
+        self.path.write_text(json.dumps(self.route))
+        (R._directory(self.jobs) / "inputs/att-source.json").unlink()
+        args = SimpleNamespace(**{
+            **vars(self.args), **parent, "route_node": "impl-review", "worker_type": "review",
+            "dispatch_depth": 2, "model_profile": "deep", "permission_mode": "allowlist",
+            "replacement_input_argv": ["--start", "--route-node", "impl-review", "--write-scope",
+                                       "review/**", "--fallback-hop", "cross-harness-headless",
+                                       "--fallback-ordinal", "2", "--eligibility-source", "fixture-original",
+                                       "--model-profile", "deep", "--effort", "high"]})
+        source = {**self.meta, "harness": "claude", "route_node": "impl-review", "route_file": str(self.path),
+                  "worker_type": "review", "dispatch_depth": "2", "model_profile": "deep",
+                  "note": "dead-timeout", "failure_class": "runtime", "launch_started": "1"}
+        source.pop("launch_outcome")
+        source.update(D.parse_registry_metadata(R.seal_launch_input(args, "claude", "the raw task")))
+        self.write(source)
+        record = self.claim()
+        history = R.launch_input(self.jobs, "att-source", source)
+        original = R._command(self.jobs, record, source, history)
+        self.assertEqual(Path(original[1]).parents[1].name, "claude")
+        self.assertIn("--effort", original)
+        self.assertEqual(R._argv_value(original, "--eligibility-source"), "fixture-original")
+
+        R.route_authority.record_pin_change(
+            self.route, target="worker", pin={"harness": "codex", "model": "gpt-fixture", "effort": None},
+            by={"harness": "codex", "session_id": "parent"}, source="fixture",
+            tuples=[checked], candidates=[])
+        with mock.patch("dispatch_capacity_evidence.harness_hold",
+                        side_effect=lambda jobs, harness, **kw: {"label": "limited"} if harness == "claude" else None) as hold:
+            self.assertIsNone(R._capacity_hold(self.jobs, source))
+        hold.assert_called_once_with(self.jobs, "codex", model="gpt-fixture", recheck=True)
+
+        with mock.patch.dict(os.environ, {
+                "AGENT_DISPATCH_CURRENT_HARNESS": "codex", "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write"}):
+            command = R._command(self.jobs, record, source, history)
+        self.assertEqual(Path(command[1]).parents[1].name, "codex")
+        self.assertEqual(R._argv_value(command, "--eligibility-source"), "fixture-current-pin")
+        self.assertNotIn("--effort", command)
+        self.assertNotIn("--permission-mode", command)
+        self.assertEqual(R._argv_value(command, "--write-scope"), "review/**")
+        self.assertEqual(R._argv_value(command, "--automatic-retry-of"), "att-source")
+        policy = D.headless_attempt_policy(
+            route_file=R._argv_value(command, "--route-file"), route_node="impl-review",
+            intensity="standard", harness="codex", dispatch_depth=2, parent_slug="owner",
+            execution_surface="registered-headless", registered_worker=True, fallback_hop=None,
+            fallback_ordinal=0, **{key: R._argv_value(command, "--" + key.replace("_", "-")) for key in parent})
+        self.assertEqual((policy["fallback_hop"], policy["fallback_ordinal"]), ("same-harness-headless", 1))
+        next_id = R._argv_value(command, "--attempt-id")
+        self.assertEqual(next_id, record["replacement_attempt_id"])
+        replayed_args = SimpleNamespace(**vars(args))
+        del replayed_args.permission_mode
+        replayed_args.sandbox = "workspace-write"
+        replayed_args.attempt_id = next_id
+        replayed_args.replacement_input_argv = command[2:]
+        task = Path(R._argv_value(command, "--prompt-file")).read_text()
+        successor = {**source, "attempt_id": next_id, "harness": "codex", "automatic_retry_of": "att-source"}
+        successor.update(D.parse_registry_metadata(R.seal_launch_input(replayed_args, "codex", task)))
+        self.assertEqual(R.admission(self.jobs, self.jobs.read_text().splitlines(), successor), record)
+
+        candidate = R.launch_input(self.jobs, next_id, successor)
+        for permission in ({"nested_headless_network": True}, {"execution_access": {"writable_roots": ["/"]}}):
+            with self.subTest(permission=permission), self.assertRaises(D.DispatchContractError):
+                R.route_authority.require_recovery_work(
+                    {**candidate, "applied_permissions": permission}, history, route=self.route, worker_type="review")
+
     def test_automatic_replacement_preserves_later_round_recovery_guidance(self):
         brief = 'Recover the failed leg only.\n## Round protocol\nReview only the prior blocking findings.'
         (R._directory(self.jobs)/'inputs/att-source.json').unlink()

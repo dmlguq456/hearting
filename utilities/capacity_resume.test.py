@@ -768,6 +768,79 @@ class CapacityResumeTest(unittest.TestCase):
                     self.ready = False
                 self.assertEqual((result["state"], result["summary"]), ("completed", "review result"))
 
+    def test_armed_unit_uses_the_new_pins_model_and_resumes_before_the_old_reset(self):
+        import route_authority as authority
+
+        original = self.seed_unit("claude", model="claude-fixture")
+        self.route["selection_pins"] = {"worker": {"harness": "claude"}}
+        self.path.write_text(json.dumps(self.route))
+        started = int(time.time())
+        reset = started + 5 * 86400
+        clock = [started]
+        models = {"claude": "claude-fixture", "codex": "gpt-fixture"}
+        limited = set(models)
+
+        def hold(jobs, harness, *, model, recheck):
+            self.assertEqual(model, models[harness])
+            return {"label": "fixture-reset", "until_epoch": reset} if harness in limited else None
+
+        def states(jobs, *, models, recheck):
+            self.assertTrue(recheck)
+            self.assertEqual(models, {"codex": "gpt-fixture"})
+            return {"claude": "limited(fixture-reset)",
+                    "codex": "limited(fixture-reset)" if "codex" in limited else "ok"}
+
+        with mock.patch("session_identity.identity", return_value=SimpleNamespace(known=True, session_id="parent")), \
+                mock.patch("route_authority.owns", return_value=True), \
+                mock.patch("dispatch_capacity_evidence.harness_hold", side_effect=hold), \
+                mock.patch("dispatch_capacity_evidence.usage_states", side_effect=states), \
+                mock.patch("model_profile.resolve_runtime_profile", return_value=({"model": "gpt-fixture"}, None)), \
+                mock.patch.object(CA, "end_with_test"), mock.patch.object(CA, "_notify"), \
+                mock.patch("human_wait_state.register_messages") as questions:
+            armed = ARM({"reason": CA.UNIT_CAPACITY_PAUSE, "route_id": self.route["route_id"],
+                         "source_attempt_id": original},
+                        self.path, self.jobs, now=lambda: clock[0], spawn=mock.Mock())
+            path = Path(armed["record"])
+            record = json.loads(path.read_text())
+            self.assertEqual((armed["cause"], record["harness"]), ("capacity", "claude"))
+            authority.record_pin_change(
+                self.route, target="worker", pin={"harness": "codex", "model": None, "effort": None},
+                by={"harness": "claude", "session_id": "parent"}, source="fixture", tuples=[], candidates=[])
+            pause = R.unit_capacity_pause(self.jobs, original, read_reset=True)
+            self.assertEqual((pause["harness"], pause["usage_state"]), ("codex", "fixture-reset"))
+            self.assertFalse(CA._cleared(record))
+            limited.remove("codex")
+            self.target_harness = "codex"
+            receipts = []
+
+            def start(argv, **kwargs):
+                self.assertEqual(argv[2:], ["start", "--route", str(self.path), "--jobs", str(self.jobs)])
+                outcome = self.start()
+                receipts.append(outcome)
+                return subprocess.CompletedProcess(argv, 0, json.dumps(outcome), "")
+
+            def sleep(seconds):
+                clock[0] += seconds
+                self.assertLess(clock[0], reset)
+
+            self.assertEqual(CA.run(path, sleep=sleep, now=lambda: clock[0], call=start,
+                                    follow=mock.Mock()), 0)
+            receipt, = receipts
+            successor = receipt["unit_attempt_id"]
+            self.assertEqual(self.rows()[successor][1]["harness"], "codex")
+            self.assertEqual(receipt["continues_attempt_id"], original)
+            self.assertEqual(self.start()["unit_attempt_id"], successor)
+            self.assertEqual(len(self.calls), 1)
+            # A second carrier that wakes after the replacement started leaves it alone.
+            path.write_text(json.dumps(record))
+            call = mock.Mock()
+            self.assertEqual(CA.run(path, sleep=sleep, now=lambda: clock[0], call=call, follow=mock.Mock()), 0)
+            call.assert_not_called()
+            self.assertEqual(json.loads(path.read_text())["notice"], "skipped-unit-no-longer-pending")
+        questions.assert_not_called()
+        resumed, = path.parent.glob("*.early-*.json")
+        self.assertTrue(json.loads(resumed.read_text())["early"])
+
     def test_capacity_timer_respects_the_approved_plan_scope_for_unit_and_owner(self):
         import artifact_producer as producer
         import capacity_auto_resume as timer
@@ -803,7 +876,8 @@ class CapacityResumeTest(unittest.TestCase):
                     approvals={"execution_scope": scope}, first_leg_compose={"context": context})
                 decision_file = root / "decision.json"
                 record = plans.build_record(decision)
-                decision_file.write_bytes(plans.render(record))
+                approved = plans.render(record)
+                decision_file.write_bytes(approved)
                 binding = plans.read_route_plan(f"{decision_file}#0", root)
                 arguments = plans.leg_arguments(first_leg)
                 if kind == "unit":
@@ -861,8 +935,13 @@ class CapacityResumeTest(unittest.TestCase):
                         mock.patch.object(plans, "completed_cycle", side_effect=lambda route: cycle if self.ready else None), \
                         mock.patch("dispatch_capacity_evidence.harness_hold", return_value=None), \
                         mock.patch("dispatch_terminal_commit.owner_workflow_gaps", return_value={}), \
-                        mock.patch.object(timer, "_notify"), mock.patch.object(W, "_unit_summary", return_value={}):
+                        mock.patch.object(timer, "_notify"), mock.patch.object(W, "_unit_summary", return_value={}), \
+                        mock.patch("human_wait_state.register_messages") as questions, \
+                        mock.patch("dispatch_contract.raise_preview_gate_for_node") as gate:
                     self.assertEqual(timer.run(timer_path, call=start), 0)
+                questions.assert_not_called()
+                gate.assert_not_called()
+                self.assertEqual(decision_file.read_bytes(), approved)
                 receipt, = receipts
                 command, = self.calls
                 self.assertEqual(command[command.index("--route-evidence") + 1], str(self.path))
