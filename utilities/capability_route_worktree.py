@@ -1291,9 +1291,8 @@ def _resolve_compose_plan(a, route_plan=None):
         return None, None
 
 
-def _session_latest_route(artifact_root, event="compose", *, own=False):
-    """This session's latest route-chain line in the same artifact root (any root for None), or None;
-    ``own`` leaves out automatic change records."""
+def _session_latest_route(artifact_root, event="compose"):
+    """This session's latest route-chain line in the same artifact root, or None."""
     rc = _route_chain_module()
     if rc is None:
         return None
@@ -1302,11 +1301,9 @@ def _session_latest_route(artifact_root, event="compose", *, own=False):
         if identity is None:
             return None
         harness, sid, _depth, _by = identity
-        root = None if artifact_root is None else os.path.realpath(artifact_root)
+        root = os.path.realpath(artifact_root)
         for line in reversed(rc.read_tail(harness, sid)):
-            if own and line.get("automatic"):
-                continue
-            if root is None or os.path.realpath(str(line.get("artifact_root") or "")) == root:
+            if os.path.realpath(str(line.get("artifact_root") or "")) == root:
                 return line
     except Exception:
         return None
@@ -1314,18 +1311,10 @@ def _session_latest_route(artifact_root, event="compose", *, own=False):
 
 
 def _direct_work_text(slug, cwd):
-    """The words of a direct record opened without a task (the commit refusal's command): this
-    session's latest own route's request, else what the record is for, its slug in its folder."""
-    made = lambda route: f"{route.get('slug')} in {Path(route.get('cwd') or '.').resolve().name}\n"
-    line = _session_latest_route(None, own=True) or {}
-    try:
-        route = json.loads(Path(line["route_file"]).read_text(encoding="utf-8"))
-        text = route["work_request"]["text"]
-        # (A line made here earlier names no work of the session's: this record gets its own.)
-        text = text if text.strip() and text != made(route) else ""
-    except (AttributeError, KeyError, OSError, TypeError, ValueError):
-        text = ""
-    return text or made({"slug": slug, "cwd": cwd})
+    """The words of a direct record opened without a task (the commit refusal's command): what the
+    record is for, its slug in its folder. The gate refuses only where this session holds no route,
+    so any earlier request of the session's belongs to another folder and is not carried here."""
+    return f"{slug} in {Path(cwd or '.').resolve().name}\n"
 
 
 def _session_campaign_key(artifact_root):

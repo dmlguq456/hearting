@@ -276,7 +276,7 @@ class ShellTriggerTest(Fixture):
 
 class CommitLineWordsTest(Fixture):
     """12-07: the commit refusal's command, run as printed (its `<field>` filled), opens a direct record
-    with words: the session's own latest route's request, else what the record is for."""
+    with words: what the record is for."""
 
     def run_printed(self):
         (self.repo / "src" / "engine.py").write_text("x = 2\n")
@@ -295,21 +295,11 @@ class CommitLineWordsTest(Fixture):
     def test_with_no_earlier_work_the_record_says_what_it_is_for(self):
         self.assertEqual(self.run_printed(), "commit in proj\n")
 
-    def test_the_sessions_own_latest_work_carries_over(self):
-        prior, auto = self.tmp / "prior.json", self.tmp / "auto.json"
+    def test_work_recorded_in_another_folder_is_not_carried_here(self):
+        prior = self.tmp / "prior.json"
         prior.write_text(json.dumps({"work_request": {"text": "Intent: tune the engine.\n", "owner_harness": None}}))
-        auto.write_text(json.dumps({"work_request": {"text": "Intent: Hearting automatic record\n",
-                                                     "owner_harness": None}}))
-        elsewhere = self.tmp / "elsewhere" / ".agent_reports"     # another folder: the gate still refuses here
-        self.ledger_line(elsewhere, route_file=str(prior))
-        self.ledger_line(elsewhere, route_file=str(auto), automatic=True)   # an automatic record is no work of its own
-        self.assertEqual(self.run_printed(), "Intent: tune the engine.\n")
-
-    def test_an_earlier_made_line_is_not_carried_to_another_folder(self):
-        made = self.tmp / "made.json"
-        made.write_text(json.dumps({"slug": "commit", "cwd": str(self.tmp / "other"),
-                                    "work_request": {"text": "commit in other\n", "owner_harness": None}}))
-        self.ledger_line(self.tmp / "other" / ".agent_reports", route_file=str(made))
+        # The gate refuses here because this session's only route is in another folder: its words stay there.
+        self.ledger_line(self.tmp / "elsewhere" / ".agent_reports", route_file=str(prior))
         self.assertEqual(self.run_printed(), "commit in proj\n")
 
 
