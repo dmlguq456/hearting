@@ -244,7 +244,7 @@ class NativeDisplayReader:
         if harness == "claude":
             callback = native_display.claude_callback(tap, sid, int(pid), start, raise_unread=True)
             if callback is not None:
-                claude._apply_statusline(row, callback)
+                claude._apply_statusline(row, callback, (_get(row, "_refresh_source") or {}).get("path"), tap)
                 observed = True
         elif harness == "codex" and native_path and codex._sid(native_path) == sid:
             model, effort = codex._rollout_model_effort(native_path, raise_unread=True)
