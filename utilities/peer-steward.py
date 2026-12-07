@@ -9652,40 +9652,89 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     This steward's open watches of the target get their end requests first; then, under the
     grant lock, its SID and launch entries leave the marker, and a last entry gives way to
     `steward on`'s explicit self entry; a watch armed meanwhile keeps them (the later act wins).
-    Rerunning the same call finishes a partial release.
+    Watches are this steward's by the holder a /clear handover resolves. A role it inherited
+    that way moves into its own marker, the marker written before the relation is released.
+    The roles stay as they are after a /clear moved them on (``handed-over``) or while one
+    booked at their seat can still be confirmed (``failed`` ``clear-pending``), both judged
+    again under the seat locks (bounded waits) from those seats' ledgers only. Every failure
+    is an answer, never an exception. Rerunning the same call finishes a partial release.
     Returns ``{"status": released|none|failed, "watches", "marker": removed|kept|absent|failed,
     "reason"}``."""
+    import dispatch_seat_handover as handover
+    import session_tidy as tidy
     result = {"status": "none", "watches": 0, "marker": "absent", "reason": None}
-    holder = peer_message.steward_successor(steward_harness, steward_sid)
-    if holder:  # an old ID holding nothing after /clear: its targets went to that holder
-        result.update(marker="kept", reason=f"handed-over holder={holder}")
-        return result
+    me, keys = {"harness": steward_harness, "sid": steward_sid}, []
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
 
-    def open_watches():
-        return [watch_id for watch_id, arm in _watch_entries(root) if isinstance(arm, dict)
-                and ((arm.get("steward") or {}).get("harness"),
-                     (arm.get("steward") or {}).get("session_id")) == (steward_harness, steward_sid)
-                and ((arm.get("agent") or {}).get("harness"),
-                     (arm.get("agent") or {}).get("session_id")) == (target_harness, target_sid)
-                and not _watch_ending(_watch_paths(watch_id, root))]
+    def aimed(agent):
+        return ((agent or {}).get("harness"), (agent or {}).get("session_id")) == (target_harness, target_sid)
+
+    def booked_open(key):
+        """A /clear booked here with this steward's roles that can still be confirmed: no
+        handover row for it yet, and the steward has neither prompted nor started since."""
+        booked = handover.read_snapshot(key) or {}
+        mine = tidy.session_seat(tidy.Seat("pane", key), steward_harness, steward_sid)
+        return (booked.get("from") == me and bool((booked.get("steward") or {}).get("roles"))
+                and booked.get("prompt_seq") == tidy.read_prompt_seq(mine)
+                and tidy.session_summary(mine).get((steward_harness, steward_sid), {}).get(
+                    "last_start_at", 0) <= booked.get("at", 0)
+                and not any((row.get("from"), row.get("snapshot_id")) == (steward_sid, booked.get("snapshot_id"))
+                            for row in handover.handover_rows(tidy.Seat("pane", key))))
+
+    def refusal(roles):  # (roles held, why they may not change now) from the open roles naming me
+        held = [row for row in roles if row.get("holder") == me]
+        if roles and not held:  # an old ID holding nothing after /clear: its targets went to that holder
+            holder = roles[0].get("holder") or {}
+            return [], {"marker": "kept", "reason": f"handed-over holder={holder.get('harness')}:{holder.get('sid')}"}
+        if any(booked_open(key) for key in keys or {str(row["seat_key"]) for row in held if row.get("seat_key")}):
+            return held, {"status": "failed", "marker": "kept", "reason": "clear-pending"}
+        return held, None
+
+    def merged(marker, moved):  # the marker's entries, then those of the roles it inherited
+        targets = marker.get("targets") if isinstance(marker, dict) else None
+        targets = dict(targets) if isinstance(targets, dict) else {}
+        for entry in (entry for row in moved for entry in row.get("targets") or ()):
+            targets.setdefault(entry.get("session_id") or entry.get("name") or "-", dict(entry))
+        return targets
     try:
-        asked = open_watches()
+        held, refused = refusal(peer_message.open_roles_of(steward_harness, steward_sid))
+        if refused:
+            result.update(refused)
+            return result
+        keys[:] = sorted({str(row["seat_key"]) for row in held if row.get("seat_key")})
+        asked = [ref["watch_id"] for ref in handover.resolved_watch_references(
+            steward_harness, steward_sid, strict=True)  # a failed read is a failure, not "no watch"
+                 if aimed(ref.get("agent")) and not _watch_ending(_watch_paths(ref["watch_id"], root))]
         for watch_id in asked:
             result["watches"] += settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED)
-        launched = _launch_entries_of(_read_json(path), target_harness, target_sid)
+        launched = _launch_entries_of({"targets": merged(_read_json(path), [
+            row for row in held if row.get("origin") != me])}, target_harness, target_sid)
     except Exception as exc:  # noqa: BLE001 - the marker stays until both reads succeed
         result.update(status="failed", reason=f"release-request-failed:{type(exc).__name__}")
         return result
+    step = ("failed", "marker-write-failed")  # (marker, reason) answered if what follows fails
     try:
-        with peer_message._steward_grant_lock():
+        with contextlib.ExitStack() as locks:
+            for key in keys:  # the seat lock a /clear commits under, then the grant lock
+                locks.enter_context(tidy.seat_lock(key, wait=10.0))
+            locks.enter_context(peer_message._steward_grant_lock())
+            step = ("kept", "release-check-failed")
+            if keys:  # no seat, no handover: the roles read above stand
+                held, refused = refusal([row for key in keys for row in handover.resolved_steward_relations(
+                    seat_key=key) if me in (row.get("origin"), row.get("holder"))])
+                if refused:
+                    result.update(refused)
+                    return result
+            moved = [row for row in held if row.get("origin") != me and row.get("seat_key") in keys]
             marker = _read_json(path)
-            targets = marker.get("targets") if isinstance(marker, dict) else None
-            targets = targets if isinstance(targets, dict) else {}
-            # A `watch` writes its arm before its grant, so one armed since the pass above
-            # is open here: its entries stay, and the marker still matches the open watches.
-            if set(open_watches()) - set(asked):
+            targets = merged(marker, moved)
+            # A `watch` writes its arm before its grant, so one armed since the pass above (this
+            # steward's own arm) is open here: its entries stay, and the marker still matches.
+            if any(watch_id not in asked and isinstance(arm, dict) and aimed(arm.get("agent"))
+                   and ((arm.get("steward") or {}).get("harness"), (arm.get("steward") or {}).get("session_id"))
+                   == (steward_harness, steward_sid) and not _watch_ending(_watch_paths(watch_id, root))
+                   for watch_id, arm in _watch_entries(root)):
                 result.update(marker="kept", reason="rewatched")
             drop = [key for key, entry in targets.items() if isinstance(entry, dict) and (
                 (entry.get("harness"), entry.get("session_id")) == (target_harness, target_sid)
@@ -9693,18 +9742,33 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             if drop:
                 for key in drop:
                     targets.pop(key)
+                if not isinstance(marker, dict):
+                    marker = {"schema_version": 2 if all(entry.get("source") for entry in targets.values()) else 1,
+                              "harness": steward_harness, "session_id": steward_sid,
+                              "since": _utc_now(), "generation": os.urandom(16).hex()}
+                if moved:  # the seat and the repository (the census reads it) of the role it came from
+                    origin = moved[0].get("origin") or {}
+                    origin = _read_json(peer_message.steward_marker_path(origin.get("harness"), origin.get("sid")))
+                    marker.setdefault("seat_key", moved[0]["seat_key"])
+                    if isinstance(origin, dict) and origin.get("repository"):
+                        marker.setdefault("repository", origin["repository"])
+                marker["targets"] = targets
                 if not peer_message.is_steward_marker(marker):
                     targets["-"] = {"harness": "unknown", "session_id": None, "name": "-",
                                     "kind": "explicit", "ts": _utc_now(), "source": "explicit"}
                 marker["updated"] = _utc_now()
+                step = ("failed", "marker-write-failed")
                 tmp = path.with_name(path.name + ".tmp")
                 tmp.write_text(json.dumps(marker, ensure_ascii=False), encoding="utf-8")
                 # destructive-ok: reason=atomic publish of the narrowed steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
                 os.replace(tmp, path)
-                result["marker"] = "removed"
-    except (OSError, ValueError) as exc:
-        result.update(status="failed", marker="failed",
-                      reason=f"marker-write-failed:{type(exc).__name__}")
+                result["marker"], step = "removed", ("removed", "relation-release-failed")
+                for row in moved:  # after the marker: a crash in between loses no target
+                    if not handover.record_steward_release(tidy.Seat("pane", row["seat_key"]), steward_harness,
+                                                           steward_sid, row["generation"], relation=row):
+                        raise RuntimeError("steward-release-relation-unresolved")
+    except Exception as exc:  # noqa: BLE001 - the caller (the panel) gets an answer, never a traceback
+        result.update(status="failed", marker=step[0], reason=f"{step[1]}:{type(exc).__name__}")
         return result
     if result["watches"] or result["marker"] == "removed":
         result["status"] = "released"
