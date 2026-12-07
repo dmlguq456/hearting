@@ -2486,6 +2486,10 @@ def main():
             # queued): the answer continues the route now, in the same call, through the
             # one shared start (a replacement owner receives it).
             result=_continue_after_answer(jobs,attempt,result)
+        if a.message_file and isinstance(frame_raw,dict):
+            from parent_next_directive import new_role_route
+            if line:=new_role_route(frame_raw,agent_home=ROOT):
+                result["new_role_route"]=line   # another role starts its own route; shown, never run here
         print(json.dumps(result,ensure_ascii=False))
         from start_receipt import print_next_line
         print_next_line(result)
