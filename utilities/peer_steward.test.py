@@ -2076,7 +2076,7 @@ class WatchArmTest(_WatchMixin, unittest.TestCase):
                           again["wake"], again["steward_seat"]),
                          ("steward-1", "sid-after-clear", ["idle"], "none", arm["steward_seat"]))
         markers = peer_steward.peer_message.read_steward_markers()
-        self.assertEqual(set(markers[("claude", "steward-1")]["targets"]), {"sid-peer", "sid-after-clear"})
+        self.assertEqual(set(markers[("claude", "steward-1")]["targets"]), {"sid-after-clear"})  # moved, not added
         self._wait_for_lock(follow)
         self._release()
         done = self._wait_for_receipt(follow)

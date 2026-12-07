@@ -5856,14 +5856,15 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     The existing grant lock serializes the census and marker write. ``steward_seat`` is the caller's already-proven seat (a dict with
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
-    ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`).
+    ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`), and a
+    list of entry keys moves those entries into this one (it inherits their `start_ts`).
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
               "limit": None, "reason": None}
     if not session_id or source not in _STEWARD_SOURCES:
         return result
-    seat = None
+    seat, absorbed = None, []
     path = steward_marker_path(harness, session_id)
 
     def write_locked(repository=None):
@@ -5889,7 +5890,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         if not isinstance(targets, dict):
             targets = {}
         key = to.get("session_id") or to.get("name") or "-"
-        previous_entries = [targets.get(key)]
+        previous_entries = [targets.get(key), *(targets.pop(k) for k in absorbed if k != key and k in targets)]
         if to.get("session_id") and to.get("name"):
             # A later observed SID completes the launch-time name-only entry.
             for previous_key, entry in list(targets.items()):
@@ -5945,9 +5946,11 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     def decide_and_write():
         try:
             with _steward_grant_lock():
-                if admit is not None and not admit():
+                admitted = admit() if admit is not None else True
+                if not admitted:
                     result["reason"] = "admission-withdrawn"
                     return
+                absorbed[:] = admitted if isinstance(admitted, list) else []
                 try:
                     with open(path, encoding="utf-8") as fh:
                         marker = json.load(fh)

@@ -408,6 +408,43 @@ class PanelWakeTest(_Panel, unittest.TestCase):
         self.assertEqual((self._wait_for_receipt(watch_id)["state"], self.proc_stat(pid)[2]), ("idle", 0))
         self.one_duty(watch_id)
 
+    # -- (#2205) a watch that follows its target's /clear --------------------------------------------------------
+
+    def cleared(self, watch_id):
+        """The target's /clear, confirmed by the window's booked succession edge: the runner pass ends the watch
+        `session-replaced`, and its observer follows the new session before it exits. Returns the follow."""
+        import session_tidy
+        before, old = {path.stem for path in self._arm_records()}, self.seat.sid
+        self.seat.rebind(old + "-c")
+        self.seat.set("working")
+        session_tidy._append_ledger_entry(session_tidy.Seat("pane", "e9" * 8), {
+            "ts": time.time(), "harness": "claude", "sid": old + "-c", "event": "succession", "from": old,
+            "source": "tidy-clear"})
+        peer_steward._publish_watch_readiness(
+            peer_steward.peer_obligations.ObligationStore(), {"watch_root": self.watch_root,
+                                                              "watches": [(watch_id, self.arm(watch_id))]},
+            read_context=None, incarnation="clear-" + old)
+        self.assertEqual(self._wait_for_receipt(watch_id)["successor_session_id"], old + "-c")
+        self._wait_for_watcher_exit(watch_id)
+        (follow,) = {path.stem for path in self._arm_records()} - before
+        return follow
+
+    def test_11_a_watch_that_follows_its_targets_clear_reaches_its_steward_once(self):
+        """Armed in the old watch's observer, a follow has no hook of the steward's own call: a Claude steward's comes by
+        the courier, as a panel watch's does; Codex keeps its queue and OpenCode its plugin. When the new session turns
+        idle, each steward has exactly one carrier of the follow's receipt."""
+        for harness, wake, duties in (("claude", ("none", "auto"), 1), ("codex", ("queue", "auto"), 1),
+                                      ("opencode", ("opencode", "auto"), 0)):
+            with self.subTest(harness):
+                out, watch_id = self.watch(harness, ("claude", self.seat.sid))
+                follow = self.cleared(watch_id)
+                self.assertEqual((self.arm(follow)["wake"], self.arm(follow)["wake_requested"],
+                                  self.arm(follow)["followed_from"]), (*wake, watch_id))
+                self.assertEqual(self.finish(follow)["state"], "idle")
+                swept = [row["watch_id"] for row in self.undelivered(harness) if row["watch_id"] == follow]
+                self.assertEqual((len(self.duties(follow)), swept), (duties, [] if duties else [follow]))
+                self._env("held")
+
 
 class PanelSeatTest(_Panel, unittest.TestCase):
     """The panel backend descends from the shell host, not from the steward's TUI, so the steward's own pane proof refused it
