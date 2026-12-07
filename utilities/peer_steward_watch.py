@@ -2,6 +2,7 @@
 
 Split out of `peer-steward.py`, which re-exports every name defined here.
 """
+import contextlib
 import datetime
 import fcntl
 import hashlib
@@ -35,7 +36,7 @@ from peer_steward_base import (
 _WATCH_SCHEMA = 1
 _WATCH_STATES = _AGENT_STATES + (
     "timeout", "agent-not-found", "herdr-unavailable", "pane-exited",
-    "session-ended", "session-replaced", "steward-exited", "superseded",
+    "session-ended", "session-replaced", "steward-exited", "superseded", "released",
 )
 _JOIN_EXIT = {"timeout": 3, "agent-not-found": 2, "herdr-unavailable": 4,
               "pane-exited": 2, "session-ended": 0, "session-replaced": 0,
@@ -613,6 +614,29 @@ def _read_json(path):
         return None
 
 
+@contextlib.contextmanager
+def _observation_lock(paths):
+    """Serialize one read-check-write of a watch observation; yields the current one."""
+    fd = _open_lock(paths.lock.with_name(paths.lock.stem + ".observation.lock"))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        current = _read_json(paths.observation)
+        yield current if isinstance(current, dict) else {}
+    finally:
+        os.close(fd)
+
+
+def _publish_observation(paths, observation):
+    """Every observation write; a stale non-terminal one never replaces a pending end
+    request (retire, closed steward, release). Returns what is stored."""
+    with _observation_lock(paths) as current:
+        if (current.get("state") == "terminal_pending"
+                and observation.get("state") != "terminal_pending"):
+            return current
+        _write_json_atomic(paths.observation, observation)
+        return observation
+
+
 def _pid_identity_ok(pid, pid_start):
     """§5.12 PID identity: the pid exists *and* its start ticks still match.
 
@@ -954,8 +978,7 @@ def _preserve_watch_native_result_unknown(paths, arm, result, reason):
         "native_wait": unknown_wait,
         "observed_ts": _utc_now(),
     })
-    _write_json_atomic(paths.observation, observation)
-    return unknown_wait, observation
+    return unknown_wait, _publish_observation(paths, observation)
 
 
 def _record_watch_native_result(paths, arm, result):
@@ -979,7 +1002,7 @@ def _record_watch_native_result(paths, arm, result):
         "native_wait": native_wait,
         "observed_ts": _utc_now(),
     })
-    _write_json_atomic(paths.observation, observation)
+    _publish_observation(paths, observation)
     return True
 
 
@@ -1003,8 +1026,7 @@ def _write_watch_observation(paths, observation, *, control_updates=()):
                 observation[field] = current[field]
             else:
                 observation.pop(field, None)
-    _write_json_atomic(paths.observation, observation)
-    return observation
+    return _publish_observation(paths, observation)
 
 
 def _persist_watch_session(args, paths, server, session_id):
