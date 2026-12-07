@@ -521,6 +521,7 @@ class SessionLivenessOpenCodeTest(_ProcessFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.now_ms = int(time.time() * 1000)
+        self.old_ms = procscan.boot_time() * 1000 + 1  # this boot, before every process here
 
     def test_o1_argv_session_or_tui_selection_is_live(self):
         self.opencode_proc(_HOLD, "-s", OPENCODE_X)
@@ -530,7 +531,7 @@ class SessionLivenessOpenCodeTest(_ProcessFixture, unittest.TestCase):
         self.assertEqual(self.state("opencode", OPENCODE_Y), "live")
 
     def test_o2_older_than_every_running_opencode_is_ended(self):
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         self.assertEqual(self.state("opencode", OPENCODE_X), "ended")  # nothing runs at all
         self.opencode_proc(_HOLD, "-s", OPENCODE_Y)
         rows, relations = self.holders("opencode", OPENCODE_X, OPENCODE_Y)
@@ -554,11 +555,15 @@ class SessionLivenessOpenCodeTest(_ProcessFixture, unittest.TestCase):
 
     def test_o5_tui_that_has_not_chosen_a_session_is_unknown(self):
         self.opencode_proc(_HOLD)
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         self.assertEqual(self.state("opencode", OPENCODE_X), "unknown")
+        self.put(OPENCODE_Y, self.old_ms - 2)  # last written before this boot: ended
+        self.assertEqual(self.state("opencode", OPENCODE_Y), "ended")
+        self.opencode_proc(_HOLD, "-s", OPENCODE_Y)
+        self.assertEqual(self.state("opencode", OPENCODE_Y), "live")
 
     def test_o6_a_client_the_walk_cannot_classify_is_unknown(self):
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         _server, port = self.opencode_proc(_SERVE, "serve")
         self.opencode_proc(_CLIENT, "-s", OPENCODE_Y, port)
         self.assertEqual(self.state("opencode", OPENCODE_X), "ended")  # only opencode clients
@@ -568,12 +573,12 @@ class SessionLivenessOpenCodeTest(_ProcessFixture, unittest.TestCase):
         self.assertEqual(self.state("opencode", OPENCODE_Y), "live")
 
     def test_o6b_a_runtime_without_a_visible_listener_is_unknown(self):
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         self.opencode_proc(_HOLD, "serve")
         self.assertEqual(self.state("opencode", OPENCODE_X), "unknown")
 
     def test_o7_run_continue_and_fork_are_unresolved_but_run_session_is_live(self):
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         self.opencode_proc(_HOLD, "run", "-s", OPENCODE_Y)
         self.assertEqual(self.state("opencode", OPENCODE_Y), "live")
         self.assertEqual(self.state("opencode", OPENCODE_X), "ended")
@@ -584,20 +589,20 @@ class SessionLivenessOpenCodeTest(_ProcessFixture, unittest.TestCase):
 
     def test_o8_missing_from_the_database_or_hidden_processes_is_unknown(self):
         self.assertEqual(self.state("opencode", OPENCODE_X), "unknown")
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         with mock.patch.object(procscan, "initial_pid_namespace", return_value=False):
             self.assertEqual(self.state("opencode", OPENCODE_X), "unknown")
         self.assertEqual(self.state("opencode", OPENCODE_X), "ended")
 
     def test_o9_legacy_session_table_is_enough(self):
         self.opencode_proc(_HOLD, "-s", OPENCODE_Y)
-        self.put(OPENCODE_X, 1_000, table="session")
+        self.put(OPENCODE_X, self.old_ms, table="session")
         self.assertEqual(self.state("opencode", OPENCODE_X), "ended")
         self.put("ses_recentzzzzzzzzzzzzzzz", self.now_ms + 60_000, table="session")
         self.assertEqual(self.state("opencode", "ses_recentzzzzzzzzzzzzzzz"), "unknown")
 
     def test_utility_commands_neither_show_a_session_nor_block_the_proof(self):
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         self.opencode_proc(_HOLD, "models")
         self.assertEqual(self.state("opencode", OPENCODE_X), "ended")
 
