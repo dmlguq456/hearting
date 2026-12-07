@@ -1050,7 +1050,9 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         # envelope) never establishes a prior judgment.
         lineage_closure = bool(source_aware and (review_cell or not verdicts) and node.get("kind") == "review-worker"
                                and _ROUND.open_blocking_verdict(rows, worker_type) is not None)
-        round_kind = "closure-check" if closure or lineage_closure else "correction" if verdicts else "first"
+        # A correction answers an open 🔴 list; a PASS (or a disposed list) leaves none to close.
+        round_kind = ("closure-check" if closure or lineage_closure else "correction"
+                      if verdicts and _ROUND.open_blocking_verdict(budget_rows, worker_type) is not None else "first")
         budget = _ROUND.RoundBudget(len(verdicts), counted, budget_kinds_for_streak.count("verdict-less"), cap, state,
             len(rows) + 1, len(rows) + 1 if rows else 0,
             round_kind,
