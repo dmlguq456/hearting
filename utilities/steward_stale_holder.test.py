@@ -59,6 +59,26 @@ class StaleHolderTest(fixture.GrantFixture):
             result=fixture.fleet_steward.repo_supervision(cwd=str(self.primary), agents=[])
         self.assertEqual(result['counted'], 2)
 
+    def test_opencode_holder_last_written_before_this_boot_is_not_counted(self):
+        from fleet.collectors import opencode
+        old, shown, recent = 'ses_oldboot0000000000000', 'ses_shown000000000000000', 'ses_recent00000000000000'
+        activity = {old: (1_000, None), shown: (1_000, None), recent: (3_000, None)}
+        # A TUI with no session yet leaves the host-wide observation incomplete.
+        seen = {'complete': False, 'visible': frozenset({shown}), 'earliest_start_ms': 2_500, 'boot_ms': 2_000}
+        with mock.patch.object(opencode, 'session_activity', side_effect=activity.get), \
+                mock.patch.object(opencode, 'session_visibility', side_effect=lambda: dict(seen)):
+            for sid in activity:
+                self.session(sid, self.primary, harness='opencode')
+                result = fixture.peer_message.grant_steward('opencode', sid, fixture.EXPLICIT_TO,
+                    'explicit', fixture.TS, source='explicit', steward_seat=None)
+                self.assertEqual(result['status'], 'granted', result)
+            for boot_ms, counted, old_state in ((2_000, 2, ('ended', False)), (None, 3, ('unknown', True))):
+                seen['boot_ms'] = boot_ms
+                result = fixture.fleet_steward.repo_supervision(cwd=str(self.primary), agents=[])
+                self.assertEqual({h['session_id']: (h['liveness'], h['counted']) for h in result['holders']},
+                                 {old: old_state, shown: ('live', True), recent: ('unknown', True)})
+                self.assertEqual(result['counted'], counted)
+
     def test_repeated_watch_directive_keeps_supported_carrier(self):
         arm = {'watch_id':'0123456789abcdef', 'target':'claude:child', 'until':['idle'], 'wake':'hook'}
         paths = SimpleNamespace(receipt=self.base/'receipt')
