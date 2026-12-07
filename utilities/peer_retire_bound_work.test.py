@@ -9,6 +9,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
 import argparse
 import base64
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import io
@@ -20,6 +21,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+import capacity_auto_resume as capacity
 import dispatch_contract as dispatch
 import dispatch_completion_join as completion
 import dispatch_contract_process as processes
@@ -186,6 +188,66 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.assert_refused("pending", [(row, "registered-route-open")],
                             "이 세션이 맡긴 route가 아직 열려 있어 답이나 실행을 기다립니다")
 
+    def arm_capacity(self, owner, spawn=lambda *_a, **_kw: None):
+        pause = dict(state="waiting-capacity", reason="owner-capacity-wait",
+                     required_action="resume-after-capacity", route_id=owner["route_id"],
+                     source_attempt_id=owner["attempt_id"], retry_at="2026-12-02T00:02:00Z")
+        now = capacity._epoch("2026-12-02T00:00:00Z")
+        with patch.object(capacity, "end_with_test", side_effect=lambda child: child):
+            return capacity.arm(pause, self.route_path, self.jobs, spawn=spawn, now=lambda: now)
+
+    def autoclose_route(self):
+        self.outcome_path.write_text(json.dumps({**self.route, "terminal_gate_proven": False,
+                                                "autoclose": {"reason": "fixture-stale-route"}}))
+
+    def test_retire_waits_for_armed_capacity_resume_on_an_autoclosed_route(self):
+        owner = self.row("capacity", worker_type="owner", note="dead-capacity",
+                         failure_class="capacity", launch_started="1")
+        stage = self.row("stage", parent_sid="sid-owner", worker_type="review", dispatch_depth="2")
+        self.write_rows(("done", owner), ("done", stage))
+        record_path = Path(self.arm_capacity(owner)["record"])
+        record = json.loads(record_path.read_text())
+        self.assertEqual(record["state"], "armed")
+        self.assertEqual(self.ready(retiring=True).state, "pending")
+        self.autoclose_route()
+        self.assertFalse(capacity._route_finished(record))
+        self.assert_refused("pending", [(owner, "registered-route-open")],
+                            "이 세션이 맡긴 route가 아직 열려 있어 답이나 실행을 기다립니다")
+        for change in ({"state": "resumed"}, {"jobs": str(self.root / "other-jobs.log")},
+                       {"route_file": str(self.root / "other-route.json")}):
+            with self.subTest(change=change):
+                record_path.write_text(json.dumps({**record, **change}))
+                self.assertEqual(self.ready(retiring=True).state, "ready")
+        record_path.write_text(json.dumps(record))
+        self.closed_pass(owner)
+        self.assertTrue(capacity._route_finished(record))
+        self.assertEqual(self.ready(retiring=True).state, "ready")
+
+    def test_proven_completion_takes_precedence_over_a_damaged_capacity_timer(self):
+        owner = self.row("closed-capacity", worker_type="owner")
+        self.write_rows(("done", owner))
+        self.closed_pass(owner)
+        self.assertEqual(self.ready(retiring=True).state, "ready")
+        record_path = Path(self.arm_capacity(owner)["record"])
+        self.assertTrue(capacity._route_finished(json.loads(record_path.read_text())))
+        record_path.write_text("{")
+        self.assertEqual(self.ready(retiring=True).state, "ready")
+        self.autoclose_route()
+        self.assertEqual(self.ready(retiring=True).blockers,
+                         ((owner["attempt_id"], owner["route_id"], "registered-route-unknown"),))
+
+    def test_failed_capacity_spawn_leaves_no_retire_obligation_until_retry(self):
+        owner = self.row("capacity-spawn", worker_type="owner", note="dead-capacity",
+                         failure_class="capacity", launch_started="1")
+        self.write_rows(("done", owner))
+        self.autoclose_route()
+        with self.assertRaisesRegex(BlockingIOError, "fixture spawn"):
+            self.arm_capacity(owner, spawn=unittest.mock.Mock(
+                side_effect=BlockingIOError(errno.EAGAIN, "fixture spawn")))
+        self.assertEqual(self.ready(retiring=True).state, "ready")
+        self.assertEqual(self.arm_capacity(owner)["state"], "armed")
+        self.assertEqual(self.ready(retiring=True).state, "pending")
+
     def test_retire_refuses_an_open_blocked_owner_even_when_acked(self):
         owner = self.row("owner-blocked", note="dead-worker-blocked", failure_class="blocked",
                          worker_type="owner")
@@ -228,8 +290,14 @@ class RetireBoundWorkTest(unittest.TestCase):
         tombstone = delivery.tombstone_path(path)
         legacy = json.loads(tombstone.read_text())
         del legacy["terminal_state"]
-        tombstone.write_text(json.dumps(legacy))
-        self.assertEqual(self.ready(retiring=True).state, "ready")
+        for raw in (json.dumps(legacy), "{"):
+            with self.subTest(raw=raw):
+                tombstone.write_text(raw)
+                self.assertFalse(completion.materialize_backstop_due(*identity))
+                with self.assertRaisesRegex(delivery.PendingDeliveryError, "record-pruned"):
+                    completion.materialize_pending_delivery(self.jobs, self.fields("done", row))
+                self.assertIsNone(delivery.read(*identity))
+                self.assertEqual(self.ready(retiring=True).state, "ready")
 
     def terminal_fixture(self):
         spec = importlib.util.spec_from_file_location(
@@ -314,11 +382,99 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.assertEqual(self.ready(retiring=True, session_id=metadata["parent_sid"], jobs=jobs).state,
                          "ready")
 
-    def test_retire_keeps_the_source_owner_during_a_replacement_registration(self):
-        source = self.row("replacement-source", worker_type="owner", dispatch_depth="1",
-                          note="dead-worker-blocked", failure_class="blocked")
-        self.stamp_delivery(source)
-        self.prune_delivery(source, self.create_delivery(source))
+    def claimed_owner_with_unproven_close(self, signatures):
+        from capability_route_close import close_route
+
+        fixture, _, route, path, jobs, owner, _, metadata = self.terminal_fixture()._settled(
+            "codex", "owner-report.md")
+        request = terminal.TerminalCommitRequest(path, owner, jobs, fixture.root)
+        interrupted = terminal.settle_terminal_commit(
+            request, terminal.TerminalCommitServices(crash_after="claim-after"))
+        self.assertEqual(interrupted.result, "recoverable", interrupted)
+        claim_path = terminal._commit_state_path(request)
+        claim = json.loads(claim_path.read_text())
+        self.assertEqual(claim["state"], "claimed")
+        with patch("capability_route_close.terminal_gate_observation",
+                   return_value={"report": {"passed": False, "reason": "completion-attempt-not-current"}}):
+            outcome, created = close_route(route, path, jobs=jobs, **signatures(claim))
+        self.assertTrue(created)
+        self.assertIs(outcome["terminal_gate_proven"], False)
+        return request, metadata, claim_path, path.with_suffix(".outcome.json")
+
+    def test_retire_waits_for_the_notice_but_not_the_conflicting_historical_close(self):
+        request, metadata, claim_path, outcome_path = self.claimed_owner_with_unproven_close(
+            lambda claim: dict(terminal_commit_id=claim["terminal_commit_id"],
+                               expected_owner_attempt_id="att-other-owner"))
+        jobs, owner, recipient = request.jobs, request.owner_attempt_id, metadata["parent_sid"]
+        output_key = jobs.parent, recipient, metadata["delivery_id"]
+        self.assertEqual(metadata["delivery_intent"], "1")
+        self.assertIsNone(delivery.read(*output_key))
+        claim_bytes, outcome_bytes = claim_path.read_bytes(), outcome_path.read_bytes()
+        notice, = supervision.materialize(jobs, {owner}, reason="workflow-completion-pending")
+        self.assertEqual(self.ready(retiring=True, jobs=jobs, session_id=recipient).state, "pending")
+        notice_key = jobs.parent, recipient, notice["delivery_id"]
+        delivery.claim(*notice_key, claim_owner="fixture", lease_seconds=30)
+        delivery.ack(*notice_key, acked_by="fixture")
+        refused = terminal.settle_terminal_commit(request)
+        self.assertEqual(refused.detail, "route-close-outcome-conflict")
+        self.assertIsNone(completion.materialize_after_terminal_close(jobs, owner))
+        self.assertIsNone(completion.materialize_pending_delivery(
+            jobs, completion.exact_attempt_row(jobs, owner).raw.split("\t")))
+        self.assertEqual(claim_path.read_bytes(), claim_bytes)
+        self.assertEqual(outcome_path.read_bytes(), outcome_bytes)
+        self.assertIsNone(delivery.read(*output_key))
+        state = terminal.owner_completion_state(jobs, "done", metadata)
+        self.assertEqual((state.state, state.reason), ("blocked", refused.detail))
+        self.assertEqual(self.ready(retiring=True, jobs=jobs, session_id=recipient).state, "ready")
+        for raw in ("{", json.dumps({**json.loads(outcome_bytes), "terminal_owner_attempt_id": []})):
+            with self.subTest(raw=raw):
+                outcome_path.write_text(raw)
+                self.assertEqual(terminal.owner_completion_state(jobs, "done", metadata).state, "unknown")
+                self.assertEqual(self.ready(retiring=True, jobs=jobs, session_id=recipient).state, "unknown")
+
+    def test_retire_waits_for_matching_and_promotable_historical_closes(self):
+        for signed in (True, False):
+            with self.subTest(signed=signed):
+                request, metadata, _, _ = self.claimed_owner_with_unproven_close(
+                    lambda claim: dict(terminal_commit_id=claim["terminal_commit_id"],
+                                       expected_owner_attempt_id=claim["owner_attempt_id"],
+                                       expected_producer_binding_digest=claim["producer_binding_digest"],
+                                       expected_terminal_marker_digest=claim["terminal_marker_digest"])
+                    if signed else {})
+                jobs, recipient = request.jobs, metadata["parent_sid"]
+                self.assertEqual(terminal.owner_completion_state(jobs, "done", metadata).reason, "claimed")
+                self.assertEqual(self.ready(retiring=True, jobs=jobs, session_id=recipient).state, "pending")
+                self.assertIsNotNone(completion.materialize_after_terminal_close(jobs, request.owner_attempt_id))
+                self.assertEqual(delivery.read(jobs.parent, recipient, metadata["delivery_id"])["state"],
+                                 "pending")
+
+    def test_retire_treats_malformed_close_signatures_as_unknown(self):
+        request, metadata, _, outcome_path = self.claimed_owner_with_unproven_close(
+            lambda claim: dict(terminal_commit_id=claim["terminal_commit_id"],
+                               expected_owner_attempt_id=claim["owner_attempt_id"],
+                               expected_producer_binding_digest=claim["producer_binding_digest"],
+                               expected_terminal_marker_digest=claim["terminal_marker_digest"]))
+        jobs, owner, recipient = request.jobs, request.owner_attempt_id, metadata["parent_sid"]
+        outcome = outcome_path.read_text()
+        self.assertEqual(terminal.owner_completion_state(jobs, "done", metadata).reason, "claimed")
+        for field, malformed in (
+                ("terminal_owner_attempt_id", ""), ("terminal_owner_attempt_id", "att/foreign"),
+                ("terminal_owner_attempt_id", None), ("terminal_commit_id", "0" * 64),
+                ("terminal_marker_digest", "sha256:short"), ("producer_binding_digest", "sha256:" + "z" * 64)):
+            with self.subTest(field=field, malformed=malformed):
+                outcome_path.write_text(json.dumps({**json.loads(outcome), field: malformed}))
+                self.assertEqual(completion.owner_delivery_admission(jobs, "done", metadata), "unknown")
+                self.assertIsNone(completion.materialize_pending_delivery(
+                    jobs, completion.exact_attempt_row(jobs, owner).raw.split("\t")))
+                self.assertEqual(self.ready(retiring=True, jobs=jobs, session_id=recipient).state, "unknown")
+        outcome_path.write_text(json.dumps({**json.loads(outcome), "terminal_owner_attempt_id": ""}))
+        self.assertIsNone(completion.materialize_after_terminal_close(jobs, owner))
+        self.assertIsNone(delivery.read(jobs.parent, recipient, metadata["delivery_id"]))
+        outcome_path.write_text(outcome)
+        self.assertIsNotNone(completion.materialize_after_terminal_close(jobs, owner))
+        self.assertEqual(delivery.read(jobs.parent, recipient, metadata["delivery_id"])["state"], "pending")
+
+    def replacement_owner(self, source):
         original = source["attempt_id"]
         logical = {"root_route_id": self.route["route_id"], "node": "__owner__"}
         family = replacement._digest(logical)
@@ -330,13 +486,55 @@ class RetireBoundWorkTest(unittest.TestCase):
         replacement._once(replacement._record_path(self.jobs, family), claim)
         source.update(replacement_family_id=family, replacement_attempt_id=successor,
                       replacement_claim_digest=digest)
+        return self.row("replacement-target", attempt_id=successor, worker_type="owner",
+                        dispatch_depth="1", automatic_retry_of=original, launch_started="1",
+                        replacement_original_attempt_id=original, replacement_family_id=family,
+                        replacement_claim_digest=digest)
+
+    def test_retire_waits_for_the_replaced_owners_capacity_timer(self):
+        import work_start
+
+        source = self.row("capacity-source", worker_type="owner", dispatch_depth="1",
+                          note="dead-capacity", failure_class="capacity", launch_started="1")
+        self.write_rows(("done", source))
+        armed = self.arm_capacity(source)
+        target = self.replacement_owner(source)
+        self.write_rows(("done", source), ("done", target))
+        self.autoclose_route()
+        successor = target["attempt_id"]
+        self.assertEqual(replacement.effective_attempts(self.jobs, {source["attempt_id"]})[0], {successor})
+        record_path = Path(armed["record"])
+        record = json.loads(record_path.read_text())
+        self.assertEqual(record["state"], "armed")
+        self.assertFalse(capacity._route_finished(record))
+        self.assertEqual(self.ready(retiring=True).blockers,
+                         ((successor, self.route["route_id"], "registered-route-open"),))
+
+        def start(argv, **kwargs):
+            self.assertEqual(argv[-4:], ["--route", str(self.route_path), "--jobs", str(self.jobs)])
+            receipt = work_start._advance_open(self.route, self.route_path, self.jobs, {}, None, None,
+                                               wait=None, interview=None, answers=None, decision=None,
+                                               run=None, sleep=None, clock=None)
+            return SimpleNamespace(returncode=0, stdout=json.dumps(receipt))
+
+        with patch.object(work_start, "_compose_again", return_value="fixture compose"), \
+                patch.object(capacity, "_notify") as notice:
+            capacity.run(record_path, now=lambda: capacity._epoch(armed["resume_at"]) + capacity.SLACK_SECONDS,
+                         follow=lambda _: None, call=start)
+        notice.assert_called_once()
+        self.assertEqual(notice.call_args.args[1]["required_action"], "compose-again")
+        self.assertEqual(self.ready(retiring=True).state, "ready")
+
+    def test_retire_keeps_the_source_owner_during_a_replacement_registration(self):
+        source = self.row("replacement-source", worker_type="owner", dispatch_depth="1",
+                          note="dead-worker-blocked", failure_class="blocked")
+        self.stamp_delivery(source)
+        self.prune_delivery(source, self.create_delivery(source))
+        target = self.replacement_owner(source)
+        original, successor = source["attempt_id"], target["attempt_id"]
         self.write_rows(("done", source))
         before = ((original, self.route["route_id"], "registered-route-open"),)
         self.assertEqual(self.ready(retiring=True).blockers, before)
-        target = self.row("replacement-target", attempt_id=successor, worker_type="owner",
-                          dispatch_depth="1", automatic_retry_of=original, launch_started="1",
-                          replacement_original_attempt_id=original, replacement_family_id=family,
-                          replacement_claim_digest=digest)
         next_registry = self.root / "jobs.next"
         next_registry.write_text(self.jobs.read_text() + "\t".join(self.fields("open", target)) + "\n")
 

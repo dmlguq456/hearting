@@ -53,6 +53,7 @@ record name is freed after its one resume so a later pause may arm again.
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -91,6 +92,10 @@ def _epoch(retry_at: str) -> float | None:
         return datetime.strptime(retry_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
     except (TypeError, ValueError):
         return None
+
+
+def _resume_epoch(record: dict) -> float | None:
+    return _epoch(record.get("retry_at")) if record.get("state") == "armed" else None
 
 
 def _waited_to_cap(record: dict) -> bool:
@@ -224,17 +229,30 @@ def arm(result: dict, route_file, jobs, *, environ=None, spawn=subprocess.Popen,
         record["unit_route_hash"] = eligibility["route_hash"]
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("x", encoding="utf-8") as handle:
-            json.dump(record, handle, sort_keys=True)
+        reservation = path.open("x", encoding="utf-8")
     except FileExistsError:
         return {"record": str(path), "resume_at": retry_at, "state": "already-armed", "cause": cause}
     except OSError:
         return None
-    log = path.with_suffix(".log")
-    with open(os.devnull, "rb") as stdin, log.open("ab") as out:
-        end_with_test(spawn([sys.executable, str(Path(__file__).resolve()), "run", "--record", str(path)],
-              stdin=stdin, stdout=out, stderr=subprocess.STDOUT, env={**env, CHAIN_ENV: str(chain + 1)},
-              start_new_session=True, close_fds=True))
+    try:
+        with reservation:
+            json.dump(record, reservation, sort_keys=True)
+    except OSError:
+        path.unlink(missing_ok=True)
+        return None
+    started = False
+    try:
+        with open(os.devnull, "rb") as stdin, path.with_suffix(".log").open("ab") as out:
+            child = spawn([sys.executable, str(Path(__file__).resolve()), "run", "--record", str(path)],
+                          stdin=stdin, stdout=out, stderr=subprocess.STDOUT,
+                          env={**env, CHAIN_ENV: str(chain + 1)}, start_new_session=True, close_fds=True)
+            started = True
+    except OSError:
+        # The exclusive name is ours until a child starts and can move it.
+        if not started:
+            path.unlink(missing_ok=True)
+        raise
+    end_with_test(child)
     return {"record": str(path), "resume_at": retry_at, "state": "armed", "cause": cause}
 
 
@@ -289,26 +307,54 @@ def follow_installed_release(path: Path) -> None:
         pass
 
 
-def _route_finished(record: dict) -> bool:
-    """Whether the waited route is closed as proven finished work.
+def _finished_route(route, closed) -> bool:
+    """Only an exact, proven closure without a pending continuation settles the wait."""
+    import route_plan
+    return bool(isinstance(closed, dict) and closed.get("terminal_gate_proven") is True
+                and not closed.get("autoclose") and not closed.get("finish_pending")
+                and not route_plan.is_framed_route(route))
 
-    Only a closure whose terminal gate is proven, with no inline finish
-    pending, not closed automatically and not a framed route qualifies;
-    anything unreadable does not.
-    """
+
+def _route_finished(record: dict) -> bool:
     try:
         route_file = Path(record["route_file"])
         route = json.loads(route_file.read_text(encoding="utf-8"))
         if not isinstance(route, dict) or route.get("route_id") != record.get("route_id"):
             return False
         from dispatch_notice_state import closed_outcome
-        import route_plan
-        closed = closed_outcome(route_file, route)
+        return _finished_route(route, closed_outcome(route_file, route))
     except Exception:  # noqa: BLE001 -- unknown keeps the existing start
         return False
-    return bool(isinstance(closed, dict) and closed.get("terminal_gate_proven") is True
-                and not closed.get("autoclose") and not closed.get("finish_pending")
-                and not route_plan.is_framed_route(route))
+
+
+def _unit_resume_pending(record: dict) -> bool:
+    if not record.get("unit_route_hash"):
+        return True  # Owner timers resume the route even after its owner changes.
+    from dispatch_replacement import unit_capacity_pause
+    pending = unit_capacity_pause(Path(record["jobs"]), record["source_attempt_id"])
+    return bool(pending and pending["route_hash"] == record["unit_route_hash"]
+                and pending["route_file"] == record["route_file"])
+
+
+def pending_capacity_resume(jobs: Path, route_file: Path, route: dict, closed) -> bool:
+    """Observe usage-limit work for this bound route, without starting its timer."""
+    if _finished_route(route, closed):
+        return False
+    route_id = route["route_id"]
+    resolved_file = str(route_file.resolve())
+    with suppress(FileNotFoundError):
+        for timer in (jobs.parent / "capacity-resume").iterdir():
+            if not timer.name.startswith(route_id + "-") or timer.suffix != ".json":
+                continue
+            with suppress(FileNotFoundError):
+                record = json.loads(timer.read_text(encoding="utf-8"))
+                if (record["schema"] == "capacity-resume-v1" and record.get("cause") == "capacity"
+                        and record.get("route_id") == route_id and record.get("route_file") == resolved_file
+                        and record.get("jobs") == str(jobs) and _resume_epoch(record) is not None
+                        and record.get("unit_route_hash", route["route_hash"]) == route["route_hash"]
+                        and _unit_resume_pending(record)):
+                    return True
+    return False
 
 
 def _handoff_unit_completion(record: dict, receipt: dict) -> bool:
@@ -337,8 +383,8 @@ def _handoff_unit_completion(record: dict, receipt: dict) -> bool:
 def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cleared=_cleared,
         follow=follow_installed_release) -> int:
     record = json.loads(path.read_text(encoding="utf-8"))
-    epoch = _epoch(record.get("retry_at"))
-    if record.get("state") != "armed" or epoch is None:
+    epoch = _resume_epoch(record)
+    if epoch is None:
         return 0
     slack = 0 if record.get("cause") in {"answer", "replacement"} else SLACK_SECONDS
     deadline = now() + min(MAX_SLEEP_SECONDS, max(0.0, epoch + slack - now()))
@@ -363,13 +409,9 @@ def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cle
     record = json.loads(path.read_text(encoding="utf-8"))
     if record.get("state") != "armed":
         return 0
-    if record.get("unit_route_hash"):
-        from dispatch_replacement import unit_capacity_pause
-        pending = unit_capacity_pause(Path(record["jobs"]), record["source_attempt_id"])
-        if (not pending or pending["route_hash"] != record["unit_route_hash"]
-                or pending["route_file"] != record["route_file"]):
-            _write(path, {**record, "state": "resumed", "notice": "skipped-unit-no-longer-pending"})
-            return 0
+    if not _unit_resume_pending(record):
+        _write(path, {**record, "state": "resumed", "notice": "skipped-unit-no-longer-pending"})
+        return 0
     capped = (record.get("cause") in {"capacity", "launch-capacity"}
               and path != record_path(Path(record["jobs"]), record.get("route_id") or "", record["retry_at"]))
     if early or capped:

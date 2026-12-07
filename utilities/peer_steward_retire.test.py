@@ -1770,6 +1770,68 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
                 self.assertIn("pending=true", line)
                 self.assertEqual(world.actions(), [])
 
+    def test_retire_rechecks_a_late_child_or_pointerless_batch_before_the_first_key(self):
+        from uuid import uuid4
+        from dispatch_contract import ObservedAttemptLiveness
+        import dispatch_pending_delivery as pending
+        from route_identity import route_hash, route_id_from_hash
+
+        route = {"artifact_root": str(self.tmp_root), "nodes": [{"id": "execute", "terminal": True}]}
+        route["route_hash"] = route_hash(route)
+        route["route_id"] = route_id_from_hash(route["route_hash"])
+        route_path = self.tmp_root / (route["route_id"] + ".json")
+        route_path.write_text(json.dumps(route))
+        route_path.with_suffix(".outcome.json").write_text(
+            json.dumps({**route, "terminal_gate_proven": True}))
+        ready = peer_steward._pane_readiness
+        for kind in ("child", "batch"):
+            with self.subTest(kind=kind):
+                world = _RetireWorld()
+                attempts = [f"att-retire-late-{uuid4().hex}" for _ in range(2 if kind == "batch" else 1)]
+                status = "done" if kind == "batch" else "open"
+                rows = "".join(
+                    f"2026-12-02T00:00:00Z\t{status}\trepo\t-\tslug\tattempt_id={attempt},"
+                    f"parent_sid={world.sid},parent_harness=codex,route_file={route_path},"
+                    f"route_id={route['route_id']},route_hash={route['route_hash']},route_node=execute\n"
+                    for attempt in attempts)
+                self.jobs_path.write_text(rows if kind == "batch" else "")
+                observations = []
+
+                def readiness(*args, **kwargs):
+                    result = ready(*args, **kwargs)
+                    observations.append(result)
+                    if len(observations) == 1:
+                        self.assertEqual(result.state, "ready")
+                        if kind == "child":
+                            self.jobs_path.write_text(rows)
+                        else:
+                            receipt = {"schema_version": 2, "state": "ready", "children": [
+                                {"attempt_id": attempt, "status": "done"} for attempt in attempts]}
+                            pending.create(
+                                self.jobs_path.parent, recipient_key=world.sid,
+                                recipient_kind="codex-managed-gateway",
+                                delivery_id=f"delivery-{uuid4().hex}", session_generation="",
+                                session_generation_supported="0", attempt_ids=attempts,
+                                parent_attempt_id="att-retire-batch-parent", route_id=route["route_id"],
+                                route_node="execute", receipt=receipt,
+                                receipt_digest=pending._canonical_receipt_digest(receipt),
+                                row_revisions=dict.fromkeys(attempts, "fixture-revision"))
+                    return result
+
+                liveness = (ObservedAttemptLiveness("alive", "fixture", "live", "fixture")
+                            if kind == "child" else
+                            ObservedAttemptLiveness("terminal", "fixture", "quiescent", "fixture"))
+                with mock.patch.object(peer_steward, "_pane_readiness", side_effect=readiness), \
+                     split_patch("dispatch_contract.observed_attempt_liveness", return_value=liveness):
+                    rc, line = self.retire(world)
+                self.assertEqual(rc, 0, line)
+                self.assertEqual(world.actions(), [])
+                self.assertIn("reason=bound-registered-work-pending", line)
+                self.assertEqual(self.retire_duty()["observation"]["phase"], "waiting")
+                reason = "registered-process-live" if kind == "child" else "registered-delivery-unread"
+                self.assertCountEqual(observations[-1].blockers,
+                                      [(attempt, route["route_id"], reason) for attempt in attempts])
+
     def test_retire_uses_bounded_agent_wait_and_one_final_process_observation(self):
         world = _RetireWorld(harness="opencode", status="idle", exits=False)
         with mock.patch.object(peer_steward, "_OPENCODE_RETIRE_SECONDS", 0.01):
