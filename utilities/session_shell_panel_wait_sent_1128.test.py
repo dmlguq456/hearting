@@ -93,6 +93,8 @@ for(const side of [true,false])for(const width of side?[36,44,50,60,69]:[100,140
   ['requests',[routeBox,section('MEM')]],['records',[routeBox,section('MESSAGES')]]]:[[undefined,[]]]){
  const args={width,height,side,tab,model,state:'idle',harness:'claude',configuration:{},frame:0,brief:()=>null,sent:()=>[]};
  const a=now.render(args),b=was.render(args),where=width+'x'+height+' '+(tab||'bottom');
+ // (12-07, panel supervision piece D: the top border's head carries the steward button; main's is compared without that row and its press.)
+ for(const v of [a,b]){v.rows=v.rows.map((r,i)=>i===0&&String(r[0]?.text).startsWith('┌')?[]:r);v.hits=v.hits.filter(h=>h.action!=='steward');}
  if(!side){assert.deepEqual(a.rows,b.rows,where);assert.deepEqual(a.hits,b.hits,where);continue;}
  // (12-02: the records tab's MEM has its own form, five records on up to two rows each: `session_shell_records_room_1202.test.py`.)
  const own=tab==='records'?[section('MEM')]:[],mine=lines(a),changed=new Set(own.flatMap(f=>f(mine)));
@@ -126,7 +128,8 @@ for(const width of [36,44,50,60,69]){
   // (12-02: nor the row under the tab row, its rule, nor main's empty row in that place)
   const tabRow=rows.findIndex(s=>/^│  작업( \d+)? │ 요청/.test(s)),spacer=tabRow>=0?tabRow+1:top-1;
   const keep=(x,i)=>i!==tabRow&&!(i===spacer&&/^│ (─*━+─*)? +│$/.test(rows[i]));
-  return {top,end,above:v.rows.slice(0,top+1).filter(keep),bottom:v.rows[end],below:v.rows.slice(end+1).filter(r=>!/^│ +│$/.test(str(r))),rows};};
+  // (12-07, panel supervision piece D: the top border's head, the steward button's row, is compared apart.)
+  return {top,end,above:v.rows.slice(1,top+1).filter((r,i)=>keep(r,i+1)),bottom:v.rows[end],below:v.rows.slice(end+1).filter(r=>!/^│ +│$/.test(str(r))),rows};};
  const x=split(a),y=split(b),z=split(r);
  // a block of the old panel's sections: from its head to the row before the next head, the last rule or (12-02: with tabs no rule stands there) the last row
  const block=(s,head)=>{const i=s.below.findIndex(q=>head.test(str(q)));if(i<0)return [];let j=i+1;while(j<s.below.length&&!/^│ (MEM|MESSAGES)|^│ ─+ │$|⚙/.test(str(s.below[j])))j++;return s.below.slice(i,j);};

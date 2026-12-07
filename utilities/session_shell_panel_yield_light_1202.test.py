@@ -92,7 +92,10 @@ function changed(c,kind){
   if(kind==='tab')return args({...c,tab:NEXT[c.tab]});
   if(kind==='question')return args({...c,questions:(c.questions??0)+1});
   const a=args(c);a.model.memory_items.find(m=>m.text.length<40).text=TWO;return a;}
-const digest=v=>crypto.createHash('sha256').update(JSON.stringify(v)).digest('hex');
+// (12-07, panel supervision piece D: the top border's head carries the steward button; the screens before it are compared without that row and
+// its press, `test_steward_panel_button_1207.py` pins it.)
+const digest=v=>crypto.createHash('sha256').update(JSON.stringify({...v,rows:v.rows.map((r,i)=>i===0&&String(r[0]?.text).startsWith('┌')?[]:r),
+  hits:v.hits.filter(h=>h.action!=='steward')})).digest('hex');
 const draw=a=>{globalThis.__calls=0;const v=pv.render(a);return {digest:digest(v),calls:globalThis.__calls};};
 // The other tabs' answer, as the tab drawn asks it.
 const others=a=>TABS.some(t=>t!==a.tab&&pv.render({...a,tab:t},true));const TABS=['work','requests','records'];

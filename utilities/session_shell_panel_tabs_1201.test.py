@@ -69,8 +69,11 @@ const out=(Array.isArray(given)?given:given.cases).map(c=>{
   if(c.tab!==undefined)args.tab=c.tab;
   if(c.settings!==undefined)args.settings={index:c.settings,value:{...pv.defaults}};
   const v=pv.render(args);
-  if(c.lean)return {rows:v.rows.map(r=>r.map(p=>p.text).join('')),
-    ...(c.digest?{digest:require('crypto').createHash('sha256').update(JSON.stringify({rows:v.rows,hits:v.hits})).digest('hex')}:{})};
+  // (12-07, panel supervision piece D: the top border's head carries the steward button; the renderers before it are compared without that row
+  // and its press, `test_steward_panel_button_1207.py` pins it.)
+  const lean={rows:v.rows.map((r,i)=>i===0&&String(r[0]?.text).startsWith('┌')?[]:r),hits:v.hits.filter(h=>h.action!=='steward')};
+  if(c.lean)return {rows:lean.rows.map(r=>r.map(p=>p.text).join('')),
+    ...(c.digest?{digest:require('crypto').createHash('sha256').update(JSON.stringify(lean)).digest('hex')}:{})};
   return {rows:v.rows.map(r=>r.map(p=>p.text).join('')),parts:v.rows,hits:v.hits,routeArea:v.routeArea,json:JSON.stringify({rows:v.rows,hits:v.hits})};
 });
 process.stdout.write(JSON.stringify(out));

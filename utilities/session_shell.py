@@ -556,11 +556,12 @@ def display_panel(harness: str, sid: str, *, expanded: bool = True) -> dict:
     return control(binding, "panel", expanded=bool(expanded))
 
 
-def _peer_message():
+def _peer_message(file="peer-message.py"):
+    """`peer-message` (or, named, another utility such as `peer-steward`), loaded once in this backend."""
     import importlib.util
-    name = "hearting_shell_peer_message"
+    name = "hearting_shell_" + file[:-3].replace("-", "_")
     if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("peer-message.py"))
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(file))
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         spec.loader.exec_module(module)
@@ -1663,6 +1664,67 @@ def _block_action(binding, request):
     return {"ok": False, "reason": "unknown-action"}
 
 
+def _panel_steward(binding, request):
+    """The steward popup (12-07, panel supervision piece D): its list, or SAVE / TURN OFF through the existing steward
+    commands alone, acting for this window's confirmed session: `steward on` (`cmd_steward`) before a first target, `watch`
+    for a new check, `release_steward_target` for a check taken off (and, for TURN OFF, for every target before `steward
+    off`, so no open watch brings one back). Each row sent is told from the relation read again afterwards, never from a
+    command's exit code: a watch can arm while its grant is refused."""
+    import contextlib
+    import io
+    from argparse import Namespace
+    registry_root()
+    from fleet.session_panel import steward_choices
+    harness, sid, step = binding["harness"], binding["sid"], request.get("step")
+    if step == "read":
+        return {"ok": True, **steward_choices(harness, sid)}
+    changes = request.get("changes") if step == "save" else []
+    if step not in ("save", "off") or not isinstance(changes, list) or len(changes) > 64 or not all(
+            isinstance(change, dict) and change.get("harness") in HARNESSES and isinstance(change.get("sid"), str)
+            and _SID.fullmatch(change["sid"]) and type(change.get("want")) is bool for change in changes):
+        return {"ok": False, "reason": "invalid-steward-request"}
+    # This window and the targets once more, just before anything changes (Codex: the thread it shows now).
+    if harness == "codex" and not answer_attachment_current(binding):
+        return {"ok": False, "reason": "current-session-unverified"}
+    before = steward_choices(harness, sid)
+    known = {(row["harness"], row["sid"]): row for row in before["rows"]}
+    if step == "off":
+        changes = [{"harness": h, "sid": s, "want": False} for (h, s), row in known.items() if row["held"]]
+    reasons = {}
+    # A refused grant says `steward=limited` (its census lines carry the holders' own `reason=`); else the command's last reason.
+    why = lambda text, default: "limited" if "steward=limited" in text else (re.findall(r"\breason=(\S+)", text) or [default])[-1]
+    with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+        steward = _peer_message("peer-steward.py")
+        # The caller is the session this window shows (as the Codex turn carrier binds its hook's), never this process's.
+        steward._current_session_identity = lambda: (sid, harness)
+        # The role comes on for a first target, or for SAVE with nothing changed (a steward of no target yet); a check taken
+        # off alone (a target left in another repository's folder) never turns it on.
+        if step == "save" and not before["steward"] and (not changes or any(change["want"] for change in changes)):
+            steward.cmd_steward(Namespace(state="on"))
+            reasons["on"] = why(out.getvalue(), "steward-not-on")
+        for change in changes:
+            key = (change["harness"], change["sid"])
+            if change["want"] and key not in known:
+                reasons[key] = "target-gone"
+            elif change["want"]:
+                start = len(out.getvalue())
+                steward.cmd_watch(steward.build_parser().parse_args(["watch", "%s:%s" % key]))
+                reasons[key] = why(out.getvalue()[start:], "not-held")
+            else:
+                reasons[key] = steward.release_steward_target(harness, sid, *key).get("reason") or "still-held"
+        if step == "off":
+            steward.cmd_steward(Namespace(state="off"))
+    after = steward_choices(harness, sid)
+    held = {(row["harness"], row["sid"]) for row in after["rows"] if row["held"]}
+    results = [{"harness": h, "sid": s, "tag": (known.get((h, s)) or {}).get("tag"), "ok": ((h, s) in held) == want,
+                "reason": "" if ((h, s) in held) == want else reasons.get((h, s), "")}
+               for h, s, want in ((c["harness"], c["sid"], c["want"]) for c in changes)]
+    # Piece E (telling the steward and each target what changed) attaches here: the `results` whose `ok` is true are the
+    # changes the relation now shows.
+    note = "" if after["steward"] or step == "off" else reasons.get("on", "")
+    return {"ok": True, "steward": after["steward"], "rows": after["rows"], "results": results, "note": note}
+
+
 def _block_answer(binding, request):
     """An explicit person action, using questions answer's existing exact request path."""
     import contextlib
@@ -2295,6 +2357,8 @@ def _backend_operation(request: dict) -> dict:
         return _panel_status(binding, request)
     if op == "action":
         return _block_action(binding, request)
+    if op == "steward":
+        return _panel_steward(binding, request)
     if op == "readiness":
         return _input_readiness(binding, request)
     if op == "payload":

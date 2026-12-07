@@ -2731,18 +2731,20 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   const glyphPart=own?[{...text(own[0]==='spin'?spinGlyph.text:own[0],own[0]==='spin'&&harnessName?'hb_'+harnessName:own[1]),...(own[0]==='spin'?{spin:true}:{}),role:'session'}]:[];
   const tagPart=tag?[text('[','dim'),steward?stewardTag(tag):{...text(tag,own?own[1]:'dim'),role:'session'},text(']','dim')]:[];
   const harnessPart=harnessName?[text(harnessName,'hb_'+harnessName)]:[];
-  const flagPart=steward?[stewardPart('⚑')]:[];
-  // Short of cells the steward mark goes first, then the harness, then the number;
-  // the glyph stays to the end.
-  // 11-18: a flag at the end of the head is followed by two cells before the line: `⚑` (U+2691) is drawn two cells wide in some
-  // terminals and would touch the line; the width still counts it as one cell and the second cell is counted as a cell.
-  const headParts=pieces=>{const shown=pieces.filter(x=>x.length);return shown.length?[frameText(' '),...shown.flatMap((x,i)=>i?[text(' '),...x]:x),frameText(shown.at(-1)===flagPart?'  ':' ')]:[];};
+  // 12-07 (panel supervision, piece D): the flag stands beside the number as the steward button, a steward's `⚑` (its
+  // blink as before) or, not supervising, a dim `⚐`; a press opens the steward popup (`steward`). Short of cells the
+  // harness goes first; the number and the flag stay with the glyph.
+  // 11-18: the flag is followed by one more cell: `⚑` (U+2691) is drawn two cells wide in some terminals and would
+  // touch what follows; the width still counts it as one cell and the second cell is counted as a cell.
+  const flagPart=settings?[]:[{...(steward?stewardPart('⚑'):text('⚐','dim')),button:'steward'},text(' ')];
+  const headParts=pieces=>{const shown=pieces.filter(x=>x.length);return shown.length?[frameText(' '),...shown.flatMap((x,i)=>i?[text(' '),...x]:x),frameText(' ')]:[];};
   // Spec rule 49 (a): right of the head the top border is the line alone; the gear stands
   // inside, at the right end of the last row.
   const room=Math.max(0,width-3);
   const leftParts=settings?[{...text(' HEARTING ','loc_repo'),bold:true}]:
-    [[glyphPart,tagPart,harnessPart,flagPart],[glyphPart,tagPart,harnessPart],[glyphPart,tagPart],[glyphPart]].map(headParts).find(x=>cellsOf(x)<=room)||[];
+    [[glyphPart,tagPart,flagPart,harnessPart],[glyphPart,tagPart,flagPart],[tagPart,flagPart],[flagPart]].map(headParts).find(x=>cellsOf(x)<=room)||[];
   const label=clip(leftParts,room);
+  {let at=1;for(const p of label.parts){if(p.button==='steward'){hits.push({row:0,left:at,right:at+1,action:'steward'});break;}at+=cellsOf([p]);}}
   const foot=clip(settings?line(' Esc · '+t('cancel','Cancel')+' '):edge.length?[text(' '),...edge,text(' ')]:[],width-4);
   // Spec rule 47: the frame's line cells, each at its place round the frame, clockwise from the
   // top-left corner. The head's words on the top border and the foot's on the bottom one are no

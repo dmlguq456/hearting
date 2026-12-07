@@ -211,7 +211,10 @@ const out=given.cases.map(c=>{
   if(c.probe)return {gives:!!pv.render(args,true)};
   const v=pv.render(args);
   const rows=v.rows.map(r=>r.map(p=>p.text).join(''));
-  if(c.lean)return {rows,hits:v.hits,routeArea:v.routeArea,digest:crypto.createHash('sha256').update(JSON.stringify({rows:v.rows,hits:v.hits})).digest('hex')};
+  // (12-07, panel supervision piece D: the top border's head carries the steward button; the renderer before it is compared without that row
+  // and its press, `test_steward_panel_button_1207.py` pins it.)
+  const lean={rows:v.rows.map((r,i)=>i===0&&String(r[0]?.text).startsWith('┌')?[]:r),hits:v.hits.filter(h=>h.action!=='steward')};
+  if(c.lean)return {rows:lean.rows.map(r=>r.map(p=>p.text).join('')),hits:lean.hits,routeArea:v.routeArea,digest:crypto.createHash('sha256').update(JSON.stringify(lean)).digest('hex')};
   return {rows,parts:v.rows,hits:v.hits,routeArea:v.routeArea};
 });
 process.stdout.write(JSON.stringify(out));

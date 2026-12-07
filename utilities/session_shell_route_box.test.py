@@ -284,7 +284,8 @@ for(const side of [true,false])for(let height=8;height<=60;height+=side?1:4)for(
  const v=pv.render({width:w,height,side,fill:side,model,state:'working',configuration:{},brief:()=>q,frame:3});
  const rows=v.rows.map(txt),label=[side,height,w].join(' ')+'\n'+rows.join('\n');seen++;
  assert(rows.length<=height&&rows.every(r=>cells(r)===w),label);
- assert(v.hits.every(h=>h.row>0&&h.row<rows.length-1&&h.left>=0&&h.right<w),label);
+ // (12-07, panel supervision piece D: on the top border the steward button alone is pressed.)
+ assert(v.hits.every(h=>(h.row>0||h.action==='steward')&&h.row<rows.length-1&&h.left>=0&&h.right<w),label);
  assert(/⚙   ▾ │$/.test(rows.at(-2)),label);
  if(height>=10&&w>=28){assert(rows.some(r=>/QUESTIONS/.test(r)),'the question head stays\n'+label);assert(rows.some(r=>r.includes('◑ 답 대기 · route')),'its first row stays\n'+label);}
  // (11-16: the QUESTIONS section is a thin box too: at most one box of its own, and the route box one of its own.)
