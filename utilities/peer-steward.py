@@ -9646,6 +9646,10 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     `steward on`'s explicit self entry. Rerunning the same call finishes a partial release.
     Returns ``{"status": released|none|failed, "watches", "marker", "reason"}``."""
     result = {"status": "none", "watches": 0, "marker": "absent", "reason": None}
+    holder = peer_message.steward_successor(steward_harness, steward_sid)
+    if holder:  # an old ID holding nothing after /clear: its targets went to that holder
+        result.update(marker="kept", reason=f"handed-over holder={holder}")
+        return result
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
     try:
@@ -9753,8 +9757,10 @@ def cmd_steward(args):
             print("steward-check=unavailable reason=module-missing")
             return 1
         return check_module.cmd_check(harness, sid)
-    rc = peer_message.cmd_release(peer_message.argparse.Namespace(harness=harness, session_id=sid))
-    print(f"steward=off harness={harness} session_id={sid}")
+    release = peer_message.argparse.Namespace(harness=harness, session_id=sid, holder=None)
+    rc = peer_message.cmd_release(release)
+    print(f"steward=handed-over holder={release.holder}" if release.holder
+          else f"steward=off harness={harness} session_id={sid}")
     return rc
 
 

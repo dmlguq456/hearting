@@ -178,8 +178,11 @@ references separately from registered bindings, including when the binding list 
 The common handover ledger preserves the original evidence generation, target, watch ID,
 and registered storage/receipt identity while resolving the confirmed current holder.
 Marker bytes are never copied to a successor session. A card, ordinary message, registered
-batch or display alias cannot create the role. Release takes priority for role continuity,
-while an accepted unresolved watch remains owned until its existing settlement or receipt
+batch or display alias cannot create the role. Only the session holding a role now releases
+it, and that release takes priority for role continuity (a released role is not handed over).
+A predecessor holding no role of its own cannot release one its successor took: its
+`steward off` answers `steward=handed-over holder=<harness:session_id>` and keeps its marker.
+An accepted unresolved watch remains owned until its existing settlement or receipt
 condition is met.
 
 Peer messages and `이어서해` select the exact native session through the
