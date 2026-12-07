@@ -74,6 +74,10 @@ class PanelWaitSentTest(unittest.TestCase):
 const assert=require('node:assert/strict'),Module=require('node:module'),fs=require('node:fs'),dir=process.argv[1];
 const old=new Module(dir+'/panel-view.cjs');old.filename=dir+'/panel-view.cjs';old.paths=module.paths;old._compile(fs.readFileSync(process.argv[2],'utf8'),old.filename);
 const was=old.exports,now=require(dir+'/panel-view.cjs');
+// (12-07, panel supervision piece D) The head as it stood before the steward button: its `⚐` (no fixture here is a steward), the
+// two cells after it and its press out, the line as long again; the glyph, number and harness are compared as before.
+const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!==' '||r[at+2]?.text!==' ')return r;
+  const out=[...r.slice(0,at),...r.slice(at+3)],line=out.findIndex(p=>/^─+$/.test(p.text));if(line>=0)out[line]={...out[line],text:out[line].text+'───'};return out;};
 const P=(t,k)=>({text:t,...(k==='dim'?{dim:true}:k==='red'?{foreground:217}:{})});
 const model={tag:'[e9]',repo:[P('hearting')],selected:[P('Opus 5.5 xhigh')],session_title:'도감 표지와 지도',now:'그리는 중',
  route_label:'route 1 ⠏1',route_count:1,route_total:1,routes:[{id:'r1',title:'연못 지도 그리기',kind:'working',paint:{glyph:P('⠏')}}],
@@ -93,6 +97,7 @@ for(const side of [true,false])for(const width of side?[36,44,50,60,69]:[100,140
   ['requests',[routeBox,section('MEM')]],['records',[routeBox,section('MESSAGES')]]]:[[undefined,[]]]){
  const args={width,height,side,tab,model,state:'idle',harness:'claude',configuration:{},frame:0,brief:()=>null,sent:()=>[]};
  const a=now.render(args),b=was.render(args),where=width+'x'+height+' '+(tab||'bottom');
+ for(const v of [a,b]){v.rows=v.rows.map((r,i)=>i?r:unflag(r));v.hits=v.hits.filter(h=>h.action!=='steward');}
  if(!side){assert.deepEqual(a.rows,b.rows,where);assert.deepEqual(a.hits,b.hits,where);continue;}
  // (12-02: the records tab's MEM has its own form, five records on up to two rows each: `session_shell_records_room_1202.test.py`.)
  const own=tab==='records'?[section('MEM')]:[],mine=lines(a),changed=new Set(own.flatMap(f=>f(mine)));
@@ -121,6 +126,7 @@ const before={count:1,label:'QUESTIONS',answerable:true,choices:2,rows:[[P('◑ 
 for(const width of [36,44,50,60,69]){
  const args=q=>({width,height:44,side:true,model:{...model,wait:'◑답 대기 1'},state:'idle',harness:'claude',configuration:{},frame:0,brief:()=>q,sent});
  const a=now.render({...args(fresh),tab:'work'}),r=now.render({...args(fresh),tab:'requests'}),b=was.render(args(before));
+ for(const v of [a,r])v.rows[0]=unflag(v.rows[0]);
  const split=v=>{const rows=v.rows.map(str),top=rows.findIndex(s=>/╭─ 1 QUESTIONS/.test(s)),end=rows.findIndex((s,i)=>i>top&&/^│ ╰/.test(s));
   assert(top>0&&end>top,rows.join('\n'));
   // (12-02: nor the row under the tab row, its rule, nor main's empty row in that place)

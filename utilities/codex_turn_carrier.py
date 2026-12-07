@@ -552,7 +552,7 @@ def collect(sid: str, tid: str, *, budget_seconds: float, skip: set[str] = froze
     the native queue and prompt carriers keep them, so a Stop continuation never
     repeats one. Without that socket nothing else can reach the running turn, so
     such a completion is shown once per session and left pending, never ACKed:
-    the prompt carrier still shows it at the next prompt exactly as before. Its
+    the prompt carrier reads the same session record and does not repeat it. Its
     record is appended to ``shown``. A notice in the same root needs no
     turn binding and is still carried. Only records whose text fits
     ``max_chars`` whole are returned for ACK; the rest are handed back pending.
