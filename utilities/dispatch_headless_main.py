@@ -276,6 +276,9 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
     import json
     import worker_bootstrap as wb
     route = json.loads(Path(args.route_file).read_text(encoding="utf-8"))
+    from dispatch_contract_rows import caller_attempt_receipt
+    caller = caller_attempt_receipt(args).removeprefix(",caller_attempt_id=")
+    corrections = wb.owner_correction_prompt(args, caller=caller) if caller else ""
     scope = wb.resolve_node_scope(route, args.route_node, wb._child_scope_environment(args, route, os.environ),
                                   parent_attempt_id=getattr(args, "parent_attempt_id", None),
                                   route_file=args.route_file)
@@ -290,7 +293,7 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
             # told only "End as before" wrote its report and ended on `artifact:` and `verdict: PASS` without
             # `blocker:`, so its success read as a malformed handoff and came as an attention notice).
             return (unit_continue.turn_prompt(args, plan, dispatch_metadata_prompt(h, args), task, args.jobs_path)
-                    + "\n" + unit_leg_ending(h, args.worker_type))
+                    + "\n" + corrections + unit_leg_ending(h, args.worker_type))
         else:
             task = unit_continue.turn_prompt(args, plan, "", task, args.jobs_path)
     persona = wb.unit_persona_body(h.ROOT, args.unit, wb.unit_route_field(args)) or ""
@@ -303,6 +306,7 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
             f"{commit_clause}"
             f"{wb.unit_safety_prompt(args.worker_type)}"
             f"{call}"
+            f"{corrections}"
             f"{wb.unit_bootstrap_prompt(args, task, os.environ)}"
             f"Assignment:\n{task.rstrip()}\n\n"
             f"{wb.node_scope_prompt(scope)}\n"
