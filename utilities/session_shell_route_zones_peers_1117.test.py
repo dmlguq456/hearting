@@ -156,6 +156,32 @@ const bottom=draw([direct,dispatch],[],110,16,{side:false}).join('\n');
 assert(!/code\(direct\)|code\(직접\)/.test(bottom)&&/│ code +2m/.test(bottom),bottom);
 """)
 
+    def test_a_direct_route_with_no_words_draws_no_dot_row_and_its_box_is_a_row_shorter(self):
+        # 12-07 (the person: "0d 세션도 라우팅 정보가 . 으로만 뜨는데"): a direct record opened without a task had a row of `·` alone.
+        self.node(r"""
+for(const [w,head] of [[36,'● code                    2m'],[32,'● code                2m']]){
+  const rows=box(draw([{...direct,title:''}],[],w,60));
+  assert.deepEqual(rows,[hb('direct',1),head,'╰'],rows.join('\n'));
+  assert(!rows.some(s=>/^\s*·\s*$/.test(s)));
+  assert.equal(rows.length,box(draw([direct],[],w,60)).length-1);
+  // A finished one with no words keeps its result word, with no `·` after it.
+  const done=box(draw([{...direct,title:'',kind:'done',state:'done',outcome:'success',outcome_key:'lvl_g'}],[],w,60));
+  assert.equal(done[2],'  success',done.join('\n'));
+}
+""")
+
+    def test_a_direct_route_with_words_draws_the_same_rows_as_before(self):
+        self.node(r"""
+const long={...direct,title:'Intent: 패널 DIRECT 칸의 일 설명 줄이 점 하나로만 보이는 일을 없앤다.'};
+const done={...direct,kind:'done',state:'done',outcome:'success',outcome_key:'lvl_g'};
+assert.deepEqual(box(draw([direct],[],36,60)),[hb('direct',1),'● code                    2m','  README 넷째 줄 고침','╰']);
+assert.deepEqual(box(draw([long],[],36,60)),[hb('direct',1),'● code                    2m','  Intent: 패널 DIRECT 칸의','  일 설명 줄이 점 하나로만…','╰']);
+assert.deepEqual(box(draw([done],[],36,60)),[hb('direct',1),'⠸ code                    2m','  success · README 넷째 줄','  고침','╰']);
+assert.deepEqual(box(draw([direct],[],32,60)),[hb('direct',1),'● code                2m','  README 넷째 줄 고침','╰']);
+assert.deepEqual(box(draw([long],[],32,60)),[hb('direct',1),'● code                2m','  Intent: 패널 DIRECT','  칸의 일 설명 줄이 점…','╰']);
+assert.deepEqual(box(draw([done],[],32,60)),[hb('direct',1),'⠸ code                2m','  success · README 넷째','  줄 고침','╰']);
+""")
+
     def test_short_of_rows_content_rows_go_first_and_a_zone_keeps_its_rule_while_one_of_its_rows_shows(self):
         self.node(r"""
 // A zone's rule stands for as long as one row of that zone shows: every row has its zone's rule above it, a rule has a row
