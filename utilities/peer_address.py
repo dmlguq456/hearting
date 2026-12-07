@@ -283,10 +283,10 @@ def started_pane_address(entry, endpoint):
     return None
 
 
-def pane_sessions(target, endpoint):
+def pane_sessions(target, endpoint, sessions=None):
     tmux = _TMUX_PANE.fullmatch(target)
     matches = []
-    for row in native_sessions():
+    for row in native_sessions() if sessions is None else sessions:
         env = row["env"]
         if tmux:
             socket = _real(str(env.get("TMUX") or "").split(",", 1)[0].strip())
@@ -299,20 +299,26 @@ def pane_sessions(target, endpoint):
     return [row for row in matches if row.get("binding") is not None or not _service_hosted(row["pid"])]
 
 
-def _resolve_pane(target, endpoint):
+def pane_seat(target, endpoint, sessions=None):
+    """The one native seat ``(harness, sid, rows)`` a window holds now, else ``(None, reason)``.
+
+    ``sid`` is ``""`` while that session's id is not seen; ``sessions`` is one already-read
+    ``native_sessions()`` table."""
     try:
-        matches = pane_sessions(target, endpoint)
+        matches = pane_sessions(target, endpoint, sessions)
     except Exception:
         return None, "target-observation-unavailable"
     seats = {(row["harness"], row["sid"]) for row in matches}
-    if len(seats) > 1:
-        return None, "target-pane-ambiguous"
-    if not seats:
-        return None, "target-pane-unresolved"
-    harness, sid = next(iter(seats))
-    if not sid:
-        return None, "target-session-unresolved"
-    return _identity(harness, sid, pane=target), None
+    if len(seats) != 1:
+        return None, "target-pane-ambiguous" if seats else "target-pane-unresolved"
+    return (*next(iter(seats)), matches), None
+
+
+def _resolve_pane(target, endpoint):
+    seat, reason = pane_seat(target, endpoint)
+    if seat is None or not seat[1]:
+        return None, reason or "target-session-unresolved"
+    return _identity(seat[0], seat[1], pane=target), None
 
 
 def _resolve_name(target):

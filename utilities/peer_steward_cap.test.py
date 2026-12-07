@@ -388,6 +388,34 @@ class PeerStewardWiringTest(GrantFixture):
                 self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="check")), 1)
         self.assertEqual(out.getvalue().strip(), "steward-check=unavailable reason=module-missing")
 
+    def test_failed_check_registration_writes_no_marker_fleet_could_show(self):
+        """Scene 10: on screen a steward always has its check; a failed registration leaves none."""
+        spec = importlib.util.spec_from_file_location("steward_check", _HERE / "steward_check.py")
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        import peer_obligations
+        self.session("s1", self.primary)
+        self.session("kid", self.primary, harness="codex")
+        kid = {"harness": "codex", "session_id": "kid", "name": "kid"}
+
+        def screen():
+            rows = list(self.rows)
+            return ([t["session_id"] for t in fleet_steward.role_targets("claude", "s1", sessions=rows)],
+                    fleet_steward.role_flag("claude", "s1", sessions=rows))
+
+        with mock.patch.dict(sys.modules, {"steward_check": real}):
+            with mock.patch.object(peer_obligations.ObligationStore, "create",
+                                   side_effect=OSError(28, "No space left on device")):
+                result = self.grant("s1", source="watch", to=kid, steward_seat=None)
+            self.assertEqual((result["status"], result["written"], result["reason"]),
+                             ("unavailable", False, "check-registration-failed"))
+            self.assertFalse(self.marker_exists("s1"))
+            self.assertEqual(screen(), ([], False))
+            # The next grant, once the store writes again, puts the check on, then the marker.
+            self.assertEqual(self.grant("s1", source="watch", to=kid, steward_seat=None)["status"], "granted")
+            self.assertEqual(real._store().get(real.duty_id("claude", "s1"))["state"], "pending")
+            self.assertEqual(screen(), (["kid"], True))
+
     def test_steward_check_command_delegates_to_the_schedule_module(self):
         with self.identity("s1"):
             self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="check")), 0)

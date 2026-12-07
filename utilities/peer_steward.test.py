@@ -2915,6 +2915,53 @@ class UnwatchRewatchTest(_WatchMixin, unittest.TestCase):
         self._release()
         self._wait_for_receipt(again["watch_id"])
 
+    def _watch_racing_a_release(self, point):
+        """`watch <target>` in this process; the steward's `unwatch` of the same target lands
+        once, right before the claim lock (`claim`) or right before the marker grant (`mark`)."""
+        open_lock, mark, landed = peer_steward._open_lock, peer_steward._mark_observed, []
+
+        def release(here):
+            if here == point and not landed:
+                landed.append(peer_steward.release_steward_target("claude", "steward-1", "claude", "sid-peer"))
+
+        def claim(path):
+            if str(path).endswith(".arm"):
+                release("claim")
+            return open_lock(path)
+
+        def grant(*args, **kwargs):
+            release("mark")
+            return mark(*args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self._env("held"), clear=True), \
+                mock.patch.object(peer_steward, "_open_lock", claim), \
+                mock.patch.object(peer_steward, "_mark_observed", grant), contextlib.redirect_stdout(out):
+            rc = peer_steward.cmd_watch(peer_steward.build_parser().parse_args(["watch", self.target]))
+        self.assertEqual((rc, [r["status"] for r in landed]), (0, ["released"]))
+        return self._fields(out.getvalue())
+
+    def _marked(self):
+        path = peer_steward.peer_message.steward_marker_path("claude", "steward-1")
+        return "sid-peer" in ((json.loads(path.read_text()) if path.exists() else {}).get("targets") or {})
+
+    def test_release_after_the_reuse_check_arms_a_fresh_watch_with_its_entry(self):
+        first = self._fields(self._run("watch", self.target, env=self._env("held")).stdout)
+        self._wait_for_lock(first["watch_id"])
+        again = self._watch_racing_a_release("claim")  # past the reuse check, before the lock
+        self.assertEqual(again["state"], "armed")
+        self.assertNotEqual(again["watch_id"], first["watch_id"])
+        self.assertEqual(self._wait_for_receipt(first["watch_id"])["state"], "released")
+        self.assertTrue(self._marked())
+        self.assertFalse((self.watch_root / f"{again['watch_id']}.receipt.json").exists())
+        self._release()
+        self._wait_for_receipt(again["watch_id"])
+
+    def test_release_between_arming_and_the_grant_leaves_no_entry(self):
+        armed = self._watch_racing_a_release("mark")
+        self.assertEqual(self._wait_for_receipt(armed["watch_id"])["state"], "released")
+        self.assertFalse(self._marked())
+
 
 class WorkerStartedRunnerWatchTest(_WatchMixin, unittest.TestCase):
     """The shared runner is one service of this user. A registered Claude worker's hook may

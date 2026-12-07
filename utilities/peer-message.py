@@ -5766,6 +5766,23 @@ def _steward_check(name, *args, **kwargs):
         return None
 
 
+def _check_on(harness, session_id):
+    """Put this holder's steward check on (``steward_check.register``) before its marker is
+    written; False only when that registration failed. Without the schedule module or a
+    completion carrier for the harness there is no check, and a grant proceeds as before."""
+    try:
+        import steward_check
+    except ImportError:
+        return True
+    try:
+        if steward_check.register(harness, session_id, ensure_runner=False) is not None:
+            return True
+        from harness_capabilities import parent_completion
+        return not parent_completion(harness).get("carrier")
+    except Exception:  # noqa: BLE001 - an unknown outcome writes no marker
+        return False
+
+
 def _has_explicit_self_entry(marker):
     try:
         return any(t.get("source") == "explicit" and t.get("kind") == "explicit"
@@ -5832,6 +5849,10 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     path = steward_marker_path(harness, session_id)
 
     def write_locked(repository=None):
+        # The check goes on first, so a marker never shows a steward without one.
+        if not _check_on(harness, session_id):
+            result.update(status="unavailable", reason="check-registration-failed")
+            return False
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with open(path, encoding="utf-8") as fh:
@@ -5984,7 +6005,6 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         return result
     if result["status"] in ("granted", "extended") and result["written"]:
         observe_steward_resume(harness, session_id)
-        _steward_check("register", harness, session_id, ensure_runner=False)
     return result
 
 
