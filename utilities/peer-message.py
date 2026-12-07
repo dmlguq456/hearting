@@ -6321,12 +6321,13 @@ def open_roles_of(harness, session_id):
 
 
 def steward_successor(harness, session_id):
-    """``harness:sid`` of the session now holding a role this one handed over, else ``None``."""
-    for row in open_roles_of(harness, session_id):
-        holder = row.get("holder") or {}
-        if holder != {"harness": harness, "sid": session_id}:
-            return f"{holder.get('harness')}:{holder.get('sid')}"
-    return None
+    """``harness:sid`` holding a role this session handed over, while it holds no open role itself.
+
+    An old ID resumed with a role of its own again is a holder, not a predecessor."""
+    holders = [row.get("holder") or {} for row in open_roles_of(harness, session_id)]
+    if not holders or {"harness": harness, "sid": session_id} in holders:
+        return None
+    return f"{holders[0].get('harness')}:{holders[0].get('sid')}"
 
 
 def cmd_release(args):
@@ -6338,7 +6339,8 @@ def cmd_release(args):
         seat = handover.pane_seat(os.environ, args.harness, args.session_id)
         # Chosen again under each seat lock: a role a /clear moved first is left to its holder.
         selected, _fresh = _release_role_relations(args.harness, args.session_id, seat=seat)
-        holder = steward_successor(args.harness, args.session_id)
+        # Handed over only when it let nothing of its own go: a released marker never stays.
+        holder = None if selected else steward_successor(args.harness, args.session_id)
         if holder:
             args.holder = holder
             print(f"handed-over holder={holder}")
@@ -6561,11 +6563,14 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
     """Settle a closed holder; natural exit retains resumable role history.
 
     Explicit retire/clear let go of the roles it is the holder of,
-    its marker when no role of it remains, its steward-check duty, and the watches it
-    supervised. One routine for retire, a confirmed ``/clear`` and a confirmed lost window.
+    its marker when no role of it remains, the steward-check duty of a role it released,
+    and the watches it supervised. One routine for retire, a confirmed ``/clear`` and a
+    confirmed lost window.
 
     Only relations this session *holds* are revoked; a role already handed to a
-    confirmed successor stays with that successor. A relation failure is reported as
+    confirmed successor stays with that successor, and this session's check duty is then
+    retired by the steward-check runner (`_role_held` reads ``holder-changed``) and
+    registered for the successor. A relation failure is reported as
     ``roles="unresolved"`` and the rest still runs. ``OSError`` propagates so the
     caller can retry the whole (idempotent) routine."""
     import dispatch_seat_handover as handover

@@ -9647,7 +9647,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     Returns ``{"status": released|none|failed, "watches", "marker", "reason"}``."""
     result = {"status": "none", "watches": 0, "marker": "absent", "reason": None}
     holder = peer_message.steward_successor(steward_harness, steward_sid)
-    if holder:  # an old ID after /clear: its targets went with the role to that holder
+    if holder:  # an old ID holding nothing after /clear: its targets went to that holder
         result.update(marker="kept", reason=f"handed-over holder={holder}")
         return result
     root = _watch_root()
