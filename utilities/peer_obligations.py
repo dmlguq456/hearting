@@ -4244,6 +4244,7 @@ def _retire_deliveries(jobs, rows):
 
 def _retire_bound_work(jobs, view, rows):
     """Check only live processes, open routes and current unread results."""
+    from capacity_auto_resume import pending_capacity_resume
     from dispatch_attempt_policy import TERMINAL_STATES
     from dispatch_contract import observed_attempt_liveness
     from dispatch_completion_join import route_free_delivery
@@ -4269,7 +4270,10 @@ def _retire_bound_work(jobs, view, rows):
         route_path, definition = bound_route(
             {"route_file": path, "route_id": route, "route_hash": digest}, jobs)
         outcome = closed_outcome(route_path, definition)
-        return None if outcome and not outcome.get("finish_pending") else definition
+        if (not outcome or outcome.get("finish_pending")
+                or pending_capacity_resume(jobs, route_path, definition, outcome)):
+            return definition
+        return None
 
     @cache
     def latest_attempt(path, route, digest, owner_attempt):
