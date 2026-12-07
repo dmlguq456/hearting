@@ -943,15 +943,11 @@ def start_verified(registry, args, route, route_file, placeholder, *,
         # The native sandbox can rewrite PATH after the controller's check.
         payload_environ, payload_prefix = RESOURCE_ENV.smoke_payload_environment(
             command, attestation, os.environ, pin_inherited=controller is not None)
-        from verification_runtime import host_check_kind, host_check_payload
-        read_only_host_check = bool(args.node in host_payload_nodes(route) and host_check_kind(command))
         launch_command = controller.command if controller else command
         if payload_prefix:
             if launch_command[-len(command):] != command:
                 raise ValueError("resource-controller-command-mismatch")
             launch_command = [*launch_command[:-len(command)], *payload_prefix, *command]
-        if read_only_host_check and controller is None:
-            launch_command = host_check_payload(command)
         operation = placeholder.get("resource_operation")
         if operation is not None and resource_operation_for_launch(
                 operation, route, route_file, args.node, args.run_id, command, cwd,
@@ -997,7 +993,7 @@ def start_verified(registry, args, route, route_file, placeholder, *,
     watch = None
     queued = None
     payload_released = False
-    lease_path, gpu_lease, gpu_env = None, None, {}
+    lease_path, gpu_lease = None, None
     try:
         register_registry(registry)
         artifacts = prepare_route_artifact_env(route_file, start=True, jobs=jobs)
@@ -1005,7 +1001,7 @@ def start_verified(registry, args, route, route_file, placeholder, *,
         # Native Codex tools record intent; their outer controller admits the
         # devices before arming/releasing the actual execution.
         queued_intent = intent_only
-        if not queued_intent and not read_only_host_check:
+        if not queued_intent:
             lease_path, gpu_lease, gpu_env = gpu_leases.resource_admission(
                 node, placeholder["command"], gpu_scoped=args.node in gpu_resource_nodes(route),
                 share=getattr(args, "share", False), jobs=jobs, run_id=args.run_id)
@@ -2505,29 +2501,16 @@ def _main(argv=None, *, controller=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] in {"start", "observe"}:
         import artifact_context
-        divider = raw_argv.index("--") if "--" in raw_argv else len(raw_argv)
-        options = raw_argv[:divider]
-
-        def option_value(name):
-            try:
-                return options[options.index(name) + 1]
-            except (ValueError, IndexError):
-                return next((part[len(name) + 1:] for part in options if part.startswith(name + "=")), None)
-
         context = artifact_context.resolve_context(environ=os.environ)
-        if raw_argv[0] == "start" and context.route and context.node is None:
-            from verification_runtime import host_check_kind
-            if host_check_kind(raw_argv[divider + 1:]):
-                # A registered owner binds the route, without a stage node.
-                # Reuse its sole approved host node for this read-only query.
-                host_nodes = host_payload_nodes(context.route)
-                requested = option_value("--node")
-                selected = requested if requested in host_nodes else None
-                if not requested and len(host_nodes) == 1:
-                    selected = host_nodes[0]
-                if selected:
-                    context = artifact_context.resolve_context(environ=os.environ, node_id=selected)
         if context.route and context.node:
+            def option_value(name):
+                try:
+                    return raw_argv[raw_argv.index(name) + 1]
+                except (ValueError, IndexError):
+                    return next((part[len(name) + 1:] for part in raw_argv
+                                 if part.startswith(name + "=")), None)
+
+            divider = raw_argv.index("--") if "--" in raw_argv else len(raw_argv)
             if option_value("--registry") is None:
                 if not context.output_dir:
                     fail("artifact-cycle-unbound")
@@ -2554,7 +2537,7 @@ def _main(argv=None, *, controller=None):
                 fail("route-node-mismatch")
             run_id = option_value("--run-id")
             if run_id and option_value("--log") is None:
-                binding = context.resolve_output("resource-log", leaf=f"{run_id}.log")
+                binding = context.resolve_output("resource-log", leaf=f"logs/{run_id}.log")
                 defaults["--log"] = str(binding.path)
             elif option_value("--log") is not None:
                 context.resolve_output("resource-log", explicit=option_value("--log"))
@@ -2757,20 +2740,16 @@ def _main(argv=None, *, controller=None):
         with contextlib.suppress(OSError):
             Path(str(sentinel)+".partial").unlink()
         lease_path, gpu_lease, gpu_env = None, None, {}
-        from verification_runtime import host_check_kind, host_check_payload
-        read_only_host_check = bool(host_payload and host_check_kind(command))
         try:
-            if not read_only_host_check:
-                lease_path, gpu_lease, gpu_env = gpu_leases.resource_admission(
-                    node, command, gpu_scoped=args.node in gpu_resource_nodes(route),
-                    share=args.share, jobs=args.jobs, run_id=args.run_id)
+            lease_path, gpu_lease, gpu_env = gpu_leases.resource_admission(
+                node, command, gpu_scoped=args.node in gpu_resource_nodes(route),
+                share=args.share, jobs=args.jobs, run_id=args.run_id)
         except Exception:
             locked_update(registry,lambda data:data["runs"].pop(args.run_id,None))
             raise
         wait_read, release = os.pipe()
-        payload = host_check_payload(command) if read_only_host_check else command
         launch_argv=["/bin/bash","-p","-c",'IFS= read -r launch <&"$AGENT_RESOURCE_LAUNCH_FD" || exit 125; '
-                     + SENTINEL_SCRIPT,"resource-runner",*payload_prefix,*payload]
+                     + SENTINEL_SCRIPT,"resource-runner",*payload_prefix,*command]
         environment={**os.environ,**progress_environment(placeholder),"AGENT_RESOURCE_SENTINEL":str(sentinel),
                      "HEARTING_RESOURCE_RUN_ID": args.run_id, "HEARTING_RESOURCE_REGISTRY": str(registry.resolve()),
                      "HEARTING_GPU_LEASE_RELEASE": "", **gpu_env, "AGENT_RESOURCE_LAUNCH_FD": str(wait_read)}

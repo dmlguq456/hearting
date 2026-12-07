@@ -149,12 +149,11 @@ ended in a bwrap panic. In full access on the same installation, the
 `nvidia-smi -L` query succeeded. This does not guarantee that training works or
 that any other external sandbox supports the devices.
 
-For an exact `nvidia-smi -i <index>` through the verification runner, exit 9
-with the control device absent adds `verification_reason=gpu-device-not-visible`
-and a `parent_host_start` command naming the same index. The requesting
-session can use that command in its already approved `host-run` node on the
-same host. The resource receipt identifies the input to pass to
-[the unit](../capabilities/unit.md#local-and-host-verification).
+If `nvidia-smi` exits with code 9 through the verification runner and the
+Linux control device is absent, the receipt shows
+`verification_reason=gpu-device-not-visible` and preserves the exit code.
+Run the approved host check in the session that launched the unit and include
+the output in its brief.
 
 This selection has **no** filesystem or network OS enforcement. In this scope,
 only requests with `enforcement_required=any` are accepted, as a logical

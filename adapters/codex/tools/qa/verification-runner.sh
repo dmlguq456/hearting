@@ -9,9 +9,6 @@ usage: verification-runner.sh [--check] [--timeout seconds] -- <command> [args..
 Runs an explicit read-only verification command through a Codex-owned
 tool-contract surface. Use --check to verify the command is available without
 running it.
-
-A single nvidia-smi -i <index> query reports host_handoff when the NVIDIA
-control device is hidden. Give that receipt to the requesting session.
 EOF
 }
 

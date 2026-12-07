@@ -943,7 +943,7 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         command += ["--model-context-window", args.resolved_model_settings["context_window"]]
         return _writer_shell_command(command, getattr(args, "command_attempt_id", ""),
                                      prompt_path, log_path)
-    from verification_runtime import bound_lab_context, bound_route_node
+    from verification_runtime import bound_lab_context, bound_verification_unit
     if bound_lab_context(args) is not None:
         # A legacy exec config can override a named profile with sandbox_mode.
         # This requirement uses the negotiated App Server profile selector.
@@ -1003,9 +1003,6 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         for writable_dir in args.execution_access_grant.additional_writable_roots:
             cmd += ["--add-dir", frame_repository.native_path(writable_dir)]
     write_roots = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--add-dir"]
-    bound = bound_route_node(args)
-    stage_route = bound["route"] if bound else None
-    stage_node = bound["node_id"] if bound else None
     if getattr(args, "repository_kind", "git") == "non-git":
         if uses_enclosing_codex_sandbox(args):
             # The non-git parent already runs inside its checked recordish OS sandbox.
@@ -1020,11 +1017,19 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
             )
             if profile is None:
                 raise RuntimeError("codex-non-git-recordish-profile-unsupported")
-            profile, args.local_network = code_stage_profile_config(
-                args.worktree, write_roots, effective_runtime_sandbox(args),
-                args.nested_headless_network, route=stage_route, node_id=stage_node, base_profile=profile)
+            if unit := bound_verification_unit(args):
+                profile, args.local_network = code_stage_profile_config(
+                    args.worktree, write_roots, effective_runtime_sandbox(args),
+                    args.nested_headless_network, route=unit["route"], node_id=unit["node_id"], base_profile=profile)
             cmd += ["--skip-git-repo-check", *config_arguments(frame_repository.runtime_paths(profile))]
     else:
+        stage_route = None
+        stage_node = getattr(args, "route_node", None)
+        if getattr(args, "route_file", None) and stage_node:
+            try:
+                stage_route = json.loads(Path(args.route_file).read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                stage_route = None
         profile, args.local_network = code_stage_profile_config(
             args.worktree, write_roots,
             effective_runtime_sandbox(args), args.nested_headless_network,

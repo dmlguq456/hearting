@@ -298,15 +298,6 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
     unit_text = "\n\n".join(part for part in (stance if stance and stance not in persona else "", persona) if part)
     # A support leg (a lookup) starts no other worker, as `roles/worker-types/support.md` says: it is not told how.
     call = "" if args.worker_type == "support" else f"{wb.unit_call_prompt(h.ROOT)}\n"
-    verification = ""
-    from verification_runtime import parent_host_check_input, verification_unit_node
-    if verification_unit_node(route, args.route_node) is not None:
-        observation = parent_host_check_input(route, getattr(args, "jobs_path", None))
-        if observation is not None:
-            verification = ("Parent host check input (execution evidence): "
-                            + json.dumps(observation, ensure_ascii=False) + "\n")
-        else:
-            verification = "Use the caller's `approved_host_check` receipt for host evidence.\n"
     return (f"{unit_text}\n\n"
             f"{dispatch_metadata_prompt(h, args)}\n"
             f"{commit_clause}"
@@ -314,7 +305,6 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
             f"{call}"
             f"{wb.unit_bootstrap_prompt(args, task, os.environ)}"
             f"Assignment:\n{task.rstrip()}\n\n"
-            f"{verification}"
             f"{wb.node_scope_prompt(scope)}\n"
             f"{wb.unit_output_folder_prompt(h.ROOT, args.unit, scope)}"
             f"{unit_leg_ending(h, args.worker_type)}")
