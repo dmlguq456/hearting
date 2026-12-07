@@ -276,8 +276,12 @@ def validate_route_mode_axes(args: Any, route: Mapping[str, Any]) -> None:
         return  # worker-route-guard owns the unknown-node failure.
     route_unit = node.get("unit") or ""
     if route_unit != (args.unit or ""):
+        # A unit among the node's choices runs in a new route; the line is filled from `--unit`.
+        from parent_next_directive import new_role_route
+        line = new_role_route(route, args.route_node, args.unit, agent_home=Path(__file__).resolve().parents[1])
         raise _error(
             "route-worker-unit-mismatch",
             unit=args.unit or "-",
             route_unit=route_unit or "-",
+            **({"new_role_route": line} if line else {}),
         )

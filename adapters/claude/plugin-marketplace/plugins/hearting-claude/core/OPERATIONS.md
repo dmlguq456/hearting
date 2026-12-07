@@ -1629,6 +1629,7 @@ Subsequent stages and called units receive the effective parent's delivered
 answers or follow-up request it received. Child prompts keep the newest text
 within their byte budget and point to the existing receipts for older text.
 Unreadable correction records are listed by path.
+A correction adds no role to an open route: for a team route with a `unit_choices` node, the `correct` receipt's `new_role_route` (and a `route-worker-unit-mismatch` refusal for a unit among those choices, filled with it) prints the `compose --start --shape team --graph <node>:<unit>,… --parent-cycle <this route's cycle> --cwd <its worktree>` command that the parent session runs after this route ends, once it has confirmed the user's approval; nothing runs it for them.
 
 Newly compiled owner continuation budgets use one finite workload formula that
 accounts for declared nodes, unique retry boundaries, the review-round cap and

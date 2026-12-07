@@ -179,6 +179,40 @@ def correction_command(attempt_id, jobs=None, *, agent_home) -> str:
                        "correct", *registry_args(jobs), "--attempt-id", str(attempt_id)])
 
 
+def new_role_route(route, node_id=None, unit=None, *, agent_home) -> str:
+    """The line that says how another role continues a sealed team route (OPERATIONS §5.10 corrections).
+
+    An open route keeps its sealed roles, so another unit for its role node (`node_id`, else the first
+    node declaring `unit_choices`) runs in a new route from that node on, its inputs found in this
+    route's cycle. Shown only: the parent session runs it after confirming the user's approval. `unit`
+    comes from a command argument, never from text; without it the slot lists the other choices. ""
+    for a solo or unit route, a route without such a node, or a `unit` outside its choices."""
+    from route_form import one_shot_owner
+    nodes = [] if one_shot_owner(route) else route.get("nodes") or []
+    at = next((i for i, n in enumerate(nodes) if (n.get("id") == node_id if node_id else n.get("unit_choices"))), None)
+    choices = (nodes[at].get("unit_choices") or []) if at is not None else []
+    others = [choice for choice in choices if choice != nodes[at].get("unit")]
+    if not others or (unit and unit not in choices) or not all(route.get(k) for k in ("capability", "capability_mode", "cwd")):
+        return ""
+    slot = unit or "<" + "|".join(others) + ">"
+    compose = (route.get("composed_recipe") or {}).get("compose") or {}
+    alias = {key.replace(":", "-"): key for key in compose.get("graph") or () if ":" in key}
+    graph = [f"{alias.get(nodes[at]['id'], nodes[at]['id'])}:{slot}"] + [
+        alias.get(n["id"], n["id"]) for n in nodes[at + 1:] if n.get("parallel_group") in (None, n["id"])]
+    try:
+        import artifact_producer
+        cycle = artifact_producer.route_cycle_for(Path(route["artifact_root"]), route)["cycle_id"]
+    except Exception:  # no cycle found yet: the parent names it
+        cycle = "<cycle>"
+    command = shlex.join([sys.executable, entrypoint(agent_home, "utilities/capability-route.py"), "compose",
+                          "--start", "--shape", "team", "--capability", route["capability"],
+                          "--capability-mode", route["capability_mode"], "--graph", ",".join(graph),
+                          "--parent-cycle", cycle, "--cwd", str(route["cwd"]), "--prompt-file", "<brief>"])
+    return (f"{nodes[at]['id']}={nodes[at].get('unit')} is sealed and this route has no slot for another role; "
+            "after this route ends, the parent session runs this once it has confirmed the user's approval "
+            f"(an owner hands it up as BLOCKED; the brief quotes the approval): {command}")
+
+
 def wait_command(attempt_id: str, *, agent_home=None) -> str:
     """The exact bounded wait a `bounded-wait` receipt authorizes."""
     entry = entrypoint(agent_home, "utilities/dispatch-wait.sh")

@@ -423,6 +423,7 @@ When more than one reading is plausible, omit the shape and let a frame settle
 it. The main session also judges whether follow-up stays within an approved
 scope. Use the decided shape explicitly; a person-named
 stage list uses `--shape team --capability <kind> --graph <stage,…>`.
+An approved role a sealed team route has no slot for (another `unit_choices` unit) opens this way from that node on with `--parent-cycle`; the `correct` receipt prints the filled command as `new_role_route` (OPERATIONS §5.10a).
 
 **Direction advice.** Where the request shows a sign that settling the direction
 first is worth it — a protected path (`core/`, `capabilities/`, `roles/`,
