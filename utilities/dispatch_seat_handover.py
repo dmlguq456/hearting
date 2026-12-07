@@ -1602,8 +1602,10 @@ def watch_acknowledgements_valid(binding: dict) -> bool:
     return True
 
 
-def acknowledge_watch(watch_id: str, harness: str, sid: str, carrier: str) -> str:
-    """Create the original watch ACK only for its revalidated current recipient."""
+def acknowledge_watch(watch_id: str, harness: str, sid: str, carrier: str, *,
+                      wait: Optional[float] = None) -> str:
+    """Create the original watch ACK only for its revalidated current recipient
+    (``wait``: bound on the seat lock; still held after it reads as ``unknown``)."""
     try:
         row = resolve_watch(watch_id, include_acked=True)
         if row is None:
@@ -1616,7 +1618,7 @@ def acknowledge_watch(watch_id: str, harness: str, sid: str, carrier: str) -> st
             return "unknown"
         path = root / "peer-watches" / f"{watch_id}.ack.json"
         seat_key = row.get("seat_key")
-        lock = _st().seat_lock(str(seat_key)) if seat_key else contextlib.nullcontext()
+        lock = _st().seat_lock(str(seat_key), wait=wait) if seat_key else contextlib.nullcontext()
         with lock:
             if root.is_symlink() or path.parent.is_symlink():
                 return "unknown"
@@ -1813,12 +1815,12 @@ def _seat_of(key: str, snapshot: Optional[dict] = None):
     return st.Seat("pane", key)
 
 
-def pane_seat(env=None, harness: Optional[str] = None, sid: Optional[str] = None):
+def pane_seat(env=None, harness: Optional[str] = None, sid: Optional[str] = None, pid: Optional[int] = None):
     """The proven pane or exact native seat; project seats never hand over."""
     st = _st()
     env = os.environ if env is None else env
     detected, own_sid = st.session_from_env(harness, env)
-    seat = st.resolve_seat(harness or detected, env=env, sid=sid or own_sid, project=False)
+    seat = st.resolve_seat(harness or detected, env=env, sid=sid or own_sid, project=False, pid=pid)
     return seat if seat.kind in ("pane", "native") else None
 
 

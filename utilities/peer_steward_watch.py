@@ -173,7 +173,10 @@ def _prepare_watch_notice(watch_id, arm, receipt):
         if current.get("notice_transfer_ref") != transfer_ref:
             _write_json_atomic(_watch_paths(watch_id).arm,
                                {**current, "notice_transfer_ref": transfer_ref})
-        if (arm or {}).get("wake") == "queue":
+        # `none` that `auto` chose (no carrier where the watch was armed, a panel save) rides the
+        # same courier as `queue`; a watch armed with `--wake none` itself stays quiet.
+        wake = (arm or {}).get("wake")
+        if wake == "queue" or (wake == "none" and (arm or {}).get("wake_requested") == "auto"):
             _queue_watch_notice(transfer_ref, arm)
         return transfer_ref
     except Exception:  # noqa: BLE001 - status/reconnect remains the ordinary fallback
@@ -436,8 +439,10 @@ def _watch_monotonic_deadline(arm, *, wall=None, monotonic=None, boot_id=None):
         return None
 
 
-def _steward_seat(harness, sid):
+def _steward_seat(harness, sid, caller=None):
     """The caller's own pane/native seat, proved without asking Herdr about other panes.
+    ``caller``: the native TUI of a session-shell attachment already confirmed for ``sid`` (the
+    panel backend, no descendant of it, saves for its window); the pane proof runs as that TUI.
 
     Herdr is asked about one pane only: the caller's own, when the caller runs in a
     Herdr window (`HERDR_PANE_ID`). A tmux pane (`TMUX_PANE`) is read through tmux, and a
@@ -469,7 +474,7 @@ def _steward_seat(harness, sid):
             if not window:
                 return None
         import dispatch_seat_handover
-        seat = dispatch_seat_handover.pane_seat(harness=harness, sid=sid)
+        seat = dispatch_seat_handover.pane_seat(harness=harness, sid=sid, pid=caller)
         return seat.as_dict() if seat is not None and seat.kind in {"pane", "native"} else None
     except Exception:
         return None
