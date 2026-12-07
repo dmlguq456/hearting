@@ -2317,12 +2317,14 @@ class TestRunner(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "resource-launch-request-changed"):
             R.read_smoke_attestation(request)
 
-    def _host_route(self):
+    def _host_route(self, *, borrowed=False):
         """A real lab eval route that borrowed the GPU-free host part (the catalog is the only source)."""
         prompt = self.base / "host-request.txt"
         prompt.write_text("Run the registered GPU-free measurement and check its result.\n")
-        result = subprocess.run([sys.executable, str(ROUTER), "compose", "--capability", "autopilot-lab",
-            "--capability-mode", "eval", "--shape", "staged", "--graph", "host-run,metrics",
+        capability, mode, graph = (("autopilot-code", "dev", "autopilot-lab:host-run,test,report") if borrowed
+                                   else ("autopilot-lab", "eval", "host-run,metrics"))
+        result = subprocess.run([sys.executable, str(ROUTER), "compose", "--capability", capability,
+            "--capability-mode", mode, "--shape", "staged", "--graph", graph,
             "--slug", "host-fixture", "--cwd", str(self.repo), "--artifact-root", str(self.artifacts),
             "--dispatch-evidence", str(self.base / "dispatch-evidence.json"), "--parent-harness", "codex",
             "--spec-read", "not-applicable", "--unassigned", "--prompt-file", str(prompt)],
@@ -2443,10 +2445,12 @@ class TestRunner(unittest.TestCase):
 
     def test_approved_host_queries_supply_one_result_to_the_unit(self):
         import artifact_producer
+        import dispatch_resource_wait
         import verification_runtime as V
         from resource_run_registry import route_registry_path
 
-        route = self._host_route()
+        route = self._host_route(borrowed=True)
+        node = next(n for n in route["nodes"] if n.get("part") == "autopilot-lab:host-run")
         jobs = self.host_jobs
         cycle = artifact_producer.prepare_route_artifact_env(self.host_path, start=True, jobs=jobs)
         output = Path(cycle["AGENT_ARTIFACT_OUTPUT_DIR"])
@@ -2491,30 +2495,26 @@ class TestRunner(unittest.TestCase):
             ]
             for run_id, argv, observed in queries:
                 with self.subTest(run_id=run_id):
-                    log = output / "logs" / (run_id + ".log")
-                    args = SimpleNamespace(jobs=str(jobs), run_id=run_id, node="host-run")
+                    log = output / node["part_io"]["logs/**"].removesuffix("/**") / (run_id + ".log")
                     owner_wait = {key: route[key] for key in ("route_id", "route_hash")}
                     owner_wait.update(session_id="fixture-owner", launch_scope="codex-owner-controller")
-                    body = {"run_id": run_id, "cwd": str(self.repo), "log": str(log), "command": argv,
-                            "route": str(self.host_path), "node": "host-run", "status": "launching",
-                            "cycle_id": cycle_id, "route_id": route["route_id"], "artifact_root": str(self.artifacts),
-                            "sentinel": str(log) + ".exit", "parent_attempt_id": "att-parent", "owner_wait": owner_wait,
-                            "launch_request": {"smoke_attestation": None, "smoke_attestation_sha256": None,
-                                               "config_manifest": None, "config_manifest_sha256": None}}
-                    environment = {**cycle, "AGENT_DISPATCH_JOBS": str(jobs),
+                    environment = {**cycle, "AGENT_ROUTE_FILE": str(self.host_path), "AGENT_DISPATCH_JOBS": str(jobs),
                                    "PATH": f"{self.base}:{os.environ['PATH']}", "CUDA_VISIBLE_DEVICES": "3"}
                     with mock.patch.dict(os.environ, environment), \
+                         mock.patch.object(dispatch_resource_wait, "start_binding", return_value=owner_wait), \
                          mock.patch.object(artifact_producer, "prepare_route_artifact_env", return_value=cycle), \
                          mock.patch.object(R, "register_registry"), \
                          mock.patch.object(R.subprocess, "Popen", side_effect=launch), mock.patch("sys.stdout"), \
                          mock.patch.object(R.gpu_leases, "resource_admission",
                                            side_effect=AssertionError("read-only check acquired a GPU lease")):
-                        R.start_verified(registry, args, route, self.host_path, dict(body))
+                        R.main(["start", "--run-id", run_id, "--", *argv])
                         queued = json.loads(registry.read_text())["runs"][run_id]
+                        self.assertEqual((queued["node"], queued["launch_state"]), (node["id"], "queued"))
                         identity = {**R.proc_identity(os.getpid()), "pid_namespace": os.readlink("/proc/self/ns/pid")}
                         controller = SimpleNamespace(expected=queued, identity=identity, command=V.host_check_payload(argv),
-                            sandbox={"mode": "danger-full-access", "enforcement": "none"}, guard=contextlib.nullcontext)
-                        R.start_verified(registry, args, route, self.host_path, dict(queued), controller=controller)
+                            sandbox={"mode": "danger-full-access", "enforcement": "none"}, guard=contextlib.nullcontext,
+                            registry=str(registry))
+                        R.main(R.controller_argv(registry, queued), controller=controller)
                     started = json.loads(registry.read_text())["runs"][run_id]
                     self.assertEqual(started["launch_state"], "started", started.get("launch_error"))
                     self.assertEqual(payloads[-1].wait(timeout=8), 0)

@@ -137,6 +137,11 @@ class ArtifactContext:
             if borrowed_part_prefix is None:
                 raise ArtifactContextError("artifact-output-role-missing", f"{role}: {list(options)}")
             options = tuple(f"{borrowed_part_prefix}/{expected}" for expected in options)
+        if role == "resource-log":
+            part_io = (self.node or {}).get("part_io") or {}
+            mapped = part_io.get("logs/**") if isinstance(part_io, Mapping) else None
+            if isinstance(mapped, str):
+                options = (mapped,)
         if role == "run-record":
             part_io = (self.node or {}).get("part_io") or {}
             mapped = part_io.get("run.json") if isinstance(part_io, Mapping) else None

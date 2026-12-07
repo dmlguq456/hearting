@@ -920,7 +920,7 @@ def observe_once(args, path, control, delivered, resource, *, sleep=time.sleep):
             commands = host_check_commands(Path(__file__).resolve().parent.parent, "qa/test")
             compose = commands["unit_compose"].replace("<host-cycle-id>", row["cycle_id"])
             receipt["experiment_result"] += (
-                f"\nFor a verification unit, include `Host check: {row['run_id']}` in its brief and run `{compose}`.")
+                f"\nGive the requesting session `Host check: {row['run_id']}` for its unit brief and `{compose}` to start it.")
         ready.append((str(armed.get("node")), str(row.get("run_id")), key, receipt))
     if not ready:
         # An observer ends the owner's wait for no one, so it is looked at only after

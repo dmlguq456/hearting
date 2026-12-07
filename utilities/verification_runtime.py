@@ -156,6 +156,7 @@ def parent_host_check_input(route: dict, jobs) -> dict | None:
         return None
 
     from artifact_producer import _cycle_artifacts_dir, read_cycle_record
+    from artifact_context import resolve_context
     from dispatch_resource_wait import resource_binding_matches, supervisor
     from execution_access import _read_bounded_regular_file
     from gpu_execution_sandbox import host_payload_nodes
@@ -179,8 +180,6 @@ def parent_host_check_input(route: dict, jobs) -> dict | None:
             return None
         registry = route_registry_path(output)
         row = strict_json_loads(_read_bounded_regular_file(registry, 4 * 1024 * 1024))["runs"][run_id]
-        log = output / "logs" / f"{run_id}.log"
-        sentinel = Path(str(log) + ".exit")
         local = boot_identity()
         code = row.get("exit_code")
         owner = row.get("owner_wait") or {}
@@ -196,8 +195,14 @@ def parent_host_check_input(route: dict, jobs) -> dict | None:
                 or row.get("status") not in {"succeeded", "failed"}
                 or row.get("observer_of")
                 or row.get("cancel_requested") or row.get("parent_close_requested")
-                or type(code) is not int or (code == 0) != (row["status"] == "succeeded")
-                or row.get("log") != str(log) or row.get("sentinel") != str(sentinel)
+                or type(code) is not int or (code == 0) != (row["status"] == "succeeded")):
+            return None
+        source_context = resolve_context(environ={}, route=parent, route_file=source, node_id=row["node"])
+        if source_context.output_dir != output:
+            return None
+        log = source_context.resolve_output("resource-log", leaf=f"{run_id}.log").path
+        sentinel = Path(str(log) + ".exit")
+        if (row.get("log") != str(log) or row.get("sentinel") != str(sentinel)
                 or log.resolve(strict=True) != log or sentinel.resolve(strict=True) != sentinel
                 or not log.is_file() or int(_read_bounded_regular_file(sentinel, 16)) != code):
             return None

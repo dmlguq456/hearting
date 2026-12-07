@@ -2505,16 +2505,29 @@ def _main(argv=None, *, controller=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] in {"start", "observe"}:
         import artifact_context
-        context = artifact_context.resolve_context(environ=os.environ)
-        if context.route and context.node:
-            def option_value(name):
-                try:
-                    return raw_argv[raw_argv.index(name) + 1]
-                except (ValueError, IndexError):
-                    return next((part[len(name) + 1:] for part in raw_argv
-                                 if part.startswith(name + "=")), None)
+        divider = raw_argv.index("--") if "--" in raw_argv else len(raw_argv)
+        options = raw_argv[:divider]
 
-            divider = raw_argv.index("--") if "--" in raw_argv else len(raw_argv)
+        def option_value(name):
+            try:
+                return options[options.index(name) + 1]
+            except (ValueError, IndexError):
+                return next((part[len(name) + 1:] for part in options if part.startswith(name + "=")), None)
+
+        context = artifact_context.resolve_context(environ=os.environ)
+        if raw_argv[0] == "start" and context.route and context.node is None:
+            from verification_runtime import host_check_kind
+            if host_check_kind(raw_argv[divider + 1:]):
+                # A registered owner binds the route, without a stage node.
+                # Reuse its sole approved host node for this read-only query.
+                host_nodes = host_payload_nodes(context.route)
+                requested = option_value("--node")
+                selected = requested if requested in host_nodes else None
+                if not requested and len(host_nodes) == 1:
+                    selected = host_nodes[0]
+                if selected:
+                    context = artifact_context.resolve_context(environ=os.environ, node_id=selected)
+        if context.route and context.node:
             if option_value("--registry") is None:
                 if not context.output_dir:
                     fail("artifact-cycle-unbound")
@@ -2541,7 +2554,7 @@ def _main(argv=None, *, controller=None):
                 fail("route-node-mismatch")
             run_id = option_value("--run-id")
             if run_id and option_value("--log") is None:
-                binding = context.resolve_output("resource-log", leaf=f"logs/{run_id}.log")
+                binding = context.resolve_output("resource-log", leaf=f"{run_id}.log")
                 defaults["--log"] = str(binding.path)
             elif option_value("--log") is not None:
                 context.resolve_output("resource-log", explicit=option_value("--log"))
