@@ -39,6 +39,29 @@ The route records a field like every route. It is the unit head's `field:` (`fie
 
 The node writes only under the cycle's `units/unit/**`: its report and, for a `writes: output` unit, the files it makes (its first instruction names that folder as the unit text's `{output_dir}`, `{out_dir}` or assigned artifact path). No unit route creates a new worktree or commits: the leg reads the caller's. What a leg made is material, not a checked result; bringing it into the source is the caller's.
 
+### Local and host verification
+
+Registered Codex `qa/test` and `qa/code-review` use the existing local
+verification profile for listeners they create in their command namespace.
+The host-side proxy denies all destinations for these units. On Linux, the
+native profile permits Unix socket pairs and blocks standalone Unix listeners
+and host Unix sockets.
+
+An already approved single host check runs in the requesting session's
+existing `autopilot-lab:host-run` resource node on that host. Start it with
+`python3 "$AGENT_HOME/utilities/resource-runner.py" start --run-id <id> -- <argv>`.
+Supported query arguments are `nc -zv -w 5 127.0.0.1 <port>`,
+`adb -H 127.0.0.1 -P <port> -s <serial> get-state`, and
+`nvidia-smi -i <index>`. The ADB query reads the selected serial from the
+running server without starting or replacing it.
+
+The resource receipt gives the run ID and cycle. Put `Host check: <id>` in the
+existing brief and launch with
+`python3 "$AGENT_HOME/utilities/capability-route.py" compose --start --unit qa/test --field code --parent-cycle <host-cycle-id> --prompt-file <brief>`.
+The first prompt carries the exact command, exit code and log from the named
+parent run. Use the recorded observation as evidence for that check. A brief
+never becomes a host launch request.
+
 ## Launch and end
 
 - **Launch.** The depth-0 session (no owner above it) starts the leg through the same path that starts a frame leg: `compose --start --unit <family/name> --prompt-file <brief>` seals the route and starts the one attempt, `capability-route.py start --route <id>` starts or follows it again, and a second start launches nothing twice. A leg ended on a negative verdict or a pass may be asked for another turn (below). The worker's first instruction is the unit's text (stance and body), the dispatch facts, a few of the kernel's safety lines (its role, guards and scope, what it leaves to the supervisor, scratch), the brief as written, the node's declared scope and how to end; nothing the owner reads is added. The model grade is the one a team route gives that unit (the grade the shipped recipes declare for it; `--profile` wins).

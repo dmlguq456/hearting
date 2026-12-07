@@ -757,7 +757,7 @@ def configure_permission_profiles(args: argparse.Namespace, command: list[str]) 
     args.turn_permissions_supported = False
     args.owner_turn_permission_profiles = None
     args.verification_profile_active = False
-    from verification_runtime import bound_lab_context
+    from verification_runtime import bound_lab_context, bound_route_node
     verification = bound_lab_context(args)
     if verification is not None:
         from verification_runtime import review_scope, prepare_review_directories
@@ -771,6 +771,7 @@ def configure_permission_profiles(args: argparse.Namespace, command: list[str]) 
         args.verification_profile_active = True
         args.turn_permissions_supported = True
         return
+    bound = bound_route_node(args)
     if getattr(args, "route_file", None):
         from dispatch_contract import diagnose_repository_start
         if diagnose_repository_start(args.worktree).get("state") == "non-git":
@@ -780,6 +781,10 @@ def configure_permission_profiles(args: argparse.Namespace, command: list[str]) 
             )
             if profile is None:
                 raise SupervisorError("codex-non-git-recordish-profile-unsupported")
+            if bound is not None:
+                profile, args.local_network = code_stage_profile_config(
+                    args.worktree, args.writable_root, args.sandbox, args.network_access,
+                    route=bound["route"], node_id=bound["node_id"], base_profile=profile)
             args.native_permission_profile = profile
             args.recordish_profile_active = True
             return
@@ -808,8 +813,6 @@ def configure_permission_profiles(args: argparse.Namespace, command: list[str]) 
                 "commit_no_network": OWNER_COMMIT_NO_NETWORK_PROFILE_NAME,
             }
             return
-    from verification_runtime import bound_route_node
-    bound = bound_route_node(args)
     primary_commit = bool(getattr(args, "primary_git_commit", False))
     if bound is None:
         args.local_network = "not-applicable"
@@ -848,12 +851,14 @@ def host_payload_selection(row):
 def resource_sandbox_command(args, row):
     """Apply this owner's selected native policy; no tool namespace inheritance."""
     from codex_permission_profile import PROFILE_NAME
+    from verification_runtime import host_check_payload
     payload = host_payload_selection(row)
+    argv = host_check_payload(row["command"]) if payload is not None else row["command"]
     if payload is not None and payload["sandbox"] == "danger-full-access":
         # Only this registered payload leaves the owner's profile; the owner keeps its own.
         command = ["codex", "sandbox", "-P", ":danger-full-access", "--include-managed-config",
                    "-C", frame_repository.native_worktree(args.worktree), "--", "/bin/sh", "-c", 'cd -- "$1" || exit; shift; exec "$@"',
-                   "resource-payload", frame_repository.native_path(row["cwd"]), *row["command"]]
+                   "resource-payload", frame_repository.native_path(row["cwd"]), *argv]
         return command, {"mode": "danger-full-access", "enforcement": "none", "network_access": True,
                          "source": payload["source"], "scope": "host-process-payload"}
     if getattr(args, "recordish_profile_active", False):
@@ -893,7 +898,7 @@ def resource_sandbox_command(args, row):
         raise SupervisorError("resource-sandbox-selection-unsupported")
     command = ["codex", "sandbox", *options, "--include-managed-config", "-C", frame_repository.native_worktree(args.worktree),
                "--", "/bin/sh", "-c", 'cd -- "$1" || exit; shift; exec "$@"',
-               "resource-payload", frame_repository.native_path(row["cwd"]), *row["command"]]
+               "resource-payload", frame_repository.native_path(row["cwd"]), *argv]
     return command, {"mode": args.sandbox, "enforcement": enforcement,
                      "network_access": bool(args.network_access)}
 

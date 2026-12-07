@@ -70,6 +70,8 @@ Review stance: the shared stance text carried just above this body.
 - The **assignment and released task** define the target and limits. Run only
   applicable verification levels within that scope; an omitted plan does not
   turn a bounded command check into a repository audit.
+- Use an attached parent host check's exact command, exit code and log for its
+  approved target. Request a missing host observation from the calling session.
 - A **plan file path** is provided: read its Verification section and the corresponding
   log directory's `checklist.md` to identify changed files; build targets from both.
 - A **list of changed files** is provided: use them directly.

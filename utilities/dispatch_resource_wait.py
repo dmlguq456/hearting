@@ -910,6 +910,17 @@ def observe_once(args, path, control, delivered, resource, *, sleep=time.sleep):
                if outcome == "needs-attention" and row.get("launch_error") else {}),
             "verification_pass": False, "workflow_complete": False,
             "experiment_result": _experiment_result_note(row), "successors": []}
+        from gpu_execution_sandbox import host_payload_nodes
+        from artifact_identity import is_well_formed
+        from verification_runtime import host_check_commands, host_check_kind
+        if (settled and exit_code is not None and outcome != "cancelled"
+                and is_well_formed(row.get("cycle_id"), "cycle")
+                and sup.runner().SAFE_RUN_ID.fullmatch(row["run_id"])
+                and armed["node"] in host_payload_nodes(route) and host_check_kind(row.get("command"))):
+            commands = host_check_commands(Path(__file__).resolve().parent.parent, "qa/test")
+            compose = commands["unit_compose"].replace("<host-cycle-id>", row["cycle_id"])
+            receipt["experiment_result"] += (
+                f"\nFor a verification unit, include `Host check: {row['run_id']}` in its brief and run `{compose}`.")
         ready.append((str(armed.get("node")), str(row.get("run_id")), key, receipt))
     if not ready:
         # An observer ends the owner's wait for no one, so it is looked at only after

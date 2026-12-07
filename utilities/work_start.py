@@ -3121,6 +3121,9 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
     resume = result["resume_command"]
     rows = _rows(jobs)
     node = leg["id"]
+    from verification_runtime import host_check_commands, verification_unit_node
+    if verification_unit_node(route, node) is not None:
+        result["approved_host_check"] = host_check_commands(ROOT, leg["unit"], field=route.get("field") or "code")
     aid = _slot(route, node, rows, jobs, path)
     if aid not in rows:
         rows, refusal = _launch_admitted(route, path, jobs, node, None, run, result,

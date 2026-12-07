@@ -13,6 +13,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -2439,6 +2440,111 @@ class TestRunner(unittest.TestCase):
             self.assertEqual(R.read_sentinel(running["sentinel"]), 0)
             for call in admission.call_args_list:
                 self.assertIs(call.kwargs["gpu_scoped"], False)
+
+    def test_approved_host_queries_supply_one_result_to_the_unit(self):
+        import artifact_producer
+        import verification_runtime as V
+        from resource_run_registry import route_registry_path
+
+        route = self._host_route()
+        jobs = self.host_jobs
+        cycle = artifact_producer.prepare_route_artifact_env(self.host_path, start=True, jobs=jobs)
+        output = Path(cycle["AGENT_ARTIFACT_OUTPUT_DIR"])
+        cycle_id = cycle["AGENT_ARTIFACT_CYCLE_ID"]
+        registry = route_registry_path(output)
+        fake_gpu = self.base / "nvidia-smi"
+        fake_gpu.write_text('#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = -i ] && [ "$2" = 3 ] || exit 64\nprintf "gpu=3\\n"\n')
+        fake_gpu.chmod(0o700)
+        real_popen = subprocess.Popen
+        watch = mock.Mock(pid=os.getpid())
+        watch.poll.return_value = None
+        payloads = []
+
+        def launch(argv, **kwargs):
+            if "watch" in argv:
+                os.write(kwargs["pass_fds"][0], b"ready\n")
+                return watch
+            payload = real_popen(argv, **kwargs)
+            if "resource-runner" in argv:
+                payloads.append(payload)
+            return payload
+
+        def adb_response(listener):
+            with listener.accept()[0] as connection:
+                connection.settimeout(5)
+                with connection.makefile("rb") as stream:
+                    request = stream.read(int(stream.read(4), 16))
+                connection.sendall(b"OKAY0006device")
+            return request
+
+        with socket.socket() as approved, socket.socket() as other, ThreadPoolExecutor(1) as service:
+            for listener in (approved, other):
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+            approved.settimeout(8)
+            other.settimeout(.2)
+            pending = service.submit(adb_response, approved)
+            queries = [
+                ("device-check", ["adb", "-H", "127.0.0.1", "-P", str(approved.getsockname()[1]),
+                                  "-s", "fixture-serial", "get-state"], "device\n"),
+                ("gpu-check", ["nvidia-smi", "-i", "3"], "gpu=3\n"),
+            ]
+            for run_id, argv, observed in queries:
+                with self.subTest(run_id=run_id):
+                    log = output / "logs" / (run_id + ".log")
+                    args = SimpleNamespace(jobs=str(jobs), run_id=run_id, node="host-run")
+                    owner_wait = {key: route[key] for key in ("route_id", "route_hash")}
+                    owner_wait.update(session_id="fixture-owner", launch_scope="codex-owner-controller")
+                    body = {"run_id": run_id, "cwd": str(self.repo), "log": str(log), "command": argv,
+                            "route": str(self.host_path), "node": "host-run", "status": "launching",
+                            "cycle_id": cycle_id, "route_id": route["route_id"], "artifact_root": str(self.artifacts),
+                            "sentinel": str(log) + ".exit", "parent_attempt_id": "att-parent", "owner_wait": owner_wait,
+                            "launch_request": {"smoke_attestation": None, "smoke_attestation_sha256": None,
+                                               "config_manifest": None, "config_manifest_sha256": None}}
+                    environment = {**cycle, "AGENT_DISPATCH_JOBS": str(jobs),
+                                   "PATH": f"{self.base}:{os.environ['PATH']}", "CUDA_VISIBLE_DEVICES": "3"}
+                    with mock.patch.dict(os.environ, environment), \
+                         mock.patch.object(artifact_producer, "prepare_route_artifact_env", return_value=cycle), \
+                         mock.patch.object(R, "register_registry"), \
+                         mock.patch.object(R.subprocess, "Popen", side_effect=launch), mock.patch("sys.stdout"), \
+                         mock.patch.object(R.gpu_leases, "resource_admission",
+                                           side_effect=AssertionError("read-only check acquired a GPU lease")):
+                        R.start_verified(registry, args, route, self.host_path, dict(body))
+                        queued = json.loads(registry.read_text())["runs"][run_id]
+                        identity = {**R.proc_identity(os.getpid()), "pid_namespace": os.readlink("/proc/self/ns/pid")}
+                        controller = SimpleNamespace(expected=queued, identity=identity, command=V.host_check_payload(argv),
+                            sandbox={"mode": "danger-full-access", "enforcement": "none"}, guard=contextlib.nullcontext)
+                        R.start_verified(registry, args, route, self.host_path, dict(queued), controller=controller)
+                    started = json.loads(registry.read_text())["runs"][run_id]
+                    self.assertEqual(started["launch_state"], "started", started.get("launch_error"))
+                    self.assertEqual(payloads[-1].wait(timeout=8), 0)
+                    self.assertEqual(log.read_text(), observed)
+                    running = json.loads(registry.read_text())["runs"][run_id]
+                    _, settled = R.settle(registry, run_id, running)
+                    self.assertTrue(settled)
+                    unit = {"parent_cycle_id": cycle_id, "artifact_root": str(self.artifacts), "cwd": str(self.repo),
+                            "work_request": {"text": f"Verify the approved resource.\nHost check: {run_id}\n"}}
+                    result = V.parent_host_check_input(unit, jobs)
+                    self.assertEqual(result, {"run_id": run_id, "cycle_id": cycle_id, "argv": argv,
+                                              "exit_code": 0, "log": str(log)})
+                    self.assertIsNone(V.parent_host_check_input({**unit, "cwd": str(self.base)}, jobs))
+                    self.assertIsNone(V.parent_host_check_input(
+                        {**unit, "work_request": {"text": "Host check: other"}}, jobs))
+                    if run_id == "device-check":
+                        recorded = json.loads(registry.read_text())
+                        changed = list(argv)
+                        changed[4] = str(other.getsockname()[1])
+                        recorded["runs"][run_id]["command"] = changed
+                        original = registry.read_bytes()
+                        try:
+                            registry.write_text(json.dumps(recorded))
+                            self.assertIsNone(V.parent_host_check_input(unit, jobs))
+                        finally:
+                            registry.write_bytes(original)
+            self.assertEqual(pending.result(), b"host-serial:fixture-serial:get-state")
+            with self.assertRaises(TimeoutError):
+                other.accept()
+        self.assertEqual(len(payloads), 2)
 
     def test_controller_start_refuses_a_strict_request_queued_after_intent_and_settles(self):
         route = self._host_route()

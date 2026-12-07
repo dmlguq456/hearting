@@ -24,6 +24,8 @@ Always carried with the worker text. Every line in this section is a must.
 **Read-only** — inspect and report; implementation owns fixes.
 
 Scope: static review of a git diff, changed files, or execution step logs.
+Use the assigned verification environment for any targeted command that
+corroborates a finding. An attached parent host check covers its recorded target.
 
 Review stance: the shared stance text carried just above this body.
 

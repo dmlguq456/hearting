@@ -1,10 +1,8 @@
 """Local-only verification contracts and their local execution intent.
 
-Sealed lab HTML verification and the approved `code-execute`/`code-test` stages
-share one meaning: localhost bind and connect with outbound network denied.
-Intent is derived from sealed node I/O and completion gate, never a role-name
-permission exception or a new recipe field. No route, user config or live
-artifact is rewritten here.
+Sealed lab HTML verification, code test stages and standalone verification
+units can bind and connect on localhost with outbound networking denied.
+Intent comes from the sealed node. No route or user config is rewritten.
 """
 from __future__ import annotations
 
@@ -12,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import sys
 
 
 def lab_browser_node(route: dict, node_id: str | None) -> dict | None:
@@ -30,6 +30,9 @@ def lab_browser_node(route: dict, node_id: str | None) -> dict | None:
 # Stages whose approved verification runs tests. Derived from the sealed node's
 # completion gate, so already-sealed routes qualify without resealing.
 _APPROVED_TEST_GATES = frozenset({"code-execute", "code-test"})
+_VERIFICATION_UNITS = frozenset({"qa/test", "qa/code-review"})
+_RUN_ID = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+_LOOPBACK = frozenset({"127.0.0.1", "::1"})
 
 
 def _node(route: dict, node_id: str | None) -> dict | None:
@@ -37,12 +40,174 @@ def _node(route: dict, node_id: str | None) -> dict | None:
                  if isinstance(n, dict) and n.get("id") == node_id), None)
 
 
-def approved_test_node(route: dict, node_id: str | None) -> dict | None:
-    """Sealed stage whose approved verification runs tests (no reseal, no new input)."""
+def verification_unit_node(route: dict, node_id: str | None) -> dict | None:
+    """The standalone test or code-review leg has only its own verification scope."""
     node = _node(route, node_id)
-    if node is None or node.get("completion_gate") not in _APPROVED_TEST_GATES:
+    if (node is None or route.get("capability") != "unit"
+            or node.get("completion_gate") != "unit-complete"
+            or node.get("unit") not in _VERIFICATION_UNITS
+            or node.get("commit_expected") is not False):
         return None
     return node
+
+
+def approved_test_node(route: dict, node_id: str | None) -> dict | None:
+    """Sealed check that can run tests without resealing the route."""
+    node = _node(route, node_id)
+    if node is not None and node.get("completion_gate") in _APPROVED_TEST_GATES:
+        return node
+    return verification_unit_node(route, node_id)
+
+
+def host_check_kind(command) -> str | None:
+    """Recognize a single read-only payload, never a shell or a multi-target query."""
+    if not isinstance(command, (list, tuple)) or not all(isinstance(arg, str) for arg in command):
+        return None
+
+    def port(value):
+        return re.fullmatch(r"[1-9][0-9]{0,4}", value) and int(value) <= 65535
+
+    match list(command):
+        case ["nvidia-smi", "-i", index] if re.fullmatch(r"[0-9]{1,5}", index):
+            return "gpu"
+        case ["nc", flags, "-w", seconds, host, number] if (
+                flags in {"-z", "-zv"} and host in _LOOPBACK and port(number)
+                and re.fullmatch(r"[1-9]|10", seconds)):
+            return "tcp"
+        case ["adb", "-H", host, "-P", number, "-s", serial, "get-state"] if (
+                host in _LOOPBACK and port(number)
+                and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", serial)):
+            return "adb-state"
+    return None
+
+
+def host_check_payload(command):
+    """Keep ADB get-state read-only even when the server is absent or mismatched."""
+    if host_check_kind(command) != "adb-state":
+        return command
+    # The stock client may start or replace its server during version negotiation.
+    # Send only the serial-specific read request to the already running server.
+    query = """\
+import socket
+import sys
+
+host, port, serial = sys.argv[1:]
+request = f"host-serial:{serial}:get-state".encode("ascii")
+with socket.create_connection((host, int(port)), timeout=5) as connection:
+    connection.sendall(f"{len(request):04x}".encode("ascii") + request)
+    with connection.makefile("rb") as reply:
+        status, length = reply.read(4), reply.read(4)
+        if status not in (b"OKAY", b"FAIL") or len(length) != 4:
+            raise SystemExit("invalid ADB get-state response")
+        size = int(length, 16)
+        if not 0 < size <= 1024:
+            raise SystemExit("invalid ADB get-state length")
+        value = reply.read(size)
+        if len(value) != size:
+            raise SystemExit("incomplete ADB get-state response")
+        if status == b"FAIL":
+            raise SystemExit(value.decode("utf-8", errors="replace"))
+        print(value.decode("ascii"))
+"""
+    return [sys.executable, "-I", "-c", query, command[2], command[4], command[6]]
+
+
+def host_check_commands(agent_home: Path, unit: str, *, field: str = "code") -> dict:
+    """Existing commands the requesting session uses with its approved host node."""
+    runner = shlex.join(["python3", str(agent_home / "utilities/resource-runner.py")])
+    compose = shlex.join(["python3", str(agent_home / "utilities/capability-route.py")])
+    return {
+        "parent_host_start": f"{runner} start --run-id <run-id> -- <approved read-only argv>",
+        "unit_compose": f"{compose} compose --start --unit {unit} --field {shlex.quote(field)} --parent-cycle <host-cycle-id> "
+                        "--prompt-file <brief>",
+        "brief_line": "Host check: <run-id>",
+        "supported_argv": ["nc -zv -w 5 127.0.0.1 <port>",
+                           "adb -H 127.0.0.1 -P <port> -s <serial> get-state",
+                           "nvidia-smi -i <index>"],
+    }
+
+
+def gpu_device_handoff(command, exit_code: int) -> dict | None:
+    """Report how the caller can finish the same query on the approved host."""
+    if exit_code != 9 or host_check_kind(command) != "gpu":
+        return None
+    try:
+        Path("/dev/nvidiactl").stat()
+    except FileNotFoundError:
+        start = ["python3", str(Path(__file__).with_name("resource-runner.py")),
+                 "start", "--run-id", f"gpu-check-{command[2]}", "--", *command]
+        return {"verification_reason": "gpu-device-not-visible",
+                "host_handoff": "requesting-session-approved-host-run",
+                "parent_host_start": shlex.join(start)}
+    except OSError:
+        return None
+    return None
+
+
+def parent_host_check_input(route: dict, jobs) -> dict | None:
+    """Project just the caller-selected observation from the existing parent cycle."""
+    cycle_id = route.get("parent_cycle_id")
+    brief = (route.get("work_request") or {}).get("text", "")
+    lines = [line for line in brief.splitlines() if line.startswith("Host check: ")]
+    if not cycle_id or not jobs or len(lines) != 1:
+        return None
+    run_id = lines[0].removeprefix("Host check: ")
+    if not re.fullmatch(_RUN_ID, run_id):
+        return None
+
+    from artifact_producer import _cycle_artifacts_dir, read_cycle_record
+    from dispatch_resource_wait import resource_binding_matches, supervisor
+    from execution_access import _read_bounded_regular_file
+    from gpu_execution_sandbox import host_payload_nodes
+    from resource_run_registry import boot_identity, route_registry_path, strict_json_loads
+    from route_identity import route_hash
+
+    try:
+        root = Path(route["artifact_root"]).resolve(strict=True)
+        cycle = read_cycle_record(root, cycle_id)
+        output = _cycle_artifacts_dir(root, cycle_id)
+        if not cycle or not output or cycle.get("deleted_at"):
+            return None
+        routes = root / ".runtime" / "routes"
+        source = routes / f"{cycle['route_id']}.json"
+        if source.parent != routes or source.resolve(strict=True) != source or str(source) != cycle["route_file"]:
+            return None
+        parent = strict_json_loads(_read_bounded_regular_file(source, 4 * 1024 * 1024))
+        if (parent.get("route_id") != cycle["route_id"]
+                or parent.get("route_hash") != cycle["route_hash"] or route_hash(parent) != cycle["route_hash"]
+                or parent.get("cwd") != route.get("cwd") or parent.get("artifact_root") != str(root)):
+            return None
+        registry = route_registry_path(output)
+        row = strict_json_loads(_read_bounded_regular_file(registry, 4 * 1024 * 1024))["runs"][run_id]
+        log = output / "logs" / f"{run_id}.log"
+        sentinel = Path(str(log) + ".exit")
+        local = boot_identity()
+        code = row.get("exit_code")
+        owner = row.get("owner_wait") or {}
+        if (not local or any(row.get(key) != value for key, value in local.items())
+                or row.get("run_id") != run_id or row.get("route_id") != parent["route_id"]
+                or row.get("route") != str(source) or row.get("cwd") != parent["cwd"]
+                or row.get("jobs") != str(Path(jobs).resolve(strict=True))
+                or row.get("cycle_id") != cycle_id or row.get("artifact_root") != str(root)
+                or row.get("resource_policy") != "supervised-owner"
+                or owner.get("route_id") != parent["route_id"] or owner.get("route_hash") != parent["route_hash"]
+                or row.get("node") not in host_payload_nodes(parent)
+                or host_check_kind(row.get("command")) is None
+                or row.get("status") not in {"succeeded", "failed"}
+                or row.get("observer_of")
+                or row.get("cancel_requested") or row.get("parent_close_requested")
+                or type(code) is not int or (code == 0) != (row["status"] == "succeeded")
+                or row.get("log") != str(log) or row.get("sentinel") != str(sentinel)
+                or log.resolve(strict=True) != log or sentinel.resolve(strict=True) != sentinel
+                or not log.is_file() or int(_read_bounded_regular_file(sentinel, 16)) != code):
+            return None
+        runtime = supervisor()
+        watch = runtime.resource_watch_for_run(runtime.ledger_for(parent, jobs), row["node"], registry, run_id)
+        if not watch or not resource_binding_matches(watch, row):
+            return None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        return None
+    return {"run_id": run_id, "cycle_id": cycle_id, "argv": row["command"], "exit_code": code, "log": str(log)}
 
 
 def local_network_projection(route: dict | None, node_id: str | None,

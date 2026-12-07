@@ -943,11 +943,15 @@ def start_verified(registry, args, route, route_file, placeholder, *,
         # The native sandbox can rewrite PATH after the controller's check.
         payload_environ, payload_prefix = RESOURCE_ENV.smoke_payload_environment(
             command, attestation, os.environ, pin_inherited=controller is not None)
+        from verification_runtime import host_check_kind, host_check_payload
+        read_only_host_check = bool(args.node in host_payload_nodes(route) and host_check_kind(command))
         launch_command = controller.command if controller else command
         if payload_prefix:
             if launch_command[-len(command):] != command:
                 raise ValueError("resource-controller-command-mismatch")
             launch_command = [*launch_command[:-len(command)], *payload_prefix, *command]
+        if read_only_host_check and controller is None:
+            launch_command = host_check_payload(command)
         operation = placeholder.get("resource_operation")
         if operation is not None and resource_operation_for_launch(
                 operation, route, route_file, args.node, args.run_id, command, cwd,
@@ -993,7 +997,7 @@ def start_verified(registry, args, route, route_file, placeholder, *,
     watch = None
     queued = None
     payload_released = False
-    lease_path, gpu_lease = None, None
+    lease_path, gpu_lease, gpu_env = None, None, {}
     try:
         register_registry(registry)
         artifacts = prepare_route_artifact_env(route_file, start=True, jobs=jobs)
@@ -1001,7 +1005,7 @@ def start_verified(registry, args, route, route_file, placeholder, *,
         # Native Codex tools record intent; their outer controller admits the
         # devices before arming/releasing the actual execution.
         queued_intent = intent_only
-        if not queued_intent:
+        if not queued_intent and not read_only_host_check:
             lease_path, gpu_lease, gpu_env = gpu_leases.resource_admission(
                 node, placeholder["command"], gpu_scoped=args.node in gpu_resource_nodes(route),
                 share=getattr(args, "share", False), jobs=jobs, run_id=args.run_id)
@@ -2740,16 +2744,20 @@ def _main(argv=None, *, controller=None):
         with contextlib.suppress(OSError):
             Path(str(sentinel)+".partial").unlink()
         lease_path, gpu_lease, gpu_env = None, None, {}
+        from verification_runtime import host_check_kind, host_check_payload
+        read_only_host_check = bool(host_payload and host_check_kind(command))
         try:
-            lease_path, gpu_lease, gpu_env = gpu_leases.resource_admission(
-                node, command, gpu_scoped=args.node in gpu_resource_nodes(route),
-                share=args.share, jobs=args.jobs, run_id=args.run_id)
+            if not read_only_host_check:
+                lease_path, gpu_lease, gpu_env = gpu_leases.resource_admission(
+                    node, command, gpu_scoped=args.node in gpu_resource_nodes(route),
+                    share=args.share, jobs=args.jobs, run_id=args.run_id)
         except Exception:
             locked_update(registry,lambda data:data["runs"].pop(args.run_id,None))
             raise
         wait_read, release = os.pipe()
+        payload = host_check_payload(command) if read_only_host_check else command
         launch_argv=["/bin/bash","-p","-c",'IFS= read -r launch <&"$AGENT_RESOURCE_LAUNCH_FD" || exit 125; '
-                     + SENTINEL_SCRIPT,"resource-runner",*payload_prefix,*command]
+                     + SENTINEL_SCRIPT,"resource-runner",*payload_prefix,*payload]
         environment={**os.environ,**progress_environment(placeholder),"AGENT_RESOURCE_SENTINEL":str(sentinel),
                      "HEARTING_RESOURCE_RUN_ID": args.run_id, "HEARTING_RESOURCE_REGISTRY": str(registry.resolve()),
                      "HEARTING_GPU_LEASE_RELEASE": "", **gpu_env, "AGENT_RESOURCE_LAUNCH_FD": str(wait_read)}

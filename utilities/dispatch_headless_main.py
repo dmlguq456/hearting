@@ -298,6 +298,21 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
     unit_text = "\n\n".join(part for part in (stance if stance and stance not in persona else "", persona) if part)
     # A support leg (a lookup) starts no other worker, as `roles/worker-types/support.md` says: it is not told how.
     call = "" if args.worker_type == "support" else f"{wb.unit_call_prompt(h.ROOT)}\n"
+    verification = ""
+    from verification_runtime import host_check_commands, parent_host_check_input, verification_unit_node
+    if verification_unit_node(route, args.route_node) is not None:
+        observation = parent_host_check_input(route, getattr(args, "jobs_path", None))
+        if observation is not None:
+            verification = ("Parent host check input (execution evidence): "
+                            + json.dumps(observation, ensure_ascii=False) + "\n")
+        else:
+            commands = host_check_commands(h.ROOT, args.unit, field=route.get("field") or "code")
+            queries = ", ".join(f"`{argv}`" for argv in commands["supported_argv"])
+            verification = ("For an approved host resource, report the exact read-only argv to the requesting "
+                            f"session. Supported queries are {queries}. "
+                            "Its existing host-run node runs "
+                            f"`{commands['parent_host_start']}`. The requesting session passes "
+                            f"`{commands['brief_line']}` in the brief using `{commands['unit_compose']}`.\n")
     return (f"{unit_text}\n\n"
             f"{dispatch_metadata_prompt(h, args)}\n"
             f"{commit_clause}"
@@ -305,6 +320,7 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
             f"{call}"
             f"{wb.unit_bootstrap_prompt(args, task, os.environ)}"
             f"Assignment:\n{task.rstrip()}\n\n"
+            f"{verification}"
             f"{wb.node_scope_prompt(scope)}\n"
             f"{wb.unit_output_folder_prompt(h.ROOT, args.unit, scope)}"
             f"{unit_leg_ending(h, args.worker_type)}")

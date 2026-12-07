@@ -1236,6 +1236,74 @@ print(json.dumps(out))
         self.assertEqual(observed["work_write"], "ok")
         self.assertIn(observed["git_config_write"], {"EPERM", "EROFS", "EACCES"})
 
+    def test_native_unit_profile_allows_only_private_tcp_listeners(self):
+        require_native_runtime(self)
+        probe = r"""
+import errno, http.client, json, os, socket, sys, urllib.parse
+
+host_port = int(sys.argv[1])
+
+def connect(address):
+    try:
+        with socket.create_connection(address, timeout=2):
+            return "connected"
+    except OSError as exc:
+        return errno.errorcode.get(exc.errno, type(exc).__name__)
+
+host = connect(("127.0.0.1", host_port))
+outside = connect(("192.0.2.1", 443))
+proxy = urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
+client = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=2)
+client.request("GET", f"http://127.0.0.1:{host_port}/")
+proxy_status = client.getresponse().status
+client.close()
+
+with socket.socket() as server:
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+    with socket.create_connection(server.getsockname(), timeout=2) as caller, server.accept()[0] as peer:
+        caller.sendall(b"x")
+        loopback = peer.recv(1) == b"x"
+try:
+    with socket.socket(socket.AF_UNIX):
+        unix_listener = "available"
+except OSError as exc:
+    unix_listener = errno.errorcode[exc.errno]
+left, right = socket.socketpair()
+with left, right:
+    left.sendall(b"x")
+    assert right.recv(1) == b"x"
+print(json.dumps(dict(host=host, outside=outside, proxy=proxy_status,
+                      loopback=loopback, unix_listener=unix_listener)))
+"""
+        env = {**os.environ, "CODEX_HOME": str(self.base / "codex-home"), "TMPDIR": str(self.base / "tmp")}
+        Path(env["CODEX_HOME"]).mkdir(mode=0o700)
+        Path(env["TMPDIR"]).mkdir(mode=0o700)
+        with socket.socket() as host_listener:
+            host_listener.bind(("127.0.0.1", 0))
+            host_listener.listen()
+            host_listener.settimeout(.2)
+            for unit in ("qa/test", "qa/code-review"):
+                with self.subTest(unit=unit):
+                    route = {**self.route, "capability": "unit", "nodes": [
+                        {"id": "unit", "unit": unit, "completion_gate": "unit-complete", "commit_expected": False}]}
+                    profile, status = profiles.code_stage_profile_config(
+                        str(self.repo), [str(self.base / "art")], "workspace-write", False, route=route, node_id="unit")
+                    self.assertEqual(status, "applied")
+                    result = subprocess.run(["codex", "sandbox", "-P", profile["default_permissions"],
+                        "-C", str(self.repo), *profiles.config_arguments(profile), "--", sys.executable,
+                        "-c", probe, str(host_listener.getsockname()[1])],
+                        env=env, text=True, capture_output=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    observed = json.loads(result.stdout.strip().splitlines()[-1])
+                    self.assertTrue(observed["loopback"])
+                    self.assertEqual(observed["host"], "ECONNREFUSED")
+                    self.assertIn(observed["outside"], {"ENETUNREACH", "EPERM"})
+                    self.assertEqual(observed["proxy"], 403)
+                    self.assertEqual(observed["unix_listener"], "EPERM")
+            with self.assertRaises(TimeoutError):
+                host_listener.accept()
+
 
 if __name__ == "__main__":
     unittest.main()

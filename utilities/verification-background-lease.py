@@ -561,7 +561,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(f"--memory-budget {exc}")
     try:
-        from verification_runtime import verification_command
+        from verification_runtime import gpu_device_handoff, verification_command
         command, command_env = verification_command(command)
     except (OSError, ValueError, KeyError) as exc:
         print(f"loopback-only-unsupported: {exc}", file=sys.stderr)
@@ -680,6 +680,10 @@ def main(argv: list[str] | None = None) -> int:
                     lease_path.unlink()
                 except FileNotFoundError:
                     pass
+    handoff = gpu_device_handoff(args.command[1:] if args.command[:1] == ["--"] else args.command, status)
+    if handoff:
+        for key, value in handoff.items():
+            print(f"{key}={value}", flush=True)
     return status
 
 
