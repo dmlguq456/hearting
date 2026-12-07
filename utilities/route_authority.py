@@ -1513,25 +1513,13 @@ def pin_target(worker_type: str | None) -> str:
     return "frame" if worker_type == "frame" else "owner" if worker_type == "owner" else "worker"
 
 
-def pin_applies(route, *, worker_type: str | None) -> bool:
-    """A worker pin carried into a later approved leg names its reviewer."""
-    plan = route.get("route_plan") or {}
-    return pin_target(worker_type) != "worker" or worker_type == "review" or not plan.get("index")
-
-
-def selection_pin_for_worker(route, *, worker_type: str | None) -> dict:
-    if not isinstance(route, dict) or not pin_applies(route, worker_type=worker_type):
-        return {}
-    pins = route_in_force(route).get("selection_pins")
-    pin = pins.get(pin_target(worker_type)) if isinstance(pins, dict) else None
-    return pin if isinstance(pin, dict) else {}
-
-
 def sealed_pin_harness(route, *, worker_type: str | None) -> str | None:
     """The harness pinned for the launch's pin target, or None: the sealed pin,
     or the route parent's later recorded change (`route_in_force`)."""
 
-    return selection_pin_for_worker(route, worker_type=worker_type).get("harness") or None
+    pins = route_in_force(route).get("selection_pins") if isinstance(route, dict) else None
+    pin = pins.get(pin_target(worker_type)) if isinstance(pins, dict) else None
+    return (pin.get("harness") or None) if isinstance(pin, dict) else None
 
 
 def depth1_supported_harnesses(route, *, worker_type: str | None) -> set[str]:

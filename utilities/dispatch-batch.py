@@ -74,7 +74,7 @@ from dispatch_allocation import (  # noqa: E402
 )
 import subdivision_batch_admission as SUBDIVISION_ADMISSION  # noqa: E402
 from route_authority import (  # noqa: E402
-    batch_gap_death, decide_continuation, pin_applies, route_in_force, sealed_pin_harness, selection_pin_rows,
+    batch_gap_death, decide_continuation, route_in_force, sealed_pin_harness, selection_pin_rows,
 )
 
 CAPACITY_SPEC = importlib.util.spec_from_file_location(
@@ -1058,7 +1058,7 @@ def assign_harnesses(
     # candidates (policy, usage limit, checked tuple) still include the pinned harness gets only that
     # one. A pin the leg cannot use leaves the leg's candidates alone. `dispatch-node` applies the
     # same rule at launch, so the two always agree on the harness.
-    worker_pin = sealed_pin_harness(route, worker_type="review")
+    worker_pin = sealed_pin_harness(route, worker_type="stage")
     pinned_legs: set[int] = set()
     enabled = None
     pool = None  # v1/v2 declared ordering, not an enabled-harness ceiling
@@ -1081,11 +1081,9 @@ def assign_harnesses(
                     pool = (route.get("dispatch_allocation") or {}).get("harness_order")
             except DISPATCH_NODE.DispatchNodeError as exc:
                 raise BatchError(exc.reason, str(exc.fields)) from exc
-        role = "review" if node.get("kind") == "review-worker" else "stage"
-        node_pin = worker_pin if pin_applies(route, worker_type=role) else None
-        admitted_pin = DISPATCH_NODE.ROUTE_AUTHORITY.harness_admitted(route, node_pin, node=node)
-        if node_pin and node_pin not in enabled and not admitted_pin:
-            raise BatchError("explicit-adapter-disabled-by-user-policy", node_pin)
+        admitted_pin = DISPATCH_NODE.ROUTE_AUTHORITY.harness_admitted(route, worker_pin, node=node)
+        if worker_pin and worker_pin not in enabled and not admitted_pin:
+            raise BatchError("explicit-adapter-disabled-by-user-policy", worker_pin)
         unstarted = (excluded or {}).get(str(node.get("id")), set())
         from dispatch_capacity_evidence import active_limits
         quota_limits = (active_limits(jobs, profile=node.get("model_profile"), recheck=recheck)
@@ -1097,12 +1095,12 @@ def assign_harnesses(
             if isinstance(node_policy, dict) else None
         )
         for adapter in SUPPORTED_BATCH_HARNESSES:
-            if ((adapter not in enabled and not (adapter == node_pin and admitted_pin))
-                    or (adapter != node_pin and isinstance(pool, list) and adapter not in pool)):
+            if ((adapter not in enabled and not (adapter == worker_pin and admitted_pin))
+                    or (adapter != worker_pin and isinstance(pool, list) and adapter not in pool)):
                 exclusions.setdefault(adapter, set()).add("disabled-by-user-policy")
                 node_exclusions.setdefault(adapter, set()).add("disabled-by-user-policy")
                 continue
-            if policy_members is not None and adapter not in policy_members and adapter != node_pin:
+            if policy_members is not None and adapter not in policy_members and adapter != worker_pin:
                 # The profile's policy does not use this harness (for example
                 # OpenCode is absent from `deep`): it is not a candidate here,
                 # not merely ranked last.
@@ -1129,8 +1127,8 @@ def assign_harnesses(
                 node_exclusions.setdefault(adapter, set()).add(exc.reason)
                 continue
             choices.append((adapter, selection.fallback_hop, selection.ordinal))
-        if node_pin and any(choice[0] == node_pin for choice in choices):
-            choices = [choice for choice in choices if choice[0] == node_pin]
+        if worker_pin and any(choice[0] == worker_pin for choice in choices):
+            choices = [choice for choice in choices if choice[0] == worker_pin]
             pinned_legs.add(len(options))
         if not choices:
             detail = f"node={node.get('id', '-')}"
@@ -3886,10 +3884,10 @@ def main(argv: list[str] | None = None) -> int:
             enabled = DISPATCH_NODE.current_launch_harnesses()
         except DISPATCH_NODE.DispatchNodeError as exc:
             return fail(exc.reason, 65, admitted=0, spawned=0, detail=str(exc.fields))
+        pin = sealed_pin_harness(route, worker_type="stage")
         policy_note = False
         for leg in pending_legs:
             node = next(n for n in nodes if n["id"] == leg["node"])
-            pin = sealed_pin_harness(route, worker_type="review" if node.get("kind") == "review-worker" else "stage")
             admitted_pin = DISPATCH_NODE.ROUTE_AUTHORITY.harness_admitted(route, pin, node=node)
             if ((pin and pin not in enabled and not admitted_pin)
                     or (leg["adapter"] not in enabled
