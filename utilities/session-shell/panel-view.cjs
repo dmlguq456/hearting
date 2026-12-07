@@ -667,7 +667,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // sent for it (`●`); every other state keeps the backend's glyph.
   const routeGlyph=(r,h)=>{const g0=r.paint?.glyph||text('·'),g=r.kind==='blocked'?{...g0,text:'◑'}:g0;if(live(r))return h&&Number.isInteger(h.foreground)?harnessSpin({...g,...spinGlyph},h):zonePaint(r,{...g,...spinGlyph,role:'state:working'});return zonePaint(r,{...g,role:'state:'+(r.kind==='done'&&r.outcome_key==='g_dead'?'dead':r.kind||'idle')});};
   // A finished route's row leads its title with the result word (`FAIL · title`), so a cut title keeps it.
-  const titleOf=(r,fallback='·')=>[...((r.kind==='done'||r.kind==='dead')&&r.state==='done'&&r.outcome?[text(r.outcome,r.outcome_key||'lvl_g'),text(' · ','dim')]:[]),...line(r.title||fallback,'loc_repo')];
+  // (12-07: with no title the result word stands alone, and no `·` follows it.)
+  const titleOf=(r,fallback='·')=>{const won=(r.kind==='done'||r.kind==='dead')&&r.state==='done'&&r.outcome?[text(r.outcome,r.outcome_key||'lvl_g')]:[],name=r.title||(won.length?'':fallback);
+    return [...won,...(won.length&&name?[text(' · ','dim')]:[]),...(name?line(name,'loc_repo'):[])];};
   const join=(groups,sep=' · ')=>groups.filter(g=>g&&g.length).flatMap((g,i)=>i?[text(sep),...g]:g);
   const asking=!!model.answerable;
   if(settings){
@@ -1794,7 +1796,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const routeRows=[];
     within(()=>{
       for(const r of listed){
-        const key='popup:ROUTE:'+r.id,title=titleOf(r),glyph=[routeGlyph(r),text(' ')];
+        const key='popup:ROUTE:'+r.id,title=titleOf(r),glyph=[routeGlyph(r),text(' ')],first=side?headRow(r):null;
+        // 12-07: a route with no words (a direct record opened without a task) has no row of `·` under its kind line.
+        const bare=!!first&&!titleOf(r,'').length;
         // Spec rule 36 (c): the title takes at most two rows, the second ending in `…`.
         // 11-30 (review of #2028): a route that records no kind has no first line of the kind's to end with its time, so the time ends
         // its title's first row, and the cells it takes are set aside before the title is fitted (no row of its own for it).
@@ -1819,10 +1823,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const boxed=!open&&place?boxedWorkers(r,workers.length):null;
         const running=stages.find(stage=>stage.current||stage.mark==='✕');
         const session=side&&!open?ownerSession(r,supervising,!!boxed?.closed):null;
-        routeRows.push({zone:r.zone==='direct'?'direct':'dispatch',parts:folded(r),two:side,bnow:side?null:nowRow(leadPaint(r),r.kind,2),first:side?headRow(r):null,
+        routeRows.push({zone:r.zone==='direct'?'direct':'dispatch',parts:folded(r),two:side,bnow:side?null:nowRow(leadPaint(r),r.kind,2),first,
           session,
           stampTail,
-          names,name:[cut(title,inner-2-aside)],glyph,place,action:key,kind:r.kind,
+          names:bare?[]:names,name:bare?[]:[cut(title,inner-2-aside)],glyph,place,action:key,kind:r.kind,
           // The stage name blinks while the stage line stands and a stage runs; else the first line's dot does.
           stageBlinks:!!place&&live(r)&&running&&running.mark==='●',
           calledRows:side?null:(calledBottom.get(r)||[]).map(c=>folded(c)),calledCount:flatCalled(r).length,

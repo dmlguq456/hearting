@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -76,13 +77,13 @@ class Fixture(unittest.TestCase):
         tempfile.tempdir = self._tempdir
         subprocess.run(["rm", "-rf", str(self.tmp)], check=False)
 
-    def ledger_line(self, root, harness="claude", sid=SID):
+    def ledger_line(self, root, harness="claude", sid=SID, **extra):
         directory = self.ledgers / harness
         directory.mkdir(parents=True, exist_ok=True)
         with open(directory / f"{sid}.jsonl", "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"v": 1, "event": "compose", "harness": harness,
                                      "session_id": sid, "route_id": "rt-x",
-                                     "artifact_root": str(root)}) + "\n")
+                                     "artifact_root": str(root), **extra}) + "\n")
 
     def edit(self, path, sid=SID, tool="Edit"):
         return {"tool_name": tool, "session_id": sid, "cwd": str(self.tmp),
@@ -271,6 +272,45 @@ class ShellTriggerTest(Fixture):
         self.assertTrue(self.judge(payload, harness="codex"))
         payload["tool_input"]["workdir"] = str(self.tmp)
         self.assertEqual(self.judge(payload, harness="codex"), "")
+
+
+class CommitLineWordsTest(Fixture):
+    """12-07: the commit refusal's command, run as printed (its `<field>` filled), opens a direct record
+    with words: the session's own latest route's request, else what the record is for."""
+
+    def run_printed(self):
+        (self.repo / "src" / "engine.py").write_text("x = 2\n")
+        line = self.judge(self.bash("git commit -am fix")).splitlines()[1].replace("'<field>'", "code")
+        self.assertNotIn("--prompt-file", line)
+        drop = ("AGENT_", "CLAUDE_", "CODEX_", "OPENCODE_")
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith(drop)}, **self.env,
+               "XDG_STATE_HOME": str(self.home / ".local" / "state"), "AGENT_HOME": str(HERE.parent),
+               "CLAUDE_CODE_SESSION_ID": SID}
+        result = subprocess.run(shlex.split(line), cwd=self.repo, env=env, capture_output=True, text=True,
+                                timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        route = json.loads(Path(json.loads(result.stdout)["route_file"]).read_text())
+        return (route.get("work_request") or {}).get("text")
+
+    def test_with_no_earlier_work_the_record_says_what_it_is_for(self):
+        self.assertEqual(self.run_printed(), "commit in proj\n")
+
+    def test_the_sessions_own_latest_work_carries_over(self):
+        prior, auto = self.tmp / "prior.json", self.tmp / "auto.json"
+        prior.write_text(json.dumps({"work_request": {"text": "Intent: tune the engine.\n", "owner_harness": None}}))
+        auto.write_text(json.dumps({"work_request": {"text": "Intent: Hearting automatic record\n",
+                                                     "owner_harness": None}}))
+        elsewhere = self.tmp / "elsewhere" / ".agent_reports"     # another folder: the gate still refuses here
+        self.ledger_line(elsewhere, route_file=str(prior))
+        self.ledger_line(elsewhere, route_file=str(auto), automatic=True)   # an automatic record is no work of its own
+        self.assertEqual(self.run_printed(), "Intent: tune the engine.\n")
+
+    def test_an_earlier_made_line_is_not_carried_to_another_folder(self):
+        made = self.tmp / "made.json"
+        made.write_text(json.dumps({"slug": "commit", "cwd": str(self.tmp / "other"),
+                                    "work_request": {"text": "commit in other\n", "owner_harness": None}}))
+        self.ledger_line(self.tmp / "other" / ".agent_reports", route_file=str(made))
+        self.assertEqual(self.run_printed(), "commit in proj\n")
 
 
 class ExemptionTest(Fixture):
