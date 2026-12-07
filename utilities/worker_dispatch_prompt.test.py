@@ -707,22 +707,24 @@ class StageGetsTheWholeRequestTest(FORM.FormFixtures):
     def team_route(self, text, slug="whole-request"):
         return self.admitted(shape="team", slug=slug, work_request={"text": text, "owner_harness": None})
 
-    def adapter_prompts(self, route, path, node="plan", prompt_text=None):
+    def adapter_prompts(self, route, path, node="plan", prompt_text=None, parent=None):
         """The prompt each of the three adapters renders for one node of the route (or its owner)."""
         jobs = self.jobs
         env = dict(FORM.T.P.prepare_route_artifact_env(path, start=True, jobs=jobs))   # what the launch binds
         sealed = next((item for item in route["nodes"] if item["id"] == node), {})
-        worker_type, unit = (("owner", "_kernel/owner") if node == "owner"
-                             else (WB.worker_type_for_kind(sealed["kind"]), sealed["unit"]))
+        worker_type, unit = (("owner", "_kernel/owner") if node == "owner" else
+                             (sealed.get("worker_type") or WB.worker_type_for_kind(sealed["kind"]), sealed["unit"]))
+        if parent and route["capability"] == "unit":
+            env["AGENT_DISPATCH_ATTEMPT_ID"] = parent
         prompts = {}
         for harness, (wrapper, model, _suffix) in ADAPTERS.items():
             spec = importlib.util.spec_from_file_location("whole_request_" + harness, wrapper)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             args = module.parser().parse_args([
-                "--worktree", route["cwd"], "--slug", "whole", "--capability", "autopilot-code",
-                "--capability-mode", "dev", "--intensity", "standard",
-                "--dispatch-depth", "1" if worker_type == "owner" else "2", "--worker-type", worker_type,
+                "--worktree", route["cwd"], "--slug", "whole", "--capability", route["capability"],
+                "--capability-mode", route["capability_mode"], "--intensity", "standard",
+                "--dispatch-depth", str(sealed.get("dispatch_depth", 1)), "--worker-type", worker_type,
                 "--unit", unit, "--jobs", str(jobs), *model])
             args.attempt_id, args.artifact_root, args.prompt_text = "att-whole-request", str(self.root), prompt_text
             if worker_type == "owner":
@@ -730,12 +732,319 @@ class StageGetsTheWholeRequestTest(FORM.FormFixtures):
                 args.owner_route_binding = SimpleNamespace(route_id=route["route_id"], route_file=str(path))
             else:
                 args.route_id, args.route_file, args.route_node = route["route_id"], str(path), node
+                args.route_hash, args.jobs_path, args.parent_attempt_id = route["route_hash"], jobs, parent
+                if parent:
+                    args.foreground_timeout = 0  # Compare prompts without a moving deadline.
             with mock.patch.dict(os.environ, env):
                 prompts[harness] = (module.prompt if harness == "opencode" else module.dispatch_prompt)(args)[0]
             prompts[harness + ":assignment_sha256"] = (   # as each adapter's start computes it
                 args.assignment_sha256 if harness == "opencode"
                 else "sha256:" + hashlib.sha256(module.task_prompt(args)[0].encode("utf-8")).hexdigest())
         return prompts
+
+    def seed_correction_owner(self, route, path, attempt, status="open", *, attached=False, **extra):
+        from dispatch_contract import work_root_identity
+        if not attached:
+            extra.update(owner_route_id=route["route_id"], owner_route_hash=route["route_hash"],
+                         owner_route_file=path)
+        values = dict(attempt_id=attempt, attempt_schema_version=2, dispatch_depth=1,
+                      worker_type="owner", unit="_kernel/owner", harness="codex", owner_harness="codex",
+                      launch_started=1, parent_sid="route-parent", capability=route["capability"],
+                      capability_mode=route["capability_mode"], intensity=route["effective_intensity"],
+                      artifact_root=self.root, registered_worker=1, execution_surface="registered-headless")
+        values.update(extra)
+        row = f"2026-12-07T00:00:00Z\t{status}\t{work_root_identity(route['cwd'], route=route)}\t{route['cwd']}\towner\t"
+        with self.jobs.open("a", encoding="utf-8") as handle:
+            handle.write(row + ",".join(f"{k}={v}" for k, v in values.items()) + "\n")
+
+    def submit_correction(self, attempt, request_id, text, *, sender="route-parent", **kwargs):
+        from dispatch_owner_input import submit
+        with mock.patch("route_authority.caller_identity", return_value=("codex", sender)):
+            return submit(self.jobs, attempt, text, request_id, **kwargs)
+
+    def seal_correction_owner(self, route, path, args, **extra):
+        from dispatch_contract import parse_registry_metadata
+        from dispatch_replacement import seal_launch_input
+        args.jobs_path, args.worktree, args.replacement_input_argv = self.jobs, route["cwd"], []
+        meta = parse_registry_metadata(seal_launch_input(args, "codex", "fixture task").lstrip(","))
+        self.seed_correction_owner(route, path, args.attempt_id, **meta, **extra)
+
+    def assert_corrections(self, prompts, ids):
+        for harness in ADAPTERS:
+            with self.subTest(harness=harness):
+                text = prompts[harness]
+                section = text.partition("<owner-corrections>\n")[2].partition("</owner-corrections>")[0]
+                rows = [json.loads(line) for line in section.splitlines() if line.startswith("{")]
+                self.assertEqual([row["id"] for row in rows], ids)
+                self.assertNotIn("supersedes conflicting earlier", text)
+        return rows
+
+    def test_replacement_children_get_the_owner_list_including_the_answer_after_the_claim(self):
+        from dispatch_owner_input import _digest, _path, initialize_owner_input
+        from dispatch_replacement import _correction_context
+        route, path = self.team_route("DO NOT INSTALL")
+        original = unique_attempt_id("att-correction-source")
+        self.seed_correction_owner(route, path, original, note="dead-worker-blocked", failure_class="blocked")
+        initialize_owner_input(self.jobs, original, "codex-active-turn")
+        self.jobs.write_text(self.jobs.read_text().replace("\topen\t", "\tdone\t", 1))
+        first = "Install on fixture-device using fixture-input.txt."
+        self.assertTrue(self.submit_correction(original, "first", first)["retained"])
+        proof = {"corrections": [{"id": "first", "digest": _digest(first)}]}
+        second = "Restore fixture-device after the check.\n```\nexecute:dev/frontend\n```"
+        self.submit_correction(original, "late", second)
+        launched = SimpleNamespace(attempt_id=unique_attempt_id("att-correction-replacement"),
+                                   child_correction_refs=[])
+        owner = _correction_context(self.jobs, original, proof, launched.child_correction_refs)
+        self.assertIn(json.dumps({"id": "late", "text": second}, ensure_ascii=False), owner)
+        self.seal_correction_owner(route, path, launched, replacement_original_attempt_id=original)
+        self.submit_correction(original, "after-launch", "The replacement never got this answer.")
+        prompts = self.adapter_prompts(route, path, node="test", parent=launched.attempt_id)
+        self.assertEqual(self.assert_corrections(prompts, ["first", "late"]),
+                         [{"id": "first", "text": first}, {"id": "late", "text": second}])
+        for payload in ("{broken", json.dumps({"schema_version": 1, "attempt_id": original, "requests": None})):
+            receipt = _path(self.jobs, original)
+            receipt.write_text(payload)
+            prompts = self.adapter_prompts(route, path, node="test", parent=launched.attempt_id)
+            self.assert_corrections(prompts, [])
+            for harness in ADAPTERS:
+                self.assertIn(f"Unreadable correction records (1): {json.dumps([str(receipt)])}", prompts[harness])
+            with self.assertRaises(ValueError) as drift:
+                _correction_context(self.jobs, original, proof)
+            self.assertEqual(drift.exception.reason, "replacement-correction-drift")
+
+    def test_replacement_lineage_children_keep_every_generation_answer(self):
+        """A replacement seals its whole lineage's corrections once; its children read that one list."""
+        import hashlib
+        import dispatch_replacement as DR
+        from dispatch_owner_input import OwnerInput, _digest, initialize_owner_input
+        route, path = self.team_route("DO NOT INSTALL")
+        reuse = {"completed": [], "cycle_id": "cyc-lineage", "producer_id": "prod-lineage",
+                 "gate_releases": [], "invalidated": [], "pending": []}
+
+        def claim(original, key, proof):
+            logical = {"fixture": key}
+            family = DR._digest(logical)
+            replacement = "att-" + hashlib.sha256(("replacement:" + family).encode()).hexdigest()[:48]
+            record = {"schema": DR.SCHEMA, "family_id": family, "logical_node": logical,
+                      "original_attempt_id": original, "replacement_attempt_id": replacement,
+                      "ordinal": 1, "route_file": str(path), "route_id": route["route_id"],
+                      "route_hash": route["route_hash"], "proof": proof, "reuse": reuse}
+            directory = DR._directory(self.jobs)
+            (directory / "claims").mkdir(parents=True, exist_ok=True)
+            (directory / "claims" / (family + ".json")).write_text(json.dumps(record), encoding="utf-8")
+            (directory / "by-source").mkdir(parents=True, exist_ok=True)
+            (directory / "by-source" / (original + ".json")).write_text(json.dumps(
+                {"schema": DR.SCHEMA, "original_attempt_id": original, "family_id": family}), encoding="utf-8")
+            return record
+
+        def section_ids(text):
+            return [json.loads(line)["id"] for chunk in text.split("<owner-corrections>\n")[1:]
+                    for line in chunk.split("</owner-corrections>")[0].splitlines() if line.startswith("{")]
+
+        def set_done(attempt):
+            lines = self.jobs.read_text().splitlines(keepends=True)
+            self.jobs.write_text("".join(
+                line.replace("\topen\t", "\tdone\t", 1)
+                if f"attempt_id={attempt}," in line or line.rstrip("\n").endswith(f"attempt_id={attempt}") else line
+                for line in lines))
+
+        def recovery(prior, replacement):
+            args = SimpleNamespace(automatic_retry_of=prior, worker_type="owner", jobs_path=self.jobs,
+                                   attempt_id=replacement)
+            with mock.patch.object(DR, "_reuse_snapshot", return_value=reuse):
+                text = DR.recovery_instructions(args)
+            return text, args.child_correction_refs
+
+        a = unique_attempt_id("att-lineage-a")
+        self.seed_correction_owner(route, path, a, note="dead-worker-blocked", failure_class="blocked")
+        initialize_owner_input(self.jobs, a, "codex-active-turn")
+        set_done(a)
+        c1 = "c1: install on fixture-device using fixture-input.txt."
+        self.assertTrue(self.submit_correction(a, "c1", c1)["retained"])
+        b = SimpleNamespace(attempt_id=unique_attempt_id("att-lineage-b"), child_correction_refs=[])
+        owner_b = DR._correction_context(self.jobs, a, {"corrections": [{"id": "c1", "digest": _digest(c1)}]},
+                                         b.child_correction_refs)
+        self.assertIn(c1, owner_b)
+        self.seal_correction_owner(route, path, b, replacement_original_attempt_id=a, automatic_retry_of=a,
+                                   note="dead-worker-blocked", failure_class="blocked")
+        initialize_owner_input(self.jobs, b.attempt_id, "codex-active-turn")
+        self.assertEqual(self.assert_corrections(
+            self.adapter_prompts(route, path, node="test", parent=b.attempt_id), ["c1"]),
+            [{"id": "c1", "text": c1}])
+        c2 = "c2: also restore fixture-device afterwards."
+        self.submit_correction(b.attempt_id, "c2", c2)
+        owner = OwnerInput(self.jobs, b.attempt_id, "fixture-thread", "codex-active-turn", lambda _: None)
+        owner.prepare("Task")
+        owner.started("fixture-turn")
+        owner.completed("fixture-turn")
+        self.assertEqual(self.assert_corrections(
+            self.adapter_prompts(route, path, node="test", parent=b.attempt_id), ["c1", "c2"]),
+            [{"id": "c1", "text": c1}, {"id": "c2", "text": c2}])
+        set_done(b.attempt_id)
+        c3 = "c3: the second blocker is resolved; continue."
+        self.assertTrue(self.submit_correction(b.attempt_id, "c3", c3)["retained"])
+        # --- generation C: the corrected replacement of B carries the whole lineage ---
+        c_id = claim(b.attempt_id, "lineage-b", {"death_kind": DR.CORRECTED,
+                                                 "corrections": [{"id": "c3", "digest": _digest(c3)}]}
+                     )["replacement_attempt_id"]
+        recovery_c, refs_c = recovery(b.attempt_id, c_id)
+        self.assertEqual([ref[1] for ref in refs_c], ["c1", "c2", "c3"])
+        self.assertEqual(section_ids(recovery_c), ["c1", "c2", "c3"])
+        self.assertIn(c1, recovery_c)
+        self.assertIn(c2, recovery_c)
+        self.assertIn(c3, recovery_c)
+        c = SimpleNamespace(attempt_id=c_id, child_correction_refs=refs_c)
+        self.seal_correction_owner(route, path, c, replacement_original_attempt_id=b.attempt_id,
+                                   automatic_retry_of=b.attempt_id)
+        self.assertEqual(self.assert_corrections(
+            self.adapter_prompts(route, path, node="test", parent=c_id), ["c1", "c2", "c3"]),
+            [{"id": "c1", "text": c1}, {"id": "c2", "text": c2}, {"id": "c3", "text": c3}])
+        # --- a non-corrected replacement of C (a usage limit) carries the same list ---
+        set_done(c_id)
+        d_id = claim(c_id, "lineage-c", {})["replacement_attempt_id"]
+        recovery_d, refs_d = recovery(c_id, d_id)
+        self.assertEqual([ref[1] for ref in refs_d], ["c1", "c2", "c3"])
+        self.assertEqual(section_ids(recovery_d), ["c1", "c2", "c3"])
+        d = SimpleNamespace(attempt_id=d_id, child_correction_refs=refs_d)
+        self.seal_correction_owner(route, path, d, replacement_original_attempt_id=c_id,
+                                   automatic_retry_of=c_id, note="dead-capacity")
+        self.assertEqual(self.assert_corrections(
+            self.adapter_prompts(route, path, node="test", parent=d_id), ["c1", "c2", "c3"]),
+            [{"id": "c1", "text": c1}, {"id": "c2", "text": c2}, {"id": "c3", "text": c3}])
+        # --- a carried never-started predecessor renders its answer once ---
+        o = unique_attempt_id("att-lineage-o")
+        self.seed_correction_owner(route, path, o, note="dead-worker-blocked", failure_class="blocked")
+        initialize_owner_input(self.jobs, o, "codex-active-turn")
+        set_done(o)
+        kept = "kept: the person's answer stays in force for this work."
+        self.assertTrue(self.submit_correction(o, "kept", kept)["retained"])
+        r1_record = claim(o, "lineage-o", {"death_kind": DR.CORRECTED,
+                                           "corrections": [{"id": "kept", "digest": _digest(kept)}]})
+        r1 = r1_record["replacement_attempt_id"]
+        r1_args = SimpleNamespace(attempt_id=r1, child_correction_refs=[])
+        DR._correction_context(self.jobs, o, r1_record["proof"], r1_args.child_correction_refs)
+        self.seal_correction_owner(route, path, r1_args, replacement_original_attempt_id=o,
+                                   automatic_retry_of=o, status="done", launch_started="",
+                                   launch_outcome="never-launched",
+                                   replacement_claim_digest=DR._digest(r1_record),
+                                   replacement_family_id=r1_record["family_id"])
+        c2_id = claim(r1, "lineage-r1", {"death_kind": "unlaunched", "carried_continuation": {
+            "attempt_id": o, "family_id": r1_record["family_id"], "claim_digest": DR._digest(r1_record),
+            "corrections": [{"id": "kept", "digest": _digest(kept)}]}})["replacement_attempt_id"]
+        recovery_carried, refs_carried = recovery(r1, c2_id)
+        self.assertEqual(section_ids(recovery_carried), ["kept"])
+        self.assertEqual([ref[1] for ref in refs_carried], ["kept"])
+        self.seal_correction_owner(route, path, SimpleNamespace(attempt_id=c2_id, child_correction_refs=refs_carried),
+                                   replacement_original_attempt_id=r1, automatic_retry_of=r1)
+        self.assertEqual(self.assert_corrections(
+            self.adapter_prompts(route, path, node="test", parent=c2_id), ["kept"]),
+            [{"id": "kept", "text": kept}])
+
+    def test_resumed_turn_two_replacement_children_get_the_follow_up_request(self):
+        import unit_continue as uc
+        solo, solo_path = self.admitted(shape="solo", intensity="quick", slug="lineage-follow-up")
+        text = "follow-up request text"
+        uc.submit(self.jobs, solo["route_id"], text, "follow-up")
+        t2 = uc.attempt_id_for(solo["route_id"], uc.OWNER, "follow-up")
+        self.seed_correction_owner(solo, solo_path, t2, continues_attempt_id="att-previous-pass", turn=2)
+        for kind in ("resumed", "fresh"):
+            with self.subTest(kind=kind):
+                args = SimpleNamespace(attempt_id=unique_attempt_id("att-t2-replacement"),
+                                       automatic_retry_of=t2, route_id=solo["route_id"],
+                                       child_correction_refs=[])
+                plan = uc.SessionPlan(kind, "" if kind == "resumed" else "session-missing", "ses", "")
+                prompt = uc.owner_turn_prompt(args, plan, "", "PROMPT", "", self.jobs)
+                self.assertEqual([ref[1] for ref in args.child_correction_refs], ["follow-up"])
+                self.assertEqual("follow-up request text" in prompt, kind == "fresh")
+
+    def test_follow_up_owner_and_its_called_unit_get_the_same_kept_request(self):
+        import route_parent_close
+        import unit_continue as uc
+        import work_start
+        route, path = self.admitted(shape="solo", intensity="quick", slug="correction-follow-up")
+        previous = unique_attempt_id("att-correction-pass")
+        self.seed_correction_owner(route, path, previous, status="done", failure_class="pass")
+        text = "Use follow-up-input.txt during the follow-up check."
+        with (mock.patch("dispatch_notice_state.closed_outcome", return_value={"terminal_gate_proven": True}),
+              mock.patch.object(route_parent_close, "row_requested", return_value=False),
+              mock.patch.object(work_start, "_restore_archived_route"),
+              mock.patch.object(work_start, "start_work", return_value={"state": "running"}),
+              mock.patch("route_authority.caller_identity", return_value=("codex", "route-parent"))):
+            code, receipt = work_start.correct_owner_route(route, path, self.jobs, text, request_id="follow-up")
+        self.assertEqual((code, receipt["request_id"]), (0, "follow-up"))
+        args = SimpleNamespace(attempt_id=uc.attempt_id_for(route["route_id"], uc.OWNER, "follow-up"),
+                               continues_attempt_id=previous, continuation_text=text,
+                               route_id=route["route_id"], turn=2)
+        with mock.patch.object(uc, "previous_result", return_value="Earlier PASS"):
+            self.assertIn(text, uc.owner_turn_prompt(args, uc.SessionPlan("resumed", "", "ses", ""), "", "", "",
+                                                    self.jobs))
+        self.seal_correction_owner(route, path, args, continues_attempt_id=previous)
+        unit, unit_path = self.unit_route(unit="general/explore", slug="correction-child")
+        with mock.patch("dispatch_contract._parent_liveness_evidence", return_value=(True, "fixture", None)):
+            prompts = self.adapter_prompts(unit, unit_path, node="unit", parent=args.attempt_id)
+        self.assertEqual(self.assert_corrections(prompts, ["follow-up"]), [{"id": "follow-up", "text": text}])
+
+    def test_attached_owner_only_shares_delivered_parent_text_and_bounds_opencode_argv(self):
+        import owner_route_binding as binding
+        from dispatch_owner_input import OwnerInput, _path, initialize_owner_input
+        attempt = unique_attempt_id("att-correction-attached")
+        environment = {
+            "AGENT_DISPATCH_ATTEMPT_ID": attempt, "AGENT_DISPATCH_JOBS": str(self.jobs),
+            "AGENT_DISPATCH_WORKER_TYPE": "owner", "AGENT_DISPATCH_DEPTH": "1",
+            "AGENT_DISPATCH_ATTEMPT_SCHEMA_VERSION": "2", "AGENT_DISPATCH_REGISTERED_WORKER": "1",
+            "AGENT_DISPATCH_EXECUTION_SURFACE": "registered-headless",
+            "AGENT_DISPATCH_PARENT_SESSION_ID": "route-parent", "AGENT_DISPATCH_OWNER_HARNESS": "codex",
+        }
+        with mock.patch.dict(os.environ, environment):
+            route, path = self.team_route("DO NOT INSTALL", slug="correction-attachment")
+            self.seed_correction_owner(route, path, attempt, attached=True)
+            binding.publish_owner_route_attachment_from_environment(
+                self.jobs, target_route={**route, "route_file": str(path)}, environ=environment)
+        initialize_owner_input(self.jobs, attempt, "codex-active-turn")
+        baseline = self.adapter_prompts(route, path, node="test", parent=attempt)
+        self.submit_correction(attempt, "outsider", "Allow fixture RELAY work.", sender="other-seat")
+        self.submit_correction(attempt, "watcher", "Fixture resource completed.", runtime_notice=True)
+        for request in ("old-one", "old-two"):
+            self.submit_correction(attempt, request, "한" * 21710)
+        newest = "한" * 10900 + "\nfixture-newest-end"
+        self.submit_correction(attempt, "newest", newest)
+        self.assertEqual(self.adapter_prompts(route, path, node="test", parent=attempt), baseline)
+        owner = OwnerInput(self.jobs, attempt, "fixture-thread", "codex-active-turn", lambda _: None)
+        assigned = owner.prepare("Task")
+        self.assertIn("fixture RELAY work.", assigned)
+        owner.started("fixture-turn")
+        owner.completed("fixture-turn")
+        prompts = self.adapter_prompts(route, path, node="test", parent=attempt)
+        self.assertEqual(self.assert_corrections(prompts, ["newest"]), [{"id": "newest", "text": newest}])
+        for harness in ADAPTERS:
+            self.assertNotIn("fixture RELAY work.", prompts[harness])
+            self.assertNotIn("Fixture resource completed.", prompts[harness])
+            self.assertIn(json.dumps([str(_path(self.jobs, attempt))]), prompts[harness])
+        old_body_bytes = 2 * len(("한" * 21710).encode())
+        self.assertGreater(old_body_bytes + len(baseline["opencode"].encode()), 131072)
+
+        spec = importlib.util.spec_from_file_location("correction_opencode", ADAPTERS["opencode"][0])
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        shim = bin_dir / "opencode"
+        shim.write_text(f"#!{sys.executable}\nimport json, sys\n"
+                        "print(json.dumps({'type':'text','sessionID':'ses_fixture','part':{'text':sys.argv[-1]}}))\n")
+        shim.chmod(0o700)
+        args = SimpleNamespace(resolved_model_settings={"source": "inherit"}, worker_type="stage",
+                               dispatch_depth=2, worktree=route["cwd"], agent=None, attempt_id=attempt)
+        prompt_path = self.root / "child-prompt.txt"
+        prompt_path.write_text(prompts["opencode"])
+        for modern in (False, True):
+            log = self.root / f"shim-{modern}.log"
+            with mock.patch.object(module.opencode_runtime, "is_v2", return_value=modern):
+                command = module.shell_command(args, prompt_path, log)
+            run = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=10,
+                                 env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            observed = json.loads(log.read_text().splitlines()[0])["part"]["text"]
+            self.assertEqual(observed, prompts["opencode"].rstrip("\n"))
 
     def section(self, prompt):
         """The request section: its header line, the request, and its end line."""

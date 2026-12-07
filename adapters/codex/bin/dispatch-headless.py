@@ -943,7 +943,7 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         command += ["--model-context-window", args.resolved_model_settings["context_window"]]
         return _writer_shell_command(command, getattr(args, "command_attempt_id", ""),
                                      prompt_path, log_path)
-    from verification_runtime import bound_lab_context
+    from verification_runtime import bound_lab_context, bound_verification_unit
     if bound_lab_context(args) is not None:
         # A legacy exec config can override a named profile with sandbox_mode.
         # This requirement uses the negotiated App Server profile selector.
@@ -1017,6 +1017,10 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
             )
             if profile is None:
                 raise RuntimeError("codex-non-git-recordish-profile-unsupported")
+            if unit := bound_verification_unit(args):
+                profile, args.local_network = code_stage_profile_config(
+                    args.worktree, write_roots, effective_runtime_sandbox(args),
+                    args.nested_headless_network, route=unit["route"], node_id=unit["node_id"], base_profile=profile)
             cmd += ["--skip-git-repo-check", *config_arguments(frame_repository.runtime_paths(profile))]
     else:
         stage_route = None

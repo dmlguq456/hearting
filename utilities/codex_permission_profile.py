@@ -179,21 +179,22 @@ def commit_profile_config(worktree: str, writable_roots: list[str],
 
 def code_stage_profile_config(worktree: str, writable_roots: list[str], sandbox: str,
                               network: bool, *, primary_commit: bool = False,
-                              route: dict | None = None, node_id: str | None = None
+                              route: dict | None = None, node_id: str | None = None,
+                              base_profile: dict | None = None,
                               ) -> tuple[dict | None, str]:
     """Return (profile, local_network) with local_network in {"applied","unavailable","not-applicable"}.
 
     The profile is the stage's current approved write profile. For an approved
-    code-execute/code-test stage whose localhost scope can be realized, only
+    code stage or standalone verification unit, only
     the network table changes: filesystem and `extends` stay as approved. Lab
     review keeps its own read-only profile, and a stage that already has
     general network (owner, GPU) is left exactly as it was.
     """
-    profile = commit_profile_config(worktree, writable_roots, sandbox, network,
-                                    primary_commit=primary_commit)
+    profile = base_profile if base_profile is not None else commit_profile_config(
+        worktree, writable_roots, sandbox, network, primary_commit=primary_commit)
     if route is None or node_id is None or network:
         return profile, "not-applicable"
-    from verification_runtime import lab_browser_node, local_network_projection
+    from verification_runtime import lab_browser_node, local_network_projection, verification_unit_node
     if lab_browser_node(route, node_id) is not None:
         return profile, "not-applicable"
     projection = local_network_projection(route, node_id, "codex", sandbox=sandbox)
@@ -210,9 +211,14 @@ def code_stage_profile_config(worktree: str, writable_roots: list[str], sandbox:
             filesystem[str(git_dir)] = "read"
         profile = _profile(filesystem, False)
     name = profile["default_permissions"]
+    local_network = dict(LOCAL_NETWORK)
+    if verification_unit_node(route, node_id) is not None:
+        # Fixtures use loopback in the command namespace. The host-side proxy
+        # must not forward to any host listener, including other localhost ports.
+        local_network.update(domains={}, dangerously_allow_all_unix_sockets=False)
     profile = {**profile, "permissions": {**profile["permissions"]}}
     profile["permissions"][name] = {**profile["permissions"][name],
-                                    "network": dict(LOCAL_NETWORK)}
+                                    "network": local_network}
     profile["features"] = dict(LOCAL_NETWORK_FEATURES)
     return profile, "applied"
 

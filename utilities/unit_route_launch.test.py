@@ -223,6 +223,44 @@ class UnitStartTest(UnitLegBase):
                 self.assertEqual(self.commands, [])
 
 
+class UnitVerificationStartTest(UnitLegBase):
+    def test_registered_verification_units_keep_general_network_off(self):
+        from codex_permission_profile import code_stage_profile_config
+        from dispatch_contract_base import codex_owner_network_posture
+
+        for unit in ("qa/test", "qa/code-review", "qa/security-review"):
+            with self.subTest(unit=unit):
+                route, path = self.unit_route(unit, slug=unit.replace("/", "-"), field="code")
+                jobs = Path(self.root) / "jobs.log"
+                jobs.write_text("")
+
+                def launch(command, **kwargs):
+                    sealed = json.loads(path.read_text())
+                    node = sealed["nodes"][0]
+                    network = codex_owner_network_posture(
+                        dispatch_depth=node["dispatch_depth"], worker_type=node["worker_type"],
+                        sandbox="workspace-write")
+                    self.assertFalse(network)
+                    with mock.patch("verification_runtime.sys.platform", "linux"), \
+                         mock.patch("codex_permission_profile.local_verification_available", return_value=True):
+                        profile, status = code_stage_profile_config(
+                            sealed["cwd"], [str(self.root)], "workspace-write", network,
+                            route=sealed, node_id=node["id"])
+                    if unit == "qa/security-review":
+                        self.assertEqual(status, "not-applicable")
+                    else:
+                        self.assertEqual(status, "applied")
+                        body = profile["permissions"][profile["default_permissions"]]
+                        self.assertTrue(body["network"]["allow_local_binding"])
+                        self.assertEqual(body["network"]["domains"], {})
+                        self.assertFalse(body["network"]["dangerously_allow_all_unix_sockets"])
+                    return subprocess.CompletedProcess(command, 65, "check=failed\nreason=fixture\n", "")
+
+                with mock.patch.object(W, "default_parent_session_id", return_value="parent"), \
+                     mock.patch.object(W, "prepare_task_request", return_value=None):
+                    W.start_work(route, path, jobs, run=launch)
+
+
 class UnitAgainTest(UnitLegBase):
     def test_the_compose_again_command_of_an_autoclosed_unit_route_names_its_unit(self):
         route, _ = self.unit_route()
