@@ -95,7 +95,7 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
                     turn = {"busy": "working", "idle": "idle"}.get(record.get("status"))
         transcript = claude._newest_transcript_path(home, cwd, sid)
         if transcript:
-            sess.model, sess.effort, _at = claude._subagent_budget(transcript)
+            sess.model, sess.effort, _at = claude._last_reply(transcript)
         tap_path = Path(home) / ".statusline" / (sid + ".json")
         paths.append(tap_path)
         try:
@@ -104,7 +104,7 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
             callback = None
             unread.extend(_TAP_CELLS + _TAP_QUOTA)
         if callback:
-            claude._apply_statusline(sess, callback)
+            claude._apply_statusline(sess, callback, transcript, tap_path)
             # Native context use is distinct from the compaction-trigger %.
             sess.ctx_pct = _claude_percentage(callback)
     elif harness == "codex":
