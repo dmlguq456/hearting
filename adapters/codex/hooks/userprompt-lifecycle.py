@@ -617,12 +617,23 @@ def main() -> int:
     ackable = set()
     try:
         batches, receipt_parts = native_queue_prompt_receipts(sid, read_context=discovery_context)
-        from dispatch_session_sweep import retain_receiving_turn
+        from dispatch_session_sweep import delivery_context, release_claims, retain_receiving_turn
         ackable = retain_receiving_turn(
             batches, interaction_sid,
             native_receiving_turn(payload, interaction_sid),
             request_context=current_prompt,
         )
+        # As in the turn carrier, a completion this prompt cannot ACK is shown once per session and
+        # handed back pending at once, so neither the next prompt nor the claim lease repeats it.
+        import codex_turn_carrier as carrier
+        unacked = lambda root, record: (str(root), record.get("delivery_id")) not in ackable  # noqa: E731
+        held = [(root, [r for r in records if unacked(root, r)]) for root, records in batches]
+        release_claims(sid, held, "codex-native-queue", reason="codex-prompt-unbound")
+        seen = carrier.shown_unbound(sid) if any(records for _root, records in held) else set()
+        kept = [(root, fresh) for root, records in batches if (fresh := [
+            r for r in records if not unacked(root, r) or r.get("delivery_id") not in seen])]
+        if kept != batches:
+            batches, receipt_parts = kept, [delivery_context(kept)] if kept else []
     except Exception:
         receipt_parts = []
     parts = []
@@ -677,6 +688,11 @@ def main() -> int:
             ack_delivered(root, interaction_sid, retained,
                           acked_by="codex-native-prompt:" + interaction_sid)
             received.extend(retained)
+    try:
+        carrier.note_shown_unbound(sid, [r.get("delivery_id") for root, records in batches
+                                         for r in records if unacked(root, r)])
+    except Exception:
+        pass
     note_turn_received(interaction_sid, first_string(payload, "turn_id"), received, current_prompt)
     return 0
 
