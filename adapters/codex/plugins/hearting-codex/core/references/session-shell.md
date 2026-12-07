@@ -273,7 +273,12 @@ from the list as read, by harness and session id, through the existing steward c
 target, and refused it arms no watch; `watch` for a new check, `release_steward_target` for one taken off), after this window
 and the targets are read again; TURN OFF lets every target go, then `steward off` (a target not let go stops it there). Each
 row sent is then told ✓ or ✕ from the relation read again (a release that failed stays ✕), never from a command's exit code,
-and the flag follows at once; the work is waited for however long it takes. Its keys, lines and reasons are the panel's
+and the flag follows at once; the work is waited for however long it takes. What it changed is then told through `peer-steward
+prompt`'s own path (piece E; sealed, recorded, its pending row on the delivery duty), by harness and session id: one notice to
+the steward (what it took and let go, the role on or off) and one to each target taken or let go, none for a row that failed or
+did not change; a person typing there keeps it waiting (the existing delivery rules), and an identical one still waiting is
+reused. Under the buttons `✉ [34] · notice waiting` stands for such a row until its receipt, as of the list's reading; a notice
+that could not be queued is one line, the relation as saved. Its keys, lines and reasons are the panel's
 words (`labels`, English or Korean); the title and the two buttons are fixed words. Right of that head the border is the line alone:
 the gear `⚙` stands on the panel's last row inside, three cells left of the fold button `▾`
 at its right end, beside 5h/7d and the model windows (`5h … │ 7d … │

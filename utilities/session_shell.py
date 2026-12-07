@@ -1677,7 +1677,7 @@ def _panel_steward(binding, request):
     from fleet.session_panel import steward_choices
     harness, sid, step = binding["harness"], binding["sid"], request.get("step")
     if step == "read":
-        return {"ok": True, **steward_choices(harness, sid)}
+        return {"ok": True, **_steward_waiting(harness, sid, steward_choices(harness, sid))}
     changes = request.get("changes") if step == "save" else []
     if step not in ("save", "off") or not isinstance(changes, list) or len(changes) > 64 or not all(
             isinstance(change, dict) and change.get("harness") in HARNESSES and isinstance(change.get("sid"), str)
@@ -1723,15 +1723,55 @@ def _panel_steward(binding, request):
             reasons["off"] = "not-off"
     after = steward_choices(harness, sid)
     held = {(row["harness"], row["sid"]) for row in after["rows"] if row["held"]}
-    results = []
+    results, moved = [], {True: [], False: []}
     for h, s, want in ((c["harness"], c["sid"], c["want"]) for c in changes):
         ok = ((h, s) in held) == want and (h, s) not in failed
         results.append({"harness": h, "sid": s, "tag": (known.get((h, s)) or {}).get("tag"), "ok": ok,
                         "reason": "" if ok else reasons.get((h, s), "")})
-    # Piece E (telling the steward and each target what changed) attaches here: the `results` whose `ok` is true are the
-    # changes the relation now shows.
+        if ok and bool((known.get((h, s)) or {}).get("held")) != want:   # a ✓ that the relation read before did not show
+            moved[want].append((h, s, results[-1]["tag"]))
+    # Piece E: the steward and each target taken or let go are told what changed; a notice not registered changes no relation.
+    role = "" if before["steward"] == after["steward"] else "on" if after["steward"] else "off"
+    lost = _steward_notices(steward, harness, sid, moved[True], moved[False], role)
     note = reasons.get("off", "") if step == "off" else "" if after["steward"] else reasons.get("on", "")
-    return {"ok": True, "steward": after["steward"], "rows": after["rows"], "results": results, "note": note}
+    return {"ok": True, **_steward_waiting(harness, sid, after), "results": results, "note": note or ("notice-failed" if lost else "")}
+
+
+def _steward_notices(steward, harness, sid, taken, released, role):
+    """Piece E (12-07): what a SAVE or TURN OFF changed (``taken``/``released``: ``(harness, sid, tag)``; ``role``: ``on``, ``off``
+    or ``""``), told once to the steward and once to each target by harness and session id through `peer-steward prompt`'s own
+    path: sealed and recorded, its pending row handed to the delivery duty, held while a person types there, an identical
+    pending notice reused. True when one was not registered."""
+    import contextlib
+    import io
+    from fleet.config import ui_text
+    from fleet.session_tags import assigned_tag
+    name = lambda h, s, tag=None: ("[%s] " % tag if tag else "") + "%s:%s" % (h, s)
+    parts = [ui_text("peer.steward_panel." + role)] if role else []
+    parts += [ui_text("peer.steward_panel." + key, targets=", ".join(name(*row) for row in rows))
+              for key, rows in (("took", taken), ("let_go", released)) if rows]
+    notices = [(harness, sid, ui_text("peer.steward_panel.steward", changes="; ".join(parts)))] if parts else []
+    notices += [(h, s, ui_text("peer.steward_panel.target_" + key, steward=name(harness, sid, assigned_tag(harness, sid))))
+                for key, rows in (("took", taken), ("let_go", released)) for h, s, _tag in rows]
+    lost = False
+    for h, s, body in notices:
+        # (Whatever fails here, the relation stands; the popup says a notice is missing.)
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()), contextlib.suppress(Exception, SystemExit):
+            steward.cmd_prompt(steward.build_parser().parse_args(["prompt", "%s:%s" % (h, s), body, "--ref", "steward-panel"]),
+                               resolved_recipient={"harness": h, "session_id": s})
+        lost = lost or " ref=" not in out.getvalue()   # `prompted=… ref=<ref>`: sealed, and kept until its session takes it
+    return lost
+
+
+def _steward_waiting(harness, sid, choices):
+    """The popup's list, each row with ``notice``: whether a notice this steward's panel sent it (`steward-panel`) still waits
+    for its session (a person typing there, say). Its receipt clears it on the next read."""
+    try:
+        waiting = {(row["to"].get("harness"), row["to"].get("session_id")) for row in _peer_message()._pending_rows(ref="steward-panel")
+                   if (row["from"].get("harness"), row["from"].get("session_id")) == (harness, sid)}
+    except Exception:  # noqa: BLE001 -- a mark unread never fails the list or the save's answer
+        waiting = set()
+    return {**choices, "rows": [{**row, "notice": (row["harness"], row["sid"]) in waiting} for row in choices["rows"]]}
 
 
 def _block_answer(binding, request):
