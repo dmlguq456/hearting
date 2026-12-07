@@ -1281,6 +1281,14 @@ print(json.dumps(out))
                 supervisor.configure_permission_profiles(app_args, ["codex", "app-server"])
                 self.assertEqual(profiles.config_arguments(app_args.native_permission_profile)[1::2], expected_args)
 
+                # The registered start passes the node through the environment, not an argument.
+                env_args = argparse.Namespace(**{key: value for key, value in vars(args).items()
+                                                 if key != "route_node"},
+                                              writable_root=roots, network_access=False)
+                with mock.patch.dict(os.environ, {"AGENT_ROUTE_NODE": node["id"]}):
+                    supervisor.configure_permission_profiles(env_args, ["codex", "app-server"])
+                self.assertEqual(profiles.config_arguments(env_args.native_permission_profile)[1::2], expected_args)
+
     def test_darwin_git_unit_keeps_its_existing_profile(self):
         import verification_runtime as V
         route = {**self.route, "capability": "unit", "nodes": [

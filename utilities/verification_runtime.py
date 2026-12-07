@@ -141,10 +141,11 @@ def bound_lab_context(args, environ=None) -> dict | None:
 
 def bound_verification_unit(args) -> dict | None:
     """Select the same standalone scope for the non-Git write profile."""
-    if sys.platform != "linux" or getattr(args, "route_node", None) != "unit":
+    if sys.platform != "linux":
         return None
     bound = bound_route_node(args)
-    if bound and verification_unit_node(bound["route"], bound["node_id"]) is not None:
+    if bound and bound["node_id"] == "unit" and \
+            verification_unit_node(bound["route"], bound["node_id"]) is not None:
         return bound
     return None
 
