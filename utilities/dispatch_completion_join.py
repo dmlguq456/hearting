@@ -1438,9 +1438,7 @@ def _group_gap_starts(receipt: dict, jobs: str) -> dict[str, str]:
                 found[key] = ""
                 _record, partial = batch.discover_unstarted_partial_group(
                     Path(jobs), route, batch.parallel_nodes(route, group), group)
-                pinned = bool(batch.sealed_pin_harness(route, worker_type="review"))
-                if (partial is not None
-                        and batch.partial_gap_lineage(Path(jobs), partial, allow_capacity=pinned)["seal"] is None):
+                if partial is not None and batch.partial_gap_lineage(Path(jobs), partial)["seal"] is None:
                     found[key] = ("Next ready (continues only the leg that ended without a result; passed peers "
                                   "are kept): " + worker_bootstrap.route_start_command(route_file, partial["gap_leg_id"]))
             if found[key]:

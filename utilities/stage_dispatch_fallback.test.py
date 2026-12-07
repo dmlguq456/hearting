@@ -4954,6 +4954,16 @@ class FallbackTest(unittest.TestCase):
     # a pin for another target is not a worker pin
     route["selection_pins"]={"contract_version":1,"owner":{"harness":"claude","model":None,"effort":None}}
     self.assertEqual(self.skipped(self.ordered(route,node)[0]),([],[]))
+ def test_a_pin_carried_to_the_next_leg_filters_only_review_steps(self):
+  for allocation in (False,True):
+   with self.subTest(allocation=allocation):
+    route=self.pin_route("codex",allocation)
+    route["route_plan"]={"index":1}
+    node=self.pin_node("claude")
+    stage=self.ordered(route,{**node,"kind":"stage-worker"})[0]
+    self.assertEqual(self.skipped(stage),([],[]))
+    review=self.ordered(route,{**node,"kind":"review-worker"})[0]
+    self.assertEqual(self.launchable(review),["codex"])
  def test_a_failed_pinned_harness_stops_with_worker_pin_unavailable(self):
   with self.dispatch_env():
    path,route,_node=self.standard_route()

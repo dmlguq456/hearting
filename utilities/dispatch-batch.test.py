@@ -1894,12 +1894,8 @@ class DispatchBatchTest(unittest.TestCase):
         self.route["parallel_groups"] = [{"id": "plan", "width": 2, "join_policy": "all",
                                           "members": ["plan", "plan-replica"]}]
         if pin:
-            import route_identity
-
             self.route["selection_pins"] = {"contract_version": 1,
                                             "worker": {"harness": pin, "model": None, "effort": None}}
-            self.route["route_hash"] = route_identity.route_hash(self.route)
-            self.route_path.write_text(json.dumps(self.route), encoding="utf-8")
         codex, claude = self.legs()
         ordered = [claude, codex]  # the peer first, the gap second
         self.seal_original_input(source_legs=ordered)
@@ -1910,7 +1906,7 @@ class DispatchBatchTest(unittest.TestCase):
         return claude, codex, partial
 
     def _run_group_start(self, partial, *, parent_attempt=PARENT_FIXTURE, process="quiescent",
-                         patches=(), limits=None):
+                         patches=()):
         """The plain group `start` (no --continuation): the start an owner's Route steps print."""
         output = io.StringIO()
 
@@ -1957,7 +1953,7 @@ class DispatchBatchTest(unittest.TestCase):
             stack.enter_context(process_state(process))
             for patch in patches:
                 stack.enter_context(patch)
-            with mock.patch("dispatch_capacity_evidence.active_limits", return_value=limits or {}), \
+            with mock.patch("dispatch_capacity_evidence.active_limits", return_value={}), \
                     contextlib.redirect_stdout(output):
                 rc = BATCH.main(self.argv())
         receipt = json.loads(next(line for line in reversed(output.getvalue().splitlines())
@@ -2162,46 +2158,6 @@ class DispatchBatchTest(unittest.TestCase):
                          (70, "partial-failure", None, None), receipt)
         assign.assert_not_called(); reserve.assert_not_called(); popen.assert_not_called()
         self.assertFalse(BATCH._partial_seal_path(self.jobs, partial, 1).exists())
-
-    def test_a_usage_stopped_gap_waits_for_its_pin_then_launches_only_that_gap(self):
-        peer, gap, partial = self._launched_gap_fixture("dead-capacity,failure_class=capacity", pin="opencode")
-        reset = 4070908800
-        rc, receipt, reserve, popen, _ = self._run_group_start(
-            partial, limits={"opencode": {"reset_epoch": reset}})
-        self.assertEqual((rc, receipt["reason"], receipt["next_action"]),
-                         (75, "batch-pending-hard-limit", "same-command"), receipt)
-        self.assertIn(f"quota-until-{reset}", receipt["detail"])
-        reserve.assert_not_called()
-        popen.assert_not_called()
-        self.assertFalse(BATCH._partial_seal_path(self.jobs, partial, 1).exists())
-
-        limits = {"codex": {"reset_epoch": reset}}
-        rc, receipt, reserve, popen, _ = self._run_group_start(partial, limits=limits)
-        self.assertEqual((rc, receipt["state"]), (0, "idempotent-mixed"), receipt)
-        pending, = reserve.call_args.args[2]
-        self.assertEqual((pending["node"], pending["adapter"]), (gap["node"], "opencode"))
-        self.assertEqual(pending["attempt_id"], partial["replacement_attempt_id"])
-        self.assertEqual([row["attempt_id"] for row in reserve.call_args.kwargs["peers"]],
-                         [peer["attempt_id"]])
-        popen.assert_called_once()
-
-        reservation = reserve.call_args.kwargs
-        self.assertEqual(reservation["replacement_seal"]["excluded_harnesses"], [])
-        spec = importlib.util.spec_from_file_location("test_capacity_governor", ROOT / "utilities/model-worker-governor.py")
-        governor = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(governor)
-        with process_state("quiescent"):
-            proof = governor._validate_partial_replacement(
-                *(reservation[key] for key in ("manifest", "manifest_digest", "source_manifest",
-                                               "continuation", "replacement_seal", "peers")))
-        self.assertEqual(proof[3], gap["attempt_id"])
-
-        # Later starts recognize the in-flight replacement and retain the successful peer.
-        launched = {**gap, **{key: pending[key] for key in ("attempt_id", "adapter", "hop", "ordinal")}}
-        self.write_existing(launched, status="running", all_legs=[peer, launched])
-        _, _, reserve, popen, _ = self._run_group_start(partial, limits=limits)
-        reserve.assert_not_called()
-        popen.assert_not_called()
 
     def test_a_changed_peer_proof_starts_no_second_leg_beside_an_open_successor(self):
         claude, codex, partial = self._launched_gap_fixture()
@@ -3399,6 +3355,20 @@ class DispatchBatchTest(unittest.TestCase):
             with self.subTest(pins=route.get("selection_pins")):
                 rows, _independence, _diagnostics = self._assign_gated(route)
                 self.assertNotIn("claude", {row[1] for row in rows})
+
+    def test_a_later_plan_legs_pin_applies_only_to_review_members(self):
+        route = self._pinned_balanced_route(pin="claude")
+        route["route_plan"] = {"index": 1}
+        for node in route["nodes"]:
+            node["kind"] = "stage-worker"
+        rows, _, _ = self._assign_gated(route)
+        self.assertNotIn("claude", {row[1] for row in rows})
+        for node in route["nodes"]:
+            node["kind"] = "review-worker"
+        rows, _, _ = self._assign_gated(route)
+        self.assertEqual({row[1] for row in rows}, {"claude"})
+        rows, _, _ = self._assign_gated(route, limits={"claude": {"reset_epoch": 9999999999}})
+        self.assertNotIn("claude", {row[1] for row in rows})
 
     def test_a_sealed_worker_pin_at_its_limit_or_without_evidence_keeps_todays_placement(self):
         route = self._pinned_balanced_route(pin="claude")

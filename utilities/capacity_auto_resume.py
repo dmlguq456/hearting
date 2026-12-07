@@ -245,7 +245,9 @@ def _write(path: Path, record: dict) -> None:
 
 
 def _cleared(record: dict) -> bool:
-    """Recheck the launch target of a paused usage limit, including later pin changes."""
+    """True once the usage gate, asked as a launch decision, reports the record's harness `ok` for a
+    paused usage limit. The allocation usage gate (not a usage limit) and a harness whose reader
+    cannot say `ok` keep waiting for the deadline."""
     harness = record.get("harness")
     if (record.get("cause") != "capacity" or not harness
             or record.get("usage_state") == "allocation-usage-gate"):
@@ -254,20 +256,8 @@ def _cleared(record: dict) -> bool:
         from dispatch_capacity_evidence import attempt_model, usage_states
         if record.get("unit_route_hash"):
             from dispatch_completion_join import exact_attempt_row
-            from dispatch_replacement import _route, unit_capacity_target
-
-            jobs, attempt = Path(record["jobs"]), record["source_attempt_id"]
-            source = exact_attempt_row(jobs, attempt).metadata
-            path, route = _route(jobs, attempt, source)
-            if (path.resolve() != Path(record["route_file"]).resolve()
-                    or route["route_hash"] != record["unit_route_hash"]
-                    or route["route_id"] != record["route_id"]):
-                return False
-            target, model = unit_capacity_target(route, source)
-            if target:
-                harness = target
-            elif source.get("harness") == harness:
-                model = source.get("model")
+            source = exact_attempt_row(Path(record["jobs"]), record["source_attempt_id"]).metadata
+            model = source.get("model") if source.get("harness") == harness else None
         else:
             model = attempt_model(record["jobs"], record.get("source_attempt_id") or "")
         if not model:

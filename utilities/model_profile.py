@@ -733,10 +733,10 @@ def route_selection_pin(route_file, *, worker_type: str | None, adapter: str) ->
     except (OSError, ValueError) as exc:
         raise ModelProfileError(
             f"selection pin route unreadable: {exc}", "selection-pin-route-unreadable") from exc
-    route = route_in_force(route)  # a pin the route's parent changed later is the pin in force
-    pins = route.get("selection_pins") if isinstance(route, dict) else None
-    pin = pins.get(pin_target(worker_type)) if isinstance(pins, dict) else None
-    if not isinstance(pin, dict):
+    from route_authority import selection_pin_for_worker
+
+    pin = selection_pin_for_worker(route, worker_type=worker_type)
+    if not pin:
         return {"status": "none"}
     if pin.get("harness") != adapter:
         return {"status": "harness-mismatch", "pinned_harness": pin.get("harness")}

@@ -1286,9 +1286,9 @@ def _compose_default_owners(pins=None):
 
 
 def _apply_selection_pins(route, pins):
-    """Seal `pins` into `route` and stamp the worker pin on every depth-2 node.
+    """Seal `pins` into `route` and stamp the applicable depth-2 nodes.
 
-    A worker pin H becomes each depth-2 node's `harness_affinity` and moves H to
+    A worker pin H becomes the applicable node's `harness_affinity` and moves H to
     the front of that node's sealed `primary` band (removing it from the other
     bands), so the ordinary affinity consumers pick H first.  The pin leads the
     selection order (CONVENTIONS §2.1): it is ahead of the usage gate, and only
@@ -1310,7 +1310,8 @@ def _apply_selection_pins(route, pins):
         return
     harness = worker["harness"]
     for node in route.get("nodes", []):
-        if node.get("dispatch_depth") != 2:
+        role = "review" if node.get("kind") == "review-worker" else "stage"
+        if node.get("dispatch_depth") != 2 or not ROUTE_AUTHORITY.pin_applies(route, worker_type=role):
             continue
         node["harness_affinity"] = harness
         policy = node.get("harness_policy")

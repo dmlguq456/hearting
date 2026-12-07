@@ -2780,44 +2780,6 @@ def _replacement_argv(record, source, replay, parent_values=None):
     return _canonical_argv(_replace_options(replay['argv'], options, remove=INPUT_OPTIONS))
 
 
-def _is_single_stage_review(source):
-    return (source.get('worker_type') == 'review' and source.get('dispatch_depth') == '2'
-            and not source.get('batch_manifest_sha256') and not route_authority.subsession_row(source))
-
-
-def _moved_review_pin(route, source):
-    if not _is_single_stage_review(source):
-        return None
-    pin = route_authority.selection_pin_rows(route).get('worker')
-    return pin if pin and pin['harness'] != source.get('harness') else None
-
-
-def _checked_review_replay(route, source, harness, argv):
-    """Rebind the original review assignment to a checked tuple for its current pin."""
-    spec = importlib.util.spec_from_file_location('replacement_dispatch_node', ROOT/'utilities/dispatch-node.py')
-    dispatch_node = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(dispatch_node)
-    route = route_authority.route_in_force(route)
-    node = next((node for node in route.get('nodes', []) if node.get('id') == source.get('route_node')), None)
-    if not node or node.get('kind') != 'review-worker' or node.get('parallel_group') or node.get('replica_group'):
-        raise DC.DispatchContractError('replacement-launch-binding-mismatch')
-    try:
-        if (harness not in dispatch_node.current_launch_harnesses()
-                and not route_authority.harness_admitted(route, harness, node=node)):
-            raise DC.DispatchContractError('explicit-adapter-disabled-by-user-policy', harness)
-        parent = dispatch_node.current_parent_identity() or {
-            field: _argv_value(argv, flag) for field, flag in dispatch_node.EVIDENCE_FLAG_MAP.items()
-            if field in dispatch_node.CURRENT_PARENT_ENV
-        }
-        evidence = dispatch_node.bind_dispatch_evidence(route, node, harness, [], parent_identity=parent)
-    except dispatch_node.DispatchNodeError as exc:
-        raise DC.DispatchContractError(exc.reason, str(exc.fields)) from exc
-    remove = (route_authority.REVIEW_RECOVERY_ADAPTER_OPTIONS
-              | route_authority.REVIEW_RECOVERY_EVIDENCE_OPTIONS
-              | set(dispatch_node.EVIDENCE_FLAG_MAP.values()))
-    return _replace_options(argv, {}, remove=remove) + evidence
-
-
 def _command(jobs, record, source, replay):
     root = ROOT.resolve()
     if replay['harness'] not in {'codex','claude','opencode'}:
@@ -2860,13 +2822,7 @@ def _command(jobs, record, source, replay):
                '--automatic-retry-of': record['original_attempt_id'], '--prompt-file': prompt,
                '--jobs': Path(jobs).resolve(), '--worktree': replay['worktree']}
     argv = _replace_options(_replacement_argv(record, source, replay), options)
-    harness = replay['harness']
-    if _is_single_stage_review(source):
-        _, route = _route(jobs, record['original_attempt_id'], source)
-        if moved := _moved_review_pin(route, source):
-            harness = moved['harness']
-            argv = _checked_review_replay(route, source, harness, argv)
-    return [sys.executable,str(root/f'adapters/{harness}/bin/dispatch-headless.py'),*argv]
+    return [sys.executable,str(root/f'adapters/{replay["harness"]}/bin/dispatch-headless.py'),*argv]
 
 
 def _argv_value(argv, flag):
@@ -2950,8 +2906,7 @@ def unit_capacity_pause(jobs, aid, *, read_reset=False):
         death_proof(fields, source, jobs=jobs)
         pin = route_authority.sealed_pin_harness(route, worker_type=source['worker_type'])
         # A movable unit can try the ordinary selector now. A pinned one can report its known reset.
-        hold = _capacity_hold(jobs, source) if pin and read_reset else None
-        result = _capacity_wait(jobs, aid, {**source, 'harness': pin}, hold) if hold else {}
+        result = _capacity_wait(jobs, aid, {**source, 'harness': pin}) if pin and read_reset else {}
         return {**result, 'source_attempt_id': aid, 'route_id': route['route_id'],
                 'route_hash': route['route_hash'], 'route_file': str(path), 'source': source}
     except (OSError, ValueError, KeyError, DC.DispatchContractError):
@@ -2992,11 +2947,8 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
         # The ordinary selector judges the movable candidates. A pinned unit or owner
         # waits at a real limit. Include the unit's model so model-scoped holds are visible.
         if source.get('capability') == 'unit' and pin:
-            pin, pinned_model = unit_capacity_target(route, source)
-            model = model or pinned_model
+            model = model or _candidate_unit_model(source, pin)
         return harness_hold(jobs, pin, model=model, recheck=True) if pin else None
-    if moved := _moved_review_pin(route, source):
-        return harness_hold(jobs, moved['harness'], model=_pinned_candidate_model(source, moved), recheck=True)
     if not harness:
         return None
     if harness not in enabled:
@@ -3126,18 +3078,6 @@ def _candidate_unit_model(source, harness):
     return resolve_runtime_profile(harness, source['model_profile'])[0]['model']
 
 
-def unit_capacity_target(route, source):
-    """The pinned harness and model a paused unit will use on its next start."""
-    pin = route_authority.selection_pin_rows(route).get(route_authority.pin_target(source['worker_type']))
-    if not pin:
-        return None, None
-    return pin['harness'], _pinned_candidate_model(source, pin)
-
-
-def _pinned_candidate_model(source, pin):
-    return pin.get('model') or _candidate_unit_model(source, pin['harness'])
-
-
 def _retry_model(source, kind):
     """The model the replacement will run: the source's own, except a frame-rule transition's lower one."""
     if kind != FRAME_CAPACITY:
@@ -3193,8 +3133,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
             # Nothing is launched yet: limit, drift and cleanup are judged before anything durable is written.
             _, current_route = _route(jobs, aid, source)
             refused = refused_candidate(source) if kind in {"silent", "runtime"} else None
-            moved_review = _moved_review_pin(current_route, source)
-            if not resume_capacity and not moved_review and _fixed_provider_refusal(kind, source):
+            if not resume_capacity and _fixed_provider_refusal(kind, source):
                 # A direct replay has fixed launch inputs. Let the
                 # caller see the failed pair before it chooses a new placement.
                 return _provider_refusal_attention(source)
@@ -3219,8 +3158,6 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
             if hold:
                 if unit and (pin := route_authority.sealed_pin_harness(current_route, worker_type=source['worker_type'])):
                     hold_source = {**source, 'harness': pin}
-                elif moved_review:
-                    hold_source = {**source, 'harness': moved_review['harness']}
                 return _capacity_wait(jobs, aid, hold_source, hold)
             if not unit:
                 _settle_terminal_cleanup(jobs, rows, aid, source)
@@ -3274,7 +3211,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
         try:
             foreground, timeout = _launcher_budget(command, source)
             if (len(command) > 1 and Path(command[1]).name == 'dispatch-headless.py'
-                    and Path(command[1]).parents[1].name not in _current_launch_harnesses()):
+                    and replay['harness'] not in _current_launch_harnesses()):
                 # launch_input/claim already bind this exact historical harness.
                 print('policy_note=disabled-since-admission', file=sys.stderr)
             if foreground and run is subprocess.run:

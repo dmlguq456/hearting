@@ -158,7 +158,7 @@ def run_wrapper(args: argparse.Namespace, command: list[str], *, route=None, nod
         reason, detail = None, ""
         try:
             if harness not in DISPATCH_NODE.current_launch_harnesses():
-                pin = sealed_pin_harness(route, worker_type="stage")
+                pin = sealed_pin_harness(route, worker_type=_pin_role(node))
                 if (harness == replay_harness or
                         harness == pin and harness_admitted(route, harness, node=node)):
                     print("policy_note=disabled-since-admission", file=sys.stderr)
@@ -640,7 +640,11 @@ def _owner_harness(hops: list[dict], parent_identity: dict | None) -> str | None
     return next(iter(native)) if len(native) == 1 else None
 
 
-def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None) -> list[dict]:
+def _pin_role(node):
+    return "review" if (node or {}).get("kind") == "review-worker" else "stage"
+
+
+def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None, *, worker_type="stage") -> list[dict]:
     """Keep a sealed `--pin worker=<harness>` step on that harness.
 
     A headless candidate on another harness is marked ``_worker_pin_skip`` so
@@ -649,7 +653,7 @@ def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None
     when that is the pinned one. Without a pin the hops are returned as they
     are.
     """
-    pin = sealed_pin_harness(route, worker_type="stage")
+    pin = sealed_pin_harness(route, worker_type=worker_type)
     if not pin:
         return hops
     owner = _owner_harness(hops, parent_identity)
@@ -691,7 +695,8 @@ def ordered_fallback_hops(
     if (config.get("schema_version") in {3, 4} and isinstance(allocation, dict)
             and isinstance(allocation.get("harness_order"), list)):
         allowed.intersection_update(allocation["harness_order"])
-    worker_pin = sealed_pin_harness(route, worker_type="stage")
+    worker_type = _pin_role(node)
+    worker_pin = sealed_pin_harness(route, worker_type=worker_type)
     if worker_pin in enabled or harness_admitted(route, worker_pin, node=node):
         allowed.add(worker_pin)  # only its existing checked rows, not other automatic candidates
     hops = []
@@ -715,12 +720,11 @@ def ordered_fallback_hops(
         # Only the allocation path collapses the chain to one row per
         # harness (via headless.setdefault below) and therefore needs the
         # parent filter.
-        return apply_worker_pin(route, hops, parent_identity), None
+        return apply_worker_pin(route, hops, parent_identity, worker_type=worker_type), None
     profile = node.get("model_profile")
     allocation = allocation_for_profile(allocation, profile)
     counts = attempt_counts(jobs, window=int(allocation["window"]), allocation=allocation, profile=profile)
     states = _usage_states(jobs, profile, recheck=recheck)
-    worker_pin = sealed_pin_harness(route, worker_type="stage")
     if worker_pin in states and states[worker_pin].startswith("limited(provider-model-"):
         # A sealed pin is an explicit choice: automatic provider/model
         # eligibility does not move it. Its launcher still refuses a confirmed
@@ -895,7 +899,7 @@ def ordered_fallback_hops(
         ordered.append({**hop, "candidates": [candidate]})
     ordered.extend({**hop, "candidates": [dict(row)]} for hop, row in trailing_rows)
     ordered.extend(tail_hops)
-    return apply_worker_pin(route, ordered, parent_identity), {
+    return apply_worker_pin(route, ordered, parent_identity, worker_type=worker_type), {
         "strategy": allocation["strategy"],
         "window": allocation["window"],
         "allocation": allocation,
@@ -2634,7 +2638,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     if args.automatic_retry_of:
         from dispatch_replacement import SAME_PROVIDER_REFUSAL, refused_profile_harness
         predecessor = next((row for row in prior_rows if row.get("attempt_id") == args.automatic_retry_of), {})
-        pin = (route.get("selection_pins") or {}).get("worker")
+        from route_authority import selection_pin_for_worker
+        pin = selection_pin_for_worker(route, worker_type=_pin_role(node))
         refused_harness = refused_profile_harness(
             predecessor, launch_node.get("model_profile"), pin=pin, source_root=ROOT)
     failed_tuples = set(args.failed_tuple) | set(prior_failures)
@@ -3218,7 +3223,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             if next_line:
                 print(next_line)
             return 79
-    worker_pin = sealed_pin_harness(route, worker_type="stage") if pin_skipped else None
+    worker_pin = sealed_pin_harness(route, worker_type=_pin_role(node)) if pin_skipped else None
     if worker_pin:
         # The pinned harness cannot take this step now, and the step was not
         # moved to another tool: say so in one line instead of "exhausted".
