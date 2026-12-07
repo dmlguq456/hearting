@@ -1668,8 +1668,8 @@ def _panel_steward(binding, request):
     """The steward popup (12-07, panel supervision piece D): its list, or SAVE / TURN OFF through the existing steward
     commands alone, acting for this window's confirmed session: `steward on` (`cmd_steward`) before a first target, `watch`
     for a new check, `release_steward_target` for a check taken off (and, for TURN OFF, for every target before `steward
-    off`, so no open watch brings one back). Each row sent is told from the relation read again afterwards, never from a
-    command's exit code: a watch can arm while its grant is refused."""
+    off`, so no open watch brings one back; a target not let go stops it). Each row sent is told from the relation read again
+    afterwards, never from a command's exit code: a watch can arm while its grant is refused (and a refused `steward on` arms none)."""
     import contextlib
     import io
     from argparse import Namespace
@@ -1690,38 +1690,47 @@ def _panel_steward(binding, request):
     known = {(row["harness"], row["sid"]): row for row in before["rows"]}
     if step == "off":
         changes = [{"harness": h, "sid": s, "want": False} for (h, s), row in known.items() if row["held"]]
-    reasons = {}
-    # A refused grant says `steward=limited` (its census lines carry the holders' own `reason=`); else the command's last reason.
-    why = lambda text, default: "limited" if "steward=limited" in text else (re.findall(r"\breason=(\S+)", text) or [default])[-1]
+    # Each failure is one short reason the panel words (`limited`, `target-gone`, `not-on`, `not-watched`, `not-released`,
+    # `not-off`); a refused grant says `steward=limited`. A release that failed is a ✕ whatever the relation shows.
+    reasons, failed = {}, set()
+    refused = lambda text, other: "limited" if "steward=limited" in text else other
     with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
         steward = _peer_message("peer-steward.py")
         # The caller is the session this window shows (as the Codex turn carrier binds its hook's), never this process's.
         steward._current_session_identity = lambda: (sid, harness)
         # The role comes on for a first target, or for SAVE with nothing changed (a steward of no target yet); a check taken
-        # off alone (a target left in another repository's folder) never turns it on.
+        # off alone (a target left in another repository's folder) never turns it on. Refused, no watch is armed for a new
+        # check (the panel could not take one back: its check would read as the list did).
         if step == "save" and not before["steward"] and (not changes or any(change["want"] for change in changes)):
-            steward.cmd_steward(Namespace(state="on"))
-            reasons["on"] = why(out.getvalue(), "steward-not-on")
+            if steward.cmd_steward(Namespace(state="on")):
+                reasons["on"] = refused(out.getvalue(), "not-on")
         for change in changes:
             key = (change["harness"], change["sid"])
             if change["want"] and key not in known:
                 reasons[key] = "target-gone"
+            elif change["want"] and "on" in reasons:
+                reasons[key] = reasons["on"]
             elif change["want"]:
                 start = len(out.getvalue())
                 steward.cmd_watch(steward.build_parser().parse_args(["watch", "%s:%s" % key]))
-                reasons[key] = why(out.getvalue()[start:], "not-held")
+                reasons[key] = refused(out.getvalue()[start:], "not-watched")
             else:
-                reasons[key] = steward.release_steward_target(harness, sid, *key).get("reason") or "still-held"
-        if step == "off":
-            steward.cmd_steward(Namespace(state="off"))
+                reasons[key] = "not-released"
+                if steward.release_steward_target(harness, sid, *key).get("status") == "failed":
+                    failed.add(key)
+        # TURN OFF stops when a target was not let go: its open watch would bring the role back.
+        if step == "off" and (failed or steward.cmd_steward(Namespace(state="off"))):
+            reasons["off"] = "not-off"
     after = steward_choices(harness, sid)
     held = {(row["harness"], row["sid"]) for row in after["rows"] if row["held"]}
-    results = [{"harness": h, "sid": s, "tag": (known.get((h, s)) or {}).get("tag"), "ok": ((h, s) in held) == want,
-                "reason": "" if ((h, s) in held) == want else reasons.get((h, s), "")}
-               for h, s, want in ((c["harness"], c["sid"], c["want"]) for c in changes)]
+    results = []
+    for h, s, want in ((c["harness"], c["sid"], c["want"]) for c in changes):
+        ok = ((h, s) in held) == want and (h, s) not in failed
+        results.append({"harness": h, "sid": s, "tag": (known.get((h, s)) or {}).get("tag"), "ok": ok,
+                        "reason": "" if ok else reasons.get((h, s), "")})
     # Piece E (telling the steward and each target what changed) attaches here: the `results` whose `ok` is true are the
     # changes the relation now shows.
-    note = "" if after["steward"] or step == "off" else reasons.get("on", "")
+    note = reasons.get("off", "") if step == "off" else "" if after["steward"] else reasons.get("on", "")
     return {"ok": True, "steward": after["steward"], "rows": after["rows"], "results": results, "note": note}
 
 

@@ -92,9 +92,11 @@ function changed(c,kind){
   if(kind==='tab')return args({...c,tab:NEXT[c.tab]});
   if(kind==='question')return args({...c,questions:(c.questions??0)+1});
   const a=args(c);a.model.memory_items.find(m=>m.text.length<40).text=TWO;return a;}
-// (12-07, panel supervision piece D: the top border's head carries the steward button; the screens before it are compared without that row and
-// its press, `test_steward_panel_button_1207.py` pins it.)
-const digest=v=>crypto.createHash('sha256').update(JSON.stringify({...v,rows:v.rows.map((r,i)=>i===0&&String(r[0]?.text).startsWith('┌')?[]:r),
+// (12-07, panel supervision piece D) The head as it stood before the steward button: its `⚐` (no fixture here is a steward), the
+// two cells after it and its press out, the line as long again; the glyph, number and harness are compared as before.
+const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!==' '||r[at+2]?.text!==' ')return r;
+  const out=[...r.slice(0,at),...r.slice(at+3)],line=out.findIndex(p=>/^─+$/.test(p.text));if(line>=0)out[line]={...out[line],text:out[line].text+'───'};return out;};
+const digest=v=>crypto.createHash('sha256').update(JSON.stringify({...v,rows:v.rows.map((r,i)=>i?r:unflag(r)),
   hits:v.hits.filter(h=>h.action!=='steward')})).digest('hex');
 const draw=a=>{globalThis.__calls=0;const v=pv.render(a);return {digest:digest(v),calls:globalThis.__calls};};
 // The other tabs' answer, as the tab drawn asks it.

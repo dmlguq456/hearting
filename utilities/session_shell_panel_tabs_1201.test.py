@@ -63,15 +63,17 @@ const model=c=>({styles,colors:256,tag:'[e9]',repo_side:[P('hearting')],repo:[P(
 const briefOf=c=>()=>(c.questions??1)?{count:c.questions??1,answerable:true,label:'QUESTIONS',
   waits:Array.from({length:c.questions??1},(_,i)=>({word:'answer wait',answerable:true,open:'S4:'+i,line:[P(i?'Which order '+i+'?':'Which order?')]}))}:null;
 const given=JSON.parse(require('fs').readFileSync(0,'utf8')),models=given.models||{};
+// (12-07, panel supervision piece D) The head as it stood before the steward button: its `⚐` (no fixture here is a steward), the
+// two cells after it and its press out, the line as long again; the glyph, number and harness are compared as before.
+const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!==' '||r[at+2]?.text!==' ')return r;
+  const out=[...r.slice(0,at),...r.slice(at+3)],line=out.findIndex(p=>/^─+$/.test(p.text));if(line>=0)out[line]={...out[line],text:out[line].text+'───'};return out;};
 const out=(Array.isArray(given)?given:given.cases).map(c=>{
   const args={width:c.width??36,height:c.height??50,side:c.side??true,fill:true,harness:'codex',model:c.model?models[c.model]:model(c),state:'working',frame:1,brief:briefOf(c),
     background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:c.folded??false,routeScroll:c.scroll??0};
   if(c.tab!==undefined)args.tab=c.tab;
   if(c.settings!==undefined)args.settings={index:c.settings,value:{...pv.defaults}};
   const v=pv.render(args);
-  // (12-07, panel supervision piece D: the top border's head carries the steward button; the renderers before it are compared without that row
-  // and its press, `test_steward_panel_button_1207.py` pins it.)
-  const lean={rows:v.rows.map((r,i)=>i===0&&String(r[0]?.text).startsWith('┌')?[]:r),hits:v.hits.filter(h=>h.action!=='steward')};
+  const lean={rows:v.rows.map((r,i)=>i?r:unflag(r)),hits:v.hits.filter(h=>h.action!=='steward')};
   if(c.lean)return {rows:lean.rows.map(r=>r.map(p=>p.text).join('')),
     ...(c.digest?{digest:require('crypto').createHash('sha256').update(JSON.stringify(lean)).digest('hex')}:{})};
   return {rows:v.rows.map(r=>r.map(p=>p.text).join('')),parts:v.rows,hits:v.hits,routeArea:v.routeArea,json:JSON.stringify({rows:v.rows,hits:v.hits})};

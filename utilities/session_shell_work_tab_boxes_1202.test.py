@@ -202,6 +202,10 @@ def model(name, width):
 SCRIPT = r"""
 const pv=require(process.argv[1]),crypto=require('crypto');
 const given=JSON.parse(require('fs').readFileSync(0,'utf8'));
+// (12-07, panel supervision piece D) The head as it stood before the steward button: its `⚐` (no fixture here is a steward), the
+// two cells after it and its press out, the line as long again; the glyph, number and harness are compared as before.
+const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!==' '||r[at+2]?.text!==' ')return r;
+  const out=[...r.slice(0,at),...r.slice(at+3)],line=out.findIndex(p=>/^─+$/.test(p.text));if(line>=0)out[line]={...out[line],text:out[line].text+'───'};return out;};
 const out=given.cases.map(c=>{
   const args={width:c.width,height:c.height,side:c.side??true,fill:true,state:'working',harness:'codex',frame:2,model:given.models[c.model],
     background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:c.folded??false,routeScroll:c.scroll??0};
@@ -211,9 +215,7 @@ const out=given.cases.map(c=>{
   if(c.probe)return {gives:!!pv.render(args,true)};
   const v=pv.render(args);
   const rows=v.rows.map(r=>r.map(p=>p.text).join(''));
-  // (12-07, panel supervision piece D: the top border's head carries the steward button; the renderer before it is compared without that row
-  // and its press, `test_steward_panel_button_1207.py` pins it.)
-  const lean={rows:v.rows.map((r,i)=>i===0&&String(r[0]?.text).startsWith('┌')?[]:r),hits:v.hits.filter(h=>h.action!=='steward')};
+  const lean={rows:v.rows.map((r,i)=>i?r:unflag(r)),hits:v.hits.filter(h=>h.action!=='steward')};
   if(c.lean)return {rows:lean.rows.map(r=>r.map(p=>p.text).join('')),hits:lean.hits,routeArea:v.routeArea,digest:crypto.createHash('sha256').update(JSON.stringify(lean)).digest('hex')};
   return {rows,parts:v.rows,hits:v.hits,routeArea:v.routeArea};
 });

@@ -422,8 +422,9 @@ function readAction(extra,operation='action',own=false) {
       [path.join(__dirname,'..','session_shell.py'),'backend'],{stdio:['pipe','pipe','ignore']});
     if(!own){actionWorker=worker;queueProjection();}
     const finish=value=>{if(!settled){settled=true;clearTimeout(timer);resolve(value);}};
-    // A read that outlives its 12 seconds ends then (a person's answer is left to finish: it holds the one slot).
-    const timer=setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer'&&operation!=='steward')try{worker.kill('SIGKILL');}catch{}},12000);
+    // A read that outlives its 12 seconds ends then (a person's answer is left to finish: it holds the one slot). 12-07: the steward
+    // popup's work is waited for however long it takes, so its rows are the relation as the work left it (the popup closes meanwhile).
+    const timer=operation==='steward'?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
     worker.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
     worker.stdin.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
     worker.on('close',()=>{if(actionWorker===worker){actionWorker=undefined;queueProjection();checkRelease();}finish({ok:false,reason:'action-unavailable'});});
@@ -1241,6 +1242,8 @@ function followOpen(t){
 // own (↑↓ Tab move, Space or Enter checks a row or presses a button, Esc closes): nothing reaches the native's input.
 function stewardTable(){return {kind:'STEWARD',rows:[],hits:[],scroll:0,width:panelView.popupWidth(cols,'table'),list:null,checked:new Set(),opened:new Set(),sel:0,busy:'',done:null,error:''};}
 const stewardKey=x=>x.harness+':'+x.sid;
+// Why a row or the work failed, in the panel's words (`steward_<reason>`; a reason without its own words is `steward_failed`).
+const stewardWhy=code=>label('steward_'+String(code).replace(/-/g,'_'),label('steward_failed','not applied'));
 function stewardAsk(t,step,extra={}){
   t.busy=step;t.error='';queueDisplay();const selected=selection;
   return readAction({step,...extra},'steward').then(r=>{
@@ -1272,7 +1275,7 @@ function stewardInput(t,key){
 }
 function stewardRows(t,inner){
   const S=panelModel.styles||{},dim=v=>({text:v,dim:true}),mark=d=>({text:d.ok?'✓':'✕',...(S[d.ok?'lvl_g':'lvl_r']||{})});
-  if(!t.list)return [[dim(t.error?label('popup_unread','could not read')+' · '+t.error:'⠏')]];
+  if(!t.list)return [[dim(t.error?'✕ '+stewardWhy(t.error):'⠏')]];
   const done=t.done||[],n=t.list.length,lead=i=>({text:t.sel===i?'▶ ':'  ',...(t.sel===i&&i<n?{tint:true}:{})});
   const number=x=>({text:'['+(x.tag||String(x.sid).slice(0,8))+']',...(S['hb_'+x.harness]||{})}),sent=x=>done.find(d=>stewardKey(d)===stewardKey(x));
   const rows=n?t.list.map((x,i)=>[lead(i),{text:t.checked.has(stewardKey(x))?'[x] ':'[ ] '},number(x),dim(' '+x.harness),...(sent(x)?[{text:'  '},mark(sent(x))]:[])])
@@ -1281,9 +1284,11 @@ function stewardRows(t,inner){
   const at=rows.length,off='[TURN OFF]';
   rows.push([lead(n),{text:'[SAVE]',bold:true},{text:'  '},lead(n+1),t.steward?{text:off}:dim(off)]);
   t.hits.push({row:at,left:0,right:9,action:['steward',n]},{row:at,left:10,right:21,action:['steward',n+1]});
-  // Under the buttons, why a row sent failed, and how a row went that the list no longer has (a target let go whose window is closed).
-  for(const d of done)if(!d.ok||!t.list.some(x=>stewardKey(x)===stewardKey(d)))rows.push([mark(d),{text:' '},number(d),dim(' '+d.harness+(d.reason?' · '+d.reason:''))]);
-  const note=t.busy?'⠏ '+t.busy:t.error?'✕ '+t.error:t.steward?'':label('steward_off','SAVE turns supervision on');
+  // Under the buttons, why a row sent failed (its number in its harness hue, then the reason), and how a row went that the list no
+  // longer has (a target let go whose window is closed).
+  for(const d of done)if(!d.ok||!t.list.some(x=>stewardKey(x)===stewardKey(d)))rows.push([mark(d),{text:' '},number(d),dim(d.reason?' · '+stewardWhy(d.reason):' '+d.harness)]);
+  const note=t.busy==='read'?'⠏':t.busy?'⠏ '+(t.busy==='off'?label('steward_turning_off','turning off'):label('steward_saving','saving')):
+    t.error?'✕ '+stewardWhy(t.error):t.steward?'':label('steward_turn_on','SAVE turns supervision on');
   if(note)rows.push([dim(note)]);
   return rows;
 }

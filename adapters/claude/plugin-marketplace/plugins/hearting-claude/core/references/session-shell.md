@@ -270,9 +270,11 @@ worktree is the same repository) and every target the session holds wherever its
 checked, each row its number (in its harness hue), its harness and a check box (no state). Space or Enter checks a row or
 presses SAVE or TURN OFF (↑↓ Tab move, Esc closes; no key reaches the native). SAVE sends only the rows whose check differs
 from the list as read, by harness and session id, through the existing steward commands alone (`steward on` before a first
-target, `watch` for a new check, `release_steward_target` for one taken off), after this window and the targets are read
-again; TURN OFF lets every target go, then `steward off`. Each row sent is then told ✓ or ✕ from the relation read again,
-never from a command's exit code, and the flag follows at once. Right of that head the border is the line alone:
+target, and refused it arms no watch; `watch` for a new check, `release_steward_target` for one taken off), after this window
+and the targets are read again; TURN OFF lets every target go, then `steward off` (a target not let go stops it there). Each
+row sent is then told ✓ or ✕ from the relation read again (a release that failed stays ✕), never from a command's exit code,
+and the flag follows at once; the work is waited for however long it takes. Its keys, lines and reasons are the panel's
+words (`labels`, English or Korean); the title and the two buttons are fixed words. Right of that head the border is the line alone:
 the gear `⚙` stands on the panel's last row inside, three cells left of the fold button `▾`
 at its right end, beside 5h/7d and the model windows (`5h … │ 7d … │
 fable 70%`, the model word in its model color), and that row stays however

@@ -1120,7 +1120,11 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         # 11-17 (route row 5): a frame route whose two legs are done waits for the person's direction.
         "direction_wait",
         # 12-02: the tab row's names (the panel draws `작업 │ 요청 │ 기록` when a backend sends none).
-        "tab_work", "tab_requests", "tab_records")}
+        "tab_work", "tab_requests", "tab_records",
+        # 12-07: the steward popup's keys, lines and reasons (its title and buttons are fixed words, as a section's name).
+        "popup_steward", "steward_none", "steward_turn_on", "steward_saving", "steward_turning_off", "steward_failed",
+        *("steward_" + why for why in ("limited", "target_gone", "not_on", "not_watched", "not_released", "not_off",
+                                       "action_pending", "action_unavailable")))}
     # Fixed words are English in every language (spec rule 3).
     labels.update(settings="Settings", routes="route", context="context", route_line="route line", worker_box="worker box",
                   rule_motion="rule motion")

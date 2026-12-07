@@ -14,6 +14,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import inspect
 import json
+import re
 import subprocess
 import tempfile
 import unittest
@@ -41,15 +42,25 @@ const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/st
 const source=fs.readFileSync(process.argv[1],'utf8'),view=require(process.argv[2]),input=JSON.parse(process.argv[3]);
 const cut=(from,to)=>{const a=source.indexOf(from),b=source.indexOf(to,a);assert(a>=0&&b>a,from);return source.slice(a,b);};
 const STEWARD=cut('// 12-07 (panel supervision, piece D): the steward popup','// Opening a popup');
-const body=[STEWARD,cut('function openPopup(','// What a routes popup shows'),cut('function panelAction(','// Scroll the route box'),cut('let tableTail=','function exact(')].join('\n');
-function host(model={}){
-  const c={Buffer,setTimeout,clearTimeout,asked:[],answers:[],written:[],closed:0,panelView:view,cols:60,rows:30,table:null,settings:undefined,selection:1,
-    epoch:0,empty:false,actionLines:[],panelModel:{tag:'[e9]',steward:false,labels:{},...model},child:{write:d=>c.written.push(String(d))},
+const body=[STEWARD,cut('function openPopup(','// What a routes popup shows'),cut('function panelAction(','// Scroll the route box'),cut('let tableTail=','function exact('),
+  cut('function label(','// Key words packed')].join('\n');
+const {EventEmitter}=require('node:events');
+// `real`: the host's own `readAction`, its worker a stand-in (`workers`, answered by `reply`) and its timers recorded (`timers`, fired by hand).
+function host(model={},real=false){
+  const c={Buffer,clearTimeout,asked:[],answers:[],written:[],closed:0,panelView:view,cols:60,rows:30,table:null,settings:undefined,selection:1,
+    epoch:0,empty:false,actionLines:[],panelModel:{tag:'[e9]',steward:false,labels:input.en,...model},   // (the panel's words, as the backend sends them)child:{write:d=>c.written.push(String(d))},
     block:{focused:false,leave(){},enter(){},escaped(){}},heldStop(){},queueDisplay(){},queueProjection(){c.projections=(c.projections||0)+1;},
-    label:(name,fallback)=>fallback,closePopup(){c.closed++;c.table=null;},popupBack:()=>false,boardOn:()=>false,
-    readAction(extra,op){c.asked.push(JSON.parse(JSON.stringify({op,...extra})));return new Promise(done=>c.answers.push(done));}};   // (this realm's objects)
-  vm.createContext(c);vm.runInContext(body,c);return c;}
-const settle=()=>new Promise(done=>setTimeout(done,40));
+    closePopup(){c.closed++;c.table=null;},popupBack:()=>false,boardOn:()=>false,listed:()=>false,expanded:true,
+    readAction(extra,op){c.asked.push(JSON.parse(JSON.stringify({op,...extra})));return new Promise(done=>c.answers.push(done));},   // (this realm's objects)
+    timers:[],setTimeout:(fn,ms)=>{c.timers.push({fn,ms});return c.timers.length;},workers:[],actionWorker:undefined,checkRelease(){},binding:()=>({}),
+    process:{env:{HEARTING_SHELL_PYTHON:'python3'}},path:require('node:path'),__dirname:'/x',
+    cp:{spawn(){const w=new EventEmitter();w.stdout=new EventEmitter();w.stdout.setEncoding=()=>{};w.stdin=new EventEmitter();
+      w.stdin.end=line=>c.asked.push(JSON.parse(line));w.kill=()=>{w.killed=true;};c.workers.push(w);return w;}}};
+  vm.createContext(c);vm.runInContext(body+(real?'\n'+cut('function readAction(',"// The popup's own reader"):''),c);return c;}
+// The worker's answer, then its end (as the backend's one line and exit).
+const reply=(c,i,value)=>{c.workers[i].stdout.emit('data',JSON.stringify(value)+'\n');c.workers[i].emit('close');};
+const fire=(c,ms)=>{for(const t of c.timers.splice(0))if(t.ms===ms)t.fn();else c.timers.push(t);};
+const settle=()=>new Promise(done=>global.setTimeout(done,40));
 // A key as the person types it: the popup takes it whole (nothing is left over for the native).
 const press=(c,keys)=>{for(const k of keys){const rest=c.tableInput(Buffer.from(k,'latin1'));assert.equal(rest.length,0,JSON.stringify(k));}};
 const text=row=>row.map(p=>p.text).join('');
@@ -61,8 +72,13 @@ LIST = [{"harness": "claude", "sid": A, "tag": "21", "held": True}, {"harness": 
         {"harness": "codex", "sid": C, "tag": "42", "held": False}]
 
 
+def labels(language):
+    with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
+        return session_panel.presentation({}, {}, "claude", "", 40)["labels"]
+
+
 def node(script, given=None):
-    result = subprocess.run(["node", "-e", FIXTURE + script, str(HOST), str(VIEW), json.dumps(given or {})],
+    result = subprocess.run(["node", "-e", FIXTURE + script, str(HOST), str(VIEW), json.dumps({"en": labels("en"), **(given or {})})],
                             capture_output=True, text=True, timeout=60)
     if result.returncode:
         raise AssertionError(result.stdout + result.stderr)
@@ -71,10 +87,12 @@ def node(script, given=None):
 
 class Relation:
     """A synthetic relation: the sessions open in this repository, the targets held and the role, and a stand-in for
-    `peer-steward` that changes it (or, for a target in `refuse`, arms a watch whose grant is refused: exit code 0)."""
+    `peer-steward` that changes it (or, for a target in `refuse`, arms a watch whose grant is refused: exit code 0; for one in
+    `fail`, a release that fails before the marker; `role=False` a `steward on` refused, `off=False` a `steward off` that fails)."""
 
-    def __init__(self, steward, held, open_, refuse=()):
+    def __init__(self, steward, held, open_, refuse=(), fail=(), role=True, off=True):
         self.steward, self.held, self.open, self.refuse, self.calls = steward, set(held), list(open_), set(refuse), []
+        self.fail, self.role, self.off = set(fail), role, off
         harnesses = {A: "claude", B: "opencode", C: "codex", D: "claude"}
         self.key = {sid: (harnesses[sid], sid) for sid in harnesses}
         relation = self
@@ -83,6 +101,10 @@ class Relation:
             @staticmethod
             def cmd_steward(args):
                 relation.calls.append(("steward", args.state))
+                if not (relation.role if args.state == "on" else relation.off):
+                    print("steward=limited repo=one holders=a,b limit=2" if args.state == "on" else "steward-release=failed",
+                          file=sys.stderr)
+                    return 1
                 relation.steward = args.state == "on"
                 print("steward=%s harness=claude session_id=%s" % (args.state, ME))
                 return 0
@@ -106,6 +128,8 @@ class Relation:
             @staticmethod
             def release_steward_target(steward_harness, steward_sid, harness, sid):
                 relation.calls.append(("release", "%s:%s" % (harness, sid)))
+                if sid in relation.fail:
+                    return {"status": "failed", "watches": 0, "marker": "absent", "reason": "release-request-failed:OSError"}
                 relation.held.discard(sid)
                 return {"status": "released", "watches": 1, "marker": "removed", "reason": None}
 
@@ -196,10 +220,10 @@ run(async()=>{
  c.stewardPress(c.table,3);
  assert.deepEqual(c.asked.at(-1),{op:'steward',step:'save',changes:[{harness:'claude',sid:input.list[0].sid,want:false},{harness:'opencode',sid:input.list[1].sid,want:true}]});
  c.answers.shift()({ok:true,steward:true,rows:input.list.map(x=>({...x,held:false})),
-  results:[{harness:'claude',sid:input.list[0].sid,tag:'21',ok:true,reason:''},{harness:'opencode',sid:input.list[1].sid,tag:'34',ok:false,reason:'repository-limit'}]});
+  results:[{harness:'claude',sid:input.list[0].sid,tag:'21',ok:true,reason:''},{harness:'opencode',sid:input.list[1].sid,tag:'34',ok:false,reason:'limited'}]});
  await settle();
  const rows=c.stewardRows(c.table,40).map(text);
- assert(rows[0].endsWith('[ ] [21] claude  ✓')&&rows[1].endsWith('[ ] [34] opencode  ✕')&&!/[✓✕]/.test(rows[2])&&rows[4]==='✕ [34] opencode · repository-limit',rows.join('\n'));
+ assert(rows[0].endsWith('[ ] [21] claude  ✓')&&rows[1].endsWith('[ ] [34] opencode  ✕')&&!/[✓✕]/.test(rows[2])&&rows[4]==='✕ [34] · steward limit',rows.join('\n'));
  // Nothing changed: SAVE sends no row.
  c.stewardPress(c.table,3);assert.deepEqual(c.asked.at(-1),{op:'steward',step:'save',changes:[]});
 });
@@ -224,11 +248,6 @@ run(async()=>{
         relation = Relation(False, {D}, [B])
         answer = relation.save({"step": "save", "changes": [want(D, False)]})
         self.assertEqual((relation.calls, answer["steward"], answer["results"][0]["ok"]), ([("release", "claude:" + D)], False, True))
-        relation = Relation(False, set(), [B], refuse={B})
-        relation.module.cmd_steward = staticmethod(lambda args: (relation.calls.append(("steward", args.state)),
-                                                                 print("steward=limited repo=one holders=a,b limit=2", file=sys.stderr)))
-        answer = relation.save({"step": "save", "changes": []})
-        self.assertEqual((relation.calls, answer["steward"], answer["note"]), ([("steward", "on")], False, "limited"))
         # A Codex window that no longer shows this thread changes nothing; nor does a request out of shape.
         relation = Relation(True, {A}, [A])
         with mock.patch.object(session_shell, "answer_attachment_current", lambda binding: False):
@@ -271,7 +290,7 @@ run(async()=>{
  assert.deepEqual(c.written,[]);
  // SAVE goes to the one-shot worker (`readAction`), never to the window; its answer writes nothing to the native either.
  c.stewardPress(c.table,3);assert.equal(c.asked.at(-1).op,'steward');c.answers.shift()({ok:true,steward:true,rows:input.list,results:[]});await settle();
- press(c,['\x1b']);await settle();assert.equal(c.closed,1);assert.deepEqual(c.written,[]);
+ press(c,['\x1b']);fire(c,25);assert.equal(c.closed,1);assert.deepEqual(c.written,[]);
  for(const word of ['child.write','emit(','inputOwner','payload','readiness'])assert(!STEWARD.includes(word),word);
 });
 """, {"list": LIST})
@@ -298,9 +317,100 @@ run(async()=>{
  press(c,[' ','\r']);assert.equal(c.asked.length,2,'a key while saving sends nothing more');
  c.answers.shift()({ok:true,steward:true,rows:input.list,results:[]});await settle();
  press(c,['\x1b[B']);assert(rows()[3].includes('▶ [TURN OFF]'),rows()[3]);
- press(c,['\x1b']);await settle();assert.equal(c.closed,1);
+ press(c,['\x1b']);fire(c,25);assert.equal(c.closed,1);
 });
 """, {"list": LIST})
+
+    def test_7_a_save_past_12_seconds_keeps_saving_and_draws_the_relation_it_left(self):
+        node(r"""
+run(async()=>{
+ const c=host({steward:true},true);c.panelAction('steward');
+ assert(!c.timers.some(t=>t.ms===12000),'no 12-second end for the steward popup');reply(c,0,{ok:true,steward:true,rows:input.list});await settle();
+ c.stewardPress(c.table,1);c.stewardPress(c.table,3);
+ assert.deepEqual(c.asked.at(-1),{op:'steward',binding:{},step:'save',changes:[{harness:'opencode',sid:input.list[1].sid,want:true}]});
+ fire(c,12000);await settle();   // (nothing to fire: the save is still under way)
+ const rows=()=>c.stewardRows(c.table,40).map(text);
+ assert(rows().at(-1)==='⠏ saving'&&!c.workers[1].killed,rows().join('\n'));
+ c.stewardPress(c.table,3);press(c,[' ','\r']);assert.equal(c.workers.length,2,'nothing more is sent while it saves');
+ // The work ends at last: the rows are the relation as it left it.
+ reply(c,1,{ok:true,steward:true,rows:input.list.map(x=>({...x,held:x.tag!=='42'})),results:[{harness:'opencode',sid:input.list[1].sid,tag:'34',ok:true,reason:''}]});
+ await settle();
+ assert(rows()[1].endsWith('[x] [34] opencode  ✓')&&!rows().some(r=>/⠏|✕/.test(r)),rows().join('\n'));
+ // Closed while it turns off, the popup stays closed; the flag still follows the answer.
+ c.stewardPress(c.table,4);press(c,['\x1b']);fire(c,25);assert.equal(c.table,null);
+ reply(c,2,{ok:true,steward:false,rows:[],results:[]});await settle();
+ assert.equal(c.table,null);assert.equal(c.panelModel.steward,false);
+ // Any other action still ends at 12 seconds.
+ c.readAction({action:'r'});assert(c.timers.some(t=>t.ms===12000));
+});
+""", {"list": LIST})
+
+    def test_8_a_refused_role_arms_no_watch_and_says_why(self):
+        relation = Relation(False, set(), [B, C], role=False)
+        answer = relation.save({"step": "save", "changes": [want(B, True), want(C, True)]})
+        self.assertEqual(relation.calls, [("steward", "on")])
+        self.assertEqual([(r["sid"], r["ok"], r["reason"]) for r in answer["results"]], [(B, False, "limited"), (C, False, "limited")])
+        self.assertEqual((answer["steward"], answer["note"]), (False, "limited"))
+        # With nothing checked the refusal is said too; the list as it is (nothing held) stands.
+        relation = Relation(False, set(), [B], role=False)
+        answer = relation.save({"step": "save", "changes": []})
+        self.assertEqual((relation.calls, answer["note"], [r["held"] for r in answer["rows"]]), ([("steward", "on")], "limited", [False]))
+
+    def test_9_turn_off_stops_at_a_target_not_let_go_and_says_why(self):
+        relation = Relation(True, {A, D}, [A, B, D], fail={D})
+        answer = relation.save({"step": "off"})
+        self.assertEqual(relation.calls, [("release", "claude:" + A), ("release", "claude:" + D)])   # no `steward off`
+        self.assertEqual([(r["sid"], r["ok"], r["reason"]) for r in answer["results"]], [(A, True, ""), (D, False, "not-released")])
+        self.assertEqual((answer["steward"], answer["note"]), (True, "not-off"))
+        # A release that failed is a ✕ even where the relation no longer shows the target.
+        relation = Relation(True, {A}, [A], fail={A})
+        relation.module.release_steward_target = staticmethod(
+            lambda *a: (relation.calls.append("release"), relation.held.clear(), {"status": "failed"})[-1])
+        answer = relation.save({"step": "save", "changes": [want(A, False)]})
+        self.assertEqual((answer["results"][0]["ok"], answer["results"][0]["reason"]), (False, "not-released"))
+        # `steward off` itself failing says so; the flag stays.
+        relation = Relation(True, {A}, [A], off=False)
+        answer = relation.save({"step": "off"})
+        self.assertEqual((relation.calls[-1], answer["steward"], answer["note"]), (("steward", "off"), True, "not-off"))
+        node(r"""
+run(async()=>{
+ const c=host({steward:true});c.panelAction('steward');c.answers.shift()({ok:true,steward:true,rows:input.list});await settle();
+ c.stewardPress(c.table,4);
+ c.answers.shift()({ok:true,steward:true,rows:input.list,results:[{harness:'claude',sid:input.list[0].sid,tag:'21',ok:false,reason:'not-released'}],note:'not-off'});
+ await settle();
+ const rows=c.stewardRows(c.table,40).map(text);
+ assert(rows.includes('✕ [21] · could not let go')&&rows.at(-1)==='✕ could not turn off'&&c.panelModel.steward===true,rows.join('\n'));
+});
+""", {"list": LIST})
+
+    def test_10_a_korean_screen_reads_the_popup_in_korean(self):
+        korean = labels("ko")
+        messages = json.loads((ROOT / "tools/i18n/messages.json").read_text(encoding="utf-8"))["messages"]
+        source = HOST.read_text(encoding="utf-8")
+        block = source[source.index("// 12-07 (panel supervision, piece D): the steward popup"):source.index("// Opening a popup")]
+        named = set(re.findall(r"label\('(\w+)',", block + source[source.index("if(kind==='STEWARD')return [label("):][:200]))
+        named |= {"steward_" + why.replace("-", "_") for why in ("limited", "target-gone", "not-on", "not-watched", "not-released", "not-off",
+                                                                 "action-pending", "action-unavailable")}
+        for name in sorted(named - {"steward_title"}):   # (the title is a fixed word, as a section's name)
+            entry = messages.get("fleet.session_panel." + name)
+            self.assertTrue(entry and entry["en"] and re.search(r"[가-힣]", entry["ko"]), name)
+            self.assertEqual(korean.get(name), entry["ko"], name)
+        node(r"""
+run(async()=>{
+ const c=host({steward:false,labels:input.labels});c.panelAction('steward');
+ c.answers.shift()({ok:true,steward:false,rows:[]});await settle();
+ const rows=()=>[...c.stewardRows(c.table,40)].map(text);   // (this realm's array)
+ assert(c.tableGuide('STEWARD')[0]==='↑↓ · Space/Enter 체크·누르기 · Esc 닫기',c.tableGuide('STEWARD')[0]);
+ assert.deepEqual(rows(),['  같은 저장소에 다른 세션 없음','▶ [SAVE]    [TURN OFF]','SAVE를 누르면 감독이 켜짐']);
+ c.stewardPress(c.table,0);assert.equal(rows().at(-1),'⠏ 저장 중');
+ c.answers.shift()({ok:true,steward:false,rows:[],results:[{harness:'codex',sid:'x',tag:'42',ok:false,reason:'target-gone'}],note:'limited'});await settle();
+ assert.deepEqual(rows().slice(2),['✕ [42] · 창이 닫힘','✕ 감독 수 한도']);
+ c.stewardPress(c.table,0);c.answers.shift()({ok:false,reason:'action-pending'});await settle();
+ assert.equal(rows().at(-1),'✕ 다른 작업이 진행 중');
+ c.stewardPress(c.table,0);c.answers.shift()({ok:false,reason:'something-new'});await settle();
+ assert.equal(rows().at(-1),'✕ 적용하지 못함');   // (a reason without its own words, never the code)
+});
+""", {"labels": korean})
 
 
 if __name__ == "__main__":
