@@ -7708,13 +7708,14 @@ class SeatHandoverTest(TidyCase):
         with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
             self.assertIsNone(self.handover.resolve_watch(watch_id, seat_key=seat.key))
 
-    def test_stale_predecessor_release_revokes_only_its_generation(self):
+    def test_stale_predecessor_release_leaves_every_role_of_its_successor(self):
         pm = self.handover._peer_message()
         pane = "test:stale-release"
         with self.iso.patched_environ({"HERDR_PANE_ID": pane}):
             self.assertTrue(pm.mark_steward("claude", "sid-A",
                 {"harness": "codex", "session_id": "target-A", "name": "target-A"},
                 "watch", "1", source="watch"))
+            generation_a = pm.read_steward_markers([pm.peer_state_root()])[("claude", "sid-A")]["generation"]
             self.assertEqual(self.snapshot("sid-A", pane=pane), 0)
             seat = self.seat(pane)
         self.start("sid-B", pane=pane)
@@ -7725,17 +7726,19 @@ class SeatHandoverTest(TidyCase):
             current_b = pm.read_steward_markers([pm.peer_state_root()])[("claude", "sid-B")]
             generation_b = current_b["generation"]
 
-        # A late off callback carries A's original session identity. It may
-        # revoke A's inherited generation, but cannot unlink B's new marker.
+        # A late off callback carries A's original session identity. Only the
+        # holder lets a role go: B keeps the role it inherited and its own marker.
         with self.iso.patched_environ({"HERDR_PANE_ID": pane, "CLAUDE_CODE_SESSION_ID": "sid-A"}), \
-             contextlib.redirect_stdout(io.StringIO()):
+             contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(pm.cmd_release(SimpleNamespace(harness="claude", session_id="sid-A")), 0)
             active = self.handover.resolved_steward_relations(
                 "claude", "sid-B", seat_key=seat.key)
-        self.assertEqual([row["generation"] for row in active], [generation_b])
+        self.assertEqual(out.getvalue().strip(), "handed-over holder=claude:sid-B")
+        self.assertEqual({row["generation"]: row["targets"][0]["session_id"] for row in active},
+                         {generation_a: "target-A", generation_b: "target-B"})
         with self.iso.patched_environ({"HERDR_PANE_ID": pane}):
             self.assertTrue(pm.steward_marker_path("claude", "sid-B").is_file())
-        self.assertEqual(active[0]["targets"][0]["session_id"], "target-B")
+            self.assertTrue(pm.steward_marker_path("claude", "sid-A").is_file())
 
     def test_current_holder_release_at_both_hops_prevents_role_resurrection(self):
         pm = self.handover._peer_message()
@@ -8222,23 +8225,27 @@ class StewardMirrorTest(TidyCase):
                     seat, "claude", self.origin, self.role["generation"], relation=self.role))
                 self.assertEqual(self.handover.resolved_steward_relations(), [])
 
-    def test_off_from_holder_or_origin_is_idempotent_with_both_storage_copies(self):
-        for actor in (self.holder, self.origin):
+    def test_off_is_idempotent_from_the_holder_and_leaves_the_role_from_the_origin(self):
+        for actor, released in ((self.holder, True), (self.origin, False)):
             with self.subTest(actor=actor), self.iso.patched_environ():
                 self.write_rows(self.physical, [self.row])
                 self.write_rows(self.logical, [self.row])
                 seat = st.Seat("pane", self.physical)
                 with self.discovery((self.physical, self.logical)), \
                      mock.patch.object(self.handover, "pane_seat", return_value=seat), \
-                     contextlib.redirect_stdout(io.StringIO()):
+                     contextlib.redirect_stdout(io.StringIO()) as out:
+                    before = self.handover.resolved_steward_relations()
                     args = SimpleNamespace(harness="claude", session_id=actor)
                     self.assertEqual(self.pm.cmd_release(args), 0)
                     self.assertEqual(self.pm.cmd_release(args), 0)
-                    self.assertEqual(self.handover.resolved_steward_relations(), [])
+                    self.assertEqual(self.handover.resolved_steward_relations(), [] if released else before)
                     releases = [row for _key, row in self.handover._transition_rows(self.physical)
                                 if row["event"] == "steward-release"]
-                    self.assertEqual(len(releases), 1)
+                    self.assertEqual(len(releases), 1 if released else 0)
                     self.assertEqual([row for _key, row in self.handover._transition_rows(self.logical)], [self.row])
+                if not released:
+                    self.assertEqual(out.getvalue().split("\n")[:2],
+                                     [f"handed-over holder=claude:{self.holder}"] * 2)
 
     def test_role_off_preserves_accepted_watch_receipt_duty_and_holder_continuation(self):
         import peer_obligations
