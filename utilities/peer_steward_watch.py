@@ -173,7 +173,10 @@ def _prepare_watch_notice(watch_id, arm, receipt):
         if current.get("notice_transfer_ref") != transfer_ref:
             _write_json_atomic(_watch_paths(watch_id).arm,
                                {**current, "notice_transfer_ref": transfer_ref})
-        if (arm or {}).get("wake") == "queue":
+        # `none` that `auto` chose (no carrier where the watch was armed, a panel save) rides the
+        # same courier as `queue`; a watch armed with `--wake none` itself stays quiet.
+        wake = (arm or {}).get("wake")
+        if wake == "queue" or (wake == "none" and (arm or {}).get("wake_requested") == "auto"):
             _queue_watch_notice(transfer_ref, arm)
         return transfer_ref
     except Exception:  # noqa: BLE001 - status/reconnect remains the ordinary fallback

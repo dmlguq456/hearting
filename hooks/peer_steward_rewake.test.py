@@ -426,8 +426,9 @@ class DeliveryTest(_HookMixin, unittest.TestCase):
     def test_rearm_pending_on_an_ending_watch_is_joined_again_for_its_real_receipt(self):
         # The hook's join saw the observer dead; before its rearm, observer recovery restarted
         # it (here the live observer, stopped) and the steward's `unwatch` landed. The real
-        # `rearm` answers `pending`; the hook joins once more, wakes with the real receipt the
-        # observer then writes, and acks it. Only that first join is scripted.
+        # `rearm` answers `pending`; the hook joins once more for the real receipt the observer
+        # then writes and acks it. That receipt is the steward's own release, already in its
+        # `unwatch` output, so the hook ends without a wake (12-07). Only that first join is scripted.
         armed = self._arm(mode="held")
         watch_id = self._fields(armed)["watch_id"]
         root, env = self._watch_root(), {**self._env(), "AGENT_PEER_STEWARD_REWAKE_MAX_SECONDS": "60"}
@@ -467,14 +468,14 @@ class DeliveryTest(_HookMixin, unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(module, "sys", hook_sys), \
                     mock.patch.object(module, "subprocess", types.SimpleNamespace(
                         run=run, SubprocessError=subprocess.SubprocessError)):
-                self.assertEqual(module.main(), 2)
+                self.assertEqual(module.main(), 0)
         finally:
             with contextlib.suppress(ProcessLookupError):  # it settles and exits once continued
                 os.kill(observer, signal.SIGCONT)
         self.assertEqual([call for call in calls if call != "status"], ["join", "rearm", "join", "ack"])
-        self.assertIn(f"watch_id={watch_id} state=released", hook_sys.stderr.getvalue())
+        self.assertEqual((hook_sys.stdout.getvalue(), hook_sys.stderr.getvalue()), ("", ""))
         ack = json.loads((root / f"{watch_id}.ack.json").read_text())
-        self.assertEqual(ack["carrier"], "claude-async-rewake")
+        self.assertEqual((ack["harness"], ack["session_id"]), ("claude", self.session))
 
     def test_join_outlives_the_short_subprocess_cap(self):
         # B1 regression: the join must not be cut by the utility subprocess cap.

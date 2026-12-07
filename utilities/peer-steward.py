@@ -3481,6 +3481,11 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
         paths.observation.unlink()
     except FileNotFoundError:
         pass
+    if reason == _TARGET_RELEASED:  # the steward's own act: its `unwatch` or panel already said so
+        import dispatch_seat_handover as handover
+        steward = receipt["steward"]
+        handover.acknowledge_watch(watch_id, steward.get("harness"), steward.get("session_id"), "steward-release")
+        return receipt
     _prepare_watch_notice(watch_id, arm, receipt)
     return receipt
 
@@ -4067,6 +4072,7 @@ def cmd_watch(args):
             "deadline": deadline,
             "observer_protocol": 3,
             "wake": wake,
+            "wake_requested": args.wake,
             "watcher": {},
             "rearmed_from": getattr(args, "rearmed_from", None) or None,
             "rearm_count": int(args.rearm_count or 0),
@@ -4674,6 +4680,9 @@ def cmd_watch_run(args):
         })
         os._exit(0)
     finally:
+        # A wake the runner sends late stays pending to the exit, as before the handler: with the
+        # default action back it would kill this observer before its receipt notice (12-07).
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
         if previous_wakeup is not None:
             with contextlib.suppress(ValueError, OSError):
                 signal.set_wakeup_fd(previous_wakeup)
