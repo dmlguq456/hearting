@@ -453,6 +453,21 @@ class PeerStewardWiringTest(GrantFixture):
                              ["steward=unavailable reason=check-registration-failed"] * 2)
             self.assertFalse(self.marker_exists("s1"))
 
+    def test_steward_on_that_cannot_put_its_check_on_says_why(self):
+        """A failed check registration leaves `steward on` off and names the reason."""
+        spec = importlib.util.spec_from_file_location("steward_check", _HERE / "steward_check.py")
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        import peer_obligations
+        self.session("s1", self.primary)
+        with mock.patch.dict(sys.modules, {"steward_check": real}), self.identity("s1"), \
+                mock.patch.object(peer_obligations.ObligationStore, "create", side_effect=OSError(28, "full")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="on")), 1)
+        self.assertEqual(out.getvalue().splitlines(),
+                         ["steward=unchanged harness=claude session_id=s1 reason=check-registration-failed"])
+        self.assertFalse(self.marker_exists("s1"))
+
     def test_steward_check_command_delegates_to_the_schedule_module(self):
         with self.identity("s1"):
             self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="check")), 0)

@@ -14,7 +14,8 @@ state and then no further model turn while its state is unchanged, and a role wi
 nothing left gets one short release reminder. Only
 ``peer-steward steward check`` records ``last_checked``. A released role, a
 changed holder or a proven-ended session retires the duty and its undelivered
-notice, so nothing keeps retrying toward the old holder.
+notice, so nothing keeps retrying toward the old holder. A notice made before the
+steward chose its targets again is never delivered; the next check counts from then.
 """
 from __future__ import annotations
 
@@ -164,8 +165,21 @@ def _relations() -> list[dict]:
     return dispatch_seat_handover.resolved_steward_relations(include_released=False)
 
 
+def _chosen_targets(relations: list[dict], harness: str, session_id: str) -> str:
+    """Which targets this holder's role names, as a short digest. A `watch`, `start`,
+    `unwatch` or an emptied list changes it; a target's state, a rewatch or `steward on` does not."""
+    names = sorted({f"{t.get('harness')}:{t.get('session_id') or t.get('name')}"
+                    for relation in relations if relation.get("released") is not True
+                    and ((relation.get("holder") or {}).get("harness"),
+                         (relation.get("holder") or {}).get("sid")) == (harness, session_id)
+                    for t in relation.get("targets") or () if isinstance(t, dict)
+                    and (t.get("harness"), t.get("name")) != ("unknown", "-")})
+    return hashlib.sha256(repr(names).encode("utf-8")).hexdigest()[:16]
+
+
 def _role_held(harness: str, session_id: str) -> dict:
-    """``{"held", "reason", "successor"}`` from the confirmed role relations (no herdr call)."""
+    """``{"held", "reason", "successor", "targets"}`` from the confirmed role relations (no
+    herdr call); ``targets`` is `_chosen_targets` of a held role, else None (unknown)."""
     try:
         relations = _relations()
     except Exception:  # noqa: BLE001 - unknown authority never retires a duty
@@ -174,7 +188,8 @@ def _role_held(harness: str, session_id: str) -> dict:
         holder = relation.get("holder") or {}
         if relation.get("released") is not True and (
                 holder.get("harness"), holder.get("sid")) == (harness, session_id):
-            return {"held": True, "reason": None, "successor": None}
+            return {"held": True, "reason": None, "successor": None,
+                    "targets": _chosen_targets(relations, harness, session_id)}
     for relation in relations:
         origin = relation.get("origin") or {}
         holder = relation.get("holder") or {}
@@ -1029,9 +1044,17 @@ def notice_is_current(record: dict) -> bool:
         if (observation.get("epoch") != epoch
                 or observation.get("notice_delivery_id") != record.get("delivery_id")):
             return False
-        return bool(_role_held(harness, session_id)["held"])
+        role = _role_held(harness, session_id)
+        return bool(role["held"]) and not _targets_changed(observation, role)
     except Exception:  # noqa: BLE001 - unknown evidence stays recoverable
         return True
+
+
+def _targets_changed(observation: dict, role: dict) -> bool:
+    """The steward chose its targets again since the notice was made (taken, let go, or
+    an emptied list). Unknown on either side is no change."""
+    made, current = observation.get("targets"), role.get("targets")
+    return made is not None and current is not None and made != current
 
 
 # ---------------------------------------------------------------- duty lifecycle
@@ -1052,6 +1075,36 @@ def _ensure_runner(store) -> None:
         pass
 
 
+def duty_intent(harness: str):
+    """The check record's intent for ``harness``, or None when the harness has no completion
+    carrier and so no check. `register` and a grant's `_check_on` read this one shape."""
+    from harness_capabilities import parent_completion
+    carrier = parent_completion(harness).get("carrier")
+    return {"carrier": carrier, "schema": 1} if carrier else None
+
+
+def _take_over_record(st, duty: str, identity: dict, intent: dict) -> dict:
+    """This holder's own record, unreadable or left with another intent (say, before its
+    carrier was renamed), gives way under the duty lock. A readable one is rewritten in
+    place with its schedule, so it is gone only once the new one is written; an unreadable
+    file holds no check to keep. No stored record refuses the role for good."""
+    immutable = {"kind": DUTY_KIND, "identity": identity, **intent}
+    fd = st._lock(duty)
+    try:
+        path = st._record_path(duty)
+        try:
+            current = st.get(duty)
+        except ValueError:  # ObligationError: unreadable
+            path.unlink(missing_ok=True)
+            current = None
+        if current is not None and current.get("intent") != immutable:
+            st._write_record(path, {**current, "intent": immutable,
+                                    "revision": int(current.get("revision") or 0) + 1})
+    finally:
+        os.close(fd)
+    return st.create(duty, DUTY_KIND, identity, intent)
+
+
 def register(harness: str, session_id: str, *, now: float | None = None,
              anchor: float | None = None, store=None, ensure_runner: bool = True):
     """Idempotent: a pending duty is untouched; a complete one is reactivated."""
@@ -1059,15 +1112,16 @@ def register(harness: str, session_id: str, *, now: float | None = None,
         return None
     try:
         import peer_obligations
-        from harness_capabilities import parent_completion
-        carrier = parent_completion(harness).get("carrier")
-        if not carrier:
+        intent = duty_intent(harness)
+        if intent is None:
             return None
         st = _store(store)
         now = _now() if now is None else now
-        record = st.create(duty_id(harness, session_id), DUTY_KIND,
-                           {"harness": harness, "session_id": session_id},
-                           {"carrier": carrier, "schema": 1})
+        duty, identity = duty_id(harness, session_id), {"harness": harness, "session_id": session_id}
+        try:
+            record = st.create(duty, DUTY_KIND, identity, intent)
+        except peer_obligations.ObligationError:
+            record = _take_over_record(st, duty, identity, intent)
         changed = False
         if record.get("state") in _TERMINAL:
             prior = record.get("observation") or {}
@@ -1181,6 +1235,12 @@ def _advance_notified(duty, store, observation, harness, session_id, now) -> Non
             _retire_for_role(duty, store, role, now)
         elif _session_liveness(harness, session_id) == "ended":
             _retire(duty, store, "session-ended", now=now)
+        elif _targets_changed(observation, role):
+            # A notice made before the steward chose again is not sent; as after a carrier
+            # drops it, the next check counts from now.
+            store.update(duty["id"], observation={**observation, "phase": "scheduled", "anchor": now,
+                                                  "notice_delivery_id": None, "reason": "targets-changed"})
+            _retire_notice(session_id, delivery_id, duty["id"])
     else:  # rejected, expired or gone: schedule from now
         store.update(duty["id"], observation={**observation, "phase": "scheduled",
                                               "anchor": now, "reason": f"notice-{state or 'missing'}"})
@@ -1243,7 +1303,7 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
     # Record the intent first so a carrier claiming right away already finds the
     # duty vouching for this exact notice.
     sent = {**observation, "phase": "notified", "cycle": cycle + 1, "notified_at": now,
-            "notice_delivery_id": delivery_id, "reason": action,
+            "notice_delivery_id": delivery_id, "reason": action, "targets": role.get("targets"),
             "quiet_signature": signature if quiet else None, "lab_notified": lab_notified}
     store.update(duty["id"], observation=sent)
     _THROTTLE[(duty["id"], "notified")] = now

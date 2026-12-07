@@ -9745,7 +9745,8 @@ def cmd_steward(args):
         if ok:
             _restore_own_watch_roles(harness, sid)
         _ensure_steward_runner(result)
-        print(f"steward={'on' if ok else 'unchanged'} harness={harness} session_id={sid}")
+        print(f"steward={'on' if ok else 'unchanged'} harness={harness} session_id={sid}"
+              + (f" reason={result['reason']}" if not ok and result.get("reason") else ""))
         if ok:
             try:
                 fleet = peer_message._fleet_steward()

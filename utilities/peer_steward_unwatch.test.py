@@ -277,6 +277,71 @@ class UnwatchTest(f.GrantFixture):
                                               source='explicit', steward_seat=None)
         self.assertEqual(result['status'], 'extended')
 
+    def test_a_check_notice_made_before_the_steward_chose_again_is_not_sent(self):
+        """Scene 11 on the real marker writes and the real check, carrier and relation ledger:
+        a check notice waiting while `watch` takes a target, `unwatch` lets one go or empties
+        the list is never delivered, and the next due check sends one notice. An unchanged
+        list (a rewatch, `steward on`) still gets the waiting notice."""
+        spec = importlib.util.spec_from_file_location('steward_check', Path(__file__).with_name('steward_check.py'))
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        import dispatch_session_sweep as sweep
+        import peer_obligations
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.dict(sys.modules, {'steward_check': real}))
+        for name in ('ensure_normal_runner', 'request_dispatch_reconciliation'):  # no runner process
+            stack.enter_context(mock.patch.object(peer_obligations, name, return_value=False))
+        seen = {'targets': [{'name': 'w', 'harness': 'codex', 'session_id': 'child-a',
+                             'state': 'working', 'liveness': 'live'}], 'pending_messages': 0}
+        for name, value in (('_observe_role', lambda h, s: dict(seen)), ('_role_flagged', lambda h, s: True),
+                            ('_human_wait_open', lambda h, s, now: False),
+                            ('_session_liveness', lambda *a, **k: 'live'),
+                            ('_release_if_window_closed', lambda *a, **k: False)):
+            stack.enter_context(mock.patch.object(real, name, side_effect=value))
+        store, duty, clock = real._store(), real.duty_id('claude', 'owner'), [1_000_000.0]
+        self.assertIsNotNone(real.register('claude', 'owner', now=clock[0], ensure_runner=False))
+
+        def runner(step):
+            clock[0] += step
+            real.advance(store.get(duty), store, now=clock[0])
+            return store.get(duty)['observation']
+
+        def delivered():
+            claimed, _count = sweep.sweep_deliver(real._notice_root(), 'claude-parent-runtime', 'owner')
+            sweep.ack_delivered(real._notice_root(), 'owner', claimed, acked_by='test')
+            return len(claimed)
+
+        def waiting_notice():
+            observation = runner(real.interval_seconds() + 1000)
+            self.assertEqual(observation['phase'], 'notified')
+            return observation['notice_delivery_id']
+
+        waiting_notice()
+        self.mark('child-a')  # the same target watched again
+        self.assertEqual(f.peer_message.grant_steward('claude', 'owner', f.EXPLICIT_TO, 'explicit', f.TS,
+                                                      source='explicit', steward_seat=None)['status'], 'extended')
+        self.assertEqual(delivered(), 1)
+        self.assertEqual(runner(100)['reason'], 'notice-acked')
+        for change in ('taken', 'let-go', 'emptied'):
+            with self.subTest(change=change):
+                old = waiting_notice()
+                if change == 'taken':
+                    self.mark('child-c')
+                else:
+                    for sid in (('child-a',) if change == 'let-go' else ('child-b', 'child-c')):
+                        self.assertEqual(self.unwatch('codex:' + sid)[0], 0)
+                if change == 'taken':  # the carrier reaches it first
+                    self.assertEqual(delivered(), 0)
+                    self.assertEqual(runner(100)['reason'], 'notice-rejected')
+                else:  # the runner reaches it first
+                    self.assertEqual(runner(100)['reason'], 'targets-changed')
+                    self.assertEqual(delivered(), 0)
+                self.assertEqual(real._notice_record('owner', old)['state'], 'rejected')
+                waiting_notice()
+                self.assertEqual(delivered(), 1)  # one notice, made from the list as it is now
+                self.assertEqual(runner(100)['reason'], 'notice-acked')
+        self.assertEqual(self.targets(), {'-'})
 
     def test_a_watch_armed_during_the_release_keeps_its_entry(self):
         # `watch codex:child-a` arms again after the release's first pass, and grants

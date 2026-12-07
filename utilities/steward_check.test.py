@@ -1199,6 +1199,150 @@ class StewardCheckRetireTest(CheckBase):
         self.assertIsNone(SC.settle_session(HARNESS, SID, reason="role-released", store=self.store))
 
 
+class StewardCheckChosenAgainTest(CheckBase):
+    """Scene 11: a check notice made before the steward chose its targets again is not sent.
+
+    The role is read from a real marker through the real relation ledger; the notice goes
+    through the real carrier."""
+
+    def setUp(self):
+        super().setUp()
+        environ = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp / "state"),
+                                               "HOME": str(self.tmp / "home")})
+        environ.start()
+        self.addCleanup(environ.stop)
+        real = mock.patch.object(SC, "_role_held", side_effect=REAL_ROLE_HELD)
+        real.start()
+        self.addCleanup(real.stop)
+
+    def choose(self, *sids, ts="2026-10-27T01:00:00Z"):
+        """The marker as `watch` and `unwatch` leave it; an emptied list keeps `steward on`'s entry."""
+        targets = {sid: {"harness": "codex", "session_id": sid, "name": sid, "kind": "watch",
+                         "source": "watch", "ts": ts} for sid in sids}
+        if not sids:
+            targets["-"] = {"harness": "unknown", "name": "-", "session_id": None,
+                            "kind": "explicit", "source": "explicit", "ts": ts}
+        marker = self.tmp / "peer-steward" / HARNESS / f"{SID}.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"schema_version": 2, "harness": HARNESS, "session_id": SID,
+                                      "generation": "g-chosen", "targets": targets}), encoding="utf-8")
+
+    def delivered(self):
+        claimed, _count = sweep.sweep_deliver(self.tmp, CARRIER, SID)
+        sweep.ack_delivered(self.tmp, SID, claimed, acked_by="test")
+        return len(claimed)
+
+    def test_taken_let_go_or_emptied_drops_the_pending_notice_and_one_current_notice_follows(self):
+        for name, before, after in (("taken", ("x",), ("x", "y")), ("let-go", ("x", "y"), ("x",)),
+                                    ("emptied", ("x",), ())):
+            for first in ("runner", "carrier"):
+                with self.subTest(change=name, first=first):
+                    self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
+                    self.notify.reset_mock()
+                    self.choose(*before)
+                    self.register()
+                    self.step(T0 + INTERVAL)
+                    delivery_id = self.obs()["notice_delivery_id"]
+                    record = SC._notice_record(SID, delivery_id)
+                    self.assertTrue(session_notice.notice_is_current(record))
+                    self.choose(*after)
+                    self.assertFalse(session_notice.notice_is_current(record))
+                    if first == "runner":
+                        self.step(T0 + INTERVAL + 100)
+                        self.assertEqual((self.obs()["phase"], self.obs()["reason"]),
+                                         ("scheduled", "targets-changed"))
+                    self.assertEqual(self.delivered(), 0)  # the old notice never arrives
+                    self.assertEqual(SC._notice_record(SID, delivery_id)["state"], "rejected")
+                    self.step(T0 + INTERVAL + 200)
+                    self.assertEqual(self.obs()["phase"], "scheduled")
+                    anchor = self.obs()["anchor"]  # the next check counts from the new choice
+                    self.assertEqual(self.step(anchor + INTERVAL - 1)["observation"]["phase"], "scheduled")
+                    self.step(anchor + INTERVAL)
+                    self.assertEqual((self.notify.call_count, self.delivered()), (2, 1))
+                    self.step(anchor + INTERVAL + 100)
+                    self.assertEqual(self.delivered(), 0)  # one, not two
+                    SC._THROTTLE.clear()
+
+    def test_an_unchanged_choice_keeps_the_pending_notice(self):
+        self.choose("x")
+        self.register()
+        self.step(T0 + INTERVAL)
+        record = self.record()
+        self.choose("x", ts="2026-10-27T02:00:00Z")  # a rewatch of the same target
+        with open(self.tmp / "peer-steward" / HARNESS / f"{SID}.json", encoding="utf-8") as fh:
+            marker = json.load(fh)
+        marker["targets"]["-"] = {"harness": "unknown", "name": "-", "session_id": None,
+                                  "kind": "explicit", "source": "explicit", "ts": "2026-10-27T03:00:00Z"}
+        (self.tmp / "peer-steward" / HARNESS / f"{SID}.json").write_text(json.dumps(marker))  # `steward on`
+        self.assertTrue(session_notice.notice_is_current(record))
+        self.step(T0 + INTERVAL + 100)
+        self.assertEqual(self.obs()["phase"], "notified")
+        self.assertEqual(self.delivered(), 1)
+
+    def test_a_notice_made_without_a_target_reading_stays_as_before(self):
+        self.choose("x")
+        self.register()
+        with mock.patch.object(SC, "_relations", side_effect=OSError("ledger unreadable")):
+            self.step(T0 + INTERVAL)
+        self.assertIsNone(self.obs()["targets"])
+        self.choose("x", "y")
+        self.assertTrue(session_notice.notice_is_current(self.record()))
+        self.assertEqual(self.delivered(), 1)
+
+
+class StewardCheckRecordTakeOverTest(CheckBase):
+    """The check record's intent has one shape (`duty_intent`); a stale one gives way in place."""
+
+    def stale(self):
+        duty = SC.duty_id(HARNESS, SID)
+        identity = {"harness": HARNESS, "session_id": SID}
+        self.store.create(duty, SC.DUTY_KIND, identity, {"carrier": "renamed-carrier", "schema": 1})
+        self.store.update(duty, state="pending", observation=SC._new_observation(T0))
+        return duty
+
+    def test_register_uses_duty_intent_and_a_same_intent_record_is_never_replaced(self):
+        self.register()
+        intent = self.duty()["intent"]
+        self.assertEqual(intent, {"kind": SC.DUTY_KIND, "identity": {"harness": HARNESS, "session_id": SID},
+                                  **SC.duty_intent(HARNESS)})
+        self.assertIsNone(SC.duty_intent("other"))
+        self.step(T0 + INTERVAL)
+        revision, epoch = self.duty()["revision"], self.obs()["epoch"]
+        with mock.patch.object(peer_obligations.ObligationStore, "_write_record",
+                               side_effect=AssertionError("no rewrite of a same-intent record")):
+            self.assertEqual(self.register(now=T0 + INTERVAL + 5)["revision"], revision)
+        self.assertEqual((self.obs()["epoch"], self.obs()["phase"]), (epoch, "notified"))
+
+    def test_another_intent_is_rewritten_in_place_and_keeps_its_schedule_and_notice(self):
+        self.stale()
+        epoch = self.obs()["epoch"]
+        self.step(T0 + INTERVAL)  # the stale record still runs its check
+        record = self.record()
+        self.assertEqual(self.register(now=T0 + INTERVAL + 5)["intent"]["carrier"],
+                         SC.duty_intent(HARNESS)["carrier"])  # a grant while that notice waits
+        self.assertEqual((self.obs()["epoch"], self.obs()["phase"]), (epoch, "notified"))
+        self.assertTrue(session_notice.notice_is_current(record))
+        claimed, _count = sweep.sweep_deliver(self.tmp, CARRIER, SID)
+        self.assertEqual((len(claimed), self.notify.call_count), (1, 1))
+
+    def test_a_failed_write_leaves_the_old_record_whole(self):
+        duty = self.stale()
+        before = self.duty()
+        with mock.patch.object(peer_obligations.ObligationStore, "_write_record",
+                               side_effect=OSError(28, "No space left on device")):
+            self.assertIsNone(self.register(now=T0 + 50))
+        self.assertEqual(self.store.get(duty), before)  # not removed, not half written
+        self.assertEqual(self.store.list(kinds=[SC.DUTY_KIND])[0]["id"], duty)  # the runner still has it
+        self.assertEqual(self.register(now=T0 + 60)["intent"]["carrier"], SC.duty_intent(HARNESS)["carrier"])
+
+    def test_an_unreadable_record_gives_way_to_a_new_one(self):
+        duty = SC.duty_id(HARNESS, SID)
+        self.store.ensure_directory()
+        self.store._record_path(duty).write_text("{", encoding="utf-8")
+        record = self.register(now=T0 + 50)
+        self.assertEqual((record["state"], record["observation"]["anchor"]), ("pending", T0 + 50))
+
+
 class StewardCheckReactivationTest(CheckBase):
     def test_register_after_settle_reactivates_with_a_fresh_epoch(self):
         self.register()
