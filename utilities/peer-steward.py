@@ -3482,7 +3482,39 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
     except FileNotFoundError:
         pass
     _prepare_watch_notice(watch_id, arm, receipt)
+    if receipt.get("successor_session_id"):
+        with contextlib.suppress(Exception):  # the receipt stands whatever the follow meets
+            _follow_successor(watch_id, arm, receipt)
     return receipt
+
+
+def _follow_successor(watch_id, arm, receipt):
+    """Scene 5 (a target's /clear): a watch ended by a confirmed successor goes on there, armed
+    for the steward holding it now (after the steward's own /clear, its successor) with the same
+    until, wake and seat, while that holder still names the target's old or new ID. Asked again
+    under the grant lock: a release landing first refuses it and the new watch ends released."""
+    agent, steward, successor = arm.get("agent") or {}, arm.get("steward") or {}, receipt["successor_session_id"]
+    holder = (_confirmed_watch_successor(watch_id, arm, include_acked=True) or {}).get("holder") or {
+        "harness": steward.get("harness"), "sid": steward.get("session_id")}
+    ids = {(agent.get("harness"), agent.get("session_id")), (agent.get("harness"), successor)}
+
+    def holds():
+        roles = [row for row in peer_message.open_roles_of(holder["harness"], holder["sid"]) if row.get("holder") == holder]
+        return any((entry.get("harness"), entry.get("session_id")) in ids for entry in [
+            *peer_message.steward_evidence_targets(_read_json(peer_message.steward_marker_path(holder["harness"], holder["sid"]))),
+            *(entry for row in roles for entry in row.get("targets") or ())])
+    root, wanted = _watch_root(), (successor, holder["sid"], sorted(arm.get("until") or []))
+    if not holds() or any((  # or this holder watches the successor so already
+            (other.get("agent") or {}).get("session_id"), (other.get("steward") or {}).get("session_id"),
+            sorted(other.get("until") or [])) == wanted and not _watch_ending(_watch_paths(other_id, root))
+            for other_id, other in _watch_entries(root) if isinstance(other, dict)):
+        return
+    with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+        cmd_watch(SimpleNamespace(
+            target=f"{agent.get('harness')}:{successor}", until=list(arm.get("until") or []), timeout=arm.get("timeout"),
+            ref=list(arm.get("refs") or []), wake=arm.get("wake") or "auto", rearmed_from=None, rearm_count=0,
+            steward_identity=(holder["sid"], holder["harness"], steward.get("project")),
+            steward_seat=arm.get("steward_seat"), steward_server=arm.get("steward_server"), admit=holds))
 
 
 def _settle_terminal_watch_if_unobserved(watch_id, arm, root=None,
@@ -3743,6 +3775,7 @@ def cmd_watch(args):
     target = args.target
     until = list(args.until or [])
     wake = args.wake
+    steward_seat = getattr(args, "steward_seat", steward_seat)  # a followed watch keeps its seat
     if wake == "auto":
         # `queue` rides a receipt notice, and a notice needs the steward's proven seat
         # (`_prepare_watch_notice`). Without one no wake can come, so the line must not
@@ -4152,12 +4185,16 @@ def cmd_watch(args):
             from_identity=(steward_sid, steward_harness, steward_project),
         )
         # The watcher is armed on a target herdr resolved above: steward evidence. Only a
-        # release refuses it; a watch already settled (idle, timeout) keeps its entry.
+        # release refuses it; a watch already settled (idle, timeout) keeps its entry. A followed
+        # watch (`_follow_successor`) its holder let go meanwhile is refused and ends released.
         resolved_name = agent["name"] if agent["name"] != "-" else target
-        _mark_observed(agent["harness"], agent["session_id"], resolved_name,
-                       from_identity=(steward_sid, steward_harness), pane=agent["pane"],
-                       target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat,
-                       server=server, admit=lambda: not _watch_ending(paths, _TARGET_RELEASED))
+        follows = getattr(args, "admit", None)
+        marked = _mark_observed(agent["harness"], agent["session_id"], resolved_name,
+                                from_identity=(steward_sid, steward_harness), pane=agent["pane"],
+                                target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat, server=server,
+                                admit=lambda: not _watch_ending(paths, _TARGET_RELEASED) and (not follows or follows()))
+        if follows and (marked or {}).get("reason") == "admission-withdrawn":
+            settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED)
     finally:
         if claim_fd is not None:
             os.close(claim_fd)
@@ -9649,17 +9686,28 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     booked at their seat can still be confirmed (``failed`` ``clear-pending``), both judged
     again under the seat locks (bounded waits) from those seats' ledgers only. Every failure
     is an answer, never an exception. Rerunning the same call finishes a partial release.
+    The target is the row Fleet shows: an ID on its confirmed /clear lineage, or an earlier ID
+    of the window an entry or watch recorded that Fleet's window join gives the target's row.
     Returns ``{"status": released|none|failed, "watches", "marker": removed|kept|absent|failed,
     "reason"}``."""
     import dispatch_seat_handover as handover
     import session_tidy as tidy
     result = {"status": "none", "watches": 0, "marker": "absent", "reason": None}
-    me, keys = {"harness": steward_harness, "sid": steward_sid}, []
+    me, keys, fleet, rows = {"harness": steward_harness, "sid": steward_sid}, [], peer_message._fleet_steward(), []
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
+    lineage = functools.cache(lambda sid: handover.chain_end(target_harness, sid)[0])
 
-    def aimed(agent):
-        return ((agent or {}).get("harness"), (agent or {}).get("session_id")) == (target_harness, target_sid)
+    @functools.cache
+    def joined(pane):  # Fleet's window join on this process's endpoint, Herdr unasked: empty unless the target is there
+        window = tidy._pane_seat_of(pane, endpoint=tidy._env_endpoint_scope(os.environ)) if pane else None
+        cwd = window and tidy.session_summary(window).get((target_harness, target_sid), {}).get("cwd")
+        return set(tidy.pane_session_aliases(target_harness, target_sid, pane, cwd, endpoint=window.endpoint)) if cwd else set()
+
+    def aimed(agent):  # an ID still live on its own row is never another row's (as in Fleet)
+        sid = (agent or {}).get("session_id")
+        return (agent or {}).get("harness") == target_harness and bool(sid) and (lineage(sid) == lineage(target_sid) or (
+            sid in joined((agent or {}).get("pane")) and (target_harness, sid) not in {(r.harness, r.session_id) for r in rows}))
 
     def booked_open(key):
         """A /clear booked here with this steward's roles that can still be confirmed: no
@@ -9689,6 +9737,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             targets.setdefault(entry.get("session_id") or entry.get("name") or "-", dict(entry))
         return targets
     try:
+        rows[:] = fleet._registry_sessions() if fleet else ()
         held, refused = refusal(peer_message.open_roles_of(steward_harness, steward_sid))
         if refused:
             result.update(refused)
@@ -9728,8 +9777,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
                    for watch_id, arm in _watch_entries(root)):
                 result.update(marker="kept", reason="rewatched")
             drop = [key for key, entry in targets.items() if isinstance(entry, dict) and (
-                (entry.get("harness"), entry.get("session_id")) == (target_harness, target_sid)
-                or launched.get(key) == entry)] if result["marker"] != "kept" else []
+                aimed(entry) or launched.get(key) == entry)] if result["marker"] != "kept" else []
             if drop:
                 for key in drop:
                     targets.pop(key)

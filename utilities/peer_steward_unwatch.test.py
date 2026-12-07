@@ -849,5 +849,312 @@ class OldIdAfterClearTest(f.GrantFixture):
         self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2'})
 
 
+class _TargetClear:
+    """Scene 5, the target's side (12-07): a supervised target's /clear keeps it supervised, and
+    letting go of the row Fleet shows lets go of the target's old and new IDs together.
+
+    Steward A (claude a1, window b1…) watches target X `--until idle`. X's /clear is confirmed as
+    Hearting confirms one: the window's open tidy booking sees the person's /clear, and
+    `session_tidy._record_tidy_clear_succession_locked` writes the one succession edge (one writer
+    for the three harnesses: Claude and Codex reach it from their `start source=clear` hook, OpenCode
+    from its first prompt). Fleet's row for the new session carries the join keys Fleet's own window
+    join gives it (`session_tidy.pane_session_aliases` over the window's ledger, live IDs left out),
+    and `_role_winners` reads the screen. A steward's own /clear runs the real seat handover
+    (`write_snapshot_locked`, then `_record_locked` under the seat lock). The target's native row and
+    address are stand-ins; a new watch's observer is recorded, never started."""
+    harness = None
+    PANE = '%t'
+
+    def setUp(self):
+        super().setUp()
+        import dispatch_seat_handover as handover
+        import session_tidy as tidy
+        import session_tidy_clear as clear
+        self.ho, self.tidy, self.booking, self.ps, self.h = handover, tidy, clear, f.peer_steward, self.harness
+        self.seat, self.window = tidy.Seat('pane', 'b1' * 8), tidy._pane_seat_of(self.PANE, endpoint='')
+        for sid in ('a1', 'a2'):
+            self.session(sid, self.primary)
+        self.root, self.spawned, self.current, self.on_resolve = self.ps._watch_root(), [], 'x', None
+        self.root.mkdir(parents=True, exist_ok=True)
+        real = self.ps.subprocess.Popen
+
+        def popen(argv, *args, **kwargs):
+            if '__watch-run' not in argv:
+                return real(argv, *args, **kwargs)
+            self.spawned.append(argv)
+            return SimpleNamespace(pid=PID_BASE + len(self.spawned))
+
+        def native(harness, sid, pane=None, server=None):  # only the target's current session answers
+            return {'result': {'agent': {
+                'agent': harness, 'agent_status': 'working', 'agent_session': {'value': sid}, 'name': sid,
+                'pane_id': self.PANE, 'pid': PID_BASE, 'pid_start': '1', 'pid_namespace': 'ns',
+                'cwd': str(self.primary)}}} if (harness, sid) == (self.h, self.current) else None
+        fake = self.base / 'fakebin' / 'herdr'  # an isolated Herdr that only records a call: none is made
+        fake.parent.mkdir()
+        fake.write_text(f'#!/bin/sh\necho "$*" >> {self.base}/herdr.calls\nexit 1\n')
+        fake.chmod(0o755)
+        self.addCleanup(lambda: self.assertFalse((self.base / 'herdr.calls').exists()))
+        for patcher in (mock.patch.object(self.ps.subprocess, 'Popen', side_effect=popen),
+                        mock.patch.object(self.ps, 'native_agent', side_effect=native),
+                        mock.patch('peer_address.resolve', side_effect=self.resolve),
+                        mock.patch.dict(os.environ, {'PATH': f"{fake.parent}{os.pathsep}{os.environ.get('PATH', '')}"})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.opened('x', 'startup')
+        self.first = self.arm('x')
+
+    def opened(self, sid, source, before=None):
+        """<harness>:<sid> starts in the target window (its hook's ledger row) and Fleet lists it,
+        in place of ``before``'s row when one is named."""
+        self.tidy.record_event(self.window, self.h, sid, 'start', source=source, cwd=str(self.primary),
+                               now=time.time())
+        self.rows[:] = [row for row in self.rows if row.session_id != before]
+        live = {(row.harness, row.session_id) for row in self.rows}
+        self.rows.append(SimpleNamespace(harness=self.h, session_id=sid, cwd=str(self.primary), session_aliases=[
+            old for old in self.tidy.pane_session_aliases(self.h, sid, self.PANE, str(self.primary), endpoint='')
+            if (self.h, old) not in live]))
+        self.current = sid
+
+    def resolve(self, target, **kwargs):
+        hook, self.on_resolve = self.on_resolve, None
+        if hook:
+            hook()
+        harness, sid = target.split(':', 1)
+        return {'harness': harness, 'session_id': sid, 'pane': self.PANE}, None
+
+    def arm(self, sid, steward='a1'):
+        """``steward`` watches <harness>:<sid> from its window, as `watch --until idle` armed it."""
+        watch_id = (sid * 16)[:16]
+        agent = {'harness': self.h, 'session_id': sid, 'name': sid, 'pane': self.PANE}
+        self.ps._watch_paths(watch_id, self.root).arm.write_text(json.dumps({
+            'schema_version': 1, 'watch_id': watch_id, 'target': f'{self.h}:{sid}', 'server': 'default',
+            'armed_ts': f.TS, 'refs': [], 'until': ['idle'], 'timeout': 3600000, 'wake': 'hook',
+            'steward': {'harness': 'claude', 'session_id': steward, 'project': 'alpha'},
+            'steward_seat': self.seat.as_dict(), 'agent': agent}))
+        result = f.peer_message.grant_steward('claude', steward, agent, 'watch', f.TS, source='watch',
+                                              steward_seat=self.seat)
+        self.assertTrue(result['written'], result)
+        return watch_id
+
+    def clear(self, old, new):
+        """<harness>:<old>'s /clear makes <new> in its window, confirmed by the window's booking."""
+        self.booking._write_reservation({
+            'schema': 1, 'nonce': 'n-' + new, 'status': 'reserved', 'created': time.time() - 5,
+            'seat': self.window.as_dict(), 'harness': self.h, 'sid': old,
+            'observed': {'sid': new, 'harness': self.h, 'at': time.time()}})
+        self.opened(new, 'clear', before=old)
+        with self.tidy.seat_lock(self.window.key):
+            self.assertTrue(self.tidy._record_tidy_clear_succession_locked(self.window, self.h, new, time.time()))
+        self.assertEqual(self.ho.chain_end(self.h, old), (new, 'successor'))
+        self.assertIn(old, self.rows[-1].session_aliases)
+
+    def replaced(self, watch_id):
+        """The watch ends as its observer ends one whose target's session changed in place."""
+        arm = json.loads(self.ps._watch_paths(watch_id, self.root).arm.read_text())
+        self.assertTrue(self.ps._settle_terminal_watch_if_unobserved(
+            watch_id, arm, self.root, reason_override='session-replaced'))
+        return self.receipt(watch_id)
+
+    def receipt(self, watch_id):
+        return json.loads(self.ps._watch_paths(watch_id, self.root).receipt.read_text())
+
+    def open_watches(self):
+        return [(watch_id, arm['steward']['session_id'], arm['agent']['session_id'], arm['until'], arm['wake'],
+                 arm['timeout'], (arm['steward_seat'] or {}).get('key'))
+                for watch_id, arm in self.ps._watch_entries(self.root)
+                if not self.ps._watch_ending(self.ps._watch_paths(watch_id, self.root))]
+
+    def followed(self, steward='a1', target='x2'):
+        """The one open watch is the successor's, for ``steward`` and as the first was armed;
+        its observer was started for exactly that."""
+        (watch_id, *rest), = self.open_watches()
+        self.assertEqual(rest, [steward, target, ['idle'], 'hook', 3600000, self.seat.key])
+        argv = self.spawned[-1]
+        self.assertEqual([argv[argv.index(flag) + 1] for flag in (
+            '--watch-id', '--expected-session-id', '--steward-session-id', '--until', '--timeout')],
+            [watch_id, target, steward, 'idle', '3600000'])
+        return watch_id
+
+    def targets_of(self, sid):
+        path = f.peer_message.steward_marker_path('claude', sid)
+        return set(json.loads(path.read_text())['targets']) if path.exists() else None
+
+    def winners(self):
+        won = f.fleet_steward._role_winners(
+            f.peer_message.read_steward_markers(), list(self.rows), f.peer_message.steward_evidence_targets,
+            self.ho.resolved_steward_relations(include_released=True))
+        return {child[1]: claim[1][1] for child, claim in won.items()}
+
+    def unwatch(self, sid, target):
+        out = io.StringIO()
+        with mock.patch.object(self.ps, '_current_session_identity', return_value=(sid, 'claude')), \
+                contextlib.redirect_stdout(out):
+            rc = self.ps.cmd_unwatch(SimpleNamespace(target=target))
+        return rc, out.getvalue().strip().splitlines()
+
+    def released(self, target, watches):
+        return (0, [f'steward-target=released harness={self.h} session_id={target} watches={watches} marker=removed'])
+
+    def recover(self, sid, watch_id):
+        """`rearm` with a live observer, then `steward on`: both re-mark open watches."""
+        with mock.patch.object(self.ps, '_current_session_identity', return_value=(sid, 'claude')), \
+                mock.patch.object(self.ps, '_ensure_steward_runner'), \
+                mock.patch.object(self.ps, '_watcher_present', return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.ps.cmd_rearm(SimpleNamespace(watch_id=watch_id)), 0)
+            self.assertEqual(self.ps.cmd_steward(SimpleNamespace(state='on')), 0)
+
+    def test_1_the_watch_goes_on_with_the_successor_for_its_steward_and_fleet_shows_it(self):
+        self.clear('x', 'x2')
+        self.assertEqual(self.winners(), {'x2': 'a1'})       # Fleet joined X's entry to X2 already
+        receipt = self.replaced(self.first)
+        self.assertEqual((receipt['state'], receipt['successor_session_id']), ('session-replaced', 'x2'))
+        self.followed()
+        self.assertEqual((self.targets_of('a1'), self.winners()), ({'x', 'x2'}, {'x2': 'a1'}))
+
+    def test_2_unwatch_of_the_new_id_lets_both_ids_and_its_watch_go_for_good(self):
+        self.clear('x', 'x2')
+        self.replaced(self.first)
+        follow = self.followed()
+        self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
+        self.assertEqual(self.receipt(follow)['reason'], 'target-released')
+        self.assertEqual((self.targets_of('a1'), self.open_watches(), self.winners()), ({'-'}, [], {}))
+        self.recover('a1', follow)
+        self.assertEqual((self.targets_of('a1'), self.open_watches(), self.winners()), ({'-'}, [], {}))
+
+    def test_3a_a_release_right_after_the_old_watch_ended_leaves_nothing_to_follow(self):
+        self.clear('x', 'x2')
+        real, answers = self.ps._prepare_watch_notice, []
+
+        def notice(*args, **kwargs):  # the old receipt is written; the follow has not begun
+            real(*args, **kwargs)
+            answers.append(self.unwatch('a1', f'{self.h}:x2'))
+        with mock.patch.object(self.ps, '_prepare_watch_notice', side_effect=notice):
+            self.replaced(self.first)
+        self.assertEqual(answers, [self.released('x2', 0)])
+        self.assertEqual((self.spawned, self.open_watches(), self.targets_of('a1'), self.winners()),
+                         ([], [], {'-'}, {}))
+
+    def released_during_the_follow(self, moment, rounds):
+        """After ``rounds`` - 1 followed /clears, the next one's follow meets the steward's `unwatch` of
+        the new ID at ``moment``: ``resolve`` (the follow reads its target: no arm yet, so only its
+        grant, asked under the grant lock, can refuse it) or ``grant`` (its arm is written)."""
+        ids, watch_id = ['x', 'x2', 'x3'][:rounds + 1], self.first
+        for old, new in zip(ids, ids[1:-1]):
+            self.clear(old, new)
+            self.replaced(watch_id)
+            watch_id = self.followed(target=new)
+        self.clear(ids[-2], ids[-1])
+        answers, real = [], self.ps._mark_observed
+
+        def unwatch():
+            answers.append(self.unwatch('a1', f'{self.h}:{ids[-1]}'))
+
+        def grant(*args, **kwargs):
+            unwatch()
+            return real(*args, **kwargs)
+        self.on_resolve = unwatch if moment == 'resolve' else None
+        with mock.patch.object(self.ps, '_mark_observed', side_effect=grant if moment == 'grant' else real):
+            self.replaced(watch_id)
+        follow = self.spawned[-1][self.spawned[-1].index('--watch-id') + 1]
+        self.assertEqual((len(self.spawned), answers), (rounds, [self.released(ids[-1], int(moment == 'grant'))]))
+        self.assertEqual(self.receipt(follow)['reason'], 'target-released')
+        self.assertEqual((self.targets_of('a1'), self.open_watches(), self.winners()), ({'-'}, [], {}))
+        self.recover('a1', follow)
+        self.assertEqual((self.targets_of('a1'), self.open_watches(), self.winners()), ({'-'}, [], {}))
+
+    def test_3b_a_release_while_the_follow_reads_its_target_refuses_its_grant(self):
+        self.released_during_the_follow('resolve', 1)
+
+    def test_3c_a_release_after_the_follows_arm_ends_it(self):
+        self.released_during_the_follow('grant', 1)
+
+    def test_3d_the_second_clear_too_refuses_a_follow_a_release_got_ahead_of(self):
+        self.released_during_the_follow('resolve', 2)
+
+    def test_3e_the_second_clear_too_ends_a_follow_a_release_caught(self):
+        self.released_during_the_follow('grant', 2)
+
+    def test_4_an_end_without_a_confirmed_successor_follows_nowhere(self):
+        # Another session opened in X's window: Fleet's window join shows it in X's place; no edge.
+        self.opened('y', 'startup', before='x')
+        self.assertEqual((self.rows[-1].session_aliases, self.ho.chain_end(self.h, 'x')), (['x'], ('x', 'self')))
+        self.assertEqual(self.winners(), {'y': 'a1'})
+        self.assertNotIn('successor_session_id', self.replaced(self.first))
+        # A retire hands X's work to Z2 in another window: not a /clear lineage.
+        self.session('z', self.primary, harness=self.h)
+        retired = self.arm('z')
+        self.ho.record_retire_handover('z', self.h, 'z2', self.h, successor_seat=self.tidy.Seat('pane', 'd4' * 8))
+        self.assertEqual(self.ho.chain_end(self.h, 'z'), ('z', 'self'))
+        self.assertNotIn('successor_session_id', self.replaced(retired))
+        # A closed window ends its session.
+        self.session('w', self.primary, harness=self.h)
+        closed = self.arm('w')
+        arm = json.loads(self.ps._watch_paths(closed, self.root).arm.read_text())
+        self.ps._settle_terminal_watch_if_unobserved(closed, arm, self.root, reason_override='pane-exited')
+        self.assertEqual((self.receipt(closed)['state'], self.spawned, self.open_watches()), ('pane-exited', [], []))
+        # The window join still lets the steward take the row Fleet shows off (design §5).
+        self.assertEqual(self.unwatch('a1', f'{self.h}:y'), self.released('y', 0))
+        self.assertEqual(self.targets_of('a1'), {'z', 'w'})
+
+    def test_5_after_the_stewards_own_clear_its_successor_holds_the_follow_and_lets_it_go(self):
+        with self.tidy.seat_lock(self.seat.key):
+            self.ho.write_snapshot_locked(self.tidy.session_seat(self.seat, 'claude', 'a1'), 'claude', 'a1',
+                                          now=time.time())
+        self.tidy._append_ledger_entry(self.seat, {'ts': time.time(), 'harness': 'claude', 'sid': 'a2',
+                                                   'event': 'start', 'source': 'clear'})
+        with self.tidy.seat_lock(self.seat.key):
+            row = self.ho._record_locked(self.seat, 'claude', 'a2', 'start', 'clear', time.time())
+        self.assertEqual((len(row['steward']['roles']), len(row['steward']['watches'])), (1, 1))
+        self.clear('x', 'x2')
+        self.replaced(self.first)
+        self.followed(steward='a2')
+        self.assertEqual((self.targets_of('a2'), self.winners()), ({'x2'}, {'x2': 'a2'}))
+        self.assertEqual(self.unwatch('a2', f'{self.h}:x2'), self.released('x2', 1))
+        self.assertEqual((self.targets_of('a2'), self.open_watches(), self.winners()), ({'-'}, [], {}))
+        self.assertEqual([(r['holder']['sid'], r['released']) for r in self.ho.resolved_steward_relations(
+            include_released=True) if r['origin']['sid'] == 'a1'], [('a2', True)])
+
+    def test_6_a_second_clear_follows_again_with_no_new_supervisor_or_check(self):
+        repository = f.fleet_steward.repository_for_session('claude', 'a1', sessions=list(self.rows))
+
+        def census():
+            seen = f.fleet_steward.repo_supervision(repository_key=repository, sessions=list(self.rows), agents=())
+            return seen['counted'], [holder['session_id'] for holder in seen['holders']]
+        before = census()
+        self.clear('x', 'x2')
+        self.replaced(self.first)
+        second = self.followed()
+        self.clear('x2', 'x3')
+        self.replaced(second)
+        self.followed(target='x3')
+        self.assertEqual((self.targets_of('a1'), self.winners()), ({'x', 'x2', 'x3'}, {'x3': 'a1'}))
+        self.assertEqual((before, census()), ((1, ['a1']), (1, ['a1'])))
+        self.assertEqual({call[1][:2] for call in self.check.calls if call[0] == 'register'}, {('claude', 'a1')})
+        self.assertEqual(self.unwatch('a1', f'{self.h}:x3'), self.released('x3', 1))
+        self.assertEqual((self.targets_of('a1'), self.open_watches(), self.winners()), ({'-'}, [], {}))
+
+    def test_7_without_a_clear_watches_end_and_targets_go_one_by_one_as_before(self):
+        self.session('y', self.primary, harness=self.h)
+        other = self.arm('y')
+        arm = json.loads(self.ps._watch_paths(other, self.root).arm.read_text())
+        self.ps._settle_terminal_watch_if_unobserved(other, arm, self.root, reason_override='watch-deadline')
+        self.assertEqual((self.receipt(other)['state'], self.spawned), ('timeout', []))
+        self.assertEqual(self.unwatch('a1', f'{self.h}:x'), self.released('x', 1))
+        self.assertEqual((self.targets_of('a1'), self.open_watches(), self.winners()), ({'y'}, [], {'y': 'a1'}))
+
+
+class ClaudeTargetClearTest(_TargetClear, f.GrantFixture):
+    harness = 'claude'
+
+
+class CodexTargetClearTest(_TargetClear, f.GrantFixture):
+    harness = 'codex'
+
+
+class OpenCodeTargetClearTest(_TargetClear, f.GrantFixture):
+    harness = 'opencode'
+
+
 if __name__ == '__main__':
     unittest.main()
