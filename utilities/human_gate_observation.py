@@ -20,14 +20,14 @@ if str(ROOT / "utilities") not in sys.path:
 import frame_interview as FI
 import workflow_state as WS
 
-_CACHE_LIMIT = 2048
+_CACHE_LIMIT = 16384
 _JOURNAL_CACHE = OrderedDict()
 _JSON_CACHE = OrderedDict()
 _OBSERVATION_CACHE = OrderedDict()
 _GENERATION_CACHE = OrderedDict()
 _ROUTE_OUTCOME_CACHE = OrderedDict()
 _GENERATION_LIMIT = 2
-_ROUTE_CACHE_LIMIT = 2048
+_ROUTE_CACHE_LIMIT = 16384
 _OBSERVATION_META_KEYS = frozenset((
     "attempt_id", "worker_type", "automatic_retry_of", "replacement_original_attempt_id",
     "prior_attempt_id", "owner_route_file", "owner_route_id", "owner_route_hash",
