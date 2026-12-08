@@ -1160,19 +1160,23 @@ def _publish_registered(signals):
     Without this only the collection's next whole pass showed them (up to about three pass
     lengths after a pass read S4). Each row is the one that collection publishes; one its
     source no longer holds open stays out. ``published_at`` lets a publication whose pass
-    began before it keep it (before any publication, the first one). Best effort: the next
-    collection publishes the same rows."""
+    began before it keep it (before any publication, the first one). One call's signals share
+    the session's question file: its state is read once per file, not again per signal
+    (12-08, review A of #2216). Best effort: the next collection publishes the same rows."""
     try:
         with _cache_write_lock():
             value, fleet = _projection_or_new(), _read_fleet_file()
             if not value or not isinstance(value.get("items"), list):
                 return
             have = {row.get("id") for row in value["items"] if isinstance(row, dict)}
-            rows = [dict(_projection_row(item), published_at=time.time()) for item in (
-                {"id": signal["id"], "source": "S4", "kind": "message", "since": signal["since"],
-                 "attribution": "exact", "stale": False, "owner_state": "live",  # it asks just now
-                 "owner": {key: signal[key] for key in ("harness", "session_id", "seat_key")}}
-                for signal in signals) if item["id"] not in have and _message_source_state(item) == "open"]
+            read = {}               # one reading per question file decides a whole bundle
+            rows = []
+            for signal in signals:
+                item = {"id": signal["id"], "source": "S4", "kind": "message", "since": signal["since"],
+                        "attribution": "exact", "stale": False, "owner_state": "live",  # it asks just now
+                        "owner": {key: signal[key] for key in ("harness", "session_id", "seat_key")}}
+                if item["id"] not in have and _message_source_state(item, read) == "open":
+                    rows.append(dict(_projection_row(item), published_at=time.time()))
             if rows:
                 value["items"] += rows
                 sent = _answers_in_transit(value.get("selected_responses"), value.get("observed_at"))
@@ -1585,18 +1589,28 @@ def _owner_projection(item: dict) -> dict:
     return row
 
 
-def _message_source_state(item: dict) -> str:
+def _message_source_state(item: dict, read: dict | None = None) -> str:
     """What the exact S4 source a collection read says now: ``open`` (still that open
     question), ``ended`` (removed, replaced by its session's next one, or no longer open),
     ``unread`` (not read just now — not the same as ended; the collection's reading stands)
     or ``unchecked`` (no exact source to re-read; the next collection decides). A published
-    message row names no seat: its session's file alone is read."""
+    message row names no seat: its session's file alone is read. ``read`` shares one reading
+    per question file across the caller's items (12-08): a map it holds, keyed by
+    ``(harness, session_id, seat_key)``, so a bundle's publication reads the file once — the
+    file cannot change inside the publication's lock."""
     owner = item.get("owner") or {}
     if not owner.get("seat_key") and item.get("kind") != "message":
         return "unchecked"
     try:
         if item.get("kind") == "message":
-            rows, state = message_questions(owner.get("harness"), owner.get("session_id"), owner.get("seat_key"))
+            key = (owner.get("harness"), owner.get("session_id"), owner.get("seat_key"))
+            if read is not None and key in read:
+                rows, state = read[key]
+            else:
+                rows, state = message_questions(owner.get("harness"), owner.get("session_id"),
+                                                owner.get("seat_key"))
+                if read is not None:
+                    read[key] = (rows, state)
             if state != "ok":
                 return "unread"
             if item.get("id") in rows:
@@ -1978,7 +1992,10 @@ def publish_cache(result: dict) -> bool:
                     projection["complete"] = False
                     projection["health"] = [*projection["health"], {"source": "S4", "state": "unknown"}]
             # A question registered after this pass began is published already
-            # (``_publish_registered``): while its source holds it open it stays (12-08).
+            # (``_publish_registered``): while its source holds it open it stays (12-08). A
+            # failure record (an empty publication whose `observed_at` is after its
+            # `published_at`) drops it until the next whole pass, as an empty pass leaves
+            # every question out.
             collected = {row["id"] for row in items}
             inherited = [row for row in (previous or {}).get("items") or () if isinstance(row, dict)
                          and row.get("source") == "S4" and row.get("id") not in collected
