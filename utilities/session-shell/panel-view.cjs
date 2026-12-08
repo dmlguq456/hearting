@@ -2560,7 +2560,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         give(()=>keepUsageHead,()=>{keepUsageHead=false;},()=>{keepUsageHead=true;});
       }
     }
-    give(()=>kept.SHELL,()=>{kept.SHELL=false;},()=>{kept.SHELL=true;});
+    // (Its head comes back only beside a route box that stands, or with none to stand: never in the place of the route box.)
+    give(()=>kept.SHELL,()=>{kept.SHELL=false;},()=>{kept.SHELL=kept.ROUTE||!routeTitle;},'route');
     give(()=>kept.ROUTE,()=>{kept.ROUTE=false;},()=>{kept.ROUTE=true;});
     give(()=>keepOptional,()=>{keepOptional=false;},()=>{keepOptional=true;});
     give(()=>keepSent&&sentRows.length>0,()=>{keepSent=false;},()=>{keepSent=true;});

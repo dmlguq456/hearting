@@ -7,8 +7,10 @@
    line dim under the first one running, five rows at most and `↓ N more` for the rest; the running mark turns on the panel's
    spinner; every row of it opens the SHELL popup. A session with no route shows it too.
 3. Short of rows it gives way before any other box: the output line, then its rows, then all but its head row; that head row
-   stays until the route box itself would go. A taller panel never shows less of it.
-4. The requests and records tabs, and every form without tabs, are the panel they were without it, byte for byte.
+   goes just before the route box would and never stands in its place. A taller panel never shows less of either.
+4. Every form without tabs (the bottom layout, the folded strip) is the panel it was without it, byte for byte. The tabs share
+   one frame (12-02): where the work tab's SHELL box takes the frame's spare rows in a low window, the requests and records
+   tabs' frame gives them too, all three alike; where the frame stays, those tabs are the panel they were.
 5. The popup lists every command with its command, start time, output file and last lines; the host lists SHELL among the
    sections after ROUTE and draws its rows from the panel's own values, with no reading.
 """
@@ -162,16 +164,46 @@ class ShellBoxTests(unittest.TestCase):
         for (taller, _), (lower, _) in zip(parts, parts[1:]):     # a taller panel never shows less of it
             self.assertGreaterEqual((order[taller[0]], taller[1], taller[2]), (order[lower[0]], lower[1], lower[2]))
         self.assertTrue({("box", 5, 1), ("box", 5, 0), ("box", 1, 0), ("head", 0, 0)} <= seen, seen)
+        # widths 32, 40, 60, routes 1, 2, 4, heights 44 to 6 (review of #2212: its head came back in the route box's place)
+        cases = [{"width": w, "height": h, "routes": r, "shells": 7, "tab": "work", "lean": False}
+                 for w in (32, 40, 60) for r in (1, 2, 4) for h in range(44, 5, -1)]
+        views = iter(render(*cases))
+        for w in (32, 40, 60):
+            for r in (1, 2, 4):
+                before = None
+                for h in range(44, 5, -1):
+                    rows = next(views)["rows"]
+                    (mode, n, tail, _hidden), _ = shell_part(rows)
+                    now = (any(re.search(r"DIRECT|DISPATCH|ROUTE", row) for row in rows), order[mode], n, tail)
+                    self.assertTrue(now[0] or mode == "none", (w, r, h))       # never in the route box's place
+                    if before:
+                        self.assertGreaterEqual(before, now, (w, r, h))       # one row lower never shows more
+                    before = now
 
-    def test_other_tabs_and_untabbed_forms_are_unchanged(self):
-        forms = [{"tab": "requests"}, {"tab": "records"}, {"side": False}, {"folded": True}, {"side": False, "height": 14}]
-        cases = []
-        for form in forms:
-            base = {"width": 40, "height": 30, "routes": 2, "lean": True, **form}
-            cases += [{**base, "shells": 0}, {**base, "shells": 7}]
-        views = render(*cases)
-        for form, without, with_shells in zip(forms, views[::2], views[1::2]):
-            self.assertEqual(without["lean"], with_shells["lean"], form)
+    def test_untabbed_forms_are_unchanged_and_tab_frames_change_together(self):
+        def frame(rows):
+            at = next(i for i, row in enumerate(rows) if re.search(r"작업.*│.*요청.*│.*기록", row))
+            return rows[:at + 1] + ["━" in rows[at + 1]]
+        forms = [{"tab": "work"}, {"tab": "requests"}, {"tab": "records"}, {"side": False}, {"folded": True}]
+        grid = [(w, h, r) for w in (40, 60) for h in range(8, 45) for r in (0, 1, 3)]
+        cases = [{"width": w, "height": h, "routes": r, "lean": True, "shells": n, **form}
+                 for w, h, r in grid for form in forms for n in (0, 7)]
+        views, moved = iter(render(*cases)), 0
+        for case in grid:
+            got = {(form.get("tab") or str(form), n): next(views) for form in forms for n in (0, 7)}
+            for untabbed in (str(forms[3]), str(forms[4])):
+                self.assertEqual(got[untabbed, 0]["lean"], got[untabbed, 7]["lean"], case)
+            if case[2] == 0 and case[1] < 10:
+                continue                                             # (no middle to speak of)
+            frames = {tab: frame(got[tab, 7]["rows"]) for tab in ("work", "requests", "records")}
+            self.assertEqual(frames["requests"], frames["work"], case)
+            self.assertEqual(frames["records"], frames["work"], case)
+            for tab in ("requests", "records"):
+                if frame(got[tab, 0]["rows"]) == frames[tab]:
+                    self.assertEqual(got[tab, 0]["lean"], got[tab, 7]["lean"], (tab, case))
+                else:
+                    moved += 1
+        self.assertGreater(moved, 0)                                 # (low windows do give the frame's rows)
 
     def test_popup_lists_every_command_with_its_values(self):
         rows = render({"popup": 44, "shells": 7, "routes": 0, "width": 40, "height": 30})[0]["rows"]
