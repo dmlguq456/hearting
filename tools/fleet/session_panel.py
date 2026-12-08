@@ -1153,7 +1153,10 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         # 12-07: the steward popup's keys, lines and reasons (its title and buttons are fixed words, as a section's name).
         "popup_steward", "steward_none", "steward_turn_on", "steward_saving", "steward_turning_off", "steward_failed",
         *("steward_" + why for why in ("limited", "target_gone", "not_on", "not_watched", "not_released", "not_off",
-                                       "action_pending", "action_unavailable", "notice_waiting", "notice_failed")))}
+                                       "action_pending", "action_unavailable", "notice_waiting", "notice_failed")),
+        # 12-08: the memo board popup's keys and what its edit came to.
+        "popup_board", *("board_" + what for what in ("told", "no_steward", "notice_failed", "same", "changed", "failed", "unread", "blank", "quick",
+                                         "editor_failed")))}
     # Fixed words are English in every language (spec rule 3).
     labels.update(settings="Settings", routes="route", context="context", route_line="route line", worker_box="worker box",
                   rule_motion="rule motion")
@@ -1239,3 +1242,18 @@ def steward_choices(harness, sid):
                   key=lambda key: (str(assigned_tag(*key) or "~"), key))
     return {"steward": bool(steward.role_flag(harness, sid, sessions=rows, _targets=targets)),
             "rows": [{"harness": h, "sid": s, "tag": assigned_tag(h, s), "held": (h, s) in held} for h, s in keys]}
+
+
+def board_stewards(cwd):
+    """The project's steward (flag) sessions, ``[(harness, sid)]``: the open sessions of the repository of ``cwd`` (a linked worktree
+    is the same repository) that hold the steward role as Fleet flags it. The memo board tells them the person's edit (12-08)."""
+    from .collectors import herdr, steward
+    rows, repository = steward._projection_sessions(), steward._repository_key(cwd)
+    agents, seen, markers, out = herdr.list_agents(), steward.end_observation(), steward.read_markers(), []
+    for row in rows:
+        key = (str(row.harness or "").lower(), row.session_id)
+        if (repository and row.session_id and key[0] in ("claude", "codex", "opencode") and key not in out
+                and steward._repository_key(row.cwd) == repository and steward.role_flag(*key, markers=markers, sessions=rows)
+                and steward.session_liveness(*key, agents=agents, observation=seen) != "ended"):
+            out.append(key)
+    return out

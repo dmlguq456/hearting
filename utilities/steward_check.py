@@ -14,7 +14,7 @@ state and then no further model turn while its state is unchanged, and a role wi
 nothing left gets one short release reminder. Only
 ``peer-steward steward check`` records ``last_checked``. A released role, a
 changed holder or a proven-ended session retires the duty and its undelivered
-notice, so nothing keeps retrying toward the old holder.
+notice, so nothing keeps retrying toward the old holder; choosing again retires a pending one.
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -986,23 +987,25 @@ def _notice_record(session_id: str, delivery_id: str):
         return None
 
 
-def _retire_notice(session_id: str, delivery_id: str, owner: str) -> None:
-    """Close an undelivered notice; a claimed one is closed by the carrier through
-    ``session_notice.notice_is_current`` once the duty no longer vouches for it."""
+def _retire_notice(session_id: str, delivery_id: str, owner: str, deadline=None) -> bool:
+    """Close an undelivered notice (True when it did; one claimed past ``deadline`` goes as it would have);
+    a claimed one is closed by the carrier through ``session_notice.notice_is_current``."""
     import dispatch_pending_delivery as pending
     try:
-        root = _notice_root()
+        root, claimant = _notice_root(), "steward-check-retire:" + owner
         record = pending.read(root, session_id, delivery_id)
         if record is None or record.get("state") != "pending":
-            return
-        pending.claim(root, session_id, delivery_id,
-                      claim_owner="steward-check-retire:" + owner, lease_seconds=30,
+            return False
+        pending.claim(root, session_id, delivery_id, claim_owner=claimant, lease_seconds=30,
                       require_generation_proof=False)
-        pending.reject_claimed(root, session_id, delivery_id,
-                               claim_owner="steward-check-retire:" + owner,
+        if deadline is not None and time.monotonic() > deadline:
+            pending.release_claim(root, session_id, delivery_id, claim_owner=claimant)
+            return False
+        pending.reject_claimed(root, session_id, delivery_id, claim_owner=claimant,
                                reason="notice-obligation-resolved")
+        return True
     except Exception:  # noqa: BLE001 - the carrier-side currency check covers the rest
-        pass
+        return False
 
 
 def _parse_key(key: str):
@@ -1034,6 +1037,30 @@ def notice_is_current(record: dict) -> bool:
         return True
 
 
+def _unsent(observation: dict) -> dict:
+    """An undelivered notice takes back its quiet mark and the LAB runs it alone announced (its tail)."""
+    quiet, count = observation.get("unsent") or (observation.get("quiet_signature"), 0)
+    lab = observation.get("lab_notified") or []
+    return {**observation, "quiet_signature": quiet, "lab_notified": lab[:max(0, len(lab) - count)]}
+
+
+def chose_again(harness: str, session_id: str, *, target=None, target_cwd=None, repository=None):
+    """The steward took a new target or let one go. Under that choice's locks this decides what to take back: the
+    notice waiting now, unless the target's cwd (else session row) is in another repository (communication). The
+    returned thread rejects it if still pending (the runner unsends it), joined after the locks for a second."""
+    duty = duty_id(harness, session_id)
+    waiting = ((_store().get(duty) or {}).get("observation") or {}).get("notice_delivery_id")
+    if waiting and repository:
+        collector = _collector()
+        there = (collector._repository_key(target_cwd) if target_cwd else target and collector.repository_for_session(
+            *target, sessions=collector._registry_sessions()))
+        waiting = waiting if there in (None, repository) else None
+    if waiting:
+        worker = threading.Thread(target=_retire_notice, args=(session_id, waiting, duty, time.monotonic() + 1.0), daemon=True)
+        worker.start()
+        return worker
+
+
 # ---------------------------------------------------------------- duty lifecycle
 
 def _new_observation(now: float, *, anchor=None, last_checked=None, reason="registered") -> dict:
@@ -1052,6 +1079,34 @@ def _ensure_runner(store) -> None:
         pass
 
 
+def duty_intent(harness: str):
+    """The check record's intent (`register`, `_check_on`); None: the harness has no carrier, no check."""
+    from harness_capabilities import parent_completion
+    carrier = parent_completion(harness).get("carrier")
+    return {"carrier": carrier, "schema": 1} if carrier else None
+
+
+def _take_over_record(st, duty: str, identity: dict, intent: dict) -> dict:
+    """This holder's record with another intent (a renamed carrier) is rewritten in place under the duty
+    lock, schedule kept; one this code cannot read gives way (broken, oversized, another schema); I/O fails."""
+    immutable = {"kind": DUTY_KIND, "identity": identity, **intent}
+    fd = st._lock(duty)
+    try:
+        path = st._record_path(duty)
+        try:
+            current = st.get(duty)
+        except ValueError:  # ObligationError
+            path.read_bytes()  # an I/O error raises here
+            path.unlink(missing_ok=True)
+            current = None
+        if current is not None and current.get("intent") != immutable:
+            st._write_record(path, {**current, "intent": immutable,
+                                    "revision": int(current.get("revision") or 0) + 1})
+    finally:
+        os.close(fd)
+    return st.create(duty, DUTY_KIND, identity, intent)
+
+
 def register(harness: str, session_id: str, *, now: float | None = None,
              anchor: float | None = None, store=None, ensure_runner: bool = True):
     """Idempotent: a pending duty is untouched; a complete one is reactivated."""
@@ -1059,15 +1114,16 @@ def register(harness: str, session_id: str, *, now: float | None = None,
         return None
     try:
         import peer_obligations
-        from harness_capabilities import parent_completion
-        carrier = parent_completion(harness).get("carrier")
-        if not carrier:
+        intent = duty_intent(harness)
+        if intent is None:
             return None
         st = _store(store)
         now = _now() if now is None else now
-        record = st.create(duty_id(harness, session_id), DUTY_KIND,
-                           {"harness": harness, "session_id": session_id},
-                           {"carrier": carrier, "schema": 1})
+        duty, identity = duty_id(harness, session_id), {"harness": harness, "session_id": session_id}
+        try:
+            record = st.create(duty, DUTY_KIND, identity, intent)
+        except peer_obligations.ObligationError:
+            record = _take_over_record(st, duty, identity, intent)
         changed = False
         if record.get("state") in _TERMINAL:
             prior = record.get("observation") or {}
@@ -1182,6 +1238,8 @@ def _advance_notified(duty, store, observation, harness, session_id, now) -> Non
         elif _session_liveness(harness, session_id) == "ended":
             _retire(duty, store, "session-ended", now=now)
     else:  # rejected, expired or gone: schedule from now
+        if state == "rejected" and record.get("expiry_reason") == "notice-obligation-resolved":
+            observation = _unsent(observation)  # taken back (`chose_again`) or turned down: never received
         store.update(duty["id"], observation={**observation, "phase": "scheduled",
                                               "anchor": now, "reason": f"notice-{state or 'missing'}"})
 
@@ -1216,7 +1274,7 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
     action = _classify(seen)
     retained = dict(observation.get("lab_notified") or [])
     line, names, current = _lab_summary(seen, retained)
-    new_lab = any(count > retained.get(rid, 0) for rid, count in current.items())
+    raised = {rid for rid, count in current.items() if count > retained.get(rid, 0)}
     quiet = _quiet(seen)
     signature = _quiet_signature(seen) if quiet and _none_live(seen) else _signature(action, seen)
     if action == "release-if-idle":
@@ -1230,21 +1288,22 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
     cycle = int(observation.get("cycle") or 0)
     key = _notice_key(harness, session_id, observation["epoch"], cycle)
     text = _notice_text(text, seen, action, key, waiting_since, now, line, names)
-    if quiet and signature == observation.get("quiet_signature") and not new_lab:
+    if quiet and signature == observation.get("quiet_signature") and not raised:
         store.update(duty["id"], observation={
             **observation, "anchor": now, "skipped": int(observation.get("skipped") or 0) + 1,
             "reason": "quiet-no-change"})
         return
     # List order survives the store's sorted JSON keys. Evict the oldest announcements first.
-    # The nameplates seen now go last, so the cut below never drops one that is still visible.
-    retained.update({rid: max(count, retained.pop(rid, 0)) for rid, count in current.items()})
+    # The nameplates seen now go last (the cut never drops a visible one), this notice's new ones last.
+    retained.update({rid: max(count, retained.pop(rid, 0)) for rid, count in sorted(current.items(), key=lambda i: i[0] in raised)})
     lab_notified = list(retained.items())[-_MAX_LAB_MEMORY:]
     delivery_id = _delivery_id(key)
     # Record the intent first so a carrier claiming right away already finds the
     # duty vouching for this exact notice.
     sent = {**observation, "phase": "notified", "cycle": cycle + 1, "notified_at": now,
             "notice_delivery_id": delivery_id, "reason": action,
-            "quiet_signature": signature if quiet else None, "lab_notified": lab_notified}
+            "quiet_signature": signature if quiet else None, "lab_notified": lab_notified,
+            "unsent": [observation.get("quiet_signature"), len(raised)]}
     store.update(duty["id"], observation=sent)
     _THROTTLE[(duty["id"], "notified")] = now
     try:

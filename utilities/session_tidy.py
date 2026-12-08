@@ -3681,6 +3681,20 @@ def previous_transcript_line(harness: str, sid: str, location, t=None) -> str:
     return t("tidy.card.previous", harness=harness, sid=sid[:8], detail=detail)
 
 
+def _board_line(card: dict, t) -> str:
+    """12-08: the project's memo board, where it stands: one line, so the agent knows where the board it may edit is."""
+    try:
+        tools = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        from fleet.collectors.project_status import artifact_root
+        root = artifact_root(str(card.get("cwd") or "")) if card.get("cwd") else None
+        board = os.path.join(root, "board.md") if root else ""
+        return "\n" + t("tidy.card.board", path=board) if board and os.path.isfile(board) else ""
+    except Exception:  # noqa: BLE001 -- the card is injected without the line
+        return ""
+
+
 def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
                          previous_transcript: Optional[dict] = None) -> str:
     """Card text within ``cap`` UTF-8 bytes; guidance is part of the fixed header."""
@@ -3689,7 +3703,7 @@ def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
     prefix = t("tidy.card.prefix", stamp=stamp, ago=_ago(now - float(card.get("authored_at_epoch") or now), t))
     identity = f" · {_card_author_label(card)}"
     header = f"{prefix}{identity}\n{t('tidy.card.first_reply', fields='·'.join(CARD_FIXED_FIELDS))}"
-    footer = t("tidy.card.full_card", path=card_path)
+    footer = t("tidy.card.full_card", path=card_path) + _board_line(card, t)
     previous_line = ""
     if isinstance(previous_transcript, dict):
         previous_line = previous_transcript_line(

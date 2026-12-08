@@ -424,7 +424,8 @@ function readAction(extra,operation='action',own=false) {
     const finish=value=>{if(!settled){settled=true;clearTimeout(timer);resolve(value);}};
     // A read that outlives its 12 seconds ends then (a person's answer is left to finish: it holds the one slot). 12-07: the steward
     // popup's work is waited for however long it takes, so its rows are the relation as the work left it (the popup closes meanwhile).
-    const timer=operation==='steward'?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
+    // (12-08: so is the memo board's save, which tells the stewards after the board is written: no failure is drawn over a done save)
+    const timer=operation==='steward'||operation==='board'&&extra.step==='save'?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
     worker.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
     worker.stdin.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
     worker.on('close',()=>{if(actionWorker===worker){actionWorker=undefined;queueProjection();checkRelease();}finish({ok:false,reason:'action-unavailable'});});
@@ -729,10 +730,13 @@ let routePopup=null;
 // 11-20 (the person: "메모리 ... 메시지 처럼 팝업이 가능하게"): MEM opens a popup of the same frame and keys as MESSAGES', its rows drawn from the
 // records the panel already holds (`panelView.memoryBody`): no reading, no new kind of popup.
 // 12-08: SHELL opens the same way, its rows the panel's own (`panelView.shellBody`).
-const SECTIONS=['STATUS','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','MESSAGES','MEM'];
-const POPUP_KIND={ROUTE:'routes',STATUS:'status',BACKLOG:'backlog',NOW:'now'};
+// 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board (BOARD, `<artifact root>/board.md`) is a part as STATUS is.
+const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','MESSAGES','MEM'];
+const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now'};
 // 11-21: the status popup and the backlog popup are one list screen (`status-list.cjs`): the same state, keys and drawing; the backlog has no Fleet lines.
-const listed=kind=>kind==='STATUS'||kind==='BACKLOG';
+// (12-08: the board's popup is the status popup's frame, its summary lines where STATUS has Fleet's.)
+const listed=kind=>kind==='STATUS'||kind==='BACKLOG'||kind==='BOARD';
+const headed=kind=>kind==='STATUS'||kind==='BOARD';
 // 11-18: the width kind of a table popup: the routes popup stands wider (`panelView.popupWidth`), the others as a table; the question popup is `question`.
 const tableKind=name=>name==='ROUTE'?'route':'table';
 // 11-15 (design 2): the panel's status button value (Fleet's `session_status.read`: the status document of
@@ -746,7 +750,7 @@ let statusValue=null,statusAsking=false,statusAgain=false,statusAgainDirty=false
 // 11-21: the two short lists the panel shows under REPO (the first items and the count of the status document's and of `backlog.md`), read with the
 // button's value in that same worker and only when the document changed (`sign`: sent back with the next ask, so an unchanged document is
 // neither read nor parsed again). The panel draws from these; the drawing reads no file.
-let panelLists={status:null,backlog:null};
+let panelLists={status:null,backlog:null,board:null};
 const STATUS_ROUTE=/^[A-Za-z0-9_.-]{1,80}$/;
 function statusRoutes(panel=panelModel){return [...new Set((Array.isArray(panel.routes)?panel.routes:[]).map(r=>r&&r.id).filter(id=>typeof id==='string'&&STATUS_ROUTE.test(id)))].slice(0,8);}
 // The button's value as the popup's read takes it (so the popup does not read again what the button read).
@@ -779,11 +783,15 @@ function backlogDoc(){
   const source=panelLists.backlog;
   const items=listItems(Array.isArray(source?.topic_rows)?{items:source.topic_rows}:source,5);   // (12-02: the records tab's five)
   return {word:'BACKLOG',has_doc:panelLists.backlog?.has_doc===true,items,total:listTotal(panelLists.backlog,items),more:panelLists.backlog?.more===true,...(listCounts(panelLists.backlog)?{counts:listCounts(panelLists.backlog)}:{})};}
+// 12-08: the memo board's part (whether `board.md` stands, its items), wherever the status one stands.
+function boardDoc(){
+  if(!(statusValue&&typeof statusValue.word==='string'))return null;
+  const b=panelLists.board;return {word:'BOARD',has_doc:b?.has_doc===true,items:[],total:Number.isInteger(b?.total)&&b.total>=0?b.total:0};}
 function askStatus(dirty=false,routes=statusRoutes()){
   if(statusAsking){statusAgain=true;statusAgainDirty=statusAgainDirty||dirty;return;}
   statusAsking=true;statusAgain=false;statusAgainDirty=false;
   const selected=selection;
-  const have={};for(const name of ['status','backlog'])if(typeof panelLists[name]?.sign==='string')have[name]=panelLists[name].sign;
+  const have={};for(const name of ['status','backlog','board'])if(typeof panelLists[name]?.sign==='string')have[name]=panelLists[name].sign;
   readAction({cwd:process.cwd(),routes,have},'status',true).then(result=>{
     if(selected!==selection)return;
     // A read that failed or ran out its time is asked again at the next projection event (the key it stood for is
@@ -793,12 +801,12 @@ function askStatus(dirty=false,routes=statusRoutes()){
     const changed=JSON.stringify(value)!==JSON.stringify(statusValue);
     statusValue=value;
     // (a list the answer says is the same document stays as it is; no artifact root: no lists)
-    if(!value)panelLists={status:null,backlog:null};
-    else for(const name of ['status','backlog']){const got=result.lists&&typeof result.lists==='object'?result.lists[name]:null;if(got&&typeof got==='object'&&got.same!==true)panelLists[name]=got;}
-    statusTargets=new Set((Array.isArray(value?.watch)?value.watch:[]).filter(t=>typeof t==='string'&&path.isAbsolute(t)).slice(0,10));
+    if(!value)panelLists={status:null,backlog:null,board:null};
+    else for(const name of ['status','backlog','board']){const got=result.lists&&typeof result.lists==='object'?result.lists[name]:null;if(got&&typeof got==='object'&&got.same!==true)panelLists[name]=got;}
+    statusTargets=new Set((Array.isArray(value?.watch)?value.watch:[]).filter(t=>typeof t==='string'&&path.isAbsolute(t)).slice(0,11));
     if(changed||dirty)statusGeneration++;
     if(observeFiles([...lastWatch,...statusTargets]))queueProjection();
-    panelModel={...panelModel,status_doc:statusDoc(),backlog_doc:backlogDoc()};
+    panelModel={...panelModel,status_doc:statusDoc(),backlog_doc:backlogDoc(),board_doc:boardDoc()};
     if(listed(table?.kind)&&(changed||dirty))askTable();
     queueDisplay();
   }).finally(()=>{statusAsking=false;if(statusAgain)askStatus(statusAgainDirty);});
@@ -812,7 +820,7 @@ function popupShown(){return (block.focused||!!table)&&activated&&!relay&&!ended
 // The sections with something in them, in the panel's order (the one standing always).
 function sections(){
   const m=panelModel,list=v=>Array.isArray(v)&&v.length>0;
-  const has={STATUS:!!statusDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
+  const has={STATUS:!!statusDoc(),BOARD:!!boardDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
     SHELL:list(m.shells),MESSAGES:list(m.messages)||list(m.requests),MEM:list(m.memory_items)};
   const current=table?table.kind:'QUESTIONS';
   return SECTIONS.filter(name=>has[name]||name===current);
@@ -828,6 +836,7 @@ function tableGuide(kind){
     :kind==='BACKLOG'&&table?.board&&table.screen!=='full'?label('popup_backlog','↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End')
     :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open'):'';
   if(kind==='STEWARD')return [label('popup_steward','↑↓ · Space/Enter check or press · Esc close')];
+  if(kind==='BOARD')return [label('popup_board','e edit · q questions'),label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel'))];
   const fold=label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel');
   return [own,label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',fold)].filter(Boolean);
 }
@@ -881,6 +890,8 @@ function tableRows(inner){
     return view.rows;
   }
   // The document read whole of a page that has a list screen: its own answer (`part: 'doc'`), Fleet's lines above it.
+  // (12-08: what the last edit came to stands over the board's rows until the popup is opened again)
+  if(t.kind==='BOARD'&&boardNote)return [[{text:boardNote,bold:true}],[],...t.rows];
   if(listed(t.kind)&&t.listing){
     if(!Array.isArray(t.doc))return [[{text:t.docError?label('popup_unread','could not read'):'⠏',dim:true}]];
     return [...(t.head||[]),...t.doc];
@@ -992,7 +1003,7 @@ function statusEntries(result){return statusList.entriesOf(result);}
 // own: the document lets the table's place go when it ends, so a popup opened again while Fleet is out
 // stands at once; Fleet's lines are read one at a time and fill the popup standing when they arrive
 // (its width and generation as asked), and are not kept when either changed.
-let fleetAsking=false,fleetAgain=false,fleetWidth=0,fleetGeneration=0;
+let fleetAsking=false,fleetAgain=false,fleetWidth=0,fleetGeneration=0,fleetKind='';
 // A collection the held backend made is drawn again by a key for as long as it is fresher than this many seconds; an older
 // one is drawn at once with the words that it is not this reading's, and read again behind them.
 const HELD_READ_AGE=60;
@@ -1111,7 +1122,7 @@ function askTable(){
     if(tableAgain)askTable();
     // Fleet's lines stand above the document read whole: on a list screen neither are asked for until `full document ›` is opened
     // (and a page read again while that is on screen asks for its document and Fleet's lines again, as the popup always did).
-    else if(t.kind==='STATUS'&&loaded&&!t.listing)askFleet();
+    else if(headed(t.kind)&&loaded&&!t.listing)askFleet();
     else if(status&&loaded&&t.screen==='full')askDoc();
   });
 }
@@ -1153,23 +1164,24 @@ function askDoc(){
   });
 }
 function docFresh(t){return Array.isArray(t.doc)&&t.docGeneration===statusGeneration&&t.docWidth===t.width;}
-function headFresh(t){return t.kind!=='STATUS'||t.head!==undefined&&t.fleetGeneration===statusGeneration&&t.fleetWidth===t.width;}
+function headFresh(t){return !headed(t.kind)||t.head!==undefined&&t.fleetGeneration===statusGeneration&&t.fleetWidth===t.width;}
 function askFleet(){
-  const t=table;if(!t||t.kind!=='STATUS'||!t.loaded||!(t.listing||Array.isArray(t.doc)))return;   // (the backlog has no Fleet lines)
-  const width=t.width,generation=statusGeneration;
+  const t=table;if(!t||!headed(t.kind)||!t.loaded||!(t.listing||Array.isArray(t.doc)))return;   // (the backlog has no Fleet lines)
+  const width=t.width,generation=statusGeneration,kind=t.kind;
   if(fleetAsking){
-    // The one under way answers this popup too when it was asked at its width and generation; else once more after it.
-    if(fleetWidth!==width||fleetGeneration!==generation)fleetAgain=true;
+    // The one under way answers this popup too when it was asked for its kind (12-08: STATUS's Fleet lines or BOARD's summary), width
+    // and generation; else once more after it.
+    if(fleetWidth!==width||fleetGeneration!==generation||fleetKind!==kind)fleetAgain=true;
     return;
   }
-  fleetAsking=true;fleetAgain=false;fleetWidth=width;fleetGeneration=generation;
+  fleetAsking=true;fleetAgain=false;fleetWidth=width;fleetGeneration=generation;fleetKind=kind;
   const columns=Math.max(20,Math.min(200,width-4));
   const room=Math.max(6,Math.min(200,panelView.popupRoom(rows,expanded?0:height())-2));
-  readAction({kind:POPUP_KIND.STATUS,columns,open:t.open||'',page:false,rows:room,cwd:process.cwd(),
+  readAction({kind:POPUP_KIND[kind],columns,open:t.open||'',page:false,rows:room,cwd:process.cwd(),
     routes:statusRoutes(),status:statusHeld(),part:'fleet'},'popup',true).then(more=>{
     const cur=table;
     // A failed or late Fleet part leaves the document as it stands; it is not kept, so the next opening reads again.
-    if(!more?.ok||!cur||cur.kind!=='STATUS'||!cur.loaded||!(cur.listing||Array.isArray(cur.doc)))return;
+    if(!more?.ok||!cur||cur.kind!==kind||!cur.loaded||!(cur.listing||Array.isArray(cur.doc)))return;
     // Rows laid out at another width, or read before the value changed, are not this popup's.
     if(cur.width!==width||statusGeneration!==generation)return;
     const head=tableParts(more),before=(cur.head||[]).length;
@@ -1360,7 +1372,7 @@ function rankedRoutes(){
 }
 function closePopup(){
   resetTableInput();
-  table=null;heldStop();
+  table=null;heldStop();boardNote='';
   if(block.focused)block.leave();
   actionLines=[];queueDisplay();
 }
@@ -1730,24 +1742,58 @@ async function blockAction(key) {
   actionLines=(result.lines||['?']).slice(0,panelView.popupRoom(rows,expanded?0:height())).map(text=>[{text,dim:true}]);
   rebuildDisplay();
 }
-function openFleet() {
-  if(fleetView||relay||currentDelivery)return;
+function openFleet(){openFull(process.env.HEARTING_SHELL_PYTHON,[path.join(__dirname,'..','..','tools','fleet','fleet.py'),'--explorer']);}
+// A program over the whole window (Fleet's explorer; 12-08 the person's editor on the memo board, `editor`: every key is its own, Ctrl+]
+// too, and it ends by its own quit). `done` follows its exit (with its exit code), once the window is the native's again.
+function openFull(command,args,editor=false,done=()=>{}){
+  if(fleetView||relay||currentDelivery)return false;
   try{
     const vt=new Terminal({cols,rows,allowProposedApi:true,scrollback:1000,logLevel:'off'});
     vt.loadAddon(new Unicode11Addon());vt.unicode.activeVersion='11';
-    const exe=path.join(__dirname,'..','..','tools','fleet','fleet.py');
-    const session=pty.spawn(process.env.HEARTING_SHELL_PYTHON,[exe,'--explorer'],
-      {cols,rows,cwd:process.cwd(),env:{...process.env}});
-    const view={terminal:vt,child:session,closing:false,inputTail:'',paste:false};
+    const session=pty.spawn(command,args,{cols,rows,cwd:process.cwd(),env:{...process.env}});
+    const view={terminal:vt,child:session,closing:false,inputTail:'',paste:false,editor};
     fleetView=view;table=null;heldStop();block.leave();repaintWhole();emit('\x1b[2J');
     vt.onData(data=>session.write(data));vt.onWriteParsed(schedule);
-    session.onData(data=>{try{vt.write(data);}catch{session.write('q');rawRelay();}});
-    session.onExit(()=>{
+    session.onData(data=>{try{vt.write(data);}catch{if(editor)session.kill();else session.write('q');rawRelay();}});
+    session.onExit(event=>{
       vt.dispose();if(fleetView!==view)return;
-      fleetView=undefined;block.leave();applyLayout();
+      fleetView=undefined;block.leave();applyLayout();done(event?.exitCode);
     });
-    schedule();
-  }catch{actionLines=[[{text:'Fleet unavailable',dim:true}]];rebuildDisplay();}
+    schedule();return true;
+  }catch{actionLines=[[{text:editor?'editor unavailable':'Fleet unavailable',dim:true}]];rebuildDisplay();return false;}
+}
+// 12-08 (the memo board): `e` in its popup opens the board in the person's own editor ($VISUAL, else $EDITOR, else vi) on a private copy,
+// over the whole window as Fleet's explorer is: an editor the person already knows, and no editor written into the panel. When it ends the
+// copy is saved through the backend, which writes it only over the board it read; the popup opens again saying what came of it (told N
+// stewards, none to tell, or not saved because the board changed meanwhile: the person's text stays in the copy, its path said).
+let boardEditing=false,boardNote='';
+function boardEdit(){
+  if(boardEditing||fleetView||relay||currentDelivery)return;
+  boardEditing=true;boardNote='';
+  const say=(name,fallback,fields={})=>{boardEditing=false;boardNote=Object.entries(fields).reduce((s,[k,v])=>s.replace('{'+k+'}',v),label(name,fallback));
+    if(!fleetView)openPopup('BOARD');queueDisplay();};
+  // (the copy is the backend's, beside the board under its root: what the person wrote is found again however the edit ends)
+  readAction({cwd:process.cwd(),step:'open'},'board',true).then(opened=>{
+    if(!opened?.ok||typeof opened.copy!=='string'){say('board_unread','could not open the board');return;}
+    const copy=opened.copy,editor=process.env.VISUAL||process.env.EDITOR||'vi',began=Date.now(),drop=()=>{try{fs.rmSync(copy,{force:true});}catch{}};
+    const opens=openFull('/bin/sh',['-c',editor+' "$1"','editor',copy],true,code=>{
+      let text=null;try{text=fs.readFileSync(copy,'utf8');}catch{}
+      // An editor that failed (`:cq`; 127, none found) saves nothing; its copy stays where it holds a change (the popup names it).
+      if(code!==0){if(text===opened.text)drop();say('board_editor_failed','the editor ended with {code} · nothing saved',{code:String(code)});return;}
+      if(text===opened.text){
+        // An editor that does not wait (a GUI one) ends at once: its copy stays, so what it writes there is not lost.
+        if(Date.now()-began<2000)say('board_quick','the editor ended at once · your copy stays: {path}',{path:copy});
+        else{drop();say('board_same','nothing changed');}
+        return;}
+      readAction({cwd:process.cwd(),step:'save',sign:opened.sign,copy},'board',true).then(saved=>{
+        if(!saved?.ok){say(saved?.reason==='changed'?'board_changed':'board_failed',saved?.reason==='changed'?'not saved: the board changed meanwhile · your text: {path}':'not saved · your text: {path}',{path:copy});return;}
+        if(saved.changed===0)say('board_blank','saved · only blank lines changed, no one told');
+        else if(!(saved.stewards>0))say('board_no_steward','saved · no steward to tell');
+        else say(saved.lost?'board_notice_failed':'board_told',saved.lost?'saved · a notice was not queued':'saved · told {n} steward(s)',{n:String(saved.stewards)});
+      });
+    });
+    if(!opens){drop();boardEditing=false;}
+  });
 }
 // Footer is serialized once by the scratch VT; child parser state stays untouched.
 let displayFooter='';
@@ -1874,7 +1920,7 @@ async function projection() {
     const freshDisplay=Object.fromEntries(Object.entries(data.native_display||{}).filter(([,value])=>value!=null));
     if(bootstrapModel&&freshDisplay.model){nativeSelected={};bootstrapModel=false;}
     displayValues={...displayValues,...freshDisplay,...nativeSelected};publishNativeDisplay();
-    if(key===projectionKey)return;const oldHeight=height();projectionKey=key;nativeFooter=data.native_footer||null;footer=data.footer;footerSegments=data.segments||[];panelLines=data.lines;panelSections=data.block;panelModel={...data.panel,status_doc:statusDoc(),backlog_doc:backlogDoc(),answerable:data.questions?.some(item=>item.answerable===true&&(item.request_state||'open')==='open')};block.update(data.questions,data.help,data.block);if(height()!==oldHeight)applyLayout();else rebuildDisplay();
+    if(key===projectionKey)return;const oldHeight=height();projectionKey=key;nativeFooter=data.native_footer||null;footer=data.footer;footerSegments=data.segments||[];panelLines=data.lines;panelSections=data.block;panelModel={...data.panel,status_doc:statusDoc(),backlog_doc:backlogDoc(),board_doc:boardDoc(),answerable:data.questions?.some(item=>item.answerable===true&&(item.request_state||'open')==='open')};block.update(data.questions,data.help,data.block);if(height()!==oldHeight)applyLayout();else rebuildDisplay();
   }finally{projecting=false;if(projectionPending)queueProjection();}
 }
 // Claude's statusline row may be blanked only while this visible panel paints
@@ -1929,7 +1975,7 @@ function rawRelay() {
   // Ending this side of the hand-over channel first tells the owner (`eof`), so it drops the successor
   // before that one is told to read; a `retire` already sent still arrives and ends this host.
   if(succeeding){succeeding=false;try{successionChannel?.end();}catch{}try{child.resume();process.stdin.resume();}catch{}}
-  if(fleetView){try{fleetView.child.write('q');}catch{}fleetView=undefined;}
+  if(fleetView){try{if(fleetView.editor)fleetView.child.kill();else fleetView.child.write('q');}catch{}fleetView=undefined;}
   table=null;heldStop();
   clearTimeout(frameTimer);clearTimeout(projectionTimer);clearTimeout(beatTimer);frameTimer=projectionTimer=beatTimer=undefined;
   mouseInput?.flush();
@@ -2313,7 +2359,7 @@ function inputBytes(data) {
         view.inputTail=(view.inputTail+String.fromCharCode(data[i])).slice(-6);
         if(view.inputTail.endsWith('\x1b[200~'))view.paste=true;
         else if(view.inputTail.endsWith('\x1b[201~'))view.paste=false;
-        else if(data[i]===0x1d&&!view.paste){exit=i;break;}
+        else if(data[i]===0x1d&&!view.paste&&!view.editor){exit=i;break;}
       }
       if(exit<0){view.child.write(data);epoch+=data.length;return;}
       if(exit)view.child.write(data.subarray(0,exit));epoch+=exit+1;
@@ -2418,6 +2464,9 @@ function tableInput(data){
     else if(c==='p'||c==='f'||c==='r')blockAction(c);
     // `w` (this repository's open work) reads in the question popup, as it always did.
     else if(c==='w'){openPopup('QUESTIONS');blockAction('w');}
+    // 12-08: the memo board's `e` (edit it) and `q` (the questions board, the summary's shortcut).
+    else if(table.kind==='BOARD'&&c==='e')boardEdit();
+    else if(table.kind==='BOARD'&&c==='q')openPopup('QUESTIONS');
   }
   return Buffer.alloc(0);
 }

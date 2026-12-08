@@ -220,7 +220,7 @@ class ShellBoxTests(unittest.TestCase):
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),pv=require(process.argv[2]);
 const src=fs.readFileSync(process.argv[1],'utf8'),cut=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
 const c={panelModel:{shells:[{state:'done',mark:'✓',name:'git fetch origin',time:'40s',command:'git fetch origin',started:'13:40',lines:[]}],routes:[]},
-  table:null,block:{summary:()=>null},listed:k=>k==='STATUS'||k==='BACKLOG',statusListing:()=>false,statusDoc:()=>null,backlogDoc:()=>null,panelView:pv,cellWidth:undefined,actionLines:[]};
+  table:null,block:{summary:()=>null},listed:k=>k==='STATUS'||k==='BACKLOG',statusListing:()=>false,statusDoc:()=>null,boardDoc:()=>null,backlogDoc:()=>null,panelView:pv,cellWidth:undefined,actionLines:[]};
 vm.createContext(c);
 vm.runInContext(cut('const SECTIONS=','const POPUP_KIND')+cut('function sections(','function label(')+cut('function tableTitle(','// `as read at')
   +cut('function tableRows(','// The status popup is on its list screen')+'this.SECTIONS=SECTIONS;this.sections=sections;this.tableTitle=tableTitle;this.tableRows=tableRows;',c);

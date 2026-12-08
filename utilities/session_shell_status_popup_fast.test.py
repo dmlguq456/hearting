@@ -693,7 +693,7 @@ class PtyTest(unittest.TestCase):
         self.assertRegex(checks['head'], r'BACKLOG 1 · 6 +›', checks)      # one topic, six jobs in the document (12-02: both counted)
         self.assertTrue(checks['status_head'], checks)
         self.assertIn('BACKLOG', checks['title'], checks)
-        self.assertIn('╰─ STATUS · BACKLOG · ', checks['band'], checks)
+        self.assertIn('╰─ STATUS · BOARD · BACKLOG · ', checks['band'], checks)   # (12-08: the memo board's part after STATUS)
         self.assertTrue(checks['stands'], checks)                                         # the popup stands on the item pressed
         self.assertTrue(checks['other_folded'] and checks['other_hidden'], checks)        # the FIX sort is open, the unsorted one folded
         self.assertTrue(checks['detail'] and checks['detail_closed'], checks)             # the indented lines under an item

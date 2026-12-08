@@ -41,6 +41,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import session_board
 from .config import ui_text
 from .collectors import project_status
 from .explorer import pages, transcript
@@ -311,7 +312,9 @@ def read(cwd, routes=(), now=None):
             campaign = _campaign_name(folders[0])
             slot = os.path.relpath(os.path.join(folders[0], project_status.STATUS_NAMES[0]), root)
         # (11-21: the backlog document is on the same watch, so the panel's BACKLOG part is read again when it changes)
+        # (12-08: and the project's memo board, so an agent's edit is on the panel at once)
         watch = ([path] if path else []) + [folder.rstrip(os.sep) + os.sep for folder in folders] + [os.path.join(root, BACKLOG_NAME)]
+        watch.append(session_board.board_path(root))
         return {"word": word, "has_doc": path is not None, "campaign": campaign, "age": age,
                 "title": _title(word, campaign if path else "", age), "path": path or "",
                 "slot": slot, "watch": list(dict.fromkeys(watch))}
@@ -1053,7 +1056,7 @@ def _sign(path):
 
 
 def panel_lists(cwd, view, have=None, now=None):
-    """The panel's two short lists, ``{"status": …, "backlog": …}`` (``None`` where the folder has no artifact root).
+    """The panel's two short lists, ``{"status": …, "backlog": …}`` (12-08: and the BOARD head, ``board``) (``None`` where the folder has no artifact root).
 
     Each is ``{"same": True}`` where the document is the one ``have`` (the signs the host holds, ``{"status": s, "backlog": s}``)
     names, else ``{"sign", "items", "total"}`` read from it (``has_doc`` for the backlog: it is read and readable).  A
@@ -1097,6 +1100,10 @@ def panel_lists(cwd, view, have=None, now=None):
             out["backlog"] = {"sign": sign, "has_doc": has, "items": items, "total": total, "more": more is True, "counts": counts}
             if topic_rows is not None:
                 out["backlog"]["topic_rows"] = topic_rows
+        # 12-08: the records tab's BOARD head (the memo board), read again only when the board changed (no board: nothing, unless one was held).
+        sign = _sign(session_board.board_path(root))
+        if sign is not None or "board" in have:
+            out["board"] = {"same": True} if sign is not None and have.get("board") == sign else {"sign": sign, **session_board.panel_value(root)}
         return out
     except Exception:  # noqa: BLE001 -- the panel draws on without its lists
         return None

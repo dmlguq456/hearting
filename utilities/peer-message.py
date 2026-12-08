@@ -26,7 +26,7 @@ _UTILITIES_DIR = str(Path(__file__).resolve().parent)
 if _UTILITIES_DIR not in sys.path:
     sys.path.insert(0, _UTILITIES_DIR)
 
-from dispatch_contract import resolve_dispatch_state_root, stable_state_root  # noqa: E402
+from dispatch_contract import process_identity_disposition, resolve_dispatch_state_root, stable_state_root  # noqa: E402
 
 _KINDS = ("watch", "steer", "handoff", "gate-relay", "notice", "request", "report")
 _SURFACES = (
@@ -5756,6 +5756,15 @@ def _steward_grant_lock(wait=10.0):
             os.close(fd)
 
 
+def _window(pane, server):
+    """A window as `peer_address.started_pane_address` qualifies it, nothing guessed: a tmux pane and its socket, else a server."""
+    import peer_address, terminal_surface  # noqa: E401
+    socket = terminal_surface.tmux_address(pane)[1]
+    server = "tmux:" + socket if socket and not str(server).startswith("tmux:") else server
+    window = server and peer_address.started_pane_address({"pane": pane, "server": server}, peer_address.caller_endpoint(server=server))
+    return window and (window, "" if server.startswith("tmux:") else server)
+
+
 def _steward_check(name, *args, **kwargs):
     """Best-effort call into ``steward_check`` (the periodic check schedule). A missing
     module or any failure there never fails a grant or a release."""
@@ -5768,35 +5777,15 @@ def _steward_check(name, *args, **kwargs):
 
 def _check_on(harness, session_id):
     """Put this holder's steward check on (``steward_check.register``) before its marker is
-    written; False only when that registration failed. Without the schedule module or a
-    completion carrier for the harness there is no check, and a grant proceeds as before.
-    The holder's own check record, unreadable or left with another intent, gives way to a
-    new one: no stored record refuses the role for good."""
+    written; False only when that registration failed (the next grant tries again). Without the schedule
+    module or a completion carrier (``steward_check.duty_intent``) there is no check; a grant proceeds."""
     try:
         import steward_check
     except ImportError:
         return True
     try:
-        from harness_capabilities import parent_completion
-        import peer_obligations
-        carrier = parent_completion(harness).get("carrier")
-        if not carrier or steward_check.register(harness, session_id, ensure_runner=False) is not None:
-            return True
-        store, duty = peer_obligations.ObligationStore(), steward_check.duty_id(harness, session_id)
-        try:
-            current = store.get(duty)
-        except peer_obligations.ObligationError:
-            current = {}
-        if current is None or current.get("intent") == {
-                "kind": steward_check.DUTY_KIND, "identity": {"harness": harness, "session_id": session_id},
-                "carrier": carrier, "schema": 1}:
-            return False  # a passing failure; the next grant tries again
-        fd = store._lock(duty)
-        try:
-            store._record_path(duty).unlink(missing_ok=True)
-        finally:
-            os.close(fd)
-        return steward_check.register(harness, session_id, ensure_runner=False) is not None
+        return (steward_check.register(harness, session_id, ensure_runner=False) is not None
+                or steward_check.duty_intent(harness) is None)
     except Exception:  # noqa: BLE001 - an unknown outcome writes no marker
         return False
 
@@ -5856,14 +5845,16 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     The existing grant lock serializes the census and marker write. ``steward_seat`` is the caller's already-proven seat (a dict with
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
-    ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`).
+    ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`), and a
+    list of entry keys moves those entries into this one (it inherits their `start_ts`): a target
+    continued after its /clear, not a new choice (`chose_again`).
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
               "limit": None, "reason": None}
     if not session_id or source not in _STEWARD_SOURCES:
         return result
-    seat = None
+    seat, absorbed, chose = None, [], []  # `chose`: the take-back of a new target's waiting notice, joined after the locks
     path = steward_marker_path(harness, session_id)
 
     def write_locked(repository=None):
@@ -5889,15 +5880,16 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         if not isinstance(targets, dict):
             targets = {}
         key = to.get("session_id") or to.get("name") or "-"
-        previous_entries = [targets.get(key)]
-        if to.get("session_id") and to.get("name"):
-            # A later observed SID completes the launch-time name-only entry.
+        previous_entries = [targets.get(key), *(targets.pop(k) for k in absorbed if k != key and k in targets)]
+        if to.get("session_id"):
+            # A later SID completes the name-only entry `start` wrote under its name (as before) or for the same window
+            # (`_window`: as recorded, as seen in the session's environment), keeping its record; a dead launch: a reused pane.
             for previous_key, entry in list(targets.items()):
-                if (previous_key != key and isinstance(entry, dict)
-                        and not entry.get("session_id")
+                if (previous_key != key and isinstance(entry, dict) and not entry.get("session_id")
                         and entry.get("harness") == to.get("harness")
-                        and entry.get("name") == to.get("name")
-                        and entry.get("pane") in (None, to.get("pane"))):
+                        and (to.get("name") and entry.get("name") == to["name"] and entry.get("pane") in (None, to.get("pane"))
+                             or (seen := _window(entry.get("pane"), entry.get("server"))) and seen == _window(to.get("pane"), to.get("server")))
+                        and not (entry.get("start_process") and process_identity_disposition(*entry["start_process"]) == "dead")):
                     previous_entries.append(entry)
                     targets.pop(previous_key)
         missing = object()
@@ -5923,6 +5915,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             if isinstance(to.get("server"), str) and to["server"]:
                 targets[key]["server"] = to["server"]
             targets[key].update({field: to[field] for field in ("namespace", "start_process") if field in to})
+        targets[key].update({field: entry[field] for entry in previous_entries[1:] for field in ("pane", "server", "namespace") if entry.get(field)})
         if len(targets) > _STEWARD_TARGETS_MAX:
             oldest = sorted(targets, key=lambda k: targets[k].get("ts") or "")
             for k in oldest[: len(targets) - _STEWARD_TARGETS_MAX]:
@@ -5940,14 +5933,19 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             json.dump(data, fh, ensure_ascii=False)
         # destructive-ok: reason=atomic publish of the rewritten steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
         os.replace(tmp, path)
+        if source != "explicit" and not any(previous_entries) and not absorbed:  # a new target: the steward chose again
+            chose.append(_steward_check("chose_again", harness, session_id, target=(to.get("harness"),
+                         to.get("session_id")), target_cwd=target_cwd, repository=data.get("repository")))
         return True
 
     def decide_and_write():
         try:
             with _steward_grant_lock():
-                if admit is not None and not admit():
+                admitted = admit() if admit is not None else True
+                if not admitted:
                     result["reason"] = "admission-withdrawn"
                     return
+                absorbed[:] = admitted if isinstance(admitted, list) else []
                 try:
                     with open(path, encoding="utf-8") as fh:
                         marker = json.load(fh)
@@ -5963,8 +5961,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     return
                 repository = None
                 try:
-                    # Native registry rows only: a grant made while arming a watch or
-                    # wait must not ask Herdr for its agent list.
+                    # Native registry rows only: a grant made while arming a watch or wait asks Herdr
+                    # nothing (a /clear follow reads Fleet's screen once before it: `peer-steward._live_keys`).
                     rows = fleet._registry_sessions()
                     repository = fleet.repository_for_session(harness, session_id, sessions=rows)
                     if repository is None:
@@ -5980,7 +5978,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                             return
                     supervision = fleet.repo_supervision(repository_key=repository, sessions=rows, agents=())
                 except Exception as exc:
-                    result.update(status="unavailable", reason=f"census-failed:{type(exc).__name__}")
+                    result.update(status="unavailable", reason=("error:" if result["status"] == "granted" else "census-failed:") + type(exc).__name__)
                     return
                 result["limit"] = supervision["limit"]
                 result["holders"] = supervision["holders"]
@@ -6019,10 +6017,12 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                 decide_and_write()
     except Exception as exc:
         result.update(status="unavailable", written=False,
-                      reason=result["reason"] or f"error:{type(exc).__name__}")
+                      reason=f"error:{type(exc).__name__}")  # not an earlier grant's note
         return result
     if result["status"] in ("granted", "extended") and result["written"]:
         observe_steward_resume(harness, session_id)
+    if chose and chose[0]:  # after the seat and grant locks, for a second at most
+        chose[0].join(1.0)
     return result
 
 
