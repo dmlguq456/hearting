@@ -1199,6 +1199,240 @@ class StewardCheckRetireTest(CheckBase):
         self.assertIsNone(SC.settle_session(HARNESS, SID, reason="role-released", store=self.store))
 
 
+class StewardCheckChosenAgainTest(CheckBase):
+    """Scene 11: when the steward chooses its targets again (`chose_again`, called under the grant's
+    or the release's locks, joined after them), a check notice still pending is taken back.
+
+    The notice goes through the real carrier; delivery checks nothing of the targets."""
+
+    def chose_again(self, **where):
+        """Under the choice's locks, then joined after them, as `grant_steward` and the release do."""
+        worker = SC.chose_again(HARNESS, SID, **where)
+        if worker is not None:
+            worker.join(5)
+        return worker
+
+    def delivered(self):
+        claimed, _count = sweep.sweep_deliver(self.tmp, CARRIER, SID)
+        sweep.ack_delivered(self.tmp, SID, claimed, acked_by="test")
+        return len(claimed)
+
+    def test_a_pending_notice_is_taken_back_and_one_current_notice_follows(self):
+        """Live or finished targets: the old notice is rejected at once (the carrier never hands it
+        over), the runner's next pass unsends it and counts from then, the next due check sends one,
+        and a quiet role then stays quiet."""
+        for state in ("working", "done"):
+            with self.subTest(state=state):
+                self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
+                SC._THROTTLE.clear()
+                self.notify.reset_mock()
+                self.seen = {"targets": [target(state=state)], "pending_messages": 0}
+                self.register()
+                self.step(T0 + INTERVAL)
+                record = self.record()
+                self.chose_again()
+                self.assertEqual(SC._notice_record(SID, record["delivery_id"])["state"], "rejected")
+                self.assertEqual(self.delivered(), 0)
+                self.chose_again()  # nothing pending now: nothing more
+                self.assertEqual(SC._notice_record(SID, record["delivery_id"])["state"], "rejected")
+                observation = self.step(T0 + INTERVAL + 100)["observation"]
+                self.assertEqual((observation["phase"], observation["reason"], observation["anchor"]),
+                                 ("scheduled", "notice-rejected", T0 + INTERVAL + 100))
+                self.step(T0 + 2 * INTERVAL + 99)
+                self.assertEqual(self.notify.call_count, 1)
+                self.step(T0 + 2 * INTERVAL + 100)
+                self.assertEqual((self.notify.call_count, self.delivered()), (2, 1))
+                self.step(T0 + 2 * INTERVAL + 200)
+                self.step(T0 + 3 * INTERVAL + 300)
+                self.assertEqual(self.notify.call_count, 2 if state == "done" else 3)
+
+    def test_a_notice_already_out_is_left_to_the_carrier(self):
+        """A quiet role's tidy notice that also announces a new LAB run is claimed and sent
+        (`sent-ambiguous`) when the steward chooses again: nothing is taken back. Received, it
+        keeps what it marked sent: no second tidy notice and no run announced again."""
+        self.seen = {"targets": [target(state="done")], "pending_messages": 0}
+        with mock.patch.object(SC, "_lab_summary", side_effect=lambda seen, notified: ("LAB: 1", "", {"r-new": 1})):
+            for out in ("claimed", "sent-ambiguous"):
+                with self.subTest(out=out):
+                    self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
+                    SC._THROTTLE.clear()
+                    self.notify.reset_mock()
+                    self.register()
+                    self.step(T0 + INTERVAL)
+                    delivery_id = self.obs()["notice_delivery_id"]
+                    pending_delivery.claim(self.tmp, SID, delivery_id, claim_owner="hook", lease_seconds=3600)
+                    if out == "sent-ambiguous":
+                        pending_delivery.mark_sent_ambiguous(self.tmp, SID, delivery_id, claim_owner="hook")
+                    self.chose_again()
+                    self.assertEqual((self.obs()["phase"], pending_delivery.read(self.tmp, SID, delivery_id)["state"]),
+                                     ("notified", out))
+                    pending_delivery.ack(self.tmp, SID, delivery_id, acked_by="transcript")
+                    self.assertEqual(self.step(T0 + INTERVAL + 100)["observation"]["reason"], "notice-acked")
+                    for index in (1, 2, 3):
+                        self.step(T0 + INTERVAL + 100 + index * (INTERVAL + 10))
+                    self.assertEqual((self.notify.call_count, self.obs()["reason"]), (1, "quiet-no-change"))
+
+    def test_a_target_in_another_repository_takes_nothing_back(self):
+        """A wait or watch there is communication; an unknown repository on either side is a choice."""
+        repositories = {"/repo/home": "home", "/repo/far": "far"}
+        collector = SimpleNamespace(_repository_key=lambda cwd: repositories.get(cwd))
+        with mock.patch.object(SC, "_collector", return_value=collector):
+            for cwd, repository, kept in (("/repo/far", "home", True), ("/repo/home", "home", False),
+                                          ("/repo/unknown", "home", False), ("/repo/far", None, False)):
+                with self.subTest(cwd=cwd, repository=repository):
+                    self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
+                    SC._THROTTLE.clear()
+                    self.register()
+                    self.step(T0 + INTERVAL)
+                    self.chose_again(target_cwd=cwd, repository=repository)
+                    self.assertEqual(self.record()["state"], "pending" if kept else "rejected")
+                    self.assertEqual(self.delivered(), 1 if kept else 0)
+
+    def test_the_notice_waiting_at_the_choice_is_the_one_taken_back(self):
+        """Its id is read under the choice's locks: a notice the runner made after that is not taken."""
+        self.register()
+        self.step(T0 + INTERVAL)
+        made_before = self.obs()["notice_delivery_id"]
+        with mock.patch.object(SC.threading.Thread, "start"):  # the take-back has not run yet
+            worker = SC.chose_again(HARNESS, SID)
+        self.deliver_and_ack()  # the waiting notice arrives meanwhile, and a later one is made
+        self.step(T0 + INTERVAL + 100)
+        self.step(T0 + 2 * INTERVAL + 200)
+        made_after = self.obs()["notice_delivery_id"]
+        self.assertNotEqual(made_after, made_before)
+        worker.start()
+        worker.join(5)
+        self.assertEqual(SC._notice_record(SID, made_after)["state"], "pending")
+
+    def test_a_take_back_that_cannot_claim_in_time_lets_the_notice_go(self):
+        """Bounded as #2203 bounds a seat lock: claimed past its deadline, the notice is handed back."""
+        import time
+        self.register()
+        self.step(T0 + INTERVAL)
+        self.assertFalse(SC._retire_notice(SID, self.obs()["notice_delivery_id"], SC.duty_id(HARNESS, SID),
+                                           time.monotonic() - 1))
+        self.assertEqual((self.record()["state"], self.record().get("claim_owner")), ("pending", None))
+        time.sleep(0.2)  # the carrier's own retry spacing after a handed-back claim
+        self.assertEqual(self.delivered(), 1)
+
+    def test_a_steward_check_before_the_runner_keeps_its_record(self):
+        """A `steward check` landing between the take-back and the runner's next pass keeps its own
+        record, and a second choice finds nothing left to take back."""
+        self.register()
+        self.step(T0 + INTERVAL)
+        self.chose_again()
+        self.check(T0 + INTERVAL + 40)
+        self.step(T0 + INTERVAL + 100)
+        self.assertIsNone(self.chose_again())
+        self.assertEqual((self.obs()["phase"], self.obs()["reason"], self.obs()["last_checked"]),
+                         ("scheduled", "checked", T0 + INTERVAL + 40))
+
+    def test_a_dropped_notice_takes_back_the_lab_runs_it_announced(self):
+        self.seen = {"targets": [target(state="done")], "pending_messages": 0}
+        lab = {"r-old": 1}
+        with mock.patch.object(SC, "_lab_summary", side_effect=lambda seen, notified: ("LAB: 1", "", dict(lab))):
+            self.register()
+            self.step(T0 + INTERVAL)
+            self.assertEqual(self.delivered(), 1)
+            self.step(T0 + INTERVAL + 100)
+            lab["r-new"] = 1  # a new run, announced by the next notice alone
+            anchor = self.obs()["anchor"]
+            self.step(anchor + INTERVAL)
+            self.assertEqual([rid for rid, _count in self.obs()["lab_notified"]], ["r-old", "r-new"])
+            self.chose_again()
+            self.assertEqual(self.delivered(), 0)
+            self.step(anchor + INTERVAL + 100)  # the runner unsends it
+            self.assertEqual([rid for rid, _count in self.obs()["lab_notified"]], ["r-old"])
+            self.step(anchor + 2 * INTERVAL + 100)  # the same quiet state, the run still unannounced
+            self.assertEqual((self.notify.call_count, self.delivered()), (3, 1))
+
+
+class StewardCheckRecordTakeOverTest(CheckBase):
+    """The check record's intent has one shape (`duty_intent`); a stale one gives way in place."""
+
+    def stale(self):
+        duty = SC.duty_id(HARNESS, SID)
+        identity = {"harness": HARNESS, "session_id": SID}
+        self.store.create(duty, SC.DUTY_KIND, identity, {"carrier": "renamed-carrier", "schema": 1})
+        self.store.update(duty, state="pending", observation=SC._new_observation(T0))
+        return duty
+
+    def test_register_uses_duty_intent_and_a_same_intent_record_is_never_replaced(self):
+        self.register()
+        intent = self.duty()["intent"]
+        self.assertEqual(intent, {"kind": SC.DUTY_KIND, "identity": {"harness": HARNESS, "session_id": SID},
+                                  **SC.duty_intent(HARNESS)})
+        self.assertIsNone(SC.duty_intent("other"))
+        self.step(T0 + INTERVAL)
+        revision, epoch = self.duty()["revision"], self.obs()["epoch"]
+        with mock.patch.object(peer_obligations.ObligationStore, "_write_record",
+                               side_effect=AssertionError("no rewrite of a same-intent record")):
+            self.assertEqual(self.register(now=T0 + INTERVAL + 5)["revision"], revision)
+        self.assertEqual((self.obs()["epoch"], self.obs()["phase"]), (epoch, "notified"))
+
+    def test_another_intent_is_rewritten_in_place_and_keeps_its_schedule_and_notice(self):
+        self.stale()
+        epoch = self.obs()["epoch"]
+        self.step(T0 + INTERVAL)  # the stale record still runs its check
+        record = self.record()
+        self.assertEqual(self.register(now=T0 + INTERVAL + 5)["intent"]["carrier"],
+                         SC.duty_intent(HARNESS)["carrier"])  # a grant while that notice waits
+        self.assertEqual((self.obs()["epoch"], self.obs()["phase"]), (epoch, "notified"))
+        self.assertTrue(session_notice.notice_is_current(record))
+        claimed, _count = sweep.sweep_deliver(self.tmp, CARRIER, SID)
+        self.assertEqual((len(claimed), self.notify.call_count), (1, 1))
+
+    def test_a_failed_write_leaves_the_old_record_whole(self):
+        duty = self.stale()
+        before = self.duty()
+        with mock.patch.object(peer_obligations.ObligationStore, "_write_record",
+                               side_effect=OSError(28, "No space left on device")):
+            self.assertIsNone(self.register(now=T0 + 50))
+        self.assertEqual(self.store.get(duty), before)  # not removed, not half written
+        self.assertEqual(self.store.list(kinds=[SC.DUTY_KIND])[0]["id"], duty)  # the runner still has it
+        self.assertEqual(self.register(now=T0 + 60)["intent"]["carrier"], SC.duty_intent(HARNESS)["carrier"])
+
+    def test_a_record_this_code_cannot_read_gives_way_but_a_read_error_fails_once(self):
+        """As before this PR, a record this code cannot read is replaced by a new one, so no
+        stored record refuses the role. Only a read that fails with an I/O error removes
+        nothing: this registration fails and the next one, once the file reads, goes on."""
+        self.register()
+        record, path = self.duty(), self.store._record_path(SC.duty_id(HARNESS, SID))
+        bodies = {"read-error": record, "oversized": {**record, "observation": {"pad": "x" * (130 * 1024)}},
+                  "another-schema": {**record, "schema_version": record["schema_version"] + 1},
+                  "broken": "{"}
+        real_read, real_bytes = peer_obligations._read_record, Path.read_bytes
+
+        def read_record(target):  # this one record's read fails with EIO
+            if Path(target) == path:
+                raise peer_obligations.ObligationError("peer-obligation-record-invalid")
+            return real_read(target)
+
+        def read_bytes(target):
+            if target == path:
+                raise OSError(5, "Input/output error")
+            return real_bytes(target)
+        for case, body in bodies.items():
+            with self.subTest(case=case):
+                path.write_text(body if isinstance(body, str) else json.dumps(body), encoding="utf-8")
+                if case == "read-error":
+                    with mock.patch.object(peer_obligations, "_read_record", side_effect=read_record), \
+                            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes):
+                        self.assertIsNone(self.register(now=T0 + 50))
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8")), body)  # kept
+                fresh = self.register(now=T0 + 60)
+                self.assertEqual((fresh["state"], fresh["intent"]["carrier"], fresh["observation"]["anchor"]),
+                                 ("pending", SC.duty_intent(HARNESS)["carrier"],
+                                  T0 if case == "read-error" else T0 + 60))
+
+    def test_an_unreadable_record_gives_way_to_a_new_one(self):
+        duty = SC.duty_id(HARNESS, SID)
+        self.store.ensure_directory()
+        self.store._record_path(duty).write_text("{", encoding="utf-8")
+        record = self.register(now=T0 + 50)
+        self.assertEqual((record["state"], record["observation"]["anchor"]), ("pending", T0 + 50))
+
+
 class StewardCheckReactivationTest(CheckBase):
     def test_register_after_settle_reactivates_with_a_fresh_epoch(self):
         self.register()

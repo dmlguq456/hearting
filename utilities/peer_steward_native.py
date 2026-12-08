@@ -36,6 +36,14 @@ def _own_window_value(peer_address, row, pid):
     return env.get("HERDR_PANE_ID") or env.get("TMUX_PANE")
 
 
+def _own_window(peer_address, row, pid):
+    """`_own_window_value` and the server that same environment names: `tmux:<socket>`, else its Herdr one."""
+    import terminal_surface
+    pane, env = _own_window_value(peer_address, row, pid), row.get("env", {})
+    socket = terminal_surface.tmux_socket(env)
+    return pane, ("tmux:" + socket if socket else None) if terminal_surface.is_tmux_pane(pane) else pane and peer_address._server_name(env)
+
+
 def native_agent(harness, session_id, *, pane=None, server=None):
     """Return the existing agent-info shape from one exact native session.
 
@@ -62,7 +70,7 @@ def native_agent(harness, session_id, *, pane=None, server=None):
                 return None
             # The same window value the census row below reads: a shell-attached
             # session in a Herdr window has HERDR_PANE_ID, not TMUX_PANE.
-            pane = pane or _own_window_value(peer_address, row, pid)
+            pane, server = (pane, server) if pane else _own_window(peer_address, row, pid)
         else:
             matches = [item for item in rows if item.get("harness") == harness
                        and item.get("sid") == session_id]
@@ -75,7 +83,7 @@ def native_agent(harness, session_id, *, pane=None, server=None):
             if not proc:
                 return None
             birth = str(proc[5])
-            pane = pane or _own_window_value(peer_address, row, pid)
+            pane, server = (pane, server) if pane else _own_window(peer_address, row, pid)
         import pane_ownership
         live = pane_ownership._process(pid)
         if not live or str(live[5]) != birth:
@@ -96,7 +104,7 @@ def native_agent(harness, session_id, *, pane=None, server=None):
         except OSError:
             cwd = None
         agent = {"agent": harness, "agent_status": state, "agent_session": {"value": session_id},
-                 "name": name or session_id[:8], "pane_id": pane or "-", "pid": pid,
+                 "name": name or session_id[:8], "pane_id": pane or "-", "server": server, "pid": pid,
                  "pid_start": birth, "pid_namespace": namespace, "cwd": cwd, "turn_mark": marks.get("turn")}
         return {"result": {"type": "agent_info", "agent": agent}}
     except (OSError, RuntimeError, TypeError, ValueError, KeyError, ImportError):

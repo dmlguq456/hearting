@@ -6207,7 +6207,6 @@ class FrameTopCapacityTest(unittest.TestCase):
     def test_a_top_the_person_chose_is_never_lowered(self):
         for label,changes in {
             'pin with effort':{'selection_pins':{'contract_version':1,'frame':{'harness':'claude','model':None,'effort':'max'}}},
-            'pin with model':{'selection_pins':{'contract_version':1,'frame':{'harness':'claude','model':'opus','effort':None}}},
             'explicit node profile':{'explicit_profiles':{'frame':'top'}},
         }.items():
             with self.subTest(label):
@@ -6215,6 +6214,9 @@ class FrameTopCapacityTest(unittest.TestCase):
                 self.assertIsNone(self.kind())
                 with self.assertRaises(D.DispatchContractError) as caught:self.claim()
                 self.assertEqual(caught.exception.reason,'replacement-not-silent-death')
+        # A model the parent pinned is resumed on that model as an ordinary capacity pause, never lowered.
+        self.set_route(selection_pins={'contract_version':1,'frame':{'harness':'claude','model':'opus','effort':None}})
+        self.assertEqual(self.kind(),'capacity')
         self.set_route(selection_pins={'contract_version':1,'frame':{'harness':'claude','model':None,'effort':None}},
                        explicit_profiles={'__owner__':'deep'})
         self.assertEqual(self.kind(),R.FRAME_CAPACITY)  # a harness-only pin and an owner profile choose no frame profile
@@ -6383,6 +6385,113 @@ class FrameTopCapacityTest(unittest.TestCase):
                 mock.patch('model_profile.resolve_runtime_profile',return_value=({'model':'m-deep'},None)):
             R.advance(self.jobs,'att-source',run=lambda *a,**k:SimpleNamespace(returncode=0))
         self.assertEqual(seen,[('claude','m-deep')])
+
+    def restart(self,target,meta,pin):
+        """`start` after the parent's pin change; only the dead row's top model is limited."""
+        import route_authority
+        self.write(meta)
+        if pin:route_authority.record_pin_change(self.route,target=target,pin=pin,by={'harness':'claude','session_id':'parent'},
+                                                 source='fixture',tuples=[],candidates=[])
+        seen,launched=[],[]
+        def hold(jobs,harness,*,model=None,**kw):
+            seen.append((harness,model))
+            return {'until_epoch':4102444800,'label':'2100-01-01T00:00:00Z'} if model=='m-top' else None
+        def run(command,**kw):launched.append(command);return SimpleNamespace(returncode=0,stdout='',stderr='')
+        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_capacity_evidence.harness_hold',side_effect=hold):
+            result=R.advance(self.jobs,'att-source',resume_capacity=True,run=run)
+        return result,seen,launched
+
+    def relaunched_on_the_pinned_model(self,target,meta):
+        result,seen,launched=self.restart(target,meta,{'harness':'claude','model':'m-pinned','effort':None})
+        self.assertEqual(seen,[('claude','m-pinned')],result)
+        self.assertEqual(result['reason'],'replacement-launch-pending',result)
+        self.assertEqual(len(list((R._directory(self.jobs)/'claims').glob('*.json'))),1)
+        self.assertEqual(len(launched),1)
+        return launched[0]
+
+    def test_a_frame_pinned_to_another_model_of_its_harness_is_relaunched_on_that_models_limit(self):
+        # A first-call limit closes the row as an ended launch; the adapter runs the pinned model.
+        meta={**self.meta,'note':'dead-launch-exit-1','launch_started':'1'};meta.pop('failure_class')
+        for pin in (None,{'harness':'claude'},{'harness':'codex','model':'m-pinned'}):
+            with self.subTest(pin=pin):  # no model pinned on its harness: the dead row's model still waits
+                result,seen,launched=self.restart('frame',meta,pin)
+                self.assertEqual((seen,result['reason'],launched),([('claude','m-top')],'replacement-capacity-wait',[]))
+                self.assertFalse((R._directory(self.jobs)/'claims').exists())
+        command=self.relaunched_on_the_pinned_model('frame',meta)
+        self.assertTrue(command[1].endswith('adapters/claude/bin/dispatch-headless.py'),command)
+
+    def test_a_unit_pinned_to_another_model_of_its_harness_is_relaunched_on_that_models_limit(self):
+        self.node={'id':'unit','worker_type':'review','dispatch_depth':1,'model_profile':'deep','unit':'qa/code-review'}
+        self.set_route(capability='unit')
+        meta={**self.meta,'capability':'unit','route_node':'unit','worker_type':'review','model_profile':'deep',
+              'workflow_completion':'runtime-v1','artifact_root':str(self.root),'launch_started':'1',
+              'route_id':self.route['route_id'],'route_hash':self.route['route_hash']}
+        result,seen,_=self.restart('worker',meta,{'harness':'claude'})  # a harness-only pin still waits
+        self.assertEqual((seen,result['reason']),([('claude','m-top')],'replacement-capacity-wait'))
+        command=self.relaunched_on_the_pinned_model('worker',meta)
+        self.assertTrue(command[1].endswith('utilities/dispatch-owner.py'),command)  # the route's pinned selector
+
+    def first_call_end(self,status=429,code=1):
+        """A launched top frame whose first model call is refused: the Claude CLI writes its stream-json
+        lines and exits at once, and the early-death watch closes the row the way the wrapper does."""
+        import dispatch_wrapper_common as C
+        from route_authority import scan_anchored_death
+        log=self.root/'frame.att-source.claude.jsonl'
+        meta={**self.meta,'launch_started':'1','log_file':str(log)}
+        for key in ('note','failure_class'):meta.pop(key)
+        self.write(meta,status='open')
+        reset=int(time.time())+3600
+        session={'session_id':'sid-first-call'}
+        lines=[json.dumps(row) for row in (
+            {'type':'system','subtype':'init',**session,'model':'m-top','cwd':str(self.root),
+             'tools':['Bash','Edit','Glob','Grep','Read','Write','Agent','TodoWrite','WebFetch','NotebookEdit']},
+            {'type':'rate_limit_event',**session,'rate_limit_info':{'status':'rejected' if status==429 else 'allowed',
+             'rateLimitType':'seven_day',
+             'resetsAt':reset,'unifiedWindows':{'seven_day':{'utilization':1}},'isUsingOverage':False,
+             'overageStatus':'rejected'}},
+            # The refused call's result line, error fields only: longer than the 200-character short-line scan.
+            {'type':'result','subtype':'success','is_error':True,'api_error_status':status,'terminal_reason':'api_error',
+             'result':f'API Error: {status} '+json.dumps({'type':'error','error':(
+                 {'type':'rate_limit_error','message':'This request would exceed your account\'s rate limit. Please try again later.'}
+                 if status==429 else {'type':'api_error','message':'Internal server error while handling the request.'})}),
+             **session})]
+        self.assertTrue(all(len(line)>200 for line in lines))
+        self.assertIsNone(scan_anchored_death('\n'.join(lines)))
+        proc=subprocess.Popen([sys.executable,'-c','import sys;open(sys.argv[1],"a").write(sys.argv[2]);sys.exit(int(sys.argv[3]))',
+                               str(log),'\n'.join(lines)+'\n',str(code)])
+        death=C.watch_early_death(proc,log,5,jobs=self.jobs,attempt_id='att-source')
+        self.assertTrue(C.close_job_row(self.jobs,'task',str(self.root),*death,'att-source',materialize=mock.Mock()))
+        return death,reset
+
+    def test_a_first_call_limit_in_long_json_lines_is_a_capacity_death_and_start_relaunches_deep(self):
+        from model_profile import resolve_runtime_profile
+        death,reset=self.first_call_end()
+        self.assertEqual(death,('capacity',str(reset)))
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((fields[1],meta['note'],meta['failure_class']),('done','dead-capacity','capacity'))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),R.FRAME_CAPACITY)
+        deep=resolve_runtime_profile('claude','deep')[0]['model']
+        _,seen,launched=self.restart('frame',meta,None)   # `start`: only the dead row's top model is limited
+        self.assertEqual(seen,[('claude',deep)])
+        self.assertEqual(len(launched),1)
+        argv=launched[0]
+        self.assertTrue(argv[1].endswith('adapters/claude/bin/dispatch-headless.py'),argv)
+        self.assertEqual(argv[argv.index('--model-profile')+1],'deep')
+
+    def test_a_first_call_limit_with_a_model_pinned_on_its_harness_relaunches_that_model(self):
+        self.first_call_end()
+        meta=self.rows()['att-source'][1]
+        command=self.relaunched_on_the_pinned_model('frame',meta)
+        # never None, and never the frame rule's lowering: the route's selector runs the pinned model
+        self.assertEqual(R.death_kind(*self.rows()['att-source'],jobs=self.jobs),'capacity')
+        self.assertTrue(command[1].endswith('utilities/dispatch-owner.py'),command)
+
+    def test_an_early_exit_that_is_not_a_limit_stays_a_runtime_end(self):
+        death,_=self.first_call_end(status=500,code=2)
+        self.assertEqual(death,('launch-exit-2',''))
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((meta['note'],meta.get('failure_class')),('dead-launch-exit-2',None))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),'runtime')
 
     def test_a_waiting_hold_is_not_a_death_and_writes_nothing(self):
         hold={'until_epoch':4102444800,'label':'2100-01-01T00:00:00Z'}
