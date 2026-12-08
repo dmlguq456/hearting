@@ -3498,6 +3498,14 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
 _ARMING = []  # the seat claims this process's `watch` holds now: a follow set off there would wait on its own
 
 
+def _own_rows(harness):
+    """The IDs of ``harness`` live on a row of their own, as Fleet draws one per process: the
+    session each proves now, from one process-table pass (Herdr unasked). A process keeping an
+    old ID open beside its new one (Codex after /new) shows the new one only."""
+    import peer_address
+    return {row["sid"] for row in peer_address.native_sessions() if row.get("harness") == harness and row.get("sid")}
+
+
 def _follow_successor(watch_id, arm, receipt):
     """Scene 5 (a target's /clear): a watch ended by a confirmed successor goes on at the end of
     its lineage, armed for the living steward holding it now (after the steward's own /clear, its
@@ -3510,11 +3518,11 @@ def _follow_successor(watch_id, arm, receipt):
     harness, seat, successor = agent.get("harness"), arm.get("steward_seat"), handover.chain_end(agent.get("harness"), named)[0]
     holder = (_confirmed_watch_successor(watch_id, arm, include_acked=True) or {}).get("holder") or {
         "harness": steward.get("harness"), "sid": steward.get("session_id")}
-    ids = {agent.get("session_id"), named, successor} - {None}
+    ids, rows = {agent.get("session_id"), named, successor} - {None}, functools.cache(lambda: _own_rows(harness))
 
     def holds():  # the holder's marker keys naming the target, else whether a role it holds names it
         mine = lambda e: e.get("harness") == harness and e.get("session_id") in ids and (  # noqa: E731
-            e["session_id"] == successor or native_lifetime(harness, e["session_id"]) != "live")
+            e["session_id"] == successor or e["session_id"] not in rows())
         marker = _read_json(peer_message.steward_marker_path(holder["harness"], holder["sid"])) or {}
         evidence = {id(entry) for entry in peer_message.steward_evidence_targets(marker)}
         keys = [key for key, entry in (marker.get("targets") or {}).items() if id(entry) in evidence and mine(entry)]
@@ -9714,8 +9722,8 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     is an answer, never an exception. Rerunning the same call finishes a partial release.
     The target is the row Fleet shows: an ID on its confirmed /clear lineage, or an earlier ID
     of the window an entry or watch recorded that Fleet's window join gives the target's row; an
-    ID live on a row of its own is its own target (Fleet's liveness). Both are read again under
-    the locks, where a watch a /clear follow armed meanwhile ends with the rest.
+    ID live on a row of its own (`_own_rows`, one process-table pass) is its own target. Both are
+    read again under the locks, where a watch a /clear follow armed meanwhile ends with the rest.
     Returns ``{"status": released|none|failed, "watches", "marker": removed|kept|absent|failed,
     "reason"}``."""
     import dispatch_seat_handover as handover
@@ -9725,7 +9733,8 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
     lineage = functools.cache(lambda sid: handover.chain_end(target_harness, sid)[0])
-    live = functools.cache(lambda sid: native_lifetime(target_harness, sid) == "live")
+    rows = functools.cache(lambda: _own_rows(target_harness))
+    live = lambda sid: sid in rows()  # noqa: E731
 
     @functools.cache
     def joined(pane):  # Fleet's window join on this process's endpoint, Herdr unasked: empty unless the target is there
@@ -9798,7 +9807,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             moved = [row for row in held if row.get("origin") != me and row.get("seat_key") in keys]
             marker = _read_json(path)
             targets = merged(marker, moved)
-            lineage.cache_clear(), live.cache_clear(), joined.cache_clear()  # X2 may be X3 by now
+            lineage.cache_clear(), rows.cache_clear(), joined.cache_clear()  # X2 may be X3 by now
             # A `watch` writes its arm before its grant, so one armed since the pass above (this
             # steward's own arm) is open here: a person's keeps the entries (the later act wins); one
             # a /clear follow armed (`followed_from`) is no such act and ends after the locks.

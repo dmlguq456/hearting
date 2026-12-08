@@ -877,11 +877,17 @@ class _TargetClear:
             self.session(sid, self.primary)
         self.root, self.spawned, self.current, self.on_resolve = self.ps._watch_root(), [], 'x', None
         self.root.mkdir(parents=True, exist_ok=True)
-        self.ended = set()
+        self.ended, self.reads = set(), []
 
         def lifetime(harness, sid, **kwargs):  # Fleet's liveness: a session with a row of its own is live
+            self.reads.append('lifetime')
             return 'ended' if sid in self.ended else 'live' if any(
                 (row.harness, row.session_id) == (harness, sid) for row in self.rows) else 'unknown'
+
+        def processes():  # the process table: one native TUI per Fleet row, proving the session it shows
+            self.reads.append('processes')
+            return [{'harness': row.harness, 'sid': row.session_id, 'pid': PID_BASE + n, 'env': {}, 'binding': None}
+                    for n, row in enumerate(self.rows)]
         real = self.ps.subprocess.Popen
 
         def popen(argv, *args, **kwargs):
@@ -903,6 +909,7 @@ class _TargetClear:
         for patcher in (mock.patch.object(self.ps.subprocess, 'Popen', side_effect=popen),
                         mock.patch.object(self.ps, 'native_agent', side_effect=native),
                         mock.patch.object(self.ps, 'native_lifetime', side_effect=lifetime),
+                        mock.patch('peer_address.native_sessions', side_effect=processes),
                         mock.patch('peer_address.resolve', side_effect=self.resolve),
                         mock.patch.dict(os.environ, {'PATH': f"{fake.parent}{os.pathsep}{os.environ.get('PATH', '')}"})):
             patcher.start()
@@ -1320,6 +1327,50 @@ class _TargetClear:
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual((rc, self.receipt(self.first)['reason']), (0, 'session-replaced'))
         self.assertEqual([(w[2], w[3]) for w in self.open_watches()], [('x2', ['done'])])
+
+
+    # -- review round 2 of #2205 (12-08) ---------------------------------------------------------------------
+
+    def test_15a_one_process_keeping_the_old_id_open_beside_the_new_is_one_target(self):
+        """(X1) The target's process keeps X's rollout open beside X2's (Codex after /new or resume): the liveness
+        reader calls X live, but X has no row of its own (that process proves X2). The follow goes on, and
+        letting go of X2 takes X along."""
+        self.clear('x', 'x2')
+        fixture = self.ps.native_lifetime
+        with mock.patch.object(self.ps, 'native_lifetime',
+                               side_effect=lambda h, s, **k: 'live' if (h, s) == (self.h, 'x') else fixture(h, s, **k)):
+            self.replaced(self.first)
+            follow = self.followed()
+            self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
+        self.assertEqual((self.receipt(follow)['reason'], self.targets_of('a1'), self.open_watches(), self.winners()),
+                         ('target-released', {'-'}, [], {}))
+
+    def test_15b_the_real_liveness_reader_with_both_codex_rollouts_open_changes_nothing(self):
+        """(X1b) The real reader, both rollouts open: X and X2 both `live`; the follow and the release still hold."""
+        if self.h != 'codex':
+            self.skipTest('a Codex process keeps an old rollout open')
+        import peer_steward_native as native
+        fixture = self.ps.native_lifetime
+        self.clear('x', 'x2')
+        with mock.patch('fleet.collectors.codex.open_rollout_sessions',
+                        return_value={'complete': True, 'open': frozenset({'x', 'x2'})}), \
+                mock.patch.object(self.ps, 'native_lifetime', side_effect=lambda h, s, **k: (
+                    native.native_lifetime(h, s, **k) if h == 'codex' else fixture(h, s, **k))):
+            self.assertEqual((native.native_lifetime('codex', 'x'), native.native_lifetime('codex', 'x2')), ('live', 'live'))
+            self.replaced(self.first)
+            self.followed()
+            self.assertEqual(self.unwatch('a1', 'codex:x2'), self.released('x2', 1))
+        self.assertEqual((self.targets_of('a1'), self.open_watches(), self.winners()), ({'-'}, [], {}))
+
+    def test_16_a_follow_and_each_release_pass_read_the_process_table_once(self):
+        self.clear('x', 'x2')
+        self.reads.clear()
+        self.replaced(self.first)  # the holder's lifetime, and one table for the pre-check and the grant's admit
+        self.followed()
+        self.assertEqual(sorted(self.reads), ['lifetime', 'processes'])
+        self.reads.clear()
+        self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
+        self.assertEqual(self.reads, ['processes', 'processes'])  # one before the locks, one under them
 
 
 class ClaudeTargetClearTest(_TargetClear, f.GrantFixture):
