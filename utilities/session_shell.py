@@ -1750,7 +1750,8 @@ def _panel_steward(binding, request):
 def _take_over(steward, harness, sid, screens, chosen, screen):
     """Scene 4 (12-08): a panel SAVE (never a CLI `watch`) takes over each target it newly checks (``chosen``), on the list's own
     screen rows (``screen``): another same-repository steward's claim there no newer than this one's (Fleet's claim table: no worker's
-    wait for its launcher) is let go ``before=`` it, judged under the grant lock. ``[(harness, sid, notice)]``: one per steward shown."""
+    wait for its launcher) is let go ``before=`` it, judged under the grant lock while this one's claim (``taker=``) still stands
+    there. ``[(harness, sid, notice)]``: one per steward shown."""
     from fleet.collectors import steward as fleet
     from fleet.config import ui_text
     from fleet.session_tags import assigned_tag
@@ -1761,7 +1762,7 @@ def _take_over(steward, harness, sid, screens, chosen, screen):
         mine = max((claim for claim in claims if claim[1] == me), key=lambda claim: claim[0], default=None)
         # Let go by its marker or holder key, told to the steward the screen shows (an old ID's marker joins its row).
         for key, shown in dict.fromkeys((c[2], c[1]) for c in claims if mine and c[1] != me and c[0] <= mine[0]):
-            if steward.release_steward_target(*key, *target, screens=screens, before=mine[3]).get("marker") == "removed":
+            if steward.release_steward_target(*key, *target, screens=screens, before=mine[3], taker=mine[2]).get("marker") == "removed":
                 told.setdefault(shown, {})[target] = None
     name = lambda h, s: ("[%s] " % tag if (tag := assigned_tag(h, s)) else "") + "%s:%s" % (h, s)  # noqa: E731
     return [(*shown, ui_text("peer.steward_panel.taken_over", steward=name(*me), targets=", ".join(name(*t) for t in targets)))

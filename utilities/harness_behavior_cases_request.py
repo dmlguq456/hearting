@@ -106,8 +106,8 @@ ELAPSED_TAIL = re.compile(r"(?:\s+\d+[smhd])+$")
 
 
 def _title_after(words, titles):
-    """The recorded title ``words`` end in, whole or cut with ``…``, after the other session's harness,
-    model and effort (a one-row request: ``codex GPT 5.5 high 검토 제목 9c4f…``); None when it ends in none."""
+    """The recorded title ``words`` end in, whole or cut with ``…``, after the other session's harness
+    (a one-row request: ``codex 검토 제목 9c4f…``, 12-01: the model and effort are no longer drawn); None when it ends in none."""
     words = " ".join((words or "").split())
     parts = words.split(" ")
     for at in range(len(parts)):
@@ -179,9 +179,10 @@ def panel_request_lines(screen, titles, marks, *, layout):
     (whole, or cut with ``…``), each as ``mark [tag] title · state`` (a closed one ``✓ → [tag] title · state``, its
     direction after its result). ``titles`` is one title or several.
 
-    A request reads on one row (``← [b2] codex GPT 5.5 high 검토 제목 9c4f7d · open  2m``, the title cut on a
+    A request reads on one row (``← [b2] codex 검토 제목 9c4f7d · open  2m``, the title cut on a
     narrow panel) or, beside the native area with rows to spare, as a route's doer: its head row (``← [b2]
-    codex GPT 5.5 high  2m``), then two cells in its title and state on one row or two. Only rows inside
+    codex  2m``, 12-01: the harness alone, the model and effort no longer drawn), then two cells in its title and
+    state on one row or two. Only rows inside
     the route box count, so a MESSAGES row or the conversation never does. ``layout`` is where the window's host placed
     its panel (``native-display.cjs`` ``layout``: ``folded``, ``panelColumn``, ``panelCols``), never guessed from the
     screen: a folded panel shows no box, and a missing value is an error. A head row with no title on it

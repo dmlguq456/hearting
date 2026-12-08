@@ -360,8 +360,9 @@ const cases={
  'done-repo-bottom-38':[38,14,false,[done('Move patch','other-sample','2m')],[],[]],
  'done-repo-side-38':[38,11,true,[done('Move patch','other-sample','2m')],[],[],'requests'],
  'done-dot-80':[80,14,false,[done('Move patch · retest','','2m')],[],[]],
- 'done-age-65':[65,14,false,[done(title,'','3m',opus)],[],[]],
- 'done-age-66':[66,14,false,[done(title,'','3m',opus)],[],[]],
+ // (12-01: the head is shorter by the model and effort, so the age's own threshold moved: at 42 it is gone, from 43 it stands.)
+ 'done-age-42':[42,14,false,[done(title,'','3m',opus)],[],[]],
+ 'done-age-43':[43,14,false,[done(title,'','3m',opus)],[],[]],
 };
 const out={};
 for(const [name,[width,height,side,requests,messages,routes,tab,labels]] of Object.entries(cases)){
@@ -423,8 +424,9 @@ class PanelRequestLinesTest(unittest.TestCase):
         self.assertEqual(self.lines("request-and-message", talk=talk), [f"← [b2] {self.TITLE} · open"])
 
     def test_the_request_is_counted_once_with_the_panel_on_either_side(self):
+        # (12-01: the head names the harness alone, the paint's model and effort stand unused.)
         rows = self.panels["request-and-message"]
-        self.assertTrue(any(row.startswith("│ │ ← [b2] codex GPT 5.5 high") for row in rows), "\n".join(rows))
+        self.assertTrue(any(row.startswith("│ │ ← [b2] codex") for row in rows), "\n".join(rows))
         self.assertEqual(self.lines("request-and-message"), [f"← [b2] {self.TITLE} · open"])
         self.assertEqual(self.lines("request-and-message", left=True, talk=self.TALK + ["  " + line for line in self.BOX]),
                          [f"← [b2] {self.TITLE} · open"])
@@ -466,8 +468,8 @@ class PanelRequestLinesTest(unittest.TestCase):
     def test_a_finished_request_with_no_status_is_read_to_the_end_of_its_row(self):
         # Second review of #2028 (🔴4): each is the panel's own drawing of a finished request, read for its recorded title.
         for name, titles, cols in (("done-repo-bottom-38", ["Move patch"], 38), ("done-repo-side-38", ["Move patch"], 38),
-                                   ("done-dot-80", ["Move patch · retest"], 80), ("done-age-65", [self.TITLE], 65),
-                                   ("done-age-66", [self.TITLE], 66)):
+                                   ("done-dot-80", ["Move patch · retest"], 80), ("done-age-42", [self.TITLE], 42),
+                                   ("done-age-43", [self.TITLE], 43)):
             with self.subTest(name=name):
                 panel = self.panels[name]
                 self.assertTrue(any("✓ →" in row for row in panel), (name, "\n".join(panel)))
