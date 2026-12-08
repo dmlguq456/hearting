@@ -1224,7 +1224,10 @@ def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str]
                 directory = _st().state_root() / "sessions"
                 keys.update(path.stem for path in directory.glob("*.jsonl")
                             if path.is_file() and not path.is_symlink())
-            rows = [entry for key in sorted(keys) for entry in _transition_rows(key)]
+            ordered = sorted(keys)
+            # One ledger-directory resolution for all seats; an empty key keeps its old read.
+            rows = (_seat_keys_transition_rows(ordered) if all(ordered)
+                    else [entry for key in ordered for entry in _transition_rows(key)])
         marker_relations = []
         marker_reader = getattr(pm, "steward_evidence_targets", None)
         for (marker_harness, marker_sid), marker in markers.items():

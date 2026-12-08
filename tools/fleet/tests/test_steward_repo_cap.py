@@ -715,7 +715,7 @@ class SameGenerationChainTest(_RepoFixture, unittest.TestCase):
             steward_evidence_targets=lambda value: list(value["targets"].values()))
         with mock.patch.object(handover, "_peer_message", return_value=peer), \
              mock.patch.object(handover, "_all_snapshots", return_value=[{"seat": {"key": "seat"}}]), \
-             mock.patch.object(handover, "_transition_rows", return_value=[("seat", row)]):
+             mock.patch.object(handover, "_seat_keys_transition_rows", return_value=[("seat", row)]):
             relations = handover.resolved_steward_relations()
         self.assertEqual(len(relations), 2)
         rows = [self.row(sid, self.primary) for sid in ("a", "b")]
