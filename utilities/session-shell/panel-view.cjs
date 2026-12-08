@@ -3036,12 +3036,13 @@ function veil(configuration={},{colors=256,noColor=false,background=''}={}){
 }
 // 11-16 (the person: "블록 안에서 구분선을 하나 긋고, 양식을 맞추자. [6c] claude opus 5.5 xhigh 이런식으로"): one peer request's
 // rows, drawn here alone for the route box (beside the native area and under it) and the MESSAGES popup. Its head reads
-// as a route's doer row: the mark (→ sent, ← received, ✓/✕ closed), the other session's Fleet number, then its harness,
-// model and effort in the colors a route's doer takes (the backend's `paint`), and the age at the right edge, where a
-// route keeps its time. Two cells in, the title where a route's title stands with the status after it, dim (11-30: on the title's own row,
-// no row of its own), as `titled`; `one` is the one-row form. Short of
-// cells the age goes first, then the effort, then the model; then the title is cut with `…` (past that the harness goes,
-// then the title); the other session and the status stay.
+// as a route's doer row: the mark (→ sent, ← received, ✓/✕ closed), the other session's Fleet number, then its harness
+// in the color a route's doer takes (the backend's `paint`; 12-01, the person: "request 형식에 모델명은 제외하게끔 하자. 모델은
+// 바뀔수가 있으니까. 하네스까지만 쓰면 될것 같네..": the model and effort are no longer drawn, the harness alone names the session),
+// and the age at the right edge, where a route keeps its time. Two cells in, the title where a route's title stands with the status after it,
+// dim (11-30: on the title's own row, no row of its own), as `titled`; `one` is the one-row form. Short of
+// cells the age goes first, then the title is cut with `…` (past that the harness goes, then the title); the other session
+// and the status stay.
 function requestForms(q,{text,measure,width,arrow='loc_repo'}){
   const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
   const size=parts=>parts.reduce((n,p)=>n+measure(clean(p.text)),0);
@@ -3058,10 +3059,10 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
   const mark=closed?[text(q.glyph,q.glyph==='✕'?'lvl_r':'lvl_g'),...(way?[text(' '),text(way,arrow)]:[])]:[text(String(q.glyph||way||'→'),arrow)];
   // 11-18 (the person: "세션 id 외에도 repo 위치까지 request는 표시를 해주는게 좋겠네"): the other session's repository name, dim, after its number
   // (`[c2] other-repo`); the backend sends none for a session of this window's own repository or one whose it does not know. It is part
-  // of who the request is with, so it stays after the harness, model, effort and age have gone, and the title goes before it does.
+  // of who the request is with, so it stays after the harness and age have gone, and the title goes before it does.
   const repo=clean(q.repo||'').trim()?[text(clean(q.repo).trim(),'dim')]:[];
   const who=q.who?[text(String(q.who),'dim'),...(repo.length?[text(' '),...repo]:[])]:[];
-  const H=piece(paint.harness),M=piece(paint.model_text),F=piece(paint.effort);
+  const H=piece(paint.harness);
   const title=[text(String(q.title||q.id),'loc_repo')];
   // (11-30, the person: "끝난 요청은 ✓만 남긴다": a finished request's `final answer` is not written; its `✓` says it. Other states keep their word.)
   const status=q.status&&q.kind!=='request-done'?[text(String(q.status),q.kind==='request-rejected'?'lvl_r':'dim')]:[];
@@ -3070,11 +3071,11 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
   const spaced=list=>list.filter(x=>x.length).flatMap((x,i)=>i?[text(' '),...x]:x);
   // A row with the age at the right edge, one cell at least between them; null where it does not fit.
   const ended=(left,end)=>size(left)+1+size(end)<=width?[...left,pad(width-size(left)-size(end)),...end]:null;
-  const drops=[[H,M,F,age],[H,M,F,[]],[H,M,[],[]],[H,[],[],[]]];
+  const drops=[[H,age],[H,[]]];
   const lead=w=>[...mark,...(w.length?[text(' '),...w]:[])];
   let head=null;
-  for(const [h,m,f,e] of [...drops,[[],[],[],[]]]){
-    const left=lead(spaced([who,h,m,f])),row=e.length?ended(left,e):size(left)<=width?left:null;
+  for(const [h,e] of [...drops,[[],[]]]){
+    const left=lead(spaced([who,h])),row=e.length?ended(left,e):size(left)<=width?left:null;
     if(row){head=row;break;}
   }
   head=head||cut(lead(who),width);
@@ -3092,8 +3093,8 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
     :wholeRow||(headWord.length?[...indent,...cut(title,width-2)]:place(status,indent,3)||[...indent,...cut(status,width-2)]);
   if(status.length&&headWord.length&&!wholeRow){
     const word=(()=>{
-      for(const [h,m,f,e] of [...drops,[[],[],[],[]]]){
-        const left=[...lead(spaced([who,h,m,f])),...joint,...headWord],row=e.length?ended(left,e):size(left)<=width?left:null;
+      for(const [h,e] of [...drops,[[],[]]]){
+        const left=[...lead(spaced([who,h])),...joint,...headWord],row=e.length?ended(left,e):size(left)<=width?left:null;
         if(row)return row;
       }
       const room=width-size(lead(who))-size(joint);
@@ -3101,11 +3102,11 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
     })();
     if(word)head=word;
   }
-  // (`→ [c2] other-repo · title`: with no harness or model between them, the repository and the title read as the sketch does.)
+  // (`→ [c2] other-repo · title`: with no harness between them, the repository and the title read as the sketch does.)
   const body=(w,t,bare=false)=>[...lead(w),...(t.length?[bare&&repo.length?joint[0]:text(' '),...t]:[]),...(status.length?[...joint,...status]:[])];
   const one=(()=>{
-    for(const [h,m,f,e] of drops){
-      const left=body(spaced([who,h,m,f]),title,!h.length&&!m.length&&!f.length),row=e.length?ended(left,e):size(left)<=width?left:null;
+    for(const [h,e] of drops){
+      const left=body(spaced([who,h]),title,!h.length),row=e.length?ended(left,e):size(left)<=width?left:null;
       if(row)return row;
     }
     for(const h of [H,[]]){const w=spaced([who,h]),left=width-size(body(w,[]))-(!h.length&&repo.length?size(joint):1);if(left>=3)return body(w,cut(title,left),!h.length);}
