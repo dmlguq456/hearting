@@ -5846,8 +5846,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
     ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`), and a
-    list of entry keys moves those entries into this one (it inherits their `start_ts` and `ts`): a
-    target continued after its /clear, not a new choice (`chose_again`).
+    list of entry keys (or of the entries a role it holds carries) moves those entries into this one
+    (it inherits their `start_ts` and `ts`): a target re-armed or continued after a /clear, not a new choice.
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
@@ -5880,7 +5880,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         if not isinstance(targets, dict):
             targets = {}
         key = to.get("session_id") or to.get("name") or "-"
-        previous_entries = [targets.get(key), *(targets.pop(k) for k in absorbed if k != key and k in targets)]
+        previous_entries = [targets.get(key), *(targets.pop(k) for k in absorbed if isinstance(k, str) and k != key and k in targets),
+                            *(k for k in absorbed if isinstance(k, dict))]
         if to.get("session_id"):
             # A later SID completes the name-only entry `start` wrote under its name (as before) or for the same window
             # (`_window`: as recorded, as seen in the session's environment), keeping its record; a dead launch: a reused pane.
@@ -5904,7 +5905,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     break
         if start_ts is missing and source == "start":
             start_ts = ts
-        # A target continued (`admit` named its entries: a /clear or second-notice follow) keeps the time it was chosen.
+        # A target re-armed or continued (`admit` named its entries: a follow, a re-arm) keeps the time it was chosen.
         chosen_ts = next((e["ts"] for e in previous_entries if absorbed and isinstance(e, dict) and e.get("ts")), ts)
         targets[key] = {"harness": to.get("harness"), "session_id": to.get("session_id"),
                          "name": to.get("name"), "kind": kind, "ts": chosen_ts, "source": source}
@@ -5935,7 +5936,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             json.dump(data, fh, ensure_ascii=False)
         # destructive-ok: reason=atomic publish of the rewritten steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
         os.replace(tmp, path)
-        if source != "explicit" and not any(previous_entries) and not absorbed:  # a new target: the steward chose again
+        if source != "explicit" and not any(previous_entries):  # a new target: the steward chose again
             chose.append(_steward_check("chose_again", harness, session_id, target=(to.get("harness"),
                          to.get("session_id")), target_cwd=target_cwd, repository=data.get("repository")))
         return True
