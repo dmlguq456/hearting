@@ -382,9 +382,7 @@ def native_turn(harness, pid, session_id, marks=None):
     names that session. ``marks["turn"]`` gets that same read's latest turn (Claude: its
     status change time; Codex: the turn id; OpenCode: the deciding row), "" for none yet.
     """
-    state, mark = _native_turn_mark(harness, pid, session_id)
-    if marks is not None:
-        marks["turn"] = mark
+    state, ({} if marks is None else marks)["turn"] = _native_turn_mark(harness, pid, session_id)
     return state
 
 
@@ -415,13 +413,12 @@ def _native_turn_mark(harness, pid, session_id):
             if len(paths) != 1:
                 return "unknown", None if paths else ""
             lifecycle = codex._latest_task_lifecycle(paths[0])
-            mark = lifecycle[1] if lifecycle else None
             if lifecycle and lifecycle[0] == "task_started":
-                return "working", mark
+                return "working", lifecycle[1]
             if lifecycle and lifecycle[0] in {"task_complete", "turn_aborted"}:
                 # The rollout can trail the App Server by a moment, and a queued item starts
                 # right at a turn's end: where the App Server answers, that is still work.
-                return ("working" if _codex_server_busy(session_id) else "idle"), mark
+                return ("working" if _codex_server_busy(session_id) else "idle"), lifecycle[1]
     except Exception:
         pass
     return "unknown", None

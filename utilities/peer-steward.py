@@ -3733,22 +3733,62 @@ def _codex_turn_in_progress(thread_id):
         return False
 
 
+def _window_epoch(harness, sid):
+    """The input epoch of this session's shell window (each key, panel action and typed message moves it), else None."""
+    import session_shell
+    binding = session_shell.exact_binding(harness, sid)[0]
+    return (session_shell.control(binding, "status") if binding else {}).get("epoch")
+
+
+def _merge_arm(paths, arm, change):
+    """Write ``change(arm)`` over the arm as it is now, under its claim lock, unless the watch has settled."""
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        fd = _open_lock(_watch_claim_path_for_arm(paths, arm, arm.get("server") or "default"))
+        try:
+            current = _read_json(paths.arm) if _acquire_bounded(fd, _CLAIM_TIMEOUT_MS) else None
+            if isinstance(current, dict) and not paths.receipt.exists():
+                _write_json_atomic(paths.arm, change(current))
+        finally:
+            os.close(fd)
+
+
 def _deliver_noting_turn(row, harness, sid, deliver):
-    """``deliver()`` one row. A steward panel's notice that goes into its idle target as a turn of its own, the
-    target's first since its steward's watch on it was armed, is noted on that watch: the watch's one wake is the
-    turn after it (`_publish_watch_readiness`)."""
-    panel = "steward-panel" in (row.get("refs") or ()) and (row.get("from") or {}).get("session_id") != sid
-    agent = (((native_agent(harness, sid) or {}).get("result") or {}).get("agent") or {}) if panel else {}
+    """``deliver()`` one row. A steward panel's notice that goes into its idle target's window as a turn of its own, the
+    first since its steward's watch was armed, is noted on that watch with the window's epoch (`_notice_turn_ended`)."""
+    agent, at = {}, time.time() - 0.1   # a file's time is the kernel's coarse clock
+    if "steward-panel" in (row.get("refs") or ()) and (row.get("from") or {}).get("session_id") != sid:
+        with contextlib.suppress(Exception):  # unread: no note, and the message still goes
+            agent = native_agent(harness, sid)["result"]["agent"]
     result = deliver() or {}
-    started = agent.get("agent_status") in {"idle", "unknown"} and bool({result.get("state"), result.get("reason")} & {
-        "transport-accepted", "native-queue-accepted", "native-queue-started", "exact-native-history"})
     with contextlib.suppress(Exception):
-        for watch_id, arm in filter(lambda entry: started and entry[1], _watch_entries(_watch_root())):
-            if ((arm.get("steward") or {}).get("session_id"), arm["agent"]["harness"], arm["agent"]["session_id"],
-                    arm.get("initial_turn"), arm.get("initial_state"), arm.get("until")) == (
-                    row["from"]["session_id"], harness, sid, agent.get("turn_mark"), agent.get("agent_status"), []):
-                _write_json_atomic(_watch_paths(watch_id).arm, {**arm, "turn_notice": {"ref": row["ref"]}})
+        if agent.get("agent_status") in {"idle", "unknown"} and {result.get("state"), result.get("reason")} & {
+                "transport-accepted", "native-queue-accepted", "native-queue-started", "exact-native-history"}:
+            notice = {"ref": row["ref"], "at": at, "epoch": _window_epoch(harness, sid)}
+            for watch_id, arm in _watch_entries(_watch_root()) if notice["epoch"] is not None else ():
+                if (arm or {}).get("until") == [] and (arm["steward"]["session_id"], arm["agent"]["harness"],
+                        arm["agent"]["session_id"], arm.get("initial_turn"), arm.get("initial_state")) == (
+                        row["from"]["session_id"], harness, sid, agent.get("turn_mark"), agent["agent_status"]):
+                    _merge_arm(_watch_paths(watch_id), arm, lambda current: dict(current, turn_notice=notice))
     return result
+
+
+def _notice_turn_ended(harness, sid, notice):
+    """An idle just read can only end the turn the panel's notice opened: received, and no other input since."""
+    received, typed = False, 0
+    try:   # each row written since the notice went in, as its file holds it (received ones too)
+        for path in peer_message._pending_dir().glob("*.json"):
+            row = peer_message._raw_pending_row(path)[0] if path.stat().st_mtime >= notice["at"] else None
+            if not isinstance(row, dict) or (row.get("bound_to") or row.get("to") or {}).get("session_id") != sid:
+                continue
+            if row.get("ref") == notice["ref"]:
+                received = row.get("state") == "received"
+            elif row.get("state") == "received":
+                return False   # another message has started a turn
+            else:
+                typed += row.get("receipt") == "claude-pty-prompt-submitted"
+        return received and _window_epoch(harness, sid) == notice["epoch"] + typed
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def cmd_watch(args):
@@ -6851,20 +6891,18 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
             # keeps the state it could not attribute and must not mask the real change.
             previous_state = (previous_wait.get("agent_state")
                               if previous_wait.get("state") == "result" else None)
-            # The arm as now (a pass's snapshot can predate the notice `_deliver_noting_turn` adds to it).
             initial_state, notice = arm.get("initial_state"), (_read_json(paths.arm) or arm).get("turn_notice") or {}
-            # A turn ended since the arm moves its record's mark, even one no pass saw working.
-            mark, armed_mark = observed.get("turn_mark"), notice.get("mark", arm.get("initial_turn"))
-            turn_ended = None not in (mark, armed_mark) and mark != armed_mark
             until = set(arm.get("until") or ())
+            # A turn ended since the arm (re-read: newer than this pass's snapshot) moves its mark; not with `until`.
+            mark, armed_mark = observed.get("turn_mark"), notice.get("mark", arm.get("initial_turn"))
+            turn_ended = not until and None not in (mark, armed_mark) and mark != armed_mark
             trigger = (state == "blocked" and previous_state != "blocked") or (
                 state in {"idle", "done"} and (
                     state in until or ((turn_ended or initial_state not in {None, "unknown", state})
                                        and previous_state != state)))
-            if (trigger and turn_ended and state in {"idle", "done"} and "mark" not in notice and notice.get("ref")
-                    and (peer_message._read_pending(notice["ref"]) or {}).get("state") == "received"):
-                # The target read its steward panel's notice (`_deliver_noting_turn`): the next turn ends the watch.
-                _write_json_atomic(paths.arm, dict(_read_json(paths.arm) or arm, turn_notice=dict(notice, mark=mark)))
+            if (trigger and turn_ended and state in {"idle", "done"} and notice.get("ref") and "mark" not in notice
+                    and _notice_turn_ended(harness, sid, notice)):
+                _merge_arm(paths, arm, lambda current: dict(current, turn_notice=dict(notice, mark=mark)))
                 trigger = False
             # Recheck an accepted idle/done result while its watch is pending,
             # including before the observer has a reason to request fresh authority.
