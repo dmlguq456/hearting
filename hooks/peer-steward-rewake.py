@@ -239,8 +239,10 @@ def _wait(watch_id: str, target: str, watch_root: Path, locks: ExitStack) -> int
 
         if code in (0, 2, 3, 4):                      # a receipt exists
             # Wake first, ack second: an ack with no wake behind it would
-            # permanently disarm the prompt-sweep fallback (review M2).
-            result = emit(notice(watch_id, target, joined.stdout, rearmed=rearmed))
+            # permanently disarm the prompt-sweep fallback (review M2). A release
+            # is the steward's own act, already in its `unwatch` output: no wake.
+            released = _single(_fields(joined.stdout), "state") == "released"
+            result = 0 if released else emit(notice(watch_id, target, joined.stdout, rearmed=rearmed))
             _run("ack", watch_id, "--carrier", "claude-async-rewake")
             return result
 

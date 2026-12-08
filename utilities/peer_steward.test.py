@@ -2190,7 +2190,7 @@ sys.path.insert(0, sys.argv[1])
 spec = importlib.util.spec_from_file_location("ps", sys.argv[1] + "/peer-steward.py")
 ps = importlib.util.module_from_spec(spec); spec.loader.exec_module(ps)
 seat = json.loads(sys.argv[3])
-ps._steward_seat = lambda harness, sid: seat
+ps._steward_seat = lambda harness, sid, caller=None: seat
 sys.exit(ps.main(["watch", sys.argv[2]]))
 """
         return subprocess.run([sys.executable, "-c", code, str(_HERE), self.target, json.dumps(seat)],
@@ -2673,7 +2673,7 @@ print(json.dumps({"queued": bool(queued), "kind": ((duty or {}).get("intent") or
                     mock.patch.object(peer_steward.subprocess, "Popen", side_effect=tracked_popen), \
                     mock.patch.object(
                         peer_steward, "_steward_seat",
-                        side_effect=lambda _harness, sid: {
+                        side_effect=lambda _harness, sid, _caller=None: {
                             "kind": "pane", "key": seat_by_steward[sid],
                         }), \
                     contextlib.redirect_stdout(output):

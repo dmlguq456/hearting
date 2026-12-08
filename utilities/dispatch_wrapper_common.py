@@ -524,14 +524,16 @@ def initialize_owner_input_when(args: argparse.Namespace, jobs: Path, *, supervi
 
 
 def watch_early_death(
-    proc: subprocess.Popen, log_path: Path, watch_secs: float
+    proc: subprocess.Popen, log_path: Path, watch_secs: float, *,
+    jobs: Path | None = None, attempt_id: str | None = None,
 ) -> tuple[str, str] | None:
     """SD-15: poll a just-launched child for a limit/auth early death.
 
     Returns (reason, reset) if the child exits within watch_secs and its log tail
     matches a DEATH_PATTERN. SD-59 capacity is the one proactive exception: an
     anchored live capacity line interrupts the exact process group for failover.
-    Otherwise returns None. Polls in 0.5s steps.
+    A failed exit whose attempt log ends on the native usage-limit result is capacity
+    too, even past the short-line scan. Otherwise returns None. Polls in 0.5s steps.
     """
     if watch_secs <= 0:
         return None
@@ -559,6 +561,10 @@ def watch_early_death(
     except OSError:
         tail = ""
     death = scan_anchored_death(tail)
+    if proc.returncode and jobs and attempt_id and (death or ("",))[0] != "capacity":
+        reset = route_authority.exited_native_capacity(jobs, attempt_id)
+        if reset is not None:
+            return "capacity", reset
     if death:
         return death
     if proc.returncode:
