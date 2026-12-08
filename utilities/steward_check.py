@@ -18,6 +18,9 @@ notice, so nothing keeps retrying toward the old holder; choosing again retires 
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import copy
 import hashlib
 import importlib.util
 import json
@@ -160,9 +163,39 @@ def policy_warnings() -> list[str]:
 
 # ---------------------------------------------------------------- observation seams
 
+# One runner pass's resolved relations, keyed by the ledger generation they were read at.
+_PASS_RELATIONS = contextvars.ContextVar("steward_check_pass_relations", default=None)
+
+
+@contextlib.contextmanager
+def relation_pass():
+    """One runner pass: `_relations()` resolves once per ledger generation, again when it
+    changes (the Fleet reader's stat key over markers, handover snapshots and seat ledgers)."""
+    token = _PASS_RELATIONS.set({})
+    try:
+        yield
+    finally:
+        _PASS_RELATIONS.reset(token)
+
+
 def _relations() -> list[dict]:
     import dispatch_seat_handover
-    return dispatch_seat_handover.resolved_steward_relations(include_released=False)
+    held = _PASS_RELATIONS.get()
+    generation = None if held is None else getattr(_collector(), "_relations_generation", None)
+    if generation is None:
+        return dispatch_seat_handover.resolved_steward_relations(include_released=False)
+    try:
+        before = generation()
+    except Exception:  # noqa: BLE001 - an unobservable generation is read fresh
+        return dispatch_seat_handover.resolved_steward_relations(include_released=False)
+    if "relations" in held and held["generation"] == before:
+        return copy.deepcopy(held["relations"])
+    relations = dispatch_seat_handover.resolved_steward_relations(include_released=False)
+    with contextlib.suppress(Exception):
+        # An empty answer can be an unreadable authority: never keep it for the pass.
+        if relations and before == generation():
+            held.update(generation=before, relations=copy.deepcopy(relations))
+    return relations
 
 
 def _role_held(harness: str, session_id: str) -> dict:

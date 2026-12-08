@@ -8200,6 +8200,14 @@ def _shared_revision_pass():
     return shared_revision_read_scope()
 
 
+def _steward_relation_pass():
+    """One runner pass resolves the steward role relations once per ledger generation."""
+    try:
+        return _steward_check_module().relation_pass()
+    except Exception:  # noqa: BLE001 - without it each check resolves them as before
+        return contextlib.nullcontext()
+
+
 def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
     """Keep attempt projections independent of slow obligation reconciliation."""
     from peer_read_context import PeerReadContext
@@ -8392,7 +8400,7 @@ def cmd_obligation_runner(args):
                 retry_state=duty_retry_state, notice_selection=notice_selection,
                 runner_incarnation=runner_incarnation)
 
-        with _shared_revision_pass():
+        with _shared_revision_pass(), _steward_relation_pass():
             _reconcile_obligations(store, duties, read_context=read_context,
                                    retry_state=duty_retry_state,
                                    notice_selection=notice_selection,
