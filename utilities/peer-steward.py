@@ -839,7 +839,7 @@ def _recorded_target_server(from_harness, from_sid, to):
 
 
 def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pane=None,
-                   target_cwd=None, steward_seat=_SEAT_UNPROVEN, server=None, admit=None):
+                   target_cwd=None, steward_seat=_SEAT_UNPROVEN, server=None, admit=None, chosen=None):
     """F-100c-2 — the ONE place `source=watch` steward evidence is written: after
     the shared observer answered about a real target (`wait` returned a typed state other than
     agent-not-found, or `watch` armed its watcher). The `kind=watch` ledger row itself
@@ -864,7 +864,7 @@ def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pa
         steward_seat = _steward_seat(from_harness, from_sid)
     result = peer_message.grant_steward(from_harness, from_sid, to, "watch", _utc_now(),
                                         source="watch", target_cwd=target_cwd,
-                                        steward_seat=steward_seat, admit=admit)
+                                        steward_seat=steward_seat, admit=admit, chosen=chosen)
     _print_steward_limited(result)
     return result
 
@@ -4050,13 +4050,16 @@ def cmd_watch(args):
             _write_watch_claim(logical_fd, existing_id)
             _write_watch_claim(claim_fd, existing_id)
             # Asked again under the grant lock: a release that ended this watch since the
-            # scan above refuses the entry, and a fresh watch is armed below instead.
+            # scan above refuses the entry, and a fresh watch is armed below instead. A follow
+            # its holder refuses (no longer naming the target) arms nothing: this watch stands.
+            refused = []
             marked = _mark_observed(agent["harness"], agent["session_id"], agent.get("name") or target,
                                     from_identity=(steward_sid, steward_harness), pane=agent.get("pane"),
                                     target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat,
                                     server=native_agent_row.get("server") or server,
-                                    admit=lambda: not _watch_ending(existing_paths) and (not follows or follows()))
-            if (marked or {}).get("reason") != "admission-withdrawn":
+                                    admit=lambda: not _watch_ending(existing_paths) and (
+                                        not follows or follows() or refused.append(True)))
+            if (marked or {}).get("reason") != "admission-withdrawn" or refused:
                 print(_already_armed_line(existing_id, existing_arm, existing_paths))
                 return 0
 
@@ -9756,12 +9759,14 @@ def _restore_watch_role(watch_id, arm, *, identity=None):
     if not agent.get("harness") or not (agent.get("session_id") or agent.get("name")):
         return
     # Checked under the grant lock, so a release landing at any point is never undone. A re-arm
-    # (the rewake hook's, `steward on`'s) is no new choice: its entry keeps the time it was chosen.
+    # (the rewake hook's, `steward on`'s) is no new choice: its entry keeps the time it was chosen,
+    # and one lost meanwhile (the entry limit) comes back with its watch's: never newer than a claim since.
     paths, key = _watch_paths(watch_id), peer_message.usable_session_id(agent.get("session_id")) or agent.get("name")
     _mark_observed(agent["harness"], agent.get("session_id"), agent.get("name"),
                    from_identity=(sid, harness), pane=agent.get("pane"),
                    target_cwd=agent.get("cwd"), steward_seat=arm.get("steward_seat"),
-                   server=arm.get("server"), admit=lambda: not _watch_ending(paths) and [key])
+                   server=arm.get("server"), admit=lambda: not _watch_ending(paths) and [key],
+                   chosen=arm.get("armed_ts"))
 
 
 def _restore_own_watch_roles(harness, sid):
