@@ -488,6 +488,15 @@ def _frame_rule_top(jobs, meta):
     return not (pin.get('model') or pin.get('effort'))
 
 
+def _frame_model_pinned(meta):
+    """Did the frame leg's route parent pin a model? Its relaunch runs that model, never a lower one."""
+    try:
+        route = _read(Path(meta['route_file'])) or {}
+    except (KeyError, DC.DispatchContractError):
+        return False
+    return route.get('route_id') == meta.get('route_id') and bool(route_authority.selection_pin_rows(route).get('frame', {}).get('model'))
+
+
 def _frame_pair_rotation_verified(jobs, meta):
     """Verify the exact launch input and sibling behind a rotated alternative."""
     if (meta.get('worker_type') != 'frame' or meta.get('dispatch_depth') != '1'
