@@ -2454,6 +2454,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // GPU, or one whose backend sends no GPU number (`num`), keeps the summary row above. The further rows take only rows that stand empty
     // in every tab (`resourceMore`, below), so nothing else in the panel moves for them; short of rows they go first (from the last host's),
     // then the host rows, as before.
+    // 12-09 (the design's "GPU 2장 서버는 지금처럼 서버당 한 줄", kept before the columns: one long value of one host made every host two
+    // rows): a GPU several sessions hold shows the first and how many more, dim (`[9c]+1`; the open rows show them all), and the section's
+    // widths count that. A host whose row does not fit in them stands on one row in its own widths (each group as it reads, the name in the
+    // section's column where that fits, else in its own); only a host that does not fit so either goes onto further rows, as above.
     const resourceFoldable=resourceData.length>0&&resourceData.every(h=>Array.isArray(h.brief));
     const resourceFolded=!resourcesOpen&&resourceFoldable;
     const briefGpus=h=>{const gpus=painted(h.gpus);return gpus.length&&gpus.every(g=>painted(g.num).length)?gpus:null;};
@@ -2461,7 +2465,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const hosts=resourceData.filter(briefGpus);
       if(!hosts.length)return null;
       const known=parts=>parts.length?parts:[text('?','dim')];
-      const cell=g=>({num:painted(g.num),pct:known(painted(g.pct)),mem:known(painted(g.mem)),held:painted(g.held)});
+      const many=parts=>parts.length>1?[parts[0],text('+'+(parts.length-1),'dim')]:parts;
+      const cell=g=>({num:painted(g.num),pct:known(painted(g.pct)),mem:known(painted(g.mem)),held:many(painted(g.held))});
       const cells=hosts.flatMap(briefGpus).map(cell);
       const widest=k=>Math.max(0,...cells.map(c=>size(c[k])));
       const w={num:widest('num'),pct:widest('pct'),mem:widest('mem'),held:widest('held')};
@@ -2485,6 +2490,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const rowsOf=k=>Array.from({length:Math.ceil(cells.length/k)},(_,r)=>cells.slice(r*k,r*k+k));
       const fits=on=>nameCol+(on.length-1)*(2+group)+2+size(briefGroup(on.at(-1),true))<=inner;
       let k=cells.length;while(k>1&&!rowsOf(k).every(fits))k--;
+      if(k<cells.length){
+        const name=painted(h.host),own=cells.flatMap(c=>[text('  '),...c.num,text(' '),...c.pct,text(' '),...c.mem,...(c.held.length?[text(' '),...c.held]:[])]);
+        for(const col of [nameCol,Math.min(nameCol,size(name))])if(col+size(own)<=inner)return [[...leftIn(cut(name,col),col),...own]];
+      }
       return rowsOf(k).map((on,r)=>cut([...(r?blank(nameCol):leftIn(cut(painted(h.host),nameCol),nameCol)),
         ...on.flatMap((c,j)=>[text('  '),...briefGroup(c,j===on.length-1)])],inner));
     };

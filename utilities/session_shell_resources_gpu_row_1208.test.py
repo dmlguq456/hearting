@@ -52,38 +52,74 @@ EIGHT = host("server7", [gpu(i, i % 3 == 0, 97 - 9 * i if i % 3 == 0 else 0, 21 
 NO_GPU = host("server8", [], 11, 26)
 MIXED = [FIVE[0], NO_GPU, FOUR, FIVE[2], EIGHT]
 
-NARROW = [
-    "server1  0   0%  0/48G",
-    "         1  63%  9/48G [3b]",
-    "server8 GPU 0/0 CPU 11% MEM 26%",
-    "server6  0  75% 30/48G [5d]",
-    "         1   0%  0/48G",
-    "         2  12%  3/48G [5d]",
-    "         3   0%  0/48G",
-    "server3  0 100% 22/24G [9c][e8]",
-    "         1  80% 21/24G [9c]",
-    "server7  0  97% 21/24G [b2]",
-    "         1   0%  0/24G",
-    "         2   0%  0/24G",
-    "         3  70% 18/24G [b2]",
-    "         4   0%  0/24G",
-    "         5   0%  0/24G",
-    "         6  43% 15/24G [b2]",
-    "         7   0%  0/24G",
-]
 MIXED_ROWS = {
-    40: NARROW,
-    48: NARROW,
-    64: [
-        "server1  0   0%  0/48G           1  63%  9/48G [3b]",
+    40: [
+        "server1  0   0%  0/48G",
+        "         1  63%  9/48G [3b]",
         "server8 GPU 0/0 CPU 11% MEM 26%",
-        "server6  0  75% 30/48G [5d]      1   0%  0/48G",
-        "         2  12%  3/48G [5d]      3   0%  0/48G",
-        "server3  0 100% 22/24G [9c][e8]  1  80% 21/24G [9c]",
-        "server7  0  97% 21/24G [b2]      1   0%  0/24G",
-        "         2   0%  0/24G           3  70% 18/24G [b2]",
-        "         4   0%  0/24G           5   0%  0/24G",
-        "         6  43% 15/24G [b2]      7   0%  0/24G",
+        "server6  0  75% 30/48G [5d]",
+        "         1   0%  0/48G",
+        "         2  12%  3/48G [5d]",
+        "         3   0%  0/48G",
+        "server3  0 100% 22/24G [9c]+1",
+        "         1  80% 21/24G [9c]",
+        "server7  0  97% 21/24G [b2]",
+        "         1   0%  0/24G",
+        "         2   0%  0/24G",
+        "         3  70% 18/24G [b2]",
+        "         4   0%  0/24G",
+        "         5   0%  0/24G",
+        "         6  43% 15/24G [b2]",
+        "         7   0%  0/24G",
+    ],
+    48: [
+        "server1  0 0% 0/48G  1 63% 9/48G [3b]",
+        "server8 GPU 0/0 CPU 11% MEM 26%",
+        "server6  0  75% 30/48G [5d]    1   0%  0/48G",
+        "         2  12%  3/48G [5d]    3   0%  0/48G",
+        "server3  0 100% 22/24G [9c]+1",
+        "         1  80% 21/24G [9c]",
+        "server7  0  97% 21/24G [b2]",
+        "         1   0%  0/24G",
+        "         2   0%  0/24G",
+        "         3  70% 18/24G [b2]",
+        "         4   0%  0/24G",
+        "         5   0%  0/24G",
+        "         6  43% 15/24G [b2]",
+        "         7   0%  0/24G",
+    ],
+    64: [
+        "server1  0   0%  0/48G         1  63%  9/48G [3b]",
+        "server8 GPU 0/0 CPU 11% MEM 26%",
+        "server6  0  75% 30/48G [5d]    1   0%  0/48G",
+        "         2  12%  3/48G [5d]    3   0%  0/48G",
+        "server3  0 100% 22/24G [9c]+1  1  80% 21/24G [9c]",
+        "server7  0  97% 21/24G [b2]    1   0%  0/24G",
+        "         2   0%  0/24G         3  70% 18/24G [b2]",
+        "         4   0%  0/24G         5   0%  0/24G",
+        "         6  43% 15/24G [b2]    7   0%  0/24G",
+    ],
+}
+# 12-09: a 52-cell panel (48 inside), five hosts of seven letters and two GPUs, one GPU at 100% held by two sessions: a row a host (some
+# in their own widths); at 40 the ones that fit in no way go onto further rows, as before.
+FIVE_ROWS = {
+    40: [
+        "server1  0   0%  0/48G",
+        "         1  63%  9/48G [3b]",
+        "server2  0  91% 20/24G [4f]",
+        "         1   0%  0/24G",
+        "server3  0 100% 22/24G [9c]+1",
+        "         1  80% 21/24G [9c]",
+        "server4  0 0% 0/48G  1 0% 0/48G",
+        "server5  0    ? 18/24G [a1]",
+        "         1  40%      ? [?]",
+    ],
+    52: [
+        "server1  0 0% 0/48G  1 63% 9/48G [3b]",
+        "server2  0  91% 20/24G [4f]    1   0%  0/24G",
+        "server3  0 100% 22/24G [9c]+1  1 80% 21/24G [9c]",
+        "server4  0   0%  0/48G         1   0%  0/48G",
+        "server5  0    ? 18/24G [a1]    1  40%      ? [?]",
     ],
 }
 
@@ -172,7 +208,7 @@ class ResourcesGpuRowTest(unittest.TestCase):
         self.assertEqual([g["num"] for g in gpus[:2]], [[("0", "dim")], [("1", "dim")]])
         self.assertNotIn("held", gpus[0])                                        # nothing runs on it: no holder
         self.assertEqual(gpus[1]["held"], [("[3b]", "loc_repo")])
-        self.assertEqual(gpus[4]["held"], [("[9c][e8]", "loc_repo")])           # each once, side by side
+        self.assertEqual(gpus[4]["held"], [("[9c]", "loc_repo"), ("[e8]", "loc_repo")])  # each once, one part each
         self.assertEqual(gpus[9]["held"], [("[?]", "dim")])                       # busy, its holder not known
         self.assertNotIn("pct", gpus[8])                                          # a use not observed is not made up here
         self.assertNotIn("mem", gpus[9])
@@ -191,6 +227,9 @@ class ResourcesGpuRowTest(unittest.TestCase):
         self.assertEqual(shown("server1"), [("0", True), ("0%", True), ("0/48G", True), ("1", True), ("63%", False), ("9/48G", True), ("[3b]", False)])
         # server5: a use and a memory not observed, and a holder not known: `?` and `[?]`, dim.
         self.assertEqual(shown("server5"), [("0", True), ("?", True), ("18/24G", True), ("[a1]", False), ("1", True), ("40%", False), ("?", True), ("[?]", True)])
+        # server3 (12-09): a GPU two sessions hold shows the first and how many more, dim.
+        self.assertEqual(shown("server3"), [("0", True), ("100%", False), ("22/24G", True), ("[9c]", False), ("+1", True),
+                                            ("1", True), ("80%", False), ("21/24G", True), ("[9c]", False)])
 
     def test_the_rows_keep_their_columns_at_40_48_and_64_with_four_eight_and_no_gpu_hosts(self):
         widths = (40, 48, 64)
@@ -201,11 +240,22 @@ class ResourcesGpuRowTest(unittest.TestCase):
             starts = {len(row) - len(row.lstrip()) for row in rows if row.startswith(" ")}
             self.assertEqual(starts, {9}, width)
 
+    def test_a_row_a_host_at_52_cells_with_two_sessions_and_100_percent_on_one_gpu(self):
+        """12-09 (the design's "GPU 2장 서버는 지금처럼 서버당 한 줄", before the columns): one long value of one host no longer makes every
+        host two rows. The sessions show the first and how many more; a host that still does not fit stands in its own widths; only where it
+        fits in no way does it go onto further rows. The open rows still show every session."""
+        drawn = paint([{"model": model(FIVE), "width": w, "height": 60} for w in (40, 52)] + [{"model": model(FIVE), "width": 52, "height": 60, "open": True}])
+        self.assertEqual(rows_of(drawn[0]), FIVE_ROWS[40])
+        self.assertEqual(rows_of(drawn[1]), FIVE_ROWS[52])
+        self.assertEqual([row.split()[0] for row in rows_of(drawn[1])], ["server%d" % n for n in range(1, 6)])
+        self.assertIn("[9c] [e8]", "\n".join(rows_of(drawn[2])))
+
     def test_short_of_rows_the_further_rows_go_first_then_the_host_rows(self):
         hosts = FIVE[:3] + [FOUR]
         heights = list(range(14, 61))
-        base = readme_bases()[48]
-        drawn = paint([{"model": {**base, "resources": resources(hosts)}, "width": 48, "height": h} for h in heights])
+        # (12-09: at 40 cells, where every host here goes onto further rows; at 48 two of them now stand on one row.)
+        base = readme_bases()[40]
+        drawn = paint([{"model": {**base, "resources": resources(hosts)}, "width": 40, "height": h} for h in heights])
         full = rows_of(drawn[-1])
         self.assertEqual(len(full), 10)
         firsts = [row for row in full if not row.startswith(" ")]

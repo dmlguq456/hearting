@@ -97,7 +97,9 @@ FOLDED = {
   ]
  }
 }
-# 12-08: the folded rows the panel draws (a host with GPUs, one group a GPU; ``cove`` has none and keeps its summary row).
+# 12-08: the folded rows the panel draws (a host with GPUs, one group a GPU; ``cove`` has none and keeps its summary row). 12-09: a GPU
+# several sessions hold shows the first and how many more (``[9c]+1``); a host the section's columns leave no room for on one row stands in
+# its own widths there (``dune``, ``birch`` beside ``ember``), and only a host that fits in no way goes onto further rows.
 FOLDED_ROWS = {
  36: {
   1: [
@@ -123,9 +125,8 @@ FOLDED_ROWS = {
    "birch  0   0% 21/24G [?]",
    "       1   0%  0/24G",
    "cove GPU 0/0 CPU 11% MEM 26%",
-   "dune   0   0%  0/24G",
-   "       1   0%  0/24G",
-   "ember  0 100% 21/24G [9c][e8]",
+   "dune   0 0% 0/24G  1 0% 0/24G",
+   "ember  0 100% 21/24G [9c]+1",
    "       1  80% 21/24G [9c]",
    "fjord  0    ? 21/24G [e8]"
   ]
@@ -150,12 +151,10 @@ FOLDED_ROWS = {
    "       1  40% 21/24G [b2]",
    "       2   0%  0/24G",
    "       3   0%  0/24G",
-   "birch  0   0% 21/24G [?]",
-   "       1   0%  0/24G",
+   "birch  0 0% 21/24G [?]  1 0% 0/24G",
    "cove GPU 0/0 CPU 11% MEM 26%",
-   "dune   0   0%  0/24G",
-   "       1   0%  0/24G",
-   "ember  0 100% 21/24G [9c][e8]",
+   "dune   0 0% 0/24G  1 0% 0/24G",
+   "ember  0 100% 21/24G [9c]+1",
    "       1  80% 21/24G [9c]",
    "fjord  0    ? 21/24G [e8]"
   ]
@@ -172,12 +171,12 @@ FOLDED_ROWS = {
    "cove GPU 0/0 CPU 11% MEM 26%"
   ],
   6: [
-   "atlas  0  92% 21/24G [4f]      1  40% 21/24G [b2]",
-   "       2   0%  0/24G           3   0%  0/24G",
-   "birch  0   0% 21/24G [?]       1   0%  0/24G",
+   "atlas  0  92% 21/24G [4f]    1  40% 21/24G [b2]",
+   "       2   0%  0/24G         3   0%  0/24G",
+   "birch  0   0% 21/24G [?]     1   0%  0/24G",
    "cove GPU 0/0 CPU 11% MEM 26%",
-   "dune   0   0%  0/24G           1   0%  0/24G",
-   "ember  0 100% 21/24G [9c][e8]  1  80% 21/24G [9c]",
+   "dune   0   0%  0/24G         1   0%  0/24G",
+   "ember  0 100% 21/24G [9c]+1  1  80% 21/24G [9c]",
    "fjord  0    ? 21/24G [e8]"
   ]
  }

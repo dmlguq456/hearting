@@ -1000,9 +1000,10 @@ def resource_brief(host, stats):
 def resource_gpu_brief(gpu):
     """12-08 (the person: "그 resources 부분에 GPU 사용량을 좀 더 상세히 표시하도록 다시 고쳐줘."; of the design's three, "접힌 줄을 GPU마다로"): the
     two fields the folded row's group of a GPU has besides the use and the memory the open rows already carry: ``num``, the GPU's number
-    (``dim``, as its open label), and on a busy GPU ``held``, the sessions that hold it, each once and side by side (``[4f][b2]``, as the
-    host's summary has them), or ``[?]`` ``dim`` where the sample does not know whose it is. A GPU nothing runs on holds nothing: no
-    ``held``. The panel lays the groups out and writes ``?`` where the use or the memory was not observed; no value is made up here."""
+    (``dim``, as its open label), and on a busy GPU ``held``, the sessions that hold it, each once, one part each (``[4f]``, ``[b2]``: the
+    panel shows the first and how many more), or ``[?]`` ``dim`` where the sample does not know whose it is. A GPU nothing runs on holds
+    nothing: no ``held``. The panel lays the groups out and writes ``?`` where the use or the memory was not observed; no value is made up
+    here."""
     out = {"num": [("%d" % gpu["i"], "dim")]}
     if gpu["busy"]:
         marks = []
@@ -1010,7 +1011,7 @@ def resource_gpu_brief(gpu):
             mark = "[" + str(tag).strip("[]") + "]"
             if mark not in marks:
                 marks.append(mark)
-        out["held"] = [("".join(marks), "loc_repo")] if marks else [("[?]", "dim")]
+        out["held"] = [(mark, "loc_repo") for mark in marks] or [("[?]", "dim")]
     return out
 
 
