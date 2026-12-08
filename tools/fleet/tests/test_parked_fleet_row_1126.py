@@ -508,6 +508,31 @@ class ParkedFleetRow(Split):
         titles.write(NEW, "the conversation, renamed", now=time.time() + 5)
         self.assertEqual([pass_keeping_the_title() for _ in range(2)], [1, 0])
 
+    def test_a_settled_held_header_is_not_computed_again(self):
+        # Review 12-09: every full collection looks at the linked window's pane now. While its
+        # number, sessions, title and answer wait stay the same, a pass runs no formatter and no
+        # steward judgment for it; a new title of the held session is computed and sent once.
+        sent = self.herdr_sends()
+        self.split(parked=False)
+        titles.write(NEW, "the conversation goes on", now=time.time())
+        session_tags.assign_observed("claude", OLD, pane_id=PANE, pid=self.children["viewer"].pid,
+                                     proc_start=sr._proc_start(self.children["viewer"].pid))
+        self.agents = [self.window_header()]
+        self.park()
+        self.assertEqual(self.send_pass(self.rows(), sent), 1)   # the held session's header
+        self.assertEqual(self.send_pass(self.rows(), sent), 0)   # settled; its inputs remembered
+        with mock.patch.object(herdr_projection, "_formatter_overrides",
+                               wraps=herdr_projection._formatter_overrides) as formatter, \
+                mock.patch.object(herdr_projection, "is_steward", wraps=herdr_projection.is_steward) as steward:
+            self.assertEqual([self.send_pass(self.rows(), sent) for _ in range(3)], [0, 0, 0])
+            self.assertEqual((formatter.call_count, steward.call_count), (0, 0))
+            titles.write(NEW, "the conversation, renamed", now=time.time() + 5)
+            self.assertEqual(self.send_pass(self.rows(), sent), 1)
+            self.assertIn("the conversation, renamed", self.agents[0]["title"])
+            computed = formatter.call_count
+            self.assertEqual([self.send_pass(self.rows(), sent) for _ in range(2)], [0, 0])
+            self.assertEqual(formatter.call_count, computed)
+
     # --- the pane proof reads the same module ----------------------------------------------
     def test_pane_proof_withdraws_on_one_fact(self):
         self.assertTrue(sr.holds_parked_job({"parkedJobId": JOB}))

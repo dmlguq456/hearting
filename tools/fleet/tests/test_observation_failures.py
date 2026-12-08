@@ -559,7 +559,7 @@ class PaneMetadata(unittest.TestCase):
                     return None, None
 
                 with self.subTest(harness=harness, change=change), \
-                     mock.patch.object(herdr, "list_agents", side_effect=lambda: current.copy()), \
+                     mock.patch.object(herdr, "list_agents", side_effect=lambda **k: current.copy()), \
                      mock.patch.object(herdr_projection, "resolve_tag", side_effect=lambda *a: tag[0]), \
                      mock.patch.object(herdr_projection, "_send_projection", autospec=True) as writer, \
                      mock.patch.object(herdr_projection, "session_title", return_value=""), \
@@ -569,13 +569,53 @@ class PaneMetadata(unittest.TestCase):
                     herdr_projection.refresh_observed_tag_metadata([observed])
                 writer.assert_not_called()
 
+    def test_the_check_right_before_a_send_reads_herdr_again(self):
+        # Review 12-09: inside a collection pass the census view is kept for the pass; the check
+        # before a send must not read that view again but Herdr as it is now.
+        for harness in herdr_projection.HARNESSES:
+            observed = {"agent": harness, "pane_id": "pane-a",
+                        "agent_session": {"kind": "id", "value": "observed-sid"}}
+            cleared = {**observed, "agent_session": {"kind": "id", "value": "after-clear-sid"}}
+            for now, count in (([observed], 1), ([cleared], 0)):
+                reads = []
+
+                def list_agents(*, fresh=False):
+                    reads.append(fresh)
+                    return now if fresh else [observed]   # Herdr now / the pass's census view
+
+                with self.subTest(harness=harness, now=now), \
+                     mock.patch.object(herdr, "list_agents", side_effect=list_agents), \
+                     mock.patch.object(herdr_projection, "resolve_tag", return_value="ab"), \
+                     mock.patch.object(herdr_projection, "_send_projection", autospec=True) as writer, \
+                     mock.patch.object(herdr_projection, "session_title", return_value=""), \
+                     mock.patch.object(herdr_projection, "_formatter_overrides", return_value=(None, None)), \
+                     mock.patch.object(herdr_projection, "compose", return_value=("[ab] " + harness, "")), \
+                     mock.patch.object(human_wait_state, "cached_view", return_value=None), \
+                     mock.patch.object(herdr_projection.shutil, "which", return_value="herdr"):
+                    herdr_projection.refresh_observed_tag_metadata([observed])
+                    self.assertEqual(writer.call_count, count)
+                    self.assertEqual(reads, [True])
+
+    def test_a_fresh_agent_list_reads_herdr_not_the_kept_view(self):
+        with tempfile.TemporaryDirectory() as root:
+            payload = json.dumps({"result": {"agents": [{"pane_id": "now"}]}})
+            (Path(root) / "herdr").write_text(
+                "#!/bin/sh\n[ \"$*\" = \"agent list\" ] || exit 2\nprintf '%%s' '%s'\n" % payload)
+            (Path(root) / "herdr").chmod(0o755)
+            kept = SimpleNamespace(agents=[{"pane_id": "kept"}])
+            with mock.patch.dict(os.environ, {"PATH": "%s:%s" % (root, os.environ.get("PATH", ""))}), \
+                    mock.patch.object(herdr, "observation_view", return_value=kept) as view:
+                self.assertEqual(herdr.list_agents(), [{"pane_id": "kept"}])
+                self.assertEqual(herdr.list_agents(fresh=True), [{"pane_id": "now"}])
+            self.assertEqual(view.call_count, 1)
+
     def test_identity_lookup_delay_cannot_write_a_reassigned_number(self):
         for harness in herdr_projection.HARNESSES:
             observed = {"agent": harness, "pane_id": "pane-a",
                         "agent_session": {"kind": "id", "value": "observed-sid"}}
             tag = ["ab"]
 
-            def current_agents():
+            def current_agents(**k):
                 tag[:] = ["cd"]
                 return [observed]
 

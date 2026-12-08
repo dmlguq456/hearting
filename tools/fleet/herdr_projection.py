@@ -318,9 +318,10 @@ _REDRAW_BUDGET_S = 0.5
 def refresh_observed_tag_metadata(agents) -> None:
     """Redraw the headers of ``agents`` (a full collection's panes) that show another number.
 
-    Each write updates only the same currently observed pane: target identity and number are
-    read again immediately before it is sent. It never changes session identity/lifecycle,
-    never prompts or wakes the pane's session, and sends nothing when every header is right.
+    Each write updates only the same currently observed pane: right before it is sent, Herdr is
+    read again (not this pass's census view) and the pane's identity and number are checked. It
+    never changes session identity/lifecycle, never prompts or wakes the pane's session, and
+    sends nothing when every header is right.
     """
     from fleet.collectors.herdr import list_agents
     herdr = shutil.which("herdr")
@@ -334,8 +335,8 @@ def refresh_observed_tag_metadata(agents) -> None:
         pane, harness, sid = observed
         metadata = _metadata_command(herdr, harness, sid, pane, held=held)
         # Titles and personal formatters may be slow. Confirm the target after
-        # all preparation, immediately before sending the metadata command.
-        current = list_agents()
+        # all preparation, immediately before sending, on a new Herdr read.
+        current = list_agents(fresh=True)
         peers = [row for row in current or [] if row.get("pane_id") == observed[0]]
         if len(peers) == 1 and _tag_metadata_identity(peers[0]) == observed:
             prepared = re.match(r"^\[([0-9a-f]{2})\]",
@@ -350,6 +351,12 @@ def refresh_observed_tag_metadata(agents) -> None:
 # narrowed on every pass to the panes that pass looks at, so it does not grow.
 _HEADERS = {}
 _HEADERS_LOCK = threading.Lock()
+# The header a pane showing a held session (or just leaving one) should have, with what it was
+# computed from: ``{(pane, harness, sid): (inputs, (held, display_agent, title))}``. The same
+# number, sessions, title and answer wait give the same header, so a pass where none of them
+# changed runs no formatter or steward judgment for the pane (a steward mark alone that changes
+# shows with the next change of these). Narrowed like ``_HEADERS``.
+_WANTED = {}
 
 
 def _header_of(held, command):
@@ -380,8 +387,8 @@ def _tag_metadata_targets(agents):
     another title (another source, a person's edit, a reshaped string)."""
     agents = list(agents or ())
     with _HEADERS_LOCK:
-        known = dict(_HEADERS)
-    found, present, settled = [], set(), {}
+        known, computed = dict(_HEADERS), dict(_WANTED)
+    found, present, settled, waits = [], set(), {}, []
     for agent in agents:
         identity = _tag_metadata_identity(agent)
         if identity is None:
@@ -397,7 +404,15 @@ def _tag_metadata_targets(agents):
         stale = not shown or shown.group(1) != tag
         last = known.get(identity)
         if not stale and (held or (last and last[0])) and isinstance(agent.get("title"), str):
-            wanted = _header_of(held, _metadata_command("herdr", harness, sid, pane, held=held))
+            if not waits:
+                waits.append(_wait_view())
+            inputs = (held, tag, session_title(harness, held or sid),
+                      _waiting(harness, sid, held, waits[0]))
+            if computed.get(identity, (None,))[0] == inputs:
+                wanted = computed[identity][1]
+            else:
+                wanted = _header_of(held, _metadata_command("herdr", harness, sid, pane, held=held))
+                computed[identity] = (inputs, wanted)
             if wanted[2] == agent["title"]:
                 settled[identity] = wanted
             else:
@@ -405,10 +420,12 @@ def _tag_metadata_targets(agents):
         if stale:
             found.append((identity, held))
     with _HEADERS_LOCK:
-        for identity in list(_HEADERS):
-            if identity not in present:
-                del _HEADERS[identity]
+        for memory in (_HEADERS, _WANTED):
+            for identity in list(memory):
+                if identity not in present:
+                    del memory[identity]
         _HEADERS.update(settled)
+        _WANTED.update((identity, value) for identity, value in computed.items() if identity in present)
     return found
 
 
@@ -925,6 +942,33 @@ def _send_projection(command, observation):
             observation[field] = "spawn-error"
 
 
+def _human_waits():
+    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+    import human_wait_state
+    return human_wait_state
+
+
+def _wait_view():
+    """The answer-wait view a header's wait mark reads (empty when it cannot be read)."""
+    try:
+        return _human_waits().cached_view() or {"items": [], "by_session": {}}
+    except Exception:
+        return {"items": [], "by_session": {}}
+
+
+def _waiting(harness, session_id, held, waits):
+    """True when a current answer waits on this session, or on the held session its pane shows."""
+    try:
+        ids = set(waits.get("by_session", {}).get((harness, session_id), ()))
+        if held and held != session_id:
+            ids |= set(waits.get("by_session", {}).get((harness, held), ()))
+        return any(item.get("id") in ids and not item.get("stale") for item in waits.get("items", ()))
+    except (AttributeError, TypeError):
+        return False
+
+
 def _metadata_command(herdr, harness, session_id, pane, *, display_relations=False, held=None):
     """``held``: the session a viewer pane shows (its conversation sent to the background); the
     header then names that session — its number and title — and keeps the window's steward mark."""
@@ -938,19 +982,8 @@ def _metadata_command(herdr, harness, session_id, pane, *, display_relations=Fal
     agent, shown_title = compose(harness, shown_id, title=custom_title or title, steward=steward,
                                  label=label, display_relations=display_relations)
     try:
-        utilities = str(Path(__file__).resolve().parents[2] / "utilities")
-        if utilities not in sys.path:
-            sys.path.insert(0, utilities)
-        import human_wait_state
-        waits = human_wait_state.cached_view()
-        if waits is None:
-            waits = {"items": [], "by_session": {}}
-        waiting_ids = set(waits.get("by_session", {}).get((harness, session_id), ()))
-        if held and held != session_id:
-            waiting_ids |= set(waits.get("by_session", {}).get((harness, held), ()))
-        if any(item.get("id") in waiting_ids and not item.get("stale")
-               for item in waits.get("items", ())):
-            shown_title = human_wait_state.ui_translator()("wait.title") + " " + shown_title
+        if _waiting(harness, session_id, held, _wait_view()):
+            shown_title = _human_waits().ui_translator()("wait.title") + " " + shown_title
     except Exception:
         pass
     # Herdr replaces the whole metadata record, so send both fields together.

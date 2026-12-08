@@ -370,9 +370,10 @@ route evidence and its projection in the same snapshot; rendering consumes
 that snapshot without rereading collector globals or redoing the judgment.
 A full collection that publishes live session numbers then redraws only the
 pane headers that show another number, after releasing the assignment lock and
-within a bounded time; a header left over waits for the next collection. Each
-write checks the pane's current exact session identity and assigned number
-right before it is sent; a changed or unconfirmed target receives no old metadata.
+within a bounded time; a header left over waits for the next collection. Right
+before each write, Herdr is read again and the pane's current exact session
+identity and assigned number are checked; a changed or unconfirmed target
+receives no old metadata.
 
 Answer waits are one read-only projection of existing sources: exact native
 interaction sidecars (S1), raised human gates (S2), ended owners whose result

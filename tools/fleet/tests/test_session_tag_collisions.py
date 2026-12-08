@@ -48,7 +48,11 @@ class SessionTagCollisionTest(unittest.TestCase):
         patch = mock.patch("fleet.collectors.herdr.list_agents", return_value=[])
         self.agents = patch.start()
         self.addCleanup(patch.stop)
-        patch = mock.patch("fleet.herdr_projection.refresh_observed_tag_metadata")  # numbers only
+        # Numbers only: no pane write reaches a herdr from a native report or a number pass.
+        patch = mock.patch("fleet.herdr_projection._report")
+        patch.start()
+        self.addCleanup(patch.stop)
+        patch = mock.patch("fleet.herdr_projection.refresh_observed_tag_metadata")
         self.redraw = patch.start()
         self.addCleanup(patch.stop)
         self.a, self.b = collision()
