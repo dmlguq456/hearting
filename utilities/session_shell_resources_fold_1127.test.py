@@ -6,6 +6,10 @@ RESOURCES stands folded: one row a host, its name then, as many as fit from the 
 as they stood (the same cells as before) and folds them again; the window keeps which while it is up (no setting, no file), a new panel stands
 folded. The heights count the folded rows; the other sections lose no row for it. The expected rows are the design's ``res/A`` and
 ``expanded/A`` renders (PANEL-MEM-RESOURCES-USAGE-RENDERS-1127).
+
+12-08 (the person, "접힌 줄을 GPU마다로"; ``session_shell_resources_gpu_row_1208.test.py``): folded, a host with GPUs is now its name and one group
+a GPU (``FOLDED_ROWS``); the summary row above (``FOLDED``, the backend's ``brief``) stands for a host with no GPU and for a backend that sends
+no GPU number.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -90,6 +94,91 @@ FOLDED = {
    "dune GPU 0/2 max 0% CPU 56% MEM 41%",
    "ember GPU 2/2 [9c][e8] max 100% CPU 100% MEM 77%",
    "fjord GPU 1/1 [e8] max ? CPU 19%"
+  ]
+ }
+}
+# 12-08: the folded rows the panel draws (a host with GPUs, one group a GPU; ``cove`` has none and keeps its summary row).
+FOLDED_ROWS = {
+ 36: {
+  1: [
+   "atlas  0 92% 21/24G [4f]",
+   "       1 40% 21/24G [b2]",
+   "       2  0%  0/24G",
+   "       3  0%  0/24G"
+  ],
+  3: [
+   "atlas  0 92% 21/24G [4f]",
+   "       1 40% 21/24G [b2]",
+   "       2  0%  0/24G",
+   "       3  0%  0/24G",
+   "birch  0  0% 21/24G [?]",
+   "       1  0%  0/24G",
+   "cove GPU 0/0 CPU 11% MEM 26%"
+  ],
+  6: [
+   "atlas  0  92% 21/24G [4f]",
+   "       1  40% 21/24G [b2]",
+   "       2   0%  0/24G",
+   "       3   0%  0/24G",
+   "birch  0   0% 21/24G [?]",
+   "       1   0%  0/24G",
+   "cove GPU 0/0 CPU 11% MEM 26%",
+   "dune   0   0%  0/24G",
+   "       1   0%  0/24G",
+   "ember  0 100% 21/24G [9c][e8]",
+   "       1  80% 21/24G [9c]",
+   "fjord  0    ? 21/24G [e8]"
+  ]
+ },
+ 44: {
+  1: [
+   "atlas  0 92% 21/24G [4f]",
+   "       1 40% 21/24G [b2]",
+   "       2  0%  0/24G",
+   "       3  0%  0/24G"
+  ],
+  3: [
+   "atlas  0 92% 21/24G [4f]",
+   "       1 40% 21/24G [b2]",
+   "       2  0%  0/24G",
+   "       3  0%  0/24G",
+   "birch  0  0% 21/24G [?]   1  0%  0/24G",
+   "cove GPU 0/0 CPU 11% MEM 26%"
+  ],
+  6: [
+   "atlas  0  92% 21/24G [4f]",
+   "       1  40% 21/24G [b2]",
+   "       2   0%  0/24G",
+   "       3   0%  0/24G",
+   "birch  0   0% 21/24G [?]",
+   "       1   0%  0/24G",
+   "cove GPU 0/0 CPU 11% MEM 26%",
+   "dune   0   0%  0/24G",
+   "       1   0%  0/24G",
+   "ember  0 100% 21/24G [9c][e8]",
+   "       1  80% 21/24G [9c]",
+   "fjord  0    ? 21/24G [e8]"
+  ]
+ },
+ 60: {
+  1: [
+   "atlas  0 92% 21/24G [4f]  1 40% 21/24G [b2]",
+   "       2  0%  0/24G       3  0%  0/24G"
+  ],
+  3: [
+   "atlas  0 92% 21/24G [4f]  1 40% 21/24G [b2]",
+   "       2  0%  0/24G       3  0%  0/24G",
+   "birch  0  0% 21/24G [?]   1  0%  0/24G",
+   "cove GPU 0/0 CPU 11% MEM 26%"
+  ],
+  6: [
+   "atlas  0  92% 21/24G [4f]      1  40% 21/24G [b2]",
+   "       2   0%  0/24G           3   0%  0/24G",
+   "birch  0   0% 21/24G [?]       1   0%  0/24G",
+   "cove GPU 0/0 CPU 11% MEM 26%",
+   "dune   0   0%  0/24G           1   0%  0/24G",
+   "ember  0 100% 21/24G [9c][e8]  1  80% 21/24G [9c]",
+   "fjord  0    ? 21/24G [e8]"
   ]
  }
 }
@@ -221,11 +310,12 @@ def styled(parts):
     return [{"text": text, **palette.style_components(key)} for text, key in parts]
 
 
-def model(hosts, *, brief=True):
+def model(hosts, *, brief=True, numbers=True):
     from fleet import palette, session_panel
     rows = session_panel.resource_rows({"observed_at": 1000.0, "hosts": hosts}, 1000.0)
+    # (``numbers=False``: a backend that sends no GPU number (12-08), whose hosts keep the summary row.)
     resources = [{"host": styled(r["host"]), "stats": [styled(item) for item in r["stats"]],
-                  "gpus": [{name: styled(parts) for name, parts in g.items()} for g in r["gpus"]],
+                  "gpus": [{name: styled(parts) for name, parts in g.items() if numbers or name not in ("num", "held")} for g in r["gpus"]],
                   **({"brief": [styled(item) for item in r["brief"]]} if brief else {})} for r in rows]
     usage = [{"harness": "claude", "parts": styled([("5h ", "dim"), ("9%", "lvl_g"), (" │ ", "dim"), ("7d ", "dim"), ("72%", "lvl_y")])},
              {"harness": "codex", "parts": styled([("5h ", "dim"), ("24%", "lvl_g")])}]
@@ -269,7 +359,7 @@ class ResourcesFoldTest(unittest.TestCase):
         # The rows the open section draws are unchanged.
         self.assertEqual(set(rows[0]), {"host", "gpus", "stats", "brief"})
 
-    def test_the_folded_section_is_one_row_a_host_at_36_44_and_60(self):
+    def test_the_folded_section_at_36_44_and_60(self):
         jobs, keys = [], []
         for width in (36, 44, 60):
             for count in (1, 3, 6):
@@ -277,15 +367,16 @@ class ResourcesFoldTest(unittest.TestCase):
                 keys.append((width, count))
         for (width, count), drawn in zip(keys, paint(jobs)):
             at, rows = block(drawn["lines"])
-            self.assertEqual([row[1:] for row in rows], FOLDED[width][count], (width, count))
+            self.assertEqual([row[1:] for row in rows], FOLDED_ROWS[width][count], (width, count))
             # The head reads as before: its name alone, no mark added.
             self.assertEqual(drawn["lines"][at][1:-1].strip(), "RESOURCES")
 
     def test_the_fields_go_in_from_the_first_and_none_stands_after_one_that_did_not_fit(self):
         # Sessions first: where the sessions do not fit, neither `max` nor CPU stands after them (they would fit alone).
+        # (12-08: the summary row, as a backend that sends no GPU number has it.)
         crowded = {"name": "atlas-long", "self": True, "cpu": 3, "mem": 5,
                    "gpus": [gpu(i, True, 50, 21, [tag]) for i, tag in enumerate(("4f", "b2", "9c", "e8"))]}
-        drawn = paint([{"model": model([crowded]), "width": w, "height": 60} for w in (36, 44, 60)])
+        drawn = paint([{"model": model([crowded], numbers=False), "width": w, "height": 60} for w in (36, 44, 60)])
         self.assertEqual([[row[1:] for row in block(d["lines"])[1]] for d in drawn],
                          [["atlas-long GPU 4/4"], ["atlas-long GPU 4/4 [4f][b2][9c][e8]"],
                           ["atlas-long GPU 4/4 [4f][b2][9c][e8] max 50% CPU 3%"]])
@@ -341,7 +432,10 @@ process.stdout.write(JSON.stringify({states,shown:c.shown,opened:c.opened}));
         seed = host[host.index("function seedValue(") if "function seedValue(" in host else 0:]
         self.assertNotIn("resourcesOpen:", seed.split("\n\n")[0])
         drawn, = paint([{"model": model(HOSTS[:3]), "width": 40, "height": 60}])
-        self.assertEqual(len(block(drawn["lines"])[1]), 3)
+        # (12-08: folded, a host's groups may go onto further rows; the hosts are the three, and no open row stands.)
+        rows = block(drawn["lines"])[1]
+        self.assertEqual([row[1:].split()[0] for row in rows if not row[1:].startswith(" ")], ["atlas", "birch", "cove"])
+        self.assertNotIn("GPU0", "\n".join(rows))
 
     def test_the_other_sections_keep_their_rows_at_every_height(self):
         from unittest import mock
