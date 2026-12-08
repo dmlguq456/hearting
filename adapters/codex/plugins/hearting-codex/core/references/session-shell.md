@@ -538,13 +538,16 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   two rows each (12-02: five of each; short of rows MEM's second rows go, oldest first, then both lists to three, then as before). The head under
   REPO lists neither part: they live here. 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): **BOARD**, the project's memo board
   (`<artifact root>/board.md`, free notes the person and the agents keep together; suggested parts done / doing / next / waiting), stands right
-  after STATUS as STATUS does: its head alone, ` BOARD 4 ›` (the board's bullet items; the word dim while there is no board), giving way just
-  before STATUS. Its popup is the STATUS popup's frame: the summary lines drawn from the records that stand where STATUS has Fleet's lines (each
-  session of the project's TITLE · NOW, the session cards' next step, questions and open requests with `q` to the questions board, the routes
-  and PRs that ended today; never written to the file), then the board. The backend's `board` operation opens the board for the person's edit
-  (made from its template the first time) and saves it only over the board it read: a board changed meanwhile is not overwritten (`changed`).
-  A save that changed lines tells each steward (flag) session of the project once, the changed lines alone, through the steward popup's notice
-  path (`stewards: 0` when there is none to tell). An agent edits the board as any file: the status read watches it, so the panel shows the
+  after STATUS as STATUS does: its head alone, ` BOARD 4 ›` (the board's bullet items; the word dim while there is no board). The tab is laid
+  out as it is without BOARD and BOARD stands only on a row left over, so no part and no frame row gives way for it. Its popup is the STATUS
+  popup's frame: the summary lines where STATUS has Fleet's lines, then the board. Every summary line is this repository's by one rule, the
+  sessions whose folder is in it (a linked worktree too), never Fleet's project name: their TITLE · NOW, the session cards' next step, the
+  questions they wait on (or whose route is this root's) and the open requests to them with `q` to the questions board, the routes recorded
+  under this root that ended today and the PRs merged today; never written to the file. The backend's `board` operation opens the board for the
+  person's edit (made from its template the first time) with a copy of it in `.runtime/board-copies/`, and saves the copy only over the board
+  it read, checked again right before it replaces it: a board changed meanwhile is not overwritten (`changed`) and the copy stays (the popup
+  names copies not saved). A save tells each steward (flag) session of the project once, the changed lines alone (a line that reads `---` or
+  `++ …` is one; blank lines are none), through the steward popup's notice path; every save answers how many stewards there are. An agent edits the board as any file: the status read watches it, so the panel shows the
   edit at once and no one is told. A session card's injection names the board's path when it stands; nothing makes keeping it a duty.
   In the popup `e` opens the board in the person's own editor (`$VISUAL`, else `$EDITOR`, else `vi`) on a private copy, over the whole window
   as Fleet's explorer opens (every key the editor's, `Ctrl+]` too): an editor the person knows, none written into the panel. When it ends, a
