@@ -44,6 +44,7 @@ if FIXTURE is None:
     _FIXTURE_SPEC.loader.exec_module(FIXTURE)
 _WatchMixin, peer_steward, _HERE = FIXTURE._WatchMixin, FIXTURE.peer_steward, FIXTURE._HERE
 sys.modules.setdefault(peer_steward.__name__, peer_steward)
+import claude_process_identity  # noqa: E402
 import pane_ownership  # noqa: E402
 import session_shell  # noqa: E402
 
@@ -450,6 +451,62 @@ class PanelWakeTest(_Panel, unittest.TestCase):
                 self._env("held")
         # Each follow read Fleet's screen once (`herdr agent list`; this Herdr does not answer): counted, then cleared.
         self.assertEqual(self.calllog.read_text().splitlines(), ["agent list"] * 3)
+        self.calllog.unlink()
+
+    def test_12_a_persons_clear_with_no_booking_goes_on_with_the_new_session(self):
+        """(12-08, design C) A person types /clear: no booking, so no succession edge. The same process names a new
+        session, and its hook writes that session's start row in the window's ledger beside the old one's (Fleet's
+        window join). The runner pass ends the watch `session-replaced` naming it; the observer follows it; the
+        steward's marker, the screen (Fleet's rows, the registry's while Herdr does not answer) and the steward
+        check all name the new session alone, live."""
+        import dispatch_seat_handover as handover
+        import session_tidy
+        import steward_check
+        from fleet import session_registry
+        from fleet.collectors import steward as fleet
+        repository = self.tmp_root / "repo"
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        window, self.seat.cwd = session_tidy._pane_seat_of(self.seat.pane, endpoint=""), str(repository)
+        for n, harness in enumerate(HARNESSES):
+            with self.subTest(harness):
+                old, new = self.seat.sid, f"sid-new{n}"
+                session_tidy.record_event(window, "claude", old, "start", source="startup", cwd=str(repository),
+                                          now=time.time() - 5)
+                out, watch_id = self.watch(harness, ("claude", old))
+                self.assertEqual(self.arm(watch_id)["agent"]["pane"], self.seat.pane)
+                before = {path.stem for path in self._arm_records()}
+                self.seat.rebind(new)
+                self.seat.set("working")
+                session_tidy.record_event(window, "claude", new, "start", source="clear", cwd=str(repository),
+                                          now=time.time())
+                peer_steward._publish_watch_readiness(
+                    peer_steward.peer_obligations.ObligationStore(), {"watch_root": self.watch_root,
+                                                                      "watches": [(watch_id, self.arm(watch_id))]},
+                    read_context=None, incarnation="plain-clear-" + old)
+                self.assertEqual(self._wait_for_receipt(watch_id)["successor_session_id"], new)
+                self._wait_for_watcher_exit(watch_id)
+                (follow,) = {path.stem for path in self._arm_records()} - before
+                marker = json.loads(peer_steward.peer_message.steward_marker_path(harness, STEWARD[harness]).read_text())
+                # The steward's own registry row (its start hook writes one): the screen and the check pair a steward
+                # with its targets in one repository. Only for the reading, so no steward here counts toward the cap.
+                row = Path(session_registry.registry_path(harness, 4_100_000_000 + n))  # no live process has this pid
+                row.parent.mkdir(parents=True, exist_ok=True)
+                row.write_text(json.dumps({"sessionId": STEWARD[harness], "cwd": str(repository)}))
+                self.addCleanup(row.unlink, True)
+                won = fleet._role_winners(peer_steward.peer_message.read_steward_markers(), fleet._registry_sessions(),
+                                          peer_steward.peer_message.steward_evidence_targets,
+                                          handover.resolved_steward_relations(include_released=True))
+                # The shared fixture's Claude census (never the host's) names the session the target's process holds.
+                with mock.patch.object(claude_process_identity, "claude_session_census",
+                                       return_value=(False, {new}, {"fixture-census-incomplete"})):
+                    seen = steward_check._observe_role(harness, STEWARD[harness])["targets"]
+                got = ((self.arm(follow)["target"], self.arm(follow)["followed_from"]), set(marker["targets"]),
+                       {child[1] for child in won}, [(t["name"], t["session_id"], t["liveness"]) for t in seen])
+                row.unlink()
+                self.assertEqual(self.finish(follow)["state"], "idle")
+                self.assertEqual(got, ((f"claude:{new}", watch_id), {new}, {new}, [(new, new, "live")]))
+                self._env("held")
+        self.assertEqual(self.calllog.read_text().splitlines(), ["agent list"] * 3)  # each follow's one screen read
         self.calllog.unlink()
 
 

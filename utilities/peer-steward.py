@@ -3532,7 +3532,8 @@ def _follow_successor(watch_id, arm, receipt, again=None, told=None):
     holder = (_confirmed_watch_successor(watch_id, arm, include_acked=True) or {}).get("holder") or {
         "harness": steward.get("harness"), "sid": steward.get("session_id")}
     ids, rows = {agent.get("session_id"), named, successor} - {None}, functools.cache(lambda: _live_keys(harness))
-    lineage = functools.cache(lambda sid: handover.chain_end(harness, sid)[0])
+    lineage = functools.cache(lambda sid: named if (end := handover.chain_end(harness, sid)[0]) == sid == agent.get(
+        "session_id") and named in rows().get(sid, ((),))[0] else end)  # a successor seen in place, on its window's row
 
     def holds():  # the holder's marker keys naming the target, else whether a role it holds names it
         mine = lambda e: e.get("harness") == harness and e.get("session_id") in ids and (  # noqa: E731
@@ -6777,21 +6778,67 @@ def _steward_session_gone(watch_id, arm):
     return True
 
 
-def _session_changed_in_place(harness, sid, expected):
-    """The armed process (same pid and birth) is still alive and now runs a different session."""
+def _steward_marker_names():
+    """{steward (harness, sid): the (harness, sid) its evidence names} over every marker root; None if one is unreadable."""
+    names, pm = {}, peer_message
+    for harness, path, data in (row for root in pm.steward_marker_roots()[0] for row in pm._iter_marker_files(root)):
+        if data is None:  # no marker: skipped, as the screen and the check skip it, unless it cannot be read at all
+            try:
+                path.read_bytes()
+            except OSError as error:  # unreadable, unless it went meanwhile
+                if not isinstance(error, FileNotFoundError):
+                    return None
+        elif pm.is_steward_marker(data):
+            names.setdefault((harness, str(data.get("session_id"))), set()).update(
+                (entry.get("harness"), entry.get("session_id")) for entry in pm.steward_evidence_targets(data))
+    return names
+
+
+def _session_changed_in_place(harness, sid, expected, pane=None, *, census=None, steward=None, markers=None):
+    """The armed process (same pid and birth) still alive runs another session: ``(its ID, None)`` when the screen joins
+    ``sid`` to it (a person's /clear, a `/resume`, an OpenCode switch): its window value is ``pane``, its window's ledger
+    joins them (Fleet's `_join_pane_aliases`), no OpenCode child, no other process proves it, it ends its lineage and is in
+    no steward's lineage nor a target's (``steward``'s, every marker's); else ``(None, why)``; ``(None, None)``: no change."""
     try:
+        import dispatch_seat_handover as handover
         import peer_address
+        import session_tidy as tidy
+        from peer_steward_native import _own_window_value
         pid = expected.get("pid")
         if type(pid) is not int or pid <= 1:
-            return False
-        for row in peer_address.native_sessions():
-            if (row.get("pid") == pid and row.get("harness") == harness
-                    and row.get("sid") and row["sid"] != sid):
-                return native_lifetime(harness, sid, pid=pid, pid_start=expected.get("pid_start"),
-                                       pid_namespace=expected.get("pid_namespace")) != "ended"
+            return None, None
+        for row in (rows := (census or peer_address.native_sessions)()):
+            new = row.get("sid")
+            if row.get("pid") != pid or row.get("harness") != harness or not new or new == sid:
+                continue
+            if native_lifetime(harness, sid, pid=pid, pid_start=expected.get("pid_start"),
+                               pid_namespace=expected.get("pid_namespace")) == "ended":
+                return None, None
+            if not pane or _own_window_value(peer_address, row, pid) != pane:
+                return None, "window"
+            if any((other.get("harness"), other.get("sid")) == (harness, new) and other.get("pid") != pid for other in rows):
+                return None, "shared"
+            window = tidy._pane_seat_of(pane, endpoint=tidy._env_endpoint_scope(row.get("env") or {}))
+            cwd = tidy.session_summary(window).get((harness, new), {}).get("cwd")
+            if not cwd or sid not in tidy.pane_session_aliases(harness, new, pane, cwd, endpoint=window.endpoint):
+                return None, "unjoined"
+            if harness == "opencode":  # a child session the TUI shows is the same work, not a successor
+                import opencode_runtime
+                seen = opencode_runtime.read_session_observation(new, shell_after_seq=None)
+                if seen.get("state") != "observed" or (seen.get("session") or {}).get("parent_id"):
+                    return None, "child"
+            if (names := (markers or _steward_marker_names)()) is None:
+                return None, "marker-unreadable"
+            graph = handover.lineage_graph()  # an old ID's follow would go to its end: the window does not run that
+            if (how := handover._chain_end(graph, harness, new)[1]) != "self":
+                return None, "old-id" if how == "successor" else "lineage-unreadable"
+            held = {((steward or {}).get("harness"), (steward or {}).get("session_id")), *names, *set().union(*names.values())}
+            if (harness, new) in held | {(h, handover._chain_end(graph, h, s)[0]) for h, s in held}:
+                return None, "supervised"
+            return new, None
     except Exception:  # noqa: BLE001 - an unreadable census says nothing
-        return False
-    return False
+        return None, None
+    return None, None
 
 
 def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
@@ -6824,11 +6871,12 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
             jobs_path, registry_view, selected=True)
     except (OSError, ValueError, RuntimeError, AttributeError):
         registry_generation = None
-    changed = False
-    readiness_cache = {}
+    import peer_address
+    changed, readiness_cache = False, {}
+    census, markers = functools.cache(peer_address.native_sessions), functools.cache(_steward_marker_names)  # once a pass
     for (server, harness, sid, pane), watches in groups.items():
         try:
-            payload = native_agent(harness, sid, pane=pane, server=server)
+            payload = native_agent(harness, sid, pane=pane, server=server, census=census)
             observed = (payload or {}).get("result", {}).get("agent") if isinstance(payload, dict) else None
         except Exception:
             observed = None
@@ -6843,6 +6891,7 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
                     harness, sid, pid=expected.get("pid"),
                     pid_start=expected.get("pid_start"),
                     pid_namespace=expected.get("pid_namespace"))
+                moved = why = None
                 if lifetime == "ended":
                     terminal_reason = "session-ended"
                 else:
@@ -6855,6 +6904,12 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
                             successor_sid = successor
                     except Exception:
                         pass
+                    # Read every pass until settled: the window's ledger may name the new session a pass late.
+                    if not terminal_reason and previous.get("state") != "terminal_pending":
+                        moved, why = _session_changed_in_place(harness, sid, expected, pane, census=census,
+                                                               steward=arm.get("steward"), markers=markers)
+                        if moved:
+                            terminal_reason, successor_sid = "session-replaced", moved
                 if terminal_reason:
                     current = {**previous, "schema_version": _WATCH_SCHEMA,
                                "watch_id": watch_id, "state": "terminal_pending",
@@ -6866,15 +6921,12 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
                     _publish_observation(paths, current)
                     _wake_watch_observer(_read_json(paths.arm) or arm)
                     changed = True
-                elif (previous.get("state") != "terminal_pending"
-                        and previous.get("reason") != "target-session-changed-unconfirmed"
-                        and _session_changed_in_place(harness, sid, expected)):
-                    # The armed process now runs another session and no lineage confirms
-                    # it is this one's successor: say so in the observation (no receipt,
-                    # no wake, no new deadline); `status` shows the reason.
+                elif why and (previous.get("reason"), previous.get("unconfirmed")) != ("target-session-changed-unconfirmed", why):
+                    # The armed process now runs another session no lineage nor window joins to this one: say so,
+                    # why in one word (no receipt, no wake, no new deadline); `status` shows the reason.
                     _publish_observation(paths, {
                         **previous, "schema_version": _WATCH_SCHEMA, "watch_id": watch_id,
-                        "reason": "target-session-changed-unconfirmed", "server": server,
+                        "reason": "target-session-changed-unconfirmed", "unconfirmed": why, "server": server,
                         "observed_ts": _utc_now()})
                     changed = True
                 continue
