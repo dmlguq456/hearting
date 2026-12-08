@@ -546,6 +546,10 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   A save that changed lines tells each steward (flag) session of the project once, the changed lines alone, through the steward popup's notice
   path (`stewards: 0` when there is none to tell). An agent edits the board as any file: the status read watches it, so the panel shows the
   edit at once and no one is told. A session card's injection names the board's path when it stands; nothing makes keeping it a duty.
+  In the popup `e` opens the board in the person's own editor (`$VISUAL`, else `$EDITOR`, else `vi`) on a private copy, over the whole window
+  as Fleet's explorer opens (every key the editor's, `Ctrl+]` too): an editor the person knows, none written into the panel. When it ends, a
+  changed copy is saved through that operation and the popup opens again saying what came of it (stewards told, none to tell, nothing changed,
+  or not saved because the board changed meanwhile, the person's text kept in the copy whose path it names); `q` opens the questions board.
 
 The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
 gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the tab row's rule under it, the
