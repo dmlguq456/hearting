@@ -179,6 +179,15 @@ class PublishOnRegisterTest(Base):
                 self.assertTrue(state.publish_cache(early))
                 self.assertShown(item_id, harness)
 
+    def test_a_damaged_board_never_stops_the_registration(self):
+        # 12-08 (review A of #2216): publishing at once is best effort. A board it cannot use (here its
+        # `selected_responses` not a map) leaves the question registered and `ask` answering as before.
+        value = state._read_cache_file()
+        value["selected_responses"] = ["not-a-map"]
+        state._write_cache_value(value)
+        item_id = self.ask("claude", "asked over a damaged board")
+        self.assertIn(item_id, state.message_questions("claude", SID)[0])
+
     def test_a_question_closed_before_its_publication_is_never_shown(self):
         real = state._publish_registered
 

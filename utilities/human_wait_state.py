@@ -1181,7 +1181,7 @@ def _publish_registered(signals):
                     fleet["items"] += [_fleet_row(row) for row in rows]
                     _mark_answers(fleet, sent, private=False)
                     _write(_fleet_cache_path(), fleet)
-    except (OSError, ValueError, TypeError):
+    except Exception:  # noqa: BLE001 - best effort (a damaged board too): the next collection publishes the same rows
         pass
 
 
