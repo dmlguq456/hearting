@@ -140,6 +140,15 @@ class Summary(Folder):
                                 "기다리는 것 질문 2 · 요청 2 · q 질문판",
                                 "오늘 끝남   route 1 · PR #2192 #2190",
                                 "── board.md " + "─" * 28])
+        # A record that cannot be read leaves its line empty and the others standing.
+        with mock.patch.object(steward_collector, "_repository_key", repository), \
+                mock.patch.object(steward_collector, "_projection_sessions", lambda: []), \
+                mock.patch.object(peer_request, "_index", side_effect=OSError("unreadable")), \
+                mock.patch.object(session_board, "card_steps", side_effect=ValueError("broken card")), \
+                mock.patch.object(session_board, "merged_today", side_effect=OSError("no git")):
+            partial = session_board.gather(vm, "74", str(self.cwd), now)
+        self.assertEqual({k: partial[k] for k in ("steps", "requests", "prs", "questions", "routes")},
+                         {"steps": [], "requests": 0, "prs": [], "questions": 2, "routes": 1})
         # Nothing at all: each line says so; and nothing of it is written to the board.
         with language("en"):
             rows = [text(row) for row in session_board.summary_rows({}, 60)]

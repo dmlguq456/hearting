@@ -104,12 +104,20 @@ def gather(vm, tag, cwd, now):
     keys = {"%s:%s" % (row.harness, row.session_id) for row in steward._projection_sessions()
             if repository and row.session_id and steward._repository_key(row.cwd) == repository}
     return {"sessions": [(row.get("tag"), row.get("title"), row.get("now")) for row in sessions if repo_id is not None and row.get("repo_id") == repo_id],
-            "steps": card_steps(repository, now, assigned_tag) if repository else [],
+            "steps": _or([], lambda: card_steps(repository, now, assigned_tag) if repository else []),
             "questions": int(((repo or {}).get("status") or {}).get("questions") or 0),
-            "requests": open_requests(keys),
+            "requests": _or(0, lambda: open_requests(keys)),
             "routes": sum(1 for route in getattr(vm, "routes", ()) or () if repo_id is not None and route.get("repo") == repo_id
                           and route.get("state") == "done" and (route.get("result_at") or 0) >= midnight),
-            "prs": merged_today(cwd, now)}
+            "prs": _or([], lambda: merged_today(cwd, now))}
+
+
+def _or(default, read):
+    """One record the summary reads, or ``default`` where it cannot be read: the other lines still stand."""
+    try:
+        return read()
+    except Exception:  # noqa: BLE001 -- an unreadable record is a line with nothing in it
+        return default
 
 
 def _midnight(now):
