@@ -2933,8 +2933,8 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
     from dispatch_allocation import allocation_for_profile, attempt_counts, effective_harness_weights
     from dispatch_capacity_evidence import harness_hold, usage_states
     _, route = _route(jobs, source.get('attempt_id'), source)
-    from model_profile import sealed_pin_harness
-    pin = sealed_pin_harness(route_authority.route_in_force(route), worker_type=source.get('worker_type'))
+    pinned = route_authority.selection_pin_rows(route).get(route_authority.pin_target(source.get('worker_type'))) or {}
+    pin = pinned.get('harness') or None
     harness = source.get('harness') or source.get('owner_harness')
     profile = source.get('model_profile')
     allocation = allocation_for_profile(route.get('dispatch_allocation') or {}, profile)
@@ -2947,9 +2947,10 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
         raise DC.DispatchContractError('explicit-adapter-disabled-by-user-policy', pin)
     if source.get('worker_type') == 'owner' or source.get('capability') == 'unit':
         # The ordinary selector judges the movable candidates. A pinned unit or owner
-        # waits at a real limit. Include the unit's model so model-scoped holds are visible.
+        # waits at a real limit. Include the unit's model so model-scoped holds are visible:
+        # a model pinned on that harness is the one the launch runs (route_selection_pin).
         if source.get('capability') == 'unit' and pin:
-            model = model or _candidate_unit_model(source, pin)
+            model = pinned.get('model') or model or _candidate_unit_model(source, pin)
         return harness_hold(jobs, pin, model=model, recheck=True) if pin else None
     if not harness:
         return None
@@ -2958,7 +2959,9 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
             return None  # the ordinary frame selector chooses an enabled checked target
         # This is the exact source's replay, already admitted on this route.
         # Its real usage hold still applies below.
-    hold = harness_hold(jobs, harness, model=model or source.get('model'), recheck=True)
+    # Ask for the model the replay runs: a model pinned on this harness comes first (route_selection_pin).
+    run_model = (pinned.get('model') if pin == harness else None) or model or source.get('model')
+    hold = harness_hold(jobs, harness, model=run_model, recheck=True)
     if hold:
         if allow_frame_peer and source.get('worker_type') == 'frame':
             peer_harness = _same_role_successful_frame_peer_harness(jobs, source)

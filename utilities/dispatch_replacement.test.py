@@ -6384,6 +6384,51 @@ class FrameTopCapacityTest(unittest.TestCase):
             R.advance(self.jobs,'att-source',run=lambda *a,**k:SimpleNamespace(returncode=0))
         self.assertEqual(seen,[('claude','m-deep')])
 
+    def restart(self,target,meta,pin):
+        """`start` after the parent's pin change; only the dead row's top model is limited."""
+        import route_authority
+        self.write(meta)
+        if pin:route_authority.record_pin_change(self.route,target=target,pin=pin,by={'harness':'claude','session_id':'parent'},
+                                                 source='fixture',tuples=[],candidates=[])
+        seen,launched=[],[]
+        def hold(jobs,harness,*,model=None,**kw):
+            seen.append((harness,model))
+            return {'until_epoch':4102444800,'label':'2100-01-01T00:00:00Z'} if model=='m-top' else None
+        def run(command,**kw):launched.append(command);return SimpleNamespace(returncode=0,stdout='',stderr='')
+        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_capacity_evidence.harness_hold',side_effect=hold):
+            result=R.advance(self.jobs,'att-source',resume_capacity=True,run=run)
+        return result,seen,launched
+
+    def relaunched_on_the_pinned_model(self,target,meta):
+        result,seen,launched=self.restart(target,meta,{'harness':'claude','model':'m-pinned','effort':None})
+        self.assertEqual(seen,[('claude','m-pinned')],result)
+        self.assertEqual(result['reason'],'replacement-launch-pending',result)
+        self.assertEqual(len(list((R._directory(self.jobs)/'claims').glob('*.json'))),1)
+        self.assertEqual(len(launched),1)
+        return launched[0]
+
+    def test_a_frame_pinned_to_another_model_of_its_harness_is_relaunched_on_that_models_limit(self):
+        # A first-call limit closes the row as an ended launch; the adapter runs the pinned model.
+        meta={**self.meta,'note':'dead-launch-exit-1','launch_started':'1'};meta.pop('failure_class')
+        for pin in (None,{'harness':'claude'},{'harness':'codex','model':'m-pinned'}):
+            with self.subTest(pin=pin):  # no model pinned on its harness: the dead row's model still waits
+                result,seen,launched=self.restart('frame',meta,pin)
+                self.assertEqual((seen,result['reason'],launched),([('claude','m-top')],'replacement-capacity-wait',[]))
+                self.assertFalse((R._directory(self.jobs)/'claims').exists())
+        command=self.relaunched_on_the_pinned_model('frame',meta)
+        self.assertTrue(command[1].endswith('adapters/claude/bin/dispatch-headless.py'),command)
+
+    def test_a_unit_pinned_to_another_model_of_its_harness_is_relaunched_on_that_models_limit(self):
+        self.node={'id':'unit','worker_type':'review','dispatch_depth':1,'model_profile':'deep','unit':'qa/code-review'}
+        self.set_route(capability='unit')
+        meta={**self.meta,'capability':'unit','route_node':'unit','worker_type':'review','model_profile':'deep',
+              'workflow_completion':'runtime-v1','artifact_root':str(self.root),'launch_started':'1',
+              'route_id':self.route['route_id'],'route_hash':self.route['route_hash']}
+        result,seen,_=self.restart('worker',meta,{'harness':'claude'})  # a harness-only pin still waits
+        self.assertEqual((seen,result['reason']),([('claude','m-top')],'replacement-capacity-wait'))
+        command=self.relaunched_on_the_pinned_model('worker',meta)
+        self.assertTrue(command[1].endswith('utilities/dispatch-owner.py'),command)  # the route's pinned selector
+
     def test_a_waiting_hold_is_not_a_death_and_writes_nothing(self):
         hold={'until_epoch':4102444800,'label':'2100-01-01T00:00:00Z'}
         with mock.patch.object(R,'_authorized'),mock.patch('dispatch_capacity_evidence.harness_hold',return_value=hold),\
