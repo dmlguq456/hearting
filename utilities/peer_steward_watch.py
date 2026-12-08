@@ -143,7 +143,7 @@ def _watch_paths(watch_id, root=None):
     )
 
 
-def _prepare_watch_notice(watch_id, arm, receipt):
+def _prepare_watch_notice(watch_id, arm, receipt, more=False):
     """Queue one stable exact-ref notice under the original steward identity."""
     steward = (arm or {}).get("steward") or {}
     steward_seat = (arm or {}).get("steward_seat") or {}
@@ -161,7 +161,7 @@ def _prepare_watch_notice(watch_id, arm, receipt):
     target = agent.get("name") or agent.get("session_id") or (arm or {}).get("target") or "unknown"
     body = (f"[peer-steward] watch_id={watch_id} state={(receipt or {}).get('state', 'unknown')} "
             f"target={target}; exact watch receipt is available")
-    if (arm or {}).get("again") and (receipt or {}).get("state") in {"idle", "done", "blocked"}:  # a panel watch
+    if more:  # a panel watch's first, its second armed
         body += "\nThe target may only have read its assignment notice; one more notice comes when its next work ends."
     sender = {"harness": harness, "session_id": sid}
     if steward.get("project"):

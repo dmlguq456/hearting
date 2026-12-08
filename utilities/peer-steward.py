@@ -3517,14 +3517,15 @@ def _own_row(rows, harness, lineage, sid):
         other != sid and handover.seat_chain_contains(harness, sid, other) for other in joins))
 
 
-def _follow_successor(watch_id, arm, receipt, again=None):
+def _follow_successor(watch_id, arm, receipt, again=None, told=None):
     """Scene 5 (a target's /clear): a watch ended by a confirmed successor goes on at the end of
     its lineage, armed for the living steward holding it now (after the steward's own /clear, its
     successor) with the same until, wake and seat, while that steward still names its new ID or an
     old one with no row of its own (`_own_row`); that entry moves to the new ID. Asked again
     under the grant lock: a release first refuses it, and the new watch ends released. A hook
     wake rides the courier, as a panel watch's does. A panel watch's second notice (`again`)
-    takes the same way, its "successor" the target it watched."""
+    takes the same way, its "successor" the target it watched, armed as its first notice ``told``
+    it. 0 when a watch stands."""
     import dispatch_seat_handover as handover
     agent, steward, named = arm.get("agent") or {}, arm.get("steward") or {}, receipt["successor_session_id"]
     harness, seat, successor = agent.get("harness"), arm.get("steward_seat"), handover.chain_end(agent.get("harness"), named)[0]
@@ -3551,11 +3552,11 @@ def _follow_successor(watch_id, arm, receipt, again=None):
         return
     wake = ("none", "auto") if arm.get("wake") == "hook" else (arm.get("wake") or "none", arm.get("wake_requested"))
     with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
-        cmd_watch(SimpleNamespace(
+        return cmd_watch(SimpleNamespace(
             target=f"{harness}:{successor}", until=list(arm.get("until") or []), timeout=arm.get("timeout"),
             ref=list(arm.get("refs") or []), wake=wake[0], wake_requested=wake[1], rearmed_from=None, rearm_count=0,
             followed_from=watch_id, steward_identity=(holder["sid"], holder["harness"], steward.get("project")),
-            steward_seat=seat, steward_server=arm.get("steward_server"), admit=holds, again=again))
+            steward_seat=seat, steward_server=arm.get("steward_server"), admit=holds, again=again, told=told))
 
 
 def _settle_terminal_watch_if_unobserved(watch_id, arm, root=None,
@@ -4115,6 +4116,7 @@ def cmd_watch(args):
             return _unavailable("watch-lock-contended")
         os.set_inheritable(lock_fd, True)
 
+        told = getattr(args, "told", None)
         arm = {
             "schema_version": _WATCH_SCHEMA,
             "watch_id": watch_id,
@@ -4131,8 +4133,10 @@ def cmd_watch(args):
             # watch armed without it can never be told apart from a replacement.
             "agent": {**{key: agent.get(key, "-") for key in ("harness", "session_id", "name", "pane")},
                       **{key: agent.get(key) for key in ("pid", "pid_start", "pid_namespace")}},
-            "initial_state": state,
-            "initial_turn": native_agent_row.get("turn_mark"),  # the target's latest turn, as armed
+            # A panel watch's second (`told`): armed as its first notice found the target, which is told already.
+            "initial_state": (told or {}).get("state", state),
+            "initial_turn": (told or {"turn": native_agent_row.get("turn_mark")})["turn"],  # its latest turn, as armed
+            **({"told": True} if told else {}),
             "steward": {
                 "harness": steward_harness,
                 "session_id": steward_sid,
@@ -4810,10 +4814,12 @@ def cmd_watch_run(args):
     except FileNotFoundError:
         pass
 
-    _prepare_watch_notice(args.watch_id, arm, receipt)
-    if arm.get("again") and state in {"idle", "done", "blocked"}:  # a panel watch: armed again once, as it is now
+    more = False
+    if arm.get("again") and state in {"idle", "done", "blocked"}:  # a panel watch: armed again once, as told now
         with contextlib.suppress(Exception):
-            _follow_successor(args.watch_id, arm, {**receipt, "successor_session_id": arm["agent"]["session_id"]})
+            more = 0 == _follow_successor(args.watch_id, arm, {**receipt, "successor_session_id": arm["agent"][
+                "session_id"]}, told={"state": state, "turn": agent.get("turn_mark")})
+    _prepare_watch_notice(args.watch_id, arm, receipt, more=more)
 
     _record(
         to_harness=agent.get("harness", "unknown"),
@@ -6904,6 +6910,7 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
             if state not in {"idle", "done", "blocked", "working", "unknown"}:
                 state = "unknown"
             identity_agent = {"harness": harness, "session_id": sid, "pane": pane,
+                              "turn_mark": observed.get("turn_mark"),   # its first notice's, for `told`
                               "pid": current_pid, "pid_start": str(current_start),
                               "pid_namespace": observed.get("pid_namespace"),
                               "name": observed.get("name") or expected.get("name") or sid[:8]}
@@ -6915,6 +6922,8 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
             # A turn ended since the arm moves its record's mark, even one no pass saw working; not with `until`.
             mark, armed_mark = observed.get("turn_mark"), arm.get("initial_turn")
             turn_ended = not until and None not in (mark, armed_mark) and mark != armed_mark
+            if arm.get("told") and mark == armed_mark:   # a panel watch's second: what its first told is no news
+                previous_state = previous_state or initial_state
             trigger = (state == "blocked" and previous_state != "blocked") or (
                 state in {"idle", "done"} and (
                     state in until or ((turn_ended or initial_state not in {None, "unknown", state})
