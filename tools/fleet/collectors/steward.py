@@ -343,7 +343,7 @@ def _native_role_sessions(markers, rows, relations=()):
 
 def _role_winners(markers, rows, evidence, relations=(), table=None):
     """Newest evidenced same-repo supervisor per canonical target; no marker mutation. ``table`` (a dict) gets each claim
-    a winner is picked from: ``{target: [(instant, steward, its marker or holder key, ts)]}`` (a panel takeover's read)."""
+    on a target the screen can draw: ``{target: [(instant, steward, its marker or holder key, ts)]}`` (a panel takeover's)."""
     from .peer_messages import _parse_ts
     by_key, by_name, repos = {}, {}, {}
     for row in rows:
@@ -441,6 +441,8 @@ def _role_winners(markers, rows, evidence, relations=(), table=None):
     # same-repository target is a supervisor. Relations between those actors
     # are communication, not another layer of supervision. Keep marker bytes.
     supervisors = {claim[1] for claim in winners.values()}
+    for child in supervisors.intersection(table or ()):  # a steward's claims on another steward: no target's
+        table.pop(child)
     return {child: claim for child, claim in winners.items() if child not in supervisors}
 
 

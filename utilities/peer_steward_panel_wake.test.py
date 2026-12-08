@@ -142,7 +142,7 @@ class _Panel(_WatchMixin):
         out = self.cli(harness, "watch", "%s:%s" % target, *extra)
         return out, self._fields(out.splitlines()[0])["watch_id"]
 
-    def choices(self, harness, sid):
+    def choices(self, harness, sid, _screen=None):
         """The panel's list, read from the steward marker the real commands write."""
         path = peer_steward.peer_message.steward_marker_path(harness, sid)
         marker = json.loads(path.read_text()) if path.exists() else {}

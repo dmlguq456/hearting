@@ -142,7 +142,7 @@ class Relation:
 
         self.module = Steward
 
-    def choices(self, harness, sid):
+    def choices(self, harness, sid, _screen=None):
         assert (harness, sid) == ("claude", ME)
         keys = [self.key[s] for s in dict.fromkeys([*self.open, *sorted(self.held)])]
         return {"steward": self.steward, "rows": [{"harness": h, "sid": s, "tag": s[-2:], "held": s in self.held} for h, s in keys]}
