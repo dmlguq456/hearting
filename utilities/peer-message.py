@@ -5846,7 +5846,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
     ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`), and a
-    list of entry keys moves those entries into this one (it inherits their `start_ts`).
+    list of entry keys moves those entries into this one (it inherits their `start_ts`): a target
+    continued after its /clear, not a new choice (`chose_again`).
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
@@ -5932,7 +5933,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             json.dump(data, fh, ensure_ascii=False)
         # destructive-ok: reason=atomic publish of the rewritten steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
         os.replace(tmp, path)
-        if source != "explicit" and not any(previous_entries):  # a new target: the steward chose again
+        if source != "explicit" and not any(previous_entries) and not absorbed:  # a new target: the steward chose again
             chose.append(_steward_check("chose_again", harness, session_id, target=(to.get("harness"),
                          to.get("session_id")), target_cwd=target_cwd, repository=data.get("repository")))
         return True

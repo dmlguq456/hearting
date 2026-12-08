@@ -1931,6 +1931,67 @@ class _TargetClear:
                          ('target-released', {'-'}, [], {}))
 
 
+    # -- merged with #2202 (12-08): a /clear follow is no new choice; a watch keeps the target's own server ----------
+
+    def check_for(self, holder):
+        """#2202's real check, carrier and notice records for ``holder`` (`UnwatchTest.real_check`)."""
+        return UnwatchTest.real_check(self, state='done', holder=('claude', holder))
+
+    def test_22a_a_clear_follow_takes_no_waiting_check_notice_back_and_a_new_choice_still_does(self):
+        check = self.check_for('a1')
+        self.clear('x', 'x2')
+        check.register()
+        old = check.waiting_notice()
+        self.replaced(self.first)  # the steward's target went on as X2: no new choice
+        self.followed()
+        self.assertEqual((check.real._notice_record('a1', old)['state'], check.delivered()), ('pending', 1))
+        check.register()
+        old = check.waiting_notice()
+        self.session('y', self.primary, harness=self.h)
+        self.arm('y', pane='%y')  # the steward does choose a new target: the notice waiting is taken back
+        self.assertEqual((check.real._notice_record('a1', old)['state'], check.delivered()), ('rejected', 0))
+
+    def test_22b_a_follow_held_by_the_stewards_successor_through_its_role_is_no_new_choice_either(self):
+        with self.tidy.seat_lock(self.seat.key):
+            self.ho.write_snapshot_locked(self.tidy.session_seat(self.seat, 'claude', 'a1'), 'claude', 'a1', now=time.time())
+        self.tidy._append_ledger_entry(self.seat, {'ts': time.time(), 'harness': 'claude', 'sid': 'a2',
+                                                   'event': 'start', 'source': 'clear'})
+        with self.tidy.seat_lock(self.seat.key):
+            self.ho._record_locked(self.seat, 'claude', 'a2', 'start', 'clear', time.time())
+        check = self.check_for('a2')
+        self.clear('x', 'x2')
+        check.register()
+        old = check.waiting_notice()
+        self.replaced(self.first)  # A2 holds X by A1's role, with no entry of its own yet
+        self.followed(steward='a2')
+        self.assertEqual((check.real._notice_record('a2', old)['state'], check.delivered()), ('pending', 1))
+
+    def test_22c_a_watch_without_a_server_option_keeps_the_server_its_target_runs_on(self):
+        """#2202 R2b through the real `cmd_watch`: the target was started with `--herdr-session work`; a watch
+        given no option still records `work` from the target's own environment, so the launch entry takes
+        the ID (one entry) and the waiting check notice stays and goes once."""
+        check = self.check_for('a1')
+        name, sid = 'started', 'sid-work'
+        self.PANE, self.current = 'w1:p7', sid
+        self.session(sid, self.primary, harness=self.h)
+        identity = mock.patch.object(self.ps, '_current_session_identity', return_value=('a1', 'claude'))
+        with identity, mock.patch.object(self.ps, '_HERDR_SESSION', 'work'), mock.patch.object(self.ps, '_record'):
+            self.ps._mark_started(SimpleNamespace(kind=self.h, name=name, pane=self.PANE, cwd=str(self.primary),
+                                                  start_request={}), '', 'bypass')
+        path = f.peer_message.steward_marker_path('claude', 'a1')
+        self.assertEqual(json.loads(path.read_text())['targets'][name]['server'], 'work')
+        check.register()
+        old = check.waiting_notice()
+        native = self.ps.native_agent  # the fixture's native row, with the server the target's environment names
+        with identity, mock.patch.object(self.ps, '_HERDR_SESSION', None), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(self.ps, 'native_agent', side_effect=lambda *a, **k: (lambda row: row and {
+                    'result': {'agent': {**row['result']['agent'], 'server': 'work'}}})(native(*a, **k))):
+            self.assertEqual(self.ps.cmd_watch(self.ps.build_parser().parse_args(['watch', f'{self.h}:{sid}'])), 0)
+        targets = json.loads(path.read_text())['targets']
+        self.assertEqual((check.real._notice_record('a1', old)['state'], check.delivered()), ('pending', 1))
+        self.assertEqual(([key for key in (name, sid) if key in targets], targets[sid].get('server')), ([sid], 'work'))
+
+
 class ClaudeTargetClearTest(_TargetClear, f.GrantFixture):
     harness = 'claude'
 

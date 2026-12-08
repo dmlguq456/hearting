@@ -3538,8 +3538,8 @@ def _follow_successor(watch_id, arm, receipt):
         marker = _read_json(peer_message.steward_marker_path(holder["harness"], holder["sid"])) or {}
         evidence = {id(entry) for entry in peer_message.steward_evidence_targets(marker)}
         keys = [key for key, entry in (marker.get("targets") or {}).items() if id(entry) in evidence and mine(entry)]
-        return keys or any(mine(entry) for row in peer_message.open_roles_of(holder["harness"], holder["sid"])
-                           if row.get("holder") == holder for entry in row.get("targets") or ())
+        return keys or [entry["session_id"] for row in peer_message.open_roles_of(holder["harness"], holder["sid"])
+                        if row.get("holder") == holder for entry in row.get("targets") or () if mine(entry)]
     root, wanted = _watch_root(), (successor, holder["sid"], sorted(arm.get("until") or []))
     if (native_lifetime(holder["harness"], holder["sid"]) == "ended"
             or (seat and _seat_claim_path(root, arm.get("server") or "default", seat) in _ARMING) or any((
