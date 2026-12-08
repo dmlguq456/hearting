@@ -382,7 +382,7 @@ class UnwatchTest(f.GrantFixture):
         check = self.real_check(state='done')
         self.session('far-a', self.other, harness='codex')
         self.mark('far-a')  # a target in another repository, then ended or cleared below
-        launch = {'harness': 'codex', 'name': 'launched', 'pane': 'w1:p9'}
+        launch = {'harness': 'codex', 'name': 'launched', 'pane': 'w1:p9', 'server': 'default'}
         self.rows.append(SimpleNamespace(harness='codex', session_id='sid-launched', cwd=str(self.primary),
                                          runtime_name='launched'))
         self.assertTrue(f.peer_message.grant_steward('claude', 'owner', launch, 'start', f.TS, source='start',
@@ -402,7 +402,7 @@ class UnwatchTest(f.GrantFixture):
             'wait-elsewhere-codex': lambda: wait_elsewhere('codex'),
             'wait-elsewhere-opencode': lambda: wait_elsewhere('opencode'),
             'watched-again': lambda: self.mark('child-a'),
-            'id-joins-launched': lambda: self.mark('sid-launched', name='launched', pane='w1:p9', server=None),
+            'id-joins-launched': lambda: self.mark('sid-launched', name='launched', pane='w1:p9', server='default'),
             'steward-on-again': lambda: f.peer_message.grant_steward('claude', 'owner', f.EXPLICIT_TO, 'explicit',
                                                                      f.TS, source='explicit', steward_seat=None),
             'rearm': lambda: self.recover(WATCH_IDS['child-a']),
@@ -437,63 +437,121 @@ class UnwatchTest(f.GrantFixture):
                                                                 'session_id=child-a watches=1 marker=removed'))
         self.assertEqual(check.delivered(), 1)  # nothing was taken back
 
-    def real_wait(self, harness, sid, seen, resolved=None):
-        """`peer-steward wait <harness>:<sid> --until idle` over the real native_agent and wait_native,
-        the target a real child process here whose own window value is ``seen`` (`HERDR_PANE_ID`, or
-        the bare `TMUX_PANE`); ``resolved`` is the pane a window address resolves with."""
-        import subprocess
+    @contextlib.contextmanager
+    def native(self, harness, sid, child, target_env, resolved=None):
+        """The real native_agent over one session row (a real child process) whose own environment is
+        ``target_env``; ``resolved`` is the pane a window address resolves with. Only the resolution,
+        turn and shell-binding reads are fixed."""
         import peer_address
-        import peer_steward_native
         import session_shell
         import terminal_surface
-        child = subprocess.Popen(['sleep', '60'], cwd=str(self.primary))
-        self.addCleanup(lambda: (child.kill(), child.wait()))
-        rows = [{'harness': harness, 'sid': sid, 'pid': child.pid, 'binding': None, 'env': {}}]
+        rows = [{'harness': harness, 'sid': sid, 'pid': child.pid, 'binding': None, 'env': dict(target_env)}]
         ident = {'harness': harness, 'session_id': sid, **({'pane': resolved} if resolved else {})}
         with mock.patch.object(peer_address, 'resolve', return_value=(ident, None)), \
                 mock.patch.object(peer_address, 'native_sessions', return_value=rows), \
                 mock.patch.object(session_shell, 'exact_binding', return_value=(None, None)), \
                 mock.patch.object(terminal_surface, 'native_turn', return_value='idle'), \
-                mock.patch.object(peer_steward_native, '_own_window_value', return_value=seen), \
                 self.as_owner(), contextlib.redirect_stdout(io.StringIO()):
+            yield
+
+    def child(self):
+        import subprocess
+        child = subprocess.Popen(['sleep', '60'], cwd=str(self.primary))
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        return child
+
+    def real_wait(self, harness, sid, child, target_env, resolved=None):
+        """`peer-steward wait <harness>:<sid> --until idle` (or by a window address: ``resolved``)."""
+        with self.native(harness, sid, child, target_env, resolved):
             return self.ps.cmd_wait(self.ps.build_parser().parse_args(
                 ['wait', f'{harness}:{sid}', '--until', 'idle', '--timeout', '3000']))
 
+    def real_watch(self, harness, sid, child, target_env):
+        """What `cmd_watch` hands its grant: the native agent's window, its server, name and cwd."""
+        import peer_steward_native
+        with self.native(harness, sid, child, target_env):
+            agent = peer_steward_native.native_agent(harness, sid, server=self.ps._HERDR_SESSION or 'default')
+        agent = agent['result']['agent']
+        return self.ps._mark_observed(harness, sid, agent['name'], ('owner', 'claude'), pane=agent['pane_id'],
+                                      target_cwd=agent['cwd'], steward_seat=None,
+                                      server=agent.get('server') or self.ps._HERDR_SESSION or 'default')
+
     def test_an_id_a_wait_or_watch_sees_in_a_launched_window_is_the_same_target(self):
-        """Reviews A and R4 of the rebuilt #2202: a Codex, OpenCode or Claude target `start`ed before its
-        id was seen, on Herdr's default server, a named one (`HERDR_SESSION=work`, no `AGENT_HERDR_SESSION`)
-        or tmux (`start` records `%N@<socket>` and `tmux:<socket>`, a session carries the bare `%N`), then a
-        real `wait` by its id or its window, or the grant `watch` makes. Each is the launch entry's window:
-        the waiting notice stays and goes at once, and the launch entry takes the id (one entry)."""
+        """Reviews R4 and R5 of #2202: a target `start`ed before its id was seen, then a real `wait` by its
+        id or its window address, or `watch`'s grant, on Herdr's default server (R1), a server named by an
+        inherited `HERDR_SESSION` (R2) or by `--herdr-session` at `start` only (R2b), or tmux with the
+        steward in that socket (R3), the socket written through a symlink (R4) or the steward outside tmux
+        (N2); Codex, OpenCode and Claude. The window and its server are read from the target's own
+        environment, nothing guessed from the steward's: the waiting notice stays and goes at once, and
+        the launch entry takes the id with its recorded pane and server (one entry). The same pane number
+        on another server (X1 tmux, X2 named Herdr, X3 default Herdr) is another session: it takes no
+        one's launch entry, both stay, and as a new target it takes the waiting notice back."""
         check = self.real_check(state='done')
-        sock = str(self.base / 'tmux' / 'sock')
-        surfaces = {  # environment, the pane `start` records, its tmux server, the window value a session carries
-            'herdr-default': ({}, 'w1:p7', None, 'w1:p7'),
-            'herdr-named': ({'HERDR_SESSION': 'work'}, 'w1:p7', None, 'w1:p7'),
-            'tmux': ({'TMUX': sock + ',1,0'}, '%7@' + sock, 'tmux:' + sock, '%7'),
+        base = self.base / 'tx'
+        for folder in ('a', 'b'):
+            (base / folder).mkdir(parents=True, exist_ok=True)
+        (base / 'link').symlink_to(base / 'a')
+        sock, link, sock_b = str(base / 'a' / 'sock'), str(base / 'link' / 'sock'), str(base / 'b' / 'sock')
+        herdr = lambda server=None: {'HERDR_PANE_ID': 'w1:p7', **({'HERDR_SESSION': server} if server else {})}
+        tmux = lambda socket: {'TMUX_PANE': '%7', 'TMUX': socket + ',1,0'}
+        rows = {  # start env, start --herdr-session, start's tmux server, start pane; steward env; target env;
+            # the window address a wait names and the --herdr-session it must name it with; same window
+            'R1': ({}, None, None, 'w1:p7', {}, herdr(), ('w1:p7', None), True),
+            'R2': ({'HERDR_SESSION': 'work'}, None, None, 'w1:p7', {'HERDR_SESSION': 'work'}, herdr('work'),
+                   ('w1:p7', 'work'), True),
+            'R2b': ({}, 'work', None, 'w1:p7', {}, herdr('work'), ('w1:p7', 'work'), True),
+            'R3': ({'TMUX': sock}, None, 'tmux:' + sock, '%7@' + sock, {'TMUX': sock}, tmux(sock), ('%7@' + sock, None), True),
+            'R4': ({'TMUX': link}, None, 'tmux:' + link, '%7@' + link, {'TMUX': sock}, tmux(sock), ('%7@' + sock, None), True),
+            'N2': ({}, None, 'tmux:' + sock, '%7@' + sock, {}, tmux(sock), ('%7@' + sock, None), True),
+            'X1': ({'TMUX': sock}, None, 'tmux:' + sock, '%7@' + sock, {'TMUX': sock}, tmux(sock_b), ('%7@' + sock_b, None), False),
+            'X2': ({'HERDR_SESSION': 'work'}, None, None, 'w1:p7', {'HERDR_SESSION': 'work'}, herdr('other'),
+                   ('w1:p7', 'other'), False),
+            'X3': ({}, None, None, 'w1:p7', {}, herdr('other'), ('w1:p7', 'other'), False),
         }
-        for surface, (env, pane, server, seen) in surfaces.items():
+        launched, target = self.child(), self.child()
+        from dispatch_contract_process import process_start_ticks
+        clear = {key: '' for key in ('TMUX', 'TMUX_PANE', 'HERDR_SESSION', 'HERDR_PANE_ID')}
+        for row, (start_env, start_flag, tmux_server, pane, steward_env, target_env, window, same) in rows.items():
             for harness in ('codex', 'opencode', 'claude'):
                 for how in ('wait-by-id', 'wait-by-window', 'watch'):
-                    with self.subTest(surface=surface, harness=harness, how=how), mock.patch.dict(os.environ, env):
-                        sid, name = f'{surface}-{harness}-{how}', f'W-{surface}-{harness}-{how}'
-                        with self.as_owner(), mock.patch.object(self.ps, '_record'):
+                    with self.subTest(row=row, harness=harness, how=how):
+                        sid, name = f'{row}-{harness}-{how}', f'W-{row}-{harness}-{how}'
+                        with mock.patch.dict(os.environ, {**clear, **start_env}), \
+                                mock.patch.object(self.ps, '_HERDR_SESSION', start_flag), self.as_owner(), \
+                                mock.patch.object(self.ps, '_record'):
+                            for key in [key for key, value in os.environ.items() if key in clear and not value]:
+                                del os.environ[key]
                             self.ps._mark_started(SimpleNamespace(kind=harness, name=name, pane=pane, cwd=str(self.primary),
-                                                                  start_request={'server': server} if server else {}), '', 'bypass')
-                        self.assertEqual(self.marker()['targets'][name].get('server'), server or env.get('HERDR_SESSION', 'default'))
+                                                                  start_request={'server': tmux_server} if tmux_server else {}), '', 'bypass')
+                        start = dict(self.marker()['targets'][name])
+                        if harness == 'codex':  # a launched Codex process, alive
+                            data = self.marker()
+                            data['targets'][name]['start_process'] = [launched.pid, process_start_ticks(launched.pid)]
+                            self.marker_path.write_text(json.dumps(data))
                         check.register()
                         old = check.waiting_notice()
-                        reported = name if harness == 'claude' else sid[:8]  # Claude's registry keeps the start name
-                        with mock.patch('peer_steward_base._from_name', return_value=reported):
-                            if how == 'watch':  # what `cmd_watch` hands its grant
-                                self.ps._mark_observed(harness, sid, reported, ('owner', 'claude'), pane=seen,
-                                                       target_cwd=str(self.primary), server='default', steward_seat=None)
+                        reported = name if harness == 'claude' and same else sid[:8]  # Claude's registry keeps a start name
+                        flag = window[1] if how == 'wait-by-window' else None
+                        with mock.patch.dict(os.environ, {**clear, **steward_env}), \
+                                mock.patch.object(self.ps, '_HERDR_SESSION', flag), \
+                                mock.patch('peer_steward_base._from_name', return_value=reported):
+                            for key in [key for key, value in os.environ.items() if key in clear and not value]:
+                                del os.environ[key]
+                            if how == 'watch':
+                                self.real_watch(harness, sid, target, target_env)
                             else:
-                                self.assertEqual(self.real_wait(harness, sid, seen,
-                                                                pane if how == 'wait-by-window' else None), 0)
-                        self.assertEqual(check.real._notice_record('owner', old)['state'], 'pending')
-                        self.assertEqual(check.delivered(), 1)
-                        self.assertEqual((name in self.targets(), sid in self.targets()), (False, True))
+                                self.assertEqual(self.real_wait(harness, sid, target, target_env,
+                                                                window[0] if how == 'wait-by-window' else None), 0)
+                        entries = self.marker()['targets']
+                        self.assertEqual((name in entries, sid in entries), (not same, True))
+                        self.assertEqual(check.real._notice_record('owner', old)['state'], 'pending' if same else 'rejected')
+                        self.assertEqual(check.delivered(), 1 if same else 0)
+                        if same:  # the recorded window stays
+                            self.assertEqual((entries[sid].get('pane'), entries[sid].get('server')),
+                                             (start.get('pane'), start.get('server')))
+                        else:  # the launch entry is still its own
+                            self.assertEqual(entries[name], {**start, **({'start_process': entries[name]['start_process']}
+                                                                         if harness == 'codex' else {})})
 
     def test_a_reused_pane_id_or_another_server_is_a_new_target(self):
         """The same pane id on another server, or a launched process proven gone, is not the

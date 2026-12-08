@@ -5757,14 +5757,12 @@ def _steward_grant_lock(wait=10.0):
 
 
 def _window(pane, server):
-    """A window as `peer_address.started_pane_address` qualifies it, `start`'s or a `wait`'s: a bare tmux pane
-    is on this caller's tmux server, and `default` (an unnamed `wait`'s label) this caller's Herdr one."""
+    """A window as `peer_address.started_pane_address` qualifies it, nothing guessed: a tmux pane and its socket, else a server."""
     import peer_address, terminal_surface  # noqa: E401
-    server = str(server or "default")
-    if terminal_surface.is_tmux_pane(pane) and server[:5] != "tmux:":
-        server = "tmux:" + (terminal_surface.tmux_address(pane)[1] or terminal_surface.tmux_socket() or "default")
-    endpoint = peer_address.caller_endpoint(server=None if server == "default" or server[:5] == "tmux:" else server)
-    return peer_address.started_pane_address({"pane": pane, "server": server if server[:5] == "tmux:" else endpoint["server"]}, endpoint), endpoint["server"]
+    socket = terminal_surface.tmux_address(pane)[1]
+    server = "tmux:" + socket if socket and not str(server).startswith("tmux:") else server
+    window = server and peer_address.started_pane_address({"pane": pane, "server": server}, peer_address.caller_endpoint(server=server))
+    return window and (window, "" if server.startswith("tmux:") else server)
 
 
 def _steward_check(name, *args, **kwargs):
@@ -5882,12 +5880,12 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         key = to.get("session_id") or to.get("name") or "-"
         previous_entries = [targets.get(key)]
         if to.get("session_id"):
-            # A later SID completes the name-only entry `start` wrote for the same window (`_window`), whatever
-            # name a `wait` reports; a launched process proven gone means the pane id was reused.
+            # A later SID completes the name-only entry `start` wrote for the same window (`_window`, as recorded and as
+            # seen in the session's environment), which keeps its record of it; a launched process gone: a reused pane.
             for previous_key, entry in list(targets.items()):
                 if (previous_key != key and isinstance(entry, dict) and not entry.get("session_id")
                         and entry.get("harness") == to.get("harness")
-                        and (seen := _window(entry.get("pane"), entry.get("server") or to.get("server")))[0]
+                        and (seen := _window(entry.get("pane"), entry.get("server")))
                         and seen == _window(to.get("pane"), to.get("server"))
                         and not (entry.get("start_process") and process_identity_disposition(*entry["start_process"]) == "dead")):
                     previous_entries.append(entry)
@@ -5915,6 +5913,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             if isinstance(to.get("server"), str) and to["server"]:
                 targets[key]["server"] = to["server"]
             targets[key].update({field: to[field] for field in ("namespace", "start_process") if field in to})
+        targets[key].update({field: entry[field] for entry in previous_entries[1:] for field in ("pane", "server", "namespace") if entry.get(field)})
         if len(targets) > _STEWARD_TARGETS_MAX:
             oldest = sorted(targets, key=lambda k: targets[k].get("ts") or "")
             for k in oldest[: len(targets) - _STEWARD_TARGETS_MAX]:

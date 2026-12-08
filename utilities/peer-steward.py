@@ -832,8 +832,8 @@ def _recorded_target_server(from_harness, from_sid, to):
                     and not entry.get("session_id") and entry.get("name") == to["name"]]
     for entry in entries:
         if (isinstance(entry, dict) and entry.get("harness") == to.get("harness")
-                and isinstance(entry.get("server"), str) and entry["server"]
-                and peer_message._window(entry.get("pane"), entry["server"]) == peer_message._window(to["pane"], None)):
+                and entry.get("pane") == to["pane"]
+                and isinstance(entry.get("server"), str) and entry["server"]):
             return entry["server"]
     return None
 
@@ -943,7 +943,7 @@ def cmd_wait(args):
     if state != "unknown":
         _mark_observed(harness, sid, agent.get("name") or target,
                        pane=agent.get("pane_id") or pane,
-                       target_cwd=agent.get("cwd"), server=server)
+                       target_cwd=agent.get("cwd"), server=agent.get("server") or server)
     print(_typed_line(state, harness, sid, agent.get("name") or target,
                       agent.get("pane_id") or pane or "-"))
     return 2 if state == "session-ended" else 0
@@ -3975,7 +3975,7 @@ def cmd_watch(args):
             marked = _mark_observed(agent["harness"], agent["session_id"], agent.get("name") or target,
                                     from_identity=(steward_sid, steward_harness), pane=agent.get("pane"),
                                     target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat,
-                                    server=server, admit=lambda: not _watch_ending(existing_paths))
+                                    server=native_agent_row.get("server") or server, admit=lambda: not _watch_ending(existing_paths))
             if (marked or {}).get("reason") != "admission-withdrawn":
                 print(_already_armed_line(existing_id, existing_arm, existing_paths))
                 return 0
@@ -4157,7 +4157,7 @@ def cmd_watch(args):
         _mark_observed(agent["harness"], agent["session_id"], resolved_name,
                        from_identity=(steward_sid, steward_harness), pane=agent["pane"],
                        target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat,
-                       server=server, admit=lambda: not _watch_ending(paths, _TARGET_RELEASED))
+                       server=native_agent_row.get("server") or server, admit=lambda: not _watch_ending(paths, _TARGET_RELEASED))
     finally:
         if claim_fd is not None:
             os.close(claim_fd)
