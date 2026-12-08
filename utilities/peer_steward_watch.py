@@ -161,6 +161,8 @@ def _prepare_watch_notice(watch_id, arm, receipt):
     target = agent.get("name") or agent.get("session_id") or (arm or {}).get("target") or "unknown"
     body = (f"[peer-steward] watch_id={watch_id} state={(receipt or {}).get('state', 'unknown')} "
             f"target={target}; exact watch receipt is available")
+    if (arm or {}).get("again") and (receipt or {}).get("state") in {"idle", "done", "blocked"}:  # a panel watch
+        body += "\nThe target may only have read its assignment notice; one more notice comes when its next work ends."
     sender = {"harness": harness, "session_id": sid}
     if steward.get("project"):
         sender["project"] = steward["project"]

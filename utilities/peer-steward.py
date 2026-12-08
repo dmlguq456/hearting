@@ -3491,7 +3491,7 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
     _prepare_watch_notice(watch_id, arm, receipt)
     if receipt.get("successor_session_id"):
         with contextlib.suppress(Exception):  # the receipt stands whatever the follow meets
-            _follow_successor(watch_id, arm, receipt)
+            _follow_successor(watch_id, arm, receipt, again=arm.get("again"))
     return receipt
 
 
@@ -3517,13 +3517,14 @@ def _own_row(rows, harness, lineage, sid):
         other != sid and handover.seat_chain_contains(harness, sid, other) for other in joins))
 
 
-def _follow_successor(watch_id, arm, receipt):
+def _follow_successor(watch_id, arm, receipt, again=None):
     """Scene 5 (a target's /clear): a watch ended by a confirmed successor goes on at the end of
     its lineage, armed for the living steward holding it now (after the steward's own /clear, its
     successor) with the same until, wake and seat, while that steward still names its new ID or an
     old one with no row of its own (`_own_row`); that entry moves to the new ID. Asked again
     under the grant lock: a release first refuses it, and the new watch ends released. A hook
-    wake rides the courier, as a panel watch's does."""
+    wake rides the courier, as a panel watch's does. A panel watch's second notice (`again`)
+    takes the same way, its "successor" the target it watched."""
     import dispatch_seat_handover as handover
     agent, steward, named = arm.get("agent") or {}, arm.get("steward") or {}, receipt["successor_session_id"]
     harness, seat, successor = agent.get("harness"), arm.get("steward_seat"), handover.chain_end(agent.get("harness"), named)[0]
@@ -3554,7 +3555,7 @@ def _follow_successor(watch_id, arm, receipt):
             target=f"{harness}:{successor}", until=list(arm.get("until") or []), timeout=arm.get("timeout"),
             ref=list(arm.get("refs") or []), wake=wake[0], wake_requested=wake[1], rearmed_from=None, rearm_count=0,
             followed_from=watch_id, steward_identity=(holder["sid"], holder["harness"], steward.get("project")),
-            steward_seat=seat, steward_server=arm.get("steward_server"), admit=holds))
+            steward_seat=seat, steward_server=arm.get("steward_server"), admit=holds, again=again))
 
 
 def _settle_terminal_watch_if_unobserved(watch_id, arm, root=None,
@@ -3795,71 +3796,6 @@ def _codex_turn_in_progress(thread_id):
         return codex_queue_delivery._latest_turn_status(
             resolve_queue_socket(), thread_id, timeout=2.0) == "inProgress"
     except Exception:  # noqa: BLE001
-        return False
-
-
-def _window_epoch(harness, sid):
-    """The input epoch of this session's shell window (each key, panel action and typed message moves it), else None."""
-    import session_shell
-    binding = session_shell.exact_binding(harness, sid)[0]
-    return (session_shell.control(binding, "status") if binding else {}).get("epoch")
-
-
-def _merge_arm(paths, arm, change):
-    """Write ``change(arm)`` over the arm as it is now, under its claim lock, unless the watch has settled."""
-    with contextlib.suppress(OSError, TypeError, ValueError):
-        fd = _open_lock(_watch_claim_path_for_arm(paths, arm, arm.get("server") or "default"))
-        try:
-            current = _read_json(paths.arm) if _acquire_bounded(fd, _CLAIM_TIMEOUT_MS) else None
-            if isinstance(current, dict) and not paths.receipt.exists():
-                _write_json_atomic(paths.arm, change(current))
-        finally:
-            os.close(fd)
-
-
-def _deliver_noting_turn(row, harness, sid, deliver):
-    """``deliver()`` one row. A steward panel's notice that goes into its idle target's window as a turn of its own, the
-    first since its steward's watch was armed, is noted on that watch with the window's epoch (`_notice_turn_ended`)."""
-    agent, at = {}, time.time() - 0.1   # a file's time is the kernel's coarse clock
-    if "steward-panel" in (row.get("refs") or ()) and (row.get("from") or {}).get("session_id") != sid:
-        with contextlib.suppress(Exception):  # unread: no note, and the message still goes
-            agent = native_agent(harness, sid)["result"]["agent"]
-    result = deliver() or {}
-    with contextlib.suppress(Exception):
-        if agent.get("agent_status") in {"idle", "unknown"} and {result.get("state"), result.get("reason")} & {
-                "transport-accepted", "native-queue-accepted", "native-queue-started", "exact-native-history"}:
-            notice = {"ref": row["ref"], "at": at, "epoch": _window_epoch(harness, sid)}
-            for watch_id, arm in _watch_entries(_watch_root()) if notice["epoch"] is not None else ():
-                if (arm or {}).get("until") == [] and (arm["steward"]["session_id"], arm["agent"]["harness"],
-                        arm["agent"]["session_id"], arm.get("initial_turn"), arm.get("initial_state")) == (
-                        row["from"]["session_id"], harness, sid, agent.get("turn_mark"), agent["agent_status"]):
-                    _merge_arm(_watch_paths(watch_id), arm, lambda current: dict(current, turn_notice=notice))
-    return result
-
-
-# Codex queue carriers whose receipt comes as the turn the message opens starts (`_notice_turn_ended`).
-_OWN_TURN_RECEIPTS = {"native-queue-accepted", "native-queue-started", "native-queue-behind-active-turn"}
-
-
-def _notice_turn_ended(harness, sid, notice):
-    """An idle just read can only end the turn the panel's notice opened: received, and no other input since."""
-    received, typed = False, 0
-    try:   # each row written since the notice went in, as its file holds it (received ones too)
-        for path in peer_message._pending_dir().glob("*.json"):
-            row = peer_message._raw_pending_row(path)[0] if path.stat().st_mtime >= notice["at"] else None
-            if not isinstance(row, dict) or (row.get("bound_to") or row.get("to") or {}).get("session_id") != sid:
-                continue
-            receipt = str(row.get("receipt"))
-            if row.get("ref") == notice["ref"]:
-                received = row.get("state") == "received"
-                continue
-            if row.get("state") == "received" or row.get("state") != "pending" and not (
-                    receipt == "claude-pty-prompt-submitted" and (harness == "claude" or row.get("display"))
-                    or receipt in _OWN_TURN_RECEIPTS or receipt.startswith("native-queue-held")):
-                return False   # it started a turn, or its carrier receives late (plugin, steer, hook context, ...)
-            typed += receipt == "claude-pty-prompt-submitted"
-        return received and _window_epoch(harness, sid) == notice["epoch"] + typed
-    except (OSError, ValueError, KeyError, TypeError):
         return False
 
 
@@ -4209,6 +4145,7 @@ def cmd_watch(args):
             "wake": wake,
             "wake_requested": getattr(args, "wake_requested", args.wake),
             **({"followed_from": args.followed_from} if getattr(args, "followed_from", None) else {}),
+            **({"again": True} if getattr(args, "again", None) else {}),  # one more notice after the first (panel)
             "watcher": {},
             "rearmed_from": getattr(args, "rearmed_from", None) or None,
             "rearm_count": int(args.rearm_count or 0),
@@ -4874,6 +4811,9 @@ def cmd_watch_run(args):
         pass
 
     _prepare_watch_notice(args.watch_id, arm, receipt)
+    if arm.get("again") and state in {"idle", "done", "blocked"}:  # a panel watch: armed again once, as it is now
+        with contextlib.suppress(Exception):
+            _follow_successor(args.watch_id, arm, {**receipt, "successor_session_id": arm["agent"]["session_id"]})
 
     _record(
         to_harness=agent.get("harness", "unknown"),
@@ -6085,7 +6025,7 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         # window outside the shell (taken at the next prompt typed there).
         hold = "no-shell"
         if attachment is not None:
-            result = _deliver_noting_turn(row, harness, sid, lambda: session_shell.deliver_pending(ref, harness, sid))
+            result = session_shell.deliver_pending(ref, harness, sid) or {}
             reason = result.get("reason") or "awaiting-exact-receiver-ref"
             hold = "" if result.get("ok") else str(result.get("hold") or "")
         try:
@@ -6096,9 +6036,9 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             row = dict(row, held={"reason": hold})
     elif harness == "codex" and (row.get("state") == "pending" or held_codex_restart):
         pane = (intent.get("identity") or {}).get("pane") or row.get("original_target")
-        outcome = _deliver_noting_turn(row, harness, sid, lambda: peer_message.deliver_pending_codex(
+        outcome = peer_message.deliver_pending_codex(
             ref, timeout=0.25, start_interrupted=_codex_shell_start_gate(attachment),
-            **_codex_submission(sid, attachment, pane)))
+            **_codex_submission(sid, attachment, pane))
         if not held_codex_restart and outcome and outcome.get("status") == "queued":
             notice_row = dict(row, state="queued", receipt=outcome.get("reason"))
     elif row.get("state") in {"queued", "unverified"}:
@@ -6971,19 +6911,14 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
             # keeps the state it could not attribute and must not mask the real change.
             previous_state = (previous_wait.get("agent_state")
                               if previous_wait.get("state") == "result" else None)
-            initial_state, notice = arm.get("initial_state"), (_read_json(paths.arm) or arm).get("turn_notice") or {}
-            until = set(arm.get("until") or ())
-            # A turn ended since the arm (re-read: newer than this pass's snapshot) moves its mark; not with `until`.
-            mark, armed_mark = observed.get("turn_mark"), notice.get("mark", arm.get("initial_turn"))
+            initial_state, until = arm.get("initial_state"), set(arm.get("until") or ())
+            # A turn ended since the arm moves its record's mark, even one no pass saw working; not with `until`.
+            mark, armed_mark = observed.get("turn_mark"), arm.get("initial_turn")
             turn_ended = not until and None not in (mark, armed_mark) and mark != armed_mark
             trigger = (state == "blocked" and previous_state != "blocked") or (
                 state in {"idle", "done"} and (
                     state in until or ((turn_ended or initial_state not in {None, "unknown", state})
                                        and previous_state != state)))
-            if (trigger and turn_ended and state in {"idle", "done"} and notice.get("ref") and "mark" not in notice
-                    and _notice_turn_ended(harness, sid, notice)):
-                _merge_arm(paths, arm, lambda current: dict(current, turn_notice=dict(notice, mark=mark)))
-                trigger = False
             # Recheck an accepted idle/done result while its watch is pending,
             # including before the observer has a reason to request fresh authority.
             recheck = (state in {"idle", "done"} and previous_state == state
@@ -8825,11 +8760,11 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         elif harness == "codex":
             # Same exact native queue; shell display grants no start permission
             # beyond the host's own idle/empty/unfocused input observation.
-            result = _deliver_noting_turn(row, harness, sid, lambda: peer_message.deliver_pending_codex(
+            result = peer_message.deliver_pending_codex(
                 ref, start_interrupted=_codex_shell_start_gate(binding),
-                **_codex_submission(sid, binding, pane, native_owner)))
+                **_codex_submission(sid, binding, pane, native_owner))
         elif binding is not None:
-            result = _deliver_noting_turn(row, harness, sid, lambda: session_shell.deliver_pending(ref, harness, sid))
+            result = session_shell.deliver_pending(ref, harness, sid)
         else:
             # No shell attachment: the session's own next callback receives it.
             result = {"ok": False, "reason": "awaiting-native-callback"}
