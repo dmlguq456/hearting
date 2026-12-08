@@ -277,6 +277,363 @@ class UnwatchTest(f.GrantFixture):
                                               source='explicit', steward_seat=None)
         self.assertEqual(result['status'], 'extended')
 
+    def real_check(self, state='working', holder=('claude', 'owner')):
+        """The real check, carrier and relation ledger over this fixture's marker writes, for one
+        holder; only what the check observes of its targets (`_observe_role`: one `state`), session
+        liveness and the clock are fixed. ``register()`` starts a fresh duty."""
+        spec = importlib.util.spec_from_file_location('steward_check', Path(__file__).with_name('steward_check.py'))
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        import dispatch_session_sweep as sweep
+        import peer_obligations
+        from harness_capabilities import parent_completion
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.dict(sys.modules, {'steward_check': real}))
+        for name in ('ensure_normal_runner', 'request_dispatch_reconciliation'):  # no runner process
+            stack.enter_context(mock.patch.object(peer_obligations, name, return_value=False))
+        seen = {'targets': [{'name': 'w', 'harness': 'codex', 'session_id': 'child-a',
+                             'state': state, 'liveness': 'live'}], 'pending_messages': 0}
+        store, duty, clock = real._store(), real.duty_id(*holder), [1_000_000.0]
+        for name, value in (('_observe_role', lambda h, s: dict(seen)), ('_role_flagged', lambda h, s: True),
+                            ('_human_wait_open', lambda h, s, now: False),
+                            ('_session_liveness', lambda *a, **k: 'live'),
+                            ('_release_if_window_closed', lambda *a, **k: False), ('_now', lambda: clock[0])):
+            stack.enter_context(mock.patch.object(real, name, side_effect=value))
+        check, carrier = SimpleNamespace(real=real), parent_completion(holder[0])['carrier']
+
+        def register():
+            store._record_path(duty).unlink(missing_ok=True)
+            self.assertIsNotNone(real.register(*holder, now=clock[0], ensure_runner=False))
+
+        def runner(step):
+            clock[0] += step
+            real.advance(store.get(duty), store, now=clock[0])
+            return store.get(duty)['observation']
+
+        def delivered():  # what the holder's carrier hands over now
+            claimed, _count = sweep.sweep_deliver(real._notice_root(), carrier, holder[1])
+            sweep.ack_delivered(real._notice_root(), holder[1], claimed, acked_by='test')
+            return len(claimed)
+
+        def waiting_notice():
+            observation = runner(real.interval_seconds() + 1000)
+            self.assertEqual(observation['phase'], 'notified')
+            return observation['notice_delivery_id']
+
+        check.register, check.runner, check.delivered, check.waiting_notice = register, runner, delivered, waiting_notice
+        return check
+
+    def test_a_pending_check_notice_is_taken_back_when_the_steward_chooses_again(self):
+        """Scene 11 on the real marker writes, for a Claude, Codex and OpenCode holder, with live
+        or finished targets: while a check notice waits, `watch`/`wait` taking a new target of this
+        repository, `unwatch` letting one go or emptying the list takes it back then and there. The
+        carrier never hands it over, the next due check sends one notice, and a quiet role then
+        stays quiet. A wait on another repository's session takes nothing back."""
+        self.settings(limit=4)
+        for harness in ('claude', 'codex', 'opencode'):
+            holder = (harness, 'holder-' + harness)
+            self.session(holder[1], self.primary, harness=harness)
+            for tsid in ('a', 'b', 'c', 'far'):
+                self.session(f'{tsid}-{harness}', self.primary if tsid != 'far' else self.other, harness='codex')
+
+            def watch(tsid, cwd=self.primary):  # what `watch` and `wait` both call
+                self.ps._mark_observed('codex', f'{tsid}-{holder[0]}', tsid, holder[::-1], target_cwd=str(cwd),
+                                       steward_seat=None)
+
+            def let_go(*tsids):  # `unwatch`, the panel's check taken off or TURN OFF's releases
+                for tsid in tsids:
+                    self.assertEqual(self.ps.release_steward_target(*holder, 'codex', f'{tsid}-{holder[0]}')
+                                     ['marker'], 'removed')
+            watch('a')
+            watch('b')
+            for state in ('working', 'done'):
+                check = self.real_check(state=state, holder=holder)
+                for change, act in (('taken', lambda: watch('c')), ('let-go', lambda: let_go('a')),
+                                    ('emptied', lambda: let_go('b', 'c')), ('wait-elsewhere', lambda: watch('far', self.other))):
+                    with self.subTest(holder=harness, state=state, change=change):
+                        if change == 'taken':
+                            watch('a')
+                            watch('b')
+                        check.register()
+                        old = check.waiting_notice()
+                        with self.as_owner():
+                            act()
+                        if change == 'wait-elsewhere':
+                            self.assertEqual(check.delivered(), 1)  # no choice: the waiting notice goes
+                            continue
+                        self.assertEqual(check.real._notice_record(holder[1], old)['state'], 'rejected')
+                        self.assertEqual(check.delivered(), 0)  # the carrier never hands it over
+                        self.assertEqual(check.runner(100)['reason'], 'notice-rejected')  # unsent, counted from now
+                        check.waiting_notice()
+                        self.assertEqual(check.delivered(), 1)  # one notice, made from the list as it is now
+                        self.assertEqual(check.runner(100)['reason'], 'notice-acked')
+                        if state == 'done':
+                            self.assertEqual(check.runner(check.real.interval_seconds() + 1000)['reason'],
+                                             'quiet-no-change')
+                            self.assertEqual(check.delivered(), 0)
+
+    def test_a_change_the_steward_did_not_choose_leaves_the_waiting_notice(self):
+        """Every target finished and the tidy notice waiting. A wait or watch on another
+        repository's Claude, Codex or OpenCode session, the same target watched again, an id
+        joining a launched target, `steward on` again, `rearm`, a target ending, clearing or
+        restarting (in this or another repository), or the holder's own row, repository or the
+        session list unread: none is a choice, and the waiting notice arrives as before."""
+        check = self.real_check(state='done')
+        self.session('far-a', self.other, harness='codex')
+        self.mark('far-a')  # a target in another repository, then ended or cleared below
+        launch = {'harness': 'codex', 'name': 'launched', 'pane': 'w1:p9', 'server': 'default'}
+        self.rows.append(SimpleNamespace(harness='codex', session_id='sid-launched', cwd=str(self.primary),
+                                         runtime_name='launched'))
+        self.assertTrue(f.peer_message.grant_steward('claude', 'owner', launch, 'start', f.TS, source='start',
+                                                     steward_seat=None)['written'])
+
+        def wait_elsewhere(harness):
+            self.session(f'far-{harness}', self.other, harness=harness)
+            self.ps._mark_observed(harness, f'far-{harness}', 'far', ('owner', 'claude'),
+                                   target_cwd=str(self.other), steward_seat=None)
+
+        def rows(change):
+            def act():
+                self.rows[:] = change(list(self.rows))
+            return act
+        shapes = {
+            'wait-elsewhere-claude': lambda: wait_elsewhere('claude'),
+            'wait-elsewhere-codex': lambda: wait_elsewhere('codex'),
+            'wait-elsewhere-opencode': lambda: wait_elsewhere('opencode'),
+            'watched-again': lambda: self.mark('child-a'),
+            'id-joins-launched': lambda: self.mark('sid-launched', name='launched', pane='w1:p9', server='default'),
+            'steward-on-again': lambda: f.peer_message.grant_steward('claude', 'owner', f.EXPLICIT_TO, 'explicit',
+                                                                     f.TS, source='explicit', steward_seat=None),
+            'rearm': lambda: self.recover(WATCH_IDS['child-a']),
+            'target-ended': rows(lambda r: [x for x in r if x.session_id != 'sid-launched']),
+            'target-cleared-or-restarted': rows(lambda r: r + [SimpleNamespace(
+                harness='codex', session_id='sid-launched-2', cwd=str(self.primary), runtime_name='launched')]),
+            'foreign-target-ended': rows(lambda r: [x for x in r if x.session_id != 'far-a']),
+            'own-row-unread': rows(lambda r: [x for x in r if x.session_id != 'owner']),
+            'session-list-unread': rows(lambda r: []),
+        }
+        for shape, act in shapes.items():
+            with self.subTest(shape=shape):
+                saved = list(self.rows)
+                check.register()
+                check.waiting_notice()
+                with self.as_owner():
+                    act()
+                self.assertEqual(check.runner(100)['reason'], 'tidy-and-release')  # still waiting
+                self.assertEqual(check.delivered(), 1)
+                if shape in ('own-row-unread', 'session-list-unread'):
+                    self.rows[:] = saved
+
+    def test_a_failing_take_back_never_changes_a_grant_or_a_release(self):
+        check = self.real_check()
+        check.register()
+        check.waiting_notice()
+        with mock.patch.object(check.real, 'chose_again', side_effect=OSError('store down')):
+            result = f.peer_message.grant_steward('claude', 'owner', {'harness': 'codex', 'session_id': 'child-c',
+                                                  'name': 'child-c'}, 'watch', f.TS, source='watch', steward_seat=None)
+            self.assertEqual((result['status'], result['written'], result['reason']), ('extended', True, None))
+            self.assertEqual(self.unwatch('codex:child-a'), (0, 'steward-target=released harness=codex '
+                                                                'session_id=child-a watches=1 marker=removed'))
+        self.assertEqual(check.delivered(), 1)  # nothing was taken back
+
+    @contextlib.contextmanager
+    def native(self, harness, sid, child, target_env, resolved=None):
+        """The real native_agent over one session row (a real child process) whose own environment is
+        ``target_env``; ``resolved`` is the pane a window address resolves with. Only the resolution,
+        turn and shell-binding reads are fixed."""
+        import peer_address
+        import session_shell
+        import terminal_surface
+        rows = [{'harness': harness, 'sid': sid, 'pid': child.pid, 'binding': None, 'env': dict(target_env)}]
+        ident = {'harness': harness, 'session_id': sid, **({'pane': resolved} if resolved else {})}
+        with mock.patch.object(peer_address, 'resolve', return_value=(ident, None)), \
+                mock.patch.object(peer_address, 'native_sessions', return_value=rows), \
+                mock.patch.object(session_shell, 'exact_binding', return_value=(None, None)), \
+                mock.patch.object(terminal_surface, 'native_turn', return_value='idle'), \
+                self.as_owner(), contextlib.redirect_stdout(io.StringIO()):
+            yield
+
+    def child(self):
+        import subprocess
+        child = subprocess.Popen(['sleep', '60'], cwd=str(self.primary))
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        return child
+
+    def real_wait(self, harness, sid, child, target_env, resolved=None):
+        """`peer-steward wait <harness>:<sid> --until idle` (or by a window address: ``resolved``)."""
+        with self.native(harness, sid, child, target_env, resolved):
+            return self.ps.cmd_wait(self.ps.build_parser().parse_args(
+                ['wait', f'{harness}:{sid}', '--until', 'idle', '--timeout', '3000']))
+
+    def real_watch(self, harness, sid, child, target_env):
+        """What `cmd_watch` hands its grant: the native agent's window, its server, name and cwd."""
+        import peer_steward_native
+        with self.native(harness, sid, child, target_env):
+            agent = peer_steward_native.native_agent(harness, sid, server=self.ps._HERDR_SESSION or 'default')
+        agent = agent['result']['agent']
+        return self.ps._mark_observed(harness, sid, agent['name'], ('owner', 'claude'), pane=agent['pane_id'],
+                                      target_cwd=agent['cwd'], steward_seat=None,
+                                      server=agent.get('server') or self.ps._HERDR_SESSION or 'default')
+
+    def test_an_id_a_wait_or_watch_sees_in_a_launched_window_is_the_same_target(self):
+        """Reviews R4 and R5 of #2202: a target `start`ed before its id was seen, then a real `wait` by its
+        id or its window address, or `watch`'s grant, on Herdr's default server (R1), a server named by an
+        inherited `HERDR_SESSION` (R2) or by `--herdr-session` at `start` only (R2b), or tmux with the
+        steward in that socket (R3), the socket written through a symlink (R4) or the steward outside tmux
+        (N2); Codex, OpenCode and Claude. The window and its server are read from the target's own
+        environment, nothing guessed from the steward's: the waiting notice stays and goes at once, and
+        the launch entry takes the id with its recorded pane and server (one entry). The same pane number
+        on another server (X1 tmux, X2 named Herdr, X3 default Herdr) is another session: it takes no
+        one's launch entry, both stay, and as a new target it takes the waiting notice back."""
+        check = self.real_check(state='done')
+        base = self.base / 'tx'
+        for folder in ('a', 'b'):
+            (base / folder).mkdir(parents=True, exist_ok=True)
+        (base / 'link').symlink_to(base / 'a')
+        sock, link, sock_b = str(base / 'a' / 'sock'), str(base / 'link' / 'sock'), str(base / 'b' / 'sock')
+        herdr = lambda server=None: {'HERDR_PANE_ID': 'w1:p7', **({'HERDR_SESSION': server} if server else {})}
+        tmux = lambda socket: {'TMUX_PANE': '%7', 'TMUX': socket + ',1,0'}
+        rows = {  # start env, start --herdr-session, start's tmux server, start pane; steward env; target env;
+            # the window address a wait names and the --herdr-session it must name it with; same window
+            'R1': ({}, None, None, 'w1:p7', {}, herdr(), ('w1:p7', None), True),
+            'R2': ({'HERDR_SESSION': 'work'}, None, None, 'w1:p7', {'HERDR_SESSION': 'work'}, herdr('work'),
+                   ('w1:p7', 'work'), True),
+            'R2b': ({}, 'work', None, 'w1:p7', {}, herdr('work'), ('w1:p7', 'work'), True),
+            'R3': ({'TMUX': sock}, None, 'tmux:' + sock, '%7@' + sock, {'TMUX': sock}, tmux(sock), ('%7@' + sock, None), True),
+            'R4': ({'TMUX': link}, None, 'tmux:' + link, '%7@' + link, {'TMUX': sock}, tmux(sock), ('%7@' + sock, None), True),
+            'N2': ({}, None, 'tmux:' + sock, '%7@' + sock, {}, tmux(sock), ('%7@' + sock, None), True),
+            'X1': ({'TMUX': sock}, None, 'tmux:' + sock, '%7@' + sock, {'TMUX': sock}, tmux(sock_b), ('%7@' + sock_b, None), False),
+            'X2': ({'HERDR_SESSION': 'work'}, None, None, 'w1:p7', {'HERDR_SESSION': 'work'}, herdr('other'),
+                   ('w1:p7', 'other'), False),
+            'X3': ({}, None, None, 'w1:p7', {}, herdr('other'), ('w1:p7', 'other'), False),
+        }
+        launched, target = self.child(), self.child()
+        from dispatch_contract_process import process_start_ticks
+        clear = {key: '' for key in ('TMUX', 'TMUX_PANE', 'HERDR_SESSION', 'HERDR_PANE_ID')}
+        for row, (start_env, start_flag, tmux_server, pane, steward_env, target_env, window, same) in rows.items():
+            for harness in ('codex', 'opencode', 'claude'):
+                for how in ('wait-by-id', 'wait-by-window', 'watch'):
+                    with self.subTest(row=row, harness=harness, how=how):
+                        sid, name = f'{row}-{harness}-{how}', f'W-{row}-{harness}-{how}'
+                        with mock.patch.dict(os.environ, {**clear, **start_env}), \
+                                mock.patch.object(self.ps, '_HERDR_SESSION', start_flag), self.as_owner(), \
+                                mock.patch.object(self.ps, '_record'):
+                            for key in [key for key, value in os.environ.items() if key in clear and not value]:
+                                del os.environ[key]
+                            self.ps._mark_started(SimpleNamespace(kind=harness, name=name, pane=pane, cwd=str(self.primary),
+                                                                  start_request={'server': tmux_server} if tmux_server else {}), '', 'bypass')
+                        start = dict(self.marker()['targets'][name])
+                        if harness == 'codex':  # a launched Codex process, alive
+                            data = self.marker()
+                            data['targets'][name]['start_process'] = [launched.pid, process_start_ticks(launched.pid)]
+                            self.marker_path.write_text(json.dumps(data))
+                        check.register()
+                        old = check.waiting_notice()
+                        reported = name if harness == 'claude' and same else sid[:8]  # Claude's registry keeps a start name
+                        flag = window[1] if how == 'wait-by-window' else None
+                        with mock.patch.dict(os.environ, {**clear, **steward_env}), \
+                                mock.patch.object(self.ps, '_HERDR_SESSION', flag), \
+                                mock.patch('peer_steward_base._from_name', return_value=reported):
+                            for key in [key for key, value in os.environ.items() if key in clear and not value]:
+                                del os.environ[key]
+                            if how == 'watch':
+                                self.real_watch(harness, sid, target, target_env)
+                            else:
+                                self.assertEqual(self.real_wait(harness, sid, target, target_env,
+                                                                window[0] if how == 'wait-by-window' else None), 0)
+                        entries = self.marker()['targets']
+                        self.assertEqual((name in entries, sid in entries), (not same, True))
+                        self.assertEqual(check.real._notice_record('owner', old)['state'], 'pending' if same else 'rejected')
+                        self.assertEqual(check.delivered(), 1 if same else 0)
+                        if same:  # the recorded window stays
+                            self.assertEqual((entries[sid].get('pane'), entries[sid].get('server')),
+                                             (start.get('pane'), start.get('server')))
+                        else:  # the launch entry is still its own
+                            self.assertEqual(entries[name], {**start, **({'start_process': entries[name]['start_process']}
+                                                                         if harness == 'codex' else {})})
+
+    def test_a_reused_pane_id_or_another_server_is_a_new_target(self):
+        """The same pane id on another server, or a launched process proven gone, is not the
+        launch entry's window: the wait is a new target and takes the waiting notice back."""
+        from dispatch_contract_process import process_start_ticks
+        check = self.real_check(state='done')
+        alive = [os.getpid(), process_start_ticks(os.getpid())]
+        for number, (case, server, launched, same) in enumerate((
+                ('another-server', 'other', alive, False), ('launched-process-gone', 'default', [os.getpid(), '1'], False),
+                ('launched-process-alive', 'default', alive, True))):
+            with self.subTest(case=case):
+                name, sid, pane = 'L-' + case, 'sid-' + case, f'w9:p{number}'
+                self.assertTrue(f.peer_message.grant_steward('claude', 'owner', {
+                    'harness': 'codex', 'name': name, 'pane': pane, 'server': server, 'start_process': launched},
+                    'start', f.TS, source='start', steward_seat=None)['written'])
+                check.register()
+                old = check.waiting_notice()
+                self.ps._mark_observed('codex', sid, sid[:8], ('owner', 'claude'), pane=pane,
+                                       target_cwd=str(self.primary), server='default', steward_seat=None)
+                self.assertEqual(name in self.targets(), not same)
+                self.assertEqual(check.real._notice_record('owner', old)['state'], 'pending' if same else 'rejected')
+                self.assertEqual(check.delivered(), 1 if same else 0)
+
+    def test_held_check_or_delivery_locks_never_hold_the_grant_lock(self):
+        """Reviews B and R4: the take-back never waits on the check record lock (the runner unsends the
+        notice on its next pass), waits on the notice's delivery record lock for one second at most, and
+        never under the seat or grant lock. While another process holds one, `watch` and `unwatch`
+        answer within about a second and another steward's grant goes through. A notice not taken back
+        in time goes as it would have."""
+        import dispatch_pending_delivery as pending
+        self.settings(limit=4)
+        self.session('other-steward', self.primary)
+        check = self.real_check()
+        store, workers, chose = check.real._store(), [], check.real.chose_again
+
+        def recorded(*args, **kwargs):
+            workers.append(chose(*args, **kwargs))
+            return workers[-1]
+        for which, act in (('check-record', lambda: self.unwatch('codex:child-a')),
+                           ('delivery-record', lambda: self.mark('child-c')),
+                           ('delivery-record', lambda: self.unwatch('codex:child-b'))):
+            with self.subTest(lock=which, act=len(workers)), mock.patch.object(check.real, 'chose_again', side_effect=recorded):
+                check.register()
+                old = check.waiting_notice()
+                if which == 'check-record':
+                    lock = store._record_path(check.real.duty_id('claude', 'owner')).with_suffix('.lock')
+                else:
+                    record = pending.record_path(check.real._notice_root(), 'owner', old)
+                    lock = record.with_name(record.name[:-5] + pending._RECORD_LOCK_SUFFIX)
+                fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    started = time.monotonic()
+                    act()
+                    self.assertLess(time.monotonic() - started, 4)  # bounded: about a second at most
+                    mine = workers[-1]
+                    started = time.monotonic()
+                    other = f.peer_message.grant_steward('claude', 'other-steward', {
+                        'harness': 'codex', 'session_id': f'kid-{len(workers)}', 'name': 'kid'}, 'watch', f.TS,
+                        source='watch', steward_seat=None)
+                    self.assertEqual((other['status'] in ('granted', 'extended'), other['written']), (True, True))
+                    self.assertLess(time.monotonic() - started, 5)  # no grant-lock-timeout
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                mine.join(10)
+                taken = which == 'check-record'
+                self.assertEqual(check.real._notice_record('owner', old)['state'], 'rejected' if taken else 'pending')
+                self.assertEqual(check.delivered(), 0 if taken else 1)
+
+    def test_letting_go_a_target_in_another_repository_takes_nothing_back(self):
+        """As a wait or watch there is communication, so is letting it go (`unwatch`)."""
+        check = self.real_check()
+        self.session('far-x', self.other, harness='codex')
+        self.ps._mark_observed('codex', 'far-x', 'far-x', ('owner', 'claude'), target_cwd=str(self.other),
+                               steward_seat=None)
+        check.register()
+        check.waiting_notice()
+        self.assertEqual(self.unwatch('codex:far-x')[1].split()[0], 'steward-target=released')
+        self.assertNotIn('far-x', self.targets())
+        self.assertEqual(check.runner(100)['reason'], 'run-steward-check')  # still waiting
+        self.assertEqual(check.delivered(), 1)
 
     def test_a_watch_armed_during_the_release_keeps_its_entry(self):
         # `watch codex:child-a` arms again after the release's first pass, and grants
