@@ -3621,12 +3621,13 @@ def _settle_ended_seatless_recipient(watch_id, arm, root=None, *, census=None,
         watch_id, current, root, reason_override="steward-exited")
 
 
-def settle_steward_exited_watch(watch_id, *, reason="steward-exited"):
+def settle_steward_exited_watch(watch_id, *, reason="steward-exited", settle=True):
     """End one exact watch whose supervisor session is closed (idempotent).
 
     The same ``terminal_pending`` request a retire uses: a live observer is woken to
-    settle it, otherwise the receipt is written here. ``True`` once the watch has
-    (or is being given) its receipt; ``False`` when the arm is not readable."""
+    settle it, otherwise the receipt is written here (not ``settle``: the request alone, made
+    under a lock and settled after it). ``True`` once the watch has (or is being given) its
+    receipt; ``False`` when the arm is not readable."""
     paths = _watch_paths(watch_id)
     if paths.receipt.exists():
         return True
@@ -3641,7 +3642,7 @@ def settle_steward_exited_watch(watch_id, *, reason="steward-exited"):
         "server": arm.get("server") or "default",
         "agent": {key: expected.get(key, "-") for key in ("harness", "session_id", "pane")},
     })
-    return _settle_terminal_watch_if_unobserved(watch_id, arm, reason_override=reason)
+    return _settle_terminal_watch_if_unobserved(watch_id, arm, reason_override=reason) if settle else True
 
 
 def _settle_closed_watch(watch_id, arm, root=None, *, evidence=None, lock_held=False):
@@ -9790,7 +9791,7 @@ def _launch_entries_of(marker, target_harness, target_sid):
     return found
 
 
-def release_steward_target(steward_harness, steward_sid, target_harness, target_sid, screens=None):
+def release_steward_target(steward_harness, steward_sid, target_harness, target_sid, screens=None, before=None):
     """Let go of one target and keep the role: the inverse of `watch` (`peer-steward unwatch`).
 
     This steward's open watches of the target get their end requests first; then, under the
@@ -9806,12 +9807,15 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     of the window an entry or watch recorded that Fleet's window join gives the target's row; an
     ID with a row of its own (`_own_row`, the screen read before the locks; ``screens`` shares one
     read per harness across a panel SAVE or OFF) is its own target.
+    ``before`` (another steward's panel SAVE taking the target over, its claim's time) lets go of what is
+    no newer, its watches asked to end under the grant lock: an entry or watch of this steward's on it
+    since then keeps them all (``kept`` ``newer``), unless a follow (no new choice) renewed it.
     Returns ``{"status": released|none|failed, "watches", "marker": removed|kept|absent|failed,
     "reason"}``."""
     import dispatch_seat_handover as handover
     import session_tidy as tidy
     result = {"status": "none", "watches": 0, "marker": "absent", "reason": None}
-    me, keys, followed = {"harness": steward_harness, "sid": steward_sid}, [], []
+    me, keys, followed, ending = {"harness": steward_harness, "sid": steward_sid}, [], [], []
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
     screens = {} if screens is None else screens
@@ -9819,6 +9823,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     rows, locked = functools.cache(lambda: screens[target_harness] if target_harness in screens else screens.setdefault(
         target_harness, _live_keys(target_harness))), []
     live = lambda sid: _own_row(rows() if rows.cache_info().currsize or not locked else {}, target_harness, lineage, sid)  # noqa: E731
+    newer = lambda ts: before is not None and str(ts or "") > before  # noqa: E731 -- both `%Y-%m-%dT%H:%M:%SZ`
 
     @functools.cache
     def joined(pane):  # Fleet's window join on this process's endpoint, Herdr unasked: empty unless the target is there
@@ -9867,8 +9872,9 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
         keys[:] = sorted({str(row["seat_key"]) for row in held if row.get("seat_key")})
         asked = [ref["watch_id"] for ref in handover.resolved_watch_references(
             steward_harness, steward_sid, strict=True)  # a failed read is a failure, not "no watch"
-                 if aimed(ref.get("agent")) and not _watch_ending(_watch_paths(ref["watch_id"], root))]
-        for watch_id in asked:
+                 if aimed(ref.get("agent")) and not newer(ref.get("armed_ts"))
+                 and not _watch_ending(_watch_paths(ref["watch_id"], root))]
+        for watch_id in asked if before is None else ():  # a takeover asks under the grant lock (below)
             result["watches"] += settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED)
         entries = merged(_read_json(path), [row for row in held if row.get("origin") != me])
         launched = _launch_entries_of({"targets": entries}, target_harness, target_sid)
@@ -9905,6 +9911,11 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
                 result.update(marker="kept", reason="rewatched")
             drop = [key for key, entry in targets.items() if isinstance(entry, dict) and (
                 aimed(entry) or launched.get(key) == entry)] if result["marker"] != "kept" else []
+            if not followed and any(newer(targets[key].get("ts")) for key in drop):  # (`before`) a claim since keeps them
+                drop = []
+                result.update(marker="kept", reason="newer")
+            ending[:] = asked if before is not None and result["marker"] != "kept" else []  # a watch reused since asks here too
+            [settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED, settle=False) for watch_id in ending]
             if drop:
                 for key in drop:
                     targets.pop(key)
@@ -9940,6 +9951,10 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     except Exception as exc:  # noqa: BLE001 - the caller (the panel) gets an answer, never a traceback
         result.update(status="failed", marker=step[0], reason=f"{step[1]}:{type(exc).__name__}")
         return result
+    finally:  # each end request made under the locks is settled after them, even on a failure
+        for watch_id in ending:
+            with contextlib.suppress(Exception):
+                result["watches"] += settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED)
     if result["marker"] == "removed" and taking:  # after the seat and grant locks, for a second at most
         taking.join(1.0)
     if result["watches"] or result["marker"] == "removed":

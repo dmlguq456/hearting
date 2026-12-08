@@ -1225,7 +1225,13 @@ class _TargetClear:
     PANE = '%t'
 
     def setUp(self):
-        super().setUp()
+        self.world()
+        self.opened('x', 'startup')
+        self.first = self.arm('x')
+
+    def world(self):
+        """The window, the target's native stand-ins, the recorded observer and Herdr, Fleet's screen (`_Takeover` too)."""
+        f.GrantFixture.setUp(self)
         import dispatch_seat_handover as handover
         import session_tidy as tidy
         import session_tidy_clear as clear
@@ -1288,8 +1294,6 @@ class _TargetClear:
         patcher = mock.patch.object(self.ps.peer_message, '_steward_grant_lock', grant_lock)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.opened('x', 'startup')
-        self.first = self.arm('x')
 
     def opened(self, sid, source, before=None):
         """<harness>:<sid> starts in the target window (its hook's ledger row) and Fleet lists it,
@@ -1310,17 +1314,17 @@ class _TargetClear:
         harness, sid = target.split(':', 1)
         return {'harness': harness, 'session_id': sid, 'pane': self.PANE}, None
 
-    def arm(self, sid, steward='a1', pane=None):
-        """``steward`` watches <harness>:<sid> from its window, as `watch --until idle` armed it."""
-        watch_id = (sid * 16)[:16]
+    def arm(self, sid, steward='a1', pane=None, harness='claude', key=None, seated=True):
+        """``steward`` (a ``harness`` session) watches <harness>:<sid> from its window (none unless ``seated``), as `watch
+        --until idle` armed it; its watch ID is made of ``key`` (else ``sid``)."""
+        watch_id, seat = ((key or sid) * 16)[:16], self.seat if seated else None
         agent = {'harness': self.h, 'session_id': sid, 'name': sid, 'pane': pane or self.PANE}
         self.ps._watch_paths(watch_id, self.root).arm.write_text(json.dumps({
             'schema_version': 1, 'watch_id': watch_id, 'target': f'{self.h}:{sid}', 'server': 'default',
             'armed_ts': f.TS, 'refs': [], 'until': ['idle'], 'timeout': 3600000, 'wake': 'hook',
-            'wake_requested': 'auto', 'steward': {'harness': 'claude', 'session_id': steward, 'project': 'alpha'},
-            'steward_seat': self.seat.as_dict(), 'agent': agent}))
-        result = f.peer_message.grant_steward('claude', steward, agent, 'watch', f.TS, source='watch',
-                                              steward_seat=self.seat)
+            'wake_requested': 'auto', 'steward': {'harness': harness, 'session_id': steward, 'project': 'alpha'},
+            'steward_seat': seat and seat.as_dict(), 'agent': agent}))
+        result = f.peer_message.grant_steward(harness, steward, agent, 'watch', f.TS, source='watch', steward_seat=seat)
         self.assertTrue(result['written'], result)
         return watch_id
 
@@ -2277,6 +2281,353 @@ class _TargetClear:
         unreadable.unlink()
         self.runner_pass()
         self.assert_followed_to(new)
+
+
+def later(seconds=60):
+    """A time after now, in the one form every steward entry and watch carries."""
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + seconds))
+
+
+class _Takeover:
+    """Scene 4 (12-08): steward B checks target X in the panel and saves. Another steward A of the repository who held X
+    before ends its entry and its watch on X, stays a steward of no target, and is told once; the screen is B's from then on.
+
+    The real panel save (`session_shell._panel_steward`: `steward on`, `watch`, `release_steward_target`, Fleet's own list)
+    and the takeover it ends with, the real grant and release, and Fleet's `_role_winners` for the screen. `_TargetClear`'s
+    world stands in for X's native row and address, its observer and Herdr; a steward's seat is not proven (none), and what
+    `peer-steward prompt` would seal is recorded (``told``): nothing reaches a window."""
+    stewards = None  # ((A's harness, A's ID), (B's harness, B's ID))
+    PANE = _TargetClear.PANE
+    world, opened, resolve, arm, winners, receipt, clear, replaced = (
+        _TargetClear.world, _TargetClear.opened, _TargetClear.resolve, _TargetClear.arm, _TargetClear.winners,
+        _TargetClear.receipt, _TargetClear.clear, _TargetClear.replaced)
+
+    def setUp(self):
+        self.world()
+        (self.A, self.B), self.told = self.stewards, []
+        for harness, sid in self.stewards:
+            self.session(sid, self.primary, harness=harness)
+        self.opened('x', 'startup')
+        self.first = self.arm('x', steward=self.A[1], harness=self.A[0])
+        self.assertEqual(self.winners(), {'x': self.A[1]})
+
+    def panel(self, who, *changes):
+        """``who`` saves the panel with each ``(sid, checked)`` of X's harness changed; the answer's ``(sid, ok, reason)``."""
+        import session_shell
+
+        def prompt(args, resolved_recipient=None):
+            self.told.append((resolved_recipient['harness'], resolved_recipient['session_id'], args.text, args.ref))
+            print('prompted=queued target=%s ref=r%d' % (args.target, len(self.told)))
+            return 0
+        with mock.patch.dict(sys.modules, {'hearting_shell_peer_steward': self.ps}), \
+                mock.patch.object(self.ps, '_current_session_identity', self.ps._current_session_identity), \
+                mock.patch.object(self.ps, '_steward_seat', return_value=None), \
+                mock.patch.object(self.ps, 'cmd_prompt', side_effect=prompt), \
+                mock.patch('session_tidy.codex_pane_for_session', return_value=None), \
+                mock.patch.object(session_shell, 'answer_attachment_current', return_value=True):
+            answer = session_shell._panel_steward({'harness': who[0], 'sid': who[1]}, {'step': 'save', 'changes': [
+                {'harness': self.h, 'sid': sid, 'want': want} for sid, want in changes]})
+        self.assertTrue(answer['ok'], answer)
+        return [(row['sid'], row['ok'], row['reason']) for row in answer['results']]
+
+    def cli(self, who, ts=None, *options):
+        """``who`` runs `peer-steward watch <harness>:x [options]` itself (at ``ts``)."""
+        with mock.patch.object(self.ps, '_current_session_identity', return_value=(who[1], who[0])), \
+                mock.patch.object(self.ps, '_steward_seat', return_value=None), \
+                mock.patch.object(self.ps, '_utc_now', return_value=ts or self.ps._utc_now()), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.ps.cmd_watch(self.ps.build_parser().parse_args(['watch', f'{self.h}:x', *options])), 0,
+                             out.getvalue())
+
+    def waits(self, who, ts):
+        """``who``'s `wait` on X answered at ``ts``: the entry it writes (`_mark_observed`), with no watch."""
+        with mock.patch.object(self.ps, '_utc_now', return_value=ts), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.ps._mark_observed(self.h, 'x', 'x', from_identity=(who[1], who[0]), pane=self.PANE,
+                                                   steward_seat=None)['written'])
+
+    def while_taking_over(self, act, start=False):
+        """``act`` runs as the takeover's release of A starts (``start``: Fleet's claim table read, nothing of A's ended
+        yet), else as it is about to take the grant lock: A's older watch asked to end, the entries not judged yet."""
+        real, lock, steps = self.ps.release_steward_target, self.ps.peer_message._steward_grant_lock, []
+
+        def release(*args, **kwargs):
+            if start and kwargs.get('before'):
+                act()
+            steps.append(not start and kwargs.get('before'))
+            return real(*args, **kwargs)
+
+        @contextlib.contextmanager
+        def grant_lock(*args, **kwargs):
+            if steps and steps[-1]:
+                steps.append(None)
+                act()
+            with lock(*args, **kwargs):
+                yield
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(self.ps, 'release_steward_target', side_effect=release))
+        stack.enter_context(mock.patch.object(self.ps.peer_message, '_steward_grant_lock', grant_lock))
+        return stack
+
+    def held(self, who):
+        path = f.peer_message.steward_marker_path(*who)
+        return set(json.loads(path.read_text())['targets']) if path.exists() else None
+
+    def watching(self):
+        """``(steward, target)`` of each open watch."""
+        return sorted((arm['steward']['session_id'], arm['agent']['session_id']) for watch_id, arm in self.ps._watch_entries(self.root)
+                      if not self.ps._watch_ending(self.ps._watch_paths(watch_id, self.root)))
+
+    def told_to(self, who):
+        return [(text, ref) for harness, sid, text, ref in self.told if (harness, sid) == who]
+
+    def test_1_a_panel_save_takes_x_over_and_tells_the_earlier_steward_once(self):
+        self.assertEqual(self.panel(self.B, ('x', True)), [('x', True, '')])
+        self.assertEqual((self.winners(), self.held(self.A), self.watching()), ({'x': self.B[1]}, {'-'}, [(self.B[1], 'x')]))
+        self.assertEqual(self.receipt(self.first)['reason'], 'target-released')
+        marker = json.loads(f.peer_message.steward_marker_path(*self.A).read_text())
+        self.assertTrue(f.peer_message.is_steward_marker(marker))   # A stays a steward, of no target
+        (text, ref), = self.told_to(self.A)
+        self.assertEqual(ref, ['steward-panel'])
+        self.assertIn(f'{self.B[0]}:{self.B[1]}', text)
+        self.assertIn(f'{self.h}:x', text)
+        self.panel(self.B)   # SAVE again: nothing older is left, and A is told nothing more
+        self.assertEqual((self.winners(), len(self.told_to(self.A))), ({'x': self.B[1]}, 1))
+
+    def test_2_x_let_go_afterwards_has_no_steward_and_never_goes_back_to_a(self):
+        self.panel(self.B, ('x', True))
+        self.assertEqual(self.panel(self.B, ('x', False)), [('x', True, '')])
+        self.assertEqual((self.winners(), self.watching(), self.held(self.A), self.held(self.B)), ({}, [], {'-'}, {'-'}))
+
+    def test_3a_a_watch_a_makes_after_the_save_stays_and_the_screen_is_as(self):
+        self.panel(self.B, ('x', True))
+        self.cli(self.A, later())
+        self.panel(self.B)   # SAVE again: the later act wins
+        self.assertEqual((self.winners(), self.held(self.A), self.watching()),
+                         ({'x': self.A[1]}, {'-', 'x'}, sorted([(self.A[1], 'x'), (self.B[1], 'x')])))
+        self.assertEqual(len(self.told_to(self.A)), 1)
+
+    def test_3b_a_watch_a_makes_while_the_takeover_runs_stays(self):
+        with self.while_taking_over(lambda: self.cli(self.A, later())):
+            self.panel(self.B, ('x', True))
+        self.assertEqual((self.winners(), self.held(self.A), self.told_to(self.A)), ({'x': self.A[1]}, {'x'}, []))
+        self.assertIn((self.A[1], 'x'), self.watching())
+
+    def test_3c_a_wait_a_answers_while_the_takeover_runs_is_judged_under_the_grant_lock(self):
+        with self.while_taking_over(lambda: self.waits(self.A, later())):
+            self.panel(self.B, ('x', True))
+        self.assertEqual((self.winners(), self.held(self.A), self.told_to(self.A)), ({'x': self.A[1]}, {'x'}, []))
+
+    def test_3d_a_watching_x_again_on_its_open_watch_as_the_takeover_starts_keeps_that_watch(self):
+        with self.while_taking_over(lambda: self.cli(self.A, later(), '--until', 'idle'), start=True):
+            self.panel(self.B, ('x', True))
+        self.assertEqual((self.winners(), self.held(self.A), self.told_to(self.A)), ({'x': self.A[1]}, {'x'}, []))
+        self.assertIn((self.A[1], 'x'), self.watching())
+        self.assertFalse(self.ps._watch_paths(self.first, self.root).receipt.exists())   # the same watch, still open
+
+    def test_3e_a_watch_a_is_arming_as_the_takeover_starts_keeps_x_for_a(self):
+        """A `watch` writes its arm before its grant: one A has armed since B's claim, its entry not written yet, stays."""
+        def arming():
+            arm = json.loads(self.ps._watch_paths(self.first, self.root).arm.read_text())
+            self.ps._watch_paths('e' * 16, self.root).arm.write_text(json.dumps(dict(arm, watch_id='e' * 16, armed_ts=later())))
+        with self.while_taking_over(arming, start=True):
+            self.panel(self.B, ('x', True))
+        self.assertEqual((self.held(self.A), self.told_to(self.A)), ({'x'}, []))
+        self.assertIn((self.A[1], 'x'), self.watching())
+
+    def test_4a_a_save_whose_role_is_refused_leaves_a_as_it_was(self):
+        self.session('sc', self.primary)   # a third steward fills the repository's two
+        self.assertEqual(f.peer_message.grant_steward('claude', 'sc', f.EXPLICIT_TO, 'explicit', f.TS, source='explicit',
+                                                      steward_seat=None)['status'], 'granted')
+        self.assertEqual(self.panel(self.B, ('x', True)), [('x', False, 'limited')])
+        self.assertEqual((self.winners(), self.held(self.A), self.watching(), self.told_to(self.A)),
+                         ({'x': self.A[1]}, {'x'}, [(self.A[1], 'x')], []))
+
+    def test_4b_a_save_whose_watch_finds_no_target_leaves_a_as_it_was(self):
+        self.current = 'elsewhere'   # X's address answers no native session
+        self.assertEqual(self.panel(self.B, ('x', True)), [('x', False, 'not-watched')])
+        self.assertEqual((self.winners(), self.held(self.A), self.watching(), self.told_to(self.A)),
+                         ({'x': self.A[1]}, {'x'}, [(self.A[1], 'x')], []))
+
+    def test_5_a_watch_b_runs_itself_takes_nothing_over(self):
+        self.cli(self.B)
+        self.assertEqual((self.winners(), self.held(self.A), self.told), ({'x': self.B[1]}, {'x'}, []))
+        self.assertEqual(self.watching(), sorted([(self.A[1], 'x'), (self.B[1], 'x')]))
+        self.panel(self.B)   # (r1 P7) B's next SAVE leaves X as it was: it takes nothing over either
+        self.assertEqual((self.held(self.A), self.told_to(self.A)), ({'x'}, []))
+        self.assertEqual(self.watching(), sorted([(self.A[1], 'x'), (self.B[1], 'x')]))
+        self.assertEqual(self.ps.release_steward_target(*self.B, self.h, 'x')['status'], 'released')
+        self.assertEqual(self.winners(), {'x': self.A[1]})   # (as before: watches from the CLI share the target)
+
+    def test_6_another_repositorys_steward_keeps_its_claim(self):
+        self.session('sd', self.other)
+        self.arm('x', steward='sd', key='d', seated=False)
+        self.panel(self.B, ('x', True))
+        self.assertEqual((self.winners(), self.held(self.A), self.held(('claude', 'sd'))), ({'x': self.B[1]}, {'-'}, {'x'}))
+        self.assertEqual((self.watching(), self.told_to(('claude', 'sd'))), (sorted([(self.B[1], 'x'), ('sd', 'x')]), []))
+
+    def test_7_a_workers_wait_for_its_launcher_is_no_claim_to_take_over(self):
+        """X launched worker W, which waits for X; steward E has supervised W since. X is no steward on the screen, so
+        it is a target: B takes it over from A, and W's wait for X stays."""
+        self.settings(limit=8)
+        worker = {'harness': 'claude', 'session_id': 'w', 'name': 'w'}
+        for sid in ('w', 'se'):
+            self.session(sid, self.primary)
+        for args in ((self.h, 'x', worker, 'start', f.TS), ('claude', 'se', worker, 'watch', '2026-10-28T00:00:00Z')):
+            self.assertTrue(f.peer_message.grant_steward(*args, source=args[3], steward_seat=None)['written'])
+        self.arm('x', steward='w', key='w', seated=False)
+        self.assertEqual(self.winners(), {'x': self.A[1], 'w': 'se'})
+        self.panel(self.B, ('x', True))
+        self.assertEqual((self.winners(), self.held(self.A), self.held(('claude', 'w'))), ({'x': self.B[1], 'w': 'se'}, {'-'}, {'x'}))
+        self.assertEqual((self.watching(), self.told_to(('claude', 'w'))), (sorted([(self.B[1], 'x'), ('w', 'x')]), []))
+        self.assertEqual(len(self.told_to(self.A)), 1)
+
+
+    # -- review r1 (12-08): only what this SAVE checks; a follow is no new claim; one order; the steward shown is told ---
+
+    def taken_over(self, target='x', steward=None):
+        """B holds ``target`` alone on the screen (its watch there too: a /clear follows it); A (``steward``: the one the
+        screen showed) keeps no entry or watch on it and was told once."""
+        self.assertEqual((self.winners(), self.held(self.A), self.watching()), ({target: self.B[1]}, {'-'}, [(self.B[1], target)]))
+        self.assertEqual(len(self.told_to(steward or self.A)), 1)
+
+    def second_notice(self, stamp=None):
+        """A's panel watch tells its first notice (X idle) and its observer arms it once more (#2206 `again`), a second
+        after B's claim (``stamp``): a follow, no new choice."""
+        paths = self.ps._watch_paths(self.first, self.root)
+        arm = json.loads(paths.arm.read_text())
+        receipt = {'watch_id': self.first, 'state': 'idle', 'agent': arm['agent'], 'steward': arm['steward'],
+                   'armed_ts': arm['armed_ts'], 'done_ts': later(), 'reason': None}
+        self.ps._write_json_atomic(paths.receipt, receipt)
+        with mock.patch.object(self.ps, '_utc_now', return_value=stamp or later()):
+            self.assertEqual(self.ps._follow_successor(self.first, arm, {**receipt, 'successor_session_id': 'x'},
+                                                       told={'state': 'idle', 'turn': None}), 0)
+
+    def test_8a_a_second_notice_rearm_before_the_claims_are_read_is_no_new_claim(self):
+        """(r1 P1) The re-arm lands between B's watch and the claim table's read: A's entry keeps the time X was chosen."""
+        real, done = f.fleet_steward.role_targets, []
+
+        def read(*args, **kwargs):
+            if kwargs.get('_claims') is not None and not done:
+                done.append(self.second_notice())
+            return real(*args, **kwargs)
+        with mock.patch.object(f.fleet_steward, 'role_targets', side_effect=read):
+            self.panel(self.B, ('x', True))
+        self.taken_over()
+
+    def test_8b_a_second_notice_rearm_as_the_release_starts_is_no_new_claim(self):
+        """(r1 P1b) The re-arm lands as A's release starts: its watch ends with the release, A's X goes."""
+        with self.while_taking_over(self.second_notice, start=True):
+            self.panel(self.B, ('x', True))
+        self.taken_over()
+
+    def test_8c_a_clear_follow_as_the_release_starts_is_no_new_claim(self):
+        """(r1) X /clears to X2 as A's release starts and A's watch follows it there: the follow ends, A's X2 entry goes."""
+        def cleared():
+            self.clear('x', 'x2')
+            with mock.patch.object(self.ps, '_utc_now', return_value=later()):
+                self.replaced(self.first)
+            self.assertIn((self.A[1], 'x2'), self.watching())
+        with self.while_taking_over(cleared, start=True):
+            self.panel(self.B, ('x', True))
+        self.taken_over('x2')
+
+    def test_8d_after_as_own_clear_its_successors_second_notice_rearm_is_no_new_claim_either(self):
+        """A /clears first (seat handover A -> A2, A2 holds X through the relation); A2's re-arm as the release starts writes
+        a new entry of A2's own, renewed by a follow alone: the relation and that entry go, and A2 is told."""
+        (harness, a1), a2 = self.A, self.A[1] + '2'
+        with self.tidy.seat_lock(self.seat.key):
+            self.ho.write_snapshot_locked(self.tidy.session_seat(self.seat, harness, a1), harness, a1, now=time.time())
+        self.tidy._append_ledger_entry(self.seat, {'ts': time.time(), 'harness': harness, 'sid': a2, 'event': 'start',
+                                                   'source': 'clear'})
+        with self.tidy.seat_lock(self.seat.key):
+            self.ho._record_locked(self.seat, harness, a2, 'start', 'clear', time.time())
+        self.rows[:] = [row for row in self.rows if (row.harness, row.session_id) != self.A]
+        self.session(a2, self.primary, harness=harness)
+        self.assertEqual(self.winners(), {'x': a2})
+        with self.while_taking_over(self.second_notice, start=True):
+            self.panel(self.B, ('x', True))
+        self.assertEqual((self.winners(), self.held((harness, a2)), self.watching()), ({'x': self.B[1]}, {'-'}, [(self.B[1], 'x')]))
+        self.assertEqual((len(self.told_to((harness, a2))), self.told_to(self.A)), (1, []))
+
+    def test_9_a_watching_x_again_on_its_open_watch_after_its_watches_were_read_keeps_that_watch(self):
+        """(r1 P2) A's reuse lands after the release read A's watches, before its locks: the end request is made under the
+        grant lock after the entries are judged, so A's newer claim keeps its watch."""
+        import dispatch_seat_handover as handover
+        real, done = handover.resolved_watch_references, []
+
+        def refs(harness, sid, *args, **kwargs):
+            if kwargs.get('strict') and (harness, sid) == self.A and not done:
+                done.append(self.cli(self.A, later(), '--until', 'idle'))
+            return real(harness, sid, *args, **kwargs)
+        with mock.patch.object(handover, 'resolved_watch_references', side_effect=refs):
+            self.panel(self.B, ('x', True))
+        self.assertEqual((self.winners(), self.held(self.A), self.told_to(self.A)), ({'x': self.A[1]}, {'x'}, []))
+        self.assertFalse(self.ps._watch_paths(self.first, self.root).receipt.exists())   # the same watch, still open
+        self.assertIn((self.A[1], 'x'), self.watching())
+
+    def test_10_the_steward_the_screen_shows_is_told_when_its_old_ids_marker_goes(self):
+        """(r1 P4) A's watch has no seat; A resumed as A2 and Fleet joins A's marker to A2's row: the marker goes, A2 is told."""
+        (harness, a1), a2 = self.A, self.A[1] + '2'
+        self.ps._watch_paths(self.first, self.root).arm.unlink()
+        f.peer_message.steward_marker_path(*self.A).unlink()
+        self.first = self.arm('x', steward=a1, harness=harness, seated=False)
+        self.rows[:] = [row for row in self.rows if (row.harness, row.session_id) != self.A]
+        self.rows.append(SimpleNamespace(harness=harness, session_id=a2, cwd=str(self.primary), session_aliases=[a1]))
+        self.assertEqual(self.winners(), {'x': a2})
+        self.panel(self.B, ('x', True))
+        self.assertEqual((self.winners(), self.held(self.A)), ({'x': self.B[1]}, {'-'}))
+        self.assertEqual((self.told_to(self.A), len(self.told_to((harness, a2)))), ([], 1))
+
+    def test_11_a_claim_in_the_same_second_as_bs_is_no_newer(self):
+        """(r1 P5) A watched X again in the very second B saves: B's SAVE takes it over, and letting X go leaves it to none."""
+        stamp = later(5)
+        self.cli(self.A, stamp, '--until', 'idle')
+        with mock.patch.object(self.ps, '_utc_now', return_value=stamp):
+            self.panel(self.B, ('x', True))
+        self.taken_over()
+        self.panel(self.B, ('x', False))
+        self.assertEqual(self.winners(), {})
+
+    def test_12_a_takeover_cut_off_finishes_when_x_is_checked_again(self):
+        real = self.ps.release_steward_target
+        with mock.patch.object(self.ps, 'release_steward_target', side_effect=lambda *a, **k: {
+                'status': 'failed', 'watches': 0, 'marker': 'failed', 'reason': 'cut-off'} if k.get('before') else real(*a, **k)):
+            self.panel(self.B, ('x', True))
+        self.assertEqual((self.held(self.A), self.told_to(self.A)), ({'x'}, []))
+        self.panel(self.B)   # a SAVE that leaves X as it was does not finish it
+        self.assertEqual(self.held(self.A), {'x'})
+        self.panel(self.B, ('x', False))
+        self.panel(self.B, ('x', True))
+        self.taken_over()
+
+    def test_13_a_save_with_nothing_to_take_over_reads_the_screen_as_on_main(self):
+        """(r1 cost) The list before and after are the SAVE's only screen reads, as on main (its steps without the takeover):
+        the takeover reads the list's."""
+        import session_shell
+        self.panel(self.B, ('x', True))
+        self.panel(self.B, ('x', False))   # nobody holds X now
+
+        def reads(*changes, main=False):
+            del self.reads[:]
+            with mock.patch.object(session_shell, '_take_over', return_value=[]) if main else contextlib.nullcontext():
+                self.panel(self.B, *changes)
+            return self.reads.count('screen'), self.reads.count('screen-under-lock')
+        # A new check nobody else holds, a SAVE of nothing, and the check taken off; then the same as on main.
+        counts = [[reads(('x', True), main=main), reads(main=main), reads(('x', False), main=main)] for main in (False, True)]
+        self.assertEqual(counts[0], counts[1])
+        self.assertEqual([under for _screen, under in counts[0]], [0, 0, 0])
+
+
+class ClaudeToCodexTakeoverTest(_Takeover, f.GrantFixture):
+    harness, stewards = 'opencode', (('claude', 'sa'), ('codex', 'sb'))
+
+
+class CodexToOpenCodeTakeoverTest(_Takeover, f.GrantFixture):
+    harness, stewards = 'claude', (('codex', 'sa'), ('opencode', 'sb'))
+
+
+class OpenCodeToClaudeTakeoverTest(_Takeover, f.GrantFixture):
+    harness, stewards = 'codex', (('opencode', 'sa'), ('claude', 'sb'))
 
 
 class ClaudeTargetClearTest(_TargetClear, f.GrantFixture):
