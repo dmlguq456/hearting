@@ -121,7 +121,10 @@ class ShellBoxRowsTests(unittest.TestCase):
         self.assertEqual(rows[0]["tail"], [])           # Codex keeps no output file
         self.write(path, [
             self.codex_command(t0 - 50, t0 - 40, "git status", 0),                # before the yield: not the cell's
-            self.codex_command(t0 + 1, NOW - 100, "pytest -x tests --password=pw", 3),
+            self.codex_command(t0 + 1, NOW - 100, "pytest -x tests --password=pw", 3)])
+        rows = read()                                    # named, and still running: a name never ends the cell
+        self.assertEqual([(r["state"], r["exit"], r["command"]) for r in rows], [("running", None, "pytest -x tests [redacted]")])
+        self.write(path, [
             self.codex_call("wait", "w-1", NOW - 99, {"cell_id": "3", "yield_time_ms": 30000}),
             self.codex_output("w-1", NOW - 98, "Script completed", listed=False)])
         rows = read()
@@ -133,6 +136,25 @@ class ShellBoxRowsTests(unittest.TestCase):
                           self.codex_output("w-2", NOW - 19, "Script failed", listed=False)])
         failed = read()[0]
         self.assertEqual((failed["state"], failed["failed"], failed["exit"], failed["cell"], failed["command"]), ("done", True, None, "g1:7", None))
+
+    def test_codex_named_cell_ends_on_its_wait_failed_and_leaves_after_fifteen_minutes(self):
+        # (review of #2211: a named cell read as done at once, its later `wait` dropped, and it never left)
+        path, t0 = self.root / "rollout.jsonl", NOW - 3000
+        user_shell = dict(self.codex_command(t0, t0 + 50, "rm -rf build", 1))
+        user_shell["payload"] = dict(user_shell["payload"], item=dict(user_shell["payload"]["item"], source="user_shell"))
+        self.write(path, [self.codex_call("exec", "c-1", t0), self.codex_output("c-1", t0 + 10, "Script running with cell ID 5"),
+                          user_shell])                    # the person's own `!` command is not the cell's
+        read = lambda at: shell_jobs.panel_shell_rows(shell_jobs.read_codex_jobs(str(path), session_id="thr-a", now=at), now=at)
+        self.assertEqual([(r["state"], r["command"]) for r in read(t0 + 60)], [("running", None)])
+        self.write(path, [self.codex_command(t0 + 1, t0 + 100, "make build", 0)])
+        self.assertEqual([(r["state"], r["exit"], r["command"]) for r in read(t0 + 110)], [("running", None, "make build")])
+        self.write(path, [self.codex_call("wait", "w-5", t0 + 119, {"cell_id": "5"}),
+                          self.codex_output("w-5", t0 + 120, "Script failed", listed=False)])
+        done = read(t0 + 130)
+        self.assertEqual([(r["state"], r["failed"], r["exit"], r["command"], r["elapsed_s"]) for r in done],
+                         [("done", True, 0, "make build", 120)])
+        self.assertEqual(len(read(t0 + 120 + 14 * 60)), 1)
+        self.assertEqual(read(t0 + 120 + 16 * 60), [])     # Fleet's 15 minutes after its end
 
     def test_codex_command_two_open_cells_could_own_names_neither(self):
         path = self.root / "rollout.jsonl"
@@ -152,6 +174,77 @@ class ShellBoxRowsTests(unittest.TestCase):
         self.write(other, [self.codex_call("exec", "c-1", t0), self.codex_output("c-1", t0 + 5, "Script running with cell ID 1"),
                            self.codex_command(t0, NOW - 10, "make all", 0)])
         self.assertIsNone(shell_jobs.read_codex_jobs(str(other), session_id="thr-b", now=NOW)[0]["command"])
+
+    def test_claude_queued_attachment_notifications_end_their_tasks_first_one_counts(self):
+        # (review of #2211: a third of real ends come only as this attachment, several blocks at times; `killed` too)
+        path = self.root / "claude.jsonl"
+        rows = []
+        for n in (1, 2, 3, 4):
+            rows += [{"type": "assistant", "sessionId": "sid-a", "timestamp": iso(NOW - 900), "message": {"content": [
+                {"type": "tool_use", "name": "Bash", "id": "toolu_0%d" % n, "input": {"command": "job %d" % n, "run_in_background": True}}]}},
+                     {"type": "user", "sessionId": "sid-a", "timestamp": iso(NOW - 899), "toolUseResult": {"backgroundTaskId": "bgtask0%d" % n},
+                      "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_0%d" % n, "content": "Running in background"}]}}]
+        block = lambda n, status, summary: ("<task-notification><task-id>bgtask0%d</task-id><tool-use-id>toolu_0%d</tool-use-id>"
+                                            "<output-file>/tmp/x/tasks/bgtask0%d.output</output-file><status>%s</status>"
+                                            "<summary>%s</summary></task-notification>" % (n, n, n, status, summary))
+        queued = lambda at, *blocks: {"type": "attachment", "sessionId": "sid-a", "timestamp": iso(at), "attachment": {
+            "type": "queued_command", "origin": {"kind": "task-notification", "producer": "session-task"}, "commandMode": "task-notification",
+            "prompt": "\n".join(blocks)}}
+        rows += [queued(NOW - 300, block(1, "completed", "Background command finished with exit code 0"),
+                        block(2, "killed", "Background command was stopped")),
+                 queued(NOW - 200, block(3, "failed", "Background command failed with exit code 2")),
+                 # the same end again, later, as the system turn: the first one counts
+                 {"type": "user", "sessionId": "sid-a", "timestamp": iso(NOW - 100), "promptSource": "system", "turnOrigin": "task_notification",
+                  "origin": {"kind": "task-notification", "producer": "session-task"},
+                  "message": {"content": block(3, "completed", "Background command finished with exit code 0")}},
+                 # an older release's turn marks its origin's kind alone
+                 {"type": "user", "sessionId": "sid-a", "timestamp": iso(NOW - 50), "promptSource": "system",
+                  "origin": {"kind": "task-notification"}, "message": {"content": block(4, "completed", "exit code 0")}},
+                 # another session's or another producer's attachment ends nothing
+                 dict(queued(NOW - 90, block(1, "failed", "exit code 9")), sessionId="sid-b"),
+                 {**queued(NOW - 80, block(2, "failed", "exit code 9")), "attachment": {
+                     **queued(0, "")["attachment"], "origin": {"kind": "human"}, "prompt": block(2, "failed", "exit code 9")}}]
+        self.write(path, rows)
+        done = shell_jobs.panel_shell_rows(shell_jobs.read_claude_jobs(str(path), session_id="sid-a", now=NOW), now=NOW)
+        self.assertEqual(sorted((r["command"], r["state"], r["exit"], r["failed"], r["completed_at"]) for r in done), [
+            ("job 1", "done", 0, False, shell_jobs.parse_time(iso(NOW - 300))),
+            ("job 2", "done", None, True, shell_jobs.parse_time(iso(NOW - 300))),
+            ("job 3", "done", 2, True, shell_jobs.parse_time(iso(NOW - 200))),
+            ("job 4", "done", 0, False, shell_jobs.parse_time(iso(NOW - 50)))])
+
+    def test_secrets_never_reach_a_row_or_fleets_tail(self):
+        # (review of #2211: only `name=value` forms were hidden)
+        secrets = ["ghp_" + "a1" * 18, "sk-proj-" + "Zx9" * 8, "AKIA" + "ABCDEFGHIJKLMNOP", '{"password": "hunter2"}',
+                   "'api_key': 'k3y-v4lue'", "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.sig", "https://deploy:pa55w0rd@git.example.com/r",
+                   "curl -H 'Bearer abcdefgh12345678' x", "export GITHUB_TOKEN=gho_" + "b" * 30]
+        leaked = ("s3cr3tvalue", "a1" * 18, "Zx9" * 8, "ABCDEFGHIJKLMNOP", "hunter2", "k3y-v4lue", "eyJhbGci", "pa55w0rd", "abcdefgh12345678", "b" * 30)
+        output = self.root / "secret.output"
+        output.write_text("\n".join(secrets[-3:]) + "\napi key: s3cr3tvalue\n")
+        jobs = [shell_jobs.normalize_job({"harness": "claude", "session_id": "s", "source_generation": "1", "source_locator": "/x",
+                                          "native_id": "t%d" % n, "native_status": "running", "started_at": NOW - 10, "output_path": str(output),
+                                          "command": "deploy " + text, "description": "Use " + text}, now=NOW)
+                for n, text in enumerate(secrets)]
+        rows = shell_jobs.panel_shell_rows(jobs, now=NOW)
+        shown = json.dumps(rows)
+        for secret in leaked:
+            self.assertNotIn(secret, shown)
+        self.assertEqual(rows[0]["tail"][-1], "[redacted]")     # a line Fleet would skip as a secret goes whole
+        self.assertIn("https://[redacted]@git.example.com/r", shown)
+        from fleet import render_status
+        for job in jobs:
+            job.update(background_state="confirmed", background_source="t", current_generation_valid=True,
+                       current_execution_state="running", current_execution_source="t", current_execution_at=NOW)
+            tail = render_status._background_shell_tail(SimpleNamespace(shell_jobs=[job]), now=NOW, width=200)
+            self.assertTrue(tail and not any(secret in tail for secret in leaked), tail)
+
+    def test_unknown_rows_leave_fifteen_minutes_after_their_last_evidence(self):
+        def job(native_id, **fields):
+            return shell_jobs.normalize_job({"harness": "claude", "session_id": "s", "source_generation": "1", "source_locator": "/x",
+                                             "native_id": native_id, "native_status": "acknowledged", "started_at": NOW - 7200, **fields}, now=NOW)
+        rows = shell_jobs.panel_shell_rows([job("old"), job("heard", native_event_at=NOW - 14 * 60),
+                                            job("cell", native_status="running", harness="codex")], now=NOW)
+        self.assertEqual([(r["state"], r["started_at"]) for r in rows], [("running", NOW - 7200), ("unknown", NOW - 7200)])
+        self.assertEqual(len(rows), 2)                     # `old` left; the inferred running cell stays
 
     # 3 ---------------------------------------------------------------------------------------------
     def test_opencode_v2_background_shell_runs_then_exits_with_its_code(self):
@@ -196,6 +289,11 @@ class ShellBoxRowsTests(unittest.TestCase):
         self.assertEqual(grown["output_tail"], ["40%", "80%", "done ok"])
         self.assertNotIn("x" * 10, "".join(first["output_tail"]))   # the cut first line of the 4 KiB is not a line
         self.assertEqual(shell_jobs._output_tail(str(self.root / "missing"), 10), ())
+        fifo = self.root / "fifo"
+        os.mkfifo(fifo)                                      # (turned into a FIFO after its stat: never blocks, never read)
+        self.assertEqual(shell_jobs._output_tail(str(fifo), 10), ())
+        output.write_bytes(b"\x1b]0;unterminated title\nnext line\n")
+        self.assertEqual(shell_jobs._output_tail(str(output), output.stat().st_size), ("next line",))
 
     # 5 ---------------------------------------------------------------------------------------------
     def test_finished_jobs_stay_fifteen_minutes_running_ones_first(self):
@@ -208,7 +306,7 @@ class ShellBoxRowsTests(unittest.TestCase):
             job("recent", native_status="exited", exit_code=0, completed_at=NOW - 14 * 60),
             job("newest", native_status="failed", completed_at=NOW - 60),
             job("run-a", started_at=NOW - 500), job("run-b", started_at=NOW - 100),
-            job("seen", native_status="acknowledged")], now=NOW)
+            job("seen", native_status="acknowledged", native_event_at=NOW - 60)], now=NOW)
         self.assertEqual([(r["state"], r["started_at"], r["completed_at"]) for r in rows], [
             ("running", NOW - 100, None), ("running", NOW - 500, None), ("unknown", NOW - 2000, None),
             ("done", NOW - 2000, NOW - 60), ("done", NOW - 2000, NOW - 14 * 60)])
@@ -232,6 +330,13 @@ class ShellBoxRowsTests(unittest.TestCase):
                 result = {"items": [], "complete": True, "observed_at": NOW, "session_shells": shells}
                 self.assertTrue(state.publish_cache(result))
                 self.assertEqual(state.cached_view(request=False)["session_shells"], shells)
+                # past its share of the cache one session's rows are left out, not every session's
+                heavy = [dict(shells["codex\0thr-alias"][0], tail=["x" * 300] * 3, description="y" * 300, command="z" * 300)] * 12
+                many = {"claude\0s%02d" % n: heavy for n in range(40)}
+                many["codex\0thr-alias"] = shells["codex\0thr-alias"]
+                kept = state._valid_shells(many)
+                self.assertIn("codex\0thr-alias", kept)
+                self.assertTrue(0 < len(kept) < 41 and len(json.dumps(kept)) <= state._CACHE_MAX_BYTES // 8)
                 broken = {"codex\0thr-a": [dict(shells["codex\0thr-alias"][0], command="bad\x1b[2J")]}
                 self.assertTrue(state.publish_cache({**result, "session_shells": broken}))
                 self.assertEqual(state.cached_view(request=False)["session_shells"], {})
