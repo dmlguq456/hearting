@@ -433,6 +433,7 @@ class PanelWakeTest(_Panel, unittest.TestCase):
         """Armed in the old watch's observer, a follow has no hook of the steward's own call: a Claude steward's comes by
         the courier, as a panel watch's does; Codex keeps its queue and OpenCode its plugin. When the new session turns
         idle, each steward has exactly one carrier of the follow's receipt."""
+        self.herdr_allowed = ("agent list",)  # the follow reads the screen (Fleet), which asks Herdr once
         for harness, wake, duties in (("claude", ("none", "auto"), 1), ("codex", ("queue", "auto"), 1),
                                       ("opencode", ("opencode", "auto"), 0)):
             with self.subTest(harness):

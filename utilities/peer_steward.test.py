@@ -2054,6 +2054,7 @@ class WatchArmTest(_WatchMixin, unittest.TestCase):
         watch `session-replaced` in its real observer, which arms the watch again on the successor for the
         same steward, until and wake; that session's idle then settles the new watch's receipt."""
         import session_tidy
+        self.herdr_allowed = ("agent list",)  # the follow reads the screen (Fleet), which asks Herdr once
         armed = self._run("watch", self.target, "--until", "idle", "--wake", "none", env=self._env("held"))
         watch_id = self._fields(armed.stdout)["watch_id"]
         self._wait_for_lock(watch_id)

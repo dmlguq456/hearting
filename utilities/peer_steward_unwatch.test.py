@@ -914,6 +914,22 @@ class _TargetClear:
                         mock.patch.dict(os.environ, {'PATH': f"{fake.parent}{os.pathsep}{os.environ.get('PATH', '')}"})):
             patcher.start()
             self.addCleanup(patcher.stop)
+        # The screen's rows are Fleet's rows (`_projection_sessions`, here `self.rows`); a read under the grant lock shows.
+        self.locks, real_lock = [], self.ps.peer_message._steward_grant_lock
+
+        @contextlib.contextmanager
+        def grant_lock(*args, **kwargs):
+            with real_lock(*args, **kwargs):
+                self.locks.append(1)
+                try:
+                    yield
+                finally:
+                    self.locks.pop()
+        f.fleet_steward._projection_sessions.side_effect = lambda: (
+            self.reads.append('screen-under-lock' if self.locks else 'screen'), list(self.rows))[1]
+        patcher = mock.patch.object(self.ps.peer_message, '_steward_grant_lock', grant_lock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.opened('x', 'startup')
         self.first = self.arm('x')
 
@@ -1362,15 +1378,71 @@ class _TargetClear:
             self.assertEqual(self.unwatch('a1', 'codex:x2'), self.released('x2', 1))
         self.assertEqual((self.targets_of('a1'), self.open_watches(), self.winners()), ({'-'}, [], {}))
 
-    def test_16_a_follow_and_each_release_pass_read_the_process_table_once(self):
+    def test_16_a_follow_and_a_release_read_the_screen_once_and_never_under_a_lock(self):
         self.clear('x', 'x2')
         self.reads.clear()
-        self.replaced(self.first)  # the holder's lifetime, and one table for the pre-check and the grant's admit
+        self.replaced(self.first)  # the holder's lifetime, and one screen for the pre-check and the grant's admit
         self.followed()
-        self.assertEqual(sorted(self.reads), ['lifetime', 'processes'])
+        self.assertEqual(sorted(self.reads), ['lifetime', 'screen'])
         self.reads.clear()
         self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
-        self.assertEqual(self.reads, ['processes', 'processes'])  # one before the locks, one under them
+        self.assertEqual(self.reads, ['screen'])  # before the locks; under them, the lineage only
+
+    # -- review round 3 of #2205 (12-08): the screen's rows decide, whatever a process proves ---------------------
+
+    def proving_nothing(self, *sids):
+        """The processes holding ``sids`` prove no session of their own (a Codex TUI on y that resumed X keeps y's
+        rollout too; Claude under another `CLAUDE_CONFIG_DIR`; OpenCode started with only `--session`)."""
+        return mock.patch('peer_address.native_sessions', return_value=[
+            {'harness': row.harness, 'sid': '' if row.session_id in sids else row.session_id, 'pid': PID_BASE + n,
+             'env': {}, 'binding': None} for n, row in enumerate(self.rows)])
+
+    def test_17a_an_old_id_the_screen_draws_in_another_window_stays_when_the_new_one_goes(self):
+        self.clear('x', 'x2')
+        second = self.arm('x2')
+        self.x_opened_again()
+        with self.proving_nothing('x', 'x2'):  # (R2c) the screen draws X on its own row all the same
+            self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
+        self.assertEqual((self.targets_of('a1'), [w[0] for w in self.open_watches()], self.winners(),
+                          self.receipt(second)['reason']), ({'x'}, [self.first], {'x': 'a1'}, 'target-released'))
+
+    def test_17b_and_goes_alone(self):
+        self.clear('x', 'x2')
+        second = self.arm('x2')
+        self.x_opened_again()
+        with self.proving_nothing('x'):  # (R2d)
+            self.assertEqual(self.unwatch('a1', f'{self.h}:x'), (0, [
+                f'steward-target=released harness={self.h} session_id=x watches=1 marker=removed']))
+        self.assertEqual((self.targets_of('a1'), [w[0] for w in self.open_watches()], self.winners()),
+                         ({'x2'}, [second], {'x2': 'a1'}))
+
+    def herdr_silent(self, *registered):
+        """Herdr does not answer: Fleet's rows are the registry's alone, without join keys, for ``registered``."""
+        return mock.patch.object(f.fleet_steward, '_projection_sessions', side_effect=lambda: [
+            SimpleNamespace(harness=row.harness, session_id=row.session_id, cwd=row.cwd)
+            for row in self.rows if row.session_id in registered])
+
+    def test_18a_without_herdr_a_confirmed_clear_still_follows_and_lets_go_by_its_lineage(self):
+        self.clear('x', 'x2')
+        with self.herdr_silent('x2'):
+            self.replaced(self.first)
+            follow = self.followed()
+            self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
+        self.assertEqual((self.receipt(follow)['reason'], self.targets_of('a1'), self.open_watches()),
+                         ('target-released', {'-'}, []))
+
+    def test_18b_without_herdr_a_registered_old_id_open_elsewhere_stays_and_an_unregistered_one_folds(self):
+        self.clear('x', 'x2')
+        second = self.arm('x2')
+        self.x_opened_again()
+        with self.herdr_silent('x', 'x2'):  # the registry has X's own row: as on the screen
+            self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
+        self.assertEqual((self.targets_of('a1'), [w[0] for w in self.open_watches()]), ({'x'}, [self.first]))
+        self.arm('x2')  # (its watch is the one already let go above; X's watch is still open)
+        with self.herdr_silent('x2'):  # the registry lacks X: X folds into X2, so letting go of X2 takes X too
+            self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
+        self.assertEqual((self.targets_of('a1'), self.open_watches(), self.receipt(self.first)['reason']),
+                         ({'-'}, [], 'target-released'))
 
 
 class ClaudeTargetClearTest(_TargetClear, f.GrantFixture):
