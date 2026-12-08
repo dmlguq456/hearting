@@ -1045,10 +1045,9 @@ def _unsent(observation: dict) -> dict:
 
 
 def chose_again(harness: str, session_id: str, *, target=None, target_cwd=None, repository=None):
-    """The steward took a new target or let one go. Under that choice's locks this decides what to take back:
-    the notice waiting now, unless the target's cwd (else session row) is in another repository (communication).
-    The returned thread rejects it if still pending (the runner then unsends it), joined after the locks for
-    a second as #2203 bounds a seat lock; one already out, or not taken by then, goes as it would have."""
+    """The steward took a new target or let one go. Under that choice's locks this decides what to take back: the
+    notice waiting now, unless the target's cwd (else session row) is in another repository (communication). The
+    returned thread rejects it if still pending (the runner unsends it), joined after the locks for a second."""
     duty = duty_id(harness, session_id)
     waiting = ((_store().get(duty) or {}).get("observation") or {}).get("notice_delivery_id")
     if waiting and repository:
