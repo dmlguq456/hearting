@@ -2244,7 +2244,7 @@ def _read_v1_messages(connection, session_id):
             text = "\n".join(visible)[-MAX_MESSAGE_TEXT:]
         else:
             text = str(data.get("content") or "")[-MAX_MESSAGE_TEXT:]
-        messages.append({"type": role, "seq": None, "text": text,
+        messages.append({"id": message_id, "type": role, "seq": None, "text": text,
                          "created": created, "updated": updated,
                          "completed": (data.get("time") or {}).get("completed")
                          if isinstance(data.get("time"), dict) else None,
