@@ -1103,7 +1103,12 @@ class SessionShellPTYTest(unittest.TestCase):
         for value in (first,second,third):
             # A quarter of the frame (of its size at that reading), less the cells behind the head's words.
             arc=round(cells(value)/4);lit=sum(1 for x in value['looks'] if x in '0123')
-            self.assertTrue(arc-20<=lit<=arc,(lit,arc,''.join(x[0] for x in value['looks'])))
+            # The head's words hide every arc cell they cover (their count read off this very
+            # reading), and the beat that swaps the frame's cells can leave the arc's tail about
+            # a 60th of the frame (one lap is 60 beats) dark yet at a reading: 22 measured against
+            # the old fixed 20.
+            dark=value['looks'].count('t')-(-cells(value)//60)
+            self.assertTrue(arc-dark<=lit<=arc,(lit,arc,''.join(x[0] for x in value['looks'])))
             self.assertTrue(set(value['looks'])<={'0','1','2','3','b','t'},value['looks'])
             self.assertEqual(value['word'],'running')
         # One way round, at one lap every 6 s whatever the size: clockwise by the elapsed time's share
