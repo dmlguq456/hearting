@@ -5880,13 +5880,13 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         key = to.get("session_id") or to.get("name") or "-"
         previous_entries = [targets.get(key)]
         if to.get("session_id"):
-            # A later SID completes the name-only entry `start` wrote for the same window (`_window`, as recorded and as
-            # seen in the session's environment), which keeps its record of it; a launched process gone: a reused pane.
+            # A later SID completes the name-only entry `start` wrote under its name (as before) or for the same window
+            # (`_window`: as recorded, as seen in the session's environment), keeping its record; a dead launch: a reused pane.
             for previous_key, entry in list(targets.items()):
                 if (previous_key != key and isinstance(entry, dict) and not entry.get("session_id")
                         and entry.get("harness") == to.get("harness")
-                        and (seen := _window(entry.get("pane"), entry.get("server")))
-                        and seen == _window(to.get("pane"), to.get("server"))
+                        and (to.get("name") and entry.get("name") == to["name"] and entry.get("pane") in (None, to.get("pane"))
+                             or (seen := _window(entry.get("pane"), entry.get("server"))) and seen == _window(to.get("pane"), to.get("server")))
                         and not (entry.get("start_process") and process_identity_disposition(*entry["start_process"]) == "dead")):
                     previous_entries.append(entry)
                     targets.pop(previous_key)
