@@ -1036,6 +1036,35 @@ def route_bands(items):
     return bands
 
 
+def shell_rows(raw, now=None):
+    """12-08 (the person: "그 세션이 돌리는 쉘이나 명령들이 패널에 떴으면", then "작업 탭에 SHELL 상자"): the work tab's SHELL box rows
+    from the producer's ``session_shells`` (running first, a finished one for Fleet's 15 minutes). Its mark (``⠋`` running, ``✓`` exit
+    0, ``✕ <code>`` (``✕`` without one), ``◌`` unknown), its name (the description, else the redacted command, else the Codex cell),
+    its time (elapsed, or how long it took), the output's last lines and the popup's command, start time and output file."""
+    import time
+    from .session_line import elapsed_text, when_text
+    now = time.time() if now is None else now
+    clean = lambda value: sanitize_title(str(value))[:320] if isinstance(value, str) else ""
+    rows = []
+    for job in raw if isinstance(raw, list) else ():
+        if not isinstance(job, dict) or job.get("state") not in ("running", "done", "unknown"):
+            continue
+        code, started = job.get("exit") if type(job.get("exit")) is int else None, job.get("started_at")
+        mark, key = {"running": ("⠋", "g_work"), "unknown": ("◌", "dim")}.get(job["state"]) or (
+            ("✕" + (" %d" % code if code else ""), "g_dead") if job.get("failed") is True or code else ("✓", "lvl_g"))
+        seconds = (job.get("elapsed_s") if job["state"] == "done" else
+                   int(now - started) if type(started) in (int, float) and started <= now else None)
+        cell = clean(job.get("cell"))
+        rows.append({"state": job["state"], "mark": mark, "mark_key": key,
+                     "name": clean(job.get("description")) or clean(job.get("command"))
+                     or ui_text("fleet.session_panel.shell_cell") + (" " + cell if cell else ""),
+                     "time": ("%ds" % seconds if seconds < 60 else elapsed_text(seconds // 60))
+                     if type(seconds) is int and seconds >= 0 else "",
+                     "command": clean(job.get("command")), "started": when_text(started, now), "output": clean(job.get("output")),
+                     "lines": [clean(line) for line in job.get("tail") or () if clean(line).strip()][-3:]})
+    return rows
+
+
 def presentation(values, view, harness, sid, columns, *, native_owned=(), display=None, now=None):
     """``display`` and ``now`` (the session's prompt display and the clock) let a finished
     route's result leave the ROUTE box after the person's next input or ten minutes."""
@@ -1183,6 +1212,7 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
             "model": model_line, "model_value": model, "effort_value": values.get("effort"),
             "warning": ui_text("fleet.context.compaction_imminent") if compaction_imminent(values.get("compaction_pressure")) else "",
             "routes": routes, "routes_known": raw is not None,
+            "shells": shell_rows((view.get("session_shells") or {}).get(key), now),
             "route_label": route_text(values.get("route_label") or ""),
             "title": routes[0]["title"] if routes else "", "labels": labels,
             "summary": compact_status(values, columns, native_owned),

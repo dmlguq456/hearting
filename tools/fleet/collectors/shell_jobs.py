@@ -16,7 +16,8 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
-from ..model import CURRENT_SHELL_EVIDENCE_MAX_AGE_S, display_shell_jobs
+from ..model import CURRENT_SHELL_EVIDENCE_MAX_AGE_S, DONE_AFTERGLOW_MIN, display_shell_jobs
+from ..route_visibility import _SECRET as _SECRET_LINE
 
 
 MAX_COMMAND = 120
@@ -33,13 +34,17 @@ _CREDENTIAL_NAME = (r"(?:[A-Za-z_][A-Za-z0-9_-]*?)?"
                     r"(?:password|passwd|token|secret|api[_-]?key|authorization)"
                     r"[A-Za-z0-9_-]*")
 _CREDENTIAL_VALUE = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;|&]+)"""
-_SECRET_ASSIGNMENT = re.compile(
-    r"(?i)(?<![\w-])" + _CREDENTIAL_NAME + r"\s*[:=]\s*" + _CREDENTIAL_VALUE)
+_SECRET_ASSIGNMENT = re.compile(   # a quoted key too: JSON's ``"password": "…"``
+    r"(?i)(?<![\w-])[\"']?" + _CREDENTIAL_NAME + r"[\"']?\s*[:=]\s*" + _CREDENTIAL_VALUE)
 _SECRET_OPTION = re.compile(
     r"(?i)(?<![\w-])--?(?:password|passwd|token|secret|api[-_]?key|authorization)"
     r"(?:\s*=\s*" + _CREDENTIAL_VALUE + r"|\s+(?!-{1,2})" + _CREDENTIAL_VALUE
     + r"|(?=$|[\s,;|&]))")
 _AUTH_HEADER = re.compile(r"(?i)(?<![\w-])authorization\s*:\s*[^'\x22\x60\r\n;|&]+")
+# Secrets that carry no key name (12-08, review of #2211): provider keys, a bearer token, URL credentials.
+_SECRET_TOKEN = re.compile(
+    r"(?i)\b(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|akia[0-9a-z]{16}\b"
+    r"|bearer\s+[a-z0-9._~+/=-]{8,})|(?<=://)[^/\s:@]+:[^/\s@]+(?=@)")
 
 
 @dataclass(frozen=True)
@@ -85,6 +90,7 @@ def command_summary(value):
     value = _AUTH_HEADER.sub("[redacted]", value)
     value = _SECRET_OPTION.sub("[redacted]", value)
     value = _SECRET_ASSIGNMENT.sub("[redacted]", value)
+    value = _SECRET_TOKEN.sub("[redacted]", value)
     return value[:MAX_COMMAND] + ("…" if len(value) > MAX_COMMAND else "") if value else None
 
 
@@ -437,26 +443,35 @@ _CLAUDE_TASK_NOTIFICATION = re.compile(
 _CLAUDE_NATIVE_ID = re.compile(r"^[A-Za-z0-9_-]{4,}$")
 
 
-def _claude_task_notification(row):
-    """Parse only Claude's native, provenance-marked terminal task envelope."""
-    if not isinstance(row, dict) or row.get("type") != "user":
-        return None
-    origin = row.get("origin")
+def _claude_task_notifications(row):
+    """Parse only Claude's native, provenance-marked terminal task envelopes: the system user turn (one
+    block), or the queued ``attachment`` that carries the same blocks (12-08: a third of real ends)."""
+    if not isinstance(row, dict):
+        return []
+    attachment = row.get("attachment") if isinstance(row.get("attachment"), dict) else {}
+    origin = row.get("origin") if row.get("type") == "user" else attachment.get("origin")
+    # (an older release's turn marks its origin's kind alone; a `queue-operation` row has no origin and is not read)
     if (not isinstance(origin, dict) or origin.get("kind") != "task-notification"
-            or origin.get("producer") != "session-task"
-            or row.get("promptSource") != "system"
-            or row.get("turnOrigin") != "task_notification"):
-        return None
-    message = row.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(content, str):
-        return None
-    blocks = _CLAUDE_TASK_NOTIFICATION.findall(content)
-    if len(blocks) != 1:
-        return None
+            or origin.get("producer", "session-task") != "session-task"):
+        return []
+    if (row.get("type") == "user" and row.get("promptSource") == "system"
+            and row.get("turnOrigin", "task_notification") == "task_notification"):
+        message = row.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        blocks = _CLAUDE_TASK_NOTIFICATION.findall(content) if isinstance(content, str) else []
+        blocks = blocks if len(blocks) == 1 else []
+    elif row.get("type") == "attachment" and attachment.get("type") == "queued_command" and "producer" in origin:
+        content = attachment.get("prompt")
+        blocks = _CLAUDE_TASK_NOTIFICATION.findall(content) if isinstance(content, str) else []
+    else:
+        return []
+    return [found for found in (_claude_notification_block(block, row) for block in blocks) if found]
+
+
+def _claude_notification_block(block, row):
     fields = {}
     for name in ("task-id", "tool-use-id", "output-file", "status", "summary"):
-        matches = re.findall(r"<%s>(.*?)</%s>" % (name, name), blocks[0], re.DOTALL)
+        matches = re.findall(r"<%s>(.*?)</%s>" % (name, name), block, re.DOTALL)
         if len(matches) > 1 or (name in {"task-id", "tool-use-id", "status"}
                                 and len(matches) != 1):
             return None
@@ -467,7 +482,7 @@ def _claude_task_notification(row):
         return None
     statuses = {"completed": "completed", "complete": "completed",
                 "failed": "failed", "error": "failed",
-                "stopped": "stopped", "cancelled": "stopped", "canceled": "stopped"}
+                "stopped": "stopped", "cancelled": "stopped", "canceled": "stopped", "killed": "stopped"}
     native_status = statuses.get((status or "").lower())
     if native_status is None:
         return None
@@ -507,8 +522,9 @@ def _apply_claude_notification(state, notification, *, path, session_id,
         return
     output_path = notification.get("output_path")
     prior_path = prior.get("output_path")
-    if output_path and prior_path and output_path != prior_path:
-        return
+    if ((output_path and prior_path and output_path != prior_path)
+            or prior.get("native_status_source") == "claude-task-notification"):
+        return   # (the same end comes as a turn and as an attachment, at times twice: the first one counts)
     stamp = notification.get("completed_at")
     prior_stamp = valid_epoch(prior.get("completed_at"))
     if stamp is not None and prior_stamp is not None and stamp < prior_stamp:
@@ -604,6 +620,7 @@ def _claude_native_start(state, row, *, path, session_id, attempt_id, generation
         "background_source": item.get("background_source") or source,
         "background_reason": None,
         "command": item.get("command") or (call or {}).get("command"),
+        "description": item.get("description") or (call or {}).get("description"),
         "command_source": item.get("command_source") or (
             "Bash.input.command" if (call or {}).get("command") else None),
         "started_at": item.get("started_at"),
@@ -819,6 +836,7 @@ def read_claude_jobs(path, *, session_id, attempt_id=None, now=None):
                     if isinstance(call_id, str) and call_id:
                         _remember_call(state, call_id, {
                             "command": command_summary(inputs.get("command")),
+                            "description": command_summary(inputs.get("description")),
                             "started_at": stamp,
                             "run_in_background": inputs.get("run_in_background") is True,
                         })
@@ -886,6 +904,7 @@ def read_claude_jobs(path, *, session_id, attempt_id=None, now=None):
                         "native_run_id": (prior or {}).get("native_run_id"),
                         "native_task_type": (prior or {}).get("native_task_type"),
                         "command": (prior or {}).get("command") or call.get("command"),
+                        "description": (prior or {}).get("description") or call.get("description"),
                         "command_source": ((prior or {}).get("command_source")
                                            or ("Bash.input.command" if call.get("command") else None)),
                         "started_at": started_at, "start_source": start_source,
@@ -913,8 +932,7 @@ def read_claude_jobs(path, *, session_id, attempt_id=None, now=None):
                                     current_execution_source="claude.tool_result.acknowledgement",
                                     current_execution_reason="background-acknowledgement-is-not-execution-proof")
                     _store_task(state, task_id, item)
-        notification = _claude_task_notification(row)
-        if (notification is not None and row.get("sessionId") == session_id):
+        for notification in (_claude_task_notifications(row) if row.get("sessionId") == session_id else ()):
             _apply_claude_notification(
                 state, notification, path=path, session_id=session_id,
                 attempt_id=attempt_id, generation=delta.get("generation"))
@@ -967,6 +985,84 @@ def _codex_output_objects(value):
     # Only a structured native result object carries tool metadata provenance.
     # Text and input_text blocks may be arbitrary command/script stdout.
     return [value] if isinstance(value, dict) else []
+
+
+# Codex 0.171 runs commands inside ``exec`` cells. Codex itself writes the status line
+# before ``Wall time``/``Output:``; command output never stands on that first line.
+_CODEX_CELL_STATUS = re.compile(r"^Script (?:running with cell ID (\S{1,32})|(completed|failed))\s*$")
+
+
+def _codex_cell_status(output):
+    if isinstance(output, list):
+        output = next((part.get("text") for part in output if isinstance(part, dict)
+                       and isinstance(part.get("text"), str)), None)
+    match = _CODEX_CELL_STATUS.match(output.split("\n", 1)[0]) if isinstance(output, str) else None
+    return match.groups() if match else (None, None)
+
+
+def _codex_cell_result(state, call, payload, row, stamp, common):
+    """A cell that answered ``running`` is a background job until a ``wait`` on its id says it ended."""
+    cell, ended = _codex_cell_status(payload.get("output"))
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    if call.get("name") == "exec":
+        job_key = "cell:%s:%s" % (cell, call.get("call_id")) if cell else None
+    else:
+        cell = cell or (args.get("cell_id") if ended and isinstance(args.get("cell_id"), str) else None)
+        job_key = state["handles"].get("cell:" + cell) if cell else None
+    prior = state["jobs"].get(job_key, {}) if job_key else {}
+    if not job_key or _terminal_job(prior):
+        return
+    job = dict(prior, **common)
+    job.update({
+        "native_id": job_key, "cell_id": cell, "native_record_kind": "codex.exec-cell",
+        "native_call_id": prior.get("native_call_id") or call.get("call_id"),
+        "started_at": prior.get("started_at") or call.get("started_at"),
+        "start_source": "codex.exec.custom_tool_call.timestamp",
+        "cell_yield_at": prior.get("cell_yield_at") or stamp,
+        "native_event_at": stamp, "observed_at": stamp,
+        "native_status": ended or "running",
+        "native_status_source": "codex.%s.cell-status-line" % call.get("name"),
+        "completed_at": stamp if ended else None,
+        "background_state": "confirmed", "background_source": "codex.exec.cell-running-response",
+        "background_reason": None, "process_state": "unknown", "process_reason": "codex-cell-is-not-a-pid",
+        "output_coverage": "unavailable", "output_reason": "codex-cell-has-no-output-file"})
+    if ended and isinstance(job.get("cell_exit_code"), int):
+        job["exit_code"] = job["cell_exit_code"]
+    if job.get("current_generation_valid") is not False:
+        job["current_generation_valid"] = True
+    _set_current_event(job, row=row if _row_time(row) is not None else payload,
+                       source=job["native_status_source"], terminal=bool(ended))
+    _store_task(state, job_key, job)
+    state["handles"]["cell:" + cell] = job_key
+
+
+def _codex_cell_command(state, event):
+    """Name the one cell whose yield this completed command spanned (the record carries no cell id)."""
+    item = event.get("item")
+    argv = item.get("command") if isinstance(item, dict) else None
+    started = valid_epoch(event.get("started_at_ms"), milliseconds=True)
+    completed = valid_epoch(event.get("completed_at_ms"), milliseconds=True)
+    if (started is None or completed is None or not isinstance(argv, list) or not argv
+            or not all(isinstance(part, str) for part in argv)
+            or item.get("source") not in (None, "unified_exec_startup")):
+        return
+    cells = [(key, job) for key, job in state["jobs"].items()
+             if job.get("native_record_kind") == "codex.exec-cell"
+             and valid_epoch(job.get("cell_yield_at")) is not None
+             and started <= job["cell_yield_at"] + 0.5 <= completed + 1
+             and (valid_epoch(job.get("completed_at")) is None or completed <= job["completed_at"] + 1)]
+    if len(cells) != 1:
+        return
+    key, job = cells[0][0], dict(cells[0][1])
+    code = item.get("exit_code")
+    script = argv[2] if len(argv) == 3 and argv[1] in ("-c", "-lc") else shlex.join(argv)
+    job.update(command=command_summary(script), command_source="codex.CommandExecution.command",
+               command_display=_codex_shell_command_display(shlex.join(argv)), command_reason=None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        # A name never ends a cell: before its ``wait`` says it ended the code waits in its own field.
+        job.update({"exit_code" if valid_epoch(job.get("completed_at")) is not None else "cell_exit_code": code,
+                    "exit_code_source": "codex.CommandExecution.exit_code"})
+    _store_task(state, key, job)
 
 
 def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
@@ -1071,6 +1167,11 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
                            "app-server-command-record-does-not-confirm-background-execution")
             _store_task(state, job_key, job)
             continue
+        if (event_type == "item_completed" and isinstance(item, dict)
+                and item.get("type") == "CommandExecution"):
+            if event.get("thread_id") in (None, session_id):
+                _codex_cell_command(state, event)
+            continue
         payload = _codex_payload(row)
         if not isinstance(payload, dict):
             continue
@@ -1085,7 +1186,7 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
         if kind in {"custom_tool_call", "function_call"} and isinstance(call_id, str):
             args = _json_object(payload.get("input", payload.get("arguments")))
             if name in {"exec_command", "command_execution", "shell", "write_stdin",
-                        "functions.exec", "functions.write_stdin"}:
+                        "functions.exec", "functions.write_stdin", "exec", "wait"}:
                 handle = args.get("session_id") if isinstance(args, dict) else None
                 target = state["handles"].get(str(handle)) if handle is not None else None
                 _remember_call(state, call_id, {
@@ -1111,6 +1212,14 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
                 _mark_partial(state, "outer-functions-exec-output-untrusted" if
                               call.get("name") == "functions.exec" else
                               "outer-functions-write-stdin-output-untrusted")
+                continue
+            if call.get("name") in {"exec", "wait"}:
+                _codex_cell_result(state, call, payload, row, stamp, {
+                    "harness": "codex", "session_id": session_id, "attempt_id": attempt_id,
+                    "source_generation": str(delta.get("generation")),
+                    "source_locator": os.path.abspath(path),
+                    "observation_state": delta.get("state"),
+                    "observation_reason": delta.get("reason")})
                 continue
             if call.get("name") not in {"exec_command", "write_stdin"}:
                 _mark_partial(state, "codex-command-result-provenance-unavailable")
@@ -1265,6 +1374,7 @@ def normalize_job(job, *, now=None):
     result = dict(job)
     result["command"] = command_summary(result.get("command"))
     result["command_display"] = command_summary(result.get("command_display"))
+    result["description"] = command_summary(result.get("description"))
     record_kind = result.get("native_record_kind")
     result["native_record_kind"] = (record_kind if isinstance(record_kind, str)
                                     and record_kind else None)
@@ -1429,11 +1539,14 @@ def normalize_job(job, *, now=None):
                 quiet_since = max(started or observed, observed)
             else:
                 quiet_since = previous[2] if previous and continuous else observed
+            # The end of the file is read again only when its size changed (one read of 4 KiB at most).
+            tail = (previous[6] if previous and len(previous) > 6 and previous[0][:3] == sequence[:3]
+                    else _output_tail(output_path, st.st_size))
             _bounded(_OUTPUTS, output_id,
-                     (sequence, last_output, quiet_since, observed, valid_output_time, mtime),
+                     (sequence, last_output, quiet_since, observed, valid_output_time, mtime, tail),
                      _JSONL_LIMIT * 8)
             result.update(output_coverage="continuous-file" if continuous else "sampled",
-                          output_state="observed", output_size=st.st_size,
+                          output_state="observed", output_size=st.st_size, output_tail=list(tail),
                           output_identity={"device": st.st_dev, "inode": st.st_ino},
                           last_output_at=last_output,
                           last_output_observed_at=observed,
@@ -1472,6 +1585,31 @@ def normalize_job(job, *, now=None):
     result.setdefault("process_reason", "native-handle-is-not-a-pid")
     result["elapsed_s"] = result.get("elapsed_s")
     return result
+
+
+_TERMINAL_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
+OUTPUT_TAIL_BYTES, OUTPUT_TAIL_LINES = 4096, 3
+
+
+def _output_tail(path, size):
+    """The output's last lines (after ``\\n`` or ``\\r``), cleaned and redacted as a command is."""
+    try:   # (a path that turned into a FIFO after its stat neither blocks the open nor is read)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return ()
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ()
+        os.lseek(fd, max(0, size - OUTPUT_TAIL_BYTES), os.SEEK_SET)
+        data = os.read(fd, OUTPUT_TAIL_BYTES)
+    except OSError:
+        return ()
+    finally:
+        os.close(fd)
+    lines = re.split(r"[\r\n]", _TERMINAL_ESCAPE.sub("", data.decode("utf-8", "replace")))
+    lines = lines[1:] if size > OUTPUT_TAIL_BYTES else lines   # a cut first line is not a line
+    lines = ["[redacted]" if _SECRET_LINE.search(line) else line for line in map(command_summary, lines) if line]
+    return tuple(lines)[-OUTPUT_TAIL_LINES:]
 
 
 def _observe_proc_value(pid, kind):
@@ -1737,3 +1875,35 @@ def shell_job_strip_label(job):
         parts.append("output sampled" if job.get("output_coverage") == "sampled"
                      else "output observed")
     return " · ".join(parts)
+
+
+PANEL_SHELL_ROWS = 12
+_FAILED = {"failed", "error", "stopped", "cancelled", "canceled", "timed_out", "timeout"}
+
+
+def panel_shell_rows(jobs, *, now=None):
+    """The rows of the shell panel's SHELL box: what runs first (newest first), then the unknown, then
+    what ended within Fleet's 15 minutes, newest first. Values only; the panel words and draws them."""
+    def printable(value):
+        return "".join(c if c.isprintable() else " " for c in value)[:320] if isinstance(value, str) and value else None
+
+    now, rows = time.time() if now is None else now, []
+    for job in display_shell_jobs([job for job in jobs or () if isinstance(job, dict)], now=now):
+        state = ("done" if job.get("lifecycle_state") == "completed" else
+                 "running" if job.get("current_generation_valid") is not False
+                 and "running" in (job.get("current_execution_state"), job.get("lifecycle_state")) else "unknown")
+        seen = [valid_epoch(job.get(name)) for name in ("started_at", "native_event_at", "current_execution_at", "last_output_at")]
+        if state == "unknown" and now - max(filter(None, seen), default=0) > DONE_AFTERGLOW_MIN * 60:
+            continue   # an unknown one leaves Fleet's 15 minutes after its last evidence
+        code, elapsed = job.get("exit_code"), job.get("elapsed_s")
+        whole = lambda x: x if isinstance(x, int) and not isinstance(x, bool) else None
+        rows.append({"state": state, "exit": whole(code), "failed": str(job.get("native_status") or "").lower() in _FAILED,
+                     "description": printable(job.get("description")),
+                     "command": printable(job.get("command_display") or job.get("command")),
+                     "cell": printable(job.get("cell_id")), "output": printable(job.get("output_path")),
+                     "started_at": valid_epoch(job.get("started_at")), "completed_at": valid_epoch(job.get("completed_at")),
+                     "elapsed_s": whole(elapsed) if state == "done" else None,
+                     "tail": [line for line in map(printable, job.get("output_tail") or ()) if line][-OUTPUT_TAIL_LINES:]})
+    rank = {"running": 0, "unknown": 1, "done": 2}
+    rows.sort(key=lambda row: (rank[row["state"]], -(row["completed_at"] or row["started_at"] or 0)))
+    return rows[:PANEL_SHELL_ROWS]
