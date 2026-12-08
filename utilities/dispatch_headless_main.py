@@ -1415,7 +1415,8 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
             spec.after_foreground_settle(outcome, terminal, terminal_closed)
     else:
         # SD-15: detached launches retain the short early-death watch.
-        death = h.watch_early_death(proc, log_path, args.early_exit_watch)
+        death = h.watch_early_death(proc, log_path, args.early_exit_watch,
+                                    jobs=jobs, attempt_id=args.attempt_id)
         if death:
             reason, reset = death
             h.close_job_row(jobs, args.slug, args.worktree, reason, reset, args.attempt_id)
