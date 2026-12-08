@@ -2913,10 +2913,11 @@ for(let h=30;h>=8;h-=4){const v=run({state:'working',frame:7,height:h});assert(v
         # the light comes in again on that side; through the rest the host neither wakes nor writes.
         # `scanners`: a wide wave flows round the frame, no edge anywhere (two neighbouring cells one
         # shade apart at most), three waves (fewer on a short frame), one place rising and falling once
-        # every 56 frames, its darkest never the still gray. `border`: the arc (its own test). `off`:
-        # nothing moves. Waiting, the whole frame breathes red under every value but `off`, the rule
-        # stays plain; idle, the still frame. The `on` saved before 11-15 reads as `rule`. The values
-        # to tune stand at the top of panel-view.cjs.
+        # every 40 frames (4 s, 12-08), its trough the still frame's gray itself and its crest narrow and
+        # bright (WAVE_PEAK 3; in 256 colors the trough is the face's frame gray). `border`: the arc (its
+        # own test). `off`: nothing moves. Waiting, the whole frame breathes red under every value but
+        # `off`, the rule stays plain; idle, the still frame. The `on` saved before 11-15 reads as `rule`.
+        # The values to tune stand at the top of panel-view.cjs.
         script = self.FIXTURE + r"""
 const fs=require('node:fs');
 const styles={dim:{dim:true},g_spin:{foreground:230},g_blocked:{foreground:217},g_work_off:{foreground:150,dim:true},g_dead:{foreground:210}};
@@ -2929,8 +2930,8 @@ const text=r=>r.map(p=>p.text).join('');
 // The values to tune, at the top of the file.
 const top=fs.readFileSync(process.argv[1],'utf8').split('const defaults=')[0];
 assert(top.includes('const RULE_PEAK=5,RULE_FADE=4,RULE_SCAN=26,RULE_REST=10,BORDER_LIT=1;'),top);
-assert(top.includes('const WAVE_COUNT=3,WAVE_LAP=56,WAVE_STEPS=10,WAVE_FLOOR=0.3,WAVE_MIN=24;'),top);
-assert.deepEqual(view.RULE,{PEAK:5,FADE:4,SCAN:26,REST:10,EASE:1});assert.deepEqual(view.WAVE,{COUNT:3,LAP:56,STEPS:10,FLOOR:0.3,MIN:24});
+assert(top.includes('const WAVE_COUNT=3,WAVE_LAP=40,WAVE_STEPS=10,WAVE_PEAK=3,WAVE_FLOOR=0,WAVE_MIN=24;'),top);
+assert.deepEqual(view.RULE,{PEAK:5,FADE:4,SCAN:26,REST:10,EASE:1});assert.deepEqual(view.WAVE,{COUNT:3,LAP:40,STEPS:10,PEAK:3,FLOOR:0,MIN:24});
 assert.deepEqual(view.FACES.dark.scan,[243,246,249,252,255]);
 // The setting: `rule` by default, four values beside `route_line`; the settings screen picks them.
 assert.equal(view.defaults.rule_motion,'rule');assert.deepEqual(view.options.rule_motion,['rule','border','scanners','off']);
@@ -2984,31 +2985,42 @@ const waveShade=(c,colors)=>{assert(c.p.role==='orbit'&&c.p.tone==='wave'&&c.p.d
 for(const [o,P,n] of [[{},156,3],[{width:60},196,3],[{side:false,width:100,height:14},224,3],[{side:false,width:30,height:4},64,2],[{side:false,width:20,height:4},44,1]]){
  for(const colors of [256,1<<24]){
   const seq=[];
-  for(let f=0;f<56;f++){const v=run({...o,state:'working',frame:f,motion:'scanners',model:{colors}}),all=around(v),cs=ring(v);
+  for(let f=0;f<40;f++){const v=run({...o,state:'working',frame:f,motion:'scanners',model:{colors}}),all=around(v),cs=ring(v);
    // Each place's level (null behind the head's words), in thousandths.
    const at=all.map(c=>c?Math.round(waveShade(c,colors)*1000):null),q=at.filter(x=>x!==null);
    const pairs=at.map((x,i)=>[x,at[(i+1)%at.length]]).filter(([a,b])=>a!==null&&b!==null),unit=Math.min(...pairs.map(([a,b])=>Math.abs(a-b)).filter(d=>d>0));
    // No edge: two neighbouring cells (round the corners too) one shade apart at most.
    pairs.forEach(([a,b],i)=>assert(Math.abs(a-b)<=unit+1,JSON.stringify([o,colors,f,i,a,b,unit])));
-   // Every line cell is lit: none is the still frame gray.
+   // Every line cell is a wave cell; the trough keeps the gray only as its color, the role stays `orbit`.
    assert(cs.every(c=>c.p.role!=='frame'));
    if(f===0){const full=at.map((x,i)=>x??null),top=Math.max(...q);
     // The crests: runs of the brightest level round the whole ring (the words' cells read as their neighbour's).
     const filled=full.map((x,i)=>{let k=i;while(full[k]===null)k=(k+full.length-1)%full.length;return full[k];});
     const crests=filled.filter((x,i)=>x===top&&filled[(i+filled.length-1)%filled.length]!==top).length;assert.equal(crests,n,JSON.stringify([o,colors]));
     const colorsSeen=new Set(cs.map(c=>c.p.foreground));
-    if(colors>256&&P>=99)assert(colorsSeen.size>=8,JSON.stringify([o,[...colorsSeen]]));
-    if(colors===256)assert([...colorsSeen].every(x=>[230,187,144,101].includes(x)),JSON.stringify([...colorsSeen]));}
+    if(colors>256&&P>=99)assert(colorsSeen.size>=6,JSON.stringify([o,[...colorsSeen]]));
+    if(colors===256){
+     // The trough is the face's frame gray itself (12-08), the crest climbs the ramp above it.
+     assert([...colorsSeen].every(x=>[244,230,187,144].includes(x)),JSON.stringify([...colorsSeen]));
+     assert(cs.some(c=>c.p.level===0&&c.p.foreground===view.FACES.dark.frame),JSON.stringify([...colorsSeen]));}}
    seq.push(at);}
-  // One period: frame 56 is frame 0; each place rises and falls once (one crest run in 56 frames).
-  {const looks=f=>ring(run({...o,state:'working',frame:f,motion:'scanners',model:{colors}})).map(c=>c.p.foreground);assert.deepEqual(looks(56),looks(0));assert.deepEqual(looks(56+17),looks(17));}
-  const L=seq[0].length;for(const i of [L-1,L-10,Math.floor(L/2)]){const s=seq.map(q=>q[i]),top=Math.max(...s);assert.equal(s.filter((x,k)=>x===top&&s[(k+55)%56]!==top).length,1,JSON.stringify([o,colors,i,s]));}
+  // One period: frame 40 is frame 0; each place rises and falls once (one crest run in 40 frames).
+  {const looks=f=>ring(run({...o,state:'working',frame:f,motion:'scanners',model:{colors}})).map(c=>c.p.foreground);assert.deepEqual(looks(40),looks(0));assert.deepEqual(looks(40+17),looks(17));}
+  const L=seq[0].length;for(const i of [L-1,L-10,Math.floor(L/2)]){const s=seq.map(q=>q[i]),top=Math.max(...s);assert.equal(s.filter((x,k)=>x===top&&s[(k+39)%40]!==top).length,1,JSON.stringify([o,colors,i,s]));}
  }
 }
 {const v=run({state:'working',frame:4,motion:'scanners'});assert(v.motion&&v.motion.cells.length===ring(v).length&&v.motion.next(4)===5);assert(plainRule(v));
  const t=view.render({width:40,height:40,side:true,model:{...head,styles,colors:1<<24},state:'working',frame:4,configuration:{rule_motion:'scanners'},questions:()=>[]});
- // The darkest point in 24-bit color is above the still frame's gray (#808080 on the dark face).
- const lows=ring(t).map(c=>c.p.foreground).filter(x=>/^#/.test(x)).map(x=>parseInt(x.slice(1,3),16));assert(Math.min(...lows)>0x80,JSON.stringify(lows.slice(0,5)));}
+ // The trough in 24-bit color is the still frame's gray itself (#808080 on the dark face, 12-08): nothing sits below it.
+ const lows=ring(t).map(c=>c.p.foreground).filter(x=>/^#/.test(x)).map(x=>parseInt(x.slice(1,3),16));
+ assert(Math.min(...lows)===0x80,JSON.stringify(lows.slice(0,5)));
+ const still='#'+view.FACES.dark.waveRGB[0].map(v=>v.toString(16).padStart(2,'0')).join('');
+ assert(ring(t).some(c=>c.p.foreground===still),still+' '+JSON.stringify([...new Set(ring(t).map(c=>c.p.foreground))]));
+ // The crest is narrower now (12-08): the ring's cells above half brightness, 38 of 145 at 40 wide (26%);
+ // the old exponent kept 58 of 145 (40%).
+ {const w=ring(run({state:'working',frame:0,motion:'scanners',model:{colors:1<<24}})).filter(c=>c.p.tone==='wave');
+  assert(w.filter(c=>c.p.level>.5).length<w.length/3,w.length+' '+w.filter(c=>c.p.level>.5).length);}
+}
 // (c) Waiting: the breath over the whole frame under every value but `off`, the rule plain; idle: still.
 for(const motion of ['rule','border','scanners']){
  const w=run({state:'blocked',frame:0,since:0,motion});

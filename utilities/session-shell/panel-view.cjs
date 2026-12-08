@@ -13,12 +13,17 @@ const RULE_PEAK=5,RULE_FADE=4,RULE_SCAN=26,RULE_REST=10,BORDER_LIT=1;
 // its place on a cosine (stopping at each end, the fastest in the middle), 0 is the old steady speed, between
 // them a mix of the two.
 const RULE_EASE=1;
+// 12-08 (the person: "아.. scanner는 과도하게 은은해서 사람눈에 도는게 보이지도 않는데 좀 고쳐야겠네"; the person picked 안 1, "마루를 또렷하게"): the wave's
+// trough keeps the still frame's gray itself (WAVE_FLOOR 0: never lit off it) and only the crest shows, narrower and
+// brighter now (WAVE_PEAK 3), passing round once every WAVE_LAP frames (40 = 4 s).
 // `scanners`: a wide wave flows round the frame clockwise, no edge anywhere: WAVE_COUNT waves share
 // the frame (fewer where one would be narrower than WAVE_MIN cells), one place rises and falls once
-// every WAVE_LAP frames (56 = 5.6 s), in WAVE_STEPS shades in 24-bit color (the face's four in 256
+// every WAVE_LAP frames (40 = 4 s), in WAVE_STEPS shades in 24-bit color (the face's four in 256
 // colors; fewer on a narrow wave, so two neighbouring cells never differ by more than one), its
-// darkest WAVE_FLOOR of the way from the still frame's gray to the brightest (never out).
-const WAVE_COUNT=3,WAVE_LAP=56,WAVE_STEPS=10,WAVE_FLOOR=0.3,WAVE_MIN=24;
+// trough at the still frame's gray (WAVE_FLOOR 0: never lit off it) and its crest the brightest
+// (never out), sharpened by WAVE_PEAK. In 256 colors the trough is the face's own frame gray and
+// the crest alone climbs the ramp: the same shape as 24-bit, a bright blob over a gray border.
+const WAVE_COUNT=3,WAVE_LAP=40,WAVE_STEPS=10,WAVE_PEAK=3,WAVE_FLOOR=0,WAVE_MIN=24;
 // `border` (#1639): one bright arc, BORDER_ARC of the frame long, round once every BORDER_LAP frames.
 const BORDER_ARC=1/4,BORDER_LAP=60;
 // 11-16 (panel polish 1116, the person on v4.40.0: "점멸은 안하는데"): what waits for the person's answer blinks
@@ -65,8 +70,9 @@ const FACES={
     working:150,idle:186,blocked:174,dead:210,done:150,steward:[219,132],
     // Spec rule 47: the moving frame's tones (the values at the top). The running frame's shades,
     // brightest first (the session spinner's vanilla, the running frame's color) down to the one
-    // beside the neutral frame gray (`border`'s arc, `rule`'s lit frame, `scanners`' wave in 256
-    // colors); the wave's two ends in 24-bit color (the still frame's gray, the brightest); the head
+    // beside the neutral frame gray (`border`'s arc, `rule`'s lit frame; 12-08 the `scanners` wave
+    // keeps the gray itself in its trough and climbs these steps only at its crest); the wave's two
+    // ends in 24-bit color (the still frame's gray, the brightest); the head
     // rule's light, dimmest first (11-16, the person: "너무 과하게 은은해서 보이지도 않음": no longer the lit
     // frame's own vanilla, whose khaki steps sank beside it, but the gray ramp from the still rule's gray up
     // to a head a step brighter than the body text, in even steps); a waiting frame's reds, brightest first
@@ -152,7 +158,9 @@ function orbitTone(part,F,colors,harness=''){
   if(part.tone==='arc')return R.orbit[Math.max(0,Math.min(R.orbit.length-1,part.level))];
   if(part.tone==='scan')return R.scan[Math.max(0,Math.min(R.scan.length-1,part.level-1))];
   if(part.tone==='wave'){const [lo,hi]=R.waveRGB,q=Math.max(0,Math.min(1,part.level));
-    return colors>256?mix(lo,hi,WAVE_FLOOR+(1-WAVE_FLOOR)*q):R.orbit[Math.round((1-q)*(R.orbit.length-1))];}
+    // 12-08: in 24-bit the trough (0) is the still frame's gray itself; in 256 colors it is the
+    // face's frame gray (the same step), and the crest alone climbs the ramp.
+    return colors>256?mix(lo,hi,WAVE_FLOOR+(1-WAVE_FLOOR)*q):q>0?R.orbit[Math.round((1-q)*(R.orbit.length-1))]:F.frame;}
   const steps=part.steps,k=part.step;
   if(colors>256&&steps>1){
     const f=(Math.cos(Math.PI*k/(steps-1))+1)/2,[hi,lo]=F.breathRGB;
@@ -285,13 +293,17 @@ function blinkCells(rows,measure,clean,first=0,last=rows.length){
 function orbitHead(tick,cells,start){return mod(start+Math.floor(Math.trunc(tick)*cells/BORDER_LAP),cells);}
 function orbitShade(behind,length){return behind<length?Math.min(BORDER_SHADES-1,Math.floor(behind*BORDER_SHADES/length)):-1;}
 // `scanners`: how many waves a frame of `cells` cells carries, the shades a wave of that width keeps
-// (one shade at most between neighbouring cells: the brightness climbs at most 1.3π/width a cell), and
-// a cell's level (0..1, in those shades) at a frame: (½ + ½ cos 2π(place/cells · waves − frame/WAVE_LAP))^1.3.
+// (one shade at most between neighbouring cells: the brightness climbs at most WAVE_PEAK·π/width a
+// cell), and a cell's level (0..1, in those shades) at a frame:
+// (½ + ½ cos 2π(place/cells · waves − frame/WAVE_LAP))^WAVE_PEAK.
 function waves(cells){return Math.max(1,Math.min(WAVE_COUNT,Math.floor(cells/WAVE_MIN)));}
-function waveSteps(cells,most){return Math.max(1,Math.min(most,Math.floor(cells/waves(cells)/(1.3*Math.PI))));}
+function waveSteps(cells,most){return Math.max(1,Math.min(most,Math.floor(cells/waves(cells)/(WAVE_PEAK*Math.PI))));}
 function waveLevel(at,tick,cells,steps){
-  const u=.5+.5*Math.cos(2*Math.PI*(at/cells*waves(cells)-Math.trunc(tick)/WAVE_LAP));
-  return Math.round(Math.pow(u,1.3)*steps)/steps;
+  // The lap is the period: the tick first drops its whole laps, so a frame `WAVE_LAP` on paints the same
+  // double as that frame (a cell on a rounding edge reads the same shade both times).
+  const t=Math.trunc(tick)%WAVE_LAP;
+  const u=.5+.5*Math.cos(2*Math.PI*(at/cells*waves(cells)-t/WAVE_LAP));
+  return Math.round(Math.pow(u,WAVE_PEAK)*steps)/steps;
 }
 // `rule`: the light over an `n`-cell head rule: where its middle stands at a frame (null while the
 // dark rule rests), its shade at cell `i` (5 the brightest, 0 none), and the next frame it looks
@@ -3468,7 +3480,7 @@ function stageLeadOf(r){const word=stageWordOf(String((r&&r.shape)||''));return 
 function stageLinedOf(r){const shape=String((r&&r.shape)||''),n=Array.isArray(r&&r.stages)?r.stages.length:0;
   return shape!=='framed'&&(/^staged/.test(shape)?n>0:n>1);}
 module.exports={render,tabs:TABS,keyRows,defaults,fields,change,appearance,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,veil,
-  RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
+  RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,PEAK:WAVE_PEAK,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
   BORDER:{LIT:BORDER_LIT,ARC:BORDER_ARC,LAP:BORDER_LAP,SHADES:BORDER_SHADES,BREATHE:BORDER_BREATHE,BREATHE_STEPS:BORDER_BREATHE_STEPS,BREATHE_STEPS_256:BORDER_BREATHE_STEPS_256}};
 module.exports.routesBody=routesBody;
 module.exports.routePageFirst=routePageFirst;
