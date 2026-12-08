@@ -3733,6 +3733,24 @@ def _codex_turn_in_progress(thread_id):
         return False
 
 
+def _deliver_noting_turn(row, harness, sid, deliver):
+    """``deliver()`` one row. A steward panel's notice that goes into its idle target as a turn of its own, the
+    target's first since its steward's watch on it was armed, is noted on that watch: the watch's one wake is the
+    turn after it (`_publish_watch_readiness`)."""
+    panel = "steward-panel" in (row.get("refs") or ()) and (row.get("from") or {}).get("session_id") != sid
+    agent = (((native_agent(harness, sid) or {}).get("result") or {}).get("agent") or {}) if panel else {}
+    result = deliver() or {}
+    started = agent.get("agent_status") in {"idle", "unknown"} and bool({result.get("state"), result.get("reason")} & {
+        "transport-accepted", "native-queue-accepted", "native-queue-started", "exact-native-history"})
+    with contextlib.suppress(Exception):
+        for watch_id, arm in filter(lambda entry: started and entry[1], _watch_entries(_watch_root())):
+            if ((arm.get("steward") or {}).get("session_id"), arm["agent"]["harness"], arm["agent"]["session_id"],
+                    arm.get("initial_turn"), arm.get("initial_state"), arm.get("until")) == (
+                    row["from"]["session_id"], harness, sid, agent.get("turn_mark"), agent.get("agent_status"), []):
+                _write_json_atomic(_watch_paths(watch_id).arm, {**arm, "turn_notice": {"ref": row["ref"]}})
+    return result
+
+
 def cmd_watch(args):
     root = _watch_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -5947,7 +5965,7 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         # window outside the shell (taken at the next prompt typed there).
         hold = "no-shell"
         if attachment is not None:
-            result = session_shell.deliver_pending(ref, harness, sid) or {}
+            result = _deliver_noting_turn(row, harness, sid, lambda: session_shell.deliver_pending(ref, harness, sid))
             reason = result.get("reason") or "awaiting-exact-receiver-ref"
             hold = "" if result.get("ok") else str(result.get("hold") or "")
         try:
@@ -5958,9 +5976,9 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             row = dict(row, held={"reason": hold})
     elif harness == "codex" and (row.get("state") == "pending" or held_codex_restart):
         pane = (intent.get("identity") or {}).get("pane") or row.get("original_target")
-        outcome = peer_message.deliver_pending_codex(
+        outcome = _deliver_noting_turn(row, harness, sid, lambda: peer_message.deliver_pending_codex(
             ref, timeout=0.25, start_interrupted=_codex_shell_start_gate(attachment),
-            **_codex_submission(sid, attachment, pane))
+            **_codex_submission(sid, attachment, pane)))
         if not held_codex_restart and outcome and outcome.get("status") == "queued":
             notice_row = dict(row, state="queued", receipt=outcome.get("reason"))
     elif row.get("state") in {"queued", "unverified"}:
@@ -6833,15 +6851,21 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
             # keeps the state it could not attribute and must not mask the real change.
             previous_state = (previous_wait.get("agent_state")
                               if previous_wait.get("state") == "result" else None)
-            initial_state = arm.get("initial_state")
+            # The arm as now (a pass's snapshot can predate the notice `_deliver_noting_turn` adds to it).
+            initial_state, notice = arm.get("initial_state"), (_read_json(paths.arm) or arm).get("turn_notice") or {}
             # A turn ended since the arm moves its record's mark, even one no pass saw working.
-            mark, armed_mark = observed.get("turn_mark"), arm.get("initial_turn")
+            mark, armed_mark = observed.get("turn_mark"), notice.get("mark", arm.get("initial_turn"))
             turn_ended = None not in (mark, armed_mark) and mark != armed_mark
             until = set(arm.get("until") or ())
             trigger = (state == "blocked" and previous_state != "blocked") or (
                 state in {"idle", "done"} and (
                     state in until or ((turn_ended or initial_state not in {None, "unknown", state})
                                        and previous_state != state)))
+            if (trigger and turn_ended and state in {"idle", "done"} and "mark" not in notice and notice.get("ref")
+                    and (peer_message._read_pending(notice["ref"]) or {}).get("state") == "received"):
+                # The target read its steward panel's notice (`_deliver_noting_turn`): the next turn ends the watch.
+                _write_json_atomic(paths.arm, dict(_read_json(paths.arm) or arm, turn_notice=dict(notice, mark=mark)))
+                trigger = False
             # Recheck an accepted idle/done result while its watch is pending,
             # including before the observer has a reason to request fresh authority.
             recheck = (state in {"idle", "done"} and previous_state == state
@@ -8683,11 +8707,11 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         elif harness == "codex":
             # Same exact native queue; shell display grants no start permission
             # beyond the host's own idle/empty/unfocused input observation.
-            result = peer_message.deliver_pending_codex(
+            result = _deliver_noting_turn(row, harness, sid, lambda: peer_message.deliver_pending_codex(
                 ref, start_interrupted=_codex_shell_start_gate(binding),
-                **_codex_submission(sid, binding, pane, native_owner))
+                **_codex_submission(sid, binding, pane, native_owner)))
         elif binding is not None:
-            result = session_shell.deliver_pending(ref, harness, sid)
+            result = _deliver_noting_turn(row, harness, sid, lambda: session_shell.deliver_pending(ref, harness, sid))
         else:
             # No shell attachment: the session's own next callback receives it.
             result = {"ok": False, "reason": "awaiting-native-callback"}

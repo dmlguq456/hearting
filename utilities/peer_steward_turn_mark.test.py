@@ -9,10 +9,17 @@ gives the state (`native_turn`): Claude's status change time, Codex's lifecycle 
 keeps that mark from its arm, and a pass that reads idle/done under another mark wakes the observer, once. Where a record
 carries no mark (an older runtime, a watch armed before this), the rule stays as it was.
 
+The panel's SAVE also tells the target it was taken, and a target that reads that notice at once runs a turn for it (the 3rd
+check did). That turn is not the target's work: a notice that goes into the idle target as a turn of its own, before any
+other turn since the arm, is noted on the watch (`_deliver_noting_turn`, by `prompt` at SAVE or by the courier later), and
+the first turn end after the target has received it becomes the watch's new mark instead of its one wake.
+
 `NativeMarkTest` reads each harness's own record. `RunnerPassTest` arms from the real `native_agent` read and runs the real
 runner pass over real records for all three harnesses (a census row is the only stand-in: no Codex or OpenCode process here).
 `TurnMarkWatchTest` is the whole path for a Claude target: a real `watch` (the steward's own command, and the panel's SAVE),
 its real observer and runner passes, the target's real registry record, and what reaches each steward (`_Panel`'s ends).
+`NoticeTurnWatchTest` is the same path with the target's window in a shell too (`TargetShell`), so the panel's notice goes
+into it through the real `prompt` and courier.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -373,6 +380,88 @@ class RunnerPassTest(FIXTURE._TmpRootMixin, unittest.TestCase):
                 target.idle()
                 self.assertEqual(self.passes(armed, 3), 1)  # a change from the state at arm still wakes
 
+    # -- the panel's notice to the target -------------------------------------------------------------------------
+
+    SHELL = {"ok": True, "state": "transport-accepted"}   # its window's shell host typed it in (Claude, OpenCode)
+    QUEUE = {"status": "queued", "reason": "native-queue-accepted"}   # Codex's App Server queue took it, thread idle
+
+    def save(self, ref, **fields):
+        message = peer_steward.peer_message
+        with message.pending_lock(ref):
+            message._save_pending(dict(message._read_pending(ref), **fields))
+
+    def notice(self, target, result=None):
+        """The steward panel's notice to the target, handed over through `_deliver_noting_turn` with ``result`` as its
+        carrier's answer (default: the one that types it in as a turn of its own)."""
+        _text, ref = peer_steward.peer_message.prepare_peer_message(
+            "[감독 지정] steward-1 세션이 이 세션을 맡았습니다(패널에서 지정).", {"harness": "claude", "session_id": "steward-1"},
+            {"harness": target.harness, "session_id": target.sid}, defer=True, refs=["steward-panel"])
+        result = result or (self.QUEUE if target.harness == "codex" else self.SHELL)
+        row = peer_steward.peer_message._read_pending(ref)
+        peer_steward._deliver_noting_turn(row, target.harness, target.sid,
+                                          lambda: self.save(ref, state="queued", receipt="turn-mark-test") or result)
+        return ref
+
+    def noted(self, armed):
+        return peer_steward._read_json(peer_steward._watch_paths(armed[0], self.root).arm).get("turn_notice")
+
+    def test_8_the_turn_reading_the_panels_notice_is_not_the_one_wake(self):
+        cases = [(harness, None) for harness in HARNESSES] + [
+            (harness, fresh) for harness in ("codex", "opencode") for fresh in TARGETS[harness].fresh]
+        for harness, fresh in cases:
+            for seen in (True, False):
+                with self.subTest(harness, fresh=fresh, seen=seen):
+                    self.wakes.clear()
+                    target = self.target(harness, **({"fresh": fresh} if fresh else {}))
+                    armed = self.arm(target)
+                    ref = self.notice(target)
+                    self.assertEqual(self.noted(armed), {"ref": ref})
+                    self.save(ref, state="received")   # the target takes it: its own turn starts
+                    if seen:
+                        target.working()
+                        self.assertEqual(self.passes(armed), 0)
+                        target.idle()
+                    else:
+                        target.unseen()
+                    self.assertEqual(self.passes(armed, 3), 0)
+                    self.assertEqual(self.noted(armed), {"ref": ref, "mark": target.mark()})
+                    target.working() if seen else target.unseen()
+                    if seen:
+                        self.assertEqual(self.passes(armed), 0)
+                        target.idle()
+                    self.assertEqual((self.passes(armed, 3), self.result(armed)), (1, "idle"))
+
+    def test_9_a_notice_that_starts_no_turn_of_its_own_changes_nothing(self):
+        held = {"ok": False, "reason": "not-idle-empty", "hold": "draft", "not_started": True}
+        cases = [("claude", "work-first", None), ("opencode", "work-first", None), ("codex", "work-first", None),
+                 ("claude", "held", held), ("claude", "next-callback", {"ok": False, "reason": "awaiting-native-callback"}),
+                 ("codex", "steered", {"status": "queued", "reason": "native-steer-accepted"}),
+                 ("codex", "behind-a-turn", {"status": "queued", "reason": "native-queue-behind-active-turn"})]
+        for harness, case, result in cases:
+            with self.subTest(harness, case=case):
+                self.wakes.clear()
+                target = self.target(harness)
+                armed = self.arm(target)
+                if case == "work-first":   # its own work ended before the notice went in: that end is the one wake
+                    target.unseen()
+                ref = self.notice(target, result)
+                self.assertIsNone(self.noted(armed))
+                self.save(ref, state="received")   # taken in whatever turn comes next
+                target.unseen()
+                self.assertEqual((self.passes(armed, 3), self.result(armed)), (1, "idle"))
+                target.unseen()
+                self.assertEqual(self.passes(armed, 2), 1)
+
+    def test_10_a_first_turn_that_did_not_take_the_notice_is_the_one_wake(self):
+        for harness in HARNESSES:
+            with self.subTest(harness):
+                self.wakes.clear()
+                target = self.target(harness)
+                armed = self.arm(target)
+                ref = self.notice(target)
+                target.unseen()   # the notice not received (yet): that turn was the target's own
+                self.assertEqual((self.passes(armed, 3), self.noted(armed)), (1, {"ref": ref}))
+
 
 class _Marked(PANEL._Panel):
     """The panel's world with the target's record written as Claude writes it, status change time and all. The fixture's
@@ -494,23 +583,166 @@ class TurnMarkWatchTest(_Marked, unittest.TestCase):
         self.passes(watch_id, 2)
         self.assertEqual((self.receipts(), len(self.duties(watch_id))), (sorted(before + [watch_id]), 1))
 
-    def test_8_the_turn_a_target_takes_to_read_its_save_notice_reaches_the_steward(self):
-        """Measured (12-08): the panel's SAVE arms the watch, then tells the target it was taken. Read at once, as in the
-        3rd live check, that notice is a turn of the target's, so one watch notice reaches the steward beside the panel's
-        own; until the target takes it, SAVE alone sends none."""
-        before = self.receipts()
-        watch_id = self.panel_watch("claude")
-        target = {"harness": "claude", "session_id": self.seat.sid}
-        told = [row for row in peer_steward.peer_message._pending_rows(recipient=target)
-                if "steward-panel" in (row.get("refs") or ())]
-        self.assertEqual(len(told), 1)
-        self._wait_for_lock(watch_id)
-        self.passes(watch_id, 3)
-        self.assertEqual(self.receipts(), before)  # SAVE alone: no watch notice
-        self.turn(watch_id)  # the target takes the notice: a turn of its own
+
+class TargetShell(PANEL.Shell):
+    """Each steward window's ends as `_Panel` records them, and the target's window in a shell too: the panel's notice to
+    it goes in through `prompt` (and later the courier) when that window is idle and empty, as in the 3rd live check."""
+
+    def __init__(self, seat):
+        super().__init__()
+        self.seat = seat
+
+    def binding(self, harness, sid):
+        if (harness, sid) == ("claude", self.seat.sid):
+            return {"harness": harness, "sid": sid, "host_pid": 1, "native_pid": self.seat.pid,
+                    "native_start": self.seat.birth}, ""
+        return super().binding(harness, sid)
+
+
+class NoticeTurnWatchTest(_Marked, unittest.TestCase):
+    """The panel's SAVE, then the target reads its notice (a turn), then the target's own work: the steward hears once, at
+    the end of that work. Each branch, and what one turn can and cannot tell apart."""
+
+    def setUp(self):
+        super().setUp()
+        self.ends = TargetShell(self.seat)
+        self.target = {"harness": "claude", "session_id": self.seat.sid}
+
+    def told(self):
+        """The panel's latest notice to the target (its row)."""
+        return max((row for row in peer_steward.peer_message._pending_rows(recipient=self.target)
+                    if "steward-panel" in (row.get("refs") or ())), key=lambda row: row.get("created") or 0)
+
+    def release(self, steward):
+        """The steward lets the target go from its panel, so its next SAVE takes it again (and tells it again)."""
+        self.panel(steward, {"step": "save", "changes": [{"harness": "claude", "sid": self.seat.sid, "want": False}]})
+
+    def take(self, ref):
+        """The target's window took the notice and the target receives it as its turn starts (the native callback)."""
+        (text,) = [text for sid, injected, text in self.ends.injected if injected == ref]
+        peer_steward.peer_message.receive_peer_message(text, self.target)
+        self.assertEqual(peer_steward.peer_message._read_pending(ref)["state"], "received")
+
+    def hand_over(self, ref):
+        """The courier's next pass over the notice (the window idle and empty by now)."""
+        self.run_duty(peer_steward.peer_obligations.ObligationStore().get("message-" + ref))
+
+    def settled_once(self, watch_id, before, steward="claude"):
         self.assertEqual(self._wait_for_receipt(watch_id)["state"], "idle")
         self._wait_for_watcher_exit(watch_id)
-        self.assertEqual((len(self.duties(watch_id)), len(self.rows("claude", PANEL.PANEL))), (1, 1))
+        self.passes(watch_id, 2)
+        self.assertEqual((self.receipts(), len(self.duties(watch_id)), self.undelivered(steward)),
+                         (sorted(before + [watch_id]), 1, []))
+
+    def quiet(self, watch_id, before):
+        """The turn just ended is taken as the notice's: no result for the observer (the pass writes one before it
+        wakes it), its end the watch's new mark, the watch still open."""
+        observation = peer_steward._read_json(self.watch_root / f"{watch_id}.observation.json")
+        self.assertEqual((observation["reason"], (observation.get("native_wait") or {}).get("state") == "result"),
+                         ("native-state-no-notice", False))
+        self.assertEqual(self.arm(watch_id)["turn_notice"]["mark"], self.at)
+        time.sleep(0.5)   # the shared runner's own passes too
+        self.assertEqual(self.receipts(), before)
+        self.assertTrue(peer_steward._lock_held(self.watch_root / f"{watch_id}.lock"))   # still watching
+
+    def test_8_the_notice_turn_sends_nothing_and_the_work_after_it_sends_one(self):
+        for steward in HARNESSES:
+            for seen in (True, False):
+                with self.subTest(steward=steward, seen=seen):
+                    before = self.receipts()
+                    watch_id = self.panel_watch(steward)
+                    ref = self.told()["ref"]
+                    self.assertEqual(self.arm(watch_id)["turn_notice"], {"ref": ref})   # typed in at SAVE
+                    self._wait_for_lock(watch_id)
+                    self.passes(watch_id, 2)
+                    self.take(ref)
+                    self.turn(watch_id, seen=seen)   # the target reads the notice
+                    self.passes(watch_id, 2)
+                    self.quiet(watch_id, before)
+                    self.turn(watch_id, seen=seen)   # its own work
+                    self.settled_once(watch_id, before, steward)
+                    self.release(steward)
+
+    def test_8a_work_that_ends_before_the_notice_goes_in_is_the_one_wake(self):
+        # A person's draft in the target window holds the notice; the person sends it: the target's own work.
+        self.ends.hold[self.seat.sid] = "draft"
+        before = self.receipts()
+        watch_id = self.panel_watch("claude")
+        ref = self.told()["ref"]
+        self.assertNotIn("turn_notice", self.arm(watch_id))
+        self._wait_for_lock(watch_id)
+        del self.ends.hold[self.seat.sid]
+        self.turn(watch_id)
+        self.settled_once(watch_id, before)
+        self.hand_over(ref)   # now it goes in, and the target reads it: the watch has ended
+        self.take(ref)
+        for status in ("working", "idle"):
+            self.write(status)
+            self.passes(watch_id)
+        self.assertNotIn("turn_notice", self.arm(watch_id))
+        self.assertEqual((self.receipts(), len(self.duties(watch_id))), (sorted(before + [watch_id]), 1))
+
+    def test_8b_a_notice_held_then_taken_with_no_turn_between_is_still_not_the_wake(self):
+        self.ends.hold[self.seat.sid] = "draft"   # the person clears the draft instead of sending it
+        before = self.receipts()
+        watch_id = self.panel_watch("claude")
+        ref = self.told()["ref"]
+        self._wait_for_lock(watch_id)
+        self.passes(watch_id)
+        del self.ends.hold[self.seat.sid]
+        self.hand_over(ref)
+        self.assertEqual(self.arm(watch_id)["turn_notice"], {"ref": ref})
+        self.take(ref)
+        self.turn(watch_id)
+        self.quiet(watch_id, before)
+        self.turn(watch_id)
+        self.settled_once(watch_id, before)
+
+    def test_8c_a_notice_that_never_goes_in_leaves_the_first_work_as_the_wake(self):
+        self.ends.hold[self.seat.sid] = "form"
+        before = self.receipts()
+        watch_id = self.panel_watch("claude")
+        self._wait_for_lock(watch_id)
+        self.hand_over(self.told()["ref"])   # still held
+        self.assertEqual(self.told()["state"], "pending")
+        self.turn(watch_id, seen=False)
+        self.settled_once(watch_id, before)
+
+    def test_8d_a_person_typing_while_the_target_reads_the_notice(self):
+        """The person's input runs right after the notice turn. A pass that reads the idle between the two leaves that
+        work as the one wake. Where no pass reads it (Claude runs queued input at once), the target's record shows one
+        turn: its end is taken as the notice turn's, and the next turn's end is the wake."""
+        for between in (True, False):
+            with self.subTest(between=between):
+                before = self.receipts()
+                watch_id = self.panel_watch("claude")
+                ref = self.told()["ref"]
+                self._wait_for_lock(watch_id)
+                self.take(ref)
+                self.write("working")
+                self.passes(watch_id)
+                self.write("idle")
+                if between:
+                    self.passes(watch_id)
+                self.write("working")   # the person's input
+                self.passes(watch_id)
+                self.write("idle")
+                self.passes(watch_id, 2)
+                if between:
+                    self.settled_once(watch_id, before)
+                else:
+                    self.quiet(watch_id, before)
+                    self.turn(watch_id)
+                    self.settled_once(watch_id, before)
+                self.release("claude")
+
+    def test_8e_a_direct_watch_has_no_notice_turn(self):
+        before = self.receipts()
+        _out, watch_id = self.watch("codex")
+        self.assertNotIn("turn_notice", self.arm(watch_id))
+        self._wait_for_lock(watch_id)
+        self.turn(watch_id)
+        self.settled_once(watch_id, before, "codex")
 
 
 if __name__ == "__main__":
