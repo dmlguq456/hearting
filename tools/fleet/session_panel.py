@@ -961,6 +961,8 @@ def resource_rows(value, now):
             users = [("[" + str(tag).strip("[]") + "]", "loc_repo") for tag in gpu["users"]] if busy else []
             if users:
                 row["users"] = [part for i, one in enumerate(users) for part in ((one,) if not i else ((" ", "dim"), one))]
+            # 12-08 (the folded row, one group a GPU: ``resource_gpu_brief``): its number and, on a busy GPU, who holds it.
+            row.update(resource_gpu_brief(gpu))
             gpus.append(row)
         row = {"host": [(host["name"], "loc_repo")], "gpus": gpus}
         stats = []
@@ -978,7 +980,8 @@ def resource_brief(host, stats):
     folded row after its name, its fields in the order the panel lets them in from the first: ``GPU 2/4`` (the GPUs a process runs on, of
     all), the sessions that hold them (each once, in GPU order; ``[?]`` for a busy GPU whose holder is not known), ``max 92%`` (the highest
     use the sample observed; ``max ?`` where it observed none), then ``CPU`` and ``MEM`` as the host row has them. A host with no GPU has
-    ``GPU 0/0`` and no use; no value is made up."""
+    ``GPU 0/0`` and no use; no value is made up. (12-08: the panel draws a host with GPUs as one group a GPU, ``resource_gpu_brief``; this
+    summary stands for a host with no GPU.)"""
     gpus = host["gpus"]
     fields = [[("GPU ", "dim"), ("%d/%d" % (sum(1 for gpu in gpus if gpu["busy"]), len(gpus)), "loc_repo")]]
     users = []
@@ -995,6 +998,24 @@ def resource_brief(host, stats):
         known = [gpu["util"] for gpu in gpus if gpu["util"] is not None]
         fields.append([("max ", "dim"), ("%d%%" % round(max(known)), "loc_repo")] if known else [("max ?", "dim")])
     return fields + [list(stat) for stat in stats]
+
+
+def resource_gpu_brief(gpu):
+    """12-08 (the person: "그 resources 부분에 GPU 사용량을 좀 더 상세히 표시하도록 다시 고쳐줘."; of the design's three, "접힌 줄을 GPU마다로"): the
+    two fields the folded row's group of a GPU has besides the use and the memory the open rows already carry: ``num``, the GPU's number
+    (``dim``, as its open label), and on a busy GPU ``held``, the sessions that hold it, each once, one part each (``[4f]``, ``[b2]``: the
+    panel shows the first and how many more), or ``[?]`` ``dim`` where the sample does not know whose it is. A GPU nothing runs on holds
+    nothing: no ``held``. The panel lays the groups out and writes ``?`` where the use or the memory was not observed; no value is made up
+    here."""
+    out = {"num": [("%d" % gpu["i"], "dim")]}
+    if gpu["busy"]:
+        marks = []
+        for tag in gpu["users"] or ():
+            mark = "[" + str(tag).strip("[]") + "]"
+            if mark not in marks:
+                marks.append(mark)
+        out["held"] = [(mark, "loc_repo") for mark in marks] or [("[?]", "dim")]
+    return out
 
 
 # A finished route's result row (the producer keeps the two most recent after the current
