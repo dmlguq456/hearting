@@ -1745,8 +1745,6 @@ def _steward_notices(steward, harness, sid, taken, released, role):
     or ``""``), told once to the steward and once to each target by harness and session id through `peer-steward prompt`'s own
     path: sealed and recorded, its pending row handed to the delivery duty, held while a person types there, an identical
     pending notice reused. True when one was not registered."""
-    import contextlib
-    import io
     from fleet.config import ui_text
     from fleet.session_tags import assigned_tag
     name = lambda h, s, tag=None: ("[%s] " % tag if tag else "") + "%s:%s" % (h, s)
@@ -1756,14 +1754,53 @@ def _steward_notices(steward, harness, sid, taken, released, role):
     notices = [(harness, sid, ui_text("peer.steward_panel.steward", changes="; ".join(parts)))] if parts else []
     notices += [(h, s, ui_text("peer.steward_panel.target_" + key, steward=name(harness, sid, assigned_tag(harness, sid))))
                 for key, rows in (("took", taken), ("let_go", released)) for h, s, _tag in rows]
+    return _tell(steward, notices, "steward-panel")
+
+
+def _tell(steward, notices, ref):
+    """Each ``(harness, sid, body)`` told once through `peer-steward prompt`'s own path (sealed, recorded, handed to the delivery
+    duty, held while a person types there); True when one was not registered."""
+    import contextlib
+    import io
     lost = False
     for h, s, body in notices:
-        # (Whatever fails here, the relation stands; the popup says a notice is missing.)
+        # (Whatever fails here, what was saved stands; the panel says a notice is missing.)
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()), contextlib.suppress(Exception, SystemExit):
-            steward.cmd_prompt(steward.build_parser().parse_args(["prompt", "%s:%s" % (h, s), body, "--ref", "steward-panel"]),
+            steward.cmd_prompt(steward.build_parser().parse_args(["prompt", "%s:%s" % (h, s), body, "--ref", ref]),
                                resolved_recipient={"harness": h, "session_id": s})
         lost = lost or " ref=" not in out.getvalue()   # `prompted=… ref=<ref>`: sealed, and kept until its session takes it
     return lost
+
+
+def _panel_board(binding, request):
+    """The panel's `e` on the memo board (12-08): ``open`` answers the board as it stands (made from the template the first time);
+    ``save`` writes the person's text only over the board it was read from (``sign``), else answers ``changed`` and writes nothing.
+    A save that changed lines tells each steward of the project once, by the steward popup's path, the changed lines alone
+    (``stewards``: how many; 0 is shown as no one to tell). An agent's own edit is a file edit and tells no one."""
+    import contextlib
+    import io
+    import time
+    named = _status_request({"cwd": request.get("cwd"), "routes": []})
+    step = request.get("step")
+    if named is None or step not in ("open", "save"):
+        return {"ok": False, "reason": "invalid-board"}
+    registry_root()
+    from fleet import session_board, session_panel, session_status
+    root = session_status._root(named[0], time.time())
+    if not root:
+        return {"ok": False, "reason": "no-status"}
+    if step == "open":
+        return session_board.open_board(root)
+    saved = session_board.save_board(root, request.get("sign"), request.get("text"))
+    if not saved.get("ok") or not saved.get("changed"):
+        return saved
+    stewards = session_panel.board_stewards(named[0])
+    body = session_board.notice(saved["path"], saved["changed"])
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        steward = _peer_message("peer-steward.py")
+    steward._current_session_identity = lambda: (binding["sid"], binding["harness"])
+    lost = _tell(steward, [(h, s, body) for h, s in stewards], "board-panel")
+    return {"ok": True, "path": saved["path"], "changed": len(saved["changed"]), "stewards": len(stewards), "lost": lost}
 
 
 def _steward_waiting(harness, sid, choices):
@@ -1828,7 +1865,7 @@ def _block_answer(binding, request):
 # 11-15 (popup design B): the routes popup is Fleet's own table, drawn by Fleet's own functions into a
 # grid of the popup's width; nothing here draws a table of its own. (The LAB and sessions popups went
 # with their panel sections, 11-15.)
-POPUP_KINDS = frozenset({"routes", "status", "now", "backlog"})
+POPUP_KINDS = frozenset({"routes", "status", "now", "backlog", "board"})
 POPUP_ROWS = 160     # rows a table popup carries at most (the popup pages them with PgUp/PgDn)
 
 
@@ -1966,7 +2003,7 @@ def _panel_status(binding, request):
     value = session_status.read(*named)
     have = request.get("have") if isinstance(request.get("have"), dict) else {}
     # (11-21: the two short lists the panel shows under REPO come with it, read only where the document changed since the host's `have`)
-    lists = session_status.panel_lists(named[0], value, {key: have.get(key) for key in ("status", "backlog") if isinstance(have.get(key), str)}) if value else None
+    lists = session_status.panel_lists(named[0], value, {key: have.get(key) for key in ("status", "backlog", "board") if isinstance(have.get(key), str)}) if value else None
     return {"ok": True, "status": value, "lists": lists}
 
 
@@ -1986,19 +2023,30 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
     if named is None:
         return {"ok": False, "reason": "invalid-status"}
     part = request.get("part")
-    backlog = kind == "backlog"
+    backlog, board = kind == "backlog", kind == "board"
     if part not in (None, "doc", "fleet", "list", "detail") or (backlog and part == "fleet") or (part == "detail" and not backlog):
         return {"ok": False, "reason": "invalid-status"}
     from fleet import session_status
     if part == "detail":
         return _backlog_detail(named, request, columns, colors, no_color, session_status)
     view = {}
-    if part != "fleet" and not backlog:
+    if part != "fleet" and not backlog and not board:
         view = session_status.held(named[0], request.get("status")) or session_status.read(*named)
         if view is None:
             return {"ok": False, "reason": "no-status"}
     rows = []
-    if part not in ("doc", "list") and not backlog:
+    if part not in ("doc", "list") and board:
+        # 12-08 (the memo board, `fleet.session_board`): its summary lines stand where the STATUS popup's Fleet lines do.
+        import time
+        from fleet import session_board
+        from fleet.session_tags import assigned_tag
+        try:
+            vm = _popup_view_model(binding["harness"], binding["sid"], "status")
+            rows = session_board.summary_rows(session_board.gather(vm, assigned_tag(binding["harness"], binding["sid"]), named[0], time.time()), columns)
+        except Exception:  # noqa: BLE001 -- the board reads on without its summary
+            if part == "fleet":
+                return {"ok": False, "reason": "no-fleet"}
+    elif part not in ("doc", "list") and not backlog:
         status = None
         try:
             from fleet.session_tags import assigned_tag
@@ -2021,6 +2069,17 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
             own = request.get("own") if isinstance(request.get("own"), str) and len(request["own"]) <= 200 and "/" not in request["own"] else ""
             doc, listing, shown = session_status.backlog_view(session_status._root(named[0], time.time()), own, columns, want_list=part == "list")
             view = {"title": shown["title"], "has_doc": shown["has_doc"]}
+        elif board:
+            import time
+            from fleet import session_board
+            root = session_status._root(named[0], time.time())
+            if not root:
+                return {"ok": False, "reason": "no-status"}
+            try:
+                doc, title, has = session_board.popup_doc(root, columns, time.time())
+                view = {"title": title, "has_doc": has}
+            except OSError:
+                doc = None
         else:
             doc, listing = session_status.popup_doc(view, columns, want_list=part == "list")
         if doc is None:
@@ -2229,7 +2288,7 @@ def _panel_popup(binding, request):
         return {"ok": False, "reason": "invalid-popup"}
     colors, no_color = _paint_mode()
     harness, sid = binding["harness"], binding["sid"]
-    if kind in ("status", "backlog"):
+    if kind in ("status", "backlog", "board"):
         return _status_popup(binding, request, columns, colors, no_color, kind)
     if kind == "now":
         return _now_popup(binding, request, columns, colors, no_color)
@@ -2411,6 +2470,8 @@ def _backend_operation(request: dict) -> dict:
         return _block_action(binding, request)
     if op == "steward":
         return _panel_steward(binding, request)
+    if op == "board":
+        return _panel_board(binding, request)
     if op == "readiness":
         return _input_readiness(binding, request)
     if op == "payload":

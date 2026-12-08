@@ -728,10 +728,13 @@ let routePopup=null;
 // 11-15 (design 2): the status popup first, as its button stands at the panel's head (the REPO row).
 // 11-20 (the person: "메모리 ... 메시지 처럼 팝업이 가능하게"): MEM opens a popup of the same frame and keys as MESSAGES', its rows drawn from the
 // records the panel already holds (`panelView.memoryBody`): no reading, no new kind of popup.
-const SECTIONS=['STATUS','BACKLOG','NOW','QUESTIONS','ROUTE','MESSAGES','MEM'];
-const POPUP_KIND={ROUTE:'routes',STATUS:'status',BACKLOG:'backlog',NOW:'now'};
+// 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board (BOARD, `<artifact root>/board.md`) is a part as STATUS is.
+const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','MESSAGES','MEM'];
+const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now'};
 // 11-21: the status popup and the backlog popup are one list screen (`status-list.cjs`): the same state, keys and drawing; the backlog has no Fleet lines.
-const listed=kind=>kind==='STATUS'||kind==='BACKLOG';
+// (12-08: the board's popup is the status popup's frame, its summary lines where STATUS has Fleet's.)
+const listed=kind=>kind==='STATUS'||kind==='BACKLOG'||kind==='BOARD';
+const headed=kind=>kind==='STATUS'||kind==='BOARD';
 // 11-18: the width kind of a table popup: the routes popup stands wider (`panelView.popupWidth`), the others as a table; the question popup is `question`.
 const tableKind=name=>name==='ROUTE'?'route':'table';
 // 11-15 (design 2): the panel's status button value (Fleet's `session_status.read`: the status document of
@@ -745,7 +748,7 @@ let statusValue=null,statusAsking=false,statusAgain=false,statusAgainDirty=false
 // 11-21: the two short lists the panel shows under REPO (the first items and the count of the status document's and of `backlog.md`), read with the
 // button's value in that same worker and only when the document changed (`sign`: sent back with the next ask, so an unchanged document is
 // neither read nor parsed again). The panel draws from these; the drawing reads no file.
-let panelLists={status:null,backlog:null};
+let panelLists={status:null,backlog:null,board:null};
 const STATUS_ROUTE=/^[A-Za-z0-9_.-]{1,80}$/;
 function statusRoutes(panel=panelModel){return [...new Set((Array.isArray(panel.routes)?panel.routes:[]).map(r=>r&&r.id).filter(id=>typeof id==='string'&&STATUS_ROUTE.test(id)))].slice(0,8);}
 // The button's value as the popup's read takes it (so the popup does not read again what the button read).
@@ -778,11 +781,15 @@ function backlogDoc(){
   const source=panelLists.backlog;
   const items=listItems(Array.isArray(source?.topic_rows)?{items:source.topic_rows}:source,5);   // (12-02: the records tab's five)
   return {word:'BACKLOG',has_doc:panelLists.backlog?.has_doc===true,items,total:listTotal(panelLists.backlog,items),more:panelLists.backlog?.more===true,...(listCounts(panelLists.backlog)?{counts:listCounts(panelLists.backlog)}:{})};}
+// 12-08: the memo board's part (whether `board.md` stands, its items), wherever the status one stands.
+function boardDoc(){
+  if(!(statusValue&&typeof statusValue.word==='string'))return null;
+  const b=panelLists.board;return {word:'BOARD',has_doc:b?.has_doc===true,items:[],total:Number.isInteger(b?.total)&&b.total>=0?b.total:0};}
 function askStatus(dirty=false,routes=statusRoutes()){
   if(statusAsking){statusAgain=true;statusAgainDirty=statusAgainDirty||dirty;return;}
   statusAsking=true;statusAgain=false;statusAgainDirty=false;
   const selected=selection;
-  const have={};for(const name of ['status','backlog'])if(typeof panelLists[name]?.sign==='string')have[name]=panelLists[name].sign;
+  const have={};for(const name of ['status','backlog','board'])if(typeof panelLists[name]?.sign==='string')have[name]=panelLists[name].sign;
   readAction({cwd:process.cwd(),routes,have},'status',true).then(result=>{
     if(selected!==selection)return;
     // A read that failed or ran out its time is asked again at the next projection event (the key it stood for is
@@ -792,12 +799,12 @@ function askStatus(dirty=false,routes=statusRoutes()){
     const changed=JSON.stringify(value)!==JSON.stringify(statusValue);
     statusValue=value;
     // (a list the answer says is the same document stays as it is; no artifact root: no lists)
-    if(!value)panelLists={status:null,backlog:null};
-    else for(const name of ['status','backlog']){const got=result.lists&&typeof result.lists==='object'?result.lists[name]:null;if(got&&typeof got==='object'&&got.same!==true)panelLists[name]=got;}
-    statusTargets=new Set((Array.isArray(value?.watch)?value.watch:[]).filter(t=>typeof t==='string'&&path.isAbsolute(t)).slice(0,10));
+    if(!value)panelLists={status:null,backlog:null,board:null};
+    else for(const name of ['status','backlog','board']){const got=result.lists&&typeof result.lists==='object'?result.lists[name]:null;if(got&&typeof got==='object'&&got.same!==true)panelLists[name]=got;}
+    statusTargets=new Set((Array.isArray(value?.watch)?value.watch:[]).filter(t=>typeof t==='string'&&path.isAbsolute(t)).slice(0,11));
     if(changed||dirty)statusGeneration++;
     if(observeFiles([...lastWatch,...statusTargets]))queueProjection();
-    panelModel={...panelModel,status_doc:statusDoc(),backlog_doc:backlogDoc()};
+    panelModel={...panelModel,status_doc:statusDoc(),backlog_doc:backlogDoc(),board_doc:boardDoc()};
     if(listed(table?.kind)&&(changed||dirty))askTable();
     queueDisplay();
   }).finally(()=>{statusAsking=false;if(statusAgain)askStatus(statusAgainDirty);});
@@ -811,7 +818,7 @@ function popupShown(){return (block.focused||!!table)&&activated&&!relay&&!ended
 // The sections with something in them, in the panel's order (the one standing always).
 function sections(){
   const m=panelModel,list=v=>Array.isArray(v)&&v.length>0;
-  const has={STATUS:!!statusDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
+  const has={STATUS:!!statusDoc(),BOARD:!!boardDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
     MESSAGES:list(m.messages)||list(m.requests),MEM:list(m.memory_items)};
   const current=table?table.kind:'QUESTIONS';
   return SECTIONS.filter(name=>has[name]||name===current);
@@ -1109,7 +1116,7 @@ function askTable(){
     if(tableAgain)askTable();
     // Fleet's lines stand above the document read whole: on a list screen neither are asked for until `full document ›` is opened
     // (and a page read again while that is on screen asks for its document and Fleet's lines again, as the popup always did).
-    else if(t.kind==='STATUS'&&loaded&&!t.listing)askFleet();
+    else if(headed(t.kind)&&loaded&&!t.listing)askFleet();
     else if(status&&loaded&&t.screen==='full')askDoc();
   });
 }
@@ -1151,10 +1158,10 @@ function askDoc(){
   });
 }
 function docFresh(t){return Array.isArray(t.doc)&&t.docGeneration===statusGeneration&&t.docWidth===t.width;}
-function headFresh(t){return t.kind!=='STATUS'||t.head!==undefined&&t.fleetGeneration===statusGeneration&&t.fleetWidth===t.width;}
+function headFresh(t){return !headed(t.kind)||t.head!==undefined&&t.fleetGeneration===statusGeneration&&t.fleetWidth===t.width;}
 function askFleet(){
-  const t=table;if(!t||t.kind!=='STATUS'||!t.loaded||!(t.listing||Array.isArray(t.doc)))return;   // (the backlog has no Fleet lines)
-  const width=t.width,generation=statusGeneration;
+  const t=table;if(!t||!headed(t.kind)||!t.loaded||!(t.listing||Array.isArray(t.doc)))return;   // (the backlog has no Fleet lines)
+  const width=t.width,generation=statusGeneration,kind=t.kind;
   if(fleetAsking){
     // The one under way answers this popup too when it was asked at its width and generation; else once more after it.
     if(fleetWidth!==width||fleetGeneration!==generation)fleetAgain=true;
@@ -1163,11 +1170,11 @@ function askFleet(){
   fleetAsking=true;fleetAgain=false;fleetWidth=width;fleetGeneration=generation;
   const columns=Math.max(20,Math.min(200,width-4));
   const room=Math.max(6,Math.min(200,panelView.popupRoom(rows,expanded?0:height())-2));
-  readAction({kind:POPUP_KIND.STATUS,columns,open:t.open||'',page:false,rows:room,cwd:process.cwd(),
+  readAction({kind:POPUP_KIND[kind],columns,open:t.open||'',page:false,rows:room,cwd:process.cwd(),
     routes:statusRoutes(),status:statusHeld(),part:'fleet'},'popup',true).then(more=>{
     const cur=table;
     // A failed or late Fleet part leaves the document as it stands; it is not kept, so the next opening reads again.
-    if(!more?.ok||!cur||cur.kind!=='STATUS'||!cur.loaded||!(cur.listing||Array.isArray(cur.doc)))return;
+    if(!more?.ok||!cur||cur.kind!==kind||!cur.loaded||!(cur.listing||Array.isArray(cur.doc)))return;
     // Rows laid out at another width, or read before the value changed, are not this popup's.
     if(cur.width!==width||statusGeneration!==generation)return;
     const head=tableParts(more),before=(cur.head||[]).length;
@@ -1871,7 +1878,7 @@ async function projection() {
     const freshDisplay=Object.fromEntries(Object.entries(data.native_display||{}).filter(([,value])=>value!=null));
     if(bootstrapModel&&freshDisplay.model){nativeSelected={};bootstrapModel=false;}
     displayValues={...displayValues,...freshDisplay,...nativeSelected};publishNativeDisplay();
-    if(key===projectionKey)return;const oldHeight=height();projectionKey=key;nativeFooter=data.native_footer||null;footer=data.footer;footerSegments=data.segments||[];panelLines=data.lines;panelSections=data.block;panelModel={...data.panel,status_doc:statusDoc(),backlog_doc:backlogDoc(),answerable:data.questions?.some(item=>item.answerable===true&&(item.request_state||'open')==='open')};block.update(data.questions,data.help,data.block);if(height()!==oldHeight)applyLayout();else rebuildDisplay();
+    if(key===projectionKey)return;const oldHeight=height();projectionKey=key;nativeFooter=data.native_footer||null;footer=data.footer;footerSegments=data.segments||[];panelLines=data.lines;panelSections=data.block;panelModel={...data.panel,status_doc:statusDoc(),backlog_doc:backlogDoc(),board_doc:boardDoc(),answerable:data.questions?.some(item=>item.answerable===true&&(item.request_state||'open')==='open')};block.update(data.questions,data.help,data.block);if(height()!==oldHeight)applyLayout();else rebuildDisplay();
   }finally{projecting=false;if(projectionPending)queueProjection();}
 }
 // Claude's statusline row may be blanked only while this visible panel paints

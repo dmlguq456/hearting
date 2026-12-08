@@ -854,6 +854,38 @@
    "en": "%p percentage points",
    "ko": "%p 퍼센트포인트"
   },
+  "fleet.board.doing": {
+   "en": "Doing",
+   "ko": "하는 중"
+  },
+  "fleet.board.done": {
+   "en": "Done today",
+   "ko": "오늘 끝남"
+  },
+  "fleet.board.done_line": {
+   "en": "routes {routes} · PR {prs}",
+   "ko": "route {routes} · PR {prs}"
+  },
+  "fleet.board.next": {
+   "en": "Next",
+   "ko": "할 것"
+  },
+  "fleet.board.none": {
+   "en": "No board yet · e makes board.md",
+   "ko": "아직 판이 없습니다 · e로 board.md를 만듭니다"
+  },
+  "fleet.board.template": {
+   "en": "# Board\n\nNotes the person and the agents keep together. Change the parts as you like.\n\n## Done\n\n## Doing\n\n## Next\n\n## Waiting\n",
+   "ko": "# 메모판\n\n사용자와 에이전트가 함께 고치는 메모입니다. 칸은 마음대로 바꿔도 됩니다.\n\n## 한 것\n\n## 하는 중\n\n## 할 것\n\n## 기다리는 것\n"
+  },
+  "fleet.board.waiting": {
+   "en": "Waiting",
+   "ko": "기다리는 것"
+  },
+  "fleet.board.waiting_line": {
+   "en": "questions {questions} · requests {requests} · q questions",
+   "ko": "질문 {questions} · 요청 {requests} · q 질문판"
+  },
   "fleet.context.cleared": {
    "en": "cleared {when}",
    "ko": "정리 {when}"
@@ -2610,6 +2642,10 @@
    "en": "tier {sealed}→{actual}",
    "ko": "등급 {sealed}→{actual}"
   },
+  "peer.board.user_edit": {
+   "en": "[Board] The person edited the project board in the panel ({path}). Changed lines:\n{lines}",
+   "ko": "[메모판] 사용자가 패널에서 프로젝트 판을 고쳤습니다({path}). 바뀐 줄:\n{lines}"
+  },
   "peer.delivery.hold_busy": {
    "en": "a turn is running · it goes in when the turn ends",
    "ko": "작업 중 · 끝나면 받음"
@@ -3397,6 +3433,10 @@
   "tidy.apply.updated": {
    "en": "updated {count}",
    "ko": "갱신 {count}"
+  },
+  "tidy.card.board": {
+   "en": "Project board (the person and the agents edit it together): {path}",
+   "ko": "프로젝트 메모판(사용자와 에이전트가 함께 고침): {path}"
   },
   "tidy.card.cut": {
    "en": "…(rest omitted)",
