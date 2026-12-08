@@ -96,7 +96,10 @@ function changed(c,kind){
 // two cells after it and its press out, the line as long again; the glyph, number and harness are compared as before.
 const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!==' '||r[at+2]?.text!==' ')return r;
   const out=[...r.slice(0,at),...r.slice(at+3)],line=out.findIndex(p=>/^─+$/.test(p.text));if(line>=0)out[line]={...out[line],text:out[line].text+'───'};return out;};
-const digest=v=>crypto.createHash('sha256').update(JSON.stringify({...v,rows:v.rows.map((r,i)=>i?r:unflag(r)),
+// 12-01 (the person: "request 형식에 모델명은 제외하게끔 하자. 모델은 바뀔수가 있으니까. 하네스까지만 쓰면 될것 같네.."): a request's
+// own row (the mark first) is the one intended difference from the before renderer; the digest compares everything else.
+const REQUEST_ROW=r=>/^│ │ [→←✓✕] /.test(r.map(p=>p.text).join(''));
+const digest=v=>crypto.createHash('sha256').update(JSON.stringify({...v,rows:v.rows.map((r,i)=>i?r:unflag(r)).filter(r=>!REQUEST_ROW(r)),
   hits:v.hits.filter(h=>h.action!=='steward')})).digest('hex');
 const draw=a=>{globalThis.__calls=0;const v=pv.render(a);return {digest:digest(v),calls:globalThis.__calls};};
 // The other tabs' answer, as the tab drawn asks it.

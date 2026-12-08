@@ -75,7 +75,7 @@ const out=(Array.isArray(given)?given:given.cases).map(c=>{
   const v=pv.render(args);
   const lean={rows:v.rows.map((r,i)=>i?r:unflag(r)),hits:v.hits.filter(h=>h.action!=='steward')};
   if(c.lean)return {rows:lean.rows.map(r=>r.map(p=>p.text).join('')),
-    ...(c.digest?{digest:require('crypto').createHash('sha256').update(JSON.stringify(lean)).digest('hex')}:{})};
+    ...(c.digest?{digest:require('crypto').createHash('sha256').update(JSON.stringify(lean)).digest('hex'),hits:lean.hits}:{})};
   return {rows:v.rows.map(r=>r.map(p=>p.text).join('')),parts:v.rows,hits:v.hits,routeArea:v.routeArea,json:JSON.stringify({rows:v.rows,hits:v.hits})};
 });
 process.stdout.write(JSON.stringify(out));
@@ -360,6 +360,14 @@ def pictures(width):
 
 
 ROUTE_TOP = re.compile(r"^│ ╭─ (\d+ )?(ROUTE|DIRECT|DISPATCH)\b")
+# A request's own row: the mark first (`→ [6c] …`, `✓ → …`); the title's row two cells in is not one.
+REQUEST_ROW = re.compile(r"^│ │ [→←✓✕] ")
+
+
+def without_request_rows(rows):
+    """The rows but the request rows: 12-01 (the person: "request 형식에 모델명은 제외하게끔 하자. 모델은 바뀔수가 있으니까.
+    하네스까지만 쓰면 될것 같네..") the request head names the harness alone, the one intended difference from before."""
+    return [row for row in rows if not REQUEST_ROW.match(row)]
 
 
 def route_box(rows):
@@ -463,8 +471,11 @@ class LowWindow(unittest.TestCase):
                 self.assertTrue(route_lines(middle(new[i]["rows"])) > route_lines(middle(old[i]["rows"]))
                                 or any(len(words(middle(new[i + k]["rows"]))) > len(words(middle(old[i + k]["rows"]))) for k in (1, 2)), where)
             else:
-                # where they do not go, the requests and records tabs are the tabs' before, byte for byte (rows and presses)
-                self.assertEqual([view["digest"] for view in new[i + 1:i + 3]], [view["digest"] for view in old[i + 1:i + 3]], where)
+                # where they do not go, the requests and records tabs are the tabs' before, byte for byte (rows and presses);
+                # the requests tab but its request rows (12-01: the head names the harness alone, the one intended difference)
+                self.assertEqual(without_request_rows(new[i + 1]["rows"]), without_request_rows(old[i + 1]["rows"]), where)
+                self.assertEqual(new[i + 1]["hits"], old[i + 1]["hits"], where)
+                self.assertEqual(new[i + 2]["digest"], old[i + 2]["digest"], where)
             # and no tab's middle shows fewer rows than before (the work tab's route rows: its request rows are gone on purpose)
             self.assertGreaterEqual(route_lines(middle(new[i]["rows"])), route_lines(middle(old[i]["rows"])), where)
             for tab, was, now in zip(TABS[1:], old[i + 1:i + 3], new[i + 1:i + 3]):
@@ -480,7 +491,11 @@ class LowWindow(unittest.TestCase):
                  for tab in (None, *TABS, "elsewhere")]
         old, new = self.draw(*cases, renderer=self.tabs_before), self.draw(*cases)
         for case, was, now in zip(cases, old, new):
-            self.assertEqual(now["digest"], was["digest"], {key: value for key, value in case.items() if key not in ("title", "now")})
+            # (12-01: the request rows are the one intended difference, the head naming the harness alone.)
+            self.assertEqual(without_request_rows(now["rows"]), without_request_rows(was["rows"]),
+                             {key: value for key, value in case.items() if key not in ("title", "now")})
+            self.assertEqual(now["hits"], was["hits"],
+                             {key: value for key, value in case.items() if key not in ("title", "now")})
 
 
 if __name__ == "__main__":

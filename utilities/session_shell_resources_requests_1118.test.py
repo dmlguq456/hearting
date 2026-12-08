@@ -423,10 +423,10 @@ const reqs=[{id:'q1',kind:'request-out',way:'→',who:'[c2]',repo:'other-repo',t
 // 12-01 (the tabs): beside the native area the whole request list is the requests tab's.
 const r=(w,h,o)=>plain(render(w,h,{requests:reqs,...o},{...o?.opts,tab:'requests'}));
 const side=r(44,40).map(s=>s.slice(2,-2).trimEnd());
-assert(side.some(s=>/│ → \[c2\] other-repo claude Opus 5\.5 +2m/.test(s)),side.join('\n'));
+assert(side.some(s=>/│ → \[c2\] other-repo claude +2m/.test(s)),side.join('\n'));
 assert(side.some(s=>/│ ← \[6c\] data-tools\s*│?$/.test(s)||/← \[6c\] data-tools/.test(s)),side.join('\n'));
 assert(side.some(s=>/→ \[7d\]\s*│?$/.test(s)||/→ \[7d\]$/.test(s.trim())),'a request with no repository name reads as before\n'+side.join('\n'));
-// The bottom layout's one row: with no harness or model between them the repository and the title read `[c2] other-repo · title`.
+// The bottom layout's one row: with no harness between them the repository and the title read `[c2] other-repo · title`.
 const bottom=plain(view.render({width:60,height:20,side:false,fill:false,harness:'claude',frame:0,model:{repo:[P('hearting/')],git:[P('main')],tag:'[c7]',messages:[],styles:STYLES,routes:[],requests:reqs,route_count:0,route_total:0},state:'working',configuration:{},questions:()=>[]}));
 assert(bottom.some(s=>/→ \[c2\] other-repo/.test(s)),bottom.join('\n'));
 assert(bottom.some(s=>/← \[6c\] data-tools · 원시 데이터 옮기기/.test(s)),bottom.join('\n'));

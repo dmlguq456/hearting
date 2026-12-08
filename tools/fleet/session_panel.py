@@ -525,7 +525,9 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
     11-16 (the person: "[6c] claude opus 5.5 xhigh 이런식으로"): the other session's harness
     (the record's), and its model and effort from ``doer_of(harness, session_id)`` (a session
     value already read: ``{"model", "effort"}`` or None; nothing is collected here), painted as
-    a route's doer (:func:`doer_paint`). A session that is gone keeps its name alone.
+    a route's doer (:func:`doer_paint`). A session that is gone keeps its name alone. (12-01, the
+    person: "request 형식에 모델명은 제외하게끔 하자. 모델은 바뀔수가 있으니까. 하네스까지만 쓰면 될것
+    같네..": the panel draws the harness alone of the paint, the model and effort stay in the row.)
     """
     from .model import DONE_AFTERGLOW_MIN
     rows = []
@@ -559,8 +561,9 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
         other = record.get("recipient" if side == "out" else "requester") or {}
         tag = tag_of(other.get("harness"), other.get("session_id"))
         who = "[" + str(tag).strip("[]") + "]" if tag else str(other.get("name") or "")
-        # The other session as a route's doer reads (`[6c] claude Opus 5.5 xhigh`): only while it has its
-        # Fleet number; its model and effort only as far as a value already read knows them.
+        # The other session as a route's doer reads (`[6c] claude`; 12-01: the panel draws the harness alone, the
+        # model and effort stay in the paint): only while it has its Fleet number; its model and effort only
+        # as far as a value already read knows them.
         doer = {}
         if tag and other.get("harness") in ("claude", "codex", "opencode"):
             known = None

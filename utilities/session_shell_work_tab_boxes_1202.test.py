@@ -14,8 +14,10 @@ stand in a box per zone.
   stood; the boxes scroll in place as the one box did;
 * the tab row's `작업 N` is the sum of the DIRECT and DISPATCH counts;
 * the requests tab's and the records tab's middles show no less at the same height (the messages fold only beside the request box taking
-  its two-row form, at the pinned sizes) and are the same bytes where the frame gives its rows as before; the forms without tabs are the same
-  bytes everywhere;
+  its two-row form, at the pinned sizes) and are the same bytes where the frame gives its rows as before — the request rows are the one
+  difference, and it is the intended one (12-01, the person: "request 형식에 모델명은 제외하게끔 하자. 모델은 바뀔수가 있으니까. 하네스까지만
+  쓰면 될것 같네..": the head names the harness alone, the model and effort no longer drawn); the forms without tabs are the same bytes
+  everywhere but their request rows;
 * a row taller, the records tab shows no fewer BACKLOG items or MEM records nor rows of them, and never fewer than before its room (v4.90.2).
 * each box's count pulses on its own: while dispatch alone runs the DIRECT count stands still in the head's state color.
 """
@@ -293,9 +295,17 @@ def sweep():
 
 
 EMPTY, RULE, BAR, TAB_ROW, words = PANEL_TABS.EMPTY, PANEL_TABS.RULE, PANEL_TABS.BAR, PANEL_TABS.TAB_ROW, PANEL_TABS.words
+# A request's own row: the mark first (`→ [6c] …`, `✓ → …`); the title's row two cells in is not one.
+REQUEST_ROW = re.compile(r"^│ │ [→←✓✕] ")
 # The tab names in every screen language (the catalog's): the work tab's count is read by either.
 NAMES = json.loads((ROOT / "tools/i18n/messages.json").read_text(encoding="utf-8"))["messages"]
 WORK_COUNT = re.compile("(?:%s) (\\d+)" % "|".join(map(re.escape, NAMES["fleet.session_panel.tab_work"].values())))
+
+
+def without_request_rows(rows):
+    """The panel's rows but its request rows: 12-01 (the person: "request 형식에 모델명은 제외하게끔 하자. 모델은 바뀔수가 있으니까.
+    하네스까지만 쓰면 될것 같네..") the request head names the harness alone, the one intended difference from the before renderer."""
+    return [row for row in rows if not REQUEST_ROW.match(row)]
 
 
 def gave(rows):
@@ -455,9 +465,13 @@ class WorkTabBoxes(unittest.TestCase):
                         # where and how far is pinned below)
                         self.assertTrue(msg1 >= msg0 or req1 > req0, where + (tab,))
                         folds, most = folds + (msg1 < msg0), max(most, msg0 - msg1)
-                        # where the frame gives its rows at the same heights as before (here and the two rows above, which a tab of the renderer before asks): the same bytes
+                        # where the frame gives its rows at the same heights as before (here and the two rows above, which a tab of the renderer before asks): the same bytes,
+                        # the requests tab but its request rows (12-01: the head names the harness alone, the one intended difference)
                         if all(gave(old[(data, width, h, "work")]["rows"]) == gave(new[(data, width, h, "work")]["rows"]) for h in range(height, height + 3)):
-                            self.assertEqual(now["digest"], was["digest"], where + (tab,))
+                            if tab == "requests":
+                                self.assertEqual(without_request_rows(now["rows"]), without_request_rows(was["rows"]), where + (tab,))
+                            else:
+                                self.assertEqual(now["digest"], was["digest"], where + (tab,))
                             same += 1
                     # a row taller shows less no more often than before
                     for views, add in ((old, 0), (new, 1)):
@@ -472,7 +486,8 @@ class WorkTabBoxes(unittest.TestCase):
         self.assertEqual((same, drops_old, drops_new), PINNED_TABS)
         # the sizes where the messages fold beside the two-row request box, and the most message rows one of them folds
         self.assertEqual((folds, most), PINNED_FOLDS)
-        # the bottom layout, the folded strip and the settings screen: the same bytes as before, with any tab
+        # the bottom layout, the folded strip and the settings screen: the same bytes as before, with any tab,
+        # but their request rows (12-01: the head names the harness alone, the one intended difference)
         forms = [{"side": False, "height": height} for height in (6, 8, 12, 20)] + [{"side": True, "folded": True, "height": 40},
                  {"side": False, "folded": True, "height": 10}, {"side": True, "height": 30, "settings": 2}]
         cases = [{"data": d, "width": w, "lean": True, **form, **({"tab": t} if t else {})} for d in ("가", "요청17") for w in (36, 69, 100)
@@ -480,7 +495,8 @@ class WorkTabBoxes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             before = render(cases, before_renderer(scratch))
         for case, was, now in zip(cases, before, render(cases)):
-            self.assertEqual(now["digest"], was["digest"], case)
+            self.assertEqual(without_request_rows(now["rows"]), without_request_rows(was["rows"]), case)
+            self.assertEqual((now["hits"], now.get("routeArea")), (was["hits"], was.get("routeArea")), case)
 
 
     def test_8_a_taller_records_tab_never_shows_fewer_items_or_rows(self):

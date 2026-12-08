@@ -735,13 +735,13 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   a received request wears the received message's `←`, no longer the small triangle; 11-27, the eight marks, the person: "여덟
   가지 모두 지음": a closed one keeps which way it went after its result, `✓ ←`, `✕ →`, the result in the passing green or the
   failure red, a cell, then the direction in the request color; a record with no direction of its own takes it from the side it is
-  on, and with neither the result stands alone), the other session's Fleet number, then that session's harness, model and effort in
-  a route row's colors (`← [6c] claude Opus 5.5 xhigh`; the model and effort only as far as the
-  session values Fleet's shared producer already read for the session displays know them, so
-  `[6c] claude` where they are unknown, and a session that is gone keeps its name alone; 11-18, the person: "세션 id 외에도 repo
+  on, and with neither the result stands alone), the other session's Fleet number, then that session's harness in
+  a route row's color (`← [6c] claude`; 12-01, the person: "request 형식에 모델명은 제외하게끔 하자. 모델은
+  바뀔수가 있으니까. 하네스까지만 쓰면 될것 같네..": the model and effort are no longer drawn, the harness alone names
+  what the session runs, and a session that is gone keeps its name alone; 11-18, the person: "세션 id 외에도 repo
   위치까지 request는 표시를 해주는게 좋겠네": the other session's repository name, dim, right after its number
   (`[c2] other-repo`), the one Fleet puts on the session, not drawn for a session of this window's own repository or where it is not
-  known; it stays after the harness, model, effort and age have gone, the title going before it), with
+  known; it stays after the harness and age have gone, the title going before it), with
   the age at the right edge where a route keeps its time; two cells in, the title (`…` where it
   goes on) where a route's title stands, and after it the status, dim, on that same row (11-30, the person: "일부답, 최종답은 정보량도
   별로 없는데 1줄이나 먹네": the status takes no row of its own; `title · partial answer`, the title the part cut; and "끝난 요청은 ✓만 남긴다":
@@ -752,8 +752,8 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   its input · …`) do not fit the row, the backend's short `status_head` (`awaiting delivery`, with or without a reason after it) goes to the
   head row (`→ [c2] · awaiting delivery`, cut with `…` where even that is short) and the title keeps the whole row under it; the whole
   reason is read in the MESSAGES popup. The request takes the one-row form when every route does: mark,
-  number, harness, model, effort, title, ` · ` status, the age at the right edge. Short of
-  cells the age goes first, then the effort, then the model; then the title is cut with `…`
+  number, harness, title, ` · ` status, the age at the right edge. Short of
+  cells the age goes first, then the title is cut with `…`
   (past that the harness goes, then the title); the other session and the status stay. Under
   the native area and in the MESSAGES popup's head a request takes that one-row form (one
   drawing, `requestForms`). MESSAGES lists all requests delivered to the panel. The `request` zone shows three at most (beside the
