@@ -2774,6 +2774,10 @@
    "en": "[Supervision] Changed in the panel: {changes}.",
    "ko": "[감독 지정] 패널에서 감독을 바꿨습니다: {changes}."
   },
+  "peer.steward_panel.taken_over": {
+   "en": "[Supervision] Session {steward} took over {targets} in the panel: {steward} supervises {targets} now.",
+   "ko": "[감독 지정] {steward} 세션이 패널에서 {targets}을(를) 넘겨받았습니다. 이제 {targets}은(는) {steward} 세션이 맡습니다."
+  },
   "peer.steward_panel.target_let_go": {
    "en": "[Supervision] Session {steward} no longer supervises this session (let go in the panel).",
    "ko": "[감독 지정] {steward} 세션이 이 세션을 내려놓았습니다(패널에서 해제)."

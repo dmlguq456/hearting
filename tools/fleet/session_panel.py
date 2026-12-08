@@ -1221,13 +1221,16 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
             "status": status_lines(values, max(20, columns - 4), wrap_long=True)}
 
 
-def steward_choices(harness, sid):
+def steward_choices(harness, sid, sessions=None):
     """The steward popup's list (12-07, panel supervision piece D): this repository's open sessions but this one (a linked
     worktree is the same repository) and every target this session holds wherever its folder is registered now (plan
-    scene 6), a held one checked. Fleet's number is for the eye; a row is its harness and session id."""
+    scene 6), a held one checked. Fleet's number is for the eye; a row is its harness and session id. ``sessions`` (a list)
+    gets the screen's rows read here: a SAVE's takeover reads them again (12-08)."""
     from .collectors import herdr, steward
     from .session_tags import assigned_tag
     me, rows = (harness, sid), steward._projection_sessions()
+    if sessions is not None:
+        sessions.extend(rows)
     repository = steward.repository_for_session(harness, sid, sessions=rows)
     agents, seen = herdr.list_agents(), steward.end_observation()
     evidence = getattr(steward._peer_message_module(), "steward_evidence_targets", None)

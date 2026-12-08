@@ -1686,7 +1686,8 @@ def _panel_steward(binding, request):
     # This window and the targets once more, just before anything changes (Codex: the thread it shows now).
     if harness == "codex" and not answer_attachment_current(binding):
         return {"ok": False, "reason": "current-session-unverified"}
-    before = steward_choices(harness, sid)
+    screen = []  # the screen's rows the list reads: a takeover reads them again
+    before = steward_choices(harness, sid, screen)
     known = {(row["harness"], row["sid"]): row for row in before["rows"]}
     if step == "off":
         changes = [{"harness": h, "sid": s, "want": False} for (h, s), row in known.items() if row["held"]]
@@ -1723,6 +1724,9 @@ def _panel_steward(binding, request):
                 reasons[key] = "not-released"
                 if steward.release_steward_target(harness, sid, *key, screens=screens).get("status") == "failed":
                     failed.add(key)
+        # Scene 4 (12-08): with this SAVE's watches standing, each target it newly checks is this steward's own.
+        chosen = [(change["harness"], change["sid"]) for change in changes if change["want"] and step == "save"]
+        taken_over = _take_over(steward, harness, sid, screens, chosen, screen) if chosen else []
         # TURN OFF stops when a target was not let go: its open watch would bring the role back.
         if step == "off" and (failed or steward.cmd_steward(Namespace(state="off"))):
             reasons["off"] = "not-off"
@@ -1738,8 +1742,30 @@ def _panel_steward(binding, request):
     # Piece E: the steward and each target taken or let go are told what changed; a notice not registered changes no relation.
     role = "" if before["steward"] == after["steward"] else "on" if after["steward"] else "off"
     lost = _steward_notices(steward, harness, sid, moved[True], moved[False], role)
+    lost = _tell(steward, taken_over, "steward-panel") or lost
     note = reasons.get("off", "") if step == "off" else "" if after["steward"] else reasons.get("on", "")
     return {"ok": True, **_steward_waiting(harness, sid, after), "results": results, "note": note or ("notice-failed" if lost else "")}
+
+
+def _take_over(steward, harness, sid, screens, chosen, screen):
+    """Scene 4 (12-08): a panel SAVE (never a CLI `watch`) takes over each target it newly checks (``chosen``), on the list's own
+    screen rows (``screen``): another same-repository steward's claim there no newer than this one's (Fleet's claim table: no worker's
+    wait for its launcher) is let go ``before=`` it, judged under the grant lock. ``[(harness, sid, notice)]``: one per steward shown."""
+    from fleet.collectors import steward as fleet
+    from fleet.config import ui_text
+    from fleet.session_tags import assigned_tag
+    table, me, told = {}, (harness, sid), {}
+    fleet.role_targets(harness, sid, sessions=screen, include_native=True, _claims=table)
+    for target in chosen:
+        claims = table.get(target, ())
+        mine = max((claim for claim in claims if claim[1] == me), key=lambda claim: claim[0], default=None)
+        # Let go by its marker or holder key, told to the steward the screen shows (an old ID's marker joins its row).
+        for key, shown in dict.fromkeys((c[2], c[1]) for c in claims if mine and c[1] != me and c[0] <= mine[0]):
+            if steward.release_steward_target(*key, *target, screens=screens, before=mine[3]).get("marker") == "removed":
+                told.setdefault(shown, {})[target] = None
+    name = lambda h, s: ("[%s] " % tag if (tag := assigned_tag(h, s)) else "") + "%s:%s" % (h, s)  # noqa: E731
+    return [(*shown, ui_text("peer.steward_panel.taken_over", steward=name(*me), targets=", ".join(name(*t) for t in targets)))
+            for shown, targets in told.items()]
 
 
 def _steward_notices(steward, harness, sid, taken, released, role):

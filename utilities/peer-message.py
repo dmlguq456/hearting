@@ -5846,8 +5846,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
     ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`), and a
-    list of entry keys moves those entries into this one (it inherits their `start_ts`): a target
-    continued after its /clear, not a new choice (`chose_again`).
+    list of entry keys moves those entries into this one (it inherits their `start_ts` and `ts`): a
+    target continued after its /clear, not a new choice (`chose_again`).
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
@@ -5904,8 +5904,10 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     break
         if start_ts is missing and source == "start":
             start_ts = ts
+        # A target continued (`admit` named its entries: a /clear or second-notice follow) keeps the time it was chosen.
+        chosen_ts = next((e["ts"] for e in previous_entries if absorbed and isinstance(e, dict) and e.get("ts")), ts)
         targets[key] = {"harness": to.get("harness"), "session_id": to.get("session_id"),
-                         "name": to.get("name"), "kind": kind, "ts": ts, "source": source}
+                         "name": to.get("name"), "kind": kind, "ts": chosen_ts, "source": source}
         if start_ts is not missing:
             targets[key]["start_ts"] = start_ts
         if to.get("pane"):

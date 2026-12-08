@@ -13,7 +13,9 @@ steward popup's notice path; an agent's edit is a file edit the panel's file wat
 4. a save tells each steward once (one of each harness, through each one's carrier), the changed lines alone;
 5. no steward: the answer says so (``stewards: 0``) and nothing is sent;
 6. the board changed since it was read: nothing is written and the answer says ``changed``;
-7. an agent's edit: the panel's watch has the board, its part is read again, the host draws it and reopens the popup; no notice.
+7. an agent's edit: the panel's watch has the board, its part is read again, the host draws it and reopens the popup; no notice;
+8. an ``open`` first takes the copies beside the board that still hold the board's own text out (a quick `:q`, an ``open`` cut
+   off); the person's own words stay, and so does a copy an editor is out on.
 
 Every file is in a ``TemporaryDirectory``; the steward notices run the real `peer-steward prompt` path and pending store under a
 throwaway ledger root with every receiving end a recording fake (``test_steward_panel_notify_1207.Ends``). No window, harness,
@@ -88,6 +90,37 @@ class Template(Folder):
         self.board.write_text("- mine\n", encoding="utf-8")
         self.assertEqual(self.op({"step": "open"})["text"], "- mine\n")
         self.assertEqual(self.board.read_text(encoding="utf-8"), "- mine\n")
+
+
+class Copies(Folder):
+    def test_8_an_open_takes_its_copies_still_holding_the_boards_own_text_out(self):
+        """A quick `:q` (the host keeps the copy) and an ``open`` cut off before its answer leave copies that read as the
+        board; the next open takes those out, the person's own words stay, and so does a copy an editor is out on."""
+        self.board.write_text("# 메모판\n- 일\n", encoding="utf-8")
+        copies = self.root / ".runtime" / "board-copies"
+        quick = self.op({"step": "open"})["copy"]                       # (the host kept it: the person quit at once)
+        cut_off = copies / "board-20261208-120001-cut.md"               # (an open cut off before its answer left it)
+        cut_off.write_text("# 메모판\n- 일\n", encoding="utf-8")
+        mine = copies / "board-20261208-120002-mine.md"
+        mine.write_text("# 메모판\n- 사람의 글\n", encoding="utf-8")     # (the person's own words, unlike the board)
+        self.assertEqual(sorted(path.name for path in copies.iterdir()),
+                         sorted([Path(quick).name, cut_off.name, mine.name]))
+        opened = self.op({"step": "open"})
+        self.assertEqual(sorted(path.name for path in copies.iterdir()), sorted([mine.name, Path(opened["copy"]).name]))
+        self.assertEqual(mine.read_text(encoding="utf-8"), "# 메모판\n- 사람의 글\n")
+        self.assertEqual(Path(opened["copy"]).read_text(encoding="utf-8"), "# 메모판\n- 일\n")
+        # A copy an editor is out on still reads as the board until the person writes: the next open leaves it alone, and
+        # takes it out once no command names it any more.
+        editing = self.op({"step": "open"})["copy"]
+        holder = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)", editing])
+        self.addCleanup(lambda: holder.poll() is None and (holder.kill(), holder.wait()))
+        opened = self.op({"step": "open"})
+        self.assertEqual(sorted(path.name for path in copies.iterdir()),
+                         sorted([mine.name, Path(editing).name, Path(opened["copy"]).name]))
+        holder.terminate()
+        self.assertEqual(holder.wait(timeout=10), -15)
+        opened = self.op({"step": "open"})
+        self.assertEqual(sorted(path.name for path in copies.iterdir()), sorted([mine.name, Path(opened["copy"]).name]))
 
 
 class Summary(Folder):
