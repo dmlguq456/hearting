@@ -1077,7 +1077,7 @@ ctx.openPopup('STATUS','i:g1:abc');same([...ctx.table.fold],[]);assert(!('board'
 const [,name,...rest]='popup:BACKLOG:i:a:b'.split(':');same([name,rest.join(':')],['BACKLOG','i:a:b']);
 // The sections the host walks, and the popup kind the backend is asked for.
 const sections=src.match(/const SECTIONS=\[([^\]]*)\]/)[1],kinds=src.match(/const POPUP_KIND=\{([^}]*)\}/)[1];
-assert.equal(sections,"'STATUS','BACKLOG','NOW','QUESTIONS','ROUTE','MESSAGES','MEM'");assert(kinds.includes("BACKLOG:'backlog'"));
+assert.equal(sections,"'STATUS','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','MESSAGES','MEM'");assert(kinds.includes("BACKLOG:'backlog'"));
 """)
 
 
