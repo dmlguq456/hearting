@@ -310,17 +310,27 @@ def _tag_metadata_identity(agent):
     return (pane, harness, sid) if isinstance(sid, str) and sid else None
 
 
-def refresh_observed_tag_metadata(agents) -> None:
-    """A delayed detail may update only the same currently observed pane.
+# A pass starts header redraws for this long after its first; the panes left wait for the next
+# full collection, which finds them still mismatched. One redraw is bounded by its own timeouts.
+_REDRAW_BUDGET_S = 0.5
 
-    This reads target identity immediately before each metadata attempt; it
-    never changes session identity/lifecycle or reclassifies Fleet rows.
+
+def refresh_observed_tag_metadata(agents) -> None:
+    """Redraw the headers of ``agents`` (a full collection's panes) that show another number.
+
+    Each write updates only the same currently observed pane: target identity and number are
+    read again immediately before it is sent. It never changes session identity/lifecycle,
+    never prompts or wakes the pane's session, and sends nothing when every header is right.
     """
     from fleet.collectors.herdr import list_agents
     herdr = shutil.which("herdr")
     if not herdr:
         return
-    for observed, held in _tag_metadata_targets(agents):
+    targets = _tag_metadata_targets(agents)
+    deadline = time.monotonic() + _REDRAW_BUDGET_S
+    for number, (observed, held) in enumerate(targets):
+        if number and time.monotonic() >= deadline:
+            break
         pane, harness, sid = observed
         metadata = _metadata_command(herdr, harness, sid, pane, held=held)
         # Titles and personal formatters may be slow. Confirm the target after
@@ -400,17 +410,6 @@ def _tag_metadata_targets(agents):
                 del _HEADERS[identity]
         _HEADERS.update(settled)
     return found
-
-
-def refresh_tag_metadata(agents) -> None:
-    """Refresh changed numbers on exactly identified panes, even while idle.
-
-    This reuses the regular metadata projection. It reports no runtime session
-    identity or lifecycle, and never prompts or wakes the pane's session.
-    """
-    for (pane, harness, sid), held in _tag_metadata_targets(agents):
-        sent = _report(harness, sid, pane, False, **({"held": held} if held else {}))
-        _remember_header((pane, harness, sid), held, sent)
 
 
 def compose(harness: str, session_id: str, *, tag=None, steward=None, title=None,

@@ -74,6 +74,21 @@ class Split(unittest.TestCase):
         self.addCleanup(agents.stop)
         self.children = {}
         self.addCleanup(self._reap)
+        self.herdr_sends()                  # a number pass redraws headers: never through a real herdr
+
+    def herdr_sends(self):
+        """A stand-in `herdr` first on PATH that records the metadata Fleet sends."""
+        fake = self.root / "fakebin"
+        fake.mkdir(exist_ok=True)
+        log = self.root / "herdr-calls.jsonl"
+        (fake / "herdr").write_text("#!/bin/sh\n%s -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \"$@\" >> %s\n"
+                                    % (sys.executable, log))
+        (fake / "herdr").chmod(0o755)
+        patch = mock.patch.dict(os.environ, {"PATH": "%s:%s" % (fake, os.environ.get("PATH", ""))})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return lambda: [call for call in (json.loads(line) for line in log.read_text().splitlines())
+                        if call[:2] == ["pane", "report-metadata"]] if log.exists() else []
 
     def _reap(self):
         for child in self.children.values():
@@ -426,26 +441,11 @@ class ParkedFleetRow(Split):
         self.assertEqual(session_tags.assigned_tag("claude", OLD), window_tag)   # the window's own number, back
         self.assertEqual(list(herdr_projection._tag_metadata_targets(returned)), [((PANE, "claude", OLD), None)])
 
-    def herdr_sends(self):
-        """A stand-in `herdr` first on PATH that records the metadata Fleet sends."""
-        fake = self.root / "fakebin"
-        fake.mkdir(exist_ok=True)
-        log = self.root / "herdr-calls.jsonl"
-        (fake / "herdr").write_text("#!/bin/sh\n%s -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \"$@\" >> %s\n"
-                                    % (sys.executable, log))
-        (fake / "herdr").chmod(0o755)
-        patch = mock.patch.dict(os.environ, {"PATH": "%s:%s" % (fake, os.environ.get("PATH", ""))})
-        patch.start()
-        self.addCleanup(patch.stop)
-        return lambda: [call for call in (json.loads(line) for line in log.read_text().splitlines())
-                        if call[:2] == ["pane", "report-metadata"]] if log.exists() else []
-
     def send_pass(self, sessions, sent, *, echo=True):
-        """One Fleet pass that ends with the product's own header send; herdr then holds what it was
-        sent (``echo``) or keeps reporting the title it had. The number of headers sent."""
-        _, returned = self.number_pass(sessions)
+        """One Fleet pass; its number assignment ends with the product's own header send. Herdr then
+        holds what it was sent (``echo``) or keeps reporting the title it had. The number of headers sent."""
         before = len(sent())
-        herdr_projection.refresh_observed_tag_metadata(returned)
+        self.number_pass(sessions)
         calls = sent()[before:]
         if calls and echo:
             last = calls[-1]

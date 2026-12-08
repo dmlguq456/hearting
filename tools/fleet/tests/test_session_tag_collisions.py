@@ -21,6 +21,7 @@ from fleet.model import Session
 from fleet.session_handle import minted_tag, resolve_tag
 from fleet.collectors import procscan
 REPORT = herdr_projection._report
+REDRAW = herdr_projection.refresh_observed_tag_metadata
 
 
 def collision():
@@ -47,8 +48,8 @@ class SessionTagCollisionTest(unittest.TestCase):
         patch = mock.patch("fleet.collectors.herdr.list_agents", return_value=[])
         self.agents = patch.start()
         self.addCleanup(patch.stop)
-        patch = mock.patch("fleet.herdr_projection._report")
-        self.report = patch.start()
+        patch = mock.patch("fleet.herdr_projection.refresh_observed_tag_metadata")  # numbers only
+        self.redraw = patch.start()
         self.addCleanup(patch.stop)
         self.a, self.b = collision()
 
@@ -57,7 +58,7 @@ class SessionTagCollisionTest(unittest.TestCase):
                        session_tag=tag, pid=os.getpid(), proc_start=procscan.read_proc_start(os.getpid()))
 
     def tags(self, sessions):
-        session_tags.refresh(sessions)
+        session_tags.assign(sessions)
         return [resolve_tag(s.harness, s.session_id) for s in sessions]
 
     def claude_name(self, sid, tag):
@@ -226,7 +227,7 @@ class SessionTagCollisionTest(unittest.TestCase):
         self.tags([])
         self.assertEqual(len(session_tags._read(session_tags._path())), 1)
         with mock.patch("fleet.collectors.procscan.read_proc_start", return_value="reused"):
-            session_tags.refresh([])
+            session_tags.assign([])
         self.assertEqual(session_tags._read(session_tags._path()), {})
 
     def test_unreadable_live_process_identity_keeps_its_reservation(self):
@@ -240,7 +241,7 @@ class SessionTagCollisionTest(unittest.TestCase):
         self.tags([self.session(self.a)])
         with mock.patch("fleet.collectors.procscan.read_proc_start", return_value=None), \
                 mock.patch("fleet.collectors.procscan.is_terminal_state", return_value=True):
-            session_tags.refresh([])
+            session_tags.assign([])
         self.assertEqual(session_tags._read(session_tags._path()), {})
 
     def test_herdr_reserves_older_claude_outside_filtered_fleet_collection(self):
@@ -303,11 +304,21 @@ class SessionTagCollisionTest(unittest.TestCase):
                                     "display_agent": "[%s] codex" % minted_tag(sid),
                                     "agent_session": {"kind": "id", "value": sid}}
                                    for sid in (self.a, self.b)]
-        self.tags([self.session(self.a), self.session(self.b, started=20)])
-        self.report.assert_called_once_with("codex", self.b, "w:" + self.b, False)
-        self.agents.return_value[1]["display_agent"] = "[%s] codex" % resolve_tag("codex", self.b)
-        self.tags([])
-        self.assertEqual(self.report.call_count, 1)
+        self.redraw.side_effect = REDRAW
+        with mock.patch.object(herdr_projection.shutil, "which", return_value="herdr"), \
+                mock.patch.object(herdr_projection, "_send_projection") as send, \
+                mock.patch.object(herdr_projection, "session_title", return_value=""), \
+                mock.patch.object(herdr_projection, "_formatter_overrides", return_value=(None, None)):
+            self.tags([self.session(self.a), self.session(self.b, started=20)])
+            # Only the moved pane's metadata: no session report, nothing typed into the pane.
+            self.assertEqual([call.args[0][2:4] for call in send.call_args_list],
+                             [["report-metadata", "w:" + self.b]])
+            command = send.call_args.args[0]
+            self.assertEqual(command[command.index("--display-agent") + 1],
+                             "[%s] codex" % resolve_tag("codex", self.b))
+            self.agents.return_value[1]["display_agent"] = "[%s] codex" % resolve_tag("codex", self.b)
+            self.tags([])
+            self.assertEqual(send.call_count, 1)
 
     def test_non_herdr_registry_reserves_claude(self):
         from fleet import session_registry
@@ -323,7 +334,7 @@ class SessionTagCollisionTest(unittest.TestCase):
         directory = self.root / "registry/codex"
         directory.mkdir(parents=True)
         (directory / (str(os.getpid()) + ".json")).write_text(json.dumps({"sessionId": self.a}))
-        session_tags.refresh([])
+        session_tags.assign([])
         self.assertNotIn(("codex", self.a), session_tags._read(session_tags._path()))
 
     def test_unknown_identity_does_not_gain_a_number(self):
@@ -345,7 +356,7 @@ class SessionTagCollisionTest(unittest.TestCase):
         self.agents.return_value = [{"agent": "codex", "pane_id": "w:" + str(n),
                                     "agent_session": {"kind": "id", "value": "live-%d" % n}}
                                    for n in range(257)]
-        session_tags.refresh([])
+        session_tags.assign([])
         rows = session_tags._read(session_tags._path())
         self.assertEqual(len(rows), 256)
         missing = next("live-%d" % n for n in range(257) if ("codex", "live-%d" % n) not in rows)
@@ -745,11 +756,11 @@ print(json.dumps(values))
     def test_process_concurrent_refreshes_share_the_same_assignments(self):
         script = '''
 import os
-from fleet.session_tags import refresh
+from fleet.session_tags import assign
 from fleet.model import Session
 from fleet.collectors import herdr, procscan
 herdr.list_agents = lambda: []
-refresh([Session(harness='codex', session_id=sid, pid=os.getpid(),
+assign([Session(harness='codex', session_id=sid, pid=os.getpid(),
     proc_start=procscan.read_proc_start(os.getpid()), started_at=n)
     for n, sid in enumerate(%r)])
 ''' % ([self.a, self.b],)

@@ -22,6 +22,7 @@ from fleet.model import DispatchJob, ResourceJob, Session
 from fleet.refresh import LiveSnapshot
 sys.path.append(str(Path(__file__).resolve().parents[3] / "utilities"))  # split_module_fixture
 from split_module_fixture import patch_split  # noqa: E402
+import human_wait_state  # noqa: E402
 
 
 class PaneFailures(unittest.TestCase):
@@ -117,7 +118,6 @@ class JobFailures(unittest.TestCase):
         self.addCleanup(state.cleanup)
         for patch in (
             mock.patch.dict(os.environ, {"XDG_STATE_HOME": state.name}),
-            mock.patch.object(session_tags, "refresh"),
             mock.patch.object(session_tags, "assign", return_value=[], create=True),
             mock.patch.object(herdr_projection, "_report"),
         ):
@@ -273,7 +273,6 @@ class JobFailures(unittest.TestCase):
                 ("fleet.collectors.herdr.enrich", None),
                 ("fleet.collectors.usage_cache.account_usage", {}),
                 ("fleet.projection.attach_projections", None),
-                ("fleet.session_tags.refresh", None),
                 ("fleet.session_tags.assign", []),
                 ("fleet.herdr_projection._report", None),
                 ("fleet.route_chain.enrich", None),
@@ -347,7 +346,7 @@ class JobFailures(unittest.TestCase):
 
 
 class PaneMetadata(unittest.TestCase):
-    def test_derived_claude_idle_metadata_is_repaired_by_existing_detail_path(self):
+    def test_derived_claude_idle_metadata_is_repaired_by_the_numbering_collection(self):
         sid = "1000006d-0000-4000-8000-00000000007b"
         observed = {"agent": "claude", "pane_id": "idle-pane", "agent_status": "idle",
                     "revision": 0, "agent_session": {"kind": "id", "agent": "claude", "value": sid}}
@@ -363,14 +362,14 @@ class PaneMetadata(unittest.TestCase):
             stack.enter_context(mock.patch.object(herdr_projection.shutil, "which", return_value="herdr"))
             stack.enter_context(mock.patch.object(herdr_projection, "_formatter_overrides", return_value=(None, None)))
             stack.enter_context(mock.patch.object(herdr_projection, "session_title", return_value="Existing subject"))
+            stack.enter_context(mock.patch.object(human_wait_state, "cached_view", return_value=None))
             writer = stack.enter_context(mock.patch.object(herdr_projection, "_send_projection", autospec=True))
-            # Basic/native observation already published the shared assignment;
-            # the detail worker below remains a reader for every harness.
+            # A native report already published the shared assignment; the pane still shows none.
             self.assertEqual(session_tags.assign_observed("claude", sid, pane_id="idle-pane"), "2e")
             forbidden = [stack.enter_context(patch_split(owner, name, side_effect=AssertionError(name)))
                          for owner, name in ((herdr_projection, "_report"),
                              (herdr_projection, "_session_lifecycle"), (herdr_projection, "_assign_observed_tag"),
-                             (session_tags, "assign"), (session_tags, "assign_observed"))]
+                             (session_tags, "assign_observed"))]
             for name, value in (("_fill_locations", None), ("_campaign_labels", None),
                                 ("_scan_degradations", {}), ("_pending_delivery_counts", {})):
                 stack.enter_context(mock.patch.object(dispatch, name, return_value=value))
@@ -378,9 +377,9 @@ class PaneMetadata(unittest.TestCase):
             stack.enter_context(mock.patch("fleet.route_chain.enrich"))
             stack.enter_context(mock.patch("fleet.collectors.peer_messages.collect"))
             self.assertEqual(herdr_projection.resolve_tag("claude", sid), "2e")
-            # The already published basic snapshot is the input to the existing
-            # detail worker; there is no hook/lifecycle/number assignment here.
-            details._enrich(LiveSnapshot(tag_metadata=[observed]))
+            # The next full collection redraws the idle pane's header once its numbers are
+            # published; there is no hook, lifecycle or identity report here.
+            session_tags.assign([])
             writer.assert_called_once()
             command, observation = writer.call_args.args
             self.assertEqual(command[:4], ["herdr", "pane", "report-metadata", "idle-pane"])
@@ -392,16 +391,18 @@ class PaneMetadata(unittest.TestCase):
             for spy in forbidden:
                 spy.assert_not_called()
             writer.reset_mock()
+            details._enrich(LiveSnapshot())         # the detail pass draws no pane header
+            writer.assert_not_called()
             (home / "sessions/77.json").write_text(json.dumps({
                 "pid": 77, "sessionId": sid, "name": "Automatic subject", "nameSource": "auto"}))
             self.assertEqual(herdr_projection.resolve_tag("claude", sid), "2e")
             observed["display_agent"] = "[2e] claude"
-            details._enrich(LiveSnapshot(tag_metadata=[observed]))
+            session_tags.assign([])
             writer.assert_not_called()
             session_tags._path().unlink()
             observed.pop("display_agent")
             self.assertIsNone(herdr_projection.resolve_tag("claude", sid))
-            details._enrich(LiveSnapshot(tag_metadata=[observed]))
+            herdr_projection.refresh_observed_tag_metadata([observed])
             writer.assert_not_called()
             for spy in forbidden:
                 spy.assert_not_called()
@@ -462,7 +463,7 @@ class PaneMetadata(unittest.TestCase):
             self.assertEqual([s.session_tag for s in failed.sessions], tags + [None])
 
 
-    def test_pane_metadata_wait_cannot_delay_basic_publication(self):
+    def test_basic_collection_redraws_pane_metadata_within_its_time_bound(self):
         with tempfile.TemporaryDirectory() as state:
             agents = [{"agent": herdr_projection.HARNESSES[i % 3], "pane_id": str(i),
                        "agent_session": {"kind": "id", "value": "audit-pane-%d" % i}}
@@ -472,58 +473,51 @@ class PaneMetadata(unittest.TestCase):
                      "tag": "ab" if i % 3 == 0 else None,
                      "started_at": 10, "pid": 1, "proc_start": "audit"}
                     for i in range(6)}
-            published, reporting, release = threading.Event(), threading.Event(), threading.Event()
-            values = []
+            sent = []
 
-            def report(*args, **kwargs):
-                reporting.set()
-                release.wait(3)
+            def report(command, observation):
+                time.sleep(0.3)                     # a slow herdr; herdr then shows what it was sent
+                sent.append(command[3])
+                next(agent for agent in agents if agent["pane_id"] == command[3])["display_agent"] = "[ab] codex"
 
-            def collect():
-                values.append(collectors.collect_all(jobs_path=state + "/jobs", fast_first=True))
-                published.set()
-
-            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": state}), \
-                 mock.patch.object(session_tags, "_inventory", side_effect=lambda rows: (live.copy(), agents)), \
-                 mock.patch.object(herdr_projection, "_send_projection", autospec=True, side_effect=report) as writer, \
-                 mock.patch.multiple(herdr_projection, session_title=lambda *a: "",
-                                     _formatter_overrides=lambda *a: (None, None),
-                                     compose=lambda *a, **k: ("[ab] codex", ""),
-                                     resolve_tag=lambda *a: "ab"), \
-                 mock.patch.object(herdr_projection.shutil, "which", return_value="herdr"), \
-                 mock.patch.object(herdr, "list_agents", return_value=agents), \
-                 mock.patch.object(procscan, "scan", return_value=[]), \
-                 mock.patch.object(herdr, "enrich"), \
-                 mock.patch.object(usage_cache, "account_usage", return_value={}), \
-                 mock.patch.object(resource_runs, "collect", return_value=[]), \
-                 mock.patch.object(projection, "attach_projections"), \
-                 mock.patch.object(dispatch, "collect", return_value=[]), \
-                 mock.patch.object(dispatch, "_fill_locations"), \
-                 mock.patch.object(dispatch, "_campaign_labels"), \
-                 mock.patch.object(dispatch, "_scan_degradations", return_value={}), \
-                 mock.patch.object(dispatch, "_pending_delivery_counts", return_value={}), \
-                 mock.patch("fleet.route_chain.enrich"), \
-                 mock.patch("fleet.collectors.peer_messages.collect", return_value=None):
-                basic = threading.Thread(target=collect, daemon=True)
-                detail = None
-                basic.start()
-                try:
-                    self.assertTrue(published.wait(1), "pane metadata blocked basic publication")
-                    writer.assert_not_called()
-                    self.assertEqual(values[0].tag_metadata, agents)
-                    detail = threading.Thread(target=details._enrich, args=(values[0],), daemon=True)
-                    detail.start()
-                    self.assertTrue(reporting.wait(1), "detail did not update pane metadata")
-                    self.assertFalse(release.is_set())
+            with ExitStack() as stack:
+                for patch in (
+                        mock.patch.dict(os.environ, {"XDG_STATE_HOME": state}),
+                        mock.patch.object(session_tags, "_inventory", side_effect=lambda rows: (live.copy(), agents)),
+                        mock.patch.object(herdr_projection, "_send_projection", autospec=True, side_effect=report),
+                        mock.patch.multiple(herdr_projection, session_title=lambda *a: "",
+                                            _formatter_overrides=lambda *a: (None, None),
+                                            compose=lambda *a, **k: ("[ab] codex", ""),
+                                            resolve_tag=lambda *a: "ab"),
+                        mock.patch.object(herdr_projection.shutil, "which", return_value="herdr"),
+                        mock.patch.object(human_wait_state, "cached_view", return_value=None),
+                        mock.patch.object(herdr, "list_agents", return_value=agents),
+                        mock.patch.object(procscan, "scan", return_value=[]),
+                        mock.patch.object(herdr, "enrich"),
+                        mock.patch.object(usage_cache, "account_usage", return_value={}),
+                        mock.patch.object(resource_runs, "collect", return_value=[]),
+                        mock.patch.object(projection, "attach_projections"),
+                        mock.patch.object(dispatch, "collect", return_value=[]),
+                        mock.patch.object(dispatch, "_fill_locations"),
+                        mock.patch.object(dispatch, "_campaign_labels"),
+                        mock.patch.object(dispatch, "_scan_degradations", return_value={}),
+                        mock.patch.object(dispatch, "_pending_delivery_counts", return_value={}),
+                        mock.patch("fleet.route_chain.enrich"),
+                        mock.patch("fleet.collectors.peer_messages.collect", return_value=None)):
+                    stack.enter_context(patch)
+                # The first pass starts no header after its time bound: it does not wait for all six.
+                first = collectors.collect_all(jobs_path=state + "/jobs", fast_first=True)
+                passes = [len(sent)]
+                self.assertTrue(1 <= passes[0] < len(agents), sent)
+                details._enrich(first)              # the detail pass draws no pane header
+                self.assertEqual(len(sent), passes[0])
+                while len(passes) <= len(agents) and passes[-1]:
+                    before = len(sent)
                     collectors.collect_all(jobs_path=state + "/jobs", fast_first=True)
-                finally:
-                    release.set()
-                    basic.join(3)
-                    if detail is not None:
-                        detail.join(3)
-                self.assertFalse(basic.is_alive())
-                self.assertFalse(detail.is_alive())
-                self.assertEqual(writer.call_count, len(agents))
+                    passes.append(len(sent) - before)
+                # The next passes draw the rest, each header once; a pass with every header right sends none.
+                self.assertEqual(sorted(sent), sorted(agent["pane_id"] for agent in agents))
+                self.assertEqual(passes[-1], 0)
 
     def test_delayed_metadata_never_writes_to_a_changed_or_unconfirmed_pane(self):
         for harness in herdr_projection.HARNESSES:
@@ -542,15 +536,8 @@ class PaneMetadata(unittest.TestCase):
                      mock.patch.object(herdr_projection, "session_title", return_value=""), \
                      mock.patch.object(herdr_projection, "_formatter_overrides", return_value=(None, None)), \
                      mock.patch.object(herdr_projection, "compose", return_value=("[ab] " + harness, "")), \
-                     mock.patch.object(herdr_projection.shutil, "which", return_value="herdr"), \
-                     mock.patch.object(dispatch, "_fill_locations"), \
-                     mock.patch.object(dispatch, "_campaign_labels"), \
-                     mock.patch.object(dispatch, "_scan_degradations", return_value={}), \
-                     mock.patch.object(dispatch, "_pending_delivery_counts", return_value={}), \
-                     mock.patch.object(projection, "attach_projections"), \
-                     mock.patch("fleet.route_chain.enrich"), \
-                     mock.patch("fleet.collectors.peer_messages.collect", return_value=None):
-                    details._enrich(LiveSnapshot(tag_metadata=[observed]))
+                     mock.patch.object(herdr_projection.shutil, "which", return_value="herdr"):
+                    herdr_projection.refresh_observed_tag_metadata([observed])
                     self.assertEqual(writer.call_count, count)
 
     def test_formatter_delay_cannot_write_old_metadata_after_pane_switch(self):
