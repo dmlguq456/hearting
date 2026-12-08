@@ -3453,7 +3453,8 @@ class SessionRouteDisplayCacheTests(unittest.TestCase):
                 "route_sessions": {key: now for key in ("claude\0sid-a", "claude\0sid-b", "opencode\0sid-o")}}))
 
         wait = session_line.answer_wait_word()
-        with mock.patch.object(state, "_request_producer"):
+        # The registration's own publication (12-08) is left out: an observation that lists none.
+        with mock.patch.object(state, "_request_producer"), mock.patch.object(state, "_publish_registered"):
             publish(False)
             self.assertEqual(state.cached_statusline("claude", "sid-a")[0], (-1, 0))
             self.assertNotIn(wait, statusline("sid-a"))
@@ -3506,7 +3507,8 @@ class SessionRouteDisplayCacheTests(unittest.TestCase):
             state._write(path, value)
             os.utime(path, (then, then))
 
-        with mock.patch.object(state, "_request_producer"):
+        # The registration's own publication (12-08) is left out: an observation that lists none.
+        with mock.patch.object(state, "_request_producer"), mock.patch.object(state, "_publish_registered"):
             publish()
             # Bytes of this session's id in another harness's or another session's source count nothing.
             state.register_message("codex", "sid-a", tidy.Seat("project", "seat-c"), "질문?",
@@ -3908,10 +3910,12 @@ class MessageCompletionTests(unittest.TestCase):
                 self.assertEqual(self.source(later[0])["lifecycle"], "open")
                 shared = state._read_cache_file()
                 fleet = json.loads(state._fleet_cache_path().read_text())
+                # The answered A stays out; the question registered meanwhile was published at
+                # once and stays (12-08): this pass read S4 before it.
                 for view in (shared, fleet):
-                    self.assertEqual([row["id"] for row in view["items"]], [b["id"]])
-                    self.assertEqual(view["total"], 1)
-                self.assertNotIn(harness + "\0session-a", shared["by_session"])
+                    self.assertEqual([row["id"] for row in view["items"]], [b["id"], later[0]["id"]])
+                    self.assertEqual(view["total"], 2)
+                self.assertEqual(shared["by_session"][harness + "\0session-a"], [later[0]["id"]])
                 # The next collection (registration requests one) shows B beside the other question.
                 with mock.patch.object(observation, "read_answer_waits", side_effect=lambda **kw: collect()), \
                      mock.patch.object(state, "_route_demands", return_value={}), \
