@@ -863,6 +863,10 @@ def _drain_workflow(value, ledger, resources, grace, kill_wait):
         processes, observed = _workflow_processes(value["route"], ledger, value.get("workflow_processes", []))
         if not observed:
             return False
+        if not processes:
+            # An empty set stays empty under subtraction; skip the /proc-wide
+            # protected-record scan.
+            return True
         processes -= _protected(resources)
         if not processes:
             return True
