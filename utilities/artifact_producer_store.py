@@ -105,7 +105,7 @@ ENTRANCE_NAMES = ("README.md", "index.html", "all-campaigns.md", "all-campaigns.
 # and Hearting only reads them. They are not entrance files (Hearting does not rewrite them), so they
 # stay out of ENTRANCE_NAMES. The older dated `backlog-closed-*.md` files are not in this tuple: they
 # are read-only history, and residue keeps counting them as it did.
-ROOT_DOCUMENT_NAMES = ("backlog.md", "backlog-closed.md")
+ROOT_DOCUMENT_NAMES = ("backlog.md", "backlog-closed.md", "board.md")   # (12-08: the project's memo board the panel shows)
 COMPAT_OVERRIDE_FIELDS = ("schema_version", "contract", "canonical_root",
                           "reason", "issuer", "created_at", "expires_at")
 WAIVER_FIELDS = ("reason", "issuer", "created_at", "expires_at")

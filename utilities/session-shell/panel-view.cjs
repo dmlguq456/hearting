@@ -346,10 +346,10 @@ function tabView(tab,model,on){
   // 12-02 (the person: "작업도 개수를 옆에 적어도 될것 같고"): the work tab's count is the route box head's (`4 ROUTE`, or its label's `route 3`).
   const routes=Array.isArray(model.routes)?model.routes:[],counted=routes.slice(0,Math.max(0,model.route_count??routes.length)).length;
   const work=counted?(Number.isInteger(model.route_total)&&model.route_total>=counted?model.route_total:counted):+(/^route (\d+)/.exec(String(model.route_label||'').trim())||[0,0])[1];
-  const base={...model,status_doc:undefined,backlog_doc:undefined},noRoutes={routes:[],route_count:0,route_total:0,route_label:''};
+  const base={...model,status_doc:undefined,backlog_doc:undefined,board_doc:undefined},noRoutes={routes:[],route_count:0,route_total:0,route_label:''};
   const view={tabs:true,tab,owed,work,middle:TAB_MIDDLE};
   if(tab==='requests')return {...view,model:{...base,...noRoutes,memory_items:[],memory:[]},requestKeep:Infinity,requestsBox:true};
-  if(tab==='records')return {...view,model:{...base,...noRoutes,requests:[],messages:[]},records:{status:model.status_doc,backlog:model.backlog_doc}};
+  if(tab==='records')return {...view,model:{...base,...noRoutes,requests:[],messages:[]},records:{status:model.status_doc,backlog:model.backlog_doc,board:model.board_doc}};
   // 12-02 (the person: "그 request가 1개만 보일거면 굳이 여기에 왜 넣지..?", then "작업 탭에서 뺌"): the work tab shows no request; they
   // live in the requests tab, and the tab row's `요청 N` tells of the ones to answer.
   return {...view,model:{...base,requests:[],messages:[],memory_items:[],memory:[]}};
@@ -2101,7 +2101,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     };
     // 12-01 (panel tabs): the records tab's STATUS and BACKLOG, as the head listed them (STATUS its head alone, BACKLOG its head and the
     // items the backend ranked, five at most since 12-02), each a section under QUESTIONS (then MEM); a press opens its popup.
-    const recordDocs=view.records||{},recordStatus=docOf(recordDocs.status),recordBacklog=docOf(recordDocs.backlog);
+    const recordDocs=view.records||{},recordStatus=docOf(recordDocs.status),recordBacklog=docOf(recordDocs.backlog),recordBoard=docOf(recordDocs.board);
     const sentItems=doc=>(doc&&Array.isArray(doc.items)?doc.items:[]).filter(i=>i&&typeof i==='object'&&clean(i.text).trim()).slice(0,BACKLOG_MAX);
     const recordItems=sentItems(recordBacklog);
     // The heads of the two parts (B): ` STATUS 5        ›` (the board's whole count; the word dim, not titled, where its document is not there) and
@@ -2111,7 +2111,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // or from a backend that sends no job count, the head as before.
     const listHeadOf=(entry,inset=true)=>{
       const doc=entry.doc,faint=doc.has_doc!==true,total=entry.total,within=fn=>inset?[pad(IND),...narrow(fn)]:fn();
-      if(entry.name==='STATUS')return within(()=>sectionHead([],'STATUS',!faint&&total>0?[text(String(total),'loc_repo')]:[],[[]],true,faint));
+      // (12-08: the memo board's head as STATUS's, ` BOARD 4 ›`: its items.)
+      if(entry.name==='STATUS'||entry.name==='BOARD')return within(()=>sectionHead([],entry.name,!faint&&total>0?[text(String(total),'loc_repo')]:[],[[]],true,faint));
       const badge=faint?'':topicBadge(doc);
       const word=faint?text('BACKLOG','dim'):{...text('BACKLOG','plain'),bold:true};
       const c=doc.counts||{},more=doc.more===true?'+':'',pair=!inset&&!faint&&[c.topics,c.items].every(n=>Number.isInteger(n)&&n>=0);
@@ -2150,6 +2151,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       {name:'ROUTE',on:!!routeTitle,box:true},
       {name:'STATUS',on:!!recordStatus,max:0,head:()=>listHeadOf({name:'STATUS',doc:recordStatus,total:Math.max(sentItems(recordStatus).length,listTotalOf(recordStatus))},false),
         rows:()=>[],action:'popup:STATUS'},
+      // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board, a head as STATUS's; a press opens its popup.
+      {name:'BOARD',on:!!recordBoard,max:0,head:()=>listHeadOf({name:'BOARD',doc:recordBoard,total:listTotalOf(recordBoard)},false),rows:()=>[],action:'popup:BOARD'},
       {name:'BACKLOG',on:!!recordBacklog,max:recordItems.length,head:()=>listHeadOf({name:'BACKLOG',doc:recordBacklog},false),
         rows:n=>{const shown=recordItems.slice(0,n),days=Math.max(5,...shown.map(x=>dayOf(x).length));return shown.map(item=>backlogLine(item,days));},
         action:'popup:BACKLOG',rowAction:i=>'popup:BACKLOG'+(typeof recordItems[i]?.key==='string'&&recordItems[i].key?':'+recordItems[i].key:'')},
@@ -2158,6 +2161,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
     const take={},kept={};
     for(const s of SECTIONS){take[s.name]=s.max;kept[s.name]=s.on;}
+    // 12-08 (the memo board; the person: "아냐 패널에 전부 동등한 위치로 뜨게해", and no part pushes another out): the tab is laid out as it is
+    // without BOARD, the frame's rows and every other part alike; BOARD then stands on a row left over (below), else not at all.
+    const boardWaits=kept.BOARD;kept.BOARD=false;
     // (the items each part of the lists shows: three at most, given up by `give` below)
     for(const e of lists)take[e.name+'_ITEMS']=e.items.length;
     const listShown=()=>lists.reduce((n,e)=>n+Math.min(take[e.name+'_ITEMS'],e.items.length),0);
@@ -2593,6 +2599,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // the equipment is folded: a rule gives way before what is read, as the rule above the last row always did). What is left stands empty above
     // MESSAGES, where the panel's free rows stand (no other part takes it: a message that had folded stays folded, as the route box and the
     // question come first).
+    if(boardWaits&&need()<budget)kept.BOARD=true;
     let bottomRule=false,sessionRule=false,messagesShown=0,backlogShown=0,topSpare=0,messageHeld=0;
     if(side){
       const heldGit=keepGit&&keepHeld?heldGitRows:0;
