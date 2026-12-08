@@ -1332,6 +1332,7 @@ class _TargetClear:
         self.clear('x', 'x2')
         self.replaced(self.first)
         self.assertEqual((self.spawned, self.open_watches(), self.targets_of('a1')), ([], [], {'x'}))
+        self.assertNotIn('screen', self.reads)  # an early out asks the screen (Herdr) nothing
 
     def test_14_the_stewards_own_watch_settling_the_old_one_sets_off_no_follow_waiting_on_its_seat(self):
         self.clear('x', 'x2')  # the old `--until idle` watch's observer is gone; A arms `--until done` itself
@@ -1341,6 +1342,7 @@ class _TargetClear:
                 target=f'{self.h}:x2', until=['done'], timeout=3600000, ref=[], wake='hook', rearmed_from=None,
                 rearm_count=0, steward_identity=('a1', 'claude', 'alpha'), steward_seat=self.seat.as_dict()))
         self.assertLess(time.monotonic() - started, 5)
+        self.assertNotIn('screen', self.reads)
         self.assertEqual((rc, self.receipt(self.first)['reason']), (0, 'session-replaced'))
         self.assertEqual([(w[2], w[3]) for w in self.open_watches()], [('x2', ['done'])])
 
@@ -1443,6 +1445,73 @@ class _TargetClear:
             self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
         self.assertEqual((self.targets_of('a1'), self.open_watches(), self.receipt(self.first)['reason']),
                          ({'-'}, [], 'target-released'))
+
+
+    # -- redesign review (12-08): a row of its own is the screen's, whatever became of the successor's -------------
+
+    def x2_window_closed(self):
+        self.rows[:] = [row for row in self.rows if row.session_id != 'x2']
+        self.ended.add('x2')
+
+    def test_19a_an_old_id_on_its_own_row_stays_when_the_new_ones_window_is_gone(self):
+        """(A N1 · B S1) X opened again in another window, X2's window closed: the screen shows {X: a1}."""
+        self.clear('x', 'x2')
+        second = self.arm('x2')
+        self.x_opened_again()
+        self.x2_window_closed()
+        self.assertEqual(self.winners(), {'x': 'a1'})
+        self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
+        self.assertEqual((self.targets_of('a1'), [w[0] for w in self.open_watches()], self.winners(),
+                          self.receipt(second)['reason']), ({'x'}, [self.first], {'x': 'a1'}, 'target-released'))
+
+    def test_19b_without_herdr_an_old_id_the_registry_shows_stays_though_the_new_one_is_unregistered(self):
+        """(A N2 · B S4)"""
+        self.clear('x', 'x2')
+        self.arm('x2')
+        self.x_opened_again()
+        with self.herdr_silent('x'):
+            self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
+        self.assertEqual((self.targets_of('a1'), [w[0] for w in self.open_watches()]), ({'x'}, [self.first]))
+
+    def test_19c_a_lineage_moving_between_the_passes_folds_no_old_id_on_its_own_row(self):
+        """(A N3) X2 clears to X3 between the release's passes; X keeps its own row: X2 goes, X stays supervised."""
+        self.clear('x', 'x2')
+        self.arm('x2')
+        self.x_opened_again()
+        with self.between_the_release_passes(lambda: self.clear('x2', 'x3')):
+            self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
+        self.assertEqual((self.targets_of('a1'), [w[0] for w in self.open_watches()], self.winners()),
+                         ({'x'}, [self.first], {'x': 'a1'}))
+
+    def test_19d_no_follow_moves_an_old_id_on_its_own_row_onto_a_new_one_without_a_row(self):
+        """(A N5b · B S3) X opened again in another window; X2 alive but drawn without an ID. X's watch ends
+        `session-replaced` naming X2: X keeps its entry and stays supervised."""
+        self.clear('x', 'x2')
+        self.rows[:] = [row for row in self.rows if row.session_id != 'x2']
+        self.rows += [SimpleNamespace(harness=self.h, session_id=None, cwd=str(self.primary), session_aliases=[]),
+                      SimpleNamespace(harness=self.h, session_id='x', cwd=str(self.primary), session_aliases=[])]
+        self.replaced(self.first)
+        self.assertEqual((self.spawned, self.targets_of('a1'), self.winners()), ([], {'x'}, {'x': 'a1'}))
+
+    def test_19e_herdr_still_naming_the_cleared_window_by_the_old_id_is_one_target(self):
+        """The lag: Herdr still draws the target's window as X, and that row joins X2 (its window join)."""
+        self.clear('x', 'x2')
+        self.rows[-1] = SimpleNamespace(harness=self.h, session_id='x', cwd=str(self.primary), session_aliases=['x2'])
+        self.assertEqual(self.winners(), {'x': 'a1'})
+        self.replaced(self.first)
+        follow = self.followed()
+        self.assertEqual(self.unwatch('a1', f'{self.h}:x2'), self.released('x2', 1))
+        self.assertEqual((self.receipt(follow)['reason'], self.targets_of('a1'), self.open_watches()),
+                         ('target-released', {'-'}, []))
+
+    def test_20_a_panel_save_reads_the_screen_once_per_harness(self):
+        self.clear('x', 'x2')
+        self.arm('x2')
+        self.x_opened_again()
+        self.reads.clear()
+        screens = {}  # what the panel's SAVE or OFF hands each release
+        answers = [self.ps.release_steward_target('claude', 'a1', self.h, sid, screens=screens)['status'] for sid in ('x2', 'x')]
+        self.assertEqual((answers, self.reads.count('screen'), self.targets_of('a1')), (['released'] * 2, 1, {'-'}))
 
 
 class ClaudeTargetClearTest(_TargetClear, f.GrantFixture):

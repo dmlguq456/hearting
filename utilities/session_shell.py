@@ -1704,6 +1704,7 @@ def _panel_steward(binding, request):
         if step == "save" and not before["steward"] and (not changes or any(change["want"] for change in changes)):
             if steward.cmd_steward(Namespace(state="on")):
                 reasons["on"] = refused(out.getvalue(), "not-on")
+        screens = {}  # the screen's rows each release reads, once per harness for this SAVE or OFF
         for change in changes:
             key = (change["harness"], change["sid"])
             if change["want"] and key not in known:
@@ -1719,7 +1720,7 @@ def _panel_steward(binding, request):
                 reasons[key] = refused(out.getvalue()[start:], "not-watched")
             else:
                 reasons[key] = "not-released"
-                if steward.release_steward_target(harness, sid, *key).get("status") == "failed":
+                if steward.release_steward_target(harness, sid, *key, screens=screens).get("status") == "failed":
                     failed.add(key)
         # TURN OFF stops when a target was not let go: its open watch would bring the role back.
         if step == "off" and (failed or steward.cmd_steward(Namespace(state="off"))):

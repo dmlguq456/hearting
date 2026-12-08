@@ -1682,7 +1682,8 @@ class _WatchMixin(_TmpRootMixin):
 
     # Herdr calls a test accepts by prefix. Only a caller that itself runs in a Herdr window
     # (`HERDR_PANE_ID`) lets `_steward_seat` read its own pane; a test that runs such a caller
-    # names the call here so it stays visible instead of being masked. Every other caller,
+    # names the call here so it stays visible instead of being masked. A /clear follow reads Fleet's
+    # screen (`herdr agent list`) once; the tests that make one count it. Every other caller,
     # including a Codex caller with no window, reaches Herdr zero times.
     herdr_allowed = ()
 
@@ -2054,7 +2055,6 @@ class WatchArmTest(_WatchMixin, unittest.TestCase):
         watch `session-replaced` in its real observer, which arms the watch again on the successor for the
         same steward, until and wake; that session's idle then settles the new watch's receipt."""
         import session_tidy
-        self.herdr_allowed = ("agent list",)  # the follow reads the screen (Fleet), which asks Herdr once
         armed = self._run("watch", self.target, "--until", "idle", "--wake", "none", env=self._env("held"))
         watch_id = self._fields(armed.stdout)["watch_id"]
         self._wait_for_lock(watch_id)
@@ -2083,6 +2083,9 @@ class WatchArmTest(_WatchMixin, unittest.TestCase):
         done = self._wait_for_receipt(follow)
         self.assertEqual((done["state"], done["steward"]["session_id"], done["agent"]["session_id"]),
                          ("idle", "steward-1", "sid-after-clear"))
+        # The follow read Fleet's screen once (`herdr agent list`; this Herdr does not answer): counted, then cleared.
+        self.assertEqual(self.calllog.read_text().splitlines(), ["agent list"])
+        self.calllog.unlink()
 
     def test_a_no_change_pass_never_overwrites_a_pending_terminal_request(self):
         """A confirmed end/replacement request waits in the observation for its watcher;

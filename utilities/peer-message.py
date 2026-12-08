@@ -5966,8 +5966,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     return
                 repository = None
                 try:
-                    # Native registry rows only: a grant made while arming a watch or
-                    # wait must not ask Herdr for its agent list.
+                    # Native registry rows only: a grant made while arming a watch or wait asks Herdr
+                    # nothing (a /clear follow reads Fleet's screen once before it: `peer-steward._live_keys`).
                     rows = fleet._registry_sessions()
                     repository = fleet.repository_for_session(harness, session_id, sessions=rows)
                     if repository is None:
