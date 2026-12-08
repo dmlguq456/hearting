@@ -1615,8 +1615,9 @@ def _valid_peers(value):
 
 
 def _valid_shells(value):
-    """The bounded ``session_shells`` map (each displayed session's SHELL box rows), or {}."""
-    if not isinstance(value, dict) or len(value) > _SESSION_DOERS or len(json.dumps(value)) > _CACHE_MAX_BYTES // 8:
+    """The bounded ``session_shells`` map (each displayed session's SHELL box rows), or {}. Past its share of the
+    cache a session's rows are left out, not every session's."""
+    if not isinstance(value, dict) or len(value) > _SESSION_DOERS:
         return {}
     text = lambda x: x is None or isinstance(x, str) and len(x) <= 320 and x.isprintable()
     number = lambda x: x is None or isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
@@ -1624,8 +1625,12 @@ def _valid_shells(value):
                         and all(text(r.get(k)) for k in ("description", "command", "cell", "output"))
                         and all(number(r.get(k)) for k in ("exit", "started_at", "completed_at", "elapsed_s"))
                         and isinstance(r.get("tail"), list) and len(r["tail"]) <= 3 and all(isinstance(x, str) and text(x) for x in r["tail"]))
-    return {key: rows for key, rows in value.items() if isinstance(key, str) and "\0" in key and len(key) <= 300
-            and isinstance(rows, list) and 0 < len(rows) <= 12 and all(map(row_ok, rows))}
+    kept, room = {}, _CACHE_MAX_BYTES // 8
+    for key, rows in value.items():
+        if (isinstance(key, str) and "\0" in key and len(key) <= 300 and isinstance(rows, list)
+                and 0 < len(rows) <= 12 and all(map(row_ok, rows)) and len(json.dumps(rows)) <= room):
+            kept[key], room = rows, room - len(json.dumps(rows))
+    return kept
 
 
 _RESOURCE_HOSTS, _RESOURCE_GPUS = 8, 16
