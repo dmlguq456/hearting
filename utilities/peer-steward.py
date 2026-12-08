@@ -3535,13 +3535,13 @@ def _follow_successor(watch_id, arm, receipt, again=None, told=None):
     lineage = functools.cache(lambda sid: named if (end := handover.chain_end(harness, sid)[0]) == sid == agent.get(
         "session_id") and named in rows().get(sid, ((),))[0] else end)  # a successor seen in place, on its window's row
 
-    def holds():  # the holder's marker keys naming the target, else whether a role it holds names it
+    def holds():  # the holder's marker keys naming the target, else the entries a role it holds has on it (their times)
         mine = lambda e: e.get("harness") == harness and e.get("session_id") in ids and (  # noqa: E731
             e["session_id"] == successor or not _own_row(rows(), harness, lineage, e["session_id"]))
         marker = _read_json(peer_message.steward_marker_path(holder["harness"], holder["sid"])) or {}
         evidence = {id(entry) for entry in peer_message.steward_evidence_targets(marker)}
         keys = [key for key, entry in (marker.get("targets") or {}).items() if id(entry) in evidence and mine(entry)]
-        return keys or [entry["session_id"] for row in peer_message.open_roles_of(holder["harness"], holder["sid"])
+        return keys or [entry for row in peer_message.open_roles_of(holder["harness"], holder["sid"])
                         if row.get("holder") == holder for entry in row.get("targets") or () if mine(entry)]
     root, wanted = _watch_root(), (successor, holder["sid"], sorted(arm.get("until") or []))
     if (native_lifetime(holder["harness"], holder["sid"]) == "ended"
@@ -4039,6 +4039,7 @@ def cmd_watch(args):
         if not _acquire_bounded(claim_fd, _CLAIM_TIMEOUT_MS):
             return _unavailable("watch-claim-contended")
 
+        follows = getattr(args, "admit", None)  # a follow's: the entries it continues (their times kept), else refused
         if existing_match is not None:
             existing_id, existing_arm, existing_paths = existing_match
             if not _watcher_present(existing_arm):
@@ -4053,7 +4054,8 @@ def cmd_watch(args):
             marked = _mark_observed(agent["harness"], agent["session_id"], agent.get("name") or target,
                                     from_identity=(steward_sid, steward_harness), pane=agent.get("pane"),
                                     target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat,
-                                    server=native_agent_row.get("server") or server, admit=lambda: not _watch_ending(existing_paths))
+                                    server=native_agent_row.get("server") or server,
+                                    admit=lambda: not _watch_ending(existing_paths) and (not follows or follows()))
             if (marked or {}).get("reason") != "admission-withdrawn":
                 print(_already_armed_line(existing_id, existing_arm, existing_paths))
                 return 0
@@ -4239,7 +4241,6 @@ def cmd_watch(args):
         # The watcher is armed on a target herdr resolved above: steward evidence. Only a
         # release refuses it (a follow's holder too); a watch already settled keeps its entry.
         resolved_name = agent["name"] if agent["name"] != "-" else target
-        follows = getattr(args, "admit", None)
         marked = _mark_observed(agent["harness"], agent["session_id"], resolved_name,
                                 from_identity=(steward_sid, steward_harness), pane=agent["pane"],
                                 target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat,
@@ -8199,6 +8200,14 @@ def _shared_revision_pass():
     return shared_revision_read_scope()
 
 
+def _steward_relation_pass():
+    """One runner pass resolves the steward role relations once per ledger generation."""
+    try:
+        return _steward_check_module().relation_pass()
+    except Exception:  # noqa: BLE001 - without it each check resolves them as before
+        return contextlib.nullcontext()
+
+
 def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
     """Keep attempt projections independent of slow obligation reconciliation."""
     from peer_read_context import PeerReadContext
@@ -8391,7 +8400,7 @@ def cmd_obligation_runner(args):
                 retry_state=duty_retry_state, notice_selection=notice_selection,
                 runner_incarnation=runner_incarnation)
 
-        with _shared_revision_pass():
+        with _shared_revision_pass(), _steward_relation_pass():
             _reconcile_obligations(store, duties, read_context=read_context,
                                    retry_state=duty_retry_state,
                                    notice_selection=notice_selection,
@@ -9746,12 +9755,13 @@ def _restore_watch_role(watch_id, arm, *, identity=None):
     agent = arm.get("agent") or {}
     if not agent.get("harness") or not (agent.get("session_id") or agent.get("name")):
         return
-    # Checked under the grant lock, so a release landing at any point is never undone.
-    paths = _watch_paths(watch_id)
+    # Checked under the grant lock, so a release landing at any point is never undone. A re-arm
+    # (the rewake hook's, `steward on`'s) is no new choice: its entry keeps the time it was chosen.
+    paths, key = _watch_paths(watch_id), peer_message.usable_session_id(agent.get("session_id")) or agent.get("name")
     _mark_observed(agent["harness"], agent.get("session_id"), agent.get("name"),
                    from_identity=(sid, harness), pane=agent.get("pane"),
                    target_cwd=agent.get("cwd"), steward_seat=arm.get("steward_seat"),
-                   server=arm.get("server"), admit=lambda: not _watch_ending(paths))
+                   server=arm.get("server"), admit=lambda: not _watch_ending(paths) and [key])
 
 
 def _restore_own_watch_roles(harness, sid):
@@ -9791,7 +9801,8 @@ def _launch_entries_of(marker, target_harness, target_sid):
     return found
 
 
-def release_steward_target(steward_harness, steward_sid, target_harness, target_sid, screens=None, before=None):
+def release_steward_target(steward_harness, steward_sid, target_harness, target_sid, screens=None, before=None,
+                           taker=None):
     """Let go of one target and keep the role: the inverse of `watch` (`peer-steward unwatch`).
 
     This steward's open watches of the target get their end requests first; then, under the
@@ -9809,7 +9820,8 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     read per harness across a panel SAVE or OFF) is its own target.
     ``before`` (another steward's panel SAVE taking the target over, its claim's time) lets go of what is
     no newer, its watches asked to end under the grant lock: an entry or watch of this steward's on it
-    since then keeps them all (``kept`` ``newer``), unless a follow (no new choice) renewed it.
+    since then keeps them all (``kept`` ``newer``; a follow or re-arm keeps the time it was chosen), and
+    so does ``taker`` (that SAVE's marker key) no longer holding the target there (``kept`` ``let-go``).
     Returns ``{"status": released|none|failed, "watches", "marker": removed|kept|absent|failed,
     "reason"}``."""
     import dispatch_seat_handover as handover
@@ -9901,7 +9913,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             lineage.cache_clear(), joined.cache_clear(), locked.append(True)  # X2 may be X3 now; no screen read
             # A `watch` writes its arm before its grant, so one armed since the pass above (this
             # steward's own arm) is open here: a person's keeps the entries (the later act wins); one
-            # a /clear follow armed (`followed_from`) is no such act and ends after the locks.
+            # a follow armed (`followed_from`) is no such act and ends after the locks.
             opened = [(watch_id, arm) for watch_id, arm in _watch_entries(root) if watch_id not in asked
                       and isinstance(arm, dict) and aimed(arm.get("agent"))
                       and ((arm.get("steward") or {}).get("harness"), (arm.get("steward") or {}).get("session_id"))
@@ -9909,9 +9921,12 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             followed[:] = [watch_id for watch_id, arm in opened if arm.get("followed_from")]
             if len(followed) < len(opened):
                 result.update(marker="kept", reason="rewatched")
+            if taker and not any(aimed(entry) for entry in peer_message.steward_evidence_targets(
+                    _read_json(peer_message.steward_marker_path(*taker)))):  # (`before`) the taker's claim went since
+                result.update(marker="kept", reason="let-go")
             drop = [key for key, entry in targets.items() if isinstance(entry, dict) and (
                 aimed(entry) or launched.get(key) == entry)] if result["marker"] != "kept" else []
-            if not followed and any(newer(targets[key].get("ts")) for key in drop):  # (`before`) a claim since keeps them
+            if any(newer(targets[key].get("ts")) for key in drop):  # (`before`) a claim since keeps them
                 drop = []
                 result.update(marker="kept", reason="newer")
             ending[:] = asked if before is not None and result["marker"] != "kept" else []  # a watch reused since asks here too

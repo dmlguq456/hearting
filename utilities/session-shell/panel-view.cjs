@@ -353,6 +353,8 @@ const TAB_MIDDLE=8;
 // all it was asked with but the beat's `frame`, which moves no row (colors and one-cell glyphs): a blink or a spinner's redraw asks no tab
 // again; any other change asks afresh. Only this renderer keeps it (a window taken over asks again).
 let yielded={};
+// 12-08: the other tabs' empty rows, for the folded RESOURCES section's further rows (`resourceMore`), kept the same way.
+let roomed={};
 function tabView(tab,model,on){
   if(!on)return {model,tabs:false,requestKeep:REQUEST_KEEP,foldAction:'popup:MESSAGES'};
   tab=TABS.includes(tab)?tab:'work';
@@ -2240,6 +2242,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // gave them up (the reset times, 5h, the model windows from the last, 7d); a harness with none reported reads
     // `?`. `values` is false where only the name was left.
     // 11-28: back to the order of the design the person approved on 11-13 (`7d │ fable` at 32 cells; the model values go at 26).
+    // 12-09 (the person: "usage opencode에서 패널이 비좁으면 잔여시간 말고 5시간을 없애. 그리고 wk는 7d로 써"): the OpenCode
+    // row alone gives up the windows of time first and keeps its reset time longer, then goes on as the others do
+    // (the reset times, the model windows from the last, 7d); Claude and Codex keep the 11-13 order. The row reads
+    // `7d` where the stored record says `wk`: the producer renames it at display (`native_display.quota_windows`).
     const usageFit=(u,room)=>{
       const parts=painted(u.parts).filter(p=>p&&typeof p==='object'),groups=[];let current=[],sep=null;
       for(const part of parts){if(String(part.text)===' │ '){sep=sep||part;if(current.length)groups.push(current);current=[];}else current.push(part);}
@@ -2250,9 +2256,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       else{
         const kind=g=>{const label=g.map(part=>String(part.text)).join('').trim().split(/\s+/)[0];return label==='7d'?'week':/^\d+[mhd]$/.test(label)?'window':'model';};
         const join=gs=>gs.flatMap((g,i)=>i&&sep?[sep,...g]:g);
-        let left=groups.map(g=>g.filter(part=>!/^\(↻/.test(String(part.text))));
-        tries.push(join(groups),join(left));
-        left=left.filter(g=>kind(g)!=='window');tries.push(join(left));
+        const withoutTimes=gs=>gs.map(g=>g.filter(part=>!/^\(↻/.test(String(part.text))));
+        const withoutWindows=gs=>gs.filter(g=>kind(g)!=='window');
+        const open=u.harness==='opencode';
+        tries.push(join(groups),join(open?withoutWindows(groups):withoutTimes(groups)));
+        let left=open?withoutTimes(withoutWindows(groups)):withoutWindows(withoutTimes(groups));tries.push(join(left));
         while(left.some(g=>kind(g)==='model')){const at=left.map(kind).lastIndexOf('model');left=left.filter((_,i)=>i!==at);tries.push(join(left));}
       }
       for(const body of tries)for(const pad of inner>=30?[usageWide+1-measure(name),1]:[1]){
@@ -2441,8 +2449,60 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // max 92%`). A press on the RESOURCES head opens the rows above as they stood and folds them again (`resources`; the host keeps which, for
     // this window only: a new panel stands folded). A backend that sends no summary draws the open rows.
     // (11-28, review of #1911: only a section that can fold has the press; a backend that sends no summary draws it open, nothing to turn.)
+    // 12-08 (the person: "그 resources 부분에 GPU 사용량을 좀 더 상세히 표시하도록 다시 고쳐줘."; of the design's three, "접힌 줄을 GPU마다로"):
+    // folded, a host with GPUs is its name, then one group a GPU in its number's order: the number, the use, the memory and, on a busy GPU,
+    // the sessions that hold it (`server1  0  0%  0/48G       1 63%  9/48G [3b]`); `GPU 2/4`, `max`, CPU and MEM stand in the open rows
+    // only. One grid for the folded section: the name column as wide as the longest name drawn so, every group the same width (the number,
+    // the use and the memory right-aligned, the sessions left-aligned after them, blank where a GPU has none), two cells apart, so a group
+    // stands on the same cells on every row of every host. Short of cells the groups left go onto the next rows, in by the name column (the
+    // first group's cells), as many on each; a group is never split, and the last of a row leaves its blanks off. A GPU nothing runs on is
+    // all `dim` (the backend paints it so, as for the open rows); a use or a memory not observed is a dim `?`, never a value. A host with no
+    // GPU, or one whose backend sends no GPU number (`num`), keeps the summary row above. The further rows take only rows that stand empty
+    // in every tab (`resourceMore`, below), so nothing else in the panel moves for them; short of rows they go first (from the last host's),
+    // then the host rows, as before.
+    // 12-09 (the design's "GPU 2장 서버는 지금처럼 서버당 한 줄", kept before the columns: one long value of one host made every host two
+    // rows): a GPU several sessions hold shows the first and how many more, dim (`[9c]+1`; the open rows show them all), and the section's
+    // widths count that. A host whose row does not fit in them stands on one row in its own widths (each group as it reads, the name in the
+    // section's column where that fits, else in its own); only a host that does not fit so either goes onto further rows, as above.
     const resourceFoldable=resourceData.length>0&&resourceData.every(h=>Array.isArray(h.brief));
     const resourceFolded=!resourcesOpen&&resourceFoldable;
+    const briefGpus=h=>{const gpus=painted(h.gpus);return gpus.length&&gpus.every(g=>painted(g.num).length)?gpus:null;};
+    const briefGrid=(()=>{
+      const hosts=resourceData.filter(briefGpus);
+      if(!hosts.length)return null;
+      const known=parts=>parts.length?parts:[text('?','dim')];
+      const many=parts=>parts.length>1?[parts[0],text('+'+(parts.length-1),'dim')]:parts;
+      const cell=g=>({num:painted(g.num),pct:known(painted(g.pct)),mem:known(painted(g.mem)),held:many(painted(g.held))});
+      const cells=hosts.flatMap(briefGpus).map(cell);
+      const widest=k=>Math.max(0,...cells.map(c=>size(c[k])));
+      const w={num:widest('num'),pct:widest('pct'),mem:widest('mem'),held:widest('held')};
+      const group=w.num+1+w.pct+1+w.mem+(w.held?1+w.held:0);
+      // The name is cut with `…` (to 12 cells at least) only where a group would not stand beside it.
+      const nameW=Math.max(0,...hosts.map(h=>size(painted(h.host))));
+      const nameCol=nameW+2+group<=inner?nameW:Math.min(nameW,Math.max(12,inner-2-group));
+      return {cell,w,group,nameCol};
+    })();
+    const briefGroup=(c,end)=>{
+      const {w}=briefGrid;
+      const out=[...rightIn(c.num,w.num),text(' '),...rightIn(c.pct,w.pct),text(' '),...rightIn(c.mem,w.mem),...(w.held?[text(' '),...leftIn(c.held,w.held)]:[])];
+      return end?trimEnd(out):out;
+    };
+    // A host's folded rows: the first with its name, then the ones its groups went onto, the same number of groups on each (the most whose
+    // every row fits, the last group of a row without its blanks; at least one).
+    const resourceBriefRows=h=>{
+      const gpus=briefGpus(h);
+      if(!gpus||!briefGrid)return [resourceBriefRow(h)];
+      const {cell,group,nameCol}=briefGrid,cells=gpus.map(cell);
+      const rowsOf=k=>Array.from({length:Math.ceil(cells.length/k)},(_,r)=>cells.slice(r*k,r*k+k));
+      const fits=on=>nameCol+(on.length-1)*(2+group)+2+size(briefGroup(on.at(-1),true))<=inner;
+      let k=cells.length;while(k>1&&!rowsOf(k).every(fits))k--;
+      if(k<cells.length){
+        const name=painted(h.host),own=cells.flatMap(c=>[text('  '),...c.num,text(' '),...c.pct,text(' '),...c.mem,...(c.held.length?[text(' '),...c.held]:[])]);
+        for(const col of [nameCol,Math.min(nameCol,size(name))])if(col+size(own)<=inner)return [[...leftIn(cut(name,col),col),...own]];
+      }
+      return rowsOf(k).map((on,r)=>cut([...(r?blank(nameCol):leftIn(cut(painted(h.host),nameCol),nameCol)),
+        ...on.flatMap((c,j)=>[text('  '),...briefGroup(c,j===on.length-1)])],inner));
+    };
     const resourceBriefRow=h=>{
       const name=painted(h.host);
       if(size(name)>inner)return cut(name,inner);
@@ -2454,17 +2514,19 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       return out;
     };
     const resourceLines=()=>{
-      if(resourceFolded)return resourceData.slice(0,resHosts).map(resourceBriefRow);
       const out=[];let room=resGpus;
       resourceData.slice(0,resHosts).forEach(h=>{
-        out.push(resourceHostRow(h));
-        for(const line of resourceGpuRows(h)){if(room<=0)break;out.push(line);room--;}
+        const [first,...more]=resourceFolded?resourceBriefRows(h):[resourceHostRow(h),...resourceGpuRows(h)];
+        out.push(first);
+        for(const line of more){if(room<=0)break;out.push(line);room--;}
       });
       return out;
     };
     const resourceHead=()=>sectionHead([],'RESOURCES',[],[[]],false);
     const resourceCount=()=>side&&resHosts>0?1+resourceLines().length:0;
     const resourceGpuTotal=()=>resourceFolded?0:resourceData.reduce((n,h)=>n+resourceGpuRows(h).length,0);
+    // (12-08: folded, the rows the shown hosts' groups went onto, beyond each host's first.)
+    const resourceMore=()=>resourceData.slice(0,resHosts).reduce((n,h)=>n+resourceBriefRows(h).length-1,0);
     // The last row beside the buttons: that harness's row when its values fit there.
     const usageShared=u=>{if(!u)return false;const laid=usageLayout();return laid&&laid.has(u)?size(laid.get(u))<=quotaRoom:usageFit(u,quotaRoom).values;};
     const footBase=()=>{
@@ -2605,14 +2667,15 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     let key=null;if(spare&&!fromTab)try{key=JSON.stringify([{...arguments[0],frame:0},summary,typeof sent==='function'?sent():0,new Date().getFullYear()]);}catch{}
     if(spare&&!fromTab&&(key===null||yielded.key!==key||yielded.measure!==cellWidth))
       yielded={key,measure:cellWidth,gives:TABS.some(t=>t!==view.tab&&render({...arguments[0],tab:t,height},true))};
-    let gives=spare&&!fromTab&&yielded.gives;
+    // (12-08: a tab asked for its empty rows lays the frame out as the tab that asks did, `gives` and all.)
+    let gives=fromTab?.room?spare&&fromTab.gives:spare&&!fromTab&&yielded.gives;
     if(gives)bare();
     ladder();giveBack();
-    if(spare&&!gives&&middleNeed()<whole){
+    if(spare&&!gives&&!fromTab?.room&&middleNeed()<whole){
       const shown=middleNeed(),laid=choices();restore(atFrame);bare();ladder();giveBack();
       gives=middleNeed()>shown;if(!gives)restore(laid);
     }
-    if(fromTab)return !!gives;
+    if(fromTab===true)return !!gives;
     // 11-22 (the person's STATUS and BACKLOG lists under REPO; one rule): the lists are the first to give way and nothing else gives way for them. The rest stands as it stands
     // in a window without them (the layout above); the lists take the empty rows and, short of those, rows MESSAGES and MEM fold (both keep their head and one row), in this order:
     // the empty rows, the BACKLOG items (3, 2, 1, none: only the empty rows are theirs), MESSAGES and MEM folding, the STATUS items (they may stand on what was folded), then the two heads
@@ -2722,7 +2785,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // 11-26 (panel B; the person: "RESOURCES이나 USAGE에 구분선도 없어" / "패널네서 RESOURCES랑 USAGES 글자는 원래 위치로 두지?"): one still rule without
     // a word right above RESOURCES (above USAGE where the equipment is folded); the names stand where and as they stood.
     const bottomRuleRow=()=>({parts:[{...text('─'.repeat(inner),'dim'),role:'messages'}]});
-    if(resourceCount()){if(bottomRule)lower.push(bottomRuleRow());lower.push({parts:resourceHead(),...(resourceFoldable?{action:'resources'}:{})});for(const line of resourceLines())lower.push({parts:line});}
+    let resourceEnd=0;
+    if(resourceCount()){if(bottomRule)lower.push(bottomRuleRow());lower.push({parts:resourceHead(),...(resourceFoldable?{action:'resources'}:{})});for(const line of resourceLines())lower.push({parts:line});resourceEnd=lower.length;}
     let lastUsage=[];
     if(usageOn&&usageLines().length){
       const list=usageLines(),own=u=>u.harness===harness?['quota']:[];
@@ -2733,6 +2797,20 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(usageShared(end))lastUsage=usageRowOf(end,quotaRoom);else lower.push({parts:usageRowOf(end,inner),groups:own(end)});
     }
     const ruled=!usageOn&&lower.length&&footBase()?1:0;
+    // 12-08: the rows a folded host's groups went onto (`resourceMore`) stand only on rows the panel leaves empty, and only as many as every tab
+    // leaves (the other tabs are asked, as for the frame's rows above), so no other row moves and RESOURCES stands alike in every tab.
+    const empty=height-2-1-content.length-lower.length-ruled;
+    if(fromTab?.room)return Math.max(0,empty);
+    // (Only with every host row standing: short of rows they go before any host row does.)
+    const more=resourceEnd&&resourceFolded&&resHosts===resourceData.length?resourceMore():0;
+    let room=Math.min(more,empty);
+    if(room>0&&view.tabs&&!fromTab){
+      let key=null;try{key=JSON.stringify([{...arguments[0],frame:0},summary,typeof sent==='function'?sent():0,new Date().getFullYear(),gives]);}catch{}
+      if(key===null||roomed.key!==key||roomed.measure!==cellWidth)
+        roomed={key,measure:cellWidth,room:Math.min(...TABS.filter(t=>t!==view.tab).map(t=>{const left=render({...arguments[0],tab:t,height},{room:true,gives});return Number.isInteger(left)?left:0;}))};
+      room=Math.min(room,roomed.room);
+    }
+    if(room>0){const was=resourceLines().length;resGpus=room;lower.splice(resourceEnd-was,was,...resourceLines().map(parts=>({parts})));}
     if(fill&&lower.length)while(content.length+lower.length+ruled<height-2-1)add([]);
     for(const row of lower)add(row.parts,row.action,row.groups);
     if(ruled)add([{...text('─'.repeat(inner),'dim'),role:'messages'}]);
@@ -3030,12 +3108,13 @@ function veil(configuration={},{colors=256,noColor=false,background=''}={}){
 }
 // 11-16 (the person: "블록 안에서 구분선을 하나 긋고, 양식을 맞추자. [6c] claude opus 5.5 xhigh 이런식으로"): one peer request's
 // rows, drawn here alone for the route box (beside the native area and under it) and the MESSAGES popup. Its head reads
-// as a route's doer row: the mark (→ sent, ← received, ✓/✕ closed), the other session's Fleet number, then its harness,
-// model and effort in the colors a route's doer takes (the backend's `paint`), and the age at the right edge, where a
-// route keeps its time. Two cells in, the title where a route's title stands with the status after it, dim (11-30: on the title's own row,
-// no row of its own), as `titled`; `one` is the one-row form. Short of
-// cells the age goes first, then the effort, then the model; then the title is cut with `…` (past that the harness goes,
-// then the title); the other session and the status stay.
+// as a route's doer row: the mark (→ sent, ← received, ✓/✕ closed), the other session's Fleet number, then its harness
+// in the color a route's doer takes (the backend's `paint`; 12-01, the person: "request 형식에 모델명은 제외하게끔 하자. 모델은
+// 바뀔수가 있으니까. 하네스까지만 쓰면 될것 같네..": the model and effort are no longer drawn, the harness alone names the session),
+// and the age at the right edge, where a route keeps its time. Two cells in, the title where a route's title stands with the status after it,
+// dim (11-30: on the title's own row, no row of its own), as `titled`; `one` is the one-row form. Short of
+// cells the age goes first, then the title is cut with `…` (past that the harness goes, then the title); the other session
+// and the status stay.
 function requestForms(q,{text,measure,width,arrow='loc_repo'}){
   const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
   const size=parts=>parts.reduce((n,p)=>n+measure(clean(p.text)),0);
@@ -3052,10 +3131,10 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
   const mark=closed?[text(q.glyph,q.glyph==='✕'?'lvl_r':'lvl_g'),...(way?[text(' '),text(way,arrow)]:[])]:[text(String(q.glyph||way||'→'),arrow)];
   // 11-18 (the person: "세션 id 외에도 repo 위치까지 request는 표시를 해주는게 좋겠네"): the other session's repository name, dim, after its number
   // (`[c2] other-repo`); the backend sends none for a session of this window's own repository or one whose it does not know. It is part
-  // of who the request is with, so it stays after the harness, model, effort and age have gone, and the title goes before it does.
+  // of who the request is with, so it stays after the harness and age have gone, and the title goes before it does.
   const repo=clean(q.repo||'').trim()?[text(clean(q.repo).trim(),'dim')]:[];
   const who=q.who?[text(String(q.who),'dim'),...(repo.length?[text(' '),...repo]:[])]:[];
-  const H=piece(paint.harness),M=piece(paint.model_text),F=piece(paint.effort);
+  const H=piece(paint.harness);
   const title=[text(String(q.title||q.id),'loc_repo')];
   // (11-30, the person: "끝난 요청은 ✓만 남긴다": a finished request's `final answer` is not written; its `✓` says it. Other states keep their word.)
   const status=q.status&&q.kind!=='request-done'?[text(String(q.status),q.kind==='request-rejected'?'lvl_r':'dim')]:[];
@@ -3064,11 +3143,11 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
   const spaced=list=>list.filter(x=>x.length).flatMap((x,i)=>i?[text(' '),...x]:x);
   // A row with the age at the right edge, one cell at least between them; null where it does not fit.
   const ended=(left,end)=>size(left)+1+size(end)<=width?[...left,pad(width-size(left)-size(end)),...end]:null;
-  const drops=[[H,M,F,age],[H,M,F,[]],[H,M,[],[]],[H,[],[],[]]];
+  const drops=[[H,age],[H,[]]];
   const lead=w=>[...mark,...(w.length?[text(' '),...w]:[])];
   let head=null;
-  for(const [h,m,f,e] of [...drops,[[],[],[],[]]]){
-    const left=lead(spaced([who,h,m,f])),row=e.length?ended(left,e):size(left)<=width?left:null;
+  for(const [h,e] of [...drops,[[],[]]]){
+    const left=lead(spaced([who,h])),row=e.length?ended(left,e):size(left)<=width?left:null;
     if(row){head=row;break;}
   }
   head=head||cut(lead(who),width);
@@ -3086,8 +3165,8 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
     :wholeRow||(headWord.length?[...indent,...cut(title,width-2)]:place(status,indent,3)||[...indent,...cut(status,width-2)]);
   if(status.length&&headWord.length&&!wholeRow){
     const word=(()=>{
-      for(const [h,m,f,e] of [...drops,[[],[],[],[]]]){
-        const left=[...lead(spaced([who,h,m,f])),...joint,...headWord],row=e.length?ended(left,e):size(left)<=width?left:null;
+      for(const [h,e] of [...drops,[[],[]]]){
+        const left=[...lead(spaced([who,h])),...joint,...headWord],row=e.length?ended(left,e):size(left)<=width?left:null;
         if(row)return row;
       }
       const room=width-size(lead(who))-size(joint);
@@ -3095,11 +3174,11 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
     })();
     if(word)head=word;
   }
-  // (`→ [c2] other-repo · title`: with no harness or model between them, the repository and the title read as the sketch does.)
+  // (`→ [c2] other-repo · title`: with no harness between them, the repository and the title read as the sketch does.)
   const body=(w,t,bare=false)=>[...lead(w),...(t.length?[bare&&repo.length?joint[0]:text(' '),...t]:[]),...(status.length?[...joint,...status]:[])];
   const one=(()=>{
-    for(const [h,m,f,e] of drops){
-      const left=body(spaced([who,h,m,f]),title,!h.length&&!m.length&&!f.length),row=e.length?ended(left,e):size(left)<=width?left:null;
+    for(const [h,e] of drops){
+      const left=body(spaced([who,h]),title,!h.length),row=e.length?ended(left,e):size(left)<=width?left:null;
       if(row)return row;
     }
     for(const h of [H,[]]){const w=spaced([who,h]),left=width-size(body(w,[]))-(!h.length&&repo.length?size(joint):1);if(left>=3)return body(w,cut(title,left),!h.length);}
