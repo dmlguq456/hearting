@@ -849,7 +849,11 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   never gives way to a model window, and 5h and 7d stand side by side to the end (at 44 cells `5h` 12, `7d` 21, `opus` 30; at 36 the
   model windows go). Where the rows report different windows, where those of time cannot all stand in one set of columns, or where a
   backend sends no kinds, each row is fitted on its own as before 11-27 (its reset times, `│`, the last row beside the buttons), giving way in the last row's order (11-28: back to the design the
-  person approved on 11-13): the reset times, 5h, the model windows from the last, 7d (`7d 66% │ fable 70%`, then `7d 66%`). The
+  person approved on 11-13): the reset times, 5h, the model windows from the last, 7d (`7d 66% │ fable 70%`, then `7d 66%`) — except the OpenCode row since 12-09 (the person: "usage opencode에서
+  패널이 비좁으면 잔여시간 말고 5시간을 없애. 그리고 wk는 7d로 써"), which gives up the windows of time (5h) first and keeps its reset
+  time longer, then the reset times, then the model windows from the last, and keeps 7d to the end. The stored label `wk` shows as
+  `7d` (renamed where a payload becomes display values, `native_display.quota_windows`; the stored record and
+  `harness-capacity._OPENCODE_WINDOW_DURATIONS` keep `wk`, the explorer's aliases read either). The
   last row is not laid out again beside the buttons (its columns would move): it shares their row only where it fits there as it is (at
   36), else the buttons stand on a row of their own (at 44 and 60: one row more than before, whatever the height; short of rows the
   sections above give way for it as for any USAGE row). Values keep their colors. Under the native area it stands as beside it, as rows

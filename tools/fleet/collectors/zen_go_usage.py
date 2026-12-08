@@ -11,7 +11,8 @@ as usage_api.py: bounded READ-ONLY GET, TTL-cached, no token refresh or credenti
 Response shape (probed 2026-09-04): {"usage": {"rolling" | "weekly" | "monthly":
 {"status", "percent", "resetsAt"(ISO-8601)}}}. rolling maps to the legacy 5h slot;
 weekly is a Mon 00:00 window, NOT rolling 7d, so it must not claim the rl_7d slot —
-it rides rl_windows with its true label.
+it rides rl_windows with its true label. The panel shows that stored `wk` as `7d`
+(native_display.quota_windows renames at display, 12-09; the stored label stays).
 """
 from collections.abc import Mapping
 import json
