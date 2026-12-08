@@ -2,7 +2,8 @@
 
 1. A closed request keeps which way it went after its result (`✓ ←`, `✕ →`): the result green or red, the direction in the
    request color, a cell between them; a record without `way` takes it from `side`, with neither the result stands alone.
-   At 36 cells the head row lets its age go; from 44 it keeps it. The one-row form makes no new row.
+   (12-01: the head names the harness alone, the model and effort no longer drawn, so the head row keeps its age at 36
+   and up; short of cells the age goes first, then the harness.) The one-row form makes no new row.
 2. The MESSAGES popup's request arrow is the route box's request color (`zone_request`), the same characters.
 4. A route waiting on the person's answer reads `◑` (Fleet's shared route mark); the waiting tally (idle and blocked together)
    keeps `●`.
@@ -50,10 +51,11 @@ def node(test, body):
 class ClosedRequestDirectionTest(unittest.TestCase):
     def test_the_head_row_keeps_the_direction_after_the_result_at_36_44_and_60(self):
         node(self, r"""
+// (12-01: the head names the harness alone, so the age stands at the right edge at all three widths.)
 const want={
- 36:['│ │ ✓ ← [b2] codex gpt-5.5 high  │ │','│ │ ✕ → [b2] codex gpt-5.5 high  │ │'],
- 44:['│ │ ✓ ← [b2] codex gpt-5.5 high       9m │ │','│ │ ✕ → [b2] codex gpt-5.5 high      19m │ │'],
- 60:['│ │ ✓ ← [b2] codex gpt-5.5 high                       9m │ │','│ │ ✕ → [b2] codex gpt-5.5 high                      19m │ │']};
+ 36:['│ │ ✓ ← [b2] codex            9m │ │','│ │ ✕ → [b2] codex           19m │ │'],
+ 44:['│ │ ✓ ← [b2] codex                    9m │ │','│ │ ✕ → [b2] codex                   19m │ │'],
+ 60:['│ │ ✓ ← [b2] codex                                    9m │ │','│ │ ✕ → [b2] codex                                   19m │ │']};
 for(const width of [36,44,60]){
  // 12-01: both closed requests stand in the requests tab (the work tab kept one; 12-02, the work tab's boxes: it shows none).
  const v=draw(width,40,{requests:[req(),rejected]},{tab:'requests'}),all=lines(v);
@@ -73,7 +75,7 @@ const v=draw(36,21,{requests:[req(),rejected]},{side:false}),all=lines(v);
 assert(all.includes('│ │ ✓ ← [b2] codex Review the p… │ │'),all.join('\n'));
 assert(all.includes('│ │ ✕ → [b2] Review … · rejected │ │'),all.join('\n'));
 // The MESSAGES popup's head (one row) at the popup widths of a 48- and a 144-cell window.
-for(const [columns,row] of [[40,'✓ ← [b2] codex Review the pagination fix'],[112,'✓ ← [b2] codex gpt-5.5 high Review the pagination fix']]){
+for(const [columns,row] of [[40,'✓ ← [b2] codex Review the pagination fix'],[112,'✓ ← [b2] codex Review the pagination fix']]){
  const rows=view.messagesBody({model:{requests:[req()],styles},columns}).map(r=>r.map(p=>p.text).join(''));
  assert(rows[0].startsWith(row),columns+' '+rows[0]);
  assert(rows.filter(s=>s.includes('[b2]')).length===1,rows.join('\n'));

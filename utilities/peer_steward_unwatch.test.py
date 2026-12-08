@@ -576,6 +576,22 @@ class UnwatchTest(f.GrantFixture):
                 self.assertEqual(check.real._notice_record('owner', old)['state'], 'pending' if same else 'rejected')
                 self.assertEqual(check.delivered(), 1 if same else 0)
 
+    def test_a_rearm_keeps_an_entrys_time_and_brings_a_lost_one_back_as_a_new_target(self):
+        """(r2 N1) The rewake hook's `rearm` and `steward on` re-mark the open watches with no new choice: child-b's entry
+        keeps the time it was chosen; child-a's, lost meanwhile, comes back as a new target and takes the waiting check
+        notice back, as a target chosen again does."""
+        check = self.real_check()
+        marker = self.marker()
+        del marker['targets']['child-a']
+        self.marker_path.write_text(json.dumps(marker))
+        check.register()
+        old = check.waiting_notice()
+        with mock.patch.object(self.ps, '_utc_now', return_value=later()):
+            self.recover(WATCH_IDS['child-a'])
+        entries = self.marker()['targets']
+        self.assertEqual((entries['child-b']['ts'], entries['child-a']['ts'] > f.TS), (f.TS, True))
+        self.assertEqual(check.real._notice_record('owner', old)['state'], 'rejected')
+
     def test_held_check_or_delivery_locks_never_hold_the_grant_lock(self):
         """Reviews B and R4: the take-back never waits on the check record lock (the runner unsends the
         notice on its next pass), waits on the notice's delivery record lock for one second at most, and
@@ -2616,6 +2632,105 @@ class _Takeover:
         counts = [[reads(('x', True), main=main), reads(main=main), reads(('x', False), main=main)] for main in (False, True)]
         self.assertEqual(counts[0], counts[1])
         self.assertEqual([under for _screen, under in counts[0]], [0, 0, 0])
+
+    # -- review r2 (12-08): a person's act alone is a new choice; a takeover lets go only while its own claim stands ----
+
+    def rearm(self):
+        """The rewake hook's `rearm` of A's first watch (its watcher gone), a minute after B's claim: no new choice."""
+        with mock.patch.object(self.ps, '_current_session_identity', return_value=(self.A[1], self.A[0])), \
+                mock.patch.object(self.ps, '_watcher_present', return_value=True), \
+                mock.patch.object(self.ps, '_utc_now', return_value=later()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.ps.cmd_rearm(SimpleNamespace(watch_id=self.first)), 0)
+
+    def ts(self, who, target='x'):
+        return json.loads(f.peer_message.steward_marker_path(*who).read_text())['targets'][target]['ts']
+
+    def test_14_a_rewake_rearm_as_the_release_starts_is_no_new_claim(self):
+        """(r2 N1) A's watcher died and the rewake hook re-arms it as A's release starts: A's entry keeps X's time, X goes."""
+        with self.while_taking_over(self.rearm, start=True):
+            self.panel(self.B, ('x', True))
+        self.taken_over()
+
+    def test_15_a_wait_a_answers_beside_a_follow_while_the_takeover_runs_keeps_x(self):
+        """(r2 N3) A's second-notice re-arm (a follow) and A's own `wait` on X both land as the release starts: the wait is
+        A's later act, so X stays A's (3c), the follow's watch with it."""
+        def both():
+            self.second_notice()
+            self.waits(self.A, later(90))
+        with self.while_taking_over(both, start=True):
+            self.panel(self.B, ('x', True))
+        self.assertEqual((self.winners(), self.held(self.A), self.told_to(self.A)), ({'x': self.A[1]}, {'x'}, []))
+        self.assertIn((self.A[1], 'x'), self.watching())
+
+    def test_16_two_panels_checking_x_in_the_same_second_leave_it_to_one(self):
+        """(r2 N2) A and B each newly check X in the same second, and both read the claims before either release runs:
+        the first release lets the other go, and the second finds its own claim gone and lets nothing go."""
+        import session_shell
+        self.panel(self.B, ('x', True))
+        self.panel(self.B, ('x', False))   # nobody holds X now
+        stamp, pending, real = later(5), [], self.ps.release_steward_target
+        for who in (self.A, self.B):   # each SAVE's watch
+            self.cli(who, stamp, '--until', 'idle')
+        with mock.patch.object(self.ps, 'release_steward_target', side_effect=lambda *a, **k: pending.append((a, k)) or {}):
+            for who in (self.A, self.B):
+                session_shell._take_over(self.ps, *who, {}, [(self.h, 'x')], None)
+        self.assertEqual([(a[:2], k['before']) for a, k in pending], [(self.B, stamp), (self.A, stamp)])
+        self.assertEqual([real(*a, **k)['marker'] for a, k in pending], ['removed', 'kept'])
+        self.assertEqual((self.winners(), self.held(self.A), self.held(self.B), self.watching()),
+                         ({'x': self.A[1]}, {'-', 'x'}, {'-'}, [(self.A[1], 'x')]))
+
+    def test_17_the_checks_cleared_holder_finds_no_newer_evidence_in_a_rearm_or_a_follow(self):
+        """(r2 🟡4) A /cleared (the check's `_seat_cleared` reads that edge, nothing of A's after it); the rewake re-arm and
+        the second-notice follow after it keep X's time, so A still reads as cleared, and A's own `wait` after it does not."""
+        spec = importlib.util.spec_from_file_location('steward_check', Path(__file__).with_name('steward_check.py'))
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        row = {'harness': self.A[0], 'sid': self.A[1], 'event': 'clear', 'ts': time.time()}
+
+        def cleared():
+            relations = check._relations()   # A's role, read from A's marker as it stands
+            with mock.patch.object(check, '_relations', return_value=relations), \
+                    mock.patch.object(check, '_agents', return_value=[]), \
+                    mock.patch.object(check, '_session_liveness', return_value='ended'), \
+                    mock.patch.object(self.ho, 'lineage_graph', return_value=SimpleNamespace(
+                        ledger_rows={self.seat.key: [row]}, ledger_keys={})), \
+                    mock.patch.object(self.ho, '_chain_end', return_value=(self.A[1] + '2', 'successor')), \
+                    mock.patch.object(self.ho, 'read_snapshot', return_value=None), \
+                    mock.patch.object(self.tidy, 'tidy_lineage_edge',
+                                      side_effect=lambda r: (*self.A, self.A[1] + '2') if r is row else None):
+                return check._seat_cleared(*self.A, observation=object())
+        self.rearm()
+        self.second_notice()
+        self.assertEqual((self.ts(self.A), cleared()), (f.TS, True))
+        self.waits(self.A, later())
+        self.assertFalse(cleared())
+
+    def test_18_a_full_marker_lets_the_entry_a_follow_continued_go_first(self):
+        """(r2 🟡4) A's 32 entries: X chosen first, 31 chosen since, then X's second-notice follow; one more target over the
+        limit lets X go, the oldest choice, though its watch was re-armed last."""
+        path = f.peer_message.steward_marker_path(*self.A)
+        marker = json.loads(path.read_text())
+        marker['targets'].update({f't{n:02d}': {'harness': self.h, 'session_id': f't{n:02d}', 'name': f't{n:02d}', 'kind': 'watch',
+                                                'source': 'watch', 'ts': f'2026-11-01T00:00:{n:02d}Z'} for n in range(31)})
+        path.write_text(json.dumps(marker))
+        self.second_notice()
+        self.assertTrue(f.peer_message.grant_steward(*self.A, {'harness': self.h, 'session_id': 'y', 'name': 'y'}, 'watch',
+                                                     later(), source='watch', steward_seat=None)['written'])
+        self.assertEqual(self.held(self.A), {f't{n:02d}' for n in range(31)} | {'y'})
+
+    def test_19_a_follow_taking_a_watch_armed_meanwhile_keeps_xs_time(self):
+        """A second-notice follow finds, under its claim, a watch of A's on X armed after it looked (its arm written, its
+        entry not yet): it takes that watch as it stands, still no new choice."""
+        real, armed = self.ps._live_keys, []
+
+        def arming(harness):   # the screen, read after the follow looked for a watch like its own
+            if not armed:
+                arm = json.loads(self.ps._watch_paths(self.first, self.root).arm.read_text())
+                armed.append(self.ps._watch_paths('e' * 16, self.root).arm.write_text(json.dumps(dict(arm, watch_id='e' * 16))))
+            return real(harness)
+        with mock.patch.object(self.ps, '_live_keys', side_effect=arming):
+            self.second_notice()
+        self.assertEqual((self.ts(self.A), [w for w in self.watching() if w[0] == self.A[1]]), (f.TS, [(self.A[1], 'x')]))
 
 
 class ClaudeToCodexTakeoverTest(_Takeover, f.GrantFixture):

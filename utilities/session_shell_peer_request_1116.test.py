@@ -4,9 +4,9 @@
    requests' zone, each only where it has rows; short of rows they go before any content row.
    (12-02, the work tab's boxes: the work tab's zones are a box each, `╭─ 2 DISPATCH ── ›─╮`, only where they have routes, and it shows no
    request; the requests are the requests tab's `N REQUESTS` box.)
-2. A request reads like a route's doer: its mark, the other session's Fleet number, then that session's harness, model
-   and effort in the colors a route's doer takes; unknown values leave out (`[6c] claude`); the age, then the effort,
-   then the model give way first.
+2. A request reads like a route's doer: its mark, the other session's Fleet number, then that session's harness in the
+   color a route's doer takes (12-01, the person: "request 형식에 모델명은 제외하게끔 하자. 모델은 바뀔수가 있으니까.
+   하네스까지만 쓰면 될것 같네..": the model and effort are no longer drawn); the age, then the harness give way first.
 3. The box's title counts the routes alone (`2 ROUTE`, 11-17: the requests are a zone, no tab of the title; never a count
    without its name); one word list line for the panel, the Fleet session page and the Fleet links. (12-02: each zone's box counts its
    own routes, `2 DISPATCH`; the requests tab's box `2 REQUESTS`.)
@@ -163,18 +163,20 @@ for(const width of [30,40,50,60]){
     def test_a_request_head_reads_as_a_route_doer_in_the_route_colors(self):
         _node(self, r"""
 // 12-01: both requests stand in the requests tab (the work tab keeps one); the route row of the same form is the work tab's.
+// (12-01, the person: "request 형식에 모델명은 제외하게끔 하자. 모델은 바뀔수가 있으니까. 하네스까지만 쓰면 될것 같네..":
+// the head names the harness alone, though the paint still carries the model and effort.)
 const v=draw({width:60,tab:'requests'}),rows=lines(v);
-const head=rows.find(s=>/^│ │ → \[6c\] claude Opus 5\.5 xhigh +12m │ │$/.test(s));
+const head=rows.find(s=>/^│ │ → \[6c\] claude +12m │ │$/.test(s));
 assert(head,rows.join('\n'));
-assert(rows.some(s=>/^│ │ ← \[a3\] codex GPT 5\.5 high +3m │ │$/.test(s)),rows.join('\n'));
-// Each value wears the color a route row's same value wears (the harness key, the model key, the effort key).
+const heads=rows.filter(s=>/^│ │ [→←] \[(?:6c|a3)\] (?:claude|codex) +\d+m │ │$/.test(s));
+assert.equal(heads.length,2,rows.join('\n'));
+assert(heads.every(s=>!/Opus 5\.5|GPT 5\.5|xhigh|high/.test(s)),'the head names no model or effort\n'+rows.join('\n'));
+// The harness wears the color a route row's same value wears (the harness key).
 const at=rows.indexOf(head),part=text=>v.rows[at].find(p=>p.text===text);
 assert.equal(part('claude').foreground,styles.hb_claude.foreground);
-assert.equal(part('Opus 5.5').foreground,styles.m_opus.foreground);
-assert.equal(part('xhigh').foreground,styles.eff_x.foreground);
 const route=draw({width:60}).rows.find(r=>/[⠀-⣿] owner claude Opus 5\.5 xhigh/.test(str(r)));
 assert(route,'a route row of the same form');
-for(const w of ['claude','Opus 5.5','xhigh'])assert.equal(route.find(p=>p.text===w).foreground,part(w).foreground,w);
+assert.equal(route.find(p=>p.text==='claude').foreground,part('claude').foreground,'claude');
 // The title and the status follow on one row (11-30: the status takes no row of its own), the status dim; a closed one's mark is the success color.
 assert(/^│ │   review the popup keys · partial answer +│ │$/.test(rows[at+1]),rows.slice(at,at+3).join('\n'));
 // (11-27: and its direction after it, `✓ → [e1]`.)
@@ -182,6 +184,22 @@ const closed=draw({width:60,tab:'requests',requests:[done]}),rows2=lines(closed)
 assert(c>0,rows2.join('\n'));assert.equal(closed.rows[c].find(p=>p.text==='✓').foreground,styles.lvl_g.foreground);
 // (11-30, the person: "끝난 요청은 ✓만 남긴다": no `final answer` word on a finished request's rows; the `✓` says it.)
 assert(!rows2.some(s=>s.includes('final answer')),rows2.join('\n'));
+""")
+
+    def test_the_head_reads_the_harness_alone_at_40_and_64(self):
+        _node(self, r"""
+// 12-01, the completion's own sizes: at 40 and 64 cells each request's head is the mark, the Fleet number and the harness
+// (the closed ones `✓ →`, `✕ →`, the result in its color), the age at the right edge; no model or effort is named.
+const esc=s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+const refused={...got,id:'rq-dddddd',glyph:'✕',way:'→',status:'rejected',kind:'request-rejected'};
+const heads=[[sent,'→ [6c] claude'],[got,'← [a3] codex'],[done,'✓ → [e1] claude'],[refused,'✕ → [a3] codex']];
+for(const width of [40,64])for(const [q,want] of heads){
+  const rows=lines(draw({width,height:60,tab:'requests',requests:[q],routes:[]})),at=rows.findIndex(s=>s.includes(want.split(' ')[1]));
+  assert(at>0,rows.join('\n'));
+  const head=rows[at];
+  assert(new RegExp('^│ │ '+esc(want)+' +\\d+m │ │$').test(head),width+' '+head);
+  assert(!/Opus 5\.5|GPT 5\.5|xhigh|high/.test(head),width+' '+head);
+}
 """)
 
     def test_a_value_the_fleet_session_does_not_know_is_left_out_and_a_gone_session_keeps_its_name(self):
@@ -195,23 +213,25 @@ rows=lines(draw({width:60,tab:'requests',requests:[gone]}));
 assert(rows.some(s=>/^│ │ → e7 +1m │ │$/.test(s)),rows.join('\n'));
 """)
 
-    def test_a_narrow_row_gives_the_age_then_the_effort_then_the_model_and_keeps_the_session_and_the_status(self):
+    def test_a_narrow_row_gives_the_age_then_the_harness_and_keeps_the_session_and_the_status(self):
         _node(self, r"""
 const order=[];let last=null;
 // (12-02, the work tab's boxes: the requests are the requests tab's alone.)
-for(let w=62;w>=26;w--){
- const rows=lines(draw({width:w,height:60,tab:'requests',requests:[sent],routes:[]})),b=rows.findIndex(s=>/^│ │ → \[6c\]/.test(s));
+// 12-01: the model and effort are no longer drawn, so the age goes first, then the harness; the other session
+// (its Fleet number, and its repository where one stands) and the status stay.
+for(let w=62;w>=18;w--){
+ const rows=lines(draw({width:w,height:60,tab:'requests',requests:[sent],routes:[]})),b=rows.findIndex(s=>/^│ │ → /.test(s));
  assert(b>0,w+'\n'+rows.join('\n'));
  const head=rows[b],near=rows.slice(b,b+3).join('\n');
- assert(head.includes('[6c]'),'the other session stays '+head);assert(near.includes('partial answer'),'the status stays '+w+'\n'+near);
- const have={age:/12m/.test(head),effort:/xhigh/.test(head),model:/Opus 5\.5/.test(head),harness:/claude/.test(head)};
- if(last){for(const k of ['age','effort','model','harness'])if(last[k]&&!have[k])order.push(k);
+ assert(head.includes('[6c]'),'the other session stays '+head);assert(near.includes('partial'),'the status stays '+w+'\n'+near);
+ const have={age:/12m/.test(head),harness:/claude/.test(head)};
+ if(last){for(const k of ['age','harness'])if(last[k]&&!have[k])order.push(k);
   // Something that is gone does not come back at a narrower width, and a later one never goes before an earlier one.
-  for(const [a,b2] of [['age','effort'],['effort','model'],['model','harness']])if(have[a]&&!have[b2])assert.fail(a+' stands while '+b2+' is gone at '+w+'\n'+head);}
+  if(have.age&&!have.harness)assert.fail('age stands while harness is gone at '+w+'\n'+head);}
  last=have;
 }
-assert.deepEqual(order.filter((x,i)=>order.indexOf(x)===i),['age','effort','model','harness'].filter(k=>order.includes(k)),String(order));
-assert(order.includes('age')&&order.includes('effort')&&order.includes('model'),String(order));
+assert.deepEqual(order.filter((x,i)=>order.indexOf(x)===i),['age','harness'].filter(k=>order.includes(k)),String(order));
+assert(order.includes('age')&&order.includes('harness'),String(order));
 """)
 
     # 3 --------------------------------------------------------------------------------------------------------
@@ -292,7 +312,7 @@ const m={...base({requests:[sent2],colors:spec.colors,no_color:spec.no_color}),s
 // (12-02, the work tab's boxes: the request stands in the requests tab's `N REQUESTS` box, under its top line.)
 const v=view.render({width:40,height:50,side:true,tab:'requests',model:m,state:'working',frame:1000,since:990,cellWidth:cells,configuration:{side_width:40,theme:spec.theme},background:''});
 const r=lines(v),b=boxOf(v);
-assert(r.some(s=>s.includes('[6c] claude')&&s.includes(spec.paint.model_text.text)),r.join('\n'));
+assert(r.some(s=>s.includes('[6c] claude')),r.join('\n'));   // (12-01: the head names the harness alone; the paint still carries the model)
 const parts=v.rows.slice(b.a+1,b.b).flat().filter(p=>/\S/.test(p.text)&&!/^[│├┤╭╮╰╯─]+$/.test(p.text));
 const hues=parts.map(p=>p.foreground).filter(f=>Number.isInteger(f)&&f>=0);
 if(spec.theme==='mono'||spec.no_color)assert.deepEqual(hues,[],JSON.stringify(parts));
@@ -303,7 +323,7 @@ if(spec.no_color)assert(parts.every(p=>!p.dim&&!p.bold),JSON.stringify(parts));
     def test_the_messages_popup_head_is_the_same_drawing_and_opens_the_whole_request(self):
         _node(self, r"""
 const body=view.messagesBody({model:base(),columns:60}).map(str);
-assert(body.some(s=>/^→ \[6c\] claude Opus 5\.5 xhigh .*review the popup keys · partial answer +12m$/.test(s)||/^→ \[6c\] claude .*review the popup keys · partial answer/.test(s)),body.join('\n'));
+assert(body.some(s=>/^→ \[6c\] claude .*review the popup keys · partial answer +12m$/.test(s)),body.join('\n'));
 assert(body.some(s=>s.includes('BODY')||s.includes('e9 → e7')),'the request is read whole in the popup\n'+body.join('\n'));
 """)
 

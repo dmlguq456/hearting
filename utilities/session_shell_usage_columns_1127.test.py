@@ -171,7 +171,8 @@ class UsageColumnsTest(unittest.TestCase):
 
 
 # Review of #1911 (fix 1, 11-28): windows of time the producers name freely (Codex's `4w` and `45s`, Zen Go's `wk` and `mo`) and two model
-# windows. The kinds come from the producer (the shared columns read them; a row fitted on its own keeps the 11-13 order).
+# windows. The kinds come from the producer (the shared columns read them; a row fitted on its own keeps the 11-13 order). 12-09 (the
+# person: "wk는 7d로 써"): the stored `wk` shows as `7d`, renamed where a payload becomes display values (`native_display.quota_windows`).
 REVIEW = {
     "claude": {"quota_windows": [("5h", 9, NOW + 45 * 60), ("7d", 72, NOW + 3 * 86400)], "model_quotas": [("opus", 86), ("sonnet", 40)]},
     "codex": {"quota_windows": [("5h", 24, NOW + 100 * 60), ("7d", 41, None), ("4w", 55, None), ("45s", 50, None)], "model_quotas": []},
@@ -191,6 +192,8 @@ class UsageFix1Test(unittest.TestCase):
                                                                      lambda name: {"payload": {"rl_windows": [["wk", 40, None], ["mo", 73, None]]}}):
             rows = session_panel.usage_rows("claude", REVIEW["claude"])
         self.assertEqual([r["columns"] for r in rows], [["period", "period", "model", "model"], ["period", "period"], ["period", "period"]])
+        # 12-09: the stored `wk` shows as `7d` in every harness's row, old records included.
+        self.assertEqual("".join(t for t, _k in rows[2]["parts"]), "7d 40% │ mo 73%")
 
     def test_a_backend_that_names_no_kinds_draws_each_row_as_before(self):
         # (11-28: so does a backend that names them where the rows report different windows, the design's own rows among them.)
@@ -243,35 +246,38 @@ class UsageFix1Test(unittest.TestCase):
 
 
 # 11-28 (the person, on v4.81.0: "usage에 상태 파악해라 진짜 최악이네"): the windows the harnesses report today (their kinds and number; the
-# values made up): Claude a 7d and a model window, Codex a 7d alone, OpenCode 5h, wk and mo. The rows differ, so each is fitted on its own.
+# values made up): Claude a 7d and a model window, Codex a 7d alone, OpenCode 5h, 7d and mo (the weekly window's stored label `wk` shows
+# as `7d` since 12-09, the person: "wk는 7d로 써", renamed at display by `native_display.quota_windows`). The rows differ, so each is
+# fitted on its own.
 REAL = {
     "claude": {"quota_windows": [("7d", 54, NOW + 3 * 86400 + 3 * 3600)], "model_quotas": [("fable", 36)]},
     "codex": {"quota_windows": [("7d", 62, NOW + 6 * 86400 + 3600)], "model_quotas": []},
-    "opencode": {"quota_windows": [("5h", 0, None), ("wk", 0, None), ("mo", 100, None)], "model_quotas": []},
+    "opencode": {"quota_windows": [("5h", 0, None), ("7d", 0, None), ("mo", 100, None)], "model_quotas": []},
 }
 # The USAGE rows v4.80.0 (2c4ec6661's panel-view.cjs) drew from the same input: the reset times, `│`, the buttons beside the last row.
+# (The rows' shapes are v4.80.0's; the OpenCode row's `wk` reads `7d` since 12-09.)
 BEFORE = {
     44: ["│ USAGE                                    │",
          "│ claude   7d 54%(↻ 3d 3h) │ fable 36%     │",
          "│ codex    7d 62%(↻ 6d 1h)                 │",
-         "│ opencode 5h 0% │ wk 0% │ mo 100%   ⚙   ▾ │"],
+         "│ opencode 5h 0% │ 7d 0% │ mo 100%   ⚙   ▾ │"],
     50: ["│ USAGE                                          │",
          "│ claude   7d 54%(↻ 3d 3h) │ fable 36%           │",
          "│ codex    7d 62%(↻ 6d 1h)                       │",
-         "│ opencode 5h 0% │ wk 0% │ mo 100%         ⚙   ▾ │"],
+         "│ opencode 5h 0% │ 7d 0% │ mo 100%         ⚙   ▾ │"],
     60: ["│ USAGE                                                    │",
          "│ claude   7d 54%(↻ 3d 3h) │ fable 36%                     │",
          "│ codex    7d 62%(↻ 6d 1h)                                 │",
-         "│ opencode 5h 0% │ wk 0% │ mo 100%                   ⚙   ▾ │"],
+         "│ opencode 5h 0% │ 7d 0% │ mo 100%                   ⚙   ▾ │"],
     80: ["│ USAGE                                                                        │",
          "│ claude   7d 54%(↻ 3d 3h) │ fable 36%                                         │",
          "│ codex    7d 62%(↻ 6d 1h)                                                     │",
-         "│ opencode 5h 0% │ wk 0% │ mo 100%                                       ⚙   ▾ │"],
+         "│ opencode 5h 0% │ 7d 0% │ mo 100%                                       ⚙   ▾ │"],
     # 36: the last row cannot hold OpenCode's three windows beside the buttons: 5h goes first (the 11-13 order).
     36: ["│ USAGE                            │",
          "│ claude   7d 54% │ fable 36%      │",
          "│ codex    7d 62%(↻ 6d 1h)         │",
-         "│ opencode wk 0% │ mo 100%   ⚙   ▾ │"],
+         "│ opencode 7d 0% │ mo 100%   ⚙   ▾ │"],
 }
 
 
