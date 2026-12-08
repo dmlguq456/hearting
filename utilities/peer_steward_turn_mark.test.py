@@ -14,8 +14,9 @@ check did). That turn is not the target's work: a notice that goes into the idle
 own, before any other turn since the arm, is noted on the watch with the window's input epoch (`_deliver_noting_turn`, by
 `prompt` at SAVE or by the courier later). An idle a pass reads is taken as that turn's end, the watch's new mark instead
 of its one wake, only when it can be nothing else (`_notice_turn_ended`): the target received the notice, no message
-handed to it since has started a turn, and the window took no other input. Otherwise it wakes (review A: one more notice
-is better than none).
+handed to it since has started a turn or went by a carrier whose receipt comes only after its turn has started (OpenCode's
+plugin, a Codex steer, hook context, a plain-form message typed to OpenCode), and the window took no other input. Otherwise
+it wakes (reviews A and r2: one more notice is better than none).
 
 `NativeMarkTest` reads each harness's own record. `RunnerPassTest` arms from the real `native_agent` read and runs the real
 runner pass over real records for all three harnesses (a census row is the only stand-in: no Codex or OpenCode process here).
@@ -428,10 +429,25 @@ class RunnerPassTest(FIXTURE._TmpRootMixin, unittest.TestCase):
         self.hand(target, ref, result or (self.QUEUE if target.harness == "codex" else self.SHELL))
         return ref
 
-    def instruct(self, target):
-        """The steward's first instruction to the target, handed over by the courier: a turn of its own."""
+    # The carrier each harness has whose receipt comes only after the turn it opened or joined has started: OpenCode's
+    # plugin sends at the run's end and receives at its next idle pass, a Codex steer joins the running turn and is
+    # received at the next prompt, Claude's hook context rides the running turn.
+    LATE = {"opencode": ("plugin", "context-api-accepted"), "codex": ("steer", "native-steer-accepted"),
+            "claude": ("hook", "hook-context-emitted")}
+
+    def instruct(self, target, late=False, display=False):
+        """The steward's first instruction to the target. The courier hands it over (typed into the window, or Codex's
+        queue: a turn of its own, received as that turn starts); ``late``: the harness's late-receipt carrier;
+        ``display``: sealed in the display form (as to a session whose code reads it)."""
+        recipient = {"harness": target.harness, "session_id": target.sid}
+        if display:
+            peer_steward.peer_message.note_display_ready(recipient)
         ref = self.message(target, "이 일을 해 주세요.", [])
-        self.hand(target, ref, self.QUEUE if target.harness == "codex" else self.SHELL)
+        self.assertEqual(bool(peer_steward.peer_message._read_pending(ref).get("display")), display)
+        if late:
+            self.save(ref, state="queued", receipt=self.LATE[target.harness][1], actual_message_id="msg_late")
+        else:
+            self.hand(target, ref, self.QUEUE if target.harness == "codex" else self.SHELL)
         return ref
 
     def noted(self, armed):
@@ -507,16 +523,20 @@ class RunnerPassTest(FIXTURE._TmpRootMixin, unittest.TestCase):
         """Review A, RV-A: the notice turn ends and the next turn starts before any pass reads the idle between them.
         That idle is never read, so the end a pass does read cannot be told from the notice turn's: it wakes."""
         for harness in HARNESSES:
-            for source in ("person", "steward"):
+            for source in ("person", "steward", "late"):
                 with self.subTest(harness, source=source):
                     target, armed, ref = self.notice_in(harness)
                     target.working()
                     self.assertEqual(self.passes(armed), 0)   # a pass reads the notice turn working
+                    if source == "late" and harness != "opencode":   # a Codex steer, Claude hook context: joins it
+                        self.instruct(target, late=True)
                     target.idle()   # the notice turn ends; no pass reads it
                     if source == "person":   # a key typed in the target's window
                         self.windows[target.sid] += 1
-                    else:   # the steward's first instruction, taken as its turn starts
+                    elif source == "steward":   # the steward's first instruction, taken as its turn starts
                         self.save(self.instruct(target), state="received")
+                    elif harness == "opencode":   # OpenCode's plugin sends it as the run ends (review r2, E)
+                        self.instruct(target, late=True)
                     target.working()
                     self.assertEqual(self.passes(armed), 0)   # a pass reads the real work working
                     target.idle()
@@ -527,24 +547,54 @@ class RunnerPassTest(FIXTURE._TmpRootMixin, unittest.TestCase):
     def test_12_the_stewards_first_instruction_going_in_in_the_same_pass(self):
         """The courier runs before the readiness read in one runner pass. It hands the target the steward's first
         instruction (held while the target read the notice) as the notice turn ends, so the read that follows sees that
-        idle with the instruction already in. Not yet received, the instruction has started no turn: the idle is the
-        notice turn's, and the instruction's own end is the one wake. Read after it was received, the idle wakes."""
+        idle with the instruction already in. Not yet received by a carrier that receives as its turn starts, the
+        instruction has started no turn: the idle is the notice turn's, and the instruction's own end is the one wake.
+        Read after it was received, the idle wakes. OpenCode receives a typed message as its turn starts only in the
+        display form (its plugin reads it then); a plain one it receives after the run, if at all: that read wakes, and
+        so does one with OpenCode's plugin having sent it (review r2, E)."""
+        cases = [(harness, "courier", read) for harness in HARNESSES for read in ("before-it-starts", "after-it-starts")]
+        cases += [("opencode", "display", "before-it-starts"), ("opencode", "plugin", "before-it-starts")]
+        for harness, carrier, read in cases:
+            with self.subTest(harness, carrier=carrier, read=read):
+                target, armed, ref = self.notice_in(harness)
+                target.working()
+                self.assertEqual(self.passes(armed), 0)
+                target.idle()
+                instruction = self.instruct(target, late=carrier == "plugin", display=carrier == "display")
+                told = carrier == "display" or harness != "opencode" or read == "after-it-starts"
+                if read == "before-it-starts":
+                    self.assertEqual(self.passes(armed), 0 if told else 1)
+                    if told:
+                        self.assertEqual(self.noted(armed)["mark"], target.mark())
+                self.save(instruction, state="received")
+                target.working()
+                self.passes(armed)
+                target.idle()
+                self.assertEqual((self.passes(armed, 3), self.result(armed)), (1, "idle"))
+
+    def test_16_a_message_received_late_is_never_read_as_not_started(self):
+        """Review r2: a message handed to the target after the notice by a carrier whose receipt comes only after its
+        turn has started (OpenCode's plugin, a Codex steer, Claude's hook context) cannot show that it has not started
+        a turn. Whatever idle a pass reads next wakes, and the receipt that comes later wakes nothing more (r2, D and E)."""
         for harness in HARNESSES:
-            for read in ("before-it-starts", "after-it-starts"):
-                with self.subTest(harness, read=read):
+            for shape in ("joins-the-notice-turn", "a-turn-of-its-own"):
+                with self.subTest(harness, shape=shape):
                     target, armed, ref = self.notice_in(harness)
                     target.working()
-                    self.assertEqual(self.passes(armed), 0)
-                    target.idle()
-                    instruction = self.instruct(target)   # the courier, in this pass
-                    if read == "before-it-starts":
+                    self.assertEqual(self.passes(armed), 0)   # the notice turn, read working
+                    if shape == "joins-the-notice-turn":   # steered into it, or riding it as hook context
+                        instruction = self.instruct(target, late=True)
+                        target.idle()   # the turn ends after doing the instruction too
+                    else:   # sent as the notice turn ends; its own turn runs before any pass reads that idle
+                        target.idle()
+                        instruction = self.instruct(target, late=True)
+                        target.working()
                         self.assertEqual(self.passes(armed), 0)
-                        self.assertEqual(self.noted(armed)["mark"], target.mark())
-                    self.save(instruction, state="received")
-                    target.working()
-                    self.assertEqual(self.passes(armed), 0)
-                    target.idle()
+                        target.idle()
                     self.assertEqual((self.passes(armed, 3), self.result(armed)), (1, "idle"))
+                    self.save(instruction, state="received")   # its receipt, later
+                    self.assertEqual(self.passes(armed, 3), 1)
+                    self.assertNotIn("mark", self.noted(armed))
 
     def test_13_a_watch_with_until_keeps_mains_rule(self):
         """Review A, RV-C: `--until blocked` armed on an idle target ends at blocked, not at an ordinary turn."""

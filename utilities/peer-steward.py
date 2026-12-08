@@ -3772,6 +3772,10 @@ def _deliver_noting_turn(row, harness, sid, deliver):
     return result
 
 
+# Codex queue carriers whose receipt comes as the turn the message opens starts (`_notice_turn_ended`).
+_OWN_TURN_RECEIPTS = {"native-queue-accepted", "native-queue-started", "native-queue-behind-active-turn"}
+
+
 def _notice_turn_ended(harness, sid, notice):
     """An idle just read can only end the turn the panel's notice opened: received, and no other input since."""
     received, typed = False, 0
@@ -3780,12 +3784,15 @@ def _notice_turn_ended(harness, sid, notice):
             row = peer_message._raw_pending_row(path)[0] if path.stat().st_mtime >= notice["at"] else None
             if not isinstance(row, dict) or (row.get("bound_to") or row.get("to") or {}).get("session_id") != sid:
                 continue
+            receipt = str(row.get("receipt"))
             if row.get("ref") == notice["ref"]:
                 received = row.get("state") == "received"
-            elif row.get("state") == "received":
-                return False   # another message has started a turn
-            else:
-                typed += row.get("receipt") == "claude-pty-prompt-submitted"
+                continue
+            if row.get("state") == "received" or row.get("state") != "pending" and not (
+                    receipt == "claude-pty-prompt-submitted" and (harness == "claude" or row.get("display"))
+                    or receipt in _OWN_TURN_RECEIPTS or receipt.startswith("native-queue-held")):
+                return False   # it started a turn, or its carrier receives late (plugin, steer, hook context, ...)
+            typed += receipt == "claude-pty-prompt-submitted"
         return received and _window_epoch(harness, sid) == notice["epoch"] + typed
     except (OSError, ValueError, KeyError, TypeError):
         return False
