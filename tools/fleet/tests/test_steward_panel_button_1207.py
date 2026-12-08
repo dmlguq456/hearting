@@ -133,7 +133,7 @@ class Relation:
                 return 0
 
             @staticmethod
-            def release_steward_target(steward_harness, steward_sid, harness, sid):
+            def release_steward_target(steward_harness, steward_sid, harness, sid, **_screens):
                 relation.calls.append(("release", "%s:%s" % (harness, sid)))
                 if sid in relation.fail:
                     return {"status": "failed", "watches": 0, "marker": "absent", "reason": "release-request-failed:OSError"}
@@ -372,7 +372,7 @@ run(async()=>{
         # A release that failed is a ✕ even where the relation no longer shows the target.
         relation = Relation(True, {A}, [A], fail={A})
         relation.module.release_steward_target = staticmethod(
-            lambda *a: (relation.calls.append("release"), relation.held.clear(), {"status": "failed"})[-1])
+            lambda *a, **_screens: (relation.calls.append("release"), relation.held.clear(), {"status": "failed"})[-1])
         answer = relation.save({"step": "save", "changes": [want(A, False)]})
         self.assertEqual((answer["results"][0]["ok"], answer["results"][0]["reason"]), (False, "not-released"))
         # `steward off` itself failing says so; the flag stays.
