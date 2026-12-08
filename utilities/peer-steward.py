@@ -4064,6 +4064,7 @@ def cmd_watch(args):
             "agent": {**{key: agent.get(key, "-") for key in ("harness", "session_id", "name", "pane")},
                       **{key: agent.get(key) for key in ("pid", "pid_start", "pid_namespace")}},
             "initial_state": state,
+            "initial_turn": native_agent_row.get("turn_mark"),  # the target's latest turn, as armed
             "steward": {
                 "harness": steward_harness,
                 "session_id": steward_sid,
@@ -6833,10 +6834,13 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
             previous_state = (previous_wait.get("agent_state")
                               if previous_wait.get("state") == "result" else None)
             initial_state = arm.get("initial_state")
+            # A turn ended since the arm moves its record's mark, even one no pass saw working.
+            mark, armed_mark = observed.get("turn_mark"), arm.get("initial_turn")
+            turn_ended = None not in (mark, armed_mark) and mark != armed_mark
             until = set(arm.get("until") or ())
             trigger = (state == "blocked" and previous_state != "blocked") or (
                 state in {"idle", "done"} and (
-                    state in until or (initial_state not in {None, "unknown", state}
+                    state in until or ((turn_ended or initial_state not in {None, "unknown", state})
                                        and previous_state != state)))
             # Recheck an accepted idle/done result while its watch is pending,
             # including before the observer has a reason to request fresh authority.

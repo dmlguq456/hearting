@@ -1653,6 +1653,50 @@ class StewardCheckHerdrReachTest(_NativeStewardWorld):
         self.assertEqual(absent["after"], ("pending", "notified"))
 
 
+class StewardCheckClearedTargetTest(_NativeStewardWorld):
+    """3rd live check (12-07): after a person's `/clear` the target's process runs a new session and its registry record
+    keeps the name. A target the steward holds by session id that joins no row stays an unresolved target; it no longer
+    vanishes behind a row of the same name (the check said "no targets" and told the steward to let go). A target held
+    without a session id still joins its row by name."""
+
+    TS = "2026-11-13T00:00:00Z"
+
+    def cleared(self, targets, sessions):
+        env, ledger, _log = self.world("cleared", herdr_answers=False)
+        root = self.tmp / "cleared"
+        marker = ledger / "peer-steward" / "claude" / f"{self.HOLDER}.json"
+        marker.write_text(json.dumps({**json.loads(marker.read_text()), "targets": {
+            name: {"harness": "claude", "session_id": sid, "name": name, "kind": "watch", "source": "watch",
+                   "ts": self.TS} for name, sid in targets.items()}}))
+        for path in (root / "claude" / "sessions").glob("*.json"):
+            path.unlink()
+        for pid, sid, name in ((4194301, self.HOLDER, "steward"), *sessions):
+            (root / "claude" / "sessions" / f"{pid}.json").write_text(json.dumps(
+                {"pid": pid, "sessionId": sid, "cwd": str(root / "repo"), "name": name}))
+        return env
+
+    def test_a_cleared_target_held_by_id_stays_a_target_of_the_check(self):
+        from fleet.collectors import steward
+        env = self.cleared({"hearting-25": self.WORKER}, [(4194302, self.HELPER, "hearting-25")])
+        with mock.patch.dict(os.environ, env, clear=True):
+            unresolved = steward.unresolved_role_targets(HARNESS, self.HOLDER)
+            out = io.StringIO()
+            self.assertEqual(SC.cmd_check(HARNESS, self.HOLDER, now=T0, out=out), 0)
+            seen = SC._observe_role(HARNESS, self.HOLDER)
+        self.assertEqual([(t["session_id"], t["name"]) for t in unresolved], [(self.WORKER, "hearting-25")])
+        self.assertIn("targets=1 ", out.getvalue())
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]], [(self.WORKER, True)])
+        self.assertNotEqual(SC._classify(seen), "release-if-idle")
+
+    def test_a_target_held_without_an_id_still_joins_by_name(self):
+        from fleet.collectors import steward
+        env = self.cleared({"helper": None}, [(4194303, self.HELPER, "helper")])
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(steward.unresolved_role_targets(HARNESS, self.HOLDER), [])
+            seen = SC._observe_role(HARNESS, self.HOLDER)
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]], [(self.HELPER, None)])
+
+
 class StewardCheckWorkerStartedRunnerTest(_NativeStewardWorld):
     """The shared runner is one service of this user: a registered worker's hook may start
     it, and the steward-check duty it runs still reads the user's own native records.

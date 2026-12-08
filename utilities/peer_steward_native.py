@@ -84,7 +84,8 @@ def native_agent(harness, session_id, *, pane=None, server=None):
         if namespace != os.readlink("/proc/self/ns/pid"):
             return None
         from terminal_surface import native_turn
-        state = native_turn(harness, pid, session_id)
+        marks = {}
+        state = native_turn(harness, pid, session_id, marks)
         name = None
         try:
             from peer_steward_base import _from_name
@@ -95,7 +96,8 @@ def native_agent(harness, session_id, *, pane=None, server=None):
             cwd = os.readlink(f"/proc/{pid}/cwd")
         except OSError:
             cwd = None
-        agent = {"agent": harness, "agent_status": state, "agent_session": {"value": session_id},
+        agent = {"agent": harness, "agent_status": state, "turn_mark": marks.get("turn"),
+                 "agent_session": {"value": session_id},
                  "name": name or session_id[:8], "pane_id": pane or "-", "pid": pid,
                  "pid_start": birth, "pid_namespace": namespace, "cwd": cwd}
         return {"result": {"type": "agent_info", "agent": agent}}
