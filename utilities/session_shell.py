@@ -1716,6 +1716,7 @@ def _panel_steward(binding, request):
                 # The steward's seat is this window's: the pane proof runs as its confirmed native TUI.
                 watch = steward.build_parser().parse_args(["watch", "%s:%s" % key])
                 watch.steward_caller = binding.get("native_pid")
+                watch.again = True   # notices twice: the first is often the target reading the notice below
                 steward.cmd_watch(watch)
                 reasons[key] = refused(out.getvalue()[start:], "not-watched")
             else:

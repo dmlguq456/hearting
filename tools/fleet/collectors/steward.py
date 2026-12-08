@@ -542,7 +542,7 @@ def unresolved_role_targets(harness, session_id, *, sessions=None):
             h, sid, name = target.get("harness"), target.get("session_id"), target.get("name")
             if target.get("source") not in {"start", "watch"}:
                 continue
-            if (sid and (h, sid) in keys) or (name and (h, name) in names):
+            if (sid and (h, sid) in keys) or (not sid and name and (h, name) in names):
                 continue
             # Known native metadata may put it in a foreign repository: exclude
             # that communication edge rather than labelling it unresolved.
