@@ -28,6 +28,7 @@ import human_gate_observation as observation  # noqa: E402
 import human_wait_state as state  # noqa: E402
 import native_question_redirect as redirect  # noqa: E402
 import questions  # noqa: E402
+import session_shell as shell  # noqa: E402
 
 SID = "publish-on-register-session"
 HARNESSES = ("claude", "codex", "opencode")
@@ -187,6 +188,61 @@ class PublishOnRegisterTest(Base):
         state._write_cache_value(value)
         item_id = self.ask("claude", "asked over a damaged board")
         self.assertIn(item_id, state.message_questions("claude", SID)[0])
+
+    def test_a_producer_failure_record_drops_the_row_until_the_next_good_pass(self):
+        # 12-08 (review A of #2216): the producer's failure record (`_refresh_cache`'s except path) is
+        # an empty publication whose `observed_at` is the failure time — after the row's
+        # `published_at`, so a just-registered open question leaves Fleet and `questions list` until
+        # the next whole pass, exactly as an empty pass leaves every question out (main's design).
+        # The panel keeps answering with its retained row meanwhile (11-22), and the next good pass
+        # carries the question again.
+        for harness in HARNESSES:
+            with self.subTest(harness=harness):
+                item_id = self.ask(harness, harness + " failure-record question")
+                self.assertShown(item_id, harness)
+                shown = shell.session_questions(harness, SID, view=state.cached_view(request=False),
+                                                retained=())
+                self.assertIn(item_id, [row["id"] for row in shown])
+                retained = [{"id": row["id"], "revision": row["revision"]} for row in shown]
+                self.assertTrue(state.publish_cache({"items": [], "complete": False, "observed_at": time.time(),
+                                                     "health": [{"source": "producer", "state": "unknown"}]}))
+                self.assertGone(item_id)
+                row = next(row for row in shell.session_questions(
+                    harness, SID, view=state.cached_view(request=False) or {}, retained=retained)
+                    if row["id"] == item_id)
+                self.assertTrue(row["answerable"])    # the retained row stands: nothing listed says it left
+                self.assertTrue(state.publish_cache(self.collect()))
+                self.assertShown(item_id, harness)
+
+    def test_a_bundle_registration_reads_the_session_file_once_for_its_publication(self):
+        # 12-08 (review A of #2216): the at-once publication re-read the session's question file for
+        # every signal of the call, so a bundle of N read it N times. One reading per question file
+        # decides the whole bundle (its rows cannot change inside the publication's lock), and the
+        # publication adds the same rows.
+        import session_tidy as tidy
+        for harness in HARNESSES:
+            with self.subTest(harness=harness):
+                seat = self.f.seat(harness, SID)
+                captured = []
+                with mock.patch.object(state, "_publish_registered",
+                                       side_effect=lambda signals: captured.append(list(signals))):
+                    found = state.register_messages(
+                        harness, SID, seat,
+                        [{"text": "%s bundle question %d" % (harness, n), "choices": ["Pond", "Ridge"]}
+                         for n in range(3)],
+                        sequence=tidy.read_prompt_seq(seat), cwd=str(self.f.root))
+                self.assertEqual([row["id"] for row in found], [row["id"] for row in captured[0]])
+                reads = []
+                real = state.message_questions
+
+                def counting(*args, **kwargs):
+                    reads.append(1)
+                    return real(*args, **kwargs)
+                with mock.patch.object(state, "message_questions", side_effect=counting):
+                    state._publish_registered(captured[0])
+                self.assertEqual(len(reads), 1)       # was one per signal (3 here) before 12-08
+                for row in found:
+                    self.assertShown(row["id"], harness)
 
     def test_a_question_closed_before_its_publication_is_never_shown(self):
         real = state._publish_registered
