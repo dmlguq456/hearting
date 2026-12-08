@@ -943,7 +943,7 @@ def cmd_wait(args):
     if state != "unknown":
         _mark_observed(harness, sid, agent.get("name") or target,
                        pane=agent.get("pane_id") or pane,
-                       target_cwd=agent.get("cwd"), server=server)
+                       target_cwd=agent.get("cwd"), server=agent.get("server") or server)
     print(_typed_line(state, harness, sid, agent.get("name") or target,
                       agent.get("pane_id") or pane or "-"))
     return 2 if state == "session-ended" else 0
@@ -4049,7 +4049,7 @@ def cmd_watch(args):
             marked = _mark_observed(agent["harness"], agent["session_id"], agent.get("name") or target,
                                     from_identity=(steward_sid, steward_harness), pane=agent.get("pane"),
                                     target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat,
-                                    server=server, admit=lambda: not _watch_ending(existing_paths))
+                                    server=native_agent_row.get("server") or server, admit=lambda: not _watch_ending(existing_paths))
             if (marked or {}).get("reason") != "admission-withdrawn":
                 print(_already_armed_line(existing_id, existing_arm, existing_paths))
                 return 0
@@ -4233,7 +4233,8 @@ def cmd_watch(args):
         follows = getattr(args, "admit", None)
         marked = _mark_observed(agent["harness"], agent["session_id"], resolved_name,
                                 from_identity=(steward_sid, steward_harness), pane=agent["pane"],
-                                target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat, server=server,
+                                target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat,
+                                server=native_agent_row.get("server") or server,
                                 admit=lambda: not _watch_ending(paths, _TARGET_RELEASED) and (not follows or follows()))
         if follows and (marked or {}).get("reason") == "admission-withdrawn":
             settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED)
@@ -9863,11 +9864,15 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
                     if not handover.record_steward_release(tidy.Seat("pane", row["seat_key"]), steward_harness,
                                                            steward_sid, row["generation"], relation=row):
                         raise RuntimeError("steward-release-relation-unresolved")
+                taking = peer_message._steward_check("chose_again", steward_harness, steward_sid,  # the steward chose again
+                                                     target=(target_harness, target_sid), repository=marker.get("repository"))
         for watch_id in followed if result["marker"] != "kept" else ():  # the watch lock after the locks
             result["watches"] += settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED)
     except Exception as exc:  # noqa: BLE001 - the caller (the panel) gets an answer, never a traceback
         result.update(status="failed", marker=step[0], reason=f"{step[1]}:{type(exc).__name__}")
         return result
+    if result["marker"] == "removed" and taking:  # after the seat and grant locks, for a second at most
+        taking.join(1.0)
     if result["watches"] or result["marker"] == "removed":
         result["status"] = "released"
     else:
@@ -9916,7 +9921,8 @@ def cmd_steward(args):
         if ok:
             _restore_own_watch_roles(harness, sid)
         _ensure_steward_runner(result)
-        print(f"steward={'on' if ok else 'unchanged'} harness={harness} session_id={sid}")
+        print(f"steward={'on' if ok else 'unchanged'} harness={harness} session_id={sid}"
+              + (f" reason={result['reason']}" if not ok and result.get("reason") else ""))
         if ok:
             try:
                 fleet = peer_message._fleet_steward()
