@@ -42,7 +42,10 @@ const source=fs.readFileSync(process.argv[1],'utf8'),input=JSON.parse(fs.readFil
 const cut=(from,to)=>{const a=source.indexOf(from),b=source.indexOf(to,a);assert(a>=0&&b>a,from);return source.slice(a,b);};
 const body=[cut('let boardEditing=false','// Footer is serialized'),cut('function tableRows(inner){','// The status popup is on its list screen'),
   cut('let tableTail=','function exact('),cut('function closePopup(){','// ←→: the next or previous')].join('\n');
-const settle=(ms=30)=>new Promise(done=>setTimeout(done,ms));
+// The chain's next step is waited for (the save asked, the note stood), never a fixed wait: under load the editor's real
+// `/bin/sh` run and the promise steps take what they take, and a fixed settle misses them.
+const until=(what,ready,ms=10000)=>new Promise((done,fail)=>{const end=Date.now()+ms;(function wait(){
+  if(ready())return done();if(Date.now()>end)return fail(new Error('not settled: '+what));setTimeout(wait,4);})();});
 let copies=0;
 function host(lang,editor,wait=0){
   const c={Buffer,JSON,fs,path,require,clearTimeout,setTimeout,asked:[],answers:[],opened:[],full:[],table:null,relay:false,currentDelivery:null,
@@ -67,31 +70,31 @@ const plain=v=>JSON.parse(JSON.stringify(v));
     let c=host(lang,input.append,2100);c.table={kind:'BOARD',loaded:true,rows:[]};
     assert.equal(c.tableInput(Buffer.from('e')).length,0);
     assert.deepEqual(plain(c.asked.at(-1)),{op:'board',cwd:'/p',step:'open'});
-    let o=opened('# 메모판\n');c.answers.shift()(o);await settle(2200);
+    let o=opened('# 메모판\n');c.answers.shift()(o);await until('the editor ran and the save is asked',()=>c.answers.length>0);
     assert.deepEqual(plain([c.full[0].command,c.full[0].args,c.full[0].editor]),['/bin/sh',['-c',input.append+' "$1"','editor',o.copy],true]);
     assert.deepEqual(plain(c.asked.at(-1)),{op:'board',cwd:'/p',step:'save',sign:'s1',copy:o.copy});
     assert.equal(fs.readFileSync(o.copy,'utf8'),'# 메모판\n- 새 일\n');
-    c.answers.shift()({ok:true,changed:1,stewards:3,lost:false});await settle();
+    c.answers.shift()({ok:true,changed:1,stewards:3,lost:false});await until('the note stands',()=>!c.editing());
     out[lang+'_told']=rows(c)[0];assert.deepEqual(c.opened,['BOARD']);assert(!c.editing());
     // No steward to tell; only blank lines changed (stewards there, no one told); a notice not queued.
     for(const [name,answer] of [['none',{changed:1,stewards:0}],['blank',{changed:0,stewards:3}],['lost',{changed:2,stewards:3,lost:true}]]){
-      c=host(lang,input.append);c.boardEdit();c.answers.shift()(opened('x\n'));await settle();
-      c.answers.shift()({ok:true,lost:false,...answer});await settle();out[lang+'_'+name]=rows(c)[0];}
+      c=host(lang,input.append);c.boardEdit();c.answers.shift()(opened('x\n'));await until('the save is asked',()=>c.answers.length>0);
+      c.answers.shift()({ok:true,lost:false,...answer});await until('the note stands',()=>!c.editing());out[lang+'_'+name]=rows(c)[0];}
     // The board changed meanwhile: nothing written, the person's text kept in the copy whose path is said.
-    c=host(lang,input.append);c.boardEdit();o=opened('x\n');c.answers.shift()(o);await settle();
-    c.answers.shift()({ok:false,reason:'changed',path:'/p/.agent_reports/board.md',copy:o.copy});await settle();
+    c=host(lang,input.append);c.boardEdit();o=opened('x\n');c.answers.shift()(o);await until('the save is asked',()=>c.answers.length>0);
+    c.answers.shift()({ok:false,reason:'changed',path:'/p/.agent_reports/board.md',copy:o.copy});await until('the note stands',()=>!c.editing());
     out[lang+'_changed']=rows(c)[0];out[lang+'_kept']=fs.readFileSync(o.copy,'utf8');out[lang+'_copy']=o.copy;
     // The editor left it as it was, after a while: nothing is saved and its copy goes.
-    c=host(lang,'true',2100);c.boardEdit();o=opened('x\n');c.answers.shift()(o);await settle(2200);
+    c=host(lang,'true',2100);c.boardEdit();o=opened('x\n');c.answers.shift()(o);await until('the note stands',()=>!c.editing());
     assert.equal(c.asked.length,1);out[lang+'_same']=rows(c)[0];assert(!fs.existsSync(o.copy));
     // The popup closed: its note goes with it.
     c.closePopup();c.table={kind:'BOARD',loaded:true,rows:[[{text:'# board'}]]};out[lang+'_after']=rows(c)[0];
     // An editor that ended at once with nothing written (a GUI editor that does not wait): nothing saved, the copy stays.
-    c=host(lang,'true');c.boardEdit();o=opened('x\n');c.answers.shift()(o);await settle();
+    c=host(lang,'true');c.boardEdit();o=opened('x\n');c.answers.shift()(o);await until('the note stands',()=>!c.editing());
     assert.equal(c.asked.length,1);out[lang+'_quick']=rows(c)[0];assert(fs.existsSync(o.copy));
     // An editor that failed: `:cq` after writing (exit 1) and none found (127). Nothing saved; a copy with a change stays.
     for(const [name,editor] of [['cq',input.cq],['missing','/nonexistent/editor-xyz']]){
-      c=host(lang,editor);c.boardEdit();o=opened('x\n');c.answers.shift()(o);await settle();
+      c=host(lang,editor);c.boardEdit();o=opened('x\n');c.answers.shift()(o);await until('the note stands',()=>!c.editing());
       assert.equal(c.asked.length,1);out[lang+'_'+name]=rows(c)[0];out[lang+'_'+name+'_copy']=fs.existsSync(o.copy);}
     // `q`: the questions board; another popup takes no `e`.
     c=host(lang,'true');c.table={kind:'BOARD',loaded:true,rows:[]};c.tableInput(Buffer.from('q'));assert.deepEqual(c.opened,['QUESTIONS']);
