@@ -1284,6 +1284,25 @@ class StewardCheckChosenAgainTest(CheckBase):
                     self.assertEqual(self.obs()["phase"], "notified" if kept else "scheduled")
                     self.assertEqual(self.delivered(), 1 if kept else 0)
 
+    def test_a_change_between_taking_back_and_rescheduling_is_kept(self):
+        """The take-back runs after the grant's locks: a `steward check` landing between rejecting the
+        notice and rescheduling keeps its own record (`expected_phases`), and a second choice finds
+        nothing left to take back."""
+        self.register()
+        self.step(T0 + INTERVAL)
+        retire = SC._retire_notice
+
+        def retire_then_check(*args):
+            taken = retire(*args)
+            self.check(T0 + INTERVAL + 40)
+            return taken
+        with mock.patch.object(SC, "_retire_notice", side_effect=retire_then_check):
+            self.chose_again(T0 + INTERVAL + 50)
+        self.assertEqual((self.obs()["phase"], self.obs()["reason"], self.obs()["last_checked"]),
+                         ("scheduled", "checked", T0 + INTERVAL + 40))
+        self.chose_again(T0 + INTERVAL + 60)
+        self.assertEqual((self.obs()["reason"], self.obs()["anchor"]), ("checked", T0 + INTERVAL + 40))
+
     def test_a_dropped_notice_takes_back_the_lab_runs_it_announced(self):
         self.seen = {"targets": [target(state="done")], "pending_messages": 0}
         lab = {"r-old": 1}

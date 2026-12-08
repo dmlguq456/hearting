@@ -9758,10 +9758,12 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
                     if not handover.record_steward_release(tidy.Seat("pane", row["seat_key"]), steward_harness,
                                                            steward_sid, row["generation"], relation=row):
                         raise RuntimeError("steward-release-relation-unresolved")
-                peer_message._steward_check("chose_again", steward_harness, steward_sid)
     except Exception as exc:  # noqa: BLE001 - the caller (the panel) gets an answer, never a traceback
         result.update(status="failed", marker=step[0], reason=f"{step[1]}:{type(exc).__name__}")
         return result
+    if result["marker"] == "removed":  # the steward chose again; taken back outside the seat and grant locks
+        peer_message._steward_check("chose_again", steward_harness, steward_sid, target=(target_harness, target_sid),
+                                    repository=marker.get("repository"))
     if result["watches"] or result["marker"] == "removed":
         result["status"] = "released"
     else:

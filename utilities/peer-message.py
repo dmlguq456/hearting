@@ -26,7 +26,7 @@ _UTILITIES_DIR = str(Path(__file__).resolve().parent)
 if _UTILITIES_DIR not in sys.path:
     sys.path.insert(0, _UTILITIES_DIR)
 
-from dispatch_contract import resolve_dispatch_state_root, stable_state_root  # noqa: E402
+from dispatch_contract import process_identity_disposition, resolve_dispatch_state_root, stable_state_root  # noqa: E402
 
 _KINDS = ("watch", "steer", "handoff", "gate-relay", "notice", "request", "report")
 _SURFACES = (
@@ -5844,7 +5844,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
               "limit": None, "reason": None}
     if not session_id or source not in _STEWARD_SOURCES:
         return result
-    seat = None
+    seat, chose = None, []  # `chose`: the holder repository of a new target, taken back after the locks
     path = steward_marker_path(harness, session_id)
 
     def write_locked(repository=None):
@@ -5871,14 +5871,15 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             targets = {}
         key = to.get("session_id") or to.get("name") or "-"
         previous_entries = [targets.get(key)]
-        if to.get("session_id") and to.get("name"):
-            # A later observed SID completes the launch-time name-only entry.
+        if to.get("session_id"):
+            # A later observed SID completes the name-only entry `start` wrote for the window it is seen
+            # in now, whatever name a `wait` reports (as `release_steward_target` reads launch entries):
+            # the same pane and server, and a launched process proven gone means a reused pane id.
             for previous_key, entry in list(targets.items()):
-                if (previous_key != key and isinstance(entry, dict)
-                        and not entry.get("session_id")
-                        and entry.get("harness") == to.get("harness")
-                        and entry.get("name") == to.get("name")
-                        and entry.get("pane") in (None, to.get("pane"))):
+                if (previous_key != key and isinstance(entry, dict) and not entry.get("session_id")
+                        and entry.get("harness") == to.get("harness") and to.get("pane")
+                        and entry.get("pane") == to["pane"] and (entry.get("server") or to.get("server")) == to.get("server")
+                        and not (entry.get("start_process") and process_identity_disposition(*entry["start_process"]) == "dead")):
                     previous_entries.append(entry)
                     targets.pop(previous_key)
         missing = object()
@@ -5922,7 +5923,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         # destructive-ok: reason=atomic publish of the rewritten steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
         os.replace(tmp, path)
         if source != "explicit" and not any(previous_entries):  # a new target: the steward chose again
-            _steward_check("chose_again", harness, session_id, target_cwd=target_cwd, repository=data.get("repository"))
+            chose.append(data.get("repository"))
         return True
 
     def decide_and_write():
@@ -6006,6 +6007,9 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         return result
     if result["status"] in ("granted", "extended") and result["written"]:
         observe_steward_resume(harness, session_id)
+    if chose and result["written"]:  # after the seat and grant locks: the take-back waits on its own
+        _steward_check("chose_again", harness, session_id, target=(to.get("harness"), to.get("session_id")),
+                       target_cwd=target_cwd, repository=chose[0])
     return result
 
 

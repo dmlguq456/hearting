@@ -1043,11 +1043,15 @@ def _unsent(observation: dict) -> dict:
     return {**observation, "quiet_signature": quiet, "lab_notified": lab[:max(0, len(lab) - count)]}
 
 
-def chose_again(harness: str, session_id: str, *, target_cwd=None, repository=None) -> None:
+def chose_again(harness: str, session_id: str, *, target=None, target_cwd=None, repository=None) -> None:
     """The steward took a new target or let one go: a check notice still pending is taken back and
-    unsent, and the next check counts from now. One already out, or none, is left alone."""
-    if target_cwd and repository and _collector()._repository_key(target_cwd) not in (None, repository):
-        return  # a wait or watch on another repository's session is communication
+    unsent, and the next check counts from now. One already out, or none, is left alone, as is a
+    target whose cwd (else session row) is in another repository than the holder's: communication."""
+    collector = _collector()  # None raises and the caller's wrapper leaves the notice as it was
+    there = (collector._repository_key(target_cwd) if target_cwd else target and collector.repository_for_session(
+        *target, sessions=collector._registry_sessions()))
+    if repository and there not in (None, repository):
+        return
     st = _store()
     duty = st.get(duty_id(harness, session_id))
     observation = (duty or {}).get("observation") or {}
