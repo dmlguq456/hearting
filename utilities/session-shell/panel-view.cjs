@@ -2240,6 +2240,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // gave them up (the reset times, 5h, the model windows from the last, 7d); a harness with none reported reads
     // `?`. `values` is false where only the name was left.
     // 11-28: back to the order of the design the person approved on 11-13 (`7d │ fable` at 32 cells; the model values go at 26).
+    // 12-09 (the person: "usage opencode에서 패널이 비좁으면 잔여시간 말고 5시간을 없애. 그리고 wk는 7d로 써"): the OpenCode
+    // row alone gives up the windows of time first and keeps its reset time longer, then goes on as the others do
+    // (the reset times, the model windows from the last, 7d); Claude and Codex keep the 11-13 order. The row reads
+    // `7d` where the stored record says `wk`: the producer renames it at display (`native_display.quota_windows`).
     const usageFit=(u,room)=>{
       const parts=painted(u.parts).filter(p=>p&&typeof p==='object'),groups=[];let current=[],sep=null;
       for(const part of parts){if(String(part.text)===' │ '){sep=sep||part;if(current.length)groups.push(current);current=[];}else current.push(part);}
@@ -2250,9 +2254,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       else{
         const kind=g=>{const label=g.map(part=>String(part.text)).join('').trim().split(/\s+/)[0];return label==='7d'?'week':/^\d+[mhd]$/.test(label)?'window':'model';};
         const join=gs=>gs.flatMap((g,i)=>i&&sep?[sep,...g]:g);
-        let left=groups.map(g=>g.filter(part=>!/^\(↻/.test(String(part.text))));
-        tries.push(join(groups),join(left));
-        left=left.filter(g=>kind(g)!=='window');tries.push(join(left));
+        const withoutTimes=gs=>gs.map(g=>g.filter(part=>!/^\(↻/.test(String(part.text))));
+        const withoutWindows=gs=>gs.filter(g=>kind(g)!=='window');
+        const open=u.harness==='opencode';
+        tries.push(join(groups),join(open?withoutWindows(groups):withoutTimes(groups)));
+        let left=open?withoutTimes(withoutWindows(groups)):withoutWindows(withoutTimes(groups));tries.push(join(left));
         while(left.some(g=>kind(g)==='model')){const at=left.map(kind).lastIndexOf('model');left=left.filter((_,i)=>i!==at);tries.push(join(left));}
       }
       for(const body of tries)for(const pad of inner>=30?[usageWide+1-measure(name),1]:[1]){
