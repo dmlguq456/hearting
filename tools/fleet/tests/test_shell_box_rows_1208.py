@@ -17,6 +17,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import json
+import re
 import tempfile
 import time
 import unittest
@@ -295,6 +296,34 @@ class ShellBoxRowsTests(unittest.TestCase):
         output.write_bytes(b"\x1b]0;unterminated title\nnext line\n")
         self.assertEqual(shell_jobs._output_tail(str(output), output.stat().st_size), ("next line",))
 
+    def test_output_tail_picks_its_last_lines_before_cleaning_the_window(self):
+        # (12-08, review of #2211: only the last three non-empty lines are cleaned;
+        # the result is the one cleaning every line of the window gave)
+        def previous_tail(data, size):
+            lines = re.split(r"[\r\n]",
+                             shell_jobs._TERMINAL_ESCAPE.sub("", data.decode("utf-8", "replace")))
+            if size > shell_jobs.OUTPUT_TAIL_BYTES:
+                lines = lines[1:]
+            lines = ["[redacted]" if shell_jobs._SECRET_LINE.search(line) else line
+                     for line in map(shell_jobs.command_summary, lines) if line]
+            return tuple(lines)[-shell_jobs.OUTPUT_TAIL_LINES:]
+
+        cases = [
+            b"\n".join(b"line %d of many" % n for n in range(300)) + b"\n",
+            b"\n".join(b"line %d of many" % n for n in range(300)) + b"\n\n\n",
+            b"only one line\n",
+            b"a\r\nb\r\rc\n",
+            b"secret TOKEN=s3cret\nplain after\n",
+            b"\x1b[31mred\x1b[0m\n\x1b]0;title\x07\n\x00\x07\nok\n",
+            b"x" * 5000 + b"\nfirst\nsecond\nthird\nfourth\n",
+        ]
+        for data in cases:
+            path = self.root / "tail.output"
+            path.write_bytes(data)
+            size = path.stat().st_size
+            self.assertEqual(shell_jobs._output_tail(str(path), size), previous_tail(data, size), data[:40])
+            path.unlink()
+
     # 5 ---------------------------------------------------------------------------------------------
     def test_finished_jobs_stay_fifteen_minutes_running_ones_first(self):
         def job(native_id, **fields):
@@ -341,6 +370,29 @@ class ShellBoxRowsTests(unittest.TestCase):
                 self.assertTrue(state.publish_cache({**result, "session_shells": broken}))
                 self.assertEqual(state.cached_view(request=False)["session_shells"], {})
                 self.assertEqual(state._valid_shells({"codex\0x": [dict(shells["codex\0thr-alias"][0], state="alive")]}), {})
+
+    def test_rows_are_built_only_for_a_displayed_session(self):
+        # (12-08, review of #2211: a session that is not in keys never builds its rows)
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            import human_wait_state as state
+            from tools.fleet.collectors import shell_jobs as state_shell_jobs
+            running = shell_jobs.normalize_job({"harness": "codex", "session_id": "thr-a", "source_generation": "1",
+                                                "source_locator": "/x", "native_id": "cell:3:c", "cell_id": "3",
+                                                "native_status": "running", "started_at": NOW - 60}, now=NOW)
+            jobs_a, jobs_b, jobs_c = [running], [running], [running]
+            sessions = [SimpleNamespace(harness="codex", session_id="thr-a", session_aliases=["thr-alias"], shell_jobs=jobs_a),
+                        SimpleNamespace(harness="codex", session_id="thr-b", session_aliases=[], shell_jobs=jobs_b),
+                        SimpleNamespace(harness="codex", session_id="thr-c", session_aliases=[], shell_jobs=jobs_c)]
+            keys = {"codex\0thr-alias": NOW, "codex\0thr-b": NOW}
+            with mock.patch.object(state_shell_jobs, "panel_shell_rows",
+                                   wraps=state_shell_jobs.panel_shell_rows) as built:
+                shells = state.session_shells(SimpleNamespace(sessions=sessions), keys)
+            self.assertEqual(sorted(shells), ["codex\0thr-alias", "codex\0thr-b"])
+            self.assertEqual(shells["codex\0thr-alias"], shells["codex\0thr-b"])
+            self.assertEqual(shells["codex\0thr-b"][0]["cell"], "3")
+            self.assertEqual(built.call_count, 2)             # thr-c is not on screen
+            self.assertEqual(built.call_args_list[0].args[0], jobs_a)
+            self.assertEqual(built.call_args_list[1].args[0], jobs_b)
 
 
 if __name__ == "__main__":

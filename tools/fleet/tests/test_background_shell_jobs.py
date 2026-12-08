@@ -100,6 +100,79 @@ class BackgroundShellJobsTests(unittest.TestCase):
         self.assertIn("python3 train.py", public_json)
         self.assertIn("python3 inspect.py", row_text)
 
+    def test_command_summary_hides_secret_values_in_the_named_flag_and_url_forms(self):
+        # (12-08, review of #2211: `-u name:pass`, a short `-p`, user-less URL
+        # credentials, Slack and GitLab tokens, and `Authorization=Basic <value>`)
+        hidden = [
+            "curl -u admin:S3cret-pw https://api.example.com",
+            "curl -u :S3cret-pw https://api.example.com",
+            "curl -u 'admin:S3cret pw' https://api.example.com",
+            "mysql -h db1 -u fleet -pS3cret-pw -e 'SELECT 1'",
+            "mariadb -p S3cret-pw -h db1",
+            "sshpass -p 'S3cret pw' rsync -a out/ host:/srv/",
+            "docker login -p tok3n-pw registry.example.com",
+            "docker login --password tok3n-pw",
+            "redis-cli -u 'redis://:S3cret-pw@host:6379/0'",
+            "git push https://deploy:S3cret-pw@git.example.com/r",
+            "slack send xoxb-123456-abcdef-ghijklmn",
+            "curl -H 'PRIVATE-TOKEN: glpat-abcdefghijklmnop' https://lab/api",
+            "curl -H 'Authorization=Basic YWJjZGVmZ2hpamtsbW5v' https://ci/api",
+        ]
+        for command in hidden:
+            summary = shell_jobs.command_summary(command)
+            self.assertIn("[redacted]", summary, command)
+            for secret in ("S3cret", "tok3n", "YWJjZGVmZ2hpamtsbW5v",
+                           "xoxb-123456", "glpat-abcdefgh"):
+                self.assertNotIn(secret, summary, command)
+        # the command and its flag stay readable; a name may stay with its value hidden
+        self.assertEqual(shell_jobs.command_summary("mysql -h db1 -u fleet -pS3cret-pw -e 'SELECT 1'"),
+                         "mysql -h db1 -u fleet -p[redacted] -e 'SELECT 1'")
+        self.assertEqual(shell_jobs.command_summary("curl -u admin:S3cret-pw https://api.example.com"),
+                         "curl -u admin:[redacted] https://api.example.com")
+        self.assertEqual(shell_jobs.command_summary("sshpass -p 'S3cret pw' rsync -a out/ host:/srv/"),
+                         "sshpass -p[redacted] rsync -a out/ host:/srv/")
+        self.assertEqual(shell_jobs.command_summary("curl -u 'admin:S3cret pw' https://api.example.com"),
+                         "curl -u 'admin:[redacted]' https://api.example.com")
+        # `-p` is a common option elsewhere: it is hidden only for the commands that own it
+        kept = {
+            "ssh -p 22 host": "ssh -p 22 host",
+            "mkdir -p dir": "mkdir -p dir",
+            "git log -p": "git log -p",
+            "https://host/path": "https://host/path",
+            "mysql -p -u root": "mysql -p -u root",
+            "cp -p mysql.cnf backup/": "cp -p mysql.cnf backup/",
+            "echo mysql tutorial && rsync -pa dir host:/srv/":
+                "echo mysql tutorial && rsync -pa dir host:/srv/",
+        }
+        for command, expected in kept.items():
+            self.assertEqual(shell_jobs.command_summary(command), expected, command)
+        # the summary is cached: the same text summarizes to the same object (12-08 cost)
+        self.assertIs(shell_jobs.command_summary("ssh -p 22 host"),
+                      shell_jobs.command_summary("ssh -p 22 host"))
+
+    def test_long_commands_are_cut_before_redaction_and_stay_bounded(self):
+        # (12-08 follow-up on #2218: the anchored-prefix search went quadratic on
+        # 64 KB commands — one long heredoc or `;` chain stalled the whole panel's
+        # producer — and the cache keyed the whole original text)
+        long_inputs = [
+            "env " + "a=" * 32000 + "b mysql -ppw",
+            ";".join(["x"] * 32000) + " mysql -p pw",
+            "echo " + "word " * 32000,
+        ]
+        for command in long_inputs:
+            shell_jobs._summarize_command.cache_clear()
+            started = time.perf_counter()
+            summary = shell_jobs.command_summary(command)
+            elapsed = time.perf_counter() - started
+            self.assertLess(elapsed, 0.3, "%.3fs %s…" % (elapsed, command[:60]))
+            # the cut happens before redacting: the summary is the cut text's own summary
+            self.assertEqual(summary, shell_jobs.command_summary(
+                command[:shell_jobs.MAX_SUMMARY_INPUT]), command[:60])
+        # a secret inside the cut hides exactly as a short command's does
+        self.assertEqual(shell_jobs.command_summary("mysql -ppw tail"), "mysql -p[redacted] tail")
+        self.assertTrue(shell_jobs.command_summary("mysql -ppw " + "a=" * 2000)
+                        .startswith("mysql -p[redacted] "))
+
     def test_claude_native_attempt_stream_dispatch_fallback_projects_two_tasks(self):
         fixture = Path(__file__).resolve().parent / "fixtures" / (
             "claude_native_background_attempt.jsonl")
