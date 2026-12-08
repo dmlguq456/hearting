@@ -44,11 +44,11 @@ def _own_window(peer_address, row, pid):
     return pane, ("tmux:" + socket if socket else None) if terminal_surface.is_tmux_pane(pane) else pane and peer_address._server_name(env)
 
 
-def native_agent(harness, session_id, *, pane=None, server=None):
+def native_agent(harness, session_id, *, pane=None, server=None, census=None):
     """Return the existing agent-info shape from one exact native session.
 
     A shell attachment is preferred because it binds native PID birth and SID.
-    The process census fallback must yield exactly one matching runtime process.
+    The process census fallback (``census()``, one a runner pass shares) must yield exactly one matching runtime process.
     Missing, conflicting, or unreadable evidence is unknown, never absent.
     """
     if (harness not in {"claude", "codex", "opencode"}
@@ -60,7 +60,7 @@ def native_agent(harness, session_id, *, pane=None, server=None):
         binding, binding_reason = session_shell.exact_binding(harness, session_id)
         if binding_reason == "attachment-ambiguous":
             return None
-        rows = peer_address.native_sessions()
+        rows = (census or peer_address.native_sessions)()
         if binding is not None:
             pid = int(binding["native_pid"])
             birth = str(binding["native_start"])
