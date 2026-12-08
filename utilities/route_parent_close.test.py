@@ -132,6 +132,18 @@ class FailedLaunchStopTest(unittest.TestCase):
                                                      mock.call(47, "906", signal.SIGKILL)])
 
 
+class DrainWorkflowEmptyProcessesTest(unittest.TestCase):
+    def test_no_workflow_processes_settle_without_protected_scan(self):
+        # An empty workflow-process set already proves the drain: returning
+        # True must not compute the /proc-wide protected set. Counting
+        # _protected calls fails on the pre-fix loop, which subtracted first.
+        ledger = SimpleNamespace(claims=lambda: {})
+        value = {"route": {"route_id": "rt-fixture", "route_hash": "fixture-hash"}}
+        with mock.patch.object(CLOSE, "_protected", wraps=CLOSE._protected) as protected:
+            self.assertTrue(CLOSE._drain_workflow(value, ledger, [], 0.02, 0.01))
+        self.assertEqual(protected.call_count, 0)
+
+
 class ParentCloseTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
