@@ -24,6 +24,7 @@ spec.loader.exec_module(f)
 
 WATCH_IDS = {'child-a': 'a' * 16, 'child-b': 'b' * 16, 'child-c': 'c' * 16, 'again-a': 'd' * 16}
 PID_BASE = 4_100_000_000  # above any pid_max: no live process is ever read for these rows
+TARGET_PID = PID_BASE + 99  # the target's own process, beside the fixture's one per Fleet row
 
 
 class UnwatchTest(f.GrantFixture):
@@ -1990,6 +1991,132 @@ class _TargetClear:
         targets = json.loads(path.read_text())['targets']
         self.assertEqual((check.real._notice_record('a1', old)['state'], check.delivered()), ('pending', 1))
         self.assertEqual(([key for key in (name, sid) if key in targets], targets[sid].get('server')), ([sid], 'work'))
+
+
+    # -- a person's /clear with no booking (12-08, design C): the window's join names the successor -------------------
+
+    def new_id(self, sid):
+        """A new session's ID in its harness's own shape: OpenCode's reader checks its `ses_` form."""
+        return 'ses_' + sid if self.h == 'opencode' else sid
+
+    def armed_on_its_process(self, **opencode_parents):
+        """The first watch as `watch` arms it on the target's process (pid, birth), its observer waiting on the runner;
+        that process proves what `runs` names. ``opencode_parents``: OpenCode's own session rows, <sid>=<parent ID>."""
+        import peer_address
+        paths = self.ps._watch_paths(self.first, self.root)
+        arm = json.loads(paths.arm.read_text())
+        arm['agent'].update(pid=TARGET_PID, pid_start='1', pid_namespace='ns')
+        paths.arm.write_text(json.dumps({**arm, 'observer_protocol': 3}))
+        self.ps._write_json_atomic(paths.observation, {
+            'schema_version': 1, 'watch_id': self.first, 'state': 'waiting', 'reason': 'native-watch-runner-owned',
+            'server': 'default', 'agent': {key: arm['agent'][key] for key in ('harness', 'session_id', 'pane')}})
+        fixture, self.proves = peer_address.native_sessions, ('x', False)
+        self.enterContext(mock.patch.object(peer_address, '_service_hosted', side_effect=lambda pid: self.proves[1]))
+        self.enterContext(mock.patch.object(peer_address, 'native_sessions', side_effect=lambda: [*fixture(), {
+            'harness': self.h, 'sid': self.proves[0], 'pid': TARGET_PID, 'env': {'TMUX_PANE': self.PANE}, 'binding': None}]))
+        if self.h == 'opencode':
+            import sqlite3
+            import opencode_runtime
+            path = opencode_runtime.opencode_db_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
+                db.execute('CREATE TABLE session (id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, '
+                           'parent_id TEXT)')
+                db.executemany('INSERT INTO session VALUES (?, ?, 1, 1, ?)', [
+                    (sid, str(self.primary), parent) for sid, parent in opencode_parents.items()])
+
+    def runs(self, sid, *, service=False):
+        """The target's process now proves <harness>:<sid>, its own window value the target's window (a process a
+        native service started has none of its own: Codex's shared daemon)."""
+        self.proves = (sid, service)
+
+    def runner_pass(self):
+        """One shared-runner pass over the first watch; then its end is settled as its observer settles one."""
+        arm = json.loads(self.ps._watch_paths(self.first, self.root).arm.read_text())
+        self.ps._publish_watch_readiness(self.ps.peer_obligations.ObligationStore(), {
+            'watch_root': self.root, 'watches': [(self.first, arm)]}, read_context=None, incarnation='plain-clear')
+        self.ps._settle_terminal_watch_if_unobserved(self.first, arm, self.root)
+
+    def observed_role(self):
+        """#2202's real check over A1's role (`_observe_role`: Fleet's registry rows, with Fleet's liveness)."""
+        spec = importlib.util.spec_from_file_location('steward_check', Path(__file__).with_name('steward_check.py'))
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        with mock.patch.object(real, '_session_liveness', side_effect=lambda h, s, *a, **k: self.ps.native_lifetime(h, s)):
+            return [(t['name'], t['session_id'], t['liveness']) for t in real._observe_role('claude', 'a1')['targets']]
+
+    def assert_followed_to(self, sid):
+        """The old watch ended `session-replaced` naming <sid>, the follow stands on it, and the marker, the screen and
+        the check all name <sid> alone."""
+        self.assertEqual((self.receipt(self.first)['state'], self.receipt(self.first)['successor_session_id']),
+                         ('session-replaced', sid))
+        self.followed(target=sid)
+        self.assertEqual((self.targets_of('a1'), self.winners(), self.observed_role()),
+                         ({sid}, {sid: 'a1'}, [(sid, sid, 'live')]))
+
+    def assert_not_followed(self):
+        paths = self.ps._watch_paths(self.first, self.root)
+        self.assertEqual((self.ps._read_json(paths.observation)['reason'], paths.receipt.exists(), self.spawned,
+                          self.targets_of('a1')), ('target-session-changed-unconfirmed', False, [], {'x'}))
+
+    def test_23a_a_persons_clear_with_no_booking_goes_on_with_the_new_session(self):
+        new = self.new_id('x2')
+        self.armed_on_its_process(**{new: None})
+        self.opened(new, 'clear', before='x')  # its hook's start row: no booking, so no succession edge
+        self.runs(new)
+        self.assertEqual((self.ho.chain_end(self.h, 'x'), self.winners()), (('x', 'self'), {new: 'a1'}))
+        self.runner_pass()
+        self.assert_followed_to(new)
+
+    def test_23b_a_resume_in_the_same_process_is_followed_too(self):
+        resumed = self.new_id('y')
+        self.armed_on_its_process(**{resumed: None})
+        self.opened(resumed, 'resume', before='x')
+        self.runs(resumed)
+        self.runner_pass()
+        self.assert_followed_to(resumed)
+
+    def test_23c_a_shared_daemon_proving_another_windows_thread_is_no_successor(self):
+        new = self.new_id('x2')
+        self.armed_on_its_process(**{new: None})
+        self.opened(new, 'clear', before='x')
+        self.runs(new, service=True)
+        self.runner_pass()
+        self.assert_not_followed()
+
+    def test_23d_an_opencode_child_session_the_tui_shows_is_no_successor_and_a_new_session_is(self):
+        if self.h != 'opencode':
+            self.skipTest('only OpenCode shows a child session in its window')
+        self.armed_on_its_process(ses_child='x', ses_new=None)
+        self.opened('ses_child', 'startup', before='x')
+        self.runs('ses_child')
+        self.runner_pass()
+        self.assert_not_followed()
+        self.opened('ses_new', 'startup', before='ses_child')  # then `/new`
+        self.runs('ses_new')
+        self.runner_pass()
+        self.assert_followed_to('ses_new')
+
+    def test_23e_a_window_ledger_a_pass_late_is_read_again_on_the_next_pass(self):
+        new = self.new_id('x2')
+        self.armed_on_its_process(**{new: None})
+        self.runs(new)  # the process proves X2 (Fleet lists it) before its hook wrote the window's start row
+        self.rows[-1], self.current = SimpleNamespace(harness=self.h, session_id=new, cwd=str(self.primary)), new
+        self.runner_pass()
+        self.assert_not_followed()
+        self.opened(new, 'clear', before=new)
+        self.runner_pass()
+        self.assert_followed_to(new)
+
+    def test_23f_herdr_still_naming_the_cleared_window_by_the_old_id_is_followed(self):
+        new = self.new_id('x2')
+        self.armed_on_its_process(**{new: None})
+        self.opened(new, 'clear', before='x')
+        self.runs(new)
+        self.rows[-1] = SimpleNamespace(harness=self.h, session_id='x', cwd=str(self.primary), session_aliases=[new])
+        self.runner_pass()
+        self.followed(target=new)
+        self.assertEqual(self.targets_of('a1'), {new})
 
 
 class ClaudeTargetClearTest(_TargetClear, f.GrantFixture):

@@ -264,6 +264,7 @@ class _NativeSeat:
     """
 
     STATUS = {"idle": "idle", "working": "busy", "blocked": "waiting"}
+    cwd = None  # a test that needs Fleet's registry row for this session gives the record its directory
 
     def __init__(self, test, *, sid, pane="w1:p9", status="idle", name=None):
         import pane_ownership
@@ -280,7 +281,7 @@ class _NativeSeat:
 
     def set(self, status):
         record = {"sessionId": self.sid, "procStart": self.birth,
-                  "status": self.STATUS.get(status, status)}
+                  "status": self.STATUS.get(status, status), **({"cwd": self.cwd} if self.cwd else {})}
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps(record), encoding="utf-8")
         os.replace(temporary, self.path)
