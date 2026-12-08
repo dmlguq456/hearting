@@ -2310,6 +2310,10 @@
    "en": "Shape ?",
    "ko": "형태 ?"
   },
+  "fleet.session_panel.shell_cell": {
+   "en": "exec cell",
+   "ko": "exec 셀"
+  },
   "fleet.session_panel.short_ci_same_head": {
    "en": "CI record",
    "ko": "CI 기록"
