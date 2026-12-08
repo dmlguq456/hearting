@@ -5833,7 +5833,7 @@ _SEAT_UNRESOLVED = object()
 
 
 def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=None,
-                  steward_seat=_SEAT_UNRESOLVED, admit=None):
+                  steward_seat=_SEAT_UNRESOLVED, admit=None, chosen=None):
     """Raise (or extend) the session's steward marker with one evidence entry.
 
     ``source`` is required and says why the entry counts (`explicit` | `watch` |
@@ -5848,6 +5848,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`), and a
     list of entry keys (or of the entries a role it holds carries) moves those entries into this one
     (it inherits their `start_ts` and `ts`): a target re-armed or continued after a /clear, not a new choice.
+    ``chosen``: the time such a target was chosen when no entry is left to carry it (a re-arm: its watch's `armed_ts`).
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
@@ -5906,7 +5907,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         if start_ts is missing and source == "start":
             start_ts = ts
         # A target re-armed or continued (`admit` named its entries: a follow, a re-arm) keeps the time it was chosen.
-        chosen_ts = next((e["ts"] for e in previous_entries if absorbed and isinstance(e, dict) and e.get("ts")), ts)
+        chosen_ts = next((e["ts"] for e in previous_entries if absorbed and isinstance(e, dict) and e.get("ts")),
+                         (absorbed and chosen) or ts)
         targets[key] = {"harness": to.get("harness"), "session_id": to.get("session_id"),
                          "name": to.get("name"), "kind": kind, "ts": chosen_ts, "source": source}
         if start_ts is not missing:

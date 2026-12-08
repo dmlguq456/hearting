@@ -578,18 +578,20 @@ class UnwatchTest(f.GrantFixture):
 
     def test_a_rearm_keeps_an_entrys_time_and_brings_a_lost_one_back_as_a_new_target(self):
         """(r2 N1) The rewake hook's `rearm` and `steward on` re-mark the open watches with no new choice: child-b's entry
-        keeps the time it was chosen; child-a's, lost meanwhile, comes back as a new target and takes the waiting check
-        notice back, as a target chosen again does."""
+        keeps the time it was chosen; child-a's, lost meanwhile, comes back with the time its watch was armed (rv-2220 A
+        🟡1: never newer than a claim made since) and, as a target back again, takes the waiting check notice back."""
         check = self.real_check()
         marker = self.marker()
         del marker['targets']['child-a']
         self.marker_path.write_text(json.dumps(marker))
+        arm = json.loads(self.paths('child-a').arm.read_text())
+        self.paths('child-a').arm.write_text(json.dumps(dict(arm, armed_ts='2026-10-27T00:05:00Z')))
         check.register()
         old = check.waiting_notice()
         with mock.patch.object(self.ps, '_utc_now', return_value=later()):
             self.recover(WATCH_IDS['child-a'])
         entries = self.marker()['targets']
-        self.assertEqual((entries['child-b']['ts'], entries['child-a']['ts'] > f.TS), (f.TS, True))
+        self.assertEqual((entries['child-b']['ts'], entries['child-a']['ts']), (f.TS, '2026-10-27T00:05:00Z'))
         self.assertEqual(check.real._notice_record('owner', old)['state'], 'rejected')
 
     def test_held_check_or_delivery_locks_never_hold_the_grant_lock(self):
@@ -2547,9 +2549,8 @@ class _Takeover:
             self.panel(self.B, ('x', True))
         self.taken_over('x2')
 
-    def test_8d_after_as_own_clear_its_successors_second_notice_rearm_is_no_new_claim_either(self):
-        """A /clears first (seat handover A -> A2, A2 holds X through the relation); A2's re-arm as the release starts writes
-        a new entry of A2's own, renewed by a follow alone: the relation and that entry go, and A2 is told."""
+    def as_own_clear(self):
+        """A /clears first: the seat handover A -> A2, and A2 holds X through the relation. ``(harness, A2)``."""
         (harness, a1), a2 = self.A, self.A[1] + '2'
         with self.tidy.seat_lock(self.seat.key):
             self.ho.write_snapshot_locked(self.tidy.session_seat(self.seat, harness, a1), harness, a1, now=time.time())
@@ -2560,8 +2561,24 @@ class _Takeover:
         self.rows[:] = [row for row in self.rows if (row.harness, row.session_id) != self.A]
         self.session(a2, self.primary, harness=harness)
         self.assertEqual(self.winners(), {'x': a2})
-        with self.while_taking_over(self.second_notice, start=True):
+        return harness, a2
+
+    def test_8d_after_as_own_clear_its_successors_second_notice_rearm_is_no_new_claim_either(self):
+        """A /clears first (seat handover A -> A2, A2 holds X through the relation); A2's re-arm as the release starts writes
+        a new entry of A2's own, renewed by a follow alone: A's entry as the relation carries it, field for field (its times,
+        window, server and namespace). The relation and that entry go, and A2 is told."""
+        path = f.peer_message.steward_marker_path(*self.A)
+        marker = json.loads(path.read_text())
+        chosen = marker['targets']['x'] = dict(marker['targets']['x'], start_ts='2026-10-26T00:00:00Z', server='s-a', namespace='n-a')
+        path.write_text(json.dumps(marker))
+        (harness, a2), seen = self.as_own_clear(), []
+
+        def rearmed():
+            self.second_notice()
+            seen.append(json.loads(f.peer_message.steward_marker_path(harness, a2).read_text())['targets']['x'])
+        with self.while_taking_over(rearmed, start=True):
             self.panel(self.B, ('x', True))
+        self.assertEqual(seen, [chosen])   # (rv-2220 A 🟡4) start_ts, pane, server, namespace and ts move with the relation
         self.assertEqual((self.winners(), self.held((harness, a2)), self.watching()), ({'x': self.B[1]}, {'-'}, [(self.B[1], 'x')]))
         self.assertEqual((len(self.told_to((harness, a2))), self.told_to(self.A)), (1, []))
 
@@ -2662,9 +2679,9 @@ class _Takeover:
         self.assertEqual((self.winners(), self.held(self.A), self.told_to(self.A)), ({'x': self.A[1]}, {'x'}, []))
         self.assertIn((self.A[1], 'x'), self.watching())
 
-    def test_16_two_panels_checking_x_in_the_same_second_leave_it_to_one(self):
-        """(r2 N2) A and B each newly check X in the same second, and both read the claims before either release runs:
-        the first release lets the other go, and the second finds its own claim gone and lets nothing go."""
+    def same_second(self, order):
+        """A and B each newly check X in the same second, and both read the claims before either release runs; the releases
+        then run in ``order`` (1: A's SAVE letting B go first, -1: B's letting A go first). Each release's marker answer."""
         import session_shell
         self.panel(self.B, ('x', True))
         self.panel(self.B, ('x', False))   # nobody holds X now
@@ -2675,9 +2692,19 @@ class _Takeover:
             for who in (self.A, self.B):
                 session_shell._take_over(self.ps, *who, {}, [(self.h, 'x')], None)
         self.assertEqual([(a[:2], k['before']) for a, k in pending], [(self.B, stamp), (self.A, stamp)])
-        self.assertEqual([real(*a, **k)['marker'] for a, k in pending], ['removed', 'kept'])
+        return [real(*a, **k)['marker'] for a, k in pending[::order]]
+
+    def test_16_two_panels_checking_x_in_the_same_second_leave_it_to_one(self):
+        """(r2 N2) The first release lets the other go, and the second finds its own claim gone and lets nothing go."""
+        self.assertEqual(self.same_second(1), ['removed', 'kept'])
         self.assertEqual((self.winners(), self.held(self.A), self.held(self.B), self.watching()),
                          ({'x': self.A[1]}, {'-', 'x'}, {'-'}, [(self.A[1], 'x')]))
+
+    def test_16b_the_same_in_the_other_order_leaves_x_to_the_other_one(self):
+        """(r3 N2b) The releases in the other order: B's lets A go first, A's finds its own claim gone; X stays B's alone."""
+        self.assertEqual(self.same_second(-1), ['removed', 'kept'])
+        self.assertEqual((self.winners(), self.held(self.A), self.held(self.B), self.watching()),
+                         ({'x': self.B[1]}, {'-'}, {'-', 'x'}, [(self.B[1], 'x')]))
 
     def test_17_the_checks_cleared_holder_finds_no_newer_evidence_in_a_rearm_or_a_follow(self):
         """(r2 🟡4) A /cleared (the check's `_seat_cleared` reads that edge, nothing of A's after it); the rewake re-arm and
@@ -2731,6 +2758,101 @@ class _Takeover:
         with mock.patch.object(self.ps, '_live_keys', side_effect=arming):
             self.second_notice()
         self.assertEqual((self.ts(self.A), [w for w in self.watching() if w[0] == self.A[1]]), (f.TS, [(self.A[1], 'x')]))
+
+    # -- review r3 (rv-2220 A, 12-09): no automatic path takes X back; the orderings the r3 probes closed -----------------
+
+    def restore(self):
+        """`steward on`'s restore of A's open watches, a minute after B's claim: no new choice either."""
+        with mock.patch.object(self.ps, '_utc_now', return_value=later()), contextlib.redirect_stdout(io.StringIO()):
+            self.ps._restore_own_watch_roles(*self.A)
+
+    def test_20_a_rewake_rearm_after_the_release_read_as_watches_is_no_new_claim(self):
+        """(r3 N1b) A's re-arm lands after its release read A's watches, before the seat and grant locks: X still goes."""
+        real, done = self.ps._launch_entries_of, []
+
+        def launched(*args, **kwargs):   # the release's last read before its locks
+            if not done:
+                done.append(self.rearm())
+            return real(*args, **kwargs)
+        with mock.patch.object(self.ps, '_launch_entries_of', side_effect=launched):
+            self.panel(self.B, ('x', True))
+        self.assertEqual(len(done), 1)
+        self.taken_over()
+
+    def test_21_a_rewake_rearm_before_the_claims_are_read_is_no_new_claim(self):
+        """(r3 N1c) A's re-arm lands between B's watch and the claim table's read (8a's point): A's entry keeps X's time."""
+        real, done = f.fleet_steward.role_targets, []
+
+        def read(*args, **kwargs):
+            if kwargs.get('_claims') is not None and not done:
+                done.append(self.rearm())
+            return real(*args, **kwargs)
+        with mock.patch.object(f.fleet_steward, 'role_targets', side_effect=read):
+            self.panel(self.B, ('x', True))
+        self.assertEqual(len(done), 1)
+        self.taken_over()
+
+    def test_22_steward_on_restoring_as_watches_as_the_release_starts_is_no_new_claim(self):
+        """(r3 N1d) `steward on` re-marks A's open watches as A's release starts: X still goes."""
+        with self.while_taking_over(self.restore, start=True):
+            self.panel(self.B, ('x', True))
+        self.taken_over()
+
+    def test_23_after_as_own_clear_a_wait_of_its_successor_beside_the_follow_keeps_x(self):
+        """(r3 N7) 8d's world: A2's second-notice follow and A2's own `wait` on X both land as the release starts. The wait is
+        A2's later act, so X stays A2's (15 for A2), and A2 is told nothing."""
+        harness, a2 = self.as_own_clear()
+
+        def both():
+            self.second_notice()
+            self.waits((harness, a2), later(90))
+        with self.while_taking_over(both, start=True):
+            self.panel(self.B, ('x', True))
+        self.assertEqual((self.winners(), self.held((harness, a2)), self.told_to((harness, a2))), ({'x': a2}, {'x'}, []))
+        self.assertIn((a2, 'x'), self.watching())
+
+    def test_24_a_lost_entrys_rearm_after_the_takeover_comes_back_with_its_watchs_time(self):
+        """(rv-2220 A 🟡1, N6) A's X entry was let go for the 32-entry limit (room again since) while A's watch on X stays
+        open, so B's SAVE finds no claim of A's to take over. A's watcher dies and the rewake re-arms it: X comes back to A
+        with the time A's watch was armed, older than B's claim, so the screen stays B's and nobody is told. Likewise for
+        `steward on`; neither makes a new choice of X."""
+        path = f.peer_message.steward_marker_path(*self.A)
+        marker = json.loads(path.read_text())
+        del marker['targets']['x']
+        marker['targets']['y'] = {'harness': self.h, 'session_id': 'y', 'name': 'y', 'kind': 'watch', 'source': 'watch',
+                                  'ts': later(-30)}
+        path.write_text(json.dumps(marker))
+        self.panel(self.B, ('x', True))
+        told = list(self.told)
+        self.assertEqual((self.winners(), self.held(self.A), self.watching()),
+                         ({'x': self.B[1]}, {'y'}, sorted([(self.A[1], 'x'), (self.B[1], 'x')])))
+        for again in (self.rearm, self.restore):
+            again()
+            self.assertEqual((self.winners(), self.held(self.A), self.ts(self.A), self.told), ({'x': self.B[1]}, {'x', 'y'}, f.TS, told))
+
+    def test_25_a_follow_its_holder_let_go_of_meanwhile_arms_nothing_beside_the_watch_it_found(self):
+        """(rv-2220 A 🟡3) A's second-notice follow finds A's other open watch on X (armed after it looked), and under the grant
+        lock A no longer names X (its entry went for the 32-entry limit meanwhile). The follow is refused right there: no
+        fresh watch, observer or ledger row of its own; the watch it found stands (0)."""
+        path, other = f.peer_message.steward_marker_path(*self.A), 'e' * 16
+        marker = json.loads(path.read_text())
+        marker['targets'].update({f't{n:02d}': {'harness': self.h, 'session_id': f't{n:02d}', 'name': f't{n:02d}', 'kind': 'watch',
+                                                'source': 'watch', 'ts': f'2026-11-01T00:00:{n:02d}Z'} for n in range(31)})
+        path.write_text(json.dumps(marker))
+
+        def meanwhile():   # the follow's target read: after it looked for a watch like its own and for A's entry on X
+            arm = json.loads(self.ps._watch_paths(self.first, self.root).arm.read_text())
+            self.ps._watch_paths(other, self.root).arm.write_text(json.dumps(dict(arm, watch_id=other)))
+            self.assertTrue(f.peer_message.grant_steward(*self.A, {'harness': self.h, 'session_id': 'y', 'name': 'y'}, 'watch',
+                                                         later(), source='watch', steward_seat=None)['written'])
+            self.assertNotIn('x', self.held(self.A))
+        self.on_resolve, spawned = meanwhile, len(self.spawned)
+        with mock.patch.object(self.ps, '_record', wraps=self.ps._record) as record:
+            self.second_notice()
+        self.assertEqual(({watch_id for watch_id, _arm in self.ps._watch_entries(self.root)}, record.call_count,
+                          [argv[argv.index('--watch-id') + 1] for argv in self.spawned[spawned:]]),
+                         ({self.first, other}, 0, [other]))
+        self.assertEqual(([w for w in self.watching() if w[0] == self.A[1]], 'x' in self.held(self.A)), ([(self.A[1], 'x')], False))
 
 
 class ClaudeToCodexTakeoverTest(_Takeover, f.GrantFixture):
