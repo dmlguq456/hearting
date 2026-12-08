@@ -221,7 +221,11 @@ def _keep(row, agents):
 
 
 def assign(sessions):
-    """Collect normal inventory before attempting the nonblocking shared writer."""
+    """Collect normal inventory before attempting the nonblocking shared writer.
+
+    Once the numbers are published and the lock released, a pane header that still shows
+    another number is redrawn (``herdr_projection.refresh_observed_tag_metadata``): only such
+    panes, each re-checked right before its send, within a bounded time."""
     from . import session_registry
     try:
         try:
@@ -235,10 +239,16 @@ def assign(sessions):
             with session_registry._STEADY_LOCK:
                 carried = {held for (_, viewer), held in viewers.items()
                            if viewer in session_registry._STEADY_UNCONFIRMED}
-        return _assign(live, agents, baseline=baseline,
-                       viewers=viewers, carried=carried)
+        returned = _assign(live, agents, baseline=baseline,
+                           viewers=viewers, carried=carried)
     except (OSError, ValueError, TypeError, ImportError):
         return []
+    try:
+        from .herdr_projection import refresh_observed_tag_metadata
+        refresh_observed_tag_metadata(returned)
+    except Exception:
+        pass  # display only: a failed redraw never costs the pass its numbers
+    return returned
 
 
 def assign_observed(harness, sid, *, pane_id=None, pid=None, proc_start=None):
@@ -503,17 +513,3 @@ def _assign(live, agents, *, observed_only=False, baseline=None, lineage=None, v
         return returned
     except (OSError, ValueError, TypeError, ImportError):
         return []  # observation must not block any session or consumer
-
-
-def refresh(sessions):
-    """Native metadata callers retain assignment followed by pane projection.
-
-    Fleet publishes assign() results first and sends pane writes through its
-    existing detail worker instead of serializing them in basic collection.
-    """
-    agents = assign(sessions)
-    try:
-        from .herdr_projection import refresh_tag_metadata
-        refresh_tag_metadata(agents)
-    except (OSError, ValueError, TypeError, ImportError):
-        pass

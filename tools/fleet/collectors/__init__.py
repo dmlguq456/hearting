@@ -817,11 +817,11 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
         observations["answer-waits"] = _observation_health(
             job_key, "answer-waits", "%s: %s" % (type(exc).__name__, str(exc)[:160]))
 
-    # One shared live assignment pass; peer trailers and Herdr read the same snapshot.
-    tag_metadata = []
+    # One shared live assignment pass; peer trailers and Herdr read the same snapshot. It ends by
+    # redrawing a Herdr pane header that still shows another number.
     try:
         from ..session_tags import assign
-        tag_metadata = assign(sessions)
+        assign(sessions)
     except Exception:
         pass
     try:
@@ -1290,7 +1290,7 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
         degradations=degradations, pending_delivery=pending_delivery,
         malformed=malformed,
         resource_diagnostics=copy.deepcopy(resource_diagnostics),
-        observations=observations, tag_metadata=copy.deepcopy(tag_metadata),
+        observations=observations,
         display_snapshot=display_snapshot,
         answer_waits=fleet_answer_waits,
     )

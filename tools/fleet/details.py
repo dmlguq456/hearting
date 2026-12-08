@@ -591,13 +591,12 @@ def _copy_for_enrichment(snapshot, *, required_only):
         value.sessions, value.jobs, value.route_entities = copy.deepcopy(
             (snapshot.sessions, snapshot.jobs, snapshot.route_entities), memo)
     else:
-        # Optional titles mutate resources and pane metadata as well as session/job
-        # rows. Copy them together to preserve aliases (job.resource_children).
+        # Optional titles mutate resources as well as session/job rows. Copy them
+        # together to preserve aliases (job.resource_children).
         # node_evidence, usage, memory and display observations are only read;
         # enrichment replaces fields such as degradations rather than editing them.
-        (value.sessions, value.jobs, value.route_entities, value.resources,
-         value.tag_metadata) = copy.deepcopy((snapshot.sessions, snapshot.jobs,
-            snapshot.route_entities, snapshot.resources, snapshot.tag_metadata))
+        (value.sessions, value.jobs, value.route_entities, value.resources) = copy.deepcopy(
+            (snapshot.sessions, snapshot.jobs, snapshot.route_entities, snapshot.resources))
     value.observations = dict(snapshot.observations or {})
     return value
 
@@ -955,10 +954,6 @@ def _enrich(snapshot, *, include_report_verification=True, required=True,
             "observed_at": time.time(),
         }
         value.observations = observations
-        # Pane metadata only: no runtime identity/lifecycle writes. The input was
-        # published with basic rows; slow panes occupy this existing detail worker.
-        from .herdr_projection import refresh_observed_tag_metadata
-        refresh_observed_tag_metadata(value.tag_metadata)
     if not include_report_verification:
         _strip_report_verification(value)
     for row in sessions + jobs:

@@ -1828,7 +1828,9 @@ remain. Earlier readers ignore held numbers.
 
 Full collections happen in the Fleet window, `fleet --once/--json`, the session
 shell's Fleet and ROUTES/STATUS popup backends, tidy's idle-route check, and
-the human-wait cache producer when it builds a display view. Narrow writes
+the human-wait cache producer when it builds a display view. Each one then
+redraws a Herdr pane header that still shows another number, so a resting
+window shows its moved number without its own hook. Narrow writes
 come from the Claude and Codex projection hooks, the OpenCode publisher, shell
 binding publication, `peer-steward start`, and tidy seat inheritance. A new
 invocation uses the new version when its launcher resolves the current
