@@ -97,6 +97,18 @@ def _closed_native_capacity(status, metadata, *, jobs=None, lines=None):
         return False
 
 
+def exited_native_capacity(jobs, attempt_id):
+    """The quota reset when an exited attempt's own log ends on the native usage-limit result, else None.
+    The early-death watch asks first: its short-line scan skips a Claude stream-json 429 result line."""
+    try:
+        import dispatch_replacement as DR
+        fields, meta = DR._rows(Path(jobs).read_text(encoding="utf-8").splitlines())[attempt_id]
+        terminal = DR.terminal_observation(fields, meta)
+        return str(terminal.get("quota_reset_epoch") or "") if native_capacity_terminal(terminal, meta) else None
+    except Exception:
+        return None  # an unreadable row or log keeps the watch's own reading
+
+
 class ContinuationDecision(NamedTuple):
     allowed: bool
     state: str
@@ -235,9 +247,9 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
             return 'capacity'
         if DR._frame_rule_top(jobs, meta):
             return DR.FRAME_CAPACITY
-        if DR._frame_pair_rotation_verified(jobs, meta):
-            # A verified rotated alternative uses ordinary capacity recovery; it
-            # does not claim the frame rule's top-to-deep transition.
+        if DR._frame_pair_rotation_verified(jobs, meta) or DR._frame_model_pinned(meta):
+            # A verified rotated alternative, or a leg whose parent pinned a model (the route's selector
+            # runs it), uses ordinary capacity recovery; it does not claim the frame rule's top-to-deep transition.
             return 'capacity'
     if (meta.get('worker_type') == 'frame' and status == 'done' and meta.get('launch_started') == '1'
             and not capacity_row and not readable_result(meta) and not verdict_pass(meta)):
