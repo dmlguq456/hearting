@@ -2056,10 +2056,12 @@ class _TargetClear:
         self.assertEqual((self.targets_of('a1'), self.winners(), self.observed_role()),
                          ({sid}, {sid: 'a1'}, [(sid, sid, 'live')]))
 
-    def assert_not_followed(self):
-        paths = self.ps._watch_paths(self.first, self.root)
-        self.assertEqual((self.ps._read_json(paths.observation)['reason'], paths.receipt.exists(), self.spawned,
-                          self.targets_of('a1')), ('target-session-changed-unconfirmed', False, [], {'x'}))
+    def assert_not_followed(self, why):
+        """Unconfirmed for ``why`` (the observation's one word): no receipt, no follow, A1's marker as it was."""
+        observation = self.ps._read_json(self.ps._watch_paths(self.first, self.root).observation)
+        self.assertEqual((observation['reason'], observation.get('unconfirmed'),
+                          self.ps._watch_paths(self.first, self.root).receipt.exists(), self.spawned, self.targets_of('a1')),
+                         ('target-session-changed-unconfirmed', why, False, [], {'x'}))
 
     def test_23a_a_persons_clear_with_no_booking_goes_on_with_the_new_session(self):
         new = self.new_id('x2')
@@ -2084,7 +2086,7 @@ class _TargetClear:
         self.opened(new, 'clear', before='x')
         self.runs(new, service=True)
         self.runner_pass()
-        self.assert_not_followed()
+        self.assert_not_followed('window')
 
     def test_23d_an_opencode_child_session_the_tui_shows_is_no_successor_and_a_new_session_is(self):
         if self.h != 'opencode':
@@ -2093,7 +2095,7 @@ class _TargetClear:
         self.opened('ses_child', 'startup', before='x')
         self.runs('ses_child')
         self.runner_pass()
-        self.assert_not_followed()
+        self.assert_not_followed('child')
         self.opened('ses_new', 'startup', before='ses_child')  # then `/new`
         self.runs('ses_new')
         self.runner_pass()
@@ -2105,7 +2107,7 @@ class _TargetClear:
         self.runs(new)  # the process proves X2 (Fleet lists it) before its hook wrote the window's start row
         self.rows[-1], self.current = SimpleNamespace(harness=self.h, session_id=new, cwd=str(self.primary)), new
         self.runner_pass()
-        self.assert_not_followed()
+        self.assert_not_followed('unjoined')
         self.opened(new, 'clear', before=new)
         self.runner_pass()
         self.assert_followed_to(new)
@@ -2133,7 +2135,7 @@ class _TargetClear:
         self.opened(resumed, 'resume', before='x')
         self.runs(resumed)
         self.runner_pass()
-        self.assert_not_followed()
+        self.assert_not_followed('supervised')
         self.assertEqual((self.targets_of('a2'), self.observed_role('a2')), ({resumed}, [(resumed, resumed, 'live')]))
 
     def test_23h_the_watchs_own_steward_resumed_in_the_target_window_is_no_successor(self):
@@ -2141,18 +2143,54 @@ class _TargetClear:
         process proves nothing it could be told apart by): S does not come to watch itself."""
         steward = self.new_id('s1')
         self.armed_on_its_process(**{steward: None})
-        paths = self.ps._watch_paths(self.first, self.root)
-        arm = json.loads(paths.arm.read_text())
-        paths.arm.write_text(json.dumps({**arm, 'steward': {'harness': self.h, 'session_id': steward, 'project': 'alpha'}}))
-        self.assertTrue(f.peer_message.grant_steward(self.h, steward, arm['agent'], 'watch', f.TS, source='watch',
-                                                     steward_seat=self.seat)['written'])
-        self.opened(steward, 'resume', before='x')
-        self.rows.pop()  # S has no Fleet row of its own here: only the target's process proves S
-        self.runs(steward)
+        self.watched_by(steward)
+        self.resumed_alone(steward)
         self.runner_pass()
-        self.assert_not_followed()
-        marker = f.peer_message.steward_marker_path(self.h, steward)
-        self.assertEqual(set(json.loads(marker.read_text())['targets']), {'x'})
+        self.assert_not_followed('supervised')
+        self.assertEqual(self.marker_of(steward), {'x'})
+
+    def watched_by(self, steward):
+        """The first watch's steward is <harness>:<steward>, a session of the target's own harness in its own window
+        (``self.own_seat``), its marker naming X."""
+        paths, self.own_seat = self.ps._watch_paths(self.first, self.root), self.tidy.Seat('pane', 'd1' * 8)
+        arm = json.loads(paths.arm.read_text())
+        paths.arm.write_text(json.dumps({**arm, 'steward_seat': self.own_seat.as_dict(),
+                                         'steward': {'harness': self.h, 'session_id': steward, 'project': 'alpha'}}))
+        self.assertTrue(f.peer_message.grant_steward(self.h, steward, arm['agent'], 'watch', f.TS, source='watch',
+                                                     steward_seat=self.own_seat)['written'])
+
+    def marker_of(self, steward, harness=None):
+        path = f.peer_message.steward_marker_path(harness or self.h, steward)
+        return set(json.loads(path.read_text())['targets']) if path.exists() else None
+
+    def resumed_alone(self, sid):
+        """In X's window the person resumes <sid>; no other window's process proves it (its own window is gone)."""
+        self.opened(sid, 'resume', before='x')
+        self.rows.pop()
+        self.runs(sid)
+
+    def steward_cleared(self, old, new, seat):
+        """<harness>:<old>'s own /clear in its window ``seat``: the real seat handover (test_5); <new> holds its role and
+        has no marker of its own."""
+        with self.tidy.seat_lock(seat.key):
+            self.ho.write_snapshot_locked(self.tidy.session_seat(seat, self.h, old), self.h, old, now=time.time())
+        self.tidy._append_ledger_entry(seat, {'ts': time.time(), 'harness': self.h, 'sid': new, 'event': 'start',
+                                              'source': 'clear'})
+        with self.tidy.seat_lock(seat.key):
+            self.ho._record_locked(seat, self.h, new, 'start', 'clear', time.time())
+        self.assertEqual((self.ho.chain_end(self.h, old), self.marker_of(new)), ((new, 'successor'), None))
+
+    def booked_clear(self, old, new, pane):
+        """<harness>:<old>'s /clear in another window ``pane``, confirmed as `clear` confirms X's: one succession edge."""
+        window = self.tidy._pane_seat_of(pane, endpoint='')
+        self.tidy.record_event(window, self.h, old, 'start', source='startup', cwd=str(self.primary), now=time.time() - 10)
+        self.booking._write_reservation({
+            'schema': 1, 'nonce': 'n-' + new, 'status': 'reserved', 'created': time.time() - 5, 'seat': window.as_dict(),
+            'harness': self.h, 'sid': old, 'observed': {'sid': new, 'harness': self.h, 'at': time.time()}})
+        self.tidy.record_event(window, self.h, new, 'start', source='clear', cwd=str(self.primary), now=time.time())
+        with self.tidy.seat_lock(window.key):
+            self.assertTrue(self.tidy._record_tidy_clear_succession_locked(window, self.h, new, time.time()))
+        self.assertEqual(self.ho.chain_end(self.h, old), (new, 'successor'))
 
     def test_23i_a_session_another_process_runs_too_is_no_successor(self):
         """(🟡2) Y, nobody's target, runs live in another window too: two processes prove it, so a follow could not
@@ -2162,7 +2200,83 @@ class _TargetClear:
         self.opened(resumed, 'resume', before='x')
         self.runs(resumed, elsewhere=True)
         self.runner_pass()
-        self.assert_not_followed()
+        self.assert_not_followed('shared')
+
+    # -- closure review R2 of #2213 (12-08): no session in any steward's lineage or any steward's target's -------------
+
+    def test_23j_the_watchs_stewards_successor_resumed_in_the_target_window_is_no_successor(self):
+        """(R2 V1) The watch's steward S cleared to S2, which holds S's role with no marker of its own yet; S2's window is
+        gone. In X's window the person resumes S2: S does not come to watch its own successor."""
+        steward, successor = self.new_id('s1'), self.new_id('s2')
+        self.armed_on_its_process(**{successor: None})
+        self.watched_by(steward)
+        self.steward_cleared(steward, successor, self.own_seat)
+        self.resumed_alone(successor)
+        self.runner_pass()
+        self.assert_not_followed('supervised')
+        self.assertEqual((self.marker_of(steward), self.marker_of(successor)), ({'x'}, None))
+
+    def test_23k_another_stewards_successor_resumed_in_the_target_window_is_no_successor(self):
+        """(R2 V1b) Another steward B cleared to B2, which holds B's role over Y; B2 is resumed in X's window."""
+        other, successor, held = self.new_id('b1'), self.new_id('b2'), self.new_id('y')
+        seat = self.tidy.Seat('pane', 'c2' * 8)
+        self.assertTrue(f.peer_message.grant_steward(self.h, other, {'harness': self.h, 'session_id': held, 'name': held,
+                                                                     'pane': '%o'}, 'watch', f.TS, source='watch',
+                                                     steward_seat=seat)['written'])
+        self.armed_on_its_process(**{successor: None})
+        self.steward_cleared(other, successor, seat)
+        self.resumed_alone(successor)
+        self.runner_pass()
+        self.assert_not_followed('supervised')
+        self.assertEqual((self.marker_of(other), self.marker_of(successor)), ({held}, None))
+
+    def test_23l_the_stewards_old_id_and_another_stewards_targets_successor_are_no_successors(self):
+        """The watch is S2's (S cleared to S2), and in X's window the person resumes S, S2's old ID; then Y2, which Y, A2's
+        target, cleared to in its own window (now gone). Neither is followed; nothing moves."""
+        steward, successor, held, next_held = self.new_id('s1'), self.new_id('s2'), self.new_id('y'), self.new_id('y2')
+        self.settings(limit=3)  # A1, S (OpenCode's own rows place it in the repository) and A2
+        self.armed_on_its_process(**{steward: None, next_held: None})
+        self.watched_by(steward)
+        self.steward_cleared(steward, successor, self.own_seat)
+        paths = self.ps._watch_paths(self.first, self.root)  # the watch as a follow armed it for the holder now
+        paths.arm.write_text(json.dumps({**json.loads(paths.arm.read_text()),
+                                         'steward': {'harness': self.h, 'session_id': successor, 'project': 'alpha'}}))
+        self.resumed_alone(steward)
+        self.runner_pass()
+        self.assert_not_followed('old-id')
+        granted = f.peer_message.grant_steward('claude', 'a2', {'harness': self.h, 'session_id': held, 'name': held,
+                                                                'pane': '%o'}, 'watch', f.TS, source='watch',
+                                               steward_seat=self.tidy.Seat('pane', 'c2' * 8))
+        self.assertTrue(granted['written'], granted)
+        self.booked_clear(held, next_held, '%o')
+        self.tidy.record_event(self.window, self.h, next_held, 'start', source='resume', cwd=str(self.primary),
+                               now=time.time())
+        self.runs(next_held)
+        self.runner_pass()
+        self.assert_not_followed('supervised')
+        self.assertEqual((self.marker_of(steward), self.targets_of('a2')), ({'x'}, {held}))
+
+    def test_23m_a_file_in_a_marker_folder_that_is_no_marker_is_skipped_and_an_unreadable_one_holds(self):
+        """(R2 🟡1, V4) A `*.json` that is no marker is skipped there, as the screen and the check skip it; one that
+        cannot be read at all might name the session, so the change stays unconfirmed (`marker-unreadable`) until it goes."""
+        new = self.new_id('x2')
+        self.armed_on_its_process(**{new: None})
+        folder = f.peer_message.peer_state_root() / 'peer-steward' / 'claude'
+        (folder / 'list.json').write_text('[]')
+        (folder / 'torn.json').write_text('{"half')
+        unreadable = folder / 'held.json'
+        unreadable.write_text('{}')
+        unreadable.chmod(0)
+        self.addCleanup(lambda: unreadable.exists() and unreadable.chmod(0o600))
+        if os.access(unreadable, os.R_OK):
+            self.skipTest('this user reads every file')
+        self.opened(new, 'clear', before='x')
+        self.runs(new)
+        self.runner_pass()
+        self.assert_not_followed('marker-unreadable')
+        unreadable.unlink()
+        self.runner_pass()
+        self.assert_followed_to(new)
 
 
 class ClaudeTargetClearTest(_TargetClear, f.GrantFixture):
