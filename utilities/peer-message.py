@@ -5756,6 +5756,17 @@ def _steward_grant_lock(wait=10.0):
             os.close(fd)
 
 
+def _window(pane, server):
+    """A window as `peer_address.started_pane_address` qualifies it, `start`'s or a `wait`'s: a bare tmux pane
+    is on this caller's tmux server, and `default` (an unnamed `wait`'s label) this caller's Herdr one."""
+    import peer_address, terminal_surface  # noqa: E401
+    server = str(server or "default")
+    if terminal_surface.is_tmux_pane(pane) and server[:5] != "tmux:":
+        server = "tmux:" + (terminal_surface.tmux_address(pane)[1] or terminal_surface.tmux_socket() or "default")
+    endpoint = peer_address.caller_endpoint(server=None if server == "default" or server[:5] == "tmux:" else server)
+    return peer_address.started_pane_address({"pane": pane, "server": server if server[:5] == "tmux:" else endpoint["server"]}, endpoint), endpoint["server"]
+
+
 def _steward_check(name, *args, **kwargs):
     """Best-effort call into ``steward_check`` (the periodic check schedule). A missing
     module or any failure there never fails a grant or a release."""
@@ -5768,9 +5779,8 @@ def _steward_check(name, *args, **kwargs):
 
 def _check_on(harness, session_id):
     """Put this holder's steward check on (``steward_check.register``) before its marker is
-    written; False only when that registration failed (a passing failure: the next grant
-    tries again). Without the schedule module or a completion carrier for the harness
-    (``steward_check.duty_intent``) there is no check, and a grant proceeds as before."""
+    written; False only when that registration failed (the next grant tries again). Without the schedule
+    module or a completion carrier (``steward_check.duty_intent``) there is no check; a grant proceeds."""
     try:
         import steward_check
     except ImportError:
@@ -5844,7 +5854,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
               "limit": None, "reason": None}
     if not session_id or source not in _STEWARD_SOURCES:
         return result
-    seat, chose = None, []  # `chose`: the holder repository of a new target, taken back after the locks
+    seat, chose = None, []  # `chose`: the take-back of a new target's waiting notice, joined after the locks
     path = steward_marker_path(harness, session_id)
 
     def write_locked(repository=None):
@@ -5872,13 +5882,13 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         key = to.get("session_id") or to.get("name") or "-"
         previous_entries = [targets.get(key)]
         if to.get("session_id"):
-            # A later observed SID completes the name-only entry `start` wrote for the window it is seen
-            # in now, whatever name a `wait` reports (as `release_steward_target` reads launch entries):
-            # the same pane and server, and a launched process proven gone means a reused pane id.
+            # A later SID completes the name-only entry `start` wrote for the same window (`_window`), whatever
+            # name a `wait` reports; a launched process proven gone means the pane id was reused.
             for previous_key, entry in list(targets.items()):
                 if (previous_key != key and isinstance(entry, dict) and not entry.get("session_id")
-                        and entry.get("harness") == to.get("harness") and to.get("pane")
-                        and entry.get("pane") == to["pane"] and (entry.get("server") or to.get("server")) == to.get("server")
+                        and entry.get("harness") == to.get("harness")
+                        and (seen := _window(entry.get("pane"), entry.get("server") or to.get("server")))[0]
+                        and seen == _window(to.get("pane"), to.get("server"))
                         and not (entry.get("start_process") and process_identity_disposition(*entry["start_process"]) == "dead")):
                     previous_entries.append(entry)
                     targets.pop(previous_key)
@@ -5923,7 +5933,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         # destructive-ok: reason=atomic publish of the rewritten steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
         os.replace(tmp, path)
         if source != "explicit" and not any(previous_entries):  # a new target: the steward chose again
-            chose.append(data.get("repository"))
+            chose.append(_steward_check("chose_again", harness, session_id, target=(to.get("harness"),
+                         to.get("session_id")), target_cwd=target_cwd, repository=data.get("repository")))
         return True
 
     def decide_and_write():
@@ -6007,9 +6018,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         return result
     if result["status"] in ("granted", "extended") and result["written"]:
         observe_steward_resume(harness, session_id)
-    if chose and result["written"]:  # after the seat and grant locks: the take-back waits on its own
-        _steward_check("chose_again", harness, session_id, target=(to.get("harness"), to.get("session_id")),
-                       target_cwd=target_cwd, repository=chose[0])
+    if chose and chose[0]:  # after the seat and grant locks, for a second at most
+        chose[0].join(1.0)
     return result
 
 

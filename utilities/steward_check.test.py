@@ -1200,14 +1200,17 @@ class StewardCheckRetireTest(CheckBase):
 
 
 class StewardCheckChosenAgainTest(CheckBase):
-    """Scene 11: when the steward chooses its targets again (`chose_again`, called by the grant
-    and the release that change the marker), a check notice still pending is taken back.
+    """Scene 11: when the steward chooses its targets again (`chose_again`, called under the grant's
+    or the release's locks, joined after them), a check notice still pending is taken back.
 
     The notice goes through the real carrier; delivery checks nothing of the targets."""
 
-    def chose_again(self, now, **where):
-        with mock.patch.object(SC, "_now", return_value=now):
-            SC.chose_again(HARNESS, SID, **where)
+    def chose_again(self, **where):
+        """Under the choice's locks, then joined after them, as `grant_steward` and the release do."""
+        worker = SC.chose_again(HARNESS, SID, **where)
+        if worker is not None:
+            worker.join(5)
+        return worker
 
     def delivered(self):
         claimed, _count = sweep.sweep_deliver(self.tmp, CARRIER, SID)
@@ -1215,8 +1218,9 @@ class StewardCheckChosenAgainTest(CheckBase):
         return len(claimed)
 
     def test_a_pending_notice_is_taken_back_and_one_current_notice_follows(self):
-        """Live or finished targets: the old notice never arrives (the carrier is refused), the next
-        due check sends one, and a quiet role then stays quiet."""
+        """Live or finished targets: the old notice is rejected at once (the carrier never hands it
+        over), the runner's next pass unsends it and counts from then, the next due check sends one,
+        and a quiet role then stays quiet."""
         for state in ("working", "done"):
             with self.subTest(state=state):
                 self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
@@ -1226,20 +1230,20 @@ class StewardCheckChosenAgainTest(CheckBase):
                 self.register()
                 self.step(T0 + INTERVAL)
                 record = self.record()
-                self.chose_again(T0 + INTERVAL + 50)
-                self.assertEqual((self.obs()["phase"], self.obs()["reason"], self.obs()["anchor"]),
-                                 ("scheduled", "targets-changed", T0 + INTERVAL + 50))
+                self.chose_again()
                 self.assertEqual(SC._notice_record(SID, record["delivery_id"])["state"], "rejected")
-                self.assertFalse(session_notice.notice_is_current(record))
                 self.assertEqual(self.delivered(), 0)
-                self.chose_again(T0 + INTERVAL + 60)  # nothing pending: nothing more
-                self.assertEqual(self.obs()["anchor"], T0 + INTERVAL + 50)
-                self.step(T0 + 2 * INTERVAL + 49)
+                self.chose_again()  # nothing pending now: nothing more
+                self.assertEqual(SC._notice_record(SID, record["delivery_id"])["state"], "rejected")
+                observation = self.step(T0 + INTERVAL + 100)["observation"]
+                self.assertEqual((observation["phase"], observation["reason"], observation["anchor"]),
+                                 ("scheduled", "notice-rejected", T0 + INTERVAL + 100))
+                self.step(T0 + 2 * INTERVAL + 99)
                 self.assertEqual(self.notify.call_count, 1)
-                self.step(T0 + 2 * INTERVAL + 50)
+                self.step(T0 + 2 * INTERVAL + 100)
                 self.assertEqual((self.notify.call_count, self.delivered()), (2, 1))
-                self.step(T0 + 2 * INTERVAL + 150)
-                self.step(T0 + 3 * INTERVAL + 200)
+                self.step(T0 + 2 * INTERVAL + 200)
+                self.step(T0 + 3 * INTERVAL + 300)
                 self.assertEqual(self.notify.call_count, 2 if state == "done" else 3)
 
     def test_a_notice_already_out_is_left_to_the_carrier(self):
@@ -1259,7 +1263,7 @@ class StewardCheckChosenAgainTest(CheckBase):
                     pending_delivery.claim(self.tmp, SID, delivery_id, claim_owner="hook", lease_seconds=3600)
                     if out == "sent-ambiguous":
                         pending_delivery.mark_sent_ambiguous(self.tmp, SID, delivery_id, claim_owner="hook")
-                    self.chose_again(T0 + INTERVAL + 50)
+                    self.chose_again()
                     self.assertEqual((self.obs()["phase"], pending_delivery.read(self.tmp, SID, delivery_id)["state"]),
                                      ("notified", out))
                     pending_delivery.ack(self.tmp, SID, delivery_id, acked_by="transcript")
@@ -1280,28 +1284,48 @@ class StewardCheckChosenAgainTest(CheckBase):
                     SC._THROTTLE.clear()
                     self.register()
                     self.step(T0 + INTERVAL)
-                    self.chose_again(T0 + INTERVAL + 50, target_cwd=cwd, repository=repository)
-                    self.assertEqual(self.obs()["phase"], "notified" if kept else "scheduled")
+                    self.chose_again(target_cwd=cwd, repository=repository)
+                    self.assertEqual(self.record()["state"], "pending" if kept else "rejected")
                     self.assertEqual(self.delivered(), 1 if kept else 0)
 
-    def test_a_change_between_taking_back_and_rescheduling_is_kept(self):
-        """The take-back runs after the grant's locks: a `steward check` landing between rejecting the
-        notice and rescheduling keeps its own record (`expected_phases`), and a second choice finds
-        nothing left to take back."""
+    def test_the_notice_waiting_at_the_choice_is_the_one_taken_back(self):
+        """Its id is read under the choice's locks: a notice the runner made after that is not taken."""
         self.register()
         self.step(T0 + INTERVAL)
-        retire = SC._retire_notice
+        made_before = self.obs()["notice_delivery_id"]
+        with mock.patch.object(SC.threading.Thread, "start"):  # the take-back has not run yet
+            worker = SC.chose_again(HARNESS, SID)
+        self.deliver_and_ack()  # the waiting notice arrives meanwhile, and a later one is made
+        self.step(T0 + INTERVAL + 100)
+        self.step(T0 + 2 * INTERVAL + 200)
+        made_after = self.obs()["notice_delivery_id"]
+        self.assertNotEqual(made_after, made_before)
+        worker.start()
+        worker.join(5)
+        self.assertEqual(SC._notice_record(SID, made_after)["state"], "pending")
 
-        def retire_then_check(*args):
-            taken = retire(*args)
-            self.check(T0 + INTERVAL + 40)
-            return taken
-        with mock.patch.object(SC, "_retire_notice", side_effect=retire_then_check):
-            self.chose_again(T0 + INTERVAL + 50)
+    def test_a_take_back_that_cannot_claim_in_time_lets_the_notice_go(self):
+        """Bounded as #2203 bounds a seat lock: claimed past its deadline, the notice is handed back."""
+        import time
+        self.register()
+        self.step(T0 + INTERVAL)
+        self.assertFalse(SC._retire_notice(SID, self.obs()["notice_delivery_id"], SC.duty_id(HARNESS, SID),
+                                           time.monotonic() - 1))
+        self.assertEqual((self.record()["state"], self.record().get("claim_owner")), ("pending", None))
+        time.sleep(0.2)  # the carrier's own retry spacing after a handed-back claim
+        self.assertEqual(self.delivered(), 1)
+
+    def test_a_steward_check_before_the_runner_keeps_its_record(self):
+        """A `steward check` landing between the take-back and the runner's next pass keeps its own
+        record, and a second choice finds nothing left to take back."""
+        self.register()
+        self.step(T0 + INTERVAL)
+        self.chose_again()
+        self.check(T0 + INTERVAL + 40)
+        self.step(T0 + INTERVAL + 100)
+        self.assertIsNone(self.chose_again())
         self.assertEqual((self.obs()["phase"], self.obs()["reason"], self.obs()["last_checked"]),
                          ("scheduled", "checked", T0 + INTERVAL + 40))
-        self.chose_again(T0 + INTERVAL + 60)
-        self.assertEqual((self.obs()["reason"], self.obs()["anchor"]), ("checked", T0 + INTERVAL + 40))
 
     def test_a_dropped_notice_takes_back_the_lab_runs_it_announced(self):
         self.seen = {"targets": [target(state="done")], "pending_messages": 0}
@@ -1315,10 +1339,11 @@ class StewardCheckChosenAgainTest(CheckBase):
             anchor = self.obs()["anchor"]
             self.step(anchor + INTERVAL)
             self.assertEqual([rid for rid, _count in self.obs()["lab_notified"]], ["r-old", "r-new"])
-            self.chose_again(anchor + INTERVAL + 50)
-            self.assertEqual([rid for rid, _count in self.obs()["lab_notified"]], ["r-old"])
+            self.chose_again()
             self.assertEqual(self.delivered(), 0)
-            self.step(anchor + 2 * INTERVAL + 50)  # the same quiet state, the run still unannounced
+            self.step(anchor + INTERVAL + 100)  # the runner unsends it
+            self.assertEqual([rid for rid, _count in self.obs()["lab_notified"]], ["r-old"])
+            self.step(anchor + 2 * INTERVAL + 100)  # the same quiet state, the run still unannounced
             self.assertEqual((self.notify.call_count, self.delivered()), (3, 1))
 
 
