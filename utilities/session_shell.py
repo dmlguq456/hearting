@@ -1773,10 +1773,11 @@ def _tell(steward, notices, ref):
 
 
 def _panel_board(binding, request):
-    """The panel's `e` on the memo board (12-08): ``open`` answers the board as it stands (made from the template the first time);
-    ``save`` writes the person's text only over the board it was read from (``sign``), else answers ``changed`` and writes nothing.
-    A save that changed lines tells each steward of the project once, by the steward popup's path, the changed lines alone
-    (``stewards``: how many; 0 is shown as no one to tell). An agent's own edit is a file edit and tells no one."""
+    """The panel's `e` on the memo board (12-08): ``open`` answers the board as it stands (made from the template the first time)
+    and the person's copy of it beside the board; ``save`` writes the copy's text only over the board it was read from (``sign``),
+    else answers ``changed`` and writes nothing (the copy stays). A save tells each steward of the project once, by the steward
+    popup's path, the changed lines alone (``stewards``: how many, in every save's answer; ``changed``: how many lines). An agent's
+    own edit is a file edit and tells no one."""
     import contextlib
     import io
     import time
@@ -1791,15 +1792,21 @@ def _panel_board(binding, request):
         return {"ok": False, "reason": "no-status"}
     if step == "open":
         return session_board.open_board(root)
-    saved = session_board.save_board(root, request.get("sign"), request.get("text"))
-    if not saved.get("ok") or not saved.get("changed"):
-        return saved
-    stewards = session_panel.board_stewards(named[0])
-    body = session_board.notice(saved["path"], saved["changed"])
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        steward = _peer_message("peer-steward.py")
-    steward._current_session_identity = lambda: (binding["sid"], binding["harness"])
-    lost = _tell(steward, [(h, s, body) for h, s in stewards], "board-panel")
+    text = session_board.read_copy(root, request.get("copy"))
+    if text is None:
+        return {"ok": False, "reason": "invalid-board"}
+    saved = session_board.save_board(root, request.get("sign"), text)
+    if not saved.get("ok"):
+        return {**saved, "copy": request["copy"]}          # (the person's text stays in its copy, beside the board)
+    os.unlink(request["copy"])
+    # Every save answers how many stewards there are; the changed lines (blank ones are none) are told to each once.
+    stewards, lost = session_panel.board_stewards(named[0]), False
+    if saved["changed"]:
+        body = session_board.notice(saved["path"], saved["changed"])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            steward = _peer_message("peer-steward.py")
+        steward._current_session_identity = lambda: (binding["sid"], binding["harness"])
+        lost = _tell(steward, [(h, s, body) for h, s in stewards], "board-panel")
     return {"ok": True, "path": saved["path"], "changed": len(saved["changed"]), "stewards": len(stewards), "lost": lost}
 
 
@@ -2039,10 +2046,9 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
         # 12-08 (the memo board, `fleet.session_board`): its summary lines stand where the STATUS popup's Fleet lines do.
         import time
         from fleet import session_board
-        from fleet.session_tags import assigned_tag
         try:
-            vm = _popup_view_model(binding["harness"], binding["sid"], "status")
-            rows = session_board.summary_rows(session_board.gather(vm, assigned_tag(binding["harness"], binding["sid"]), named[0], time.time()), columns)
+            root, vm = session_status._root(named[0], time.time()), _popup_view_model(binding["harness"], binding["sid"], "status")
+            rows = session_board.summary_rows(session_board.gather(vm, named[0], root, time.time()), columns) if root else []
         except Exception:  # noqa: BLE001 -- the board reads on without its summary
             if part == "fleet":
                 return {"ok": False, "reason": "no-fleet"}

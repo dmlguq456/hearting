@@ -2161,6 +2161,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
     const take={},kept={};
     for(const s of SECTIONS){take[s.name]=s.max;kept[s.name]=s.on;}
+    // 12-08 (the memo board; the person: "아냐 패널에 전부 동등한 위치로 뜨게해", and no part pushes another out): the tab is laid out as it is
+    // without BOARD, the frame's rows and every other part alike; BOARD then stands on a row left over (below), else not at all.
+    const boardWaits=kept.BOARD;kept.BOARD=false;
     // (the items each part of the lists shows: three at most, given up by `give` below)
     for(const e of lists)take[e.name+'_ITEMS']=e.items.length;
     const listShown=()=>lists.reduce((n,e)=>n+Math.min(take[e.name+'_ITEMS'],e.items.length),0);
@@ -2469,7 +2472,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         gave.push({undo,family});
       }
     };
-    const lowest=['MEM','MESSAGES','BACKLOG','BOARD','STATUS'];
+    const lowest=['MEM','MESSAGES','BACKLOG','STATUS'];
     // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows.
     const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,
       keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo]);
@@ -2596,6 +2599,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // the equipment is folded: a rule gives way before what is read, as the rule above the last row always did). What is left stands empty above
     // MESSAGES, where the panel's free rows stand (no other part takes it: a message that had folded stays folded, as the route box and the
     // question come first).
+    if(boardWaits&&need()<budget)kept.BOARD=true;
     let bottomRule=false,sessionRule=false,messagesShown=0,backlogShown=0,topSpare=0,messageHeld=0;
     if(side){
       const heldGit=keepGit&&keepHeld?heldGitRows:0;

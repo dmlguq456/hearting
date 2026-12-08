@@ -854,6 +854,10 @@
    "en": "%p percentage points",
    "ko": "%p 퍼센트포인트"
   },
+  "fleet.board.copies": {
+   "en": "{n} copy(ies) of your edit not saved · newest: {path}",
+   "ko": "저장 안 된 내 사본 {n} · 최신: {path}"
+  },
   "fleet.board.doing": {
    "en": "Doing",
    "ko": "하는 중"

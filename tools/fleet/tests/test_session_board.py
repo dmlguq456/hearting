@@ -83,6 +83,7 @@ class Template(Folder):
             self.assertEqual(self.board.read_text(encoding="utf-8"), TEMPLATE[lang])
             self.assertEqual((opened["ok"], opened["path"], opened["text"]), (True, str(self.board), TEMPLATE[lang]))
             self.assertEqual(opened["sign"], hashlib.sha256(TEMPLATE[lang].encode()).hexdigest())
+            self.assertEqual(Path(opened["copy"]).read_text(encoding="utf-8"), TEMPLATE[lang])     # (the person's copy to edit)
         # A board that stands is never made again.
         self.board.write_text("- mine\n", encoding="utf-8")
         self.assertEqual(self.op({"step": "open"})["text"], "- mine\n")
@@ -112,13 +113,22 @@ class Summary(Folder):
                                       ("c", ("opencode", B), self.cwd, now - 2 * 86400)):
             (cards / (name + ".json")).write_text(json.dumps({"author": {"harness": author[0], "sid": author[1]}, "cwd": str(cwd),
                                                               "authored_at_epoch": at, "body": body}), encoding="utf-8")
+        # Fleet's view: two repositories whose folders share a name (`hearting`, Fleet's project name for both: [x1] is the other's).
+        # Each line is this repository's by the same rule as the cards, requests and stewards: the sessions whose folder is in it.
+        routes = self.root / ".runtime" / "routes"
+        routes.mkdir(parents=True)
+        for rid in ("rt-mine-done", "rt-mine-old", "rt-mine-open"):
+            (routes / (rid + ".json")).write_text("{}", encoding="utf-8")
         vm = SimpleNamespace(
             sessions=({"tag": "74", "repo_id": "hearting", "title": "판 시안", "now": "표면 조사"},
                       {"tag": "d7", "repo_id": "hearting", "title": "탭", "now": ""},
-                      {"tag": "x1", "repo_id": "other", "title": "남의 일", "now": "다른 것"}),
-            repos=({"id": "hearting", "status": {"questions": 2}}, {"id": "other", "status": {"questions": 5}}),
-            routes=({"repo": "hearting", "state": "done", "result_at": now - 60}, {"repo": "hearting", "state": "done", "result_at": midnight - 60},
-                    {"repo": "other", "state": "done", "result_at": now - 60}, {"repo": "hearting", "state": "working", "result_at": None}))
+                      {"tag": "x1", "repo_id": "hearting", "title": "남의 저장소 일", "now": "다른 것"}),
+            questions=({"session_tag": "74"}, {"session_tag": "d7", "sent": True}, {"session_tag": "d7", "older": True},
+                       {"session_tag": None, "route_id": "rt-mine-open"}, {"session_tag": "x1"}, {"session_tag": None, "route_id": "rt-theirs"}),
+            routes=({"id": "rt-mine-done", "repo": "hearting", "state": "done", "result_at": now - 60},
+                    {"id": "rt-mine-old", "repo": "hearting", "state": "done", "result_at": midnight - 60},
+                    {"id": "rt-theirs", "repo": "hearting", "state": "done", "result_at": now - 60},
+                    {"id": "rt-mine-open", "repo": "hearting", "state": "working", "result_at": None}))
         records = {"rq-000001": ("codex:x", "claude:" + A, "open"), "rq-000002": ("codex:x", "claude:" + A, "final"),
                    "rq-000003": ("codex:x", "opencode:" + B, "partial"), "rq-000004": ("claude:" + A, "codex:other", "open")}
         repository = lambda cwd: "repo" if str(cwd).startswith(str(self.cwd)) else "other"
@@ -128,10 +138,10 @@ class Summary(Folder):
                     SimpleNamespace(harness="codex", session_id="other", cwd="/elsewhere")]), \
                 mock.patch.object(peer_request, "_index", lambda: {rid: record[:2] for rid, record in records.items()}), \
                 mock.patch.object(peer_request, "load", lambda rid: {"state": records[rid][2]}), \
-                mock.patch("fleet.session_tags.assigned_tag", lambda h, s: {A: "74", B: "d7"}.get(s)):
-            facts = session_board.gather(vm, "74", str(self.cwd), now)
+                mock.patch("fleet.session_tags.assigned_tag", lambda h, s: {A: "74", B: "d7", "other": "x1"}.get(s)):
+            facts = session_board.gather(vm, str(self.cwd), str(self.root), now)
         self.assertEqual(facts, {"sessions": [("74", "판 시안", "표면 조사"), ("d7", "탭", "")], "steps": [("74", "출판 전 검토")],
-                                 "questions": 2, "requests": 2, "routes": 1, "prs": [2192, 2190]})
+                                 "questions": 2, "requests": 2, "routes": 1, "prs": [2192, 2190]})   # (questions: [74]'s, and rt-mine-open's)
         with language("ko"):
             rows = [text(row) for row in session_board.summary_rows(facts, 40)]
         self.assertEqual(rows, ["하는 중     [74] 판 시안 · 표면 조사",
@@ -146,9 +156,23 @@ class Summary(Folder):
                 mock.patch.object(peer_request, "_index", side_effect=OSError("unreadable")), \
                 mock.patch.object(session_board, "card_steps", side_effect=ValueError("broken card")), \
                 mock.patch.object(session_board, "merged_today", side_effect=OSError("no git")):
-            partial = session_board.gather(vm, "74", str(self.cwd), now)
+            partial = session_board.gather(vm, str(self.cwd), str(self.root), now)
         self.assertEqual({k: partial[k] for k in ("steps", "requests", "prs", "questions", "routes")},
-                         {"steps": [], "requests": 0, "prs": [], "questions": 2, "routes": 1})
+                         {"steps": [], "requests": 0, "prs": [], "questions": 1, "routes": 1})
+        # Two real repositories with the same folder name: Fleet names both `api`, the summary of one has none of the other's.
+        from fleet.model import project_of
+        repos = [self.cwd / "work" / "api", self.cwd / "home" / "api"]
+        for repo in repos:
+            repo.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        self.assertEqual(project_of(str(repos[0])), project_of(str(repos[1])))
+        named = SimpleNamespace(sessions=({"tag": "a1", "repo_id": project_of(str(repos[0])), "title": "A의 일", "now": ""},
+                                          {"tag": "b1", "repo_id": project_of(str(repos[1])), "title": "남의 저장소 일", "now": ""}))
+        with mock.patch.object(steward_collector, "_projection_sessions", lambda: [SimpleNamespace(harness="claude", session_id="sa", cwd=str(repos[0])),
+                                                                                    SimpleNamespace(harness="claude", session_id="sb", cwd=str(repos[1]))]), \
+                mock.patch("fleet.session_tags.assigned_tag", lambda h, s: {"sa": "a1", "sb": "b1"}[s]), \
+                mock.patch.object(session_board, "merged_today", lambda cwd, now: []):
+            self.assertEqual(session_board.gather(named, str(repos[0]), str(self.root), now)["sessions"], [("a1", "A의 일", "")])
         # Nothing at all: each line says so; and nothing of it is written to the board.
         with language("en"):
             rows = [text(row) for row in session_board.summary_rows({}, 60)]
@@ -162,8 +186,8 @@ const pv=require(process.argv[1]),P=text=>({text});
 const doc=(word,extra)=>({word,has_doc:true,total:3,items:[],...extra});
 const model=c=>({styles:{dim:{dim:true}},colors:256,tag:'[e9]',repo_side:[P('hearting')],repo:[P('hearting')],selected:[P('Opus high')],context_side:[P('52%')],
   session_title:'Memo board',now:'Writing',routes:[],route_count:0,status_doc:doc('STATUS'),
-  backlog_doc:{word:'BACKLOG',has_doc:true,total:1,items:[{key:'i:0',text:'one',kind:'task',state:'ready',date:'2026-12-01'}]},
-  ...(c.board?{board_doc:doc('BOARD',c.board)}:{}),memory_items:['a rule','b rule'].map((text,i)=>({text,kind:'decision',scope:'project',tier:'durable',age:i+'h'})),
+  backlog_doc:{word:'BACKLOG',has_doc:true,total:c.full?3:1,items:(c.full?['one','two','three']:['one']).map((text,i)=>({key:'i:'+i,text,kind:'task',state:'ready',date:'2026-12-0'+(i+1)}))},
+  ...(c.board?{board_doc:doc('BOARD',c.board)}:{}),memory_items:(c.full?['a rule','b rule','c rule']:['a rule','b rule']).map((text,i)=>({text,kind:'decision',scope:'project',tier:'durable',age:i+'h'})),
   usage:[{harness:'claude',parts:[P('7d 52%')]}]});
 const out=JSON.parse(require('fs').readFileSync(0,'utf8')).map(c=>{
   const v=pv.render({width:c.width,height:c.height,side:true,fill:true,harness:'claude',model:model(c),state:'idle',frame:1,brief:()=>null,
@@ -194,6 +218,21 @@ class Panel(Folder):
                 at = rows["popup:STATUS"]
                 self.assertEqual(with_board["rows"][:at + 1], without["rows"][:at + 1])
                 self.assertEqual(len([h for h in with_board["hits"]]), len(without["hits"]) + 1)
+        # Short of rows BOARD goes first: at every height the tab is what it is without BOARD, BOARD standing only on a row left over.
+        sizes = [(w, h) for w in (40, 64) for h in range(10, 33)]
+        views = render(*({"width": w, "height": h, "full": True, **({"board": {"total": 4}} if b else {})} for w, h in sizes for b in (False, True)))
+        shown = []
+        for (w, h), without, with_board in zip(sizes, views[0::2], views[1::2]):
+            actions = lambda view: [action for action, _row in view["hits"]]
+            if "popup:BOARD" not in actions(with_board):
+                self.assertEqual(with_board["rows"], without["rows"], (w, h))
+            else:
+                shown.append((w, h))
+                self.assertEqual([a for a in actions(with_board) if a != "popup:BOARD"], actions(without), (w, h))
+                self.assertEqual(sum(1 for row in without["rows"] if row.strip("│ ") == "") - 1,
+                                 sum(1 for row in with_board["rows"] if row.strip("│ ") == ""), (w, h))   # (it took a row left empty)
+        self.assertIn((40, 30), shown)
+        self.assertNotIn((40, 14), shown)
         # Another tab has no BOARD part.
         self.assertNotIn("popup:BOARD", [a for a, _r in render({"width": 40, "height": 30, "board": {"total": 4}, "tab": "work"})[0]["hits"]])
         # The popup's two answers: the board (with its title) and the summary lines, for a session with no route.
@@ -205,12 +244,22 @@ class Panel(Folder):
         self.assertNotIn("list", doc)
         self.assertEqual(["".join(run[0] for run in row) for row in doc["rows"]], ["메모판", "", "할 것", "• 출판 전 검토"])   # (Fleet's document rows)
         with mock.patch.object(session_shell, "_popup_view_model", lambda *a: SimpleNamespace()), \
-                mock.patch.object(session_board, "gather", lambda vm, tag, cwd, now: {"sessions": [("74", "판", "")]}):
+                mock.patch.object(session_board, "gather", lambda vm, cwd, root, now: {"sessions": [("74", "판", "")]}):
             head = ask("fleet")
         self.assertEqual("".join(run[0] for run in head["rows"][0]).split(), ["Doing", "[74]", "판"])
         # Without a board: one dim line that `e` makes it.
         self.board.unlink()
         self.assertEqual(["".join(run[0] for run in row) for row in ask("list")["rows"]], ["No board yet · e makes board.md"])
+
+
+class FleetPart(unittest.TestCase):
+    def test_3b_turning_between_status_and_board_while_one_is_read_gives_each_its_own_lines(self):
+        done = subprocess.run(["node", "-e", FLEET_SCRIPT, str(HOST)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {
+            "BOARD>STATUS": {"asked": ["board", "status"], "head": [["STATUS lines"]]},
+            "STATUS>BOARD": {"asked": ["status", "board"], "head": [["BOARD lines"]]},
+            "STATUS>STATUS": {"asked": ["status"], "head": [["STATUS lines"]]}})      # (one popup: asked once, as before)
 
 
 class Notices(RealPrompt, Folder):
@@ -219,9 +268,11 @@ class Notices(RealPrompt, Folder):
         Folder.setUp(self)
         self.board.write_text("# 메모판\n\n## 하는 중\n- 판 시안\n\n## 할 것\n- 옛 일\n", encoding="utf-8")
 
-    def save(self, text, stewards=STEWARDS, ends=None, sign=None):
+    def save(self, text, stewards=STEWARDS, ends=None, opened=None):
+        """The person's `e`: the board opened (a copy of it made beside it), the copy edited, then saved."""
         steward, ends = self.steward, ends or Ends({B: "draft"})
-        sign = sign or self.op({"step": "open"})["sign"]
+        opened = opened or self.op({"step": "open"})
+        Path(opened["copy"]).write_text(text, encoding="utf-8")
         with mock.patch.object(steward, "_from_name", lambda harness, sid: "board"), \
                 mock.patch.object(steward, "_prompt_codex_native_owner", lambda sid: None), \
                 mock.patch.object(steward, "_prompt_codex_owner_conflict", lambda sid: False), \
@@ -231,7 +282,7 @@ class Notices(RealPrompt, Folder):
                 mock.patch.object(self.peer, "deliver_pending_codex", side_effect=ends.codex), \
                 mock.patch.object(session_shell, "exact_binding", side_effect=ends.binding), \
                 mock.patch.object(session_shell, "control", side_effect=ends.control):
-            return self.op({"step": "save", "sign": sign, "text": text}, stewards), ends
+            return self.op({"step": "save", "sign": opened["sign"], "copy": opened["copy"]}, stewards), ends
 
     def pending(self):
         return {row["to"]["session_id"]: row["text"] for row in self.peer._pending_rows(ref="board-panel")}
@@ -250,9 +301,19 @@ class Notices(RealPrompt, Folder):
         self.assertEqual([asked[1] for asked in ends.asked if asked[0] == A], ["status", "inject"])
         self.assertEqual([asked[1] for asked in ends.asked if asked[0] == B], ["status"])
         self.assertEqual(len(ends.queued), 1)
-        # A save that changed nothing tells no one.
-        self.assertEqual(self.save(self.board.read_text(encoding="utf-8"))[0]["changed"], [])
-        self.assertEqual(len(list(self.peer._pending_rows(ref="board-panel"))), 3)
+        self.assertEqual(list((self.root / ".runtime" / "board-copies").iterdir()), [])      # (the saved copy is gone)
+        # A changed line is one whatever it reads: a rule `---` taken out alone, `-- …` taken out, `++ …` put in.
+        self.assertEqual(session_board.changed_lines("-- 메모\n- a\n", "- a\n++ 추가\n"), ["- -- 메모", "+ ++ 추가"])
+        self.board.write_text("# 메모판\n\n---\n- 일\n", encoding="utf-8")
+        answer, _ends = self.save("# 메모판\n\n- 일\n")
+        self.assertEqual({k: answer[k] for k in ("ok", "changed", "stewards")}, {"ok": True, "changed": 1, "stewards": 3})
+        told = [row["text"] for row in self.peer._pending_rows(ref="board-panel") if "Changed lines:\n- ---\n" in row["text"]]
+        self.assertEqual(len(told), 3)
+        # Blank lines alone tell no one, and the answer still says how many stewards there are.
+        before = len(list(self.peer._pending_rows(ref="board-panel")))
+        answer, _ends = self.save("# 메모판\n\n\n- 일\n")
+        self.assertEqual({k: answer[k] for k in ("ok", "changed", "stewards")}, {"ok": True, "changed": 0, "stewards": 3})
+        self.assertEqual(len(list(self.peer._pending_rows(ref="board-panel"))), before)
 
     def test_5_no_steward_is_said_and_nothing_is_sent(self):
         answer, _ends = self.save("# 메모판\n- 하나 더\n", stewards=())
@@ -260,16 +321,40 @@ class Notices(RealPrompt, Folder):
         self.assertEqual(self.pending(), {})
 
     def test_6_a_board_changed_meanwhile_is_not_overwritten(self):
-        sign = self.op({"step": "open"})["sign"]
+        opened = self.op({"step": "open"})
         self.board.write_text("# 메모판\n- 에이전트가 고침\n", encoding="utf-8")         # an agent's edit after the panel read it
-        answer, _ends = self.save("# 메모판\n- 사람이 고침\n", sign=sign)
-        self.assertEqual((answer["ok"], answer["reason"]), (False, "changed"))
+        answer, _ends = self.save("# 메모판\n- 사람이 고침\n", opened=opened)
+        self.assertEqual((answer["ok"], answer["reason"], answer["copy"]), (False, "changed", opened["copy"]))
         self.assertEqual(self.board.read_text(encoding="utf-8"), "# 메모판\n- 에이전트가 고침\n")
         self.assertEqual(self.pending(), {})
+        # The person's text stays in its copy beside the board (under the root's runtime folder), and the popup names it.
+        self.assertEqual(Path(opened["copy"]).read_text(encoding="utf-8"), "# 메모판\n- 사람이 고침\n")
+        self.assertEqual(Path(opened["copy"]).parent, self.root / ".runtime" / "board-copies")
+        rows = ["".join(text for text, _key in row) for row in session_board.doc_rows(str(self.root), 120)]
+        self.assertEqual(rows[-1], "1 copy(ies) of your edit not saved · newest: .runtime/board-copies/" + Path(opened["copy"]).name)
+        # An agent's edit while the person's text is being written, right before it replaces the board: not overwritten either.
+        Path(opened["copy"]).unlink()
+        opened = self.op({"step": "open"})
+        real = session_board.tempfile.mkstemp
+
+        def agent_meanwhile(*args, **kwargs):
+            made = real(*args, **kwargs)
+            self.board.write_text("# 메모판\n- 에이전트가 방금\n", encoding="utf-8")
+            return made
+        with mock.patch.object(session_board.tempfile, "mkstemp", agent_meanwhile):
+            answer, _ends = self.save("# 메모판\n- 사람\n", opened=opened)
+        self.assertEqual((answer["ok"], answer["reason"]), (False, "changed"))
+        self.assertEqual(self.board.read_text(encoding="utf-8"), "# 메모판\n- 에이전트가 방금\n")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [".runtime", "board.md"])     # (no temporary file left)
         # A board deleted meanwhile, and one made meanwhile where there was none, are changes too.
+        opened = self.op({"step": "open"})
         self.board.unlink()
-        self.assertEqual(self.save("x\n", sign=sign)[0]["reason"], "changed")
+        self.assertEqual(self.save("x\n", opened=opened)[0]["reason"], "changed")
         self.assertFalse(self.board.exists())
+        # A copy the backend did not make is not read.
+        stray = self.root / "elsewhere.md"
+        stray.write_text("x\n", encoding="utf-8")
+        self.assertEqual(self.op({"step": "save", "sign": "", "copy": str(stray)})["reason"], "invalid-board")
 
     def test_7_an_agents_edit_redraws_the_panel_and_tells_no_one(self):
         with mock.patch.object(session_status, "_campaign_folders", lambda *a: []), \
@@ -289,6 +374,31 @@ class Notices(RealPrompt, Folder):
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout), {"before": 2, "after": 3, "asked": ["status", "status"], "have": first["sign"], "tables": 1})
+
+
+FLEET_SCRIPT = r"""
+const fs=require('node:fs'),vm=require('node:vm');
+const source=fs.readFileSync(process.argv[1],'utf8');
+const cut=(from,to)=>{const a=source.indexOf(from),b=source.indexOf(to,a);if(a<0||b<a)throw new Error(from);return source.slice(a,b);};
+const host=()=>{const c={asked:[],answers:[],table:null,statusGeneration:1,rows:40,expanded:false,height:()=>20,panelView:{popupRoom:()=>30},
+  statusRoutes:()=>[],statusHeld:()=>null,process:{cwd:()=>'/p'},queueDisplay(){},keepStatus(){},statusListing:()=>false,tableParts:r=>r.rows,
+  readAction(extra){c.asked.push(extra.kind);return new Promise(done=>c.answers.push(done));}};
+  vm.createContext(c);vm.runInContext(cut('const POPUP_KIND=','const tableKind')+cut('let fleetAsking=false','// The NOW popup')+';this.set=t=>{table=t};',c);return c;};
+const popup=kind=>({kind,loaded:true,listing:null,doc:[['d']],width:60,scroll:0});
+const settle=()=>new Promise(done=>setTimeout(done,20));
+(async()=>{
+  const out={};
+  // The popup the person turned to while the other's lines were read gets its own: BOARD then STATUS, STATUS then BOARD, the same twice.
+  for(const [first,then] of [['BOARD','STATUS'],['STATUS','BOARD'],['STATUS','STATUS']]){
+    const c=host(),a=popup(first),b=then===first?a:popup(then);
+    c.set(a);c.askFleet();c.set(b);c.askFleet();
+    c.answers.shift()({ok:true,rows:[[first+' lines']]});await settle();
+    if(c.answers.length){c.answers.shift()({ok:true,rows:[[then+' lines']]});await settle();}
+    out[first+'>'+then]={asked:c.asked,head:b.head};
+  }
+  process.stdout.write(JSON.stringify(out));
+})().catch(e=>{console.error(e);process.exit(1);});
+"""
 
 
 HOST_SCRIPT = r"""

@@ -997,7 +997,7 @@ function statusEntries(result){return statusList.entriesOf(result);}
 // own: the document lets the table's place go when it ends, so a popup opened again while Fleet is out
 // stands at once; Fleet's lines are read one at a time and fill the popup standing when they arrive
 // (its width and generation as asked), and are not kept when either changed.
-let fleetAsking=false,fleetAgain=false,fleetWidth=0,fleetGeneration=0;
+let fleetAsking=false,fleetAgain=false,fleetWidth=0,fleetGeneration=0,fleetKind='';
 // A collection the held backend made is drawn again by a key for as long as it is fresher than this many seconds; an older
 // one is drawn at once with the words that it is not this reading's, and read again behind them.
 const HELD_READ_AGE=60;
@@ -1163,11 +1163,12 @@ function askFleet(){
   const t=table;if(!t||!headed(t.kind)||!t.loaded||!(t.listing||Array.isArray(t.doc)))return;   // (the backlog has no Fleet lines)
   const width=t.width,generation=statusGeneration,kind=t.kind;
   if(fleetAsking){
-    // The one under way answers this popup too when it was asked at its width and generation; else once more after it.
-    if(fleetWidth!==width||fleetGeneration!==generation)fleetAgain=true;
+    // The one under way answers this popup too when it was asked for its kind (12-08: STATUS's Fleet lines or BOARD's summary), width
+    // and generation; else once more after it.
+    if(fleetWidth!==width||fleetGeneration!==generation||fleetKind!==kind)fleetAgain=true;
     return;
   }
-  fleetAsking=true;fleetAgain=false;fleetWidth=width;fleetGeneration=generation;
+  fleetAsking=true;fleetAgain=false;fleetWidth=width;fleetGeneration=generation;fleetKind=kind;
   const columns=Math.max(20,Math.min(200,width-4));
   const room=Math.max(6,Math.min(200,panelView.popupRoom(rows,expanded?0:height())-2));
   readAction({kind:POPUP_KIND[kind],columns,open:t.open||'',page:false,rows:room,cwd:process.cwd(),

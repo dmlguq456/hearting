@@ -1,12 +1,8 @@
 """The project's memo board (12-08): ``<artifact root>/board.md``, the free notes the person and the agents keep together.
 
-The panel's records tab has a BOARD part beside STATUS, BACKLOG and MEM, and its popup is the STATUS popup's frame: the summary
-lines first (``summary_rows``: what each session of the project is doing, what the session cards say comes next, the questions and
-open requests waiting, the routes and PRs that ended today; drawn from the records that already stand and never written to the file),
-then the board itself (``doc_rows``). ``open_board`` and ``save_board`` are the panel's `e`: the board as it stands (made from the
-template the first time), and the person's text written only over the board it was read from, so a board an agent changed
-meanwhile is never overwritten. ``changed_lines`` are what the project's stewards are told. Agents edit the file as any file;
-nothing here asks them to. No process is started but the read-only ``git log`` of today's merged PRs.
+The records tab's BOARD popup is the summary lines (``summary_rows``, from the records that stand, never written) over the board
+(``doc_rows``). ``open_board``/``save_board`` are the panel's `e`: the person's copy written only over the board it was read from;
+``changed_lines`` are what the stewards are told. Agents edit the file as any file. No process but a read-only ``git log``.
 """
 import difflib
 import hashlib
@@ -28,6 +24,7 @@ CARD_FILES = 200              # newest card files looked at
 CARD_AGE = 86400.0            # a card older than a day says nothing of what comes next
 CHANGED_LINES = 30            # changed lines a steward's notice carries before `… +N`
 LINE_CHARS = 200
+COPIES = os.path.join(".runtime", "board-copies")   # the person's copies (one per `e`): gone once saved, else listed in the popup
 _ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
 
 
@@ -41,19 +38,10 @@ def _read(root):
         fd = os.open(board_path(root), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         return None, ""
-    try:
+    with os.fdopen(fd, "rb") as source:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError("board.md is not a file")
-        chunks, left = [], TEXT_LIMIT + 1
-        while left > 0:
-            chunk = os.read(fd, min(left, 1 << 16))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            left -= len(chunk)
-    finally:
-        os.close(fd)
-    raw = b"".join(chunks)
+        raw = source.read(TEXT_LIMIT + 1)
     return raw, hashlib.sha256(raw).hexdigest()
 
 
@@ -75,7 +63,17 @@ def doc_rows(root, width):
     if raw is None:
         return [[(ui_text("fleet.board.none"), "dim")]]
     rows = transcript.doc_rows(raw[:TEXT_LIMIT].decode("utf-8", "replace").splitlines(), width)
-    return rows + ([[("… 48 KiB", "dim")]] if len(raw) > TEXT_LIMIT else [])
+    return rows + ([[("… 48 KiB", "dim")]] if len(raw) > TEXT_LIMIT else []) + _copy_rows(root, width)
+
+
+def _copy_rows(root, width):
+    """The person's copies still beside the board (one not saved, or under edit now): how many, and the newest one's place."""
+    try:
+        names = sorted((name for name in os.listdir(os.path.join(root, COPIES)) if name.endswith(".md")), reverse=True)
+    except OSError:
+        return []
+    line = ui_text("fleet.board.copies", n=len(names), path=os.path.join(COPIES, names[0])) if names else ""
+    return [[], transcript._cut([(line, "lvl_y")], width)] if names else []
 
 
 def popup_doc(root, width, now):
@@ -90,25 +88,26 @@ def popup_doc(root, width, now):
     return rows, "BOARD" + (" · " + age if age else ""), at is not None
 
 
-def gather(vm, tag, cwd, now):
-    """The summary's facts for the project of the session tagged ``tag`` in Fleet's view model ``vm`` (its sessions' TITLE · NOW,
-    the questions waiting, the routes ended today) and the records Fleet does not hold (the cards' next steps, the open requests to
-    the project's sessions, today's merged PRs)."""
+def gather(vm, cwd, root, now):
+    """The summary's facts for the repository of ``cwd`` (artifact root ``root``), every line by one rule: the sessions whose folder
+    is in it (the git common folder, as the cards, requests and stewards), never Fleet's project name, which two repositories may
+    share. From Fleet's ``vm`` their TITLE · NOW, the questions they (or this root's routes) wait on and this root's routes ended
+    today; from the other records the cards' next steps, the open requests to them and today's merged PRs."""
     from .collectors import steward
     from .session_tags import assigned_tag
-    sessions = tuple(getattr(vm, "sessions", ()) or ())
-    own = next((row for row in sessions if str(row.get("tag")) == str(tag)), None)
-    repo_id = own.get("repo_id") if own is not None else None
-    repo = next((row for row in getattr(vm, "repos", ()) or () if repo_id is not None and row.get("id") == repo_id), None)
     repository, midnight = steward._repository_key(cwd), _midnight(now)
-    keys = {"%s:%s" % (row.harness, row.session_id) for row in steward._projection_sessions()
+    keys = {(str(row.harness or "").lower(), row.session_id) for row in steward._projection_sessions()
             if repository and row.session_id and steward._repository_key(row.cwd) == repository}
-    return {"sessions": [(row.get("tag"), row.get("title"), row.get("now")) for row in sessions if repo_id is not None and row.get("repo_id") == repo_id],
+    tags = {str(tag) for tag in (assigned_tag(*key) for key in keys) if tag}
+    here = lambda rid: bool(isinstance(rid, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", rid)
+                            and os.path.isfile(os.path.join(root, ".runtime", "routes", rid + ".json")))
+    return {"sessions": [(row.get("tag"), row.get("title"), row.get("now")) for row in getattr(vm, "sessions", ()) or () if str(row.get("tag")) in tags],
             "steps": _or([], lambda: card_steps(repository, now, assigned_tag) if repository else []),
-            "questions": int(((repo or {}).get("status") or {}).get("questions") or 0),
-            "requests": _or(0, lambda: open_requests(keys)),
-            "routes": sum(1 for route in getattr(vm, "routes", ()) or () if repo_id is not None and route.get("repo") == repo_id
-                          and route.get("state") == "done" and (route.get("result_at") or 0) >= midnight),
+            "questions": sum(1 for q in getattr(vm, "questions", ()) or () if not q.get("older") and not q.get("sent")
+                             and (str(q.get("session_tag")) in tags or here(q.get("route_id")))),
+            "requests": _or(0, lambda: open_requests({"%s:%s" % key for key in keys})),
+            "routes": sum(1 for route in getattr(vm, "routes", ()) or () if route.get("state") == "done"
+                          and (route.get("result_at") or 0) >= midnight and here(route.get("id"))),
             "prs": _or([], lambda: merged_today(cwd, now))}
 
 
@@ -206,7 +205,8 @@ def summary_rows(facts, width):
 
 
 def open_board(root):
-    """The board as the panel's `e` edits it: ``{ok, path, text, sign}``; made from the template when there is none."""
+    """The board as the panel's `e` edits it: ``{ok, path, text, sign, copy}``, made from the template when there is none;
+    ``copy`` is the person's copy of it beside the board, so their text is found again whatever becomes of the panel."""
     path = board_path(root)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
@@ -219,9 +219,30 @@ def open_board(root):
         text = raw.decode("utf-8") if raw is not None and len(raw) <= TEXT_LIMIT else None
     except (OSError, UnicodeDecodeError):
         text = None
-    if text is None:
+    folder = os.path.join(root, COPIES)
+    try:
+        if text is None or os.path.islink(folder):
+            raise OSError("no copy")
+        os.makedirs(folder, mode=0o700, exist_ok=True)      # (under the root's own runtime folder: no new top-level name)
+        fd, copy = tempfile.mkstemp(dir=folder, prefix=time.strftime("board-%Y%m%d-%H%M%S-"), suffix=".md")
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+    except OSError:
         return {"ok": False, "reason": "board-unreadable", "path": path}
-    return {"ok": True, "path": path, "text": text, "sign": sign}
+    return {"ok": True, "path": path, "text": text, "sign": sign, "copy": copy}
+
+
+def read_copy(root, copy):
+    """The person's text in ``copy``, one of the board's copies (``open_board``'s), else None."""
+    if (not isinstance(copy, str) or os.path.dirname(copy) != os.path.join(root, COPIES) or not copy.endswith(".md")
+            or os.path.islink(copy)):
+        return None
+    try:
+        with open(copy, "rb") as source:
+            raw = source.read(TEXT_LIMIT + 1)
+        return raw.decode("utf-8") if len(raw) <= TEXT_LIMIT else None
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def save_board(root, sign, text):
@@ -244,6 +265,10 @@ def save_board(root, sign, text):
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             out.write(text)
         os.chmod(scratch, 0o644)
+        # (the board read once more right before it is replaced: an edit that came while the text was written is not overwritten)
+        if _read(root)[1] != sign:
+            os.unlink(scratch)
+            return {"ok": False, "reason": "changed", "path": path}
         os.replace(scratch, path)
     except BaseException:
         if os.path.exists(scratch):
@@ -253,9 +278,11 @@ def save_board(root, sign, text):
 
 
 def changed_lines(old, new):
-    """The lines taken out (``- ``) and put in (``+ ``), in order; blank lines are no change worth telling."""
-    return [line[0] + " " + line[1:].strip()[:LINE_CHARS] for line in difflib.unified_diff(old.splitlines(), new.splitlines(), n=0, lineterm="")
-            if line[:1] in "+-" and not line.startswith(("+++", "---")) and line[1:].strip()]
+    """The lines taken out (``- ``) and put in (``+ ``), in order; blank lines are no change worth telling. The diff's two file
+    lines and its ``@@`` lines are skipped by where they stand, so a changed line that reads ``---`` or ``++ …`` is one."""
+    diff = list(difflib.unified_diff(old.splitlines(), new.splitlines(), n=0, lineterm=""))[2:]
+    return [line[0] + " " + line[1:].strip()[:LINE_CHARS] for line in diff
+            if not line.startswith("@@") and line[:1] in "+-" and line[1:].strip()]
 
 
 def notice(path, changed):
