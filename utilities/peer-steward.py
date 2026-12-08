@@ -9790,7 +9790,7 @@ def _launch_entries_of(marker, target_harness, target_sid):
     return found
 
 
-def release_steward_target(steward_harness, steward_sid, target_harness, target_sid, screens=None):
+def release_steward_target(steward_harness, steward_sid, target_harness, target_sid, screens=None, before=None):
     """Let go of one target and keep the role: the inverse of `watch` (`peer-steward unwatch`).
 
     This steward's open watches of the target get their end requests first; then, under the
@@ -9806,6 +9806,8 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     of the window an entry or watch recorded that Fleet's window join gives the target's row; an
     ID with a row of its own (`_own_row`, the screen read before the locks; ``screens`` shares one
     read per harness across a panel SAVE or OFF) is its own target.
+    ``before`` (another steward's panel SAVE taking the target over) lets go only of what is older:
+    an entry or watch of this steward's on it since then keeps them all (``kept`` ``newer``).
     Returns ``{"status": released|none|failed, "watches", "marker": removed|kept|absent|failed,
     "reason"}``."""
     import dispatch_seat_handover as handover
@@ -9819,6 +9821,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     rows, locked = functools.cache(lambda: screens[target_harness] if target_harness in screens else screens.setdefault(
         target_harness, _live_keys(target_harness))), []
     live = lambda sid: _own_row(rows() if rows.cache_info().currsize or not locked else {}, target_harness, lineage, sid)  # noqa: E731
+    newer = lambda ts: before is not None and str(ts or "") >= before  # noqa: E731 -- both `%Y-%m-%dT%H:%M:%SZ`
 
     @functools.cache
     def joined(pane):  # Fleet's window join on this process's endpoint, Herdr unasked: empty unless the target is there
@@ -9865,9 +9868,12 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             result.update(refused)
             return result
         keys[:] = sorted({str(row["seat_key"]) for row in held if row.get("seat_key")})
+        fresh = before is not None and any(isinstance(entry, dict) and aimed(entry) and newer(entry.get("ts"))
+                                           for entry in merged(_read_json(path), held).values())
         asked = [ref["watch_id"] for ref in handover.resolved_watch_references(
             steward_harness, steward_sid, strict=True)  # a failed read is a failure, not "no watch"
-                 if aimed(ref.get("agent")) and not _watch_ending(_watch_paths(ref["watch_id"], root))]
+                 if not fresh and aimed(ref.get("agent")) and not newer(ref.get("armed_ts"))
+                 and not _watch_ending(_watch_paths(ref["watch_id"], root))]
         for watch_id in asked:
             result["watches"] += settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED)
         entries = merged(_read_json(path), [row for row in held if row.get("origin") != me])
@@ -9905,6 +9911,9 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
                 result.update(marker="kept", reason="rewatched")
             drop = [key for key, entry in targets.items() if isinstance(entry, dict) and (
                 aimed(entry) or launched.get(key) == entry)] if result["marker"] != "kept" else []
+            if any(newer(targets[key].get("ts")) for key in drop):  # (`before`) a claim made since keeps them
+                drop = []
+                result.update(marker="kept", reason="newer")
             if drop:
                 for key in drop:
                     targets.pop(key)

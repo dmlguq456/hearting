@@ -341,8 +341,9 @@ def _native_role_sessions(markers, rows, relations=()):
     return out
 
 
-def _role_winners(markers, rows, evidence, relations=()):
-    """Newest evidenced same-repo supervisor per canonical target; no marker mutation."""
+def _role_winners(markers, rows, evidence, relations=(), table=None):
+    """Newest evidenced same-repo supervisor per canonical target; no marker mutation. ``table`` (a dict) gets each claim
+    a winner is picked from: ``{target: [(instant, steward, its marker or holder key, ts)]}`` (a panel takeover's read)."""
     from .peer_messages import _parse_ts
     by_key, by_name, repos = {}, {}, {}
     for row in rows:
@@ -394,7 +395,7 @@ def _role_winners(markers, rows, evidence, relations=()):
             child = one(candidates)
             if child is None or child[1] != parent[1]:
                 continue
-            resolved.append((parent[0], child[0], target))
+            resolved.append((parent[0], child[0], target, parent_key))
     for relation in relations:
         if relation.get("released") is True:
             continue
@@ -410,11 +411,11 @@ def _role_winners(markers, rows, evidence, relations=()):
             child = one(candidates)
             if child is None or child[1] != parent[1]:
                 continue
-            resolved.append((parent[0], child[0], target))
-    starts = {(parent, child) for parent, child, target in resolved
+            resolved.append((parent[0], child[0], target, parent_key))
+    starts = {(parent, child) for parent, child, target, _key in resolved
               if target.get("source") == "start" or "start_ts" in target}
     claims = {}
-    for parent, child, target in resolved:
+    for parent, child, target, key in resolved:
         # Waiting for the launcher does not turn its worker into a supervisor.
         # Use canonical, same-repo endpoints so names and resumed IDs agree.
         if ((target.get("source") or target.get("kind")) == "watch"
@@ -423,6 +424,8 @@ def _role_winners(markers, rows, evidence, relations=()):
         raw_ts = str(target.get("ts") or "")
         instant = _parse_ts(raw_ts)
         instant = instant if instant is not None else float("-inf")
+        if table is not None:
+            table.setdefault(child, []).append((instant, parent, key, raw_ts))
         rank = (instant, *parent)
         owners = claims.setdefault(child, {})
         previous = owners.get(parent)
@@ -474,7 +477,7 @@ def self_role_candidate(harness, session_id, *, aliases=(), markers=None, relati
 
 
 def role_targets(harness, session_id, *, aliases=(), markers=None, cwd=None, sessions=None,
-                 _winners=None, include_native=False, _relations=None):
+                 _winners=None, include_native=False, _relations=None, _claims=None):
     """One same-repository role lookup for Fleet and herdr, with proven prior ids.
 
     Current snapshot rows override registry history for their exact join keys.
@@ -523,7 +526,7 @@ def role_targets(harness, session_id, *, aliases=(), markers=None, cwd=None, ses
     rows = [own] + [row for row in rows if not own_keys.intersection(_session_keys(row))]
     if read_native and not native_loaded:
         rows += _native_role_sessions(markers, rows, relations)
-    winners = _role_winners(markers, rows, evidence, relations)
+    winners = _role_winners(markers, rows, evidence, relations, _claims)
     return _owner_targets(winners, harness, session_id)
 
 
