@@ -834,6 +834,7 @@ function tableGuide(kind){
     :kind==='BACKLOG'&&table?.board&&table.screen!=='full'?label('popup_backlog','↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End')
     :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open'):'';
   if(kind==='STEWARD')return [label('popup_steward','↑↓ · Space/Enter check or press · Esc close')];
+  if(kind==='BOARD')return [label('popup_board','e edit · q questions'),label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel'))];
   const fold=label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel');
   return [own,label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',fold)].filter(Boolean);
 }
@@ -886,6 +887,8 @@ function tableRows(inner){
     return view.rows;
   }
   // The document read whole of a page that has a list screen: its own answer (`part: 'doc'`), Fleet's lines above it.
+  // (12-08: what the last edit came to stands over the board's rows until the popup is opened again)
+  if(t.kind==='BOARD'&&boardNote)return [[{text:boardNote,bold:true}],[],...t.rows];
   if(listed(t.kind)&&t.listing){
     if(!Array.isArray(t.doc))return [[{text:t.docError?label('popup_unread','could not read'):'⠏',dim:true}]];
     return [...(t.head||[]),...t.doc];
@@ -1364,7 +1367,7 @@ function rankedRoutes(){
 }
 function closePopup(){
   resetTableInput();
-  table=null;heldStop();
+  table=null;heldStop();boardNote='';
   if(block.focused)block.leave();
   actionLines=[];queueDisplay();
 }
@@ -1734,24 +1737,55 @@ async function blockAction(key) {
   actionLines=(result.lines||['?']).slice(0,panelView.popupRoom(rows,expanded?0:height())).map(text=>[{text,dim:true}]);
   rebuildDisplay();
 }
-function openFleet() {
-  if(fleetView||relay||currentDelivery)return;
+function openFleet(){openFull(process.env.HEARTING_SHELL_PYTHON,[path.join(__dirname,'..','..','tools','fleet','fleet.py'),'--explorer']);}
+// A program over the whole window (Fleet's explorer; 12-08 the person's editor on the memo board, `editor`: every key is its own, Ctrl+]
+// too, and it ends by its own quit). `done` follows its exit, once the window is the native's again.
+function openFull(command,args,editor=false,done=()=>{}){
+  if(fleetView||relay||currentDelivery)return false;
   try{
     const vt=new Terminal({cols,rows,allowProposedApi:true,scrollback:1000,logLevel:'off'});
     vt.loadAddon(new Unicode11Addon());vt.unicode.activeVersion='11';
-    const exe=path.join(__dirname,'..','..','tools','fleet','fleet.py');
-    const session=pty.spawn(process.env.HEARTING_SHELL_PYTHON,[exe,'--explorer'],
-      {cols,rows,cwd:process.cwd(),env:{...process.env}});
-    const view={terminal:vt,child:session,closing:false,inputTail:'',paste:false};
+    const session=pty.spawn(command,args,{cols,rows,cwd:process.cwd(),env:{...process.env}});
+    const view={terminal:vt,child:session,closing:false,inputTail:'',paste:false,editor};
     fleetView=view;table=null;heldStop();block.leave();repaintWhole();emit('\x1b[2J');
     vt.onData(data=>session.write(data));vt.onWriteParsed(schedule);
-    session.onData(data=>{try{vt.write(data);}catch{session.write('q');rawRelay();}});
+    session.onData(data=>{try{vt.write(data);}catch{if(editor)session.kill();else session.write('q');rawRelay();}});
     session.onExit(()=>{
       vt.dispose();if(fleetView!==view)return;
-      fleetView=undefined;block.leave();applyLayout();
+      fleetView=undefined;block.leave();applyLayout();done();
     });
-    schedule();
-  }catch{actionLines=[[{text:'Fleet unavailable',dim:true}]];rebuildDisplay();}
+    schedule();return true;
+  }catch{actionLines=[[{text:editor?'editor unavailable':'Fleet unavailable',dim:true}]];rebuildDisplay();return false;}
+}
+// 12-08 (the memo board): `e` in its popup opens the board in the person's own editor ($VISUAL, else $EDITOR, else vi) on a private copy,
+// over the whole window as Fleet's explorer is: an editor the person already knows, and no editor written into the panel. When it ends the
+// copy is saved through the backend, which writes it only over the board it read; the popup opens again saying what came of it (told N
+// stewards, none to tell, or not saved because the board changed meanwhile: the person's text stays in the copy, its path said).
+let boardEditing=false,boardNote='';
+function boardEdit(){
+  if(boardEditing||fleetView||relay||currentDelivery)return;
+  boardEditing=true;boardNote='';
+  const say=(name,fallback,fields={})=>{boardEditing=false;boardNote=Object.entries(fields).reduce((s,[k,v])=>s.replace('{'+k+'}',v),label(name,fallback));
+    if(!fleetView)openPopup('BOARD');queueDisplay();};
+  readAction({cwd:process.cwd(),step:'open'},'board',true).then(opened=>{
+    if(!opened?.ok||typeof opened.text!=='string'){say('board_unread','could not open the board');return;}
+    let dir='';
+    try{dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'hearting-board-'));fs.writeFileSync(path.join(dir,'board.md'),opened.text,{mode:0o600});}
+    catch{say('board_unread','could not open the board');return;}
+    const file=path.join(dir,'board.md'),editor=process.env.VISUAL||process.env.EDITOR||'vi',drop=()=>{try{fs.rmSync(dir,{recursive:true,force:true});}catch{}};
+    const opens=openFull('/bin/sh',['-c',editor+' "$1"','editor',file],true,()=>{
+      let text=null;try{text=fs.readFileSync(file,'utf8');}catch{}
+      if(text===null||text===opened.text){drop();say(text===null?'board_unread':'board_same',text===null?'could not open the board':'nothing changed');return;}
+      if(Buffer.byteLength(JSON.stringify(text))>60000){say('board_failed','not saved · your text: {path}',{path:file});return;}
+      readAction({cwd:process.cwd(),step:'save',sign:opened.sign,text},'board',true).then(saved=>{
+        if(!saved?.ok){say(saved?.reason==='changed'?'board_changed':'board_failed',saved?.reason==='changed'?'not saved: the board changed meanwhile · your text: {path}':'not saved · your text: {path}',{path:file});return;}
+        drop();
+        if(!(saved.stewards>0))say('board_no_steward','saved · no steward to tell');
+        else say(saved.lost?'board_notice_failed':'board_told',saved.lost?'saved · a notice was not queued':'saved · told {n} steward(s)',{n:String(saved.stewards)});
+      });
+    });
+    if(!opens){drop();boardEditing=false;}
+  });
 }
 // Footer is serialized once by the scratch VT; child parser state stays untouched.
 let displayFooter='';
@@ -1933,7 +1967,7 @@ function rawRelay() {
   // Ending this side of the hand-over channel first tells the owner (`eof`), so it drops the successor
   // before that one is told to read; a `retire` already sent still arrives and ends this host.
   if(succeeding){succeeding=false;try{successionChannel?.end();}catch{}try{child.resume();process.stdin.resume();}catch{}}
-  if(fleetView){try{fleetView.child.write('q');}catch{}fleetView=undefined;}
+  if(fleetView){try{if(fleetView.editor)fleetView.child.kill();else fleetView.child.write('q');}catch{}fleetView=undefined;}
   table=null;heldStop();
   clearTimeout(frameTimer);clearTimeout(projectionTimer);clearTimeout(beatTimer);frameTimer=projectionTimer=beatTimer=undefined;
   mouseInput?.flush();
@@ -2317,7 +2351,7 @@ function inputBytes(data) {
         view.inputTail=(view.inputTail+String.fromCharCode(data[i])).slice(-6);
         if(view.inputTail.endsWith('\x1b[200~'))view.paste=true;
         else if(view.inputTail.endsWith('\x1b[201~'))view.paste=false;
-        else if(data[i]===0x1d&&!view.paste){exit=i;break;}
+        else if(data[i]===0x1d&&!view.paste&&!view.editor){exit=i;break;}
       }
       if(exit<0){view.child.write(data);epoch+=data.length;return;}
       if(exit)view.child.write(data.subarray(0,exit));epoch+=exit+1;
@@ -2422,6 +2456,9 @@ function tableInput(data){
     else if(c==='p'||c==='f'||c==='r')blockAction(c);
     // `w` (this repository's open work) reads in the question popup, as it always did.
     else if(c==='w'){openPopup('QUESTIONS');blockAction('w');}
+    // 12-08: the memo board's `e` (edit it) and `q` (the questions board, the summary's shortcut).
+    else if(table.kind==='BOARD'&&c==='e')boardEdit();
+    else if(table.kind==='BOARD'&&c==='q')openPopup('QUESTIONS');
   }
   return Buffer.alloc(0);
 }

@@ -1124,7 +1124,9 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         # 12-07: the steward popup's keys, lines and reasons (its title and buttons are fixed words, as a section's name).
         "popup_steward", "steward_none", "steward_turn_on", "steward_saving", "steward_turning_off", "steward_failed",
         *("steward_" + why for why in ("limited", "target_gone", "not_on", "not_watched", "not_released", "not_off",
-                                       "action_pending", "action_unavailable", "notice_waiting", "notice_failed")))}
+                                       "action_pending", "action_unavailable", "notice_waiting", "notice_failed")),
+        # 12-08: the memo board popup's keys and what its edit came to.
+        "popup_board", *("board_" + what for what in ("told", "no_steward", "notice_failed", "same", "changed", "failed", "unread")))}
     # Fixed words are English in every language (spec rule 3).
     labels.update(settings="Settings", routes="route", context="context", route_line="route line", worker_box="worker box",
                   rule_motion="rule motion")

@@ -1726,6 +1726,34 @@
    "en": "User choice",
    "ko": "사용자 선택"
   },
+  "fleet.session_panel.board_changed": {
+   "en": "not saved: the board changed meanwhile · your text: {path}",
+   "ko": "저장 안 함: 그 사이 판이 바뀜 · 고친 글: {path}"
+  },
+  "fleet.session_panel.board_failed": {
+   "en": "not saved · your text: {path}",
+   "ko": "저장 못 함 · 고친 글: {path}"
+  },
+  "fleet.session_panel.board_no_steward": {
+   "en": "saved · no steward to tell",
+   "ko": "저장함 · 받을 감독 없음"
+  },
+  "fleet.session_panel.board_notice_failed": {
+   "en": "saved · a notice was not queued",
+   "ko": "저장함 · 알림을 등록하지 못함"
+  },
+  "fleet.session_panel.board_same": {
+   "en": "nothing changed",
+   "ko": "바뀐 것 없음"
+  },
+  "fleet.session_panel.board_told": {
+   "en": "saved · told {n} steward(s)",
+   "ko": "저장함 · 감독 {n}에게 알림"
+  },
+  "fleet.session_panel.board_unread": {
+   "en": "could not open the board",
+   "ko": "판을 열지 못함"
+  },
   "fleet.session_panel.bottom": {
    "en": "Bottom",
    "ko": "하단"
@@ -2009,6 +2037,10 @@
   "fleet.session_panel.popup_backlog": {
    "en": "↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End",
    "ko": "↑↓ · Enter 열기 · k/a/d/o 묶음 · t 상태 · / 찾기 · Home/End"
+  },
+  "fleet.session_panel.popup_board": {
+   "en": "e edit · q questions",
+   "ko": "e 고치기 · q 질문판"
   },
   "fleet.session_panel.popup_fold": {
    "en": "p fold panel",
