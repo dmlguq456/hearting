@@ -6,6 +6,7 @@ keeps those lifecycle facts separate from targeted process and output evidence.
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import math
 import os
@@ -40,11 +41,24 @@ _SECRET_OPTION = re.compile(
     r"(?i)(?<![\w-])--?(?:password|passwd|token|secret|api[-_]?key|authorization)"
     r"(?:\s*=\s*" + _CREDENTIAL_VALUE + r"|\s+(?!-{1,2})" + _CREDENTIAL_VALUE
     + r"|(?=$|[\s,;|&]))")
-_AUTH_HEADER = re.compile(r"(?i)(?<![\w-])authorization\s*:\s*[^'\x22\x60\r\n;|&]+")
+_AUTH_HEADER = re.compile(r"(?i)(?<![\w-])authorization\s*[:=]\s*[^'\x22\x60\r\n;|&]+")
 # Secrets that carry no key name (12-08, review of #2211): provider keys, a bearer token, URL credentials.
 _SECRET_TOKEN = re.compile(
     r"(?i)\b(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|akia[0-9a-z]{16}\b"
-    r"|bearer\s+[a-z0-9._~+/=-]{8,})|(?<=://)[^/\s:@]+:[^/\s@]+(?=@)")
+    r"|xox[abprs]-[a-z0-9_-]{10,}|glpat-[a-z0-9_-]{10,}"
+    r"|bearer\s+[a-z0-9._~+/=-]{8,})|(?<=://)(?:[^/\s:@]+)?:[^/\s@]+(?=@)")
+# `-p` is a common option (ssh -p 22, mkdir -p, git log -p) and `-u` names a user
+# elsewhere, so a value after one is hidden only where the command that takes it
+# starts the string or a segment after ``;``/``&&``/``||``/``|`` (a leading path
+# or sudo/env-style wrapper is allowed; 12-08, review of #2211).
+_SEGMENTED_COMMAND = (r"(?i)(?:^|(?<=[;&|]))\s*(?:[^\s;|&]+/)?"
+                      r"(?:(?:sudo|env|nohup|nice|command|setsid|stdbuf)\s+|\s*\S+=\S+\s+)*")
+_PASSWORD_OPTION_COMMAND = re.compile(
+    _SEGMENTED_COMMAND + r"(?:(?:mysql|mysqldump|mariadb-dump|mariadb|sshpass)\b|docker\s+login\b)")
+_CURL_USER_COMMAND = re.compile(_SEGMENTED_COMMAND + r"curl\b")
+_SHORT_PASSWORD_OPTION = re.compile(r"(?<![\w-])(-p)\s*(?!-)" + _CREDENTIAL_VALUE)
+_CURL_USER_OPTION = re.compile(
+    r"(?i)(?<![\w-])(-u|--user)(\s+|=)((?:(?:[^\s;|&'\"]+|\"[^\"]*\"|'[^']*'))+)")
 
 
 @dataclass(frozen=True)
@@ -80,18 +94,43 @@ def parse_time(value):
         return None
 
 
-def command_summary(value):
-    if isinstance(value, dict):
-        value = value.get("cmd", value.get("command"))
-    if not isinstance(value, str):
-        return None
-    value = "".join(ch if ch >= " " and ch not in "\x7f\x1b" else " " for ch in value)
+def _curl_user_replacement(match):
+    """``-u name:value`` keeps its name and quoting; only the value is hidden."""
+    token = match.group(3)
+    quote = token[:1] if token[:1] in "'\"" and token[-1:] == token[:1] else ""
+    inner = token[1:-1] if quote else token
+    name, colon, value = inner.partition(":")
+    if not colon or not value or value.startswith("//"):   # a bare flag, an empty value, or a URL, not credentials
+        return match.group(0)
+    return match.group(1) + match.group(2) + quote + name + ":[redacted]" + quote
+
+
+@functools.lru_cache(maxsize=4096)
+def _summarize_command(text):
+    """Clean, redact and bound one command string.
+
+    The cache holds the work: the panel's ticks re-normalize the same retained
+    job texts every pass (12-08, review of #2211).
+    """
+    value = "".join(ch if ch >= " " and ch not in "\x7f\x1b" else " " for ch in text)
     value = re.sub(r"\s+", " ", value).strip()
     value = _AUTH_HEADER.sub("[redacted]", value)
     value = _SECRET_OPTION.sub("[redacted]", value)
     value = _SECRET_ASSIGNMENT.sub("[redacted]", value)
     value = _SECRET_TOKEN.sub("[redacted]", value)
+    if _PASSWORD_OPTION_COMMAND.search(value):
+        value = _SHORT_PASSWORD_OPTION.sub(r"\g<1>[redacted]", value)
+    if _CURL_USER_COMMAND.search(value):
+        value = _CURL_USER_OPTION.sub(_curl_user_replacement, value)
     return value[:MAX_COMMAND] + ("…" if len(value) > MAX_COMMAND else "") if value else None
+
+
+def command_summary(value):
+    if isinstance(value, dict):
+        value = value.get("cmd", value.get("command"))
+    if not isinstance(value, str):
+        return None
+    return _summarize_command(value)
 
 
 def _codex_shell_command_display(value):
@@ -1607,9 +1646,20 @@ def _output_tail(path, size):
     finally:
         os.close(fd)
     lines = re.split(r"[\r\n]", _TERMINAL_ESCAPE.sub("", data.decode("utf-8", "replace")))
-    lines = lines[1:] if size > OUTPUT_TAIL_BYTES else lines   # a cut first line is not a line
-    lines = ["[redacted]" if _SECRET_LINE.search(line) else line for line in map(command_summary, lines) if line]
-    return tuple(lines)[-OUTPUT_TAIL_LINES:]
+    if size > OUTPUT_TAIL_BYTES:
+        del lines[0]                             # a cut first line is not a line
+    tail = []
+    for line in reversed(lines):   # the last non-empty lines first: only they are cleaned (12-08, review of #2211)
+        if not line or not line.strip():
+            continue
+        cleaned = command_summary(line)
+        if not cleaned:
+            continue
+        tail.append("[redacted]" if _SECRET_LINE.search(cleaned) else cleaned)
+        if len(tail) == OUTPUT_TAIL_LINES:
+            break
+    tail.reverse()
+    return tuple(tail)
 
 
 def _observe_proc_value(pid, kind):

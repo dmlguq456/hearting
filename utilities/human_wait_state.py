@@ -5584,11 +5584,18 @@ def session_shells(snapshot, keys):
     from tools.fleet.collectors.shell_jobs import panel_shell_rows
     shells = {}
     for session in getattr(snapshot, "sessions", None) or ():
+        displayed = [key for key in (str(getattr(session, "harness", "")) + "\0" + str(sid)
+                                     for sid in (getattr(session, "session_id", None),
+                                                 *(getattr(session, "session_aliases", None) or ())))
+                     if key in keys]
+        if not displayed:
+            continue    # not on screen: its rows are never built (12-08, review of #2211)
         rows = panel_shell_rows(getattr(session, "shell_jobs", None))
-        for sid in (getattr(session, "session_id", None), *(getattr(session, "session_aliases", None) or ())):
-            key = str(getattr(session, "harness", "")) + "\0" + str(sid)
-            if rows and key in keys and len(shells) < _SESSION_DOERS:
+        if rows and len(shells) < _SESSION_DOERS:
+            for key in displayed:
                 shells[key] = rows
+                if len(shells) >= _SESSION_DOERS:
+                    break
     return shells
 
 
