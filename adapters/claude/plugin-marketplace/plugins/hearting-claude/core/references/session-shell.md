@@ -536,7 +536,16 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
 - **기록 (records)**: STATUS, BACKLOG and MEM under QUESTIONS, one after another, each as a section (the name at the row's start, `›` at its end):
   STATUS its head alone, BACKLOG `BACKLOG 39 · 128 ›` (topics · jobs; `+39` without a job count) and its first items (priority, then newest), MEM its records on up to
   two rows each (12-02: five of each; short of rows MEM's second rows go, oldest first, then both lists to three, then as before). The head under
-  REPO lists neither part: they live here.
+  REPO lists neither part: they live here. 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): **BOARD**, the project's memo board
+  (`<artifact root>/board.md`, free notes the person and the agents keep together; suggested parts done / doing / next / waiting), stands right
+  after STATUS as STATUS does: its head alone, ` BOARD 4 ›` (the board's bullet items; the word dim while there is no board), giving way just
+  before STATUS. Its popup is the STATUS popup's frame: the summary lines drawn from the records that stand where STATUS has Fleet's lines (each
+  session of the project's TITLE · NOW, the session cards' next step, questions and open requests with `q` to the questions board, the routes
+  and PRs that ended today; never written to the file), then the board. The backend's `board` operation opens the board for the person's edit
+  (made from its template the first time) and saves it only over the board it read: a board changed meanwhile is not overwritten (`changed`).
+  A save that changed lines tells each steward (flag) session of the project once, the changed lines alone, through the steward popup's notice
+  path (`stewards: 0` when there is none to tell). An agent edits the board as any file: the status read watches it, so the panel shows the
+  edit at once and no one is told. A session card's injection names the board's path when it stands; nothing makes keeping it a duty.
 
 The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
 gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the tab row's rule under it, the
@@ -1417,7 +1426,7 @@ Fleet's `draw_routes` with one route unfolded and Fleet's route page into a grid
 the popup's width and sends the painted cells, Fleet's row tints left out; narrow,
 Fleet's columns leave as Fleet leaves them), NOW (11-17, below), MESSAGES (the requests and messages whole, then
 the peer delivery reading `r`) and MEM (11-20: the records whole, drawn from the panel's own values as MESSAGES' are, no reading). The bottom line lists the sections with
-something in them in the panel's order, `STATUS · BACKLOG · NOW · QUESTIONS · ROUTE · MESSAGES · MEM` (STATUS and BACKLOG in English like the rest,
+something in them in the panel's order, `STATUS · BOARD · BACKLOG · NOW · QUESTIONS · ROUTE · MESSAGES · MEM` (STATUS, BOARD and BACKLOG in English like the rest,
 there while the parts stand; NOW while the panel holds a NOW; `Ctrl+]` still opens what it opened before, never NOW), the current one bright; in every popup but the question popup ←→ (or a press on a name) moves to
 the next or previous one (QUESTIONS among them, when it is listed). In the question popup ←→ only move the place in the typed text: while a
 question waits, `Ctrl+]` opens the question popup, and another popup is reached from it by a press on its name; the question popup, reached
