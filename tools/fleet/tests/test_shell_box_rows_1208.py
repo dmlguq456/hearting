@@ -1,0 +1,347 @@
+"""12-08: what the shell panel's SHELL box reads, collected once (the person: "그 세션이 돌리는 쉘이나 명령들이 패널에 떴으면").
+
+1. Claude ``run_in_background``: the Bash ``description`` is kept (redacted as the command is) and names the row; the
+   acknowledgement alone is unknown, the task notification ends it (``exit code 0`` done, ``exit code 3`` its code).
+2. Codex 0.171: an ``exec`` cell that answers ``Script running with cell ID N`` is a running job named by its cell; the
+   ``item_completed``/``CommandExecution`` that spanned its yield gives it its command and exit code; a ``wait`` on the
+   cell that says ``Script completed``/``Script failed`` ends it. A synchronous cell is no job, and a command that two
+   open cells could own names neither.
+3. OpenCode v2: a background ``shell`` row, running then exited with its code, with its output's last line.
+4. The output's last lines: read only when the file's size changed (one read of its last 4 KiB), after ``\\n`` or
+   ``\\r``, with terminal escapes and control characters cleaned and secrets redacted as a command's are.
+5. A finished job stays 15 minutes (Fleet's afterglow), running ones first, newest first.
+6. The producer hands each displayed session's rows to the panel's cache, for a session with no route too; a
+   malformed row never reaches it.
+"""
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "utilities"), str(ROOT)]
+
+from fleet.collectors import opencode, shell_jobs  # noqa: E402
+
+NOW = time.time()
+
+
+def iso(at):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(at)) + ".%03dZ" % int(at % 1 * 1000)
+
+
+class ShellBoxRowsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.addCleanup(self.temp.cleanup)
+
+    def write(self, path, rows):
+        with open(path, "a", encoding="utf-8") as stream:
+            for row in rows:
+                stream.write(json.dumps(row) + "\n")
+
+    # 1 ---------------------------------------------------------------------------------------------
+    def test_claude_background_bash_keeps_its_description_and_ends_with_its_code(self):
+        path, output = self.root / "claude.jsonl", self.root / "tasks" / "b7task01.output"
+        output.parent.mkdir()
+        output.write_text("collecting\n1532 passed, 3 failed in 12.0s\n")
+        call = lambda cid, desc: {"type": "assistant", "sessionId": "sid-a", "timestamp": iso(NOW - 600), "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "id": cid, "input": {"command": "pytest -x --token=abc123", "description": desc,
+                                                                    "run_in_background": True}}]}}
+        ack = lambda cid, task: {"type": "user", "sessionId": "sid-a", "timestamp": iso(NOW - 599), "toolUseResult": {"backgroundTaskId": task},
+                                 "message": {"content": [{"type": "tool_result", "tool_use_id": cid, "content":
+                                             "Command running in background with ID: %s. Output is being written to: %s" % (task, output)}]}}
+        self.write(path, [call("toolu_01", "Run the whole suite PASSWORD=hunter2"), ack("toolu_01", "b7task01"), call("toolu_02", None),
+                          ack("toolu_02", "b7task02")])
+        rows = shell_jobs.panel_shell_rows(shell_jobs.read_claude_jobs(str(path), session_id="sid-a", now=NOW), now=NOW)
+        self.assertEqual([r["state"] for r in rows], ["unknown", "unknown"])
+        named = next(r for r in rows if r["description"])
+        self.assertEqual(named["description"], "Run the whole suite [redacted]")
+        self.assertEqual(named["command"], "pytest -x [redacted]")
+        self.assertEqual(named["tail"], ["collecting", "1532 passed, 3 failed in 12.0s"])
+        self.assertEqual(named["output"], str(output))
+        unnamed = next(r for r in rows if not r["description"])
+        self.assertEqual(unnamed["command"], "pytest -x [redacted]")
+        note = lambda task, cid, summary: {"type": "user", "sessionId": "sid-a", "timestamp": iso(NOW - 60), "promptSource": "system",
+                                           "turnOrigin": "task_notification", "origin": {"kind": "task-notification", "producer": "session-task"},
+                                           "message": {"content": "<task-notification><task-id>%s</task-id><tool-use-id>%s</tool-use-id>"
+                                                       "<status>completed</status><summary>%s</summary></task-notification>" % (task, cid, summary)}}
+        self.write(path, [note("b7task01", "toolu_01", "Background command finished with exit code 3"),
+                          note("b7task02", "toolu_02", "Background command finished with exit code 0")])
+        rows = shell_jobs.panel_shell_rows(shell_jobs.read_claude_jobs(str(path), session_id="sid-a", now=NOW), now=NOW)
+        self.assertEqual(sorted((r["state"], r["exit"], r["elapsed_s"]) for r in rows), [("done", 0, 540), ("done", 3, 540)])
+
+    def test_a_claude_writer_seen_this_collection_runs(self):
+        job = {"harness": "claude", "session_id": "s", "source_generation": "1", "source_locator": "/x", "native_id": "t",
+               "native_status": "acknowledged", "started_at": NOW - 30, "current_generation_valid": True,
+               "current_execution_state": "running", "current_execution_source": "process.exact-descendant-writable-output-fd",
+               "current_execution_at": NOW}
+        self.assertEqual(shell_jobs.panel_shell_rows([shell_jobs.normalize_job(job, now=NOW)], now=NOW)[0]["state"], "running")
+        retired = dict(job, current_generation_valid=False)
+        self.assertEqual(shell_jobs.panel_shell_rows([shell_jobs.normalize_job(retired, now=NOW)], now=NOW)[0]["state"], "unknown")
+
+    # 2 ---------------------------------------------------------------------------------------------
+    @staticmethod
+    def codex_call(name, call_id, at, arguments=None):
+        payload = ({"type": "custom_tool_call", "name": name, "call_id": call_id, "input": "await tools.exec_command({cmd: 'x'})"}
+                   if arguments is None else {"type": "function_call", "name": name, "call_id": call_id, "arguments": json.dumps(arguments)})
+        return {"timestamp": iso(at), "type": "response_item", "payload": payload}
+
+    @staticmethod
+    def codex_output(call_id, at, first, *, listed=True):
+        text = first + "\nWall time 30.0 seconds\nOutput:\nScript running with cell ID 99\n"
+        kind = "custom_tool_call_output" if listed else "function_call_output"
+        return {"timestamp": iso(at), "type": "response_item",
+                "payload": {"type": kind, "call_id": call_id, "output": [{"type": "input_text", "text": text}] if listed else text}}
+
+    @staticmethod
+    def codex_command(started, completed, command, code, status="completed"):
+        return {"timestamp": iso(completed), "type": "event_msg", "payload": {
+            "type": "item_completed", "thread_id": "thr-a", "started_at_ms": int(started * 1000), "completed_at_ms": int(completed * 1000),
+            "item": {"type": "CommandExecution", "id": "exec-1", "command": ["/bin/zsh", "-lc", command], "exit_code": code,
+                     "status": status, "source": "unified_exec_startup", "process_id": "4242", "aggregated_output": "API_KEY=zzz"}}}
+
+    def test_codex_exec_cell_runs_takes_its_command_and_ends_on_its_wait(self):
+        path = self.root / "rollout.jsonl"
+        t0 = NOW - 300
+        self.write(path, [
+            self.codex_call("exec", "c-sync", t0 - 30), self.codex_output("c-sync", t0 - 29, "Script completed"),
+            self.codex_call("exec", "c-1", t0), self.codex_output("c-1", t0 + 10, "Script running with cell ID 3")])
+        read = lambda: shell_jobs.panel_shell_rows(shell_jobs.read_codex_jobs(str(path), session_id="thr-a", now=NOW), now=NOW)
+        rows = read()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["state"], rows[0]["cell"], rows[0]["command"], rows[0]["started_at"]), ("running", "3", None, shell_jobs.parse_time(iso(t0))))
+        self.assertEqual(rows[0]["tail"], [])           # Codex keeps no output file
+        self.write(path, [
+            self.codex_command(t0 - 50, t0 - 40, "git status", 0),                # before the yield: not the cell's
+            self.codex_command(t0 + 1, NOW - 100, "pytest -x tests --password=pw", 3)])
+        rows = read()                                    # named, and still running: a name never ends the cell
+        self.assertEqual([(r["state"], r["exit"], r["command"]) for r in rows], [("running", None, "pytest -x tests [redacted]")])
+        self.write(path, [
+            self.codex_call("wait", "w-1", NOW - 99, {"cell_id": "3", "yield_time_ms": 30000}),
+            self.codex_output("w-1", NOW - 98, "Script completed", listed=False)])
+        rows = read()
+        self.assertEqual([(r["state"], r["exit"], r["command"], r["cell"]) for r in rows],
+                         [("done", 3, "pytest -x tests [redacted]", "3")])
+        # A failed cell without a command it can name keeps its cell and fails.
+        self.write(path, [self.codex_call("exec", "c-2", NOW - 50), self.codex_output("c-2", NOW - 49, "Script running with cell ID g1:7"),
+                          self.codex_call("wait", "w-2", NOW - 20, {"cell_id": "g1:7"}),
+                          self.codex_output("w-2", NOW - 19, "Script failed", listed=False)])
+        failed = read()[0]
+        self.assertEqual((failed["state"], failed["failed"], failed["exit"], failed["cell"], failed["command"]), ("done", True, None, "g1:7", None))
+
+    def test_codex_named_cell_ends_on_its_wait_failed_and_leaves_after_fifteen_minutes(self):
+        # (review of #2211: a named cell read as done at once, its later `wait` dropped, and it never left)
+        path, t0 = self.root / "rollout.jsonl", NOW - 3000
+        user_shell = dict(self.codex_command(t0, t0 + 50, "rm -rf build", 1))
+        user_shell["payload"] = dict(user_shell["payload"], item=dict(user_shell["payload"]["item"], source="user_shell"))
+        self.write(path, [self.codex_call("exec", "c-1", t0), self.codex_output("c-1", t0 + 10, "Script running with cell ID 5"),
+                          user_shell])                    # the person's own `!` command is not the cell's
+        read = lambda at: shell_jobs.panel_shell_rows(shell_jobs.read_codex_jobs(str(path), session_id="thr-a", now=at), now=at)
+        self.assertEqual([(r["state"], r["command"]) for r in read(t0 + 60)], [("running", None)])
+        self.write(path, [self.codex_command(t0 + 1, t0 + 100, "make build", 0)])
+        self.assertEqual([(r["state"], r["exit"], r["command"]) for r in read(t0 + 110)], [("running", None, "make build")])
+        self.write(path, [self.codex_call("wait", "w-5", t0 + 119, {"cell_id": "5"}),
+                          self.codex_output("w-5", t0 + 120, "Script failed", listed=False)])
+        done = read(t0 + 130)
+        self.assertEqual([(r["state"], r["failed"], r["exit"], r["command"], r["elapsed_s"]) for r in done],
+                         [("done", True, 0, "make build", 120)])
+        self.assertEqual(len(read(t0 + 120 + 14 * 60)), 1)
+        self.assertEqual(read(t0 + 120 + 16 * 60), [])     # Fleet's 15 minutes after its end
+
+    def test_codex_command_two_open_cells_could_own_names_neither(self):
+        path = self.root / "rollout.jsonl"
+        t0 = NOW - 200
+        self.write(path, [self.codex_call("exec", "c-1", t0), self.codex_output("c-1", t0 + 5, "Script running with cell ID 1"),
+                          self.codex_call("exec", "c-2", t0 + 6), self.codex_output("c-2", t0 + 7, "Script running with cell ID 2"),
+                          self.codex_command(t0, NOW - 10, "make all", 0)])
+        rows = shell_jobs.panel_shell_rows(shell_jobs.read_codex_jobs(str(path), session_id="thr-a", now=NOW), now=NOW)
+        self.assertEqual([(r["state"], r["cell"], r["command"]) for r in rows], [("running", "2", None), ("running", "1", None)])
+        # A later answer on the same cell keeps it running and current; the first cell's evidence is older than 120 s.
+        self.write(path, [self.codex_call("wait", "w-1", NOW - 5, {"cell_id": "1"}),
+                          self.codex_output("w-1", NOW - 4, "Script running with cell ID 1", listed=False)])
+        jobs = {job["cell_id"]: job for job in shell_jobs.read_codex_jobs(str(path), session_id="thr-a", now=NOW)}
+        self.assertEqual((jobs["1"]["current_execution_state"], jobs["2"]["current_execution_state"]), ("running", "unknown"))
+        # Another thread's command record is not this session's.
+        other = self.root / "other.jsonl"
+        self.write(other, [self.codex_call("exec", "c-1", t0), self.codex_output("c-1", t0 + 5, "Script running with cell ID 1"),
+                           self.codex_command(t0, NOW - 10, "make all", 0)])
+        self.assertIsNone(shell_jobs.read_codex_jobs(str(other), session_id="thr-b", now=NOW)[0]["command"])
+
+    def test_claude_queued_attachment_notifications_end_their_tasks_first_one_counts(self):
+        # (review of #2211: a third of real ends come only as this attachment, several blocks at times; `killed` too)
+        path = self.root / "claude.jsonl"
+        rows = []
+        for n in (1, 2, 3, 4):
+            rows += [{"type": "assistant", "sessionId": "sid-a", "timestamp": iso(NOW - 900), "message": {"content": [
+                {"type": "tool_use", "name": "Bash", "id": "toolu_0%d" % n, "input": {"command": "job %d" % n, "run_in_background": True}}]}},
+                     {"type": "user", "sessionId": "sid-a", "timestamp": iso(NOW - 899), "toolUseResult": {"backgroundTaskId": "bgtask0%d" % n},
+                      "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_0%d" % n, "content": "Running in background"}]}}]
+        block = lambda n, status, summary: ("<task-notification><task-id>bgtask0%d</task-id><tool-use-id>toolu_0%d</tool-use-id>"
+                                            "<output-file>/tmp/x/tasks/bgtask0%d.output</output-file><status>%s</status>"
+                                            "<summary>%s</summary></task-notification>" % (n, n, n, status, summary))
+        queued = lambda at, *blocks: {"type": "attachment", "sessionId": "sid-a", "timestamp": iso(at), "attachment": {
+            "type": "queued_command", "origin": {"kind": "task-notification", "producer": "session-task"}, "commandMode": "task-notification",
+            "prompt": "\n".join(blocks)}}
+        rows += [queued(NOW - 300, block(1, "completed", "Background command finished with exit code 0"),
+                        block(2, "killed", "Background command was stopped")),
+                 queued(NOW - 200, block(3, "failed", "Background command failed with exit code 2")),
+                 # the same end again, later, as the system turn: the first one counts
+                 {"type": "user", "sessionId": "sid-a", "timestamp": iso(NOW - 100), "promptSource": "system", "turnOrigin": "task_notification",
+                  "origin": {"kind": "task-notification", "producer": "session-task"},
+                  "message": {"content": block(3, "completed", "Background command finished with exit code 0")}},
+                 # an older release's turn marks its origin's kind alone
+                 {"type": "user", "sessionId": "sid-a", "timestamp": iso(NOW - 50), "promptSource": "system",
+                  "origin": {"kind": "task-notification"}, "message": {"content": block(4, "completed", "exit code 0")}},
+                 # another session's or another producer's attachment ends nothing
+                 dict(queued(NOW - 90, block(1, "failed", "exit code 9")), sessionId="sid-b"),
+                 {**queued(NOW - 80, block(2, "failed", "exit code 9")), "attachment": {
+                     **queued(0, "")["attachment"], "origin": {"kind": "human"}, "prompt": block(2, "failed", "exit code 9")}}]
+        self.write(path, rows)
+        done = shell_jobs.panel_shell_rows(shell_jobs.read_claude_jobs(str(path), session_id="sid-a", now=NOW), now=NOW)
+        self.assertEqual(sorted((r["command"], r["state"], r["exit"], r["failed"], r["completed_at"]) for r in done), [
+            ("job 1", "done", 0, False, shell_jobs.parse_time(iso(NOW - 300))),
+            ("job 2", "done", None, True, shell_jobs.parse_time(iso(NOW - 300))),
+            ("job 3", "done", 2, True, shell_jobs.parse_time(iso(NOW - 200))),
+            ("job 4", "done", 0, False, shell_jobs.parse_time(iso(NOW - 50)))])
+
+    def test_secrets_never_reach_a_row_or_fleets_tail(self):
+        # (review of #2211: only `name=value` forms were hidden)
+        secrets = ["ghp_" + "a1" * 18, "sk-proj-" + "Zx9" * 8, "AKIA" + "ABCDEFGHIJKLMNOP", '{"password": "hunter2"}',
+                   "'api_key': 'k3y-v4lue'", "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.sig", "https://deploy:pa55w0rd@git.example.com/r",
+                   "curl -H 'Bearer abcdefgh12345678' x", "export GITHUB_TOKEN=gho_" + "b" * 30]
+        leaked = ("s3cr3tvalue", "a1" * 18, "Zx9" * 8, "ABCDEFGHIJKLMNOP", "hunter2", "k3y-v4lue", "eyJhbGci", "pa55w0rd", "abcdefgh12345678", "b" * 30)
+        output = self.root / "secret.output"
+        output.write_text("\n".join(secrets[-3:]) + "\napi key: s3cr3tvalue\n")
+        jobs = [shell_jobs.normalize_job({"harness": "claude", "session_id": "s", "source_generation": "1", "source_locator": "/x",
+                                          "native_id": "t%d" % n, "native_status": "running", "started_at": NOW - 10, "output_path": str(output),
+                                          "command": "deploy " + text, "description": "Use " + text}, now=NOW)
+                for n, text in enumerate(secrets)]
+        rows = shell_jobs.panel_shell_rows(jobs, now=NOW)
+        shown = json.dumps(rows)
+        for secret in leaked:
+            self.assertNotIn(secret, shown)
+        self.assertEqual(rows[0]["tail"][-1], "[redacted]")     # a line Fleet would skip as a secret goes whole
+        self.assertIn("https://[redacted]@git.example.com/r", shown)
+        from fleet import render_status
+        for job in jobs:
+            job.update(background_state="confirmed", background_source="t", current_generation_valid=True,
+                       current_execution_state="running", current_execution_source="t", current_execution_at=NOW)
+            tail = render_status._background_shell_tail(SimpleNamespace(shell_jobs=[job]), now=NOW, width=200)
+            self.assertTrue(tail and not any(secret in tail for secret in leaked), tail)
+
+    def test_unknown_rows_leave_fifteen_minutes_after_their_last_evidence(self):
+        def job(native_id, **fields):
+            return shell_jobs.normalize_job({"harness": "claude", "session_id": "s", "source_generation": "1", "source_locator": "/x",
+                                             "native_id": native_id, "native_status": "acknowledged", "started_at": NOW - 7200, **fields}, now=NOW)
+        rows = shell_jobs.panel_shell_rows([job("old"), job("heard", native_event_at=NOW - 14 * 60),
+                                            job("cell", native_status="running", harness="codex")], now=NOW)
+        self.assertEqual([(r["state"], r["started_at"]) for r in rows], [("running", NOW - 7200), ("unknown", NOW - 7200)])
+        self.assertEqual(len(rows), 2)                     # `old` left; the inferred running cell stays
+
+    # 3 ---------------------------------------------------------------------------------------------
+    def test_opencode_v2_background_shell_runs_then_exits_with_its_code(self):
+        data = self.root / "data"
+        (data / "shell" / "key").mkdir(parents=True)
+        (data / "shell" / "key" / "sh-1.out").write_text("step 1\rstep 2\rstep 3 of 9\n")
+        session, db = SimpleNamespace(pid=None, proc_start=None, attempt_id=None), self.root / "opencode.db"
+        db.write_text("")
+        task = lambda status, **extra: {"native_id": "sh-1", "native_id_kind": "session-message-shellID",
+                                        "native_record_kind": "session-message-shell", "input": {"command": "npm test", "background": True},
+                                        "native_status": status, "started_at_ms": int((NOW - 120) * 1000), "seq": 1,
+                                        "time_updated": int(NOW * 1000), **extra}
+        observed = lambda *tasks: {"database_identity": {"device": 1, "inode": 2}, "shell_cursor": {"next_seq": 1, "state": "observed"},
+                                   "shell_tasks": list(tasks)}
+        opencode._attach_v2_shell_tasks(session, observed(task("running")), str(db), "ses_a", native_data_root=data)
+        row = shell_jobs.panel_shell_rows(session.shell_jobs, now=NOW)[0]
+        self.assertEqual((row["state"], row["command"], row["tail"]), ("running", "npm test", ["step 1", "step 2", "step 3 of 9"]))
+        opencode._attach_v2_shell_tasks(session, observed(task("exited", exit_code=2, completed_at_ms=int((NOW - 5) * 1000))),
+                                        str(db), "ses_a", native_data_root=data)
+        row = shell_jobs.panel_shell_rows(session.shell_jobs, now=NOW)[0]
+        self.assertEqual((row["state"], row["exit"], row["elapsed_s"]), ("done", 2, 115))
+
+    # 4 ---------------------------------------------------------------------------------------------
+    def test_output_tail_is_read_only_when_the_size_changed_and_is_cleaned(self):
+        output = self.root / "job.output"
+        output.write_bytes(b"x" * 5000 + b"\n\x1b[31mFAILED\x1b[0m test_a\x07\nexport TOKEN=s3cret\r 40%\r 80%\x1b]0;title\x07\n\n")
+        job = {"harness": "claude", "session_id": "s", "source_generation": "1", "source_locator": "/x", "native_id": "t1",
+               "native_status": "running", "started_at": NOW - 10, "output_path": str(output)}
+        with mock.patch.object(shell_jobs, "_output_tail", wraps=shell_jobs._output_tail) as reads:
+            first = shell_jobs.normalize_job(job, now=NOW)
+            again = shell_jobs.normalize_job(job, now=NOW + 1)
+            self.assertEqual(reads.call_count, 1)
+            os.utime(output, (NOW + 2, NOW + 2))                # touched, same size: not read
+            shell_jobs.normalize_job(job, now=NOW + 3)
+            self.assertEqual(reads.call_count, 1)
+            with open(output, "ab") as stream:
+                stream.write(b"done \x01 ok\n")
+            grown = shell_jobs.normalize_job(job, now=NOW + 4)
+            self.assertEqual(reads.call_count, 2)
+        self.assertEqual(first["output_tail"], ["export [redacted]", "40%", "80%"])
+        self.assertEqual(again["output_tail"], first["output_tail"])
+        self.assertEqual(grown["output_tail"], ["40%", "80%", "done ok"])
+        self.assertNotIn("x" * 10, "".join(first["output_tail"]))   # the cut first line of the 4 KiB is not a line
+        self.assertEqual(shell_jobs._output_tail(str(self.root / "missing"), 10), ())
+        fifo = self.root / "fifo"
+        os.mkfifo(fifo)                                      # (turned into a FIFO after its stat: never blocks, never read)
+        self.assertEqual(shell_jobs._output_tail(str(fifo), 10), ())
+        output.write_bytes(b"\x1b]0;unterminated title\nnext line\n")
+        self.assertEqual(shell_jobs._output_tail(str(output), output.stat().st_size), ("next line",))
+
+    # 5 ---------------------------------------------------------------------------------------------
+    def test_finished_jobs_stay_fifteen_minutes_running_ones_first(self):
+        def job(native_id, **fields):
+            base = {"harness": "opencode", "session_id": "s", "source_generation": "1", "source_locator": "/x",
+                    "native_id": native_id, "native_status": "running", "started_at": NOW - 2000}
+            return shell_jobs.normalize_job({**base, **fields}, now=NOW)
+        rows = shell_jobs.panel_shell_rows([
+            job("old", native_status="exited", exit_code=0, completed_at=NOW - 16 * 60),
+            job("recent", native_status="exited", exit_code=0, completed_at=NOW - 14 * 60),
+            job("newest", native_status="failed", completed_at=NOW - 60),
+            job("run-a", started_at=NOW - 500), job("run-b", started_at=NOW - 100),
+            job("seen", native_status="acknowledged", native_event_at=NOW - 60)], now=NOW)
+        self.assertEqual([(r["state"], r["started_at"], r["completed_at"]) for r in rows], [
+            ("running", NOW - 100, None), ("running", NOW - 500, None), ("unknown", NOW - 2000, None),
+            ("done", NOW - 2000, NOW - 60), ("done", NOW - 2000, NOW - 14 * 60)])
+        self.assertTrue(rows[3]["failed"])
+
+    # 6 ---------------------------------------------------------------------------------------------
+    def test_producer_hands_each_displayed_sessions_rows_to_the_cache(self):
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            import human_wait_state as state
+            with mock.patch.object(state, "_request_producer"):
+                running = shell_jobs.normalize_job({"harness": "codex", "session_id": "thr-a", "source_generation": "1",
+                                                    "source_locator": "/x", "native_id": "cell:3:c", "cell_id": "3",
+                                                    "native_status": "running", "started_at": NOW - 60}, now=NOW)
+                sessions = [SimpleNamespace(harness="codex", session_id="thr-a", session_aliases=["thr-alias"], shell_jobs=[running]),
+                            SimpleNamespace(harness="claude", session_id="sid-b", session_aliases=[], shell_jobs=[running]),
+                            SimpleNamespace(harness="claude", session_id="sid-c", session_aliases=[], shell_jobs=[])]
+                demands = {"codex\0thr-alias": NOW, "claude\0sid-c": NOW}
+                shells = state.session_shells(SimpleNamespace(sessions=sessions), demands)
+                self.assertEqual(list(shells), ["codex\0thr-alias"])       # displayed, with rows; no route needed
+                self.assertEqual(shells["codex\0thr-alias"][0]["cell"], "3")
+                result = {"items": [], "complete": True, "observed_at": NOW, "session_shells": shells}
+                self.assertTrue(state.publish_cache(result))
+                self.assertEqual(state.cached_view(request=False)["session_shells"], shells)
+                # past its share of the cache one session's rows are left out, not every session's
+                heavy = [dict(shells["codex\0thr-alias"][0], tail=["x" * 300] * 3, description="y" * 300, command="z" * 300)] * 12
+                many = {"claude\0s%02d" % n: heavy for n in range(40)}
+                many["codex\0thr-alias"] = shells["codex\0thr-alias"]
+                kept = state._valid_shells(many)
+                self.assertIn("codex\0thr-alias", kept)
+                self.assertTrue(0 < len(kept) < 41 and len(json.dumps(kept)) <= state._CACHE_MAX_BYTES // 8)
+                broken = {"codex\0thr-a": [dict(shells["codex\0thr-alias"][0], command="bad\x1b[2J")]}
+                self.assertTrue(state.publish_cache({**result, "session_shells": broken}))
+                self.assertEqual(state.cached_view(request=False)["session_shells"], {})
+                self.assertEqual(state._valid_shells({"codex\0x": [dict(shells["codex\0thr-alias"][0], state="alive")]}), {})
+
+
+if __name__ == "__main__":
+    unittest.main()

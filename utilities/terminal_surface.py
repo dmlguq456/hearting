@@ -370,7 +370,7 @@ def _codex_home():
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
 
-def native_turn(harness, pid, session_id):
+def native_turn(harness, pid, session_id, marks=None):
     """``idle`` | ``working`` | ``blocked`` | ``unknown`` from the runtime's own record.
 
     Claude: its session registry entry for this exact process (PID start) and
@@ -379,14 +379,20 @@ def native_turn(harness, pid, session_id):
     no rollout has no recorded turn and stays unknown. OpenCode: that session's own
     record in its database (V1 messages; OpenCode 2's run record, whose ``idle`` row
     ends a turn), read only while this exact process's TUI selection record still
-    names that session.
+    names that session. ``marks["turn"]`` gets that same read's latest turn (Claude: its
+    status change time; Codex: the turn id; OpenCode: the deciding row), "" for none yet.
     """
+    state, ({} if marks is None else marks)["turn"] = _native_turn_mark(harness, pid, session_id)
+    return state
+
+
+def _native_turn_mark(harness, pid, session_id):
     try:
         import pane_ownership
         if harness == "opencode":
             from fleet.collectors import opencode
             if opencode.session_of_process(pid) != (session_id, "opencode-tui-selection"):
-                return "unknown"
+                return "unknown", None
             import opencode_runtime
             return _opencode_turn(opencode_runtime.read_session_observation(
                 session_id, shell_after_seq=None))
@@ -396,26 +402,26 @@ def native_turn(harness, pid, session_id):
             live = pane_ownership._process(pid)
             if (not live or str(record.get("procStart") or "") != live[5]
                     or record.get("sessionId") != session_id):
-                return "unknown"
+                return "unknown", None
             return {"busy": "working", "idle": "idle", "waiting": "blocked"}.get(
-                record.get("status"), "unknown")
+                record.get("status"), "unknown"), record.get("statusUpdatedAt")
         if harness == "codex" and pane_ownership._THREAD_ID_RE.fullmatch(session_id or ""):
             import glob
             from fleet.collectors import codex
             paths = glob.glob(str(_codex_home() / "sessions" / "*" / "*" / "*"
                                   / f"rollout-*-{glob.escape(session_id)}.jsonl"))
             if len(paths) != 1:
-                return "unknown"
+                return "unknown", None if paths else ""
             lifecycle = codex._latest_task_lifecycle(paths[0])
             if lifecycle and lifecycle[0] == "task_started":
-                return "working"
+                return "working", lifecycle[1]
             if lifecycle and lifecycle[0] in {"task_complete", "turn_aborted"}:
                 # The rollout can trail the App Server by a moment, and a queued item starts
                 # right at a turn's end: where the App Server answers, that is still work.
-                return "working" if _codex_server_busy(session_id) else "idle"
+                return ("working" if _codex_server_busy(session_id) else "idle"), lifecycle[1]
     except Exception:
         pass
-    return "unknown"
+    return "unknown", None
 
 
 def _codex_server_busy(thread_id):
@@ -501,7 +507,7 @@ def wait_native(harness, session_id, until=(), timeout_ms=None, *, pane=None, se
 
 
 def _opencode_turn(observed):
-    """One OpenCode session's turn state from ``read_session_observation``.
+    """One OpenCode session's ``(turn state, mark)`` from ``read_session_observation``.
 
     V1: the newest user or assistant message decides. OpenCode 2 records each run
     itself, so its newest user, synthetic, assistant, compaction, shell or ``idle``
@@ -517,29 +523,31 @@ def _opencode_turn(observed):
     unknown.
     """
     if not isinstance(observed, dict) or observed.get("state") != "observed":
-        return "unknown"
+        # An exact session the database does not hold yet has had no turn.
+        return "unknown", "" if isinstance(observed, dict) and observed.get("state") == "missing" else None
     if (observed.get("session") or {}).get("parent_id"):
-        return "unknown"
+        return "unknown", None
     kinds = (("user", "synthetic", "assistant", "compaction", "shell", "idle")
              if observed.get("generation") == "v2" else ("user", "assistant"))
     messages = [row for row in observed.get("messages") or ()
                 if isinstance(row, dict) and row.get("type") in kinds
                 and (row["type"] != "shell" or row.get("status") == "running")]
     if not messages:
-        return "unknown"
+        return "unknown", ""
     latest = messages[-1]
+    mark = latest.get("id") or latest.get("seq")
     if latest["type"] == "idle":
-        return "idle"
+        return "idle", mark
     if latest["type"] != "assistant" or latest.get("has_retry"):
-        return "working"
+        return "working", mark
     if any(isinstance(tool, dict) and tool.get("name") == "question"
            for tool in latest.get("tools") or ()):
-        return "blocked"
+        return "blocked", mark
     finish = latest.get("finish")
     if latest.get("has_error") or (isinstance(finish, str) and finish
                                    and finish not in ("tool-calls", "unknown")):
-        return "idle"
-    return "working"
+        return "idle", mark
+    return "working", mark
 
 
 def _cwd(pid):

@@ -108,6 +108,10 @@ class Shell:
 
 
 class _Panel(_WatchMixin):
+    # A panel watch notices twice: after its first notice its observer arms it once more the way a /clear follow does
+    # (#2205), reading Fleet's screen once (`herdr agent list`; this Herdr does not answer). Any other call still fails.
+    herdr_allowed = ("agent list",)
+
     def setUp(self):
         super().setUp()
         self.second = self.native_seat("sid-peer2", pane="w1:p8", status="working")

@@ -13,12 +13,17 @@ const RULE_PEAK=5,RULE_FADE=4,RULE_SCAN=26,RULE_REST=10,BORDER_LIT=1;
 // its place on a cosine (stopping at each end, the fastest in the middle), 0 is the old steady speed, between
 // them a mix of the two.
 const RULE_EASE=1;
+// 12-08 (the person: "아.. scanner는 과도하게 은은해서 사람눈에 도는게 보이지도 않는데 좀 고쳐야겠네"; the person picked 안 1, "마루를 또렷하게"): the wave's
+// trough keeps the still frame's gray itself (WAVE_FLOOR 0: never lit off it) and only the crest shows, narrower and
+// brighter now (WAVE_PEAK 3), passing round once every WAVE_LAP frames (40 = 4 s).
 // `scanners`: a wide wave flows round the frame clockwise, no edge anywhere: WAVE_COUNT waves share
 // the frame (fewer where one would be narrower than WAVE_MIN cells), one place rises and falls once
-// every WAVE_LAP frames (56 = 5.6 s), in WAVE_STEPS shades in 24-bit color (the face's four in 256
+// every WAVE_LAP frames (40 = 4 s), in WAVE_STEPS shades in 24-bit color (the face's four in 256
 // colors; fewer on a narrow wave, so two neighbouring cells never differ by more than one), its
-// darkest WAVE_FLOOR of the way from the still frame's gray to the brightest (never out).
-const WAVE_COUNT=3,WAVE_LAP=56,WAVE_STEPS=10,WAVE_FLOOR=0.3,WAVE_MIN=24;
+// trough at the still frame's gray (WAVE_FLOOR 0: never lit off it) and its crest the brightest
+// (never out), sharpened by WAVE_PEAK. In 256 colors the trough is the face's own frame gray and
+// the crest alone climbs the ramp: the same shape as 24-bit, a bright blob over a gray border.
+const WAVE_COUNT=3,WAVE_LAP=40,WAVE_STEPS=10,WAVE_PEAK=3,WAVE_FLOOR=0,WAVE_MIN=24;
 // `border` (#1639): one bright arc, BORDER_ARC of the frame long, round once every BORDER_LAP frames.
 const BORDER_ARC=1/4,BORDER_LAP=60;
 // 11-16 (panel polish 1116, the person on v4.40.0: "점멸은 안하는데"): what waits for the person's answer blinks
@@ -65,8 +70,9 @@ const FACES={
     working:150,idle:186,blocked:174,dead:210,done:150,steward:[219,132],
     // Spec rule 47: the moving frame's tones (the values at the top). The running frame's shades,
     // brightest first (the session spinner's vanilla, the running frame's color) down to the one
-    // beside the neutral frame gray (`border`'s arc, `rule`'s lit frame, `scanners`' wave in 256
-    // colors); the wave's two ends in 24-bit color (the still frame's gray, the brightest); the head
+    // beside the neutral frame gray (`border`'s arc, `rule`'s lit frame; 12-08 the `scanners` wave
+    // keeps the gray itself in its trough and climbs these steps only at its crest); the wave's two
+    // ends in 24-bit color (the still frame's gray, the brightest); the head
     // rule's light, dimmest first (11-16, the person: "너무 과하게 은은해서 보이지도 않음": no longer the lit
     // frame's own vanilla, whose khaki steps sank beside it, but the gray ramp from the still rule's gray up
     // to a head a step brighter than the body text, in even steps); a waiting frame's reds, brightest first
@@ -152,7 +158,9 @@ function orbitTone(part,F,colors,harness=''){
   if(part.tone==='arc')return R.orbit[Math.max(0,Math.min(R.orbit.length-1,part.level))];
   if(part.tone==='scan')return R.scan[Math.max(0,Math.min(R.scan.length-1,part.level-1))];
   if(part.tone==='wave'){const [lo,hi]=R.waveRGB,q=Math.max(0,Math.min(1,part.level));
-    return colors>256?mix(lo,hi,WAVE_FLOOR+(1-WAVE_FLOOR)*q):R.orbit[Math.round((1-q)*(R.orbit.length-1))];}
+    // 12-08: in 24-bit the trough (0) is the still frame's gray itself; in 256 colors it is the
+    // face's frame gray (the same step), and the crest alone climbs the ramp.
+    return colors>256?mix(lo,hi,WAVE_FLOOR+(1-WAVE_FLOOR)*q):q>0?R.orbit[Math.round((1-q)*(R.orbit.length-1))]:F.frame;}
   const steps=part.steps,k=part.step;
   if(colors>256&&steps>1){
     const f=(Math.cos(Math.PI*k/(steps-1))+1)/2,[hi,lo]=F.breathRGB;
@@ -285,13 +293,17 @@ function blinkCells(rows,measure,clean,first=0,last=rows.length){
 function orbitHead(tick,cells,start){return mod(start+Math.floor(Math.trunc(tick)*cells/BORDER_LAP),cells);}
 function orbitShade(behind,length){return behind<length?Math.min(BORDER_SHADES-1,Math.floor(behind*BORDER_SHADES/length)):-1;}
 // `scanners`: how many waves a frame of `cells` cells carries, the shades a wave of that width keeps
-// (one shade at most between neighbouring cells: the brightness climbs at most 1.3π/width a cell), and
-// a cell's level (0..1, in those shades) at a frame: (½ + ½ cos 2π(place/cells · waves − frame/WAVE_LAP))^1.3.
+// (one shade at most between neighbouring cells: the brightness climbs at most WAVE_PEAK·π/width a
+// cell), and a cell's level (0..1, in those shades) at a frame:
+// (½ + ½ cos 2π(place/cells · waves − frame/WAVE_LAP))^WAVE_PEAK.
 function waves(cells){return Math.max(1,Math.min(WAVE_COUNT,Math.floor(cells/WAVE_MIN)));}
-function waveSteps(cells,most){return Math.max(1,Math.min(most,Math.floor(cells/waves(cells)/(1.3*Math.PI))));}
+function waveSteps(cells,most){return Math.max(1,Math.min(most,Math.floor(cells/waves(cells)/(WAVE_PEAK*Math.PI))));}
 function waveLevel(at,tick,cells,steps){
-  const u=.5+.5*Math.cos(2*Math.PI*(at/cells*waves(cells)-Math.trunc(tick)/WAVE_LAP));
-  return Math.round(Math.pow(u,1.3)*steps)/steps;
+  // The lap is the period: the tick first drops its whole laps, so a frame `WAVE_LAP` on paints the same
+  // double as that frame (a cell on a rounding edge reads the same shade both times).
+  const t=Math.trunc(tick)%WAVE_LAP;
+  const u=.5+.5*Math.cos(2*Math.PI*(at/cells*waves(cells)-t/WAVE_LAP));
+  return Math.round(Math.pow(u,WAVE_PEAK)*steps)/steps;
 }
 // `rule`: the light over an `n`-cell head rule: where its middle stands at a frame (null while the
 // dark rule rests), its shade at cell `i` (5 the brightest, 0 none), and the next frame it looks
@@ -323,6 +335,8 @@ function change(value,key,step){
 }
 // 11-30: the route box's request zone shows this many requests at most (the rest fold to `+N`).
 const REQUEST_KEEP=3;
+// 12-08: the SHELL box shows this many commands at most (the rest count as `↓ N more`; the popup lists them all).
+const SHELL_MAX=5;
 // A request this session has to answer: a received one still open.
 const owedRequest=q=>q.side==='in'&&(q.state==='open'||q.state==='partial');
 // 12-01 (panel tabs; the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures): beside
@@ -2142,6 +2156,29 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       }
       return cut([pad(2),text('· ','dim'),state,...title],inner);
     };
+    // 12-08 (the person: "그 세션이 돌리는 쉘이나 명령들이 패널에 떴으면", then "작업 탭에 SHELL 상자"): in the work tab, under the
+    // route boxes, the session's own shell and background commands, one row each: its mark (`⠋` turning while it runs, `✓` exit 0,
+    // `✕ 3`, `◌` unknown), its name (the description, else the command as redacted) and its time at the right; under the first one
+    // running, the last line of its output, dim. A finished one stays Fleet's 15 minutes. A press anywhere opens the SHELL popup.
+    // Short of rows it gives way before any other box: the output's line, then its rows (`↓ 2 more` counts the rest), then all but
+    // its head row; its head goes just before the route box would.
+    const shells=view.tab==='work'&&Array.isArray(model.shells)?model.shells.filter(j=>j&&typeof j==='object'&&clean(j.name).trim()):[];
+    const shellTail=()=>take.SHELL_TAIL>0&&take.SHELL>0&&shells[0]?.state==='running'&&Array.isArray(shells[0].lines)&&clean(shells[0].lines.at(-1)||'').trim()?1:0;
+    const shellSize=()=>!kept.SHELL?0:take.SHELL>0?2+Math.min(take.SHELL,shells.length)+shellTail():1;
+    const shellLine=j=>{
+      const room=inner-box,mark=j.state==='running'?{...text(spinGlyph.text,'g_work'),spin:true}:text(clean(j.mark),j.mark_key||'dim');
+      const time=clean(j.time)?[text(' '),text(clean(j.time),'dim')]:[],name=cut([text(clean(j.name),'loc_repo')],Math.max(0,room-size([mark])-1-size(time)));
+      return [mark,text(' '),...name,pad(room-size([mark])-1-size(name)-size(time)),...time];
+    };
+    const shellBlock=()=>{
+      const count=String(shells.length),act='popup:SHELL',head=[shells.some(j=>j.state==='running')?pulse(count):text(count,'g_idle'),text(' '),{...text('SHELL','dim'),role:'title'}];
+      if(!(take.SHELL>0))return [{parts:sectionHead([head[0]],'SHELL'),action:act}];
+      const n=Math.min(take.SHELL,shells.length),hidden=shells.length-n,block=[boxTop(head,'dim',{action:act,arrow:true})];
+      shells.slice(0,n).forEach((j,i)=>{block.push(boxRow({parts:shellLine(j),action:act},'dim'));
+        if(!i&&shellTail())block.push(boxRow({parts:cut([text('  └ ','dim'),text(clean(j.lines.at(-1)),'dim')],inner-box),action:act},'dim'));});
+      block.push(boxBottom('dim',hidden?hiddenNote('↓',hidden):[],act,hidden?hiddenShort('↓',hidden):[]));
+      return block;
+    };
     // The sections in order, each with the most rows it takes and its rows at a given count.
     const SECTIONS=[
       {name:'QUESTIONS',on:asked,max:3,head:()=>sectionHead(questionCount?[{...text(questionCount,'g_blocked'),role:'accent'}]:[],summary?.label||'QUESTIONS',
@@ -2149,6 +2186,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         hiddenWaits()&&!boxedQuestions()?[text('+'+hiddenWaits(),'loc_repo')]:[]),
         rows:()=>questionRows(),action:'question',groups:model.wait?['wait']:[]},
       {name:'ROUTE',on:!!routeTitle,box:true},
+      {name:'SHELL',on:shells.length>0,max:Math.min(shells.length,SHELL_MAX),shell:true},
       {name:'STATUS',on:!!recordStatus,max:0,head:()=>listHeadOf({name:'STATUS',doc:recordStatus,total:Math.max(sentItems(recordStatus).length,listTotalOf(recordStatus))},false),
         rows:()=>[],action:'popup:STATUS'},
       // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board, a head as STATUS's; a press opens its popup.
@@ -2159,7 +2197,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       {name:'MESSAGES',on:messageTotal>0,max:side?MESSAGES_TAB:MESSAGES_MAX,head:()=>messagesHead(take.MESSAGES),rows:n=>messageRows(n),action:'popup:MESSAGES'},
       // (11-20: the head and every record open the MEM popup, the record pressed first on screen: `popup:MEM:<n>`.)
       {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
-    const take={},kept={};
+    const take={SHELL_TAIL:1},kept={};
     for(const s of SECTIONS){take[s.name]=s.max;kept[s.name]=s.on;}
     // 12-08 (the memo board; the person: "아냐 패널에 전부 동등한 위치로 뜨게해", and no part pushes another out): the tab is laid out as it is
     // without BOARD, the frame's rows and every other part alike; BOARD then stands on a row left over (below), else not at all.
@@ -2179,7 +2217,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const boxedQuestions=()=>keepQuestionBox&&kept.QUESTIONS&&((keepSent&&sentSource.length>0)||!!summary||(keepGuide&&!!guide));
     const questionRowsIn=()=>boxedQuestions()?within(questionRows):questionRows();
     const sectionRows=s=>s.name==='QUESTIONS'?questionRowsIn():s.rows(take[s.name]);
-    const sectionSize=s=>!kept[s.name]?0:s.box?routeBox():(s.name==='QUESTIONS'&&boxedQuestions()?2:1)+sectionRows(s).length;
+    const sectionSize=s=>s.shell?shellSize():!kept[s.name]?0:s.box?routeBox():(s.name==='QUESTIONS'&&boxedQuestions()?2:1)+sectionRows(s).length;
     const core=top.length-spacers.size-metaGaps.size-optional.size-gitRows.size-extra.size-listRows.size,heldGitRows=[...heldRows].filter(i=>gitRows.has(i)).length;
     let keepHeld=true,keepGit=true,keepSpacers=true,keepMetaGap=true,keepOptional=true,keepMulti=true,keepExtra=true,keepQuota=quota.length>0,keepFootRule=true,keepQuestionBox=true;
     // 11-16 (the person: "그 라우트는 다른 하네스도 쓰니까 usage에 3가지를 전부 띄우는게 좋겠어" / "구분줄을 USAGE로 해서 넣자"): the
@@ -2487,6 +2525,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     if(!usageOn)give(()=>!!footBase(),()=>{keepFootRule=false;},()=>{keepFootRule=true;});
     // (12-01: a route title's second rows, the middle's, give way on their own, just before the head's further rows, `keepExtra`, the frame's;
     // they come back only after the route's NOW rows, as the route steps below do.)
+    give(()=>kept.SHELL&&shellTail()>0,()=>{take.SHELL_TAIL=0;},()=>{take.SHELL_TAIL=1;},'route');
+    give(()=>kept.SHELL&&take.SHELL>1,()=>{take.SHELL--;},()=>{take.SHELL++;},'route');
+    give(()=>kept.SHELL&&take.SHELL>0,()=>{take.SHELL=0;},()=>{take.SHELL=1;},'route');
     give(()=>keepMulti,()=>{keepMulti=false;},()=>{keepMulti=true;},'route');
     give(()=>keepExtra,()=>{keepExtra=false;},()=>{keepExtra=true;});
     // 11-20 (the person: "MESSAGE, MEM은 좀 더 세로길이 따라서 과감하게 표시 줄을 줄여버려 1~2줄 수준으로"): MEM and MESSAGES are the first
@@ -2537,6 +2578,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         give(()=>keepUsageHead,()=>{keepUsageHead=false;},()=>{keepUsageHead=true;});
       }
     }
+    // (Its head comes back only beside a route box that stands, or with none to stand: never in the place of the route box.)
+    give(()=>kept.SHELL,()=>{kept.SHELL=false;},()=>{kept.SHELL=kept.ROUTE||!routeTitle;},'route');
     give(()=>kept.ROUTE,()=>{kept.ROUTE=false;},()=>{kept.ROUTE=true;});
     give(()=>keepOptional,()=>{keepOptional=false;},()=>{keepOptional=true;});
     give(()=>keepSent&&sentRows.length>0,()=>{keepSent=false;},()=>{keepSent=true;});
@@ -2640,6 +2683,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(!kept[s.name])continue;
       // QUESTIONS never gives its place to the structural rows above it: those go first (`lastRow`).
       if(s.name!=='QUESTIONS'&&content.length+topSpare+lower.length+sectionSize(s)+(['MESSAGES','MEM','STATUS','BACKLOG'].includes(s.name)?footRule():0)>budget-1)break;
+      if(s.shell){for(const item of shellBlock())add(item.parts,item.action,item.groups);continue;}
       if(s.box){
         // The rows the route box takes, for the host's wheel (panel rows, as hits count them).
         const {block,area}=routeBlockOf();
@@ -3120,6 +3164,24 @@ function memoryBody({model={},columns=72,cellWidth}={}){
   }
   return out.length?out:[[text('·')]];
 }
+// 12-08: the SHELL popup's rows, drawn from the rows the panel already holds (`shells`): each command's mark, name and time,
+// then its command, start time and output file (where known, dim) and the last lines of its output, two cells in.
+function shellBody({model={},columns=72,cellWidth}={}){
+  const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
+  const styles=model.styles||{},text=(value,key='dim')=>({text:String(value??''),...(styles[key]||{dim:key==='dim'})});
+  const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
+  const wrapText=makeWrapText(measure,text,clean),out=[];
+  for(const j of (Array.isArray(model.shells)?model.shells:[]).filter(j=>j&&typeof j==='object'&&clean(j.name).trim())){
+    if(out.length)out.push([]);
+    const mark=clean(j.mark)||'·',head=wrapText(clean(j.name)+(clean(j.time)?'  '+clean(j.time):''),'loc_repo',columns,' '.repeat(measure(mark)+1));
+    if(head.length)head[0][0]=text(mark+' ',j.mark_key||'dim');
+    out.push(...head);
+    for(const [word,value] of [['command',j.command],['started',j.started],['output',j.output]])
+      if(clean(value).trim())out.push(...wrapText(word+'  '+clean(value),'dim',columns));
+    for(const line of Array.isArray(j.lines)?j.lines:[])out.push(...wrapText(clean(line),'loc_repo',columns,'  │ '));
+  }
+  return out.length?out:[[text('·')]];
+}
 // 11-15 (popup design E): the MESSAGES popup's rows: the requests this session sent or received
 // (their numbers, reports and body) and the recent messages, the newest first, each its head (the
 // direction, the other session, then dim harness, time, kind and a sent one's delivery state) and
@@ -3417,8 +3479,8 @@ function stageWordOf(shape){return /^staged/.test(shape)?'staged':/^(|unknown|fr
 function stageLeadOf(r){const word=stageWordOf(String((r&&r.shape)||''));return word==='staged'?'':word;}
 function stageLinedOf(r){const shape=String((r&&r.shape)||''),n=Array.isArray(r&&r.stages)?r.stages.length:0;
   return shape!=='framed'&&(/^staged/.test(shape)?n>0:n>1);}
-module.exports={render,tabs:TABS,keyRows,defaults,fields,change,appearance,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,veil,
-  RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
+module.exports={render,tabs:TABS,keyRows,defaults,fields,change,appearance,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,veil,
+  RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,PEAK:WAVE_PEAK,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
   BORDER:{LIT:BORDER_LIT,ARC:BORDER_ARC,LAP:BORDER_LAP,SHADES:BORDER_SHADES,BREATHE:BORDER_BREATHE,BREATHE_STEPS:BORDER_BREATHE_STEPS,BREATHE_STEPS_256:BORDER_BREATHE_STEPS_256}};
 module.exports.routesBody=routesBody;
 module.exports.routePageFirst=routePageFirst;
