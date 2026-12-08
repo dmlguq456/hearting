@@ -22,6 +22,10 @@ from ..route_visibility import _SECRET as _SECRET_LINE
 
 
 MAX_COMMAND = 120
+# The input cut for one summary: several times the shown 120 characters, so
+# redaction (which can stretch a value to ``[redacted]``) keeps headroom, and
+# every regex pass is bounded by it however a shape costs (12-08, #2218).
+MAX_SUMMARY_INPUT = 2048
 MAX_READ_PER_TICK = 64 * 1024
 MAX_PARTIAL_JSON_LINE = 1024 * 1024
 MAX_RETAINED_TASKS = 1024
@@ -50,9 +54,14 @@ _SECRET_TOKEN = re.compile(
 # `-p` is a common option (ssh -p 22, mkdir -p, git log -p) and `-u` names a user
 # elsewhere, so a value after one is hidden only where the command that takes it
 # starts the string or a segment after ``;``/``&&``/``||``/``|`` (a leading path
-# or sudo/env-style wrapper is allowed; 12-08, review of #2211).
+# or sudo/env-style wrapper is allowed; 12-08, review of #2211). An env-style
+# assignment stays inside one segment — its name never holds ``=`` or ``;|&``
+# and its value stops at ``;|&`` — so the anchor cannot sweep past a separator
+# nor re-split a token at every ``=`` (12-08 follow-up on #2218: both swept
+# linearly per segment start and made a long command quadratic).
 _SEGMENTED_COMMAND = (r"(?i)(?:^|(?<=[;&|]))\s*(?:[^\s;|&]+/)?"
-                      r"(?:(?:sudo|env|nohup|nice|command|setsid|stdbuf)\s+|\s*\S+=\S+\s+)*")
+                      r"(?:(?:sudo|env|nohup|nice|command|setsid|stdbuf)\s+"
+                      r"|\s*[^\s=;|&]+=[^\s;|&]*\s+)*")
 _PASSWORD_OPTION_COMMAND = re.compile(
     _SEGMENTED_COMMAND + r"(?:(?:mysql|mysqldump|mariadb-dump|mariadb|sshpass)\b|docker\s+login\b)")
 _CURL_USER_COMMAND = re.compile(_SEGMENTED_COMMAND + r"curl\b")
@@ -130,7 +139,10 @@ def command_summary(value):
         value = value.get("cmd", value.get("command"))
     if not isinstance(value, str):
         return None
-    return _summarize_command(value)
+    # Cut before redacting: the cut sits far beyond the 120 characters the panel shows (a redaction stretches a
+    # value to `[redacted]`, never past this headroom), so a secret after the cut can never reach the screen —
+    # and it bounds the regex passes below whatever a shape costs (12-08, #2218); the cache keys the cut text.
+    return _summarize_command(value[:MAX_SUMMARY_INPUT])
 
 
 def _codex_shell_command_display(value):

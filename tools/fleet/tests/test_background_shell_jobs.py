@@ -150,6 +150,29 @@ class BackgroundShellJobsTests(unittest.TestCase):
         self.assertIs(shell_jobs.command_summary("ssh -p 22 host"),
                       shell_jobs.command_summary("ssh -p 22 host"))
 
+    def test_long_commands_are_cut_before_redaction_and_stay_bounded(self):
+        # (12-08 follow-up on #2218: the anchored-prefix search went quadratic on
+        # 64 KB commands — one long heredoc or `;` chain stalled the whole panel's
+        # producer — and the cache keyed the whole original text)
+        long_inputs = [
+            "env " + "a=" * 32000 + "b mysql -ppw",
+            ";".join(["x"] * 32000) + " mysql -p pw",
+            "echo " + "word " * 32000,
+        ]
+        for command in long_inputs:
+            shell_jobs._summarize_command.cache_clear()
+            started = time.perf_counter()
+            summary = shell_jobs.command_summary(command)
+            elapsed = time.perf_counter() - started
+            self.assertLess(elapsed, 0.3, "%.3fs %s…" % (elapsed, command[:60]))
+            # the cut happens before redacting: the summary is the cut text's own summary
+            self.assertEqual(summary, shell_jobs.command_summary(
+                command[:shell_jobs.MAX_SUMMARY_INPUT]), command[:60])
+        # a secret inside the cut hides exactly as a short command's does
+        self.assertEqual(shell_jobs.command_summary("mysql -ppw tail"), "mysql -p[redacted] tail")
+        self.assertTrue(shell_jobs.command_summary("mysql -ppw " + "a=" * 2000)
+                        .startswith("mysql -p[redacted] "))
+
     def test_claude_native_attempt_stream_dispatch_fallback_projects_two_tasks(self):
         fixture = Path(__file__).resolve().parent / "fixtures" / (
             "claude_native_background_attempt.jsonl")
