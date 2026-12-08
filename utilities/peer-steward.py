@@ -3499,20 +3499,22 @@ _ARMING = []  # the seat claims this process's `watch` holds now: a follow set o
 
 
 def _live_keys(harness):
-    """The rows the screen draws for ``harness``, read once: Fleet's live keys (`_projection_sessions`:
-    Herdr's rows, or the registry's alone when Herdr does not answer), each with the IDs it joins."""
+    """The rows the screen draws for ``harness``, read once (Fleet's `_projection_sessions`: Herdr's, or the
+    registry's alone when Herdr does not answer), each with the IDs it joins and its lineage's end then."""
+    import dispatch_seat_handover as handover
     fleet = peer_message._fleet_steward()
-    return {row.session_id: {sid for h, sid in fleet._session_keys(row) if h == harness}
-            for row in (fleet._projection_sessions() if fleet else ()) if row.harness == harness and row.session_id}
+    return {row.session_id: ({sid for h, sid in fleet._session_keys(row) if h == harness}, handover.chain_end(
+        harness, row.session_id)[0]) for row in (fleet._projection_sessions() if fleet else ()) if row.harness == harness
+        and row.session_id}
 
 
-def _own_row(rows, lineage, sid, before=None):
-    """Whether the screen (``rows``, `_live_keys`) draws ``sid`` a row of its own: it has a row that
-    joins no later ID of its lineage (Herdr still naming a cleared window by the old ID), and was
-    not, by ``before`` (the lineage read before a release's locks), that lineage's end since passed."""
-    joins, end = rows.get(sid), lineage(sid)
-    return joins is not None and not (end != sid and any(other != sid and lineage(other) == end for other in joins)) and (
-        (before or {}).get(sid) != sid or end == sid)
+def _own_row(rows, harness, lineage, sid):
+    """Whether the screen (`_live_keys`) draws ``sid`` a row of its own: one joining no confirmed successor of it
+    (Herdr still naming a cleared window by its old ID), unless it ended its lineage then and is succeeded now."""
+    import dispatch_seat_handover as handover
+    (joins, then), end = rows.get(sid, (None, None)), lineage(sid)
+    return joins is not None and (then != sid or end == sid) and not (end != sid and any(
+        other != sid and handover.seat_chain_contains(harness, sid, other) for other in joins))
 
 
 def _follow_successor(watch_id, arm, receipt):
@@ -3532,7 +3534,7 @@ def _follow_successor(watch_id, arm, receipt):
 
     def holds():  # the holder's marker keys naming the target, else whether a role it holds names it
         mine = lambda e: e.get("harness") == harness and e.get("session_id") in ids and (  # noqa: E731
-            e["session_id"] == successor or not _own_row(rows(), lineage, e["session_id"]))
+            e["session_id"] == successor or not _own_row(rows(), harness, lineage, e["session_id"]))
         marker = _read_json(peer_message.steward_marker_path(holder["harness"], holder["sid"])) or {}
         evidence = {id(entry) for entry in peer_message.steward_evidence_targets(marker)}
         keys = [key for key, entry in (marker.get("targets") or {}).items() if id(entry) in evidence and mine(entry)]
@@ -9742,11 +9744,11 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     me, keys, followed = {"harness": steward_harness, "sid": steward_sid}, [], []
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
-    seen, before, screens = {}, {}, {} if screens is None else screens  # the lineage now, and before the locks
-    lineage = lambda sid: seen[sid] if sid in seen else seen.setdefault(sid, handover.chain_end(target_harness, sid)[0])  # noqa: E731
+    screens = {} if screens is None else screens
+    lineage = functools.cache(lambda sid: handover.chain_end(target_harness, sid)[0])
     rows, locked = functools.cache(lambda: screens[target_harness] if target_harness in screens else screens.setdefault(
         target_harness, _live_keys(target_harness))), []
-    live = lambda sid: _own_row(rows() if rows.cache_info().currsize or not locked else {}, lineage, sid, before)  # noqa: E731
+    live = lambda sid: _own_row(rows() if rows.cache_info().currsize or not locked else {}, target_harness, lineage, sid)  # noqa: E731
 
     @functools.cache
     def joined(pane):  # Fleet's window join on this process's endpoint, Herdr unasked: empty unless the target is there
@@ -9820,7 +9822,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             moved = [row for row in held if row.get("origin") != me and row.get("seat_key") in keys]
             marker = _read_json(path)
             targets = merged(marker, moved)
-            before.update(seen), seen.clear(), joined.cache_clear(), locked.append(True)  # X2 may be X3 now; no screen
+            lineage.cache_clear(), joined.cache_clear(), locked.append(True)  # X2 may be X3 now; no screen read
             # A `watch` writes its arm before its grant, so one armed since the pass above (this
             # steward's own arm) is open here: a person's keeps the entries (the later act wins); one
             # a /clear follow armed (`followed_from`) is no such act and ends after the locks.

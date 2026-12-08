@@ -1514,6 +1514,66 @@ class _TargetClear:
         self.assertEqual((answers, self.reads.count('screen'), self.targets_of('a1')), (['released'] * 2, 1, {'-'}))
 
 
+    # -- closure round r2 (12-08): only a confirmed successor in a row's join keys folds that row ------------------
+
+    def x_ran_in_another_window(self):
+        self.tidy.record_event(self.tidy._pane_seat_of('%o', endpoint=''), self.h, 'x', 'start', source='startup',
+                               cwd=str(self.primary), now=time.time() - 300)
+
+    def x2_reopened_where_x_once_ran(self):
+        """After X -> X2 -> X3 in %t, X2 is opened again in %o, where X once ran: Fleet's window join gives X2's row
+        there X (an earlier ID), never X3, and leaves the now live X2 out of X3's row. The screen draws X2 and X3."""
+        cwd = str(self.primary)
+        self.tidy.record_event(self.tidy._pane_seat_of('%o', endpoint=''), self.h, 'x2', 'start', source='resume', cwd=cwd,
+                               now=time.time())
+        live = {(row.harness, row.session_id) for row in self.rows} | {(self.h, 'x2')}
+        joins = [sid for sid in self.tidy.pane_session_aliases(self.h, 'x2', '%o', cwd, endpoint='') if (self.h, sid) not in live]
+        self.rows[-1].session_aliases.remove('x2')
+        self.rows.append(SimpleNamespace(harness=self.h, session_id='x2', cwd=cwd, session_aliases=joins))
+        self.assertEqual((joins, self.rows[-2].session_id), (['x'], 'x3'))
+
+    def test_21a_an_earlier_id_in_a_reopened_rows_window_join_keeps_that_row_its_own(self):
+        """(r2 EARLIER-NF) Letting go of X3 leaves X2, back on its own row in %o, with its watch (as on main). X, on
+        no row of its own and ending at X3, goes with X3."""
+        self.x_ran_in_another_window()
+        self.clear('x', 'x2')
+        self.clear('x2', 'x3')
+        self.arm('x3')
+        self.x2_reopened_where_x_once_ran()
+        second = self.arm('x2', pane='%o')
+        self.assertEqual(self.winners(), {'x2': 'a1', 'x3': 'a1'})
+        self.assertEqual(self.unwatch('a1', f'{self.h}:x3'), self.released('x3', 2))
+        self.assertEqual((self.targets_of('a1'), [w[0] for w in self.open_watches()], self.winners()),
+                         ({'x2'}, [second], {'x2': 'a1'}))
+
+    def test_21b_no_follow_takes_a_reopened_row_on_to_the_successor(self):
+        """(r2 EARLIER-FOLLOW) X2's watch ends `session-replaced` naming X3 while X2 is back on its own row in %o:
+        no follow; X2 keeps its entry and its row on the screen (as on main)."""
+        self.x_ran_in_another_window()
+        self.clear('x', 'x2')
+        self.replaced(self.first)
+        second = self.followed()
+        self.clear('x2', 'x3')
+        self.x2_reopened_where_x_once_ran()
+        spawned = len(self.spawned)
+        self.replaced(second)
+        self.assertEqual((len(self.spawned) - spawned, self.targets_of('a1'), self.open_watches(), self.winners()),
+                         (0, {'x2'}, [], {'x2': 'a1'}))
+
+    def test_21c_a_panels_shared_screen_read_before_a_clear_still_lets_go_of_the_row_it_drew(self):
+        """(r2 🟡1) The SAVE read the screen with X on its row; X then cleared and its watch followed to X2. Its
+        release of X on that same screen takes X2 along: X ended its lineage when the screen was read."""
+        screens = {self.h: self.ps._live_keys(self.h)}  # what an earlier release of the same SAVE read
+        self.clear('x', 'x2')
+        self.replaced(self.first)
+        follow = self.followed()
+        with mock.patch.object(self.tidy, '_env_endpoint_scope', return_value='another-endpoint'):  # no window join
+            answer = self.ps.release_steward_target('claude', 'a1', self.h, 'x', screens=screens)
+        self.assertEqual((answer['status'], answer['watches'], answer['marker']), ('released', 1, 'removed'))
+        self.assertEqual((self.receipt(follow)['reason'], self.targets_of('a1'), self.open_watches(), self.winners()),
+                         ('target-released', {'-'}, [], {}))
+
+
 class ClaudeTargetClearTest(_TargetClear, f.GrantFixture):
     harness = 'claude'
 
