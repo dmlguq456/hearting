@@ -424,7 +424,8 @@ function readAction(extra,operation='action',own=false) {
     const finish=value=>{if(!settled){settled=true;clearTimeout(timer);resolve(value);}};
     // A read that outlives its 12 seconds ends then (a person's answer is left to finish: it holds the one slot). 12-07: the steward
     // popup's work is waited for however long it takes, so its rows are the relation as the work left it (the popup closes meanwhile).
-    const timer=operation==='steward'?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
+    // (12-08: so is the memo board's save, which tells the stewards after the board is written: no failure is drawn over a done save)
+    const timer=operation==='steward'||operation==='board'&&extra.step==='save'?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
     worker.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
     worker.stdin.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
     worker.on('close',()=>{if(actionWorker===worker){actionWorker=undefined;queueProjection();checkRelease();}finish({ok:false,reason:'action-unavailable'});});
@@ -1740,7 +1741,7 @@ async function blockAction(key) {
 }
 function openFleet(){openFull(process.env.HEARTING_SHELL_PYTHON,[path.join(__dirname,'..','..','tools','fleet','fleet.py'),'--explorer']);}
 // A program over the whole window (Fleet's explorer; 12-08 the person's editor on the memo board, `editor`: every key is its own, Ctrl+]
-// too, and it ends by its own quit). `done` follows its exit, once the window is the native's again.
+// too, and it ends by its own quit). `done` follows its exit (with its exit code), once the window is the native's again.
 function openFull(command,args,editor=false,done=()=>{}){
   if(fleetView||relay||currentDelivery)return false;
   try{
@@ -1751,9 +1752,9 @@ function openFull(command,args,editor=false,done=()=>{}){
     fleetView=view;table=null;heldStop();block.leave();repaintWhole();emit('\x1b[2J');
     vt.onData(data=>session.write(data));vt.onWriteParsed(schedule);
     session.onData(data=>{try{vt.write(data);}catch{if(editor)session.kill();else session.write('q');rawRelay();}});
-    session.onExit(()=>{
+    session.onExit(event=>{
       vt.dispose();if(fleetView!==view)return;
-      fleetView=undefined;block.leave();applyLayout();done();
+      fleetView=undefined;block.leave();applyLayout();done(event?.exitCode);
     });
     schedule();return true;
   }catch{actionLines=[[{text:editor?'editor unavailable':'Fleet unavailable',dim:true}]];rebuildDisplay();return false;}
@@ -1768,20 +1769,23 @@ function boardEdit(){
   boardEditing=true;boardNote='';
   const say=(name,fallback,fields={})=>{boardEditing=false;boardNote=Object.entries(fields).reduce((s,[k,v])=>s.replace('{'+k+'}',v),label(name,fallback));
     if(!fleetView)openPopup('BOARD');queueDisplay();};
+  // (the copy is the backend's, beside the board under its root: what the person wrote is found again however the edit ends)
   readAction({cwd:process.cwd(),step:'open'},'board',true).then(opened=>{
-    if(!opened?.ok||typeof opened.text!=='string'){say('board_unread','could not open the board');return;}
-    let dir='';
-    try{dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'hearting-board-'));fs.writeFileSync(path.join(dir,'board.md'),opened.text,{mode:0o600});}
-    catch{say('board_unread','could not open the board');return;}
-    const file=path.join(dir,'board.md'),editor=process.env.VISUAL||process.env.EDITOR||'vi',drop=()=>{try{fs.rmSync(dir,{recursive:true,force:true});}catch{}};
-    const opens=openFull('/bin/sh',['-c',editor+' "$1"','editor',file],true,()=>{
-      let text=null;try{text=fs.readFileSync(file,'utf8');}catch{}
-      if(text===null||text===opened.text){drop();say(text===null?'board_unread':'board_same',text===null?'could not open the board':'nothing changed');return;}
-      if(Buffer.byteLength(JSON.stringify(text))>60000){say('board_failed','not saved · your text: {path}',{path:file});return;}
-      readAction({cwd:process.cwd(),step:'save',sign:opened.sign,text},'board',true).then(saved=>{
-        if(!saved?.ok){say(saved?.reason==='changed'?'board_changed':'board_failed',saved?.reason==='changed'?'not saved: the board changed meanwhile · your text: {path}':'not saved · your text: {path}',{path:file});return;}
-        drop();
-        if(!(saved.stewards>0))say('board_no_steward','saved · no steward to tell');
+    if(!opened?.ok||typeof opened.copy!=='string'){say('board_unread','could not open the board');return;}
+    const copy=opened.copy,editor=process.env.VISUAL||process.env.EDITOR||'vi',began=Date.now(),drop=()=>{try{fs.rmSync(copy,{force:true});}catch{}};
+    const opens=openFull('/bin/sh',['-c',editor+' "$1"','editor',copy],true,code=>{
+      let text=null;try{text=fs.readFileSync(copy,'utf8');}catch{}
+      // An editor that failed (`:cq`; 127, none found) saves nothing; its copy stays where it holds a change (the popup names it).
+      if(code!==0){if(text===opened.text)drop();say('board_editor_failed','the editor ended with {code} · nothing saved',{code:String(code)});return;}
+      if(text===opened.text){
+        // An editor that does not wait (a GUI one) ends at once: its copy stays, so what it writes there is not lost.
+        if(Date.now()-began<2000)say('board_quick','the editor ended at once · your copy stays: {path}',{path:copy});
+        else{drop();say('board_same','nothing changed');}
+        return;}
+      readAction({cwd:process.cwd(),step:'save',sign:opened.sign,copy},'board',true).then(saved=>{
+        if(!saved?.ok){say(saved?.reason==='changed'?'board_changed':'board_failed',saved?.reason==='changed'?'not saved: the board changed meanwhile · your text: {path}':'not saved · your text: {path}',{path:copy});return;}
+        if(saved.changed===0)say('board_blank','saved · only blank lines changed, no one told');
+        else if(!(saved.stewards>0))say('board_no_steward','saved · no steward to tell');
         else say(saved.lost?'board_notice_failed':'board_told',saved.lost?'saved · a notice was not queued':'saved · told {n} steward(s)',{n:String(saved.stewards)});
       });
     });
