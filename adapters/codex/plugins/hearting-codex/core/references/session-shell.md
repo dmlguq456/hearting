@@ -536,7 +536,25 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
 - **기록 (records)**: STATUS, BACKLOG and MEM under QUESTIONS, one after another, each as a section (the name at the row's start, `›` at its end):
   STATUS its head alone, BACKLOG `BACKLOG 39 · 128 ›` (topics · jobs; `+39` without a job count) and its first items (priority, then newest), MEM its records on up to
   two rows each (12-02: five of each; short of rows MEM's second rows go, oldest first, then both lists to three, then as before). The head under
-  REPO lists neither part: they live here.
+  REPO lists neither part: they live here. 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): **BOARD**, the project's memo board
+  (`<artifact root>/board.md`, free notes the person and the agents keep together; suggested parts done / doing / next / waiting), stands right
+  after STATUS as STATUS does: its head alone, ` BOARD 4 ›` (the board's bullet items; the word dim while there is no board). The tab is laid
+  out as it is without BOARD and BOARD stands only on a row left over, so no part and no frame row gives way for it. Its popup is the STATUS
+  popup's frame: the summary lines where STATUS has Fleet's lines, then the board. Every summary line is this repository's by one rule, the
+  sessions whose folder is in it (a linked worktree too), never Fleet's project name: their TITLE · NOW, the session cards' next step, the
+  questions they wait on (or whose route is this root's) and the open requests to them with `q` to the questions board, the routes recorded
+  under this root that ended today and the PRs merged today; never written to the file. The backend's `board` operation opens the board for the
+  person's edit (made from its template the first time) with a copy of it in `.runtime/board-copies/`, and saves the copy only over the board
+  it read, checked again right before it replaces it: a board changed meanwhile is not overwritten (`changed`) and the copy stays (the popup
+  names copies not saved). A save tells each steward (flag) session of the project once, the changed lines alone (a line that reads `---` or
+  `++ …` is one; blank lines are none), through the steward popup's notice path; every save answers how many stewards there are. An agent edits the board as any file: the status read watches it, so the panel shows the
+  edit at once and no one is told. A session card's injection names the board's path when it stands; nothing makes keeping it a duty.
+  In the popup `e` opens the board in the person's own editor (`$VISUAL`, else `$EDITOR`, else `vi`) on that copy, over the whole window
+  as Fleet's explorer opens (every key the editor's, `Ctrl+]` too): an editor the person knows, none written into the panel. When it ends well,
+  a changed copy is saved through that operation, waited for however long it takes (as the steward popup's save), and the popup opens again
+  saying what came of it (stewards told, none to tell, only blank lines, nothing changed, or not saved because the board changed meanwhile,
+  the copy's path said). An editor that failed (`:cq`, none found) saves nothing; one that ended at once (a GUI editor that does not wait)
+  leaves its copy; `q` opens the questions board. Both keys come with the BOARD part: the two changes are released together.
 
 The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
 gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the tab row's rule under it, the
@@ -1417,7 +1435,7 @@ Fleet's `draw_routes` with one route unfolded and Fleet's route page into a grid
 the popup's width and sends the painted cells, Fleet's row tints left out; narrow,
 Fleet's columns leave as Fleet leaves them), NOW (11-17, below), MESSAGES (the requests and messages whole, then
 the peer delivery reading `r`) and MEM (11-20: the records whole, drawn from the panel's own values as MESSAGES' are, no reading). The bottom line lists the sections with
-something in them in the panel's order, `STATUS · BACKLOG · NOW · QUESTIONS · ROUTE · MESSAGES · MEM` (STATUS and BACKLOG in English like the rest,
+something in them in the panel's order, `STATUS · BOARD · BACKLOG · NOW · QUESTIONS · ROUTE · MESSAGES · MEM` (STATUS, BOARD and BACKLOG in English like the rest,
 there while the parts stand; NOW while the panel holds a NOW; `Ctrl+]` still opens what it opened before, never NOW), the current one bright; in every popup but the question popup ←→ (or a press on a name) moves to
 the next or previous one (QUESTIONS among them, when it is listed). In the question popup ←→ only move the place in the typed text: while a
 question waits, `Ctrl+]` opens the question popup, and another popup is reached from it by a press on its name; the question popup, reached

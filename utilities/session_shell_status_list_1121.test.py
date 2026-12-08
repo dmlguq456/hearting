@@ -405,7 +405,7 @@ const make=()=>{
   const calls=[],held=[];
   const ctx={process,Promise,setImmediate,Date,Math,Array,Number,JSON,String,Set,Buffer,console,statusList,calls,held,
     table:null,tableAsking:false,tableAgain:false,selection:1,statusGeneration:2,rows:30,expanded:true,statusPopup:null,popupKeys:{},
-    POPUP_KIND:{STATUS:'status',BACKLOG:'backlog'},listed:k=>k==='STATUS'||k==='BACKLOG',ownFolder:()=>'',panelView:{popupRoom:()=>20},statusRoutes:()=>[],statusHeld:()=>({}),height:()=>0,queueDisplay:()=>{},
+    POPUP_KIND:{STATUS:'status',BACKLOG:'backlog'},listed:k=>k==='STATUS'||k==='BACKLOG',headed:k=>k==='STATUS',ownFolder:()=>'',panelView:{popupRoom:()=>20},statusRoutes:()=>[],statusHeld:()=>({}),height:()=>0,queueDisplay:()=>{},
     actionLines:[],panelModel:{labels:{}},label:(n,f)=>f,cellWidth:t=>[...t].length,
     tableParts:r=>statusList.rowsOf(r),statusEntries:r=>statusList.entriesOf(r),
     readAction:asked=>new Promise(resolve=>{calls.push(asked.part);held.push({part:asked.part,resolve});})};

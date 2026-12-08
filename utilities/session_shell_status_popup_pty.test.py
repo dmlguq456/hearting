@@ -365,7 +365,8 @@ class SessionShellStatusPopupTest(unittest.TestCase):
         # The popup: its title, Fleet's status lines, the document's table aligned, the sections in order.
         self.assertEqual(checks['popup_reads'], 1, checks)
         self.assertIn('STATUS panel-test · 3m', checks['title'])
-        self.assertIn('╰─ STATUS · BACKLOG · QUESTIONS · ROUTE · MESSAGES ', checks['foot'])
+        # (12-08: the memo board's part stands after STATUS wherever STATUS does)
+        self.assertIn('╰─ STATUS · BOARD · BACKLOG · QUESTIONS · ROUTE · MESSAGES ', checks['foot'])
         # (Each row's inside: between the popup's side lines; the panel stands to the right of it.)
         lines = [line.split('│')[1] if line.startswith('│') else line for line in checks['lines']]
         self.assertTrue(any('panel-test: 단추와 팝업' in line for line in lines), lines)
