@@ -204,9 +204,56 @@ def summary_rows(facts, width):
     return rows + [transcript._cut([(lead + "─" * max(0, width - len(lead)), "dim")], width)]
 
 
+def _held_copies(folder):
+    """The copies of ``folder`` a running command still names on its command line (an editor is out on one): their paths,
+    else an empty set where ``/proc`` cannot be read."""
+    folder, held = os.path.abspath(folder), set()
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return held
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        try:
+            with open(os.path.join("/proc", pid, "cmdline"), "rb") as source:
+                for arg in source.read().split(b"\0"):
+                    name = os.fsdecode(arg)
+                    if name.endswith(".md") and os.path.dirname(os.path.abspath(name)) == folder:
+                        held.add(os.path.abspath(name))
+        except OSError:
+            continue
+    return held
+
+
+def _drop_same(folder, text):
+    """The copies beside the board whose text is still the board's own (a quick `:q`, an ``open`` cut off before its answer)
+    go; the person's own words, a copy an editor is out on and one that cannot be read as text all stay."""
+    try:
+        names = [name for name in os.listdir(folder) if name.endswith(".md")]
+    except OSError:
+        return
+    if not names:
+        return
+    held = _held_copies(folder)
+    for name in names:
+        copy = os.path.join(folder, name)
+        try:
+            if os.path.islink(copy) or os.path.abspath(copy) in held:
+                continue
+            with open(copy, "rb") as source:
+                raw = source.read(TEXT_LIMIT + 1)
+            if len(raw) <= TEXT_LIMIT and raw.decode("utf-8") == text:
+                os.unlink(copy)
+        except (OSError, UnicodeDecodeError):
+            continue
+
+
 def open_board(root):
     """The board as the panel's `e` edits it: ``{ok, path, text, sign, copy}``, made from the template when there is none;
-    ``copy`` is the person's copy of it beside the board, so their text is found again whatever becomes of the panel."""
+    ``copy`` is the person's copy of it beside the board, so their text is found again whatever becomes of the panel. An
+    ``open`` first takes the copies beside it that still hold the board's own text out (a quick `:q`, an ``open`` cut off
+    before its answer); the person's own words and a copy an editor is out on stay."""
     path = board_path(root)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
@@ -224,6 +271,7 @@ def open_board(root):
         if text is None or os.path.islink(folder):
             raise OSError("no copy")
         os.makedirs(folder, mode=0o700, exist_ok=True)      # (under the root's own runtime folder: no new top-level name)
+        _drop_same(folder, text)                            # (the copies that still read as the board go, before one more is made)
         fd, copy = tempfile.mkstemp(dir=folder, prefix=time.strftime("board-%Y%m%d-%H%M%S-"), suffix=".md")
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             out.write(text)
