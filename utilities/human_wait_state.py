@@ -1614,6 +1614,20 @@ def _valid_peers(value):
     return kept
 
 
+def _valid_shells(value):
+    """The bounded ``session_shells`` map (each displayed session's SHELL box rows), or {}."""
+    if not isinstance(value, dict) or len(value) > _SESSION_DOERS or len(json.dumps(value)) > _CACHE_MAX_BYTES // 8:
+        return {}
+    text = lambda x: x is None or isinstance(x, str) and len(x) <= 320 and x.isprintable()
+    number = lambda x: x is None or isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    row_ok = lambda r: (isinstance(r, dict) and r.get("state") in ("running", "done", "unknown") and isinstance(r.get("failed"), bool)
+                        and all(text(r.get(k)) for k in ("description", "command", "cell", "output"))
+                        and all(number(r.get(k)) for k in ("exit", "started_at", "completed_at", "elapsed_s"))
+                        and isinstance(r.get("tail"), list) and len(r["tail"]) <= 3 and all(isinstance(x, str) and text(x) for x in r["tail"]))
+    return {key: rows for key, rows in value.items() if isinstance(key, str) and "\0" in key and len(key) <= 300
+            and isinstance(rows, list) and 0 < len(rows) <= 12 and all(map(row_ok, rows))}
+
+
 _RESOURCE_HOSTS, _RESOURCE_GPUS = 8, 16
 
 
@@ -1809,6 +1823,7 @@ def publish_cache(result: dict) -> bool:
              "route_panels": panels,
              "session_doers": _valid_doers(result.get("session_doers")),
              "session_peers": _valid_peers(result.get("session_peers")),
+             "session_shells": _valid_shells(result.get("session_shells")),
              "resources": _valid_resources(result.get("resources")),
              "route_sessions": result.get("route_sessions", []),
              "reconnect_aware": True,   # absent from an older release's cache (see `_replace_older_producer`)
@@ -2033,6 +2048,7 @@ def cached_view(*, now=None, request=True, max_age=_DISPLAY_TTL, display_reads=N
             "route_panels": value.get("route_panels", {}),
             "session_doers": _valid_doers(value.get("session_doers")),
             "session_peers": _valid_peers(value.get("session_peers")),
+            "session_shells": _valid_shells(value.get("session_shells")),
             "resources": _valid_resources(value.get("resources")),
             "observed_at": value["observed_at"]}
 
@@ -2077,6 +2093,7 @@ def late_route_view(*, display_reads=None):
     return {"route_panels": value.get("route_panels", {}),
             "session_doers": _valid_doers(value.get("session_doers")),
             "session_peers": _valid_peers(value.get("session_peers")),
+            "session_shells": _valid_shells(value.get("session_shells")),
             "resources": _valid_resources(value.get("resources")),
             "observed_at": value["observed_at"]}
 
@@ -5517,6 +5534,19 @@ def session_doers(snapshot):
     return doers
 
 
+def session_shells(snapshot, keys):
+    """``{"<harness>\\0<session id>": [row, ...]}``: the SHELL box rows of each displayed session that has any."""
+    from tools.fleet.collectors.shell_jobs import panel_shell_rows
+    shells = {}
+    for session in getattr(snapshot, "sessions", None) or ():
+        rows = panel_shell_rows(getattr(session, "shell_jobs", None))
+        for sid in (getattr(session, "session_id", None), *(getattr(session, "session_aliases", None) or ())):
+            key = str(getattr(session, "harness", "")) + "\0" + str(sid)
+            if rows and key in keys and len(shells) < _SESSION_DOERS:
+                shells[key] = rows
+    return shells
+
+
 def _bounded(value):
     """At most as many keys as the cache keeps (`_valid_doers`, `_valid_peers`): a longer map would leave every panel with none."""
     return dict(list(value.items())[:_SESSION_DOERS]) if isinstance(value, dict) else {}
@@ -5567,6 +5597,8 @@ def _refresh_cache() -> bool:
                     # (The session records the pass worked out for the route rows are used again, not worked out twice.)
                     from tools.fleet.explorer.live import session_peers
                     result["session_peers"] = _bounded(session_peers(snapshot, records=records[0] if records else None))
+                    # The displayed sessions' own shell and background commands (the SHELL box), from this same pass.
+                    result["session_shells"] = session_shells(snapshot, demands)
                     # The compute hosts' last sample (the resident producer's loop only, and only while a side panel that draws RESOURCES
                     # asks for it; a one-shot refresh has none): CPU, memory and each GPU's use.
                     if _resources["on"] and records and _resources_wanted(time.time()):
