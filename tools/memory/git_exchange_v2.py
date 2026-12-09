@@ -41,6 +41,39 @@ MAX_TREE_BYTES = 256 * 1024 * 1024
 _OP_PATH = re.compile(
     r"^protocol/v2/ops/([0-9a-f]{2})/([0-9a-f]{64})\.json$"
 )
+# Loose-ref bytes Git can read back as an object id; anything else is torn.
+_LOOSE_OID = re.compile(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})(?:\s[\s\S]*)?")
+_REF_NAMES = {FETCH_REF: "fetched", INTEGRATION_REF: "integration",
+              RENDERED_REF: "rendered", GUARD_REF: "remote-guard"}
+# Git messages that place a failure in the local exchange, not the transport.
+_LOCAL_FAULTS = (
+    ("ref-broken", re.compile(r"broken ref|reference broken|bad object refs/")),
+    ("exchange-ref-locked", re.compile(r"\.lock'?: File exists")),
+    ("exchange-object-corrupt", re.compile(
+        r"is corrupt|object file \S+ is empty|inflate: |bad object [0-9a-f]{7}")),
+    ("exchange-not-writable", re.compile(
+        r"No space left on device|Disk quota exceeded|Read-only file system"
+        r"|insufficient permission|unable to create temporary file")),
+)
+
+
+def _local_fault(stderr: bytes) -> str | None:
+    """Name a Git failure that lies in the local exchange as a fixed token.
+
+    Lines the remote sent are skipped, and only the token leaves here: the
+    message itself can carry paths. A broken ref names which exchange ref it is.
+    """
+    for line in stderr.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("remote:"):
+            continue
+        for token, pattern in _LOCAL_FAULTS:
+            if pattern.search(line):
+                if token == "ref-broken":
+                    name = next((short for ref, short in _REF_NAMES.items()
+                                 if ref in line), "exchange")
+                    return f"{name}-ref-broken"
+                return token
+    return None
 
 
 class ExchangeError(RuntimeError):
@@ -321,11 +354,16 @@ class GitExchange:
                 parser.read_file(handle)
         except (OSError, UnicodeError, configparser.Error) as exc:
             raise ExchangeError("exchange Git config is malformed or unreadable") from exc
+        # ``git init --bare`` on macOS also writes ignorecase and
+        # precomposeunicode; both only shape worktree paths, which a bare
+        # plumbing-only exchange never has.
         allowed = {
             ("core", "repositoryformatversion"): {"0"},
             ("core", "filemode"): {"true", "false"},
             ("core", "bare"): {"true"},
             ("core", "logallrefupdates"): {"true", "false"},
+            ("core", "ignorecase"): {"true", "false"},
+            ("core", "precomposeunicode"): {"true", "false"},
             ("extensions", "objectformat"): {"sha1", "sha256"},
         }
         for section in parser.sections():
@@ -433,7 +471,10 @@ class GitExchange:
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ExchangeUnavailable(f"git transport unavailable: {exc}") from exc
         if check and result.returncode != 0:
-            raise ExchangeError(self._safe_detail(result, f"git exited {result.returncode}"))
+            raise ExchangeError(
+                self._safe_detail(result, f"git exited {result.returncode}"),
+                check=_local_fault(result.stderr), where=self.root,
+            )
         return result
 
     def _rev(self, ref: str) -> str | None:
@@ -463,6 +504,39 @@ class GitExchange:
             raise ExchangeError("remote returned an invalid object id")
         return first
 
+    def _discard_torn_fetch_ref(self) -> None:
+        """Unlink a loose scratch fetch ref whose bytes Git cannot read.
+
+        Power loss can leave the file empty or torn. Git then ignores it as
+        broken, refuses ``update-ref -d`` on it, and fails every later fetch,
+        so the exchange stalls until someone removes it by hand. The ref only
+        holds the last fetched tip and is replaced before each use, so nothing
+        is lost. Integration, rendered, and remote-guard refs are never touched.
+        """
+        path = self.root.joinpath(*FETCH_REF.split("/"))
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            return
+        except OSError:
+            data = b""
+        else:
+            try:
+                data = os.read(fd, 256)
+            except OSError:
+                data = b""
+            finally:
+                os.close(fd)
+        if _LOOSE_OID.fullmatch(data):
+            return
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ExchangeError("cannot remove a torn fetch ref",
+                                check="fetched-ref-broken", where=self.root) from exc
+
     def _fresh_fetch_tip(self) -> str | None:
         guarded = self._rev(GUARD_REF)
         guards = tuple(
@@ -470,6 +544,7 @@ class GitExchange:
         )
         for _attempt in range(3):
             advertised = self._remote_tip()
+            self._discard_torn_fetch_ref()
             self._run("update-ref", "-d", FETCH_REF, check=False)
             if advertised is None:
                 if guards:
@@ -480,6 +555,10 @@ class GitExchange:
                 check=False, timeout=60,
             )
             if result.returncode != 0:
+                fault = _local_fault(result.stderr)
+                if fault:
+                    raise ExchangeError("fresh fetch failed in the local exchange",
+                                        check=fault, where=self.root)
                 raise ExchangeUnavailable(self._safe_detail(result, "fresh fetch failed"))
             fetched = self._rev(FETCH_REF)
             confirmed_advertisement = self._remote_tip()

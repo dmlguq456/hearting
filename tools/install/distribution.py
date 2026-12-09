@@ -5987,7 +5987,11 @@ def bootstrap(
     runtimes: Iterable[str],
     auto_update: bool,
 ) -> dict:
-    channel = "stable" if version == "latest" else "pinned"
+    # A release-bound installer always names its own tag, so that tag is not a
+    # person's pin: with the daily check on, the install follows the latest
+    # release.  `--no-auto-update` keeps the installer's release, and
+    # `update --version <tag>` remains the explicit pin.
+    channel = "stable" if version == "latest" or auto_update else "pinned"
     result = _install_or_update(
         repository=repository,
         version=version,

@@ -1101,18 +1101,24 @@ def process_launch_identity(pid: int) -> dict[str, str]:
     return values
 
 
+def _proc_absent() -> str:
+    """'missing' only where procfs itself is there; without it (macOS) absence is unproven."""
+
+    return "missing" if (Path("/proc") / "self").is_dir() else "inaccessible"
+
+
 def _proc_observation(pid: int) -> tuple[str, str, str]:
     """Return (visibility,start,state) while distinguishing absence from denial."""
 
     try:
         raw = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
     except FileNotFoundError:
-        return "missing", "", ""
+        return _proc_absent(), "", ""
     except PermissionError:
         return "inaccessible", "", ""
     except OSError as exc:
         if exc.errno in {errno.ENOENT, errno.ESRCH}:
-            return "missing", "", ""
+            return _proc_absent(), "", ""
         return "inaccessible", "", ""
     try:
         tail = raw[raw.rfind(")") + 2 :].split()
