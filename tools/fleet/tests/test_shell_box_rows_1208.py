@@ -63,6 +63,7 @@ class ShellBoxRowsTests(unittest.TestCase):
                           ack("toolu_02", "b7task02")])
         rows = shell_jobs.panel_shell_rows(shell_jobs.read_claude_jobs(str(path), session_id="sid-a", now=NOW), now=NOW)
         self.assertEqual([r["state"] for r in rows], ["unknown", "unknown"])
+        self.assertEqual([r["kind"] for r in rows], ["background", "background"])   # 12-09: the SHELL box's second row words it
         named = next(r for r in rows if r["description"])
         self.assertEqual(named["description"], "Run the whole suite [redacted]")
         self.assertEqual(named["command"], "pytest -x [redacted]")
@@ -120,6 +121,7 @@ class ShellBoxRowsTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["state"], rows[0]["cell"], rows[0]["command"], rows[0]["started_at"]), ("running", "3", None, shell_jobs.parse_time(iso(t0))))
         self.assertEqual(rows[0]["tail"], [])           # Codex keeps no output file
+        self.assertEqual(rows[0]["kind"], "exec")
         self.write(path, [
             self.codex_command(t0 - 50, t0 - 40, "git status", 0),                # before the yield: not the cell's
             self.codex_command(t0 + 1, NOW - 100, "pytest -x tests --password=pw", 3)])
@@ -129,8 +131,8 @@ class ShellBoxRowsTests(unittest.TestCase):
             self.codex_call("wait", "w-1", NOW - 99, {"cell_id": "3", "yield_time_ms": 30000}),
             self.codex_output("w-1", NOW - 98, "Script completed", listed=False)])
         rows = read()
-        self.assertEqual([(r["state"], r["exit"], r["command"], r["cell"]) for r in rows],
-                         [("done", 3, "pytest -x tests [redacted]", "3")])
+        self.assertEqual([(r["state"], r["exit"], r["command"], r["cell"], r["kind"]) for r in rows],
+                         [("done", 3, "pytest -x tests [redacted]", "3", "exec")])
         # A failed cell without a command it can name keeps its cell and fails.
         self.write(path, [self.codex_call("exec", "c-2", NOW - 50), self.codex_output("c-2", NOW - 49, "Script running with cell ID g1:7"),
                           self.codex_call("wait", "w-2", NOW - 20, {"cell_id": "g1:7"}),
@@ -262,7 +264,7 @@ class ShellBoxRowsTests(unittest.TestCase):
                                    "shell_tasks": list(tasks)}
         opencode._attach_v2_shell_tasks(session, observed(task("running")), str(db), "ses_a", native_data_root=data)
         row = shell_jobs.panel_shell_rows(session.shell_jobs, now=NOW)[0]
-        self.assertEqual((row["state"], row["command"], row["tail"]), ("running", "npm test", ["step 1", "step 2", "step 3 of 9"]))
+        self.assertEqual((row["state"], row["command"], row["tail"], row["kind"]), ("running", "npm test", ["step 1", "step 2", "step 3 of 9"], "shell"))
         opencode._attach_v2_shell_tasks(session, observed(task("exited", exit_code=2, completed_at_ms=int((NOW - 5) * 1000))),
                                         str(db), "ses_a", native_data_root=data)
         row = shell_jobs.panel_shell_rows(session.shell_jobs, now=NOW)[0]
@@ -370,6 +372,7 @@ class ShellBoxRowsTests(unittest.TestCase):
                 self.assertTrue(state.publish_cache({**result, "session_shells": broken}))
                 self.assertEqual(state.cached_view(request=False)["session_shells"], {})
                 self.assertEqual(state._valid_shells({"codex\0x": [dict(shells["codex\0thr-alias"][0], state="alive")]}), {})
+                self.assertEqual(state._valid_shells({"codex\0x": [dict(shells["codex\0thr-alias"][0], kind=7)]}), {})   # (12-09: its kind too)
 
     def test_rows_are_built_only_for_a_displayed_session(self):
         # (12-08, review of #2211: a session that is not in keys never builds its rows)

@@ -2314,6 +2314,30 @@
    "en": "exec cell",
    "ko": "exec 셀"
   },
+  "fleet.session_panel.shell_kind_background": {
+   "en": "background",
+   "ko": "백그라운드"
+  },
+  "fleet.session_panel.shell_kind_bash": {
+   "en": "Bash",
+   "ko": "Bash"
+  },
+  "fleet.session_panel.shell_kind_exec": {
+   "en": "exec",
+   "ko": "exec"
+  },
+  "fleet.session_panel.shell_kind_exec_command": {
+   "en": "exec_command",
+   "ko": "exec_command"
+  },
+  "fleet.session_panel.shell_kind_shell": {
+   "en": "shell",
+   "ko": "셸"
+  },
+  "fleet.session_panel.shell_kind_write_stdin": {
+   "en": "write_stdin",
+   "ko": "write_stdin"
+  },
   "fleet.session_panel.short_ci_same_head": {
    "en": "CI record",
    "ko": "CI 기록"
@@ -2410,13 +2434,37 @@
    "en": "no answer",
    "ko": "응답 없음"
   },
+  "fleet.session_panel.steward_clear_pending": {
+   "en": "/clear pending · try again soon",
+   "ko": "/clear 확정 전 · 잠시 뒤 다시"
+  },
+  "fleet.session_panel.steward_current_session_unverified": {
+   "en": "session changed · reopen",
+   "ko": "이 창의 세션이 바뀜 · 다시 열기"
+  },
   "fleet.session_panel.steward_failed": {
    "en": "not applied",
    "ko": "적용하지 못함"
   },
+  "fleet.session_panel.steward_handed_over_to": {
+   "en": "now with new session {holder} · reopen",
+   "ko": "감독은 새 세션 {holder}에 · 다시 열기"
+  },
+  "fleet.session_panel.steward_kept_by": {
+   "en": "kept by {from} (chose later)",
+   "ko": "더 나중에 고른 {from}에 남음"
+  },
+  "fleet.session_panel.steward_let_go": {
+   "en": "let go",
+   "ko": "내려놓음"
+  },
   "fleet.session_panel.steward_limited": {
    "en": "steward limit",
    "ko": "감독 수 한도"
+  },
+  "fleet.session_panel.steward_limited_by": {
+   "en": "already {n} stewards · {holders}",
+   "ko": "감독이 이미 {n}명 · {holders}"
   },
   "fleet.session_panel.steward_none": {
    "en": "no other open session here",
@@ -2435,24 +2483,52 @@
    "ko": "내려놓지 못함"
   },
   "fleet.session_panel.steward_not_watched": {
-   "en": "could not watch",
-   "ko": "감시를 걸지 못함"
+   "en": "could not take it",
+   "ko": "맡지 못함"
   },
   "fleet.session_panel.steward_notice_failed": {
-   "en": "notice not queued",
-   "ko": "알림을 등록하지 못함"
+   "en": "notice not sent · saved",
+   "ko": "알림 못 보냄 · 저장은 됨"
   },
   "fleet.session_panel.steward_notice_waiting": {
    "en": "notice waiting",
    "ko": "알림 대기"
   },
+  "fleet.session_panel.steward_off": {
+   "en": "supervision off",
+   "ko": "감독 끔"
+  },
+  "fleet.session_panel.steward_off_count": {
+   "en": "supervision off · let go of {n}",
+   "ko": "감독 끔 · 대상 {n}개 내려놓음"
+  },
+  "fleet.session_panel.steward_on": {
+   "en": "supervision on",
+   "ko": "감독 켬"
+  },
+  "fleet.session_panel.steward_result_unread": {
+   "en": "result unread · reopen to check",
+   "ko": "결과를 못 읽음 · 다시 열어 확인"
+  },
+  "fleet.session_panel.steward_rewatched": {
+   "en": "taken again meanwhile",
+   "ko": "그사이 다시 맡음"
+  },
   "fleet.session_panel.steward_saving": {
    "en": "saving",
    "ko": "저장 중"
   },
+  "fleet.session_panel.steward_taken_from": {
+   "en": "taken over from {from}",
+   "ko": "{from}에게서 넘겨받음"
+  },
   "fleet.session_panel.steward_target_gone": {
    "en": "window closed",
    "ko": "창이 닫힘"
+  },
+  "fleet.session_panel.steward_took": {
+   "en": "now supervised",
+   "ko": "맡음"
   },
   "fleet.session_panel.steward_turn_on": {
    "en": "SAVE turns supervision on",
@@ -2461,6 +2537,10 @@
   "fleet.session_panel.steward_turning_off": {
    "en": "turning off",
    "ko": "끄는 중"
+  },
+  "fleet.session_panel.steward_unchanged": {
+   "en": "nothing changed",
+   "ko": "바뀐 것 없음"
   },
   "fleet.session_panel.summary": {
    "en": "Summary",

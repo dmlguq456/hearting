@@ -1941,6 +1941,19 @@ def shell_job_strip_label(job):
 
 PANEL_SHELL_ROWS = 12
 _FAILED = {"failed", "error", "stopped", "cancelled", "canceled", "timed_out", "timeout"}
+# 12-09: the kind of a SHELL box row, from the job's own fields (the panel words it): a Claude Bash confirmed in the
+# background, else plain Bash; Codex's native call that began the job; OpenCode's `!` shell or its background tool.
+_PANEL_KINDS = {("codex", "codex.exec_command"): "exec_command", ("codex", "codex.write_stdin"): "write_stdin",
+                ("codex", "codex.exec-cell"): "exec", ("codex", "codex.command_execution"): "shell",
+                ("opencode", "session-message-shell"): "shell", ("opencode", "assistant-shell-tool-part"): "background"}
+
+
+def panel_shell_kind(job):
+    """The row's kind token (``background``, ``bash``, ``exec_command``, ``write_stdin``, ``exec``, ``shell``), or None where the
+    job's fields do not tell it."""
+    if job.get("harness") == "claude":
+        return "background" if job.get("background_state") == "confirmed" else "bash"
+    return _PANEL_KINDS.get((job.get("harness"), job.get("native_record_kind")))
 
 
 def panel_shell_rows(jobs, *, now=None):
@@ -1962,6 +1975,7 @@ def panel_shell_rows(jobs, *, now=None):
         rows.append({"state": state, "exit": whole(code), "failed": str(job.get("native_status") or "").lower() in _FAILED,
                      "description": printable(job.get("description")),
                      "command": printable(job.get("command_display") or job.get("command")),
+                     "kind": panel_shell_kind(job),
                      "cell": printable(job.get("cell_id")), "output": printable(job.get("output_path")),
                      "started_at": valid_epoch(job.get("started_at")), "completed_at": valid_epoch(job.get("completed_at")),
                      "elapsed_s": whole(elapsed) if state == "done" else None,

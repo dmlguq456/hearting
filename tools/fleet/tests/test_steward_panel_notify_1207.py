@@ -246,11 +246,12 @@ run(async()=>{
             answer = self.save(relation, {"step": "save", "changes": [want(A, False), want(C, True)]}, Ends(),
                                [(self.peer, "prepare_peer_message", mock.Mock(side_effect=failure))])
             self.assertEqual(([(r["sid"], r["ok"]) for r in answer["results"]], relation.held), ([(A, True), (C, True)], {C}))
-            self.assertEqual((answer["steward"], answer["note"]), (True, "notice-failed"))
+            # (12-09: on its own, `lost`, never in place of the role's reason)
+            self.assertEqual((answer["steward"], answer["note"], answer["lost"]), (True, "", True))
             self.assertEqual(self.rows(), {})
         node(POPUP + r"""
 run(async()=>{
- for(const [lang,line] of [['en','✕ notice not queued'],['ko','✕ 알림을 등록하지 못함']]){
+ for(const [lang,line] of [['en','✕ notice not sent · saved'],['ko','✕ 알림 못 보냄 · 저장은 됨']]){
   const c=host({steward:true,labels:input[lang]});c.panelAction('steward');c.answers.shift()({ok:true,steward:true,rows:input.answer.rows});await settle();
   c.stewardPress(c.table,0);c.stewardPress(c.table,3);c.answers.shift()(input.answer);await settle();
   const rows=c.stewardRows(c.table,40).map(text);

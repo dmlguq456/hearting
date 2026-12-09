@@ -13,6 +13,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import inspect
+import io
 import json
 import re
 import subprocess
@@ -422,6 +423,243 @@ run(async()=>{
  assert.equal(rows().at(-1),'✕ 적용하지 못함');   // (a reason without its own words, never the code)
 });
 """, {"labels": korean})
+
+
+# 12-09 (sian SIAN-STEWARD-PANEL-RESULT-1209): what SAVE and TURN OFF came to, under the buttons. The sian's five scenes (§3) as
+# its appendix sets them, every number and ID made up, and the pictures it draws of them, kept in `fixtures/` as drawn there.
+PICTURES = ROOT / "tools/fleet/tests/fixtures/steward_panel_result_1209.json"
+S = {tag: {"harness": harness, "sid": "0000%s00-0000-4000-8000-00000000%s%s" % (tag, tag, tag), "tag": tag} for tag, harness in (
+    ("1b", "codex"), ("2a", "opencode"), ("3c", "claude"), ("4f", "codex"), ("5d", "claude"), ("6e", "opencode"), ("7a", "codex"),
+    ("8b", "claude"))}
+
+
+def listed(held=(), notice=()):
+    return [{**S[tag], "held": tag in held, "notice": tag in notice} for tag in ("1b", "2a", "3c", "4f", "5d", "6e")]
+
+
+def result(tag, want, ok, reason="", **extra):
+    return {**S[tag], "want": want, "ok": ok, "reason": reason, **extra}
+
+
+def number(tag):
+    return {"harness": S[tag]["harness"], "tag": tag}
+
+
+SCENES = {
+    # 3.1: [2a] [3c] [4f] checked anew: [2a] taken over from [1b], [3c] kept by [5d] (it chose [3c] again meanwhile), [4f] no one's.
+    "partial": {"step": "save", "sel": 6, "steward": True, "before": listed(held={"6e"}), "answer": {
+        "steward": True, "rows": listed(held={"2a", "3c", "4f", "6e"}, notice={"1b", "2a", "4f"}), "note": "",
+        "results": [result("2a", True, True, why="took-over", **{"from": [number("1b")]}),
+                    result("3c", True, False, "newer", why="newer", **{"from": [number("5d")]}), result("4f", True, True)]}},
+    # 3.2: [2a] taken over, [4f] taken, [7a] closed before SAVE; [3c] let go, [8b] let go (closed meanwhile), [6e] not let go; a
+    # notice not registered.
+    "mixed": {"step": "save", "sel": 6, "steward": True, "before": listed(held={"3c", "6e"}), "answer": {
+        "steward": True, "rows": listed(held={"2a", "4f", "6e"}, notice={"1b", "4f"}), "note": "", "lost": True,
+        "results": [result("2a", True, True, why="took-over", **{"from": [number("1b")]}), result("4f", True, True),
+                    result("7a", True, False, "target-gone"), result("3c", False, True), result("8b", False, True),
+                    result("6e", False, False, "not-released")]}},
+    # 3.3: TURN OFF as this window's old session just after its /clear: the role is the new session's (this window's [e9]).
+    "handed": {"step": "off", "sel": 7, "steward": True, "before": listed(held={"2a", "3c"}), "answer": {
+        "steward": False, "rows": listed(held={"2a", "3c"}), "note": "handed-over", "holder": {"harness": "claude", "tag": "e9"},
+        "results": [result(tag, False, False, "not-released", why="handed-over") for tag in ("2a", "3c")]}},
+    # 3.4: a first SAVE with [2a] [4f] checked; the repository has its two stewards ([1b] [5d]) already.
+    "limited": {"step": "save", "sel": 6, "steward": False, "before": listed(), "answer": {
+        "steward": False, "rows": listed(), "note": "limited", "limit": {"count": 2, "holders": [number("1b"), number("5d")]},
+        "results": [result(tag, True, False, "limited") for tag in ("2a", "4f")]}},
+    # 3.5: an ordinary TURN OFF with two targets, both notices still waiting for their sessions.
+    "off": {"step": "off", "sel": 7, "steward": True, "before": listed(held={"2a", "3c"}), "answer": {
+        "steward": False, "rows": listed(notice={"2a", "3c"}), "note": "", "role": "off",
+        "results": [result(tag, False, True) for tag in ("2a", "3c")]}},
+}
+# The popup after a scene's answer, drawn as the sian draws it: the host's rows and keys in `panelView.popup`'s frame at popup
+# width W, each line as its text (the one blank cell round the frame dropped).
+DRAW = r"""
+async function after(lang,scene,W){
+ const c=host({steward:scene.steward,labels:input[lang]});c.cols=W+4;
+ c.panelAction('steward');c.answers.shift()({ok:true,steward:scene.steward,rows:scene.before});await settle();
+ c.table.sel=scene.sel;
+ c.stewardAsk(c.table,scene.step,scene.step==='save'?{changes:scene.answer.results.map(d=>({harness:d.harness,sid:d.sid,want:d.want}))}:{});
+ c.answers.shift()({ok:true,...scene.answer});await settle();
+ return c;
+}
+function picture(c,W){
+ const inner=W-4,keys=view.keyRows(c.tableGuide('STEWARD').flatMap(l=>String(l).split(' · ')),inner,{rows:3}).map(text=>[{text,dim:true}]);
+ assert.equal(view.popupWidth(W+4,'table'),W);
+ const out=view.popup({cols:W+4,rows:40,kind:'table',title:[{text:c.label('steward_title','Supervision')+' ',dim:true},{text:c.panelModel.tag}],
+  body:[...c.stewardRows(c.table,inner),...keys],sections:[],model:{...c.panelModel,no_color:true},configuration:{}});
+ return out.rows.map(r=>r.map(p=>p.text).join('')).filter(l=>l.trim()).map(l=>l.slice(1).replace(/\s+$/,''));
+}
+"""
+
+
+class StewardPanelResult(unittest.TestCase):
+    """The lines SAVE and TURN OFF leave under the buttons (sian 12-09 §2): words only where a row's check and ✓ do not say it, a
+    reason of the role said once on the last line, the flag's own icon for the role, a lost notice on a line of its own, and none
+    of the last answer's lines left after a request that failed."""
+
+    def test_11_the_sians_five_scenes_draw_as_its_pictures_at_40_52_64_in_both_languages(self):
+        pictures = json.loads(PICTURES.read_text(encoding="utf-8"))["pictures"]
+        node(DRAW + r"""
+run(async()=>{
+ const wrong=[];
+ for(const [name,scene] of Object.entries(input.scenes))for(const lang of ['ko','en'])for(const W of [40,52,64]){
+  const key=name+'/'+lang+'/'+W,got=picture(await after(lang,scene,W),W);
+  try{assert.deepEqual(got,input.pictures[key]);}catch{wrong.push(key+'\n'+got.join('\n'));}
+ }
+ assert.equal(Object.keys(input.pictures).length,30);assert.deepEqual(wrong,[],wrong.join('\n\n'));
+});
+""", {"scenes": SCENES, "pictures": pictures, "ko": labels("ko")})
+
+    def test_12_f1_a_target_chosen_again_meanwhile_by_its_steward_is_a_cross_and_is_told_nothing(self):
+        """A SAVE takes [B] over from D, while A chose [C] again as it ran (the release kept A's: an entry of A's since, `newer`, or a
+        watch A armed since, `rewatched`): [B] is a ✓ taken over from D; [C] is a ✕ kept by A, and neither [C] nor the steward's own
+        notice says this steward supervises [C]."""
+        for kept in ("newer", "rewatched"):
+            relation = Relation(True, set(), [A, B, C, D])
+            release, asked = relation.module.release_steward_target, []
+
+            def released(steward_harness, steward_sid, harness, sid, **options):
+                if options.get("before") is None:
+                    return release(steward_harness, steward_sid, harness, sid, **options)
+                asked.append((steward_sid, sid, options["before"]))
+                return ({"status": "released", "watches": 1, "marker": "removed", "reason": None} if steward_sid == D
+                        else {"status": "none", "watches": 0, "marker": "kept", "reason": kept})
+            relation.module.release_steward_target = staticmethod(released)
+
+            def claims(harness, sid, sessions=None, include_native=False, _claims=None, _relations=None):   # (Fleet's claim table: D's on B, A's on C)
+                mine = (2.0, ("claude", ME), ("claude", ME), "2026-12-09T00:00:02Z")
+                _claims[("opencode", B)] = [(1.0, ("claude", D), ("claude", D), "2026-12-09T00:00:01Z"), mine]
+                _claims[("codex", C)] = [(1.0, ("claude", A), ("claude", A), "2026-12-09T00:00:01Z"), mine]
+                return []
+            with mock.patch.object(collector, "role_targets", claims), mock.patch("fleet.session_tags.assigned_tag", lambda h, s: s[-2:]):
+                answer = relation.save({"step": "save", "changes": [want(B, True), want(C, True)]})
+            self.assertEqual(asked, [(D, B, "2026-12-09T00:00:02Z"), (A, C, "2026-12-09T00:00:02Z")])
+            self.assertEqual([(r["sid"], r["ok"], r["reason"], r.get("why"), r.get("from")) for r in answer["results"]], [
+                (B, True, "", "took-over", [{"harness": "claude", "sid": D, "tag": D[-2:]}]),
+                (C, False, "newer", "newer", [{"harness": "claude", "sid": A, "tag": A[-2:]}])], kept)
+            told = {target: body for target, body, *_rest in relation.notices}
+            self.assertEqual(sorted(told), sorted(["claude:" + ME, "opencode:" + B, "claude:" + D]), kept)   # nothing to [C]
+            self.assertIn(B, told["claude:" + ME])
+            self.assertNotIn(C, told["claude:" + ME])
+            self.assertIn(B, told["claude:" + D])
+
+    def test_13_f3_a_notice_not_registered_has_its_own_line_beside_the_roles_reason(self):
+        relation = Relation(True, {A, D}, [A, B, D], fail={D})
+        relation.module.cmd_prompt = staticmethod(lambda args, resolved_recipient=None: 0)   # (no `ref=`: not registered)
+        answer = relation.save({"step": "off"})
+        self.assertEqual((answer["note"], answer["lost"]), ("not-off", True))
+        node(r"""
+run(async()=>{
+ const c=host({steward:true});c.panelAction('steward');c.answers.shift()({ok:true,steward:true,rows:input.list});await settle();
+ c.stewardPress(c.table,4);c.answers.shift()(input.answer);await settle();
+ const rows=[...c.stewardRows(c.table,40)].map(text);
+ assert.deepEqual(rows.slice(-3),['✕ [04] · could not let go','✕ could not turn off','✕ notice not sent · saved'],rows.join('\n'));
+});
+""", {"list": LIST, "answer": answer})
+
+    def test_14_f4_a_request_that_failed_leaves_none_of_the_last_answers_lines(self):
+        node(r"""
+run(async()=>{
+ const c=host({steward:true}),rows=()=>[...c.stewardRows(c.table,40)].map(text);
+ c.panelAction('steward');c.answers.shift()({ok:true,steward:true,rows:input.list});await settle();
+ c.stewardPress(c.table,1);c.stewardPress(c.table,3);
+ c.answers.shift()({ok:true,steward:true,rows:input.list.map(x=>({...x,held:x.tag!=='42'})),results:[
+  {harness:'opencode',sid:input.list[1].sid,tag:'34',want:true,ok:true,reason:''},{harness:'codex',sid:'gone',tag:'77',want:true,ok:false,reason:'target-gone'}]});
+ await settle();
+ assert(rows()[1].endsWith('[x] [34] opencode  ✓')&&rows().includes('✕ [77] · window closed'),rows().join('\n'));
+ // Each SAVE after it that fails as a whole: the last answer's ✓ and lines go, and its own one line stands (A1–A5).
+ for(const [reason,line] of [['action-pending','✕ another action is running'],['action-unavailable','✕ result unread · reopen to check'],
+   ['source-unavailable','✕ result unread · reopen to check'],['current-session-unverified','✕ session changed · reopen'],
+   ['invalid-steward-request','✕ not applied']]){
+  c.stewardPress(c.table,3);c.answers.shift()({ok:false,reason});await settle();
+  assert.deepEqual(rows().slice(4),[line],rows().join('\n'));assert(!rows().slice(0,3).some(r=>/[✓✕]/.test(r)),rows().join('\n'));
+ }
+ // The list opening without an answer says so as before.
+ const d=host({steward:true});d.panelAction('steward');d.answers.shift()({ok:false,reason:'action-unavailable'});await settle();
+ assert.deepEqual([...d.stewardRows(d.table,40)].map(text),['✕ no answer']);
+});
+""", {"list": LIST})
+
+    def test_15_the_answer_carries_what_the_backend_already_holds(self):
+        # J3: `steward on` refused at the limit leaves the stewards counted against it on its arguments (the real command).
+        steward = session_shell._peer_message("peer-steward.py")
+        limited = {"status": "limited", "written": False, "repository": "one", "limit": 2, "counted": 2, "reason": None,
+                   "holders": [{"harness": "claude", "session_id": A, "counted": True}, {"harness": "codex", "session_id": C, "counted": True},
+                               {"harness": "claude", "session_id": D, "counted": False}]}
+        args = SimpleNamespace(state="on")
+        with mock.patch.object(steward, "_current_session_identity", lambda: (ME, "claude")), \
+                mock.patch.object(steward.peer_message, "grant_steward", lambda *a, **k: limited), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(steward.cmd_steward(args), 1)
+        self.assertEqual(args.holders, limited["holders"][:2])
+        # ... and the panel's answer names them with their numbers.
+        relation = Relation(False, set(), [B, C], role=False)
+        refuse = relation.module.cmd_steward
+        relation.module.cmd_steward = staticmethod(lambda args: (setattr(args, "holders", limited["holders"][:2]), refuse(args))[1])
+        with mock.patch("fleet.session_tags.assigned_tag", lambda h, s: s[-2:]):
+            answer = relation.save({"step": "save", "changes": [want(B, True), want(C, True)]})
+        self.assertEqual((answer["note"], answer["limit"]), ("limited", {"count": 2, "holders": [
+            {"harness": "claude", "sid": A, "tag": A[-2:]}, {"harness": "codex", "sid": C, "tag": C[-2:]}]}))
+        # The role's change (D1, D3) and each row's check.
+        relation = Relation(False, set(), [B])
+        answer = relation.save({"step": "save", "changes": [want(B, True)]})
+        self.assertEqual((answer["role"], answer["results"][0]["want"], answer["lost"]), ("on", True, False))
+        answer = Relation(True, {A, D}, [A, D]).save({"step": "off"})
+        self.assertEqual((answer["role"], [r["want"] for r in answer["results"]]), ("off", [False, False]))
+        # A release the role's state refuses, said once (C4, D5: before the /clear is confirmed; no `steward off` either).
+        relation = Relation(True, {A, D}, [A, D])
+        relation.module.release_steward_target = staticmethod(
+            lambda *a, **k: {"status": "failed", "watches": 0, "marker": "kept", "reason": "clear-pending"})
+        answer = relation.save({"step": "off"})
+        self.assertEqual((relation.calls, answer["note"], [(r["ok"], r.get("why")) for r in answer["results"]]),
+                         ([], "clear-pending", [(False, "clear-pending")] * 2))
+        # C5, D6: the role is a newer session's (a /clear): the release's holder, or `steward off`'s for a role of no target.
+        new = "1111aaaa-0000-4000-8000-0000000000e9"
+        for held in ({A, D}, set()):
+            relation = Relation(True, held, [A, D])
+            relation.module.release_steward_target = staticmethod(
+                lambda *a, **k: {"status": "none", "watches": 0, "marker": "kept", "reason": "handed-over holder=claude:" + new})
+            relation.module.cmd_steward = staticmethod(lambda args: print("handed-over holder=claude:%s\nsteward=handed-over holder=claude:%s"
+                                                                          % (new, new)) or 0)
+            with mock.patch("fleet.session_tags.assigned_tag", lambda h, s: s[-2:]):
+                answer = relation.save({"step": "off"})
+            self.assertEqual((answer["note"], answer["holder"], [(r["ok"], r.get("why")) for r in answer["results"]]),
+                             ("handed-over", {"harness": "claude", "sid": new, "tag": "e9"}, [(False, "handed-over")] * len(held)))
+        # C6: a target this steward watched again meanwhile stays (its row says so).
+        relation = Relation(True, {A}, [A])
+        relation.module.release_steward_target = staticmethod(lambda *a, **k: {"status": "none", "watches": 0, "marker": "kept",
+                                                                               "reason": "rewatched"})
+        answer = relation.save({"step": "save", "changes": [want(A, False)]})
+        self.assertEqual(([(r["ok"], r["reason"], r.get("why")) for r in answer["results"]], answer["note"]),
+                         ([(False, "not-released", "rewatched")], ""))
+
+    def test_16_the_words_past_the_scenes(self):
+        node(r"""
+run(async()=>{
+ const S=input.list,c=host({steward:true}),rows=()=>[...c.stewardRows(c.table,40)].map(text),from=tags=>tags.map(tag=>({harness:'claude',tag}));
+ c.panelAction('steward');c.answers.shift()({ok:true,steward:true,rows:S});await settle();
+ // J1: three stewards or more taken from fold as PEERS does; a target taken or let go whose row is gone; one watched again; the role on.
+ c.stewardPress(c.table,1);c.stewardPress(c.table,3);
+ c.answers.shift()({ok:true,steward:true,rows:S,role:'on',results:[
+  {harness:'opencode',sid:S[1].sid,tag:'34',want:true,ok:true,reason:'',why:'took-over',from:from(['1b','5d','7a'])},
+  {harness:'codex',sid:'x',tag:'77',want:true,ok:true,reason:'',why:'took-over',from:from(['1b','5d'])},
+  {harness:'codex',sid:'y',tag:'78',want:true,ok:true,reason:''},{harness:'claude',sid:'z',tag:'79',want:false,ok:true,reason:''},
+  {harness:'claude',sid:S[0].sid,tag:'21',want:false,ok:false,reason:'not-released',why:'rewatched'}]});await settle();
+ assert.deepEqual(rows().slice(4),['✓ [34] · taken over from [1b] +2','✓ [77] · taken over from [1b] [5d]','✓ [78] · now supervised',
+  '✓ [79] · let go','✕ [21] · taken again meanwhile','⚑ supervision on'],rows().join('\n'));
+ // D2: a SAVE with nothing changed; a limit whose stewards are not named says the limit alone.
+ c.stewardPress(c.table,3);c.answers.shift()({ok:true,steward:true,rows:S,results:[]});await settle();
+ assert.deepEqual(rows().slice(4),['nothing changed']);
+ c.stewardPress(c.table,3);c.answers.shift()({ok:true,steward:false,rows:S,results:[],note:'limited',limit:{count:2,holders:[]}});await settle();
+ assert.deepEqual(rows().slice(4),['✕ steward limit']);
+ // The new session's number is this window's: bold, as PEERS draws it.
+ const d=host({steward:true});d.panelAction('steward');d.answers.shift()({ok:true,steward:true,rows:S});await settle();
+ d.stewardPress(d.table,4);d.answers.shift()({ok:true,steward:false,rows:S,results:[],note:'handed-over',holder:{harness:'claude',sid:'n',tag:'e9'}});
+ await settle();
+ const last=d.stewardRows(d.table,40).at(-1);
+ assert.equal(text(last),'↪ now with new session [e9] · reopen');assert(last.find(p=>p.text==='[e9]').bold);
+});
+""", {"list": LIST})
 
 
 if __name__ == "__main__":
