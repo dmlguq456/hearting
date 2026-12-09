@@ -16,6 +16,10 @@ import time
 import tty
 from types import SimpleNamespace
 from input_owner import InputOwner
+# The process reader in utilities/, also when only this directory is on the path. Appended: never shadows a caller's.
+if os.path.dirname(os.path.dirname(os.path.realpath(__file__))) not in sys.path:
+    sys.path.append(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+import process_row  # noqa: E402
 
 RELAY_RESET=b'\x1b[0m\x1b[?25h\x1b[2J\x1b[H'
 RESET=b'\x1b[0m\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?25h\x1b[?1049l'
@@ -29,9 +33,11 @@ class BeforeStartError(OSError):
 
 
 def birth(pid):
+    """The process's start token (Linux /proc, macOS libproc); ProcessLookupError when unread."""
     if type(pid) is not int or pid<=1:raise ValueError('unsafe child pid')
-    with open(f'/proc/{pid}/stat') as handle:
-        return handle.read().rsplit(') ',1)[1].split()[19]
+    row=process_row.row(pid)
+    if row is None:raise ProcessLookupError(errno.ESRCH,f'process {pid} unread')
+    return row['start']
 
 
 def resize(master,rows,cols):
@@ -45,7 +51,9 @@ def _pidfd_open(pid):
     Some builds (conda's Python, built against older kernel headers) have no
     os.pidfd_open on a kernel that supports pidfds; the launcher runs whatever
     `python3` the shell finds, so it must not depend on that attribute.
+    Outside Linux there are no pidfds: None, and the birth check guards each signal.
     """
+    if not sys.platform.startswith('linux'):return None
     native=getattr(os,'pidfd_open',None)
     if callable(native):return native(pid)
     from dispatch_contract_process import pidfd_open
@@ -56,6 +64,19 @@ def release_of(path):
     """The installed bundle behind a host path; None while an install is mid-switch."""
     try:return os.path.realpath(path,strict=True)
     except OSError:return None
+
+
+def held_input(directory):
+    """The held-input buffer: an anonymous memfd, or (macOS has none) a private file
+    in the session directory unlinked at once. Append, pread and ftruncate act the same."""
+    create=getattr(os,'memfd_create',None)
+    if callable(create):return create('hearting-held-input',os.MFD_CLOEXEC)
+    path=os.path.join(directory,'held-input')
+    fd=os.open(path,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_CLOEXEC,0o600)
+    try:os.unlink(path)
+    except BaseException:
+        os.close(fd);raise
+    return fd
 
 
 def channels():
@@ -80,14 +101,17 @@ def run(harness,original,wrapped,node,host_path,environment,directory):
     """
     pipes=[]
     first=None;held_fd=None
+    # Anything that fails before the fork leaves no native process: the caller runs the
+    # original CLI instead (BeforeStartError), whatever kind of error it was.
     try:
         saved=termios.tcgetattr(0);blocking={fd:os.get_blocking(fd) for fd in (0,1)}
         size=os.get_terminal_size(1)
+        owner_start=birth(os.getpid())
         for _ in range(2):pipes.extend(os.pipe())
         first=channels()
-        held_fd=os.memfd_create('hearting-held-input',os.MFD_CLOEXEC)
+        held_fd=held_input(directory)
         native,master=pty.fork()
-    except OSError as exc:
+    except Exception as exc:
         for fd in pipes:os.close(fd)
         if first is not None:
             for fd in (first.ready_r,first.ready_w,first.status_r,first.status_w):os.close(fd)
@@ -119,7 +143,6 @@ def run(harness,original,wrapped,node,host_path,environment,directory):
             os.write(2,(str(exc)+'\r\n').encode(errors='replace'));os._exit(127)
     os.close(go_r);owned.remove(go_r)
     resize(master,max(1,size.lines-1),size.columns)
-    owner_start=birth(os.getpid())
     base=dict(environment,HEARTING_SHELL_PTY_FD=str(master),
               HEARTING_SHELL_NATIVE_PID=str(native),HEARTING_SHELL_HELD_FD=str(held_fd),
               HEARTING_SHELL_BROKER_PID=str(os.getpid()),HEARTING_SHELL_BROKER_START=owner_start,

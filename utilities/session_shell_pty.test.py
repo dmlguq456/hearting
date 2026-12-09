@@ -278,7 +278,9 @@ function existing(file){return new Promise((resolve,reject)=>{
 });}
 (async()=>{try{
  if(cfg.barrier)barrier=fs.openSync(cfg.barrier,fs.constants.O_RDWR|fs.constants.O_NONBLOCK);
- child=pty.spawn(cfg.python,[cfg.entry,'claude',cfg.python,cfg.fake,cfg.sid],
+ // `hideMemfd`: the launcher's Python has no os.memfd_create (as on macOS); everything else is the same.
+ const entryArgs=[cfg.entry,'claude',cfg.python,cfg.fake,cfg.sid];
+ child=pty.spawn(cfg.python,cfg.hideMemfd?['-c',"import os,runpy,sys;del os.memfd_create;sys.argv=sys.argv[1:];sys.path[0]=os.path.dirname(sys.argv[0]);runpy.run_path(sys.argv[0],run_name='__main__')",...entryArgs]:entryArgs,
     {cols:cfg.columns||130,rows:cfg.rows||30,cwd:cfg.project,env:{...process.env,TERM:'xterm-256color',HEARTING_SHELL_DIRECTORY:cfg.directory,
         HEARTING_SHELL_PYTHON:cfg.backend,NODE_PATH:process.env.NODE_PATH,LOOP_NATIVE_EXIT:cfg.exit_fifo,LOOP_UTILITIES:cfg.utilities,LOOP_HOOK_LOG:path.join(cfg.directory,'hooks.log'),NODE_OPTIONS:'--require '+cfg.launcher,
         ...(cfg.inputLatency?{LOOP_INPUT_LATENCY:'1'}:{}),
@@ -465,7 +467,7 @@ function existing(file){return new Promise((resolve,reject)=>{
  }else if(cfg.scenario==='missing-callback'||cfg.scenario==='missing-callback-enter'){
    const cp=require('node:child_process');
    const body="import json,sys;sys.path.insert(0,"+JSON.stringify(cfg.utilities)+");import session_shell as s;s.registry_root();p=s._peer_message();text,ref=p.prepare_peer_message('PEER_NO_CALLBACK '+sys.argv[2],{'harness':'codex','session_id':'synthetic-sender'},{'harness':'claude','session_id':sys.argv[1]},defer=True);print(json.dumps(s.deliver_pending(ref,'claude',sys.argv[1])))";
-   const sent=JSON.parse(cp.execFileSync(cfg.python,['-c',body,cfg.sid,cfg.scenario],{env:{...process.env},encoding:'utf8'}));
+   const sent=JSON.parse(cp.execFileSync(cfg.python,['-c',body,cfg.sid,path.basename(cfg.directory)],{env:{...process.env},encoding:'utf8'}));
    if(!sent.ok)throw Error('synthetic admission failed '+JSON.stringify(sent));
    await rpc(cfg.inlet,{batch:Buffer.from(cfg.scenario==='missing-callback-enter'?'held human\r':'held human').toString('base64')});
    if(cfg.scenario==='missing-callback-enter')await waitFor(/DONE_held human/);
@@ -793,7 +795,13 @@ function existing(file){return new Promise((resolve,reject)=>{
  }
  const binding=JSON.parse(fs.readFileSync(file,'utf8'));
  const status=await rpc(binding.socket,{...binding,op:'status'});
- console.log(JSON.stringify({native_bg:nativeBg,border_motion:borderMotion,rule_motion:ruleMotion,ack_ms:ack,status,display_lag_ms:displayLag,state_lag_ms:stateLag,state_colors:stateColors,late_route:lateRoute,startup,live_state:liveState,peer}));
+ // What the host's held-input descriptor is: a memfd, or the launcher's unlinked session file.
+ let heldInput=null;
+ if(cfg.hideMemfd){
+   const held=fs.readFileSync('/proc/'+hostPID+'/environ','latin1').split('\0').find(e=>e.startsWith('HEARTING_SHELL_HELD_FD='));
+   heldInput=held?fs.readlinkSync('/proc/'+hostPID+'/fd/'+held.split('=')[1]):'';
+ }
+ console.log(JSON.stringify({native_bg:nativeBg,border_motion:borderMotion,rule_motion:ruleMotion,ack_ms:ack,status,display_lag_ms:displayLag,state_lag_ms:stateLag,state_colors:stateColors,late_route:lateRoute,startup,live_state:liveState,peer,held_input:heldInput}));
  }catch(error){console.error(error.stack);process.exitCode=1;}
  finally{
    if(fs.existsSync(cfg.diagnostic)){console.error(fs.readFileSync(cfg.diagnostic,'utf8'));process.exitCode=1;}
@@ -841,7 +849,7 @@ class SessionShellPTYTest(unittest.TestCase):
         cls.driver=cls.root/'driver.cjs';cls.driver.write_text(DRIVER)
         cls.project=cls.root/'project';cls.project.mkdir()
 
-    def run_loop(self,scenario,*,blocked_backend=False,peer=None,case=None,input_latency=None):
+    def run_loop(self,scenario,*,blocked_backend=False,peer=None,case=None,input_latency=None,hide_memfd=False):
         directory=self.root/('case-'+(case or scenario));directory.mkdir(mode=0o700)
         exit_fifo=directory/'native-exit';os.mkfifo(exit_fifo,0o600)
         sid='00000000-0000-4000-8000-000000000052'
@@ -900,6 +908,7 @@ class SessionShellPTYTest(unittest.TestCase):
                 'exit_fifo':str(exit_fifo),'routeCache':str(cache/'projection.json')}
         if input_latency:
             config.update(inputLatency=input_latency,columns=180,rows=40)
+        if hide_memfd:config.update(hideMemfd=True)
         if scenario in {'action-display','answer-display'}:config.update(actionGate=str(gate),actionReady=str(ready))
         if scenario=='state-border':config.update(hold=str(hold),holdGate=str(hold_gate))
         if scenario=='late-route':config.update(hold=str(hold),held=str(held),holdGate=str(hold_gate))
@@ -1304,6 +1313,14 @@ class SessionShellPTYTest(unittest.TestCase):
     def test_missing_native_callback_cannot_leave_human_keyboard_bytes_held(self):
         result=self.run_loop('missing-callback')
         self.assertEqual(result['status']['held_bytes'],0)
+
+    def test_without_memfd_the_shell_holds_input_in_an_unlinked_session_file(self):
+        # macOS has no os.memfd_create (12-09): the panel still starts, and a held Enter still
+        # reaches the native through a private file the launcher unlinked at once.
+        result=self.run_loop('missing-callback-enter',case='no-memfd',hide_memfd=True)
+        self.assertTrue(result['status']['empty'],result['status'])
+        self.assertEqual(result['status']['held_bytes'],0)
+        self.assertRegex(result['held_input'],r'^/tmp/hearting-shell-[^/]+/held-input \(deleted\)$')
 
 
 if __name__=='__main__':unittest.main()

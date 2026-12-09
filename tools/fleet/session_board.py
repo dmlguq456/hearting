@@ -1,8 +1,13 @@
-"""The project's memo board (12-08): ``<artifact root>/board.md``, the free notes the person and the agents keep together.
+"""The project's memo board (12-08): ``<artifact root>/board.md``, the notes the person and the agents keep together.
 
-The records tab's BOARD popup is the summary lines (``summary_rows``, from the records that stand, never written) over the board
-(``doc_rows``). ``open_board``/``save_board`` are the panel's `e`: the person's copy written only over the board it was read from;
-``changed_lines`` are what the stewards are told. Agents edit the file as any file. No process but a read-only ``git log``.
+12-09 (sian SIAN-PANEL-BOARD-SKIM-1209; the person: "이걸 내가 정독하려고 만든건 아닐거 아냐"): a board to skim. ``parse`` is the one
+reading rule (the drawing reads by it, and the writing command and the line edits after it are to): a ``##`` heading is a part, one line
+under it one item, at most ``LINE_CELLS`` cells, ``PART_ITEMS`` of them shown per part, and a Markdown link at its end its detail. The
+records tab's BOARD popup is the summary lines (``summary_rows``, from the records that stand, never written) over the board's list
+(``board_entries``: one row per item, cut, the rest of a part folded, what runs over counted on top); an item's link opens in the popup
+(``link_rows``). The file is never rewritten for it. ``open_board``/``save_board`` are the panel's `e`: the person's copy written only
+over the board it was read from; ``changed_lines`` are what the stewards are told. Agents edit the file as any file. No process but a
+read-only ``git log``.
 """
 import difflib
 import hashlib
@@ -12,6 +17,7 @@ import stat
 import tempfile
 import time
 
+from .collectors import project_status
 from .config import ui_text
 from .explorer import transcript
 from .explorer.grid import cell_width
@@ -25,36 +31,216 @@ CARD_AGE = 86400.0            # a card older than a day says nothing of what com
 CHANGED_LINES = 30            # changed lines a steward's notice carries before `… +N`
 LINE_CHARS = 200
 COPIES = os.path.join(".runtime", "board-copies")   # the person's copies (one per `e`): gone once saved, else listed in the popup
-_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
+# 12-09: the two numbers of the board (sian §3.1). One line is 60 cells, as a backlog title (`utilities/backlog.py` TITLE_COLUMNS: one
+# number on both boards); a part shows five. There is no limit on the whole board: a window's screen is not a number a writer can keep.
+LINE_CELLS = 60
+PART_ITEMS = 5
+PANEL_TEXT = 200              # characters of an item the records tab's answer carries
+DETAIL_LINES = 12             # an item's detail lines (indented, fenced: an older board's) shown under it when it is opened
+LINK_LIMIT = 64 * 1024        # bytes of a linked file the popup reads
+_PART = re.compile(r"^#{2,6}\s+(.*?)\s*#*\s*$")
+_TITLE = re.compile(r"^#(?:\s|$)")
+_LINE = re.compile(r"^(?:[-*+]|\d+[.)])\s+(.*)$")
+_RULE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
+_FENCE = re.compile(r"^(`{3,}|~{3,})")
+_TAIL_LINK = re.compile(r"\[([^\][]*)\]\(\s*<?([^()<>\s]+)>?\s*\)\s*$")
+_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 def board_path(root):
     return os.path.join(root, BOARD_NAME)
 
 
-def _read(root):
-    """``(bytes, sha256)`` of the board, at most ``TEXT_LIMIT`` + 1 bytes; ``(None, "")`` when there is none. A link is not followed."""
+def _read_file(path, limit):
+    """At most ``limit`` + 1 bytes of the file ``path``; None when there is none. A link is not followed, and only a file is read."""
     try:
-        fd = os.open(board_path(root), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
-        return None, ""
+        return None
     with os.fdopen(fd, "rb") as source:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("board.md is not a file")
-        raw = source.read(TEXT_LIMIT + 1)
-    return raw, hashlib.sha256(raw).hexdigest()
+            raise OSError(os.path.basename(path) + " is not a file")
+        return source.read(limit + 1)
+
+
+def _read(root):
+    """``(bytes, sha256)`` of the board, at most ``TEXT_LIMIT`` + 1 bytes; ``(None, "")`` when there is none. A link is not followed."""
+    raw = _read_file(board_path(root), TEXT_LIMIT)
+    return (None, "") if raw is None else (raw, hashlib.sha256(raw).hexdigest())
+
+
+def _text(raw):
+    """The board's words as read: its first ``TEXT_LIMIT`` bytes, a torn last line left off where the board is longer."""
+    text = raw[:TEXT_LIMIT].decode("utf-8", "replace")
+    return text[:text.rfind("\n") + 1] if len(raw) > TEXT_LIMIT else text
+
+
+# -- the reading rule (12-09, sian §3.1) ----------------------------------------------------------------------------------------
+#
+# ``## `` (or a deeper heading) is a part; under it each line that starts with ``- `` (``*``, ``+``, ``1.`` too) is one item, and so
+# is a line of plain words (nothing is lost). The words before the first part, a ``#`` title, a comment, a rule and a blank line are
+# no item; a list line before the first part is an item of a part with no name (a board with no part still lists). An indented line
+# and a fenced block are the detail of the item right above them (how an older board is read; the board is written in single
+# lines). A Markdown link at an item's end, ``[›](path)`` or ``[words](path)``, is the item's detail: its path is the item's ``link``
+# and its words (``›`` none) end the item's words.
+
+def cells(text):
+    """The cells ``text`` takes on the panel (Fleet's measure)."""
+    return sum(cell_width(char) for char in text)
+
+
+def _item(body, index, raw):
+    link, words = None, body
+    found = _TAIL_LINK.search(body)
+    if found and not body[:found.start()].endswith("\\") and not _SCHEME.match(found.group(2)) and not found.group(2).startswith("#"):
+        link = found.group(2).split("#", 1)[0] or None
+        label = found.group(1).strip()
+        if link:
+            words = body[:found.start()].rstrip() + ("" if label in ("", "›", ">") else " " + label)
+    return {"text": transcript.clean(project_status._plain(words)), "link": link, "more": [], "line": index, "raw": raw}
+
+
+def parse(text):
+    """The board's parts as the reading rule reads them, in the file's order: ``[{id, name, line, items}]``, an item
+    ``{key, text, link, more, line, raw}``. ``line`` is the 0-based line the part's heading or the item stands on (``None`` for the
+    part with no name), ``raw`` the item's line as written, ``more`` its detail lines. ``id`` and ``key`` are short names made of the
+    words (as the STATUS list's: ``i:<part>:<words>[:N]``), so a choice follows the same item when the board is read again."""
+    from .session_status import _group_ids, _item_key
+    parts, part, item, fence, comment = [], None, None, None, False
+    for index, raw in enumerate(text.splitlines()):
+        line = raw.rstrip().expandtabs(4)
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = None
+            elif item is not None and stripped:
+                item["more"].append(line)
+            continue
+        if comment:
+            comment = "-->" not in stripped
+            continue
+        if not stripped:
+            continue
+        opened = _FENCE.match(stripped)
+        if opened:
+            fence = opened.group(1)
+            continue
+        if stripped.startswith("<!--"):
+            comment = "-->" not in stripped
+            continue
+        indented = raw[:1] in (" ", "\t")
+        if indented and item is not None:
+            item["more"].append(line)
+            continue
+        head = None if indented else _PART.match(stripped)
+        if head:
+            part, item = {"name": transcript.clean(project_status._plain(head.group(1))), "line": index, "items": []}, None
+            parts.append(part)
+            continue
+        if _TITLE.match(stripped) or _RULE.match(stripped):
+            continue
+        bullet = _LINE.match(stripped)
+        if part is None and not bullet:
+            continue                    # (the words before the first part: the older template's line, a note on the board itself)
+        if part is None:
+            part = {"name": "", "line": None, "items": []}
+            parts.append(part)
+        found = _item(bullet.group(1) if bullet else stripped, index, raw)
+        if found["text"] or found["link"]:
+            item = found
+            part["items"].append(item)
+    for part, gid in zip(parts, _group_ids(parts)):
+        part["id"], taken = gid, {}
+        for found in part["items"]:
+            taken[found["text"]] = taken.get(found["text"], 0) + 1
+            found["key"] = _item_key(gid, found["text"], taken[found["text"]])
+    return parts
+
+
+def counts(parts):
+    """``{over, hidden, items}``: the items longer than ``LINE_CELLS``, the ones past ``PART_ITEMS`` in their part, and all of them."""
+    return {"over": sum(1 for part in parts for item in part["items"] if cells(item["text"]) > LINE_CELLS),
+            "hidden": sum(max(0, len(part["items"]) - PART_ITEMS) for part in parts),
+            "items": sum(len(part["items"]) for part in parts)}
+
+
+def find(parts, key):
+    """The item ``key`` names, else None."""
+    return next((item for part in parts for item in part["items"] if item["key"] == key), None)
+
+
+def read_parts(root):
+    """The board's parts (``parse``), or None where there is no board. Raises ``OSError`` where it cannot be read."""
+    raw, _sign = _read(root)
+    return None if raw is None else parse(_text(raw))
 
 
 def panel_value(root):
-    """The records tab's BOARD head: whether the board stands and how many items (bullet lines) it holds."""
+    """The records tab's BOARD part: whether the board stands, its items, whether it runs over (``over``: a line past ``LINE_CELLS``
+    or a part past ``PART_ITEMS``) and its first ``PART_ITEMS`` items in the file's order (``{text, key, link}``)."""
     try:
-        raw, _sign = _read(root)
+        parts = read_parts(root)
     except OSError:
-        raw = None
-    if raw is None:
+        parts = None
+    if parts is None:
         return {"has_doc": False, "total": 0}
-    lines = raw[:TEXT_LIMIT].decode("utf-8", "replace").splitlines()
-    return {"has_doc": True, "total": sum(1 for line in lines if _ITEM.match(line))}
+    tally = counts(parts)
+    first = [item for part in parts for item in part["items"]][:PART_ITEMS]
+    return {"has_doc": True, "total": tally["items"], "over": bool(tally["over"] or tally["hidden"]),
+            "items": [{"text": item["text"][:PANEL_TEXT], "key": item["key"], **({"link": True} if item["link"] else {})} for item in first]}
+
+
+def over_row(tally, width):
+    """The line over a board that runs over: ``! lines over 38 · hidden items 18 · one line 60 cells · five a part``; None where it does not."""
+    said = [ui_text(name, n=tally[key]) for key, name in (("over", "fleet.board.over"), ("hidden", "fleet.board.hidden")) if tally[key]]
+    if not said:
+        return None
+    return transcript._cut([("! ", "lvl_y"), (" · ".join(said), "lvl_y"),
+                            (" · " + ui_text("fleet.board.rule", cells=LINE_CELLS, items=PART_ITEMS), "dim")], width)
+
+
+def board_entries(parts, width):
+    """The board's list screen at ``width`` cells as entries (``session_status._entry``; the host lays them out with
+    ``status-list.cjs``, as the STATUS list): the line over a board that runs over, then each part's head (its name and count) and
+    one row per item, cut with ``…`` (its whole words come with it, to open in place) and ``›`` at the right end of an item with a
+    link (Enter opens it); a part's items past ``PART_ITEMS`` stand only while its ``+N more ▸`` is open."""
+    from . import session_status as status
+    width = max(8, int(width))
+    out, over = [], over_row(counts(parts), width)
+    if over:
+        out += [status._entry([over]), status._entry([[]])]
+    for part in parts:
+        items, gid = part["items"], part["id"]
+        if part["name"]:
+            out.append(status._entry([status._cut_row([(part["name"], "sect"), (" %d" % len(items), "dim")], width)]))
+        for index, item in enumerate(items):
+            later = index >= PART_ITEMS
+            lead, room = [status._SLOT, ("· ", "dim")], width - (2 if item["link"] else 0)
+            whole = lead + [(item["text"], "soft")]
+            row = status._cut_row(whole, room)
+            cut = cells("".join(text for text, _key in row)) < cells("".join(text for text, _key in whole))
+            if item["link"]:
+                row = row + [(" " * (room - cells("".join(text for text, _key in row))), None), (" ›", "dim")]
+            more = None if item["link"] else _detail_rows(item["more"], width)
+            out.append(status._entry([row], key=item["key"], group=gid if later else None, when="open" if later else None,
+                                     text=item["text"] if cut and not item["link"] else None, more=more, link=bool(item["link"])))
+        if len(items) > PART_ITEMS:
+            more = ui_text("fleet.board.more", n=len(items) - PART_ITEMS)
+            out.append(status._entry([status._cut_row([status._SLOT, (more + " ▸", "soft")], width)], key="a:" + gid, group=gid,
+                                     alt=[status._cut_row([status._SLOT, (ui_text("fleet.board.fold") + " ▾", "soft")], width)]))
+        out.append(status._entry([[]]))
+    if not parts:
+        out.append(status._entry([[(ui_text("fleet.board.empty"), "dim")]]))
+    return out
+
+
+def _detail_rows(lines, width):
+    """An item's detail lines (indented, fenced) as the rows under it while it is open: four cells in, dim, ``… +N`` past ``DETAIL_LINES``."""
+    rows = [[("    ", None)] + row for line in lines[:DETAIL_LINES]
+            for row in transcript.wrap_spans([(transcript.clean(line.strip()), "dim")], max(8, width - 4))]
+    if len(lines) > DETAIL_LINES:
+        rows.append([("    ", None), ("… +%d" % (len(lines) - DETAIL_LINES), "dim")])
+    return rows
 
 
 def doc_rows(root, width):
@@ -66,26 +252,96 @@ def doc_rows(root, width):
     return rows + ([[("… 48 KiB", "dim")]] if len(raw) > TEXT_LIMIT else []) + _copy_rows(root, width)
 
 
-def _copy_rows(root, width):
-    """The person's copies still beside the board (one not saved, or under edit now): how many, and the newest one's place."""
+# -- an item's link (12-09, sian §3.3) --------------------------------------------------------------------------------------------
+
+def _repository(folder):
+    """The top of the git checkout ``folder`` is in (where its ``.git`` stands), else None. Nothing is run."""
+    folder = os.path.abspath(folder or "/")
+    while not os.path.lexists(os.path.join(folder, ".git")):
+        if os.path.dirname(folder) == folder:
+            return None
+        folder = os.path.dirname(folder)
+    return folder
+
+
+def link_path(root, cwd, link):
+    """The file an item's ``link`` names, or None where it may not be opened. A path is opened only under the artifact root (a
+    relative one is the board's own, then the repository's) or the repository (of ``cwd``, or the root's own checkout), and with no
+    symbolic link on its way from there (the board's own reading follows none either)."""
+    if not isinstance(link, str) or not link or "\0" in link or len(link) > 1024:
+        return None
+    bases = [os.path.abspath(root)] + [top for top in (_repository(cwd), _repository(root)) if top]
+    candidates = [link] if os.path.isabs(link) else [os.path.join(base, link) for base in bases]
+    allowed, refused = [], False
+    for candidate in (os.path.normpath(path) for path in candidates):
+        base = next((base for base in bases if os.path.commonpath([candidate, base]) == base), None)
+        real = base and os.path.normpath(os.path.join(os.path.realpath(base), os.path.relpath(candidate, base)))
+        if base and os.path.realpath(candidate) == real:
+            if os.path.lexists(candidate):
+                return candidate
+            allowed.append(candidate)
+        else:
+            refused = refused or os.path.lexists(candidate)
+    # (none there: a path that stands where it may not be opened is refused as such, else the first place it may be read from)
+    return None if refused or not allowed else allowed[0]
+
+
+def link_rows(root, cwd, key, width):
+    """``(rows, reason, link)`` of the file the item ``key`` links to, at ``width`` cells: the item's whole words and the link on top,
+    then the file as a document. ``rows`` is None where it is not opened: ``no-item`` (no board, or no such item with a link),
+    ``link-outside`` (outside the artifact root and the repository, or through a symbolic link) or ``link-unread``."""
+    try:
+        parts = read_parts(root)
+    except OSError:
+        parts = None
+    item = find(parts or [], key)
+    if item is None or not item["link"]:
+        return None, "no-item", ""
+    path = link_path(root, cwd, item["link"])
+    if path is None:
+        return None, "link-outside", item["link"]
+    try:
+        raw = _read_file(path, LINK_LIMIT)
+    except OSError:
+        raw = None
+    if raw is None:
+        return None, "link-unread", item["link"]
+    width = max(1, int(width))
+    rows = transcript.wrap_spans([(item["text"], "sect")], width) + [transcript._cut([(item["link"], "dim")], width), []]
+    rows += transcript.doc_rows(raw[:LINK_LIMIT].decode("utf-8", "replace").splitlines(), width)
+    return rows + ([[("… 64 KiB", "dim")]] if len(raw) > LINK_LIMIT else []), "", item["link"]
+
+
+def _copy_rows(root, width, entry=False):
+    """The person's copies still beside the board (one not saved, or under edit now): how many, and the newest one's place (as one
+    entry of the list screen with ``entry``)."""
     try:
         names = sorted((name for name in os.listdir(os.path.join(root, COPIES)) if name.endswith(".md")), reverse=True)
     except OSError:
         return []
-    line = ui_text("fleet.board.copies", n=len(names), path=os.path.join(COPIES, names[0])) if names else ""
-    return [[], transcript._cut([(line, "lvl_y")], width)] if names else []
+    if not names:
+        return []
+    row = transcript._cut([(ui_text("fleet.board.copies", n=len(names), path=os.path.join(COPIES, names[0])), "lvl_y")], width)
+    return [{"rows": [row]}] if entry else [[], row]
 
 
-def popup_doc(root, width, now):
-    """``(rows, title, has_doc)``: the popup's document part and its title, ``BOARD · <age>``."""
-    rows = doc_rows(root, width)
+def popup_doc(root, width, now, want_list=False):
+    """``(rows, title, has_doc, listing)``: the popup's document part, its title (``BOARD · <age>``) and, when asked, its list screen
+    (12-09: ``board_entries``; None without a board). With a list, ``rows`` is a function that makes the document's rows (only an
+    answer that has to leave the list out calls it)."""
     try:
-        at = os.stat(board_path(root)).st_mtime
+        info = os.stat(board_path(root))
+        at, size = info.st_mtime, info.st_size
     except OSError:
-        at = None
+        at, size = None, 0
     from .explorer.live import _ago
     age = (_ago(at, now) or "") if at is not None else ""
-    return rows, "BOARD" + (" · " + age if age else ""), at is not None
+    title = "BOARD" + (" · " + age if age else "")
+    parts = read_parts(root) if want_list else None
+    if parts is None:
+        return doc_rows(root, width), title, at is not None, None
+    cut = [{"rows": [[("… 48 KiB", "dim")]]}] if size > TEXT_LIMIT else []
+    return (lambda: doc_rows(root, width)), title, True, board_entries(parts, width) + cut + _copy_rows(root, width, entry=True)
 
 
 def gather(vm, cwd, root, now):

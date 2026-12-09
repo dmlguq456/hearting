@@ -537,10 +537,25 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   STATUS its head alone, BACKLOG `BACKLOG 39 · 128 ›` (topics · jobs; `+39` without a job count) and its first items (priority, then newest), MEM its records on up to
   two rows each (12-02: five of each; short of rows MEM's second rows go, oldest first, then both lists to three, then as before). The head under
   REPO lists neither part: they live here. 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): **BOARD**, the project's memo board
-  (`<artifact root>/board.md`, free notes the person and the agents keep together; suggested parts done / doing / next / waiting), stands right
-  after STATUS as STATUS does: its head alone, ` BOARD 4 ›` (the board's bullet items; the word dim while there is no board). The tab is laid
-  out as it is without BOARD and BOARD stands only on a row left over, so no part and no frame row gives way for it. Its popup is the STATUS
-  popup's frame: the summary lines where STATUS has Fleet's lines, then the board. Every summary line is this repository's by one rule, the
+  (`<artifact root>/board.md`, a board to skim the person and the agents keep together), stands right after STATUS as STATUS does: its head,
+  ` BOARD 12 ›` (the board's items; the word dim while there is no board), then (12-09) its first five items in the file's order as the
+  BACKLOG topics stand (`  · words`, cut with `…`, ` ›` at the end of one with a link; a press opens the popup on that item), and ` BOARD 48 ·
+  over ›` (the word the caution yellow) where a line runs past 60 cells or a part past five. The tab is laid out as it is without BOARD and
+  BOARD's head, then each of its items, stands only on a row left over, so no part and no frame row gives way for it.
+  12-09 (sian SIAN-PANEL-BOARD-SKIM-1209; the person: "이걸 내가 정독하려고 만든건 아닐거 아냐"): the board is read by one rule
+  (`fleet.session_board.parse`, the one place the board is read): a `## ` heading (or a deeper one) is a part
+  and each line under it, `- ` (`*`, `+`, `1.` too) or plain words, one item; the words before the first part, a `#` title and a comment are no
+  item (a list line before the first part is an item of a part with no name); an indented line and a fenced block are the detail of the item
+  above them (how an older board is read); a Markdown link at an item's end, `[›](path)` or `[words](path)`, is the item's detail. Two
+  numbers: a line is 60 cells (the backlog title's), a part shows five; there is no limit on the whole board. A new board's parts are
+  deadlines / your turn / decided / to read (the summary lines already say what is doing, next, waiting and done). An existing board is not
+  moved: it reads as it stands, only drawn anew. Its popup is the STATUS popup's frame: the summary lines where STATUS has Fleet's lines, the
+  `── board.md ──` rule, then the board as the STATUS list screen (`status-list.cjs`, the entries of `session_board.board_entries`): a part's
+  name and count, one row per item cut with `…` (Enter opens its whole words in place, and an older item's detail under it), the sixth item
+  on behind `+N more ▸`, and over a board that runs over one line, `! lines over 38 · hidden items 18 · one line 60 cells · 5 a part`. Enter on
+  an item with a link (` ›` at the row's right end) opens that file in the popup, the item's words over it, and Esc goes back to the list; the
+  backend opens it only under the artifact root (relative to it) or the repository, through no symbolic link, and says why otherwise. The
+  file is never rewritten by the drawing. Every summary line is this repository's by one rule, the
   sessions whose folder is in it (a linked worktree too), never Fleet's project name: their TITLE · NOW, the session cards' next step, the
   questions they wait on (or whose route is this root's) and the open requests to them with `q` to the questions board, the routes recorded
   under this root that ended today and the PRs merged today; never written to the file. The backend's `board` operation opens the board for the
@@ -548,7 +563,8 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   it read, checked again right before it replaces it: a board changed meanwhile is not overwritten (`changed`) and the copy stays (the popup
   names copies not saved). A save tells each steward (flag) session of the project once, the changed lines alone (a line that reads `---` or
   `++ …` is one; blank lines are none), through the steward popup's notice path; every save answers how many stewards there are. An agent edits the board as any file: the status read watches it, so the panel shows the
-  edit at once and no one is told. A session card's injection names the board's path when it stands; nothing makes keeping it a duty.
+  edit at once and no one is told. A session card's injection names the board's path when it stands; nothing makes keeping it a duty, and
+  nothing tells anyone that it runs over (the drawing shows it).
   In the popup `e` opens the board in the person's own editor (`$VISUAL`, else `$EDITOR`, else `vi`) on that copy, over the whole window
   as Fleet's explorer opens (every key the editor's, `Ctrl+]` too): an editor the person knows, none written into the panel. When it ends well,
   a changed copy is saved through that operation, waited for however long it takes (as the steward popup's save), and the popup opens again

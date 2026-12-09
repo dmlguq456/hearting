@@ -2119,7 +2119,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // items the backend ranked, five at most since 12-02), each a section under QUESTIONS (then MEM); a press opens its popup.
     const recordDocs=view.records||{},recordStatus=docOf(recordDocs.status),recordBacklog=docOf(recordDocs.backlog),recordBoard=docOf(recordDocs.board);
     const sentItems=doc=>(doc&&Array.isArray(doc.items)?doc.items:[]).filter(i=>i&&typeof i==='object'&&clean(i.text).trim()).slice(0,BACKLOG_MAX);
-    const recordItems=sentItems(recordBacklog);
+    const recordItems=sentItems(recordBacklog),boardItems=sentItems(recordBoard);
+    // 12-09 (sian 1209 §3.7): a BOARD item as a BACKLOG topic's row, `  · Deadline on the 12th`, cut with `…`, and ` ›` at the right end of
+    // one that ends in a link.
+    const boardLine=item=>{const tail=item.link===true?2:0,row=cut([pad(2),text('· ','dim'),text(clean(item.text).trim(),'loc_repo')],inner-tail);
+      return tail?[...row,pad(inner-tail-size(row)),text(' ›','dim')]:row;};
     // The heads of the two parts (B): ` STATUS 5        ›` (the board's whole count; the word dim, not titled, where its document is not there) and
     // ` BACKLOG +40 ›` for a backlog with 40 named topics, at every number of preview rows.
     // (12-01: in the records tab a head stands as a section's, at the row's start: `inset` false.) 12-02 (the person: "백로그에 주제 개수 + 세부
@@ -2127,8 +2131,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // or from a backend that sends no job count, the head as before.
     const listHeadOf=(entry,inset=true)=>{
       const doc=entry.doc,faint=doc.has_doc!==true,total=entry.total,within=fn=>inset?[pad(IND),...narrow(fn)]:fn();
-      // (12-08: the memo board's head as STATUS's, ` BOARD 4 ›`: its items.)
-      if(entry.name==='STATUS'||entry.name==='BOARD')return within(()=>sectionHead([],entry.name,!faint&&total>0?[text(String(total),'loc_repo')]:[],[[]],true,faint));
+      // (12-08: the memo board's head as STATUS's, ` BOARD 4 ›`: its items. 12-09: ` BOARD 48 · over ›` where a line runs past its cells or a
+      // part past its five, the word the caution yellow.)
+      const over=entry.name==='BOARD'&&doc.over===true&&!faint?[text(' · ','dim'),text(t('board_over','over'),'lvl_y')]:[];
+      if(entry.name==='STATUS'||entry.name==='BOARD')return within(()=>sectionHead([],entry.name,!faint&&total>0?[text(String(total),'loc_repo'),...over]:[],[[]],true,faint));
       const badge=faint?'':topicBadge(doc);
       const word=faint?text('BACKLOG','dim'):{...text('BACKLOG','plain'),bold:true};
       const c=doc.counts||{},more=doc.more===true?'+':'',pair=!inset&&!faint&&[c.topics,c.items].every(n=>Number.isInteger(n)&&n>=0);
@@ -2208,7 +2214,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       {name:'STATUS',on:!!recordStatus,max:0,head:()=>listHeadOf({name:'STATUS',doc:recordStatus,total:Math.max(sentItems(recordStatus).length,listTotalOf(recordStatus))},false),
         rows:()=>[],action:'popup:STATUS'},
       // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board, a head as STATUS's; a press opens its popup.
-      {name:'BOARD',on:!!recordBoard,max:0,head:()=>listHeadOf({name:'BOARD',doc:recordBoard,total:listTotalOf(recordBoard)},false),rows:()=>[],action:'popup:BOARD'},
+      // 12-09: and its first items under it, five at most, each pressed opening the popup on it (`take.BOARD`: as many as rows are left, below).
+      {name:'BOARD',on:!!recordBoard,max:0,head:()=>listHeadOf({name:'BOARD',doc:recordBoard,total:listTotalOf(recordBoard)},false),
+        rows:n=>boardItems.slice(0,n).map(boardLine),action:'popup:BOARD',rowAction:i=>'popup:BOARD'+(boardItems[i]?.key?':'+boardItems[i].key:'')},
       {name:'BACKLOG',on:!!recordBacklog,max:recordItems.length,head:()=>listHeadOf({name:'BACKLOG',doc:recordBacklog},false),
         rows:n=>{const shown=recordItems.slice(0,n),days=Math.max(5,...shown.map(x=>dayOf(x).length));return shown.map(item=>backlogLine(item,days));},
         action:'popup:BACKLOG',rowAction:i=>'popup:BACKLOG'+(typeof recordItems[i]?.key==='string'&&recordItems[i].key?':'+recordItems[i].key:'')},
@@ -2724,6 +2732,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // MESSAGES, where the panel's free rows stand (no other part takes it: a message that had folded stays folded, as the route box and the
     // question come first).
     if(boardWaits&&need()<budget)kept.BOARD=true;
+    // 12-09: then its items, one a row left over, up to five (the parts above and below it stand where they stood).
+    if(kept.BOARD)while(need()<budget&&take.BOARD<boardItems.length)take.BOARD++;
     let bottomRule=false,sessionRule=false,messagesShown=0,backlogShown=0,topSpare=0,messageHeld=0;
     if(side){
       const heldGit=keepGit&&keepHeld?heldGitRows:0;

@@ -20,6 +20,12 @@ import struct
 import sys
 from typing import Mapping
 
+# The process reader beside this file, also when it is run or loaded by its path alone
+# (a backend started through runpy, a test's spec loader). Appended: never shadows a caller's.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
+import process_row  # noqa: E402
+
 HARNESSES = frozenset(("claude", "codex", "opencode"))
 SCHEMA = "hearting-session-shell-v1"
 MAX_RECORD_BYTES = 8192
@@ -139,18 +145,13 @@ def save_display_policy(settings, environ=None):
 
 
 def process(pid: int) -> dict | None:
-    """Fresh Linux identity; unknown is never a live attachment."""
+    """Fresh identity (Linux /proc, macOS libproc); unknown is never a live attachment."""
     if type(pid) is not int or pid <= 1:
         return None
-    try:
-        directory = Path("/proc") / str(pid)
-        info = directory.stat()
-        body = (directory / "stat").read_text().rsplit(") ", 1)[1].split()
-        if body[0] in ("Z", "X") or info.st_uid != os.getuid():
-            return None
-        return {"pid": pid, "start": body[19], "parent": int(body[1]), "uid": info.st_uid}
-    except (OSError, ValueError, IndexError):
+    row = process_row.row(pid)
+    if row is None or row["state"] in ("Z", "X") or row["uid"] != os.getuid():
         return None
+    return {"pid": pid, "start": row["start"], "parent": row["parent"], "uid": row["uid"]}
 
 
 def _descends(pid: int, ancestor: int) -> bool:
@@ -274,22 +275,17 @@ def release_behind(binding: dict) -> bool | None:
     """
     if not valid_binding(binding):
         return None
-    host = Path("/proc") / str(binding["host_pid"])
-    try:
-        launch = next((entry.split(b"=", 1)[1] for entry in (host / "environ").read_bytes().split(b"\0")
-                       if entry.startswith(b"HEARTING_SHELL_HOST_PATH=")), b"")
-        children = set()
-        for task in os.listdir(host / "task"):
-            with contextlib.suppress(OSError):
-                children.update((host / "task" / task / "children").read_text().split())
-    except OSError:
+    environment = process_row.environ(binding["host_pid"])
+    children = process_row.children(binding["host_pid"])
+    if environment is None or children is None:
         return None
+    launch = next((entry.split(b"=", 1)[1] for entry in environment
+                   if entry.startswith(b"HEARTING_SHELL_HOST_PATH=")), b"")
     if not launch:
         return None
-    for child in sorted(children):
-        try:
-            argv = (Path("/proc") / child / "cmdline").read_bytes().split(b"\0")
-        except OSError:
+    for child in sorted(children, key=str):
+        argv = process_row.argv(child)
+        if argv is None:
             continue
         if len(argv) >= 3 and argv[1].endswith(b"/session_shell.py") and argv[2] == b"backend":
             running = Path(os.fsdecode(argv[1])).resolve().parent
@@ -482,6 +478,23 @@ def input_latency(harness: str, sid: str) -> dict | None:
     return metrics if isinstance(metrics, dict) else None
 
 
+def _peer(stream: socket.socket) -> tuple[int, int]:
+    """(pid, uid) of a connected unix socket's other end.
+
+    Linux: SO_PEERCRED. macOS: LOCAL_PEERPID and LOCAL_PEERCRED at SOL_LOCAL (0); Python
+    exports neither number there under these names. Elsewhere OSError, never a guess.
+    """
+    peercred = getattr(socket, "SO_PEERCRED", None)
+    if peercred is not None:
+        pid, uid, _gid = struct.unpack("3i", stream.getsockopt(socket.SOL_SOCKET, peercred, 12))
+        return pid, uid
+    if sys.platform == "darwin":
+        (pid,) = struct.unpack("i", stream.getsockopt(0, 2, 4))
+        _version, uid = struct.unpack_from("II", stream.getsockopt(0, 1, 76))
+        return pid, uid
+    raise OSError("unix socket peer credentials unavailable")
+
+
 def control(binding: dict, operation: str, **fields) -> dict:
     """One bounded request to the same live attachment, never a different fallback."""
     if not valid_binding(binding):
@@ -503,7 +516,7 @@ def control(binding: dict, operation: str, **fields) -> dict:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
             stream.settimeout(2)
             stream.connect(binding["socket"])
-            peer_pid, uid, _gid = struct.unpack("3i", stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            peer_pid, uid = _peer(stream)
             if peer_pid != binding["host_pid"] or uid != os.getuid() or not valid_binding(binding):
                 raise ValueError("attachment peer changed")
             started = True
@@ -2081,13 +2094,16 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
     answers ``list``, the list screen as entries the host lays out by its own state (``session_status.listing_entries``),
     and no rows (the document read whole is asked for with ``doc`` when ``full document ›`` is opened, and is the
     answer it always was, rows and budget, whatever the list weighs); a list that alone passes the answer's size, and any
-    other document (a hand-written page, none, a cut one), answers as ``doc`` does, with no ``list``."""
+    other document (a hand-written page, none, a cut one), answers as ``doc`` does, with no ``list``. 12-09: the memo board's ``list``
+    is its list screen (``session_board.board_entries``) and ``link`` the file one of its items links to (``open``: the item's key),
+    read only under the artifact root or the repository (``ok: False`` with the reason and the link where it is not opened)."""
     named = _status_request(request)
     if named is None:
         return {"ok": False, "reason": "invalid-status"}
     part = request.get("part")
     backlog, board = kind == "backlog", kind == "board"
-    if part not in (None, "doc", "fleet", "list", "detail") or (backlog and part == "fleet") or (part == "detail" and not backlog):
+    if (part not in (None, "doc", "fleet", "list", "detail", "link") or (backlog and part == "fleet") or (part == "detail" and not backlog)
+            or (part == "link" and not board)):
         return {"ok": False, "reason": "invalid-status"}
     from fleet import session_status
     if part == "detail":
@@ -2098,7 +2114,7 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
         if view is None:
             return {"ok": False, "reason": "no-status"}
     rows = []
-    if part not in ("doc", "list") and board:
+    if part in (None, "fleet") and board:
         # 12-08 (the memo board, `fleet.session_board`): its summary lines stand where the STATUS popup's Fleet lines do.
         import time
         from fleet import session_board
@@ -2108,7 +2124,7 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
         except Exception:  # noqa: BLE001 -- the board reads on without its summary
             if part == "fleet":
                 return {"ok": False, "reason": "no-fleet"}
-    elif part not in ("doc", "list") and not backlog:
+    elif part in (None, "fleet") and not backlog:
         status = None
         try:
             from fleet.session_tags import assigned_tag
@@ -2137,11 +2153,20 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
             root = session_status._root(named[0], time.time())
             if not root:
                 return {"ok": False, "reason": "no-status"}
-            try:
-                doc, title, has = session_board.popup_doc(root, columns, time.time())
-                view = {"title": title, "has_doc": has}
-            except OSError:
-                doc = None
+            if part == "link":
+                key = request.get("open")
+                if not isinstance(key, str) or not key.startswith("i:") or len(key) > 64:
+                    return {"ok": False, "reason": "invalid-status"}
+                doc, reason, link = session_board.link_rows(root, named[0], key, columns)
+                if doc is None:
+                    return {"ok": False, "reason": reason, "link": link[:300]}
+                view = {"title": "BOARD", "has_doc": True}
+            else:
+                try:
+                    doc, title, has, listing = session_board.popup_doc(root, columns, time.time(), want_list=part == "list")
+                    view = {"title": title, "has_doc": has}
+                except OSError:
+                    doc = None
         else:
             doc, listing = session_status.popup_doc(view, columns, want_list=part == "list")
         if doc is None:
@@ -2218,8 +2243,10 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
             if low >= 0:
                 return {**result, "list": entries_of(listing(low))}
         else:
+            # (12-09: the memo board's list is of a board of 48 KiB at most, and holds the whole words of every item it cut: it may weigh
+            # what the backlog's may)
             listed = {**result, "list": entries_of(listing)}
-            if weight(listed) <= POPUP_ANSWER_BYTES:
+            if weight(listed) <= (BACKLOG_ANSWER_BYTES if board else POPUP_ANSWER_BYTES):
                 return listed
         forget()
     runs = lay(rows + (later() if later else []))
