@@ -1484,13 +1484,13 @@ class ManagedRuntimeAdoptionTest(unittest.TestCase):
         # An offline laptop: the release index cannot be read at all.
         self._make_release("v1.0.0")
         distribution.bootstrap("example/harness", "v1.0.0", ["claude"], True)
-        self.index.unlink()
+        os.environ["HARNESS_RELEASE_INDEX_URL"] = (self.assets / "absent.json").as_uri()
         with self.assertRaises(distribution.DistributionError):
             distribution.update(automatic=True)
         failure = self._state()["auto_update_failure"]
         self.assertEqual(failure["reason"], "release-unavailable")
         self.assertIn("release request failed", failure["detail"])
-        self.assertNotIn(str(self.index.parent), failure["detail"])
+        self.assertNotIn(str(self.assets), failure["detail"])
 
 
 class ActivationFailureDiagnosticTest(unittest.TestCase):
