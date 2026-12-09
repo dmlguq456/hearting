@@ -2822,15 +2822,18 @@ class _Takeover:
 
     def test_24_a_lost_entrys_open_watch_goes_with_the_takeover_and_never_brings_x_back(self):
         """(rv-2220 A 🟡1, N6; #2229 residual 1) A's X entry went for the entry limit while A's watch on X stays open. B's SAVE
-        counts that watch as the claim it can still make and lets it go with the takeover (A was never shown on X, so A is
-        told nothing). The rewake re-arm and `steward on` then find no watch to restore, and once B lets X go, X has no
-        steward: it never shows as A's."""
+        counts that watch as the claim it can still make and lets it go with the takeover, and A is told so once, as a steward
+        shown is (rv-2232 A 🟡5: A may have waited on that watch's wake). The rewake re-arm and `steward on` then find no
+        watch to restore, and once B lets X go, X has no steward: it never shows as A's."""
         self.lose_x()
         self.panel(self.B, ('x', True))
         told = list(self.told)
-        self.assertEqual((self.winners(), self.held(self.A), self.watching(), self.told_to(self.A)),
-                         ({'x': self.B[1]}, {'y'}, [(self.B[1], 'x')], []))
+        self.assertEqual((self.winners(), self.held(self.A), self.watching()), ({'x': self.B[1]}, {'y'}, [(self.B[1], 'x')]))
         self.assertEqual(self.receipt(self.first)['reason'], 'target-released')
+        (text, ref), = self.told_to(self.A)
+        self.assertEqual(ref, ['steward-panel'])
+        self.assertIn(f'{self.B[0]}:{self.B[1]}', text)
+        self.assertIn(f'{self.h}:x', text)
         for again in (self.rearm, self.restore):
             again()
             self.assertEqual((self.winners(), self.held(self.A), self.told), ({'x': self.B[1]}, {'y'}, told))
@@ -2915,7 +2918,7 @@ class _Takeover:
     def test_28_a_workers_watch_on_its_launcher_and_another_repositorys_stay_with_their_entries_gone_too(self):
         """(S4: what a takeover lets go) An open watch counts only as the claim it can make on the screen: worker W's watch on
         its launcher X (X started W: 7) and steward D's of another repository (6) stay with their X entries gone for the entry
-        limit, and neither is told; A's goes (24)."""
+        limit, and neither is told; A's goes (24), A told once."""
         self.settings(limit=8)
         worker = {'harness': 'claude', 'session_id': 'w', 'name': 'w'}
         for sid, cwd in (('w', self.primary), ('se', self.primary), ('sd', self.other)):
@@ -2930,7 +2933,101 @@ class _Takeover:
         self.assertEqual((self.winners(), self.held(self.A), self.held(('claude', 'w')), self.held(('claude', 'sd'))),
                          ({'x': self.B[1], 'w': 'se'}, {'y'}, {'y'}, {'y'}))
         self.assertEqual(self.watching(), sorted([(self.B[1], 'x'), ('sd', 'x'), ('w', 'x')]))
-        self.assertEqual((self.told_to(('claude', 'w')), self.told_to(('claude', 'sd')), self.told_to(self.A)), ([], [], []))
+        self.assertEqual((self.told_to(('claude', 'w')), self.told_to(('claude', 'sd')), len(self.told_to(self.A))), ([], [], 1))
+
+    # -- review rv-2232 A (12-09): no steward, no claim; a start row keeps a worker's watch; a wait's answer reads its
+    #    steward's watch released since it began, and an unreadable marker as it begins --------------------------------
+
+    def bare_watch(self, steward, key, harness='claude'):
+        """``steward``'s open watch on X with no grant at all (the limit refused it, or none was asked)."""
+        watch_id = (key * 16)[:16]
+        self.ps._watch_paths(watch_id, self.root).arm.write_text(json.dumps({
+            'schema_version': 1, 'watch_id': watch_id, 'target': f'{self.h}:x', 'server': 'default', 'armed_ts': later(-120),
+            'refs': [], 'until': ['idle'], 'timeout': 3600000, 'wake': 'hook', 'wake_requested': 'auto',
+            'steward': {'harness': harness, 'session_id': steward, 'project': 'alpha'}, 'steward_seat': None,
+            'agent': {'harness': self.h, 'session_id': 'x', 'name': 'x', 'pane': self.PANE}}))
+        return watch_id
+
+    def watch_of(self, sid):
+        watch_id, = [watch_id for watch_id, arm in self.ps._watch_entries(self.root) if arm['steward']['session_id'] == sid]
+        return watch_id
+
+    def stays(self, watch_id, who):
+        """B's SAVE takes X over and leaves ``who``'s watch ``watch_id`` open, ``who`` told nothing."""
+        self.assertEqual(self.panel(self.B, ('x', True)), [('x', True, '')])
+        self.assertEqual(self.winners().get('x'), self.B[1])
+        self.assertFalse(self.ps._watch_ending(self.ps._watch_paths(watch_id, self.root)))
+        self.assertEqual(self.told_to(who), [])
+
+    def test_29_a_workers_watch_on_its_launcher_with_the_limit_full_stays(self):
+        """(rv-2232 A 🔴, Q12) A and B fill the repository's two: X's start of worker W and W's own `watch` on its launcher X
+        are both refused by the limit, so W has no marker. W is no steward and has no claim to make: its watch stays."""
+        worker = {'harness': 'claude', 'session_id': 'w', 'name': 'w'}
+        self.session('w', self.primary)
+        self.panel(self.B)   # B a steward of no target yet: the two are A and B
+        self.assertEqual(f.peer_message.grant_steward(self.h, 'x', worker, 'start', f.TS, source='start',
+                                                      steward_seat=None)['status'], 'limited')
+        self.cli(('claude', 'w'), later(-120), '--until', 'idle')
+        self.assertFalse(f.peer_message.steward_marker_path('claude', 'w').exists())
+        self.stays(self.watch_of('w'), ('claude', 'w'))
+
+    def test_30_a_watch_of_a_session_no_steward_stays(self):
+        """(rv-2232 A 🔴, Q2) Session S of the repository watches X with no marker at all (its grant refused by the limit): S is
+        no steward and has no claim to make, so B's SAVE leaves its watch."""
+        self.session('ss', self.primary)
+        self.stays(self.bare_watch('ss', 's'), ('claude', 'ss'))
+
+    def test_31_a_worker_stewarding_another_target_keeps_its_launcher_watch_by_its_start_row(self):
+        """(rv-2232 A 🔴, the gap after it) Worker W supervises V, so W is a steward. X started W (its ledger's `[start]` row),
+        but the limit refused that start's grant, so X has no start entry for Fleet's rule to read. W's watch on its launcher X
+        lost its entry for the entry limit. X's start row still makes it W's wait for its launcher: it stays."""
+        self.settings(limit=3)
+        for sid in ('w', 'v'):
+            self.session(sid, self.primary)
+        self.panel(self.B)   # B a steward of no target yet
+        self.assertTrue(f.peer_message.grant_steward('claude', 'w', {'harness': 'claude', 'session_id': 'v', 'name': 'v'}, 'watch',
+                                                     later(-300), source='watch', steward_seat=None)['written'])
+        worker = {'harness': 'claude', 'session_id': 'w', 'name': 'w'}
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):   # X's start, as `_mark_started`
+            self.ps._record(to_harness='claude', to_name='w', kind='steer', summary_text='[start] w kind=claude mode=new',
+                            to_session_id='w', from_identity=('x', self.h, 'alpha'), from_name=None)
+        self.assertEqual(f.peer_message.grant_steward(self.h, 'x', worker, 'start', f.TS, source='start',
+                                                      steward_seat=None)['status'], 'limited')
+        self.cli(('claude', 'w'), later(-120), '--until', 'idle')
+        self.lose_x(('claude', 'w'))
+        self.stays(self.watch_of('w'), ('claude', 'w'))
+
+    def test_32_a_wait_begun_naming_no_x_takes_nothing_back_after_a_checks_it_and_b_takes_it_over_meanwhile(self):
+        """(rv-2232 A 🟡1, Q8; #2232 residual 1, example 2) A let X go before its `wait` on X began, so it named no X then.
+        Meanwhile A checks X in its panel and B's SAVE takes it over, ending that watch released after the wait began: that
+        receipt keeps the answer from taking X back. X is B's, and once B lets it go, X has no steward."""
+        with mock.patch.object(self.ps, '_utc_now', return_value=later(-60)):
+            self.ps.release_steward_target(*self.A, self.h, 'x')   # a minute before; the wait begins half a minute before
+
+        def meanwhile():
+            self.panel(self.A, ('x', True))
+            self.panel(self.B, ('x', True))
+        self.assertEqual(self.wait(self.A, later(-30), later(90), meanwhile).split()[0], 'state=idle')
+        self.assertEqual((self.winners(), 'x' in self.held(self.A), self.watching()), ({'x': self.B[1]}, False, [(self.B[1], 'x')]))
+        self.panel(self.B, ('x', False))
+        self.assertEqual(self.winners(), {})
+
+    def test_33_a_marker_unreadable_as_the_wait_begins_counts_as_naming_x(self):
+        """(rv-2232 A 🟡1, Q7) A's marker cannot be read as its `wait` begins: that counts as naming X, so after B's SAVE took X
+        over meanwhile the answer takes nothing back, and once B lets X go, X has no steward. The answer still reaches A."""
+        real, calls = self.ps._names_target, []
+
+        def names(*args, **kwargs):   # the first read, as the wait begins, fails inside
+            calls.append(None)
+            with (mock.patch.object(self.ps.peer_message, 'steward_evidence_targets', side_effect=OSError('unreadable'))
+                  if len(calls) == 1 else contextlib.nullcontext()):
+                return real(*args, **kwargs)
+        with mock.patch.object(self.ps, '_names_target', side_effect=names):
+            line = self.wait(self.A, later(-30), later(90), lambda: self.panel(self.B, ('x', True)))
+        self.assertEqual(line.split()[0], 'state=idle')
+        self.taken_over()
+        self.panel(self.B, ('x', False))
+        self.assertEqual(self.winners(), {})
 
 
 class ClaudeToCodexTakeoverTest(_Takeover, f.GrantFixture):

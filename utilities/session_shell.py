@@ -1773,8 +1773,8 @@ def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
     """Scene 4 (12-08): a panel SAVE (never a CLI `watch`) takes over each target it newly checks (``chosen``), on the list's own
     screen rows (``screen``): another same-repository steward's claim there no newer than this one's (Fleet's claim table, an open
     watch its marker lost counted as the claim it can still make: no worker's wait for its launcher) is let go ``before=`` it, judged
-    under the grant lock while this one's claim (``taker=``) still stands there. ``[(harness, sid, notice)]``: one per steward shown.
-    ``seen`` (12-09, the panel's lines), filled when given:
+    under the grant lock while this one's claim (``taker=``) still stands there. ``[(harness, sid, notice)]``: one per steward shown,
+    or whose watch alone it let go. ``seen`` (12-09, the panel's lines; stewards shown alone), filled when given:
     ``{target: {"took-over" | "newer": {steward shown: None}}}``, each release that let that steward go or that it kept, chosen
     again since (``newer``: an entry of its since; ``rewatched``: a watch it armed since)."""
     from fleet.collectors import steward as fleet
@@ -1789,7 +1789,7 @@ def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
         # Let go by its marker or holder key, told to the steward the screen shows (an old ID's marker joins its row).
         for key, shown in dict.fromkeys((c[2], c[1]) for c in claims if mine and c[1] != me and c[0] <= mine[0]):
             answer = steward.release_steward_target(*key, *target, screens=screens, before=mine[3], taker=mine[2])
-            if answer.get("marker") == "removed":
+            if answer.get("marker") == "removed" or answer.get("marker") == "absent" and answer.get("watches"):
                 told.setdefault(shown, {})[target] = None
             if seen is not None and (answer.get("marker") == "removed" or answer.get("reason") in ("newer", "rewatched")):
                 seen.setdefault(target, {}).setdefault("took-over" if answer.get("marker") == "removed" else "newer", {})[shown] = None

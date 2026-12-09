@@ -904,7 +904,7 @@ def _observe_target(payload, target, *, server=None):
 
 def _names_target(steward, harness, sid, pane=None):
     """Whether ``steward`` (``(sid, harness)``) names this target now: an entry of its marker (under the target's ID, or a
-    launch entry on its window), else one a role it holds after its own /clear carries. Unreadable: no."""
+    launch entry on its window), else one a role it holds after its own /clear carries. Unreadable: None."""
     mine = lambda e: isinstance(e, dict) and e.get("harness") == harness and (  # noqa: E731
         e.get("session_id") == sid or bool(pane) and not e.get("session_id") and e.get("pane") == pane)
     try:
@@ -913,7 +913,28 @@ def _names_target(steward, harness, sid, pane=None):
             steward[1], steward[0]))))) or any(mine(entry) for row in peer_message.open_roles_of(steward[1], steward[0])
                                               if row.get("holder") == holder for entry in row.get("targets") or ())
     except Exception:  # noqa: BLE001 - a wait's answer is printed whatever this reads
-        return False
+        return None
+
+
+def _let_go_since(steward, harness, sid, since):
+    """Whether a watch of ``steward``'s (``(sid, harness)``) on this target was let go (`target-released`: a panel takeover,
+    its own release) at ``since`` or after: its receipt's `done_ts`, or that end request still pending (its receipt comes
+    after the release's locks, from its observer). An unreadable watch folder: yes."""
+    root = _watch_root()
+    try:
+        entries = _watch_entries(root)
+    except OSError:
+        return True
+    for watch_id, arm in entries:
+        paths = _watch_paths(watch_id, root)
+        receipt = _read_json(paths.receipt)
+        known = receipt if isinstance(receipt, dict) else arm if isinstance(arm, dict) else {}
+        if (((known.get("steward") or {}).get("harness"), (known.get("steward") or {}).get("session_id")) == (steward[1], steward[0])
+                and ((known.get("agent") or {}).get("harness"), (known.get("agent") or {}).get("session_id")) == (harness, sid)
+                and (receipt.get("reason") == _TARGET_RELEASED and str(receipt.get("done_ts") or "") >= since
+                     if isinstance(receipt, dict) else _watch_ending(paths, _TARGET_RELEASED))):
+            return True
+    return False
 
 
 def cmd_wait(args):
@@ -934,10 +955,11 @@ def cmd_wait(args):
             to_session_id=sid, to_pane=pane)
     if not isinstance(sid, str) or not sid:
         return _unavailable("native-session-unresolved")
-    # Chosen as it begins: an answer after the steward let go of the target meanwhile (a panel takeover, its own release)
-    # takes nothing back, and one landing as a takeover runs is no newer than the claim taking it over.
+    # Chosen as it begins: an answer after the steward let go of the target meanwhile (a panel takeover, its own release:
+    # its entry gone, or a watch of its on the target ended released since) takes nothing back, and one landing as a
+    # takeover runs is no newer than the claim taking it over. Unreadable as it begins: named.
     begun, me = _utc_now(), _current_session_identity()
-    named = _names_target(me, harness, sid, pane)
+    named = _names_target(me, harness, sid, pane) is not False
     try:
         payload = terminal_surface.wait_native(
             harness, sid, args.until, args.timeout, pane=pane, server=server)
@@ -962,7 +984,8 @@ def cmd_wait(args):
         _mark_observed(harness, sid, agent.get("name") or target,
                        pane=agent.get("pane_id") or pane,
                        target_cwd=agent.get("cwd"), server=agent.get("server") or server,
-                       admit=lambda: not named or _names_target(me, harness, sid, pane), chosen=begun)
+                       admit=lambda: _names_target(me, harness, sid, pane) is True or not (
+                           named or _let_go_since(me, harness, sid, begun)), chosen=begun)
     print(_typed_line(state, harness, sid, agent.get("name") or target,
                       agent.get("pane_id") or pane or "-"))
     return 2 if state == "session-ended" else 0
@@ -9825,11 +9848,30 @@ def _launch_entries_of(marker, target_harness, target_sid):
     return found
 
 
+def _started_by(launcher, harness, sid):
+    """Whether session ``launcher`` (``(harness, sid)``) started ``harness:sid``: its ledger keeps a `[start]` row naming
+    that ID (`_mark_started`, written whatever the start's grant answered)."""
+    shard = "*/%s.jsonl" % (peer_message.usable_session_id(launcher[1]) or "unknown")
+    for path in {path for root in (peer_message.peer_state_root(), *peer_message.steward_marker_roots()[0])
+                 for path in (Path(root) / "peer-messages").glob(shard)}:
+        with contextlib.suppress(OSError):
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                with contextlib.suppress(ValueError, AttributeError):
+                    row = json.loads(line)
+                    if (row.get("kind") == "steer" and str(row.get("summary") or "").startswith("[start] ")
+                            and (row.get("from") or {}).get("harness") == launcher[0]
+                            and ((row.get("to") or {}).get("harness"), (row.get("to") or {}).get("session_id")) == (harness, sid)):
+                        return True
+    return False
+
+
 def watch_claims(relations, targets, taker):
     """A panel takeover's claims (`session_shell._take_over`): Fleet's ``relations``, and each open watch on one of
-    ``targets`` (``(harness, sid)``) its steward names no more (the entry limit let its entry go) as the claim it can still
-    make at its `armed_ts` (a re-arm or `steward on` restores it so): the takeover lets that watch go too. Fleet's rule still
-    leaves out a worker's watch on its launcher and another repository's steward; ``taker``'s own stay out."""
+    ``targets`` (``(harness, sid)``) that a steward (a marker of steward evidence, or an open role it holds) names no more
+    (the entry limit let its entry go) as the claim it can still make at its `armed_ts` (a re-arm or `steward on` restores
+    it so): the takeover lets that watch go too. A session no steward has no claim to make (a grant the limit refused); a
+    worker's watch on the target that started it stays (its `[start]` row, though the start's grant was refused), as do
+    another repository's steward's (Fleet's rule); ``taker``'s own stay out."""
     relations, root = list(relations), _watch_root()
     try:
         arms = _watch_entries(root)
@@ -9842,10 +9884,12 @@ def watch_claims(relations, targets, taker):
         if (target not in targets or not peer_message.usable_session_id(holder["sid"])
                 or (holder["harness"], holder["sid"]) == tuple(taker) or _watch_ending(_watch_paths(watch_id, root))):
             continue
-        named = [*peer_message.steward_evidence_targets(_read_json(peer_message.steward_marker_path(*holder.values()))), *(
-            entry for row in relations if row.get("holder") == holder and row.get("released") is not True
-            for entry in row.get("targets") or ())]
-        if not any(isinstance(entry, dict) and (entry.get("harness"), entry.get("session_id")) == target for entry in named):
+        marker = _read_json(peer_message.steward_marker_path(*holder.values()))
+        roles = [row for row in relations if row.get("holder") == holder and row.get("released") is not True]
+        named = [*peer_message.steward_evidence_targets(marker), *(entry for row in roles for entry in row.get("targets") or ())]
+        if ((peer_message.is_steward_marker(marker) or roles) and not any(
+                isinstance(entry, dict) and (entry.get("harness"), entry.get("session_id")) == target for entry in named)
+                and not _started_by(target, *holder.values())):
             relations.append({"generation": "watch:" + watch_id, "origin": holder, "holder": holder, "released": False,
                               "targets": [{"harness": target[0], "session_id": target[1], "name": agent.get("name"),
                                            "kind": "watch", "source": "watch", "ts": arm.get("armed_ts")}]})
