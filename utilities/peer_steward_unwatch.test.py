@@ -2811,24 +2811,32 @@ class _Takeover:
         self.assertEqual((self.winners(), self.held((harness, a2)), self.told_to((harness, a2))), ({'x': a2}, {'x'}, []))
         self.assertIn((a2, 'x'), self.watching())
 
-    def test_24_a_lost_entrys_rearm_after_the_takeover_comes_back_with_its_watchs_time(self):
-        """(rv-2220 A 🟡1, N6) A's X entry was let go for the 32-entry limit (room again since) while A's watch on X stays
-        open, so B's SAVE finds no claim of A's to take over. A's watcher dies and the rewake re-arms it: X comes back to A
-        with the time A's watch was armed, older than B's claim, so the screen stays B's and nobody is told. Likewise for
-        `steward on`; neither makes a new choice of X."""
-        path = f.peer_message.steward_marker_path(*self.A)
+    def lose_x(self, who=None):
+        """``who``'s (else A's) X entry was let go for the 32-entry limit (room again since); its watch on X stays open."""
+        path = f.peer_message.steward_marker_path(*(who or self.A))
         marker = json.loads(path.read_text())
         del marker['targets']['x']
         marker['targets']['y'] = {'harness': self.h, 'session_id': 'y', 'name': 'y', 'kind': 'watch', 'source': 'watch',
                                   'ts': later(-30)}
         path.write_text(json.dumps(marker))
+
+    def test_24_a_lost_entrys_open_watch_goes_with_the_takeover_and_never_brings_x_back(self):
+        """(rv-2220 A 🟡1, N6; #2229 residual 1) A's X entry went for the entry limit while A's watch on X stays open. B's SAVE
+        counts that watch as the claim it can still make and lets it go with the takeover (A was never shown on X, so A is
+        told nothing). The rewake re-arm and `steward on` then find no watch to restore, and once B lets X go, X has no
+        steward: it never shows as A's."""
+        self.lose_x()
         self.panel(self.B, ('x', True))
         told = list(self.told)
-        self.assertEqual((self.winners(), self.held(self.A), self.watching()),
-                         ({'x': self.B[1]}, {'y'}, sorted([(self.A[1], 'x'), (self.B[1], 'x')])))
+        self.assertEqual((self.winners(), self.held(self.A), self.watching(), self.told_to(self.A)),
+                         ({'x': self.B[1]}, {'y'}, [(self.B[1], 'x')], []))
+        self.assertEqual(self.receipt(self.first)['reason'], 'target-released')
         for again in (self.rearm, self.restore):
             again()
-            self.assertEqual((self.winners(), self.held(self.A), self.ts(self.A), self.told), ({'x': self.B[1]}, {'x', 'y'}, f.TS, told))
+            self.assertEqual((self.winners(), self.held(self.A), self.told), ({'x': self.B[1]}, {'y'}, told))
+        self.assertEqual(self.panel(self.B, ('x', False)), [('x', True, '')])
+        self.rearm()
+        self.assertEqual((self.winners(), self.held(self.A), self.watching()), ({}, {'y'}, []))
 
     def test_25_a_follow_its_holder_let_go_of_meanwhile_arms_nothing_beside_the_watch_it_found(self):
         """(rv-2220 A 🟡3) A's second-notice follow finds A's other open watch on X (armed after it looked), and under the grant
@@ -2853,6 +2861,76 @@ class _Takeover:
                           [argv[argv.index('--watch-id') + 1] for argv in self.spawned[spawned:]]),
                          ({self.first, other}, 0, [other]))
         self.assertEqual(([w for w in self.watching() if w[0] == self.A[1]], 'x' in self.held(self.A)), ([(self.A[1], 'x')], False))
+
+    # -- S4 (12-09): the takeover wins; after it, only an act A makes since makes X A's -----------------------------------
+
+    def wait(self, who, begun, answered, meanwhile=lambda: None):
+        """``who`` runs `peer-steward wait <harness>:x --until idle` itself: it begins at ``begun``, ``meanwhile`` runs (at the
+        real time) while it waits, and X answers idle at ``answered``. The typed line it prints."""
+        real, clock = self.ps._utc_now, [begun]
+
+        def native(harness, sid, until, timeout, pane=None, server=None):
+            clock[0] = None
+            meanwhile()
+            clock[0] = answered
+            return {'result': {'agent': {'agent_status': 'idle', 'name': sid, 'pane_id': self.PANE, 'cwd': str(self.primary)}}}
+        with mock.patch.object(self.ps, '_current_session_identity', return_value=(who[1], who[0])), \
+                mock.patch.object(self.ps, '_steward_seat', return_value=None), \
+                mock.patch.object(self.ps, '_utc_now', side_effect=lambda: clock[0] or real()), \
+                mock.patch.object(self.ps.terminal_surface, 'wait_native', side_effect=native), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.ps.cmd_wait(self.ps.build_parser().parse_args(['wait', f'{self.h}:x', '--until', 'idle'])), 0)
+        return out.getvalue()
+
+    def test_26_a_wait_a_began_before_the_takeover_answers_after_it_and_x_stays_bs(self):
+        """(rv-2220 A 🟡2, N5; S4: the answer goes to A, the steward stays B) A's `wait` on X began before B's SAVE and X
+        answers after it: A gets its answer, and the wait counts as chosen when it began, so the later takeover wins. X and
+        its watch stay B's, and nobody is told anything more."""
+        told = []
+        line = self.wait(self.A, later(-30), later(90), lambda: (self.panel(self.B, ('x', True)), told.extend(self.told)))
+        self.assertEqual(line.split()[:3], ['state=idle', f'agent={self.h}', 'session_id=x'])
+        self.taken_over()
+        self.assertEqual(self.told, told)
+
+    def test_26b_that_answer_landing_as_the_takeover_runs_is_no_newer_than_bs_claim(self):
+        """(N5 under the takeover) The same wait answers as A's release starts, A's X entry still there: written at the time
+        the wait began, it is no newer than B's claim, so the release lets it go and X is B's (3c's wait began after it)."""
+        with self.while_taking_over(lambda: self.wait(self.A, later(-30), later(90)), start=True):
+            self.panel(self.B, ('x', True))
+        self.taken_over()
+
+    def test_27_a_panel_check_or_a_wait_a_makes_after_the_takeover_is_its_new_choice(self):
+        """(S4) After B's SAVE, A checking X in its panel again takes X back (B told once); after B's next SAVE, a `wait` A
+        begins on X then makes X A's too, at the time it began."""
+        self.panel(self.B, ('x', True))
+        told = len(self.told_to(self.B))   # B's own SAVE
+        self.assertEqual(self.panel(self.A, ('x', True)), [('x', True, '')])
+        self.assertEqual((self.winners(), self.held(self.B), self.watching(), len(self.told_to(self.B))),
+                         ({'x': self.A[1]}, {'-'}, [(self.A[1], 'x')], told + 1))
+        self.assertEqual(self.panel(self.B, ('x', True)), [('x', True, '')])
+        begun = later(30)
+        self.assertEqual(self.wait(self.A, begun, later(60)).split()[0], 'state=idle')
+        self.assertEqual((self.winners(), self.ts(self.A)), ({'x': self.A[1]}, begun))
+
+    def test_28_a_workers_watch_on_its_launcher_and_another_repositorys_stay_with_their_entries_gone_too(self):
+        """(S4: what a takeover lets go) An open watch counts only as the claim it can make on the screen: worker W's watch on
+        its launcher X (X started W: 7) and steward D's of another repository (6) stay with their X entries gone for the entry
+        limit, and neither is told; A's goes (24)."""
+        self.settings(limit=8)
+        worker = {'harness': 'claude', 'session_id': 'w', 'name': 'w'}
+        for sid, cwd in (('w', self.primary), ('se', self.primary), ('sd', self.other)):
+            self.session(sid, cwd)
+        for args in ((self.h, 'x', worker, 'start', f.TS), ('claude', 'se', worker, 'watch', '2026-10-28T00:00:00Z')):
+            self.assertTrue(f.peer_message.grant_steward(*args, source=args[3], steward_seat=None)['written'])
+        self.arm('x', steward='w', key='w', seated=False)
+        self.arm('x', steward='sd', key='d', seated=False)
+        for who in (self.A, ('claude', 'w'), ('claude', 'sd')):
+            self.lose_x(who)
+        self.panel(self.B, ('x', True))
+        self.assertEqual((self.winners(), self.held(self.A), self.held(('claude', 'w')), self.held(('claude', 'sd'))),
+                         ({'x': self.B[1], 'w': 'se'}, {'y'}, {'y'}, {'y'}))
+        self.assertEqual(self.watching(), sorted([(self.B[1], 'x'), ('sd', 'x'), ('w', 'x')]))
+        self.assertEqual((self.told_to(('claude', 'w')), self.told_to(('claude', 'sd')), self.told_to(self.A)), ([], [], []))
 
 
 class ClaudeToCodexTakeoverTest(_Takeover, f.GrantFixture):

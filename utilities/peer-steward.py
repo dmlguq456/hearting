@@ -902,6 +902,20 @@ def _observe_target(payload, target, *, server=None):
     return native_state, current, 0, None
 
 
+def _names_target(steward, harness, sid, pane=None):
+    """Whether ``steward`` (``(sid, harness)``) names this target now: an entry of its marker (under the target's ID, or a
+    launch entry on its window), else one a role it holds after its own /clear carries. Unreadable: no."""
+    mine = lambda e: isinstance(e, dict) and e.get("harness") == harness and (  # noqa: E731
+        e.get("session_id") == sid or bool(pane) and not e.get("session_id") and e.get("pane") == pane)
+    try:
+        holder = {"harness": steward[1], "sid": steward[0]}
+        return any(map(mine, peer_message.steward_evidence_targets(_read_json(peer_message.steward_marker_path(
+            steward[1], steward[0]))))) or any(mine(entry) for row in peer_message.open_roles_of(steward[1], steward[0])
+                                              if row.get("holder") == holder for entry in row.get("targets") or ())
+    except Exception:  # noqa: BLE001 - a wait's answer is printed whatever this reads
+        return False
+
+
 def cmd_wait(args):
     """Resolve and wait from Hearting's native session records only."""
     target = args.target = _tmux_target_address(args.target)
@@ -920,6 +934,10 @@ def cmd_wait(args):
             to_session_id=sid, to_pane=pane)
     if not isinstance(sid, str) or not sid:
         return _unavailable("native-session-unresolved")
+    # Chosen as it begins: an answer after the steward let go of the target meanwhile (a panel takeover, its own release)
+    # takes nothing back, and one landing as a takeover runs is no newer than the claim taking it over.
+    begun, me = _utc_now(), _current_session_identity()
+    named = _names_target(me, harness, sid, pane)
     try:
         payload = terminal_surface.wait_native(
             harness, sid, args.until, args.timeout, pane=pane, server=server)
@@ -943,7 +961,8 @@ def cmd_wait(args):
     if state != "unknown":
         _mark_observed(harness, sid, agent.get("name") or target,
                        pane=agent.get("pane_id") or pane,
-                       target_cwd=agent.get("cwd"), server=agent.get("server") or server)
+                       target_cwd=agent.get("cwd"), server=agent.get("server") or server,
+                       admit=lambda: not named or _names_target(me, harness, sid, pane), chosen=begun)
     print(_typed_line(state, harness, sid, agent.get("name") or target,
                       agent.get("pane_id") or pane or "-"))
     return 2 if state == "session-ended" else 0
@@ -9804,6 +9823,33 @@ def _launch_entries_of(marker, target_harness, target_sid):
                 not seat[1] and target_harness == "codex" and codex_thread(seat[2]) == {target_sid})):
             found[key] = entry
     return found
+
+
+def watch_claims(relations, targets, taker):
+    """A panel takeover's claims (`session_shell._take_over`): Fleet's ``relations``, and each open watch on one of
+    ``targets`` (``(harness, sid)``) its steward names no more (the entry limit let its entry go) as the claim it can still
+    make at its `armed_ts` (a re-arm or `steward on` restores it so): the takeover lets that watch go too. Fleet's rule still
+    leaves out a worker's watch on its launcher and another repository's steward; ``taker``'s own stay out."""
+    relations, root = list(relations), _watch_root()
+    try:
+        arms = _watch_entries(root)
+    except OSError:  # an unreadable watch folder adds none: the takeover lets go the claims Fleet shows
+        return relations
+    for watch_id, arm in arms:
+        agent, steward = ((arm.get("agent") or {}, arm.get("steward") or {}) if isinstance(arm, dict) else ({}, {}))
+        holder, target = {"harness": steward.get("harness"), "sid": steward.get("session_id")}, (
+            agent.get("harness"), agent.get("session_id"))
+        if (target not in targets or not peer_message.usable_session_id(holder["sid"])
+                or (holder["harness"], holder["sid"]) == tuple(taker) or _watch_ending(_watch_paths(watch_id, root))):
+            continue
+        named = [*peer_message.steward_evidence_targets(_read_json(peer_message.steward_marker_path(*holder.values()))), *(
+            entry for row in relations if row.get("holder") == holder and row.get("released") is not True
+            for entry in row.get("targets") or ())]
+        if not any(isinstance(entry, dict) and (entry.get("harness"), entry.get("session_id")) == target for entry in named):
+            relations.append({"generation": "watch:" + watch_id, "origin": holder, "holder": holder, "released": False,
+                              "targets": [{"harness": target[0], "session_id": target[1], "name": agent.get("name"),
+                                           "kind": "watch", "source": "watch", "ts": arm.get("armed_ts")}]})
+    return relations
 
 
 def release_steward_target(steward_harness, steward_sid, target_harness, target_sid, screens=None, before=None,

@@ -140,6 +140,10 @@ class Relation:
                 relation.held.discard(sid)
                 return {"status": "released", "watches": 1, "marker": "removed", "reason": None}
 
+            @staticmethod
+            def watch_claims(relations, targets, taker):   # (a takeover's claims: no other steward's open watch here)
+                return relations
+
         self.module = Steward
 
     def choices(self, harness, sid, _screen=None):

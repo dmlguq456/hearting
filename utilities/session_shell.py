@@ -1749,14 +1749,15 @@ def _panel_steward(binding, request):
 
 def _take_over(steward, harness, sid, screens, chosen, screen):
     """Scene 4 (12-08): a panel SAVE (never a CLI `watch`) takes over each target it newly checks (``chosen``), on the list's own
-    screen rows (``screen``): another same-repository steward's claim there no newer than this one's (Fleet's claim table: no worker's
-    wait for its launcher) is let go ``before=`` it, judged under the grant lock while this one's claim (``taker=``) still stands
-    there. ``[(harness, sid, notice)]``: one per steward shown."""
+    screen rows (``screen``): another same-repository steward's claim there no newer than this one's (Fleet's claim table, an open
+    watch its marker lost counted as the claim it can still make: no worker's wait for its launcher) is let go ``before=`` it, judged
+    under the grant lock while this one's claim (``taker=``) still stands there. ``[(harness, sid, notice)]``: one per steward shown."""
     from fleet.collectors import steward as fleet
     from fleet.config import ui_text
     from fleet.session_tags import assigned_tag
     table, me, told = {}, (harness, sid), {}
-    fleet.role_targets(harness, sid, sessions=screen, include_native=True, _claims=table)
+    fleet.role_targets(harness, sid, sessions=screen, include_native=True, _claims=table,
+                       _relations=steward.watch_claims(fleet.read_relations(), chosen, me))
     for target in chosen:
         claims = table.get(target, ())
         mine = max((claim for claim in claims if claim[1] == me), key=lambda claim: claim[0], default=None)
