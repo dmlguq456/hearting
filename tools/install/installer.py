@@ -759,6 +759,13 @@ def cmd_update(args):
         for runtime in result.get("runtimes", []):
             action = result.get("session_action", {}).get(runtime)
             lines.append(f"updated: {runtime} session_action={action}")
+        refresh = result.get("timer_refresh") or {}
+        if refresh.get("kind") == "launch-agent" and refresh.get("status") == "configured-manual":
+            # launchd holds no daily job until it is registered again; say it once here.
+            detail = next((line.strip() for line in str(refresh.get("detail") or "").splitlines()
+                           if line.strip()), "launchctl failed")
+            lines.append(f"auto-update: the daily check could not be registered again ({detail[:200]}); "
+                         "next: run hearting auto-update enable")
         checks = [{"id": "update.release", "ok": True,
                    "detail": f"{result['status']} {result['version']}"}]
         skipped_hints = {}
@@ -948,8 +955,12 @@ def cmd_status(args):
         skew = {"versions": versions, "runtimes": observed}
     failure = managed.get("auto_update_failure") if managed else None
     if failure:
-        lines.append(f"auto-update: last scheduled update failed at {failure['at'][:19]}Z "
-                     f"({failure['reason']}: {failure['detail']})")
+        line = (f"auto-update: last scheduled update failed at {failure['at'][:19]}Z "
+                f"({failure['reason']}: {failure['detail']})")
+        # On a Mac, an older plist keeps every scheduled run past the bound until a run by hand moves it.
+        if failure["reason"] == "activation-timeout" and distribution.scheduler_kind() == "launch-agent":
+            line += "; next: run hearting update once by hand"
+        lines.append(line)
     channel = managed["channel"] if managed else ("plugin" if args.plugin else "dev")
     result = {
         "runtime": runtimes,

@@ -623,6 +623,63 @@ class StatusVersionSkewTest(unittest.TestCase):
         ])
         self.assertEqual(self._managed_status_lines(None), [])
 
+    def test_a_mac_timeout_line_names_the_one_step_that_moves_its_job(self):
+        # Until an update run by hand moves an older plist, each scheduled run times out.
+        failure = {"at": "2026-12-09T08:52:30+00:00", "reason": "activation-timeout",
+                   "detail": "runtime activation timed out after 300s"}
+        with mock.patch.dict(os.environ, {"HARNESS_TEST_PLATFORM": "darwin"}):
+            darwin = self._managed_status_lines(failure)
+            other = self._managed_status_lines({**failure, "reason": "release-unavailable"})
+        self.assertEqual(darwin, [
+            "auto-update: last scheduled update failed at 2026-12-09T08:52:30Z"
+            " (activation-timeout: runtime activation timed out after 300s);"
+            " next: run hearting update once by hand"
+        ])
+        self.assertFalse(other[0].endswith("once by hand"), other)
+        with mock.patch.dict(os.environ, {"HARNESS_TEST_PLATFORM": "linux"}):
+            linux = self._managed_status_lines(failure)
+        self.assertEqual(linux, [
+            "auto-update: last scheduled update failed at 2026-12-09T08:52:30Z"
+            " (activation-timeout: runtime activation timed out after 300s)"
+        ])
+
+
+class ManagedUpdateSchedulerLineTest(unittest.TestCase):
+    """`hearting update` says when the daily LaunchAgent was left unregistered."""
+
+    def _lines(self, timer_refresh):
+        args = Namespace(runtimes=None, dry_run=False, scope="global", plugin=False, reapply=False,
+                         version=None, auto=False, force_prune_unproven=False)
+        release = {"status": "up-to-date", "version": "v1.0.0", "release_root": "/r/v1.0.0",
+                   "runtimes": [], "skipped": {}, "session_action": {}, "timer_refresh": timer_refresh}
+        with mock.patch.object(installer.distribution, "is_managed", return_value=True), \
+             mock.patch.object(installer.distribution, "update", return_value=release):
+            result = installer.cmd_update(args)
+        self.assertEqual(result["exit"], installer.EXIT_OK)
+        self.assertEqual([check["id"] for check in result["checks"]], ["update.release"])
+        return [line for line in result["lines"] if line.startswith("auto-update:")]
+
+    def test_a_launch_agent_left_unregistered_is_said_with_its_next_step(self):
+        self.assertEqual(self._lines({
+            "status": "configured-manual", "kind": "launch-agent",
+            "detail": "Bootstrap failed: 5: Input/output error\nmore",
+        }), [
+            "auto-update: the daily check could not be registered again"
+            " (Bootstrap failed: 5: Input/output error); next: run hearting auto-update enable"
+        ])
+
+    def test_a_foreign_plist_a_working_job_and_linux_say_nothing(self):
+        for refresh in (
+            {"status": "skipped", "kind": "launch-agent", "detail": "ownership-unproved: foreign"},
+            {"status": "registered", "kind": "launch-agent"},
+            {"status": "refreshed", "kind": "launch-agent"},
+            {"status": "current", "kind": "launch-agent"},
+            {"status": "deferred", "kind": "launch-agent"},
+            {"status": "configured-manual", "kind": "systemd-user", "detail": "no user bus"},
+            {"status": "skipped", "kind": "systemd-user", "detail": "x"},
+        ):
+            self.assertEqual(self._lines(refresh), [], refresh)
+
 
 class InstalledRuntimeTargetsTest(unittest.TestCase):
     """No target, or ``all``, names the runtimes installed here, not every known one."""

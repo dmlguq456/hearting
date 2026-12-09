@@ -7,6 +7,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 
 from contextlib import ExitStack
 import contextlib
+import datetime as dt
 import hashlib
 import io
 import json
@@ -1361,13 +1362,31 @@ class ManagedRuntimeAdoptionTest(unittest.TestCase):
         """Install v1.0.0 on darwin with the daily check and record launchctl calls."""
         os.environ["HARNESS_TEST_PLATFORM"] = "darwin"
         calls = []
+        # What launchd holds: whether the job is loaded, and what `bootstrap` answers.
+        self.launchd = {"registered": False, "bootstrap": (True, "recorded")}
 
         def recording(command):
             calls.append(tuple(command[:2]))
+            if command[1] == "bootout":
+                self.launchd["registered"] = False
+            elif command[1] == "bootstrap":
+                answer = self.launchd["bootstrap"]
+                if isinstance(answer, BaseException):
+                    raise answer
+                self.launchd["registered"] = self.launchd["registered"] or answer[0]
+                return answer
             return True, "recorded"
-        patcher = mock.patch.object(distribution, "_run_scheduler", recording)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+
+        def probe(command):
+            if command[:2] != ["launchctl", "print"]:
+                return False, "probe unavailable"
+            if self.launchd["registered"]:
+                return True, "state = not running\nlast exit code = 0"
+            return False, 'Could not find service "com.hearting.update" in domain for port'
+        for name, fake in (("_run_scheduler", recording), ("_probe_command", probe)):
+            patcher = mock.patch.object(distribution, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self._make_release("v1.0.0")
         distribution.bootstrap("example/harness", "v1.0.0", ["claude"], True)
         calls.clear()
@@ -1419,12 +1438,47 @@ class ManagedRuntimeAdoptionTest(unittest.TestCase):
         self.assertEqual(distribution._launch_agent_path().read_bytes(), before)
         self.assertEqual(calls, [])
 
+    def test_a_job_left_unregistered_is_registered_by_the_next_update_by_hand(self) -> None:
+        # An earlier `bootstrap` failed after `bootout`: the plist is current,
+        # launchd does not hold the job, and nothing would run until a login.
+        calls = self._on_macos_with_daily_check()
+        self.launchd["registered"] = False
+        scheduled = distribution.update(automatic=True)
+        self.assertEqual(scheduled["timer_refresh"]["status"], "deferred")
+        self.assertEqual(calls, [])
+        result = distribution.update()
+        self.assertEqual(result["timer_refresh"]["status"], "registered", result["timer_refresh"])
+        self.assertEqual(calls, [("launchctl", "bootstrap")])
+        self.assertTrue(self.launchd["registered"])
+        calls.clear()
+        self.assertEqual(distribution.update()["timer_refresh"]["status"], "current")
+        self.assertEqual(calls, [])
+
+    def test_a_job_launchctl_cannot_register_is_configured_manual(self) -> None:
+        calls = self._on_macos_with_daily_check()
+        self._write_older_launch_agent()
+        self.launchd["bootstrap"] = (False, "Bootstrap failed: 5: Input/output error")
+        result = distribution.update()
+        self.assertEqual(result["timer_refresh"]["status"], "configured-manual")
+        self.assertIn("Input/output error", result["timer_refresh"]["detail"])
+        # One attempt per update by hand: the next one tries once more.
+        calls.clear()
+        again = distribution.update()
+        self.assertEqual(again["timer_refresh"]["status"], "configured-manual")
+        self.assertEqual(calls, [("launchctl", "bootstrap")])
+        # launchctl that cannot be run at all is the same case, not a foreign plist.
+        self.launchd["bootstrap"] = PermissionError(13, "Permission denied", "launchctl")
+        denied = distribution.update()
+        self.assertEqual(denied["timer_refresh"]["status"], "configured-manual", denied["timer_refresh"])
+        self.assertIn("Permission denied", denied["timer_refresh"]["detail"])
+
     def test_a_foreign_launch_agent_is_left_alone(self) -> None:
         calls = self._on_macos_with_daily_check()
         foreign = plistlib.dumps({"Label": "com.example.other", "ProcessType": "Background"})
         distribution._launch_agent_path().write_bytes(foreign)
         result = distribution.update()
         self.assertEqual(result["timer_refresh"]["status"], "skipped")
+        self.assertIn("ownership-unproved", result["timer_refresh"]["detail"])
         self.assertEqual(distribution._launch_agent_path().read_bytes(), foreign)
         self.assertEqual(calls, [])
 
@@ -1492,6 +1546,39 @@ class ManagedRuntimeAdoptionTest(unittest.TestCase):
         self.assertIn("release request failed", failure["detail"])
         self.assertNotIn(str(self.assets), failure["detail"])
 
+    def _scheduled_update_raising(self, raise_it) -> None:
+        self._make_release("v1.0.0")
+        distribution.bootstrap("example/harness", "v1.0.0", ["claude"], True)
+        with mock.patch.object(distribution, "_update_release", side_effect=raise_it):
+            with self.assertRaises(distribution.DistributionError):
+                distribution.update(automatic=True)
+
+    def test_a_failure_is_not_written_over_a_success_that_came_after_it_started(self) -> None:
+        def succeed_elsewhere_then_fail(*_args):
+            # An update run by hand, waiting for the same lock, finishes first.
+            state = self._state()
+            later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=1)
+            state["last_checked_at"] = later.isoformat()
+            distribution._write_distribution_state(state)
+            raise distribution.DistributionError("runtime activation failed (1): late")
+        self._scheduled_update_raising(succeed_elsewhere_then_fail)
+        self.assertNotIn("auto_update_failure", self._state())
+
+    def test_a_bearer_token_and_a_many_line_failure_keep_the_cause_and_hide_the_token(self) -> None:
+        def fail(*_args):
+            raise distribution.DistributionError(
+                "release request failed: https://api.example.test/r: HTTP Error 401\n"
+                "Authorization: Bearer ghp_secretvalue\n\n"
+                "trailing context"
+            )
+        self._scheduled_update_raising(fail)
+        failure = self._state()["auto_update_failure"]
+        self.assertEqual(failure["reason"], "release-unavailable")
+        self.assertTrue(failure["detail"].startswith("release request failed"), failure)
+        self.assertNotIn("ghp_secretvalue", failure["detail"])
+        self.assertNotIn("\n", failure["detail"])
+        self.assertLessEqual(len(failure["detail"]), 200)
+
 
 class ActivationFailureDiagnosticTest(unittest.TestCase):
     def test_an_activation_past_its_bound_is_named_without_its_command(self) -> None:
@@ -1503,6 +1590,12 @@ class ActivationFailureDiagnosticTest(unittest.TestCase):
             with self.assertRaises(distribution.DistributionError) as raised:
                 distribution._activate_release(Path("/release"), ["claude"])
         self.assertEqual(str(raised.exception), "runtime activation timed out after 300s")
+
+    def test_a_bearer_value_is_redacted(self) -> None:
+        for text in ("Authorization: Bearer ghp_abc123", "failed with bearer ghp_abc123 header"):
+            detail = distribution._activation_failure_detail("", text)
+            self.assertNotIn("ghp_abc123", detail)
+            self.assertIn("[REDACTED]", detail)
 
     def test_stdout_json_precedence_and_last_lines_entry(self) -> None:
         self.assertEqual(
