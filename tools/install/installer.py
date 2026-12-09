@@ -946,6 +946,10 @@ def cmd_status(args):
                      "then harness runtime refresh --runtime all")
         checks.append({"id": "runtime.version-skew", "ok": False, "detail": detail})
         skew = {"versions": versions, "runtimes": observed}
+    failure = managed.get("auto_update_failure") if managed else None
+    if failure:
+        lines.append(f"auto-update: last scheduled update failed at {failure['at'][:19]}Z "
+                     f"({failure['reason']}: {failure['detail']})")
     channel = managed["channel"] if managed else ("plugin" if args.plugin else "dev")
     result = {
         "runtime": runtimes,

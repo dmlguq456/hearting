@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import select
 import signal
 import subprocess
@@ -1354,8 +1355,143 @@ class ManagedRuntimeAdoptionTest(unittest.TestCase):
             distribution._print_result(result, as_json=False)
         self.assertIn(f"opencode: {skipped}", printed.getvalue().splitlines())
 
+    # --- macOS scheduled update (launchd `com.hearting.update`) -------------
+
+    def _on_macos_with_daily_check(self) -> list:
+        """Install v1.0.0 on darwin with the daily check and record launchctl calls."""
+        os.environ["HARNESS_TEST_PLATFORM"] = "darwin"
+        calls = []
+
+        def recording(command):
+            calls.append(tuple(command[:2]))
+            return True, "recorded"
+        patcher = mock.patch.object(distribution, "_run_scheduler", recording)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self._make_release("v1.0.0")
+        distribution.bootstrap("example/harness", "v1.0.0", ["claude"], True)
+        calls.clear()
+        return calls
+
+    def _launch_agent(self) -> dict:
+        return plistlib.loads(distribution._launch_agent_path().read_bytes())
+
+    def _write_older_launch_agent(self) -> bytes:
+        """The plist v4.105.2 and earlier wrote, with an environment of its own."""
+        value = self._launch_agent()
+        value["ProcessType"] = "Background"
+        value["EnvironmentVariables"] = {**value["EnvironmentVariables"], "MARK": "kept"}
+        payload = plistlib.dumps(value, fmt=plistlib.FMT_XML, sort_keys=True)
+        distribution._launch_agent_path().write_bytes(payload)
+        return payload
+
+    def test_the_launch_agent_is_a_standard_job(self) -> None:
+        # Under `Background` launchd throttled the activation past its 300 s
+        # bound on a real Mac (>480 s, 23 s as `Standard`).
+        self._on_macos_with_daily_check()
+        agent = self._launch_agent()
+        self.assertEqual(agent["ProcessType"], "Standard")
+        self.assertEqual(agent["ProgramArguments"][-2:], ["update", "--auto"])
+        self.assertEqual((agent["StartInterval"], agent["RunAtLoad"]), (86400, False))
+
+    def test_an_update_run_by_hand_moves_an_older_launch_agent_and_registers_it_again(self) -> None:
+        calls = self._on_macos_with_daily_check()
+        self._write_older_launch_agent()
+        result = distribution.update()
+        self.assertEqual(result["timer_refresh"]["status"], "refreshed", result["timer_refresh"])
+        agent = self._launch_agent()
+        self.assertEqual(agent["ProcessType"], "Standard")
+        # Like the systemd service, the baked environment and arguments stay.
+        self.assertEqual(agent["EnvironmentVariables"]["MARK"], "kept")
+        self.assertEqual(calls, [("launchctl", "bootout"), ("launchctl", "bootstrap")])
+        calls.clear()
+        again = distribution.update()
+        self.assertEqual(again["timer_refresh"]["status"], "current")
+        self.assertEqual(calls, [])
+
+    def test_a_scheduled_run_does_not_unload_its_own_job(self) -> None:
+        # `launchctl bootout` stops the job's running process: the scheduled
+        # run itself. The next update run by hand moves the plist.
+        calls = self._on_macos_with_daily_check()
+        before = self._write_older_launch_agent()
+        result = distribution.update(automatic=True)
+        self.assertEqual(result["timer_refresh"]["status"], "deferred", result["timer_refresh"])
+        self.assertEqual(distribution._launch_agent_path().read_bytes(), before)
+        self.assertEqual(calls, [])
+
+    def test_a_foreign_launch_agent_is_left_alone(self) -> None:
+        calls = self._on_macos_with_daily_check()
+        foreign = plistlib.dumps({"Label": "com.example.other", "ProcessType": "Background"})
+        distribution._launch_agent_path().write_bytes(foreign)
+        result = distribution.update()
+        self.assertEqual(result["timer_refresh"]["status"], "skipped")
+        self.assertEqual(distribution._launch_agent_path().read_bytes(), foreign)
+        self.assertEqual(calls, [])
+
+    def _fail_activation_of(self, version: str, message: str) -> None:
+        def activate(release_root, runtimes):
+            if Path(release_root).name == version:
+                raise distribution.DistributionError(message)
+            return self._fake_activate(release_root, runtimes)
+        patcher = mock.patch.object(distribution, "_activate_release", activate)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_failed_scheduled_update_is_kept_until_the_next_success(self) -> None:
+        self._make_release("v1.0.0")
+        distribution.bootstrap("example/harness", "v1.0.0", ["claude"], True)
+        self._make_release("v1.1.0")
+        home = str(distribution._home())
+        self._fail_activation_of(
+            "v1.1.0",
+            f"runtime activation failed (1): cannot open {home}/.claude/settings.json "
+            "or /opt/alice/work/x.lock",
+        )
+        # One run by hand that fails is said on the terminal and not kept.
+        with self.assertRaises(distribution.DistributionError):
+            distribution.update()
+        self.assertNotIn("auto_update_failure", self._state())
+        with self.assertRaises(distribution.DistributionError):
+            distribution.update(automatic=True)
+        failure = self._state()["auto_update_failure"]
+        self.assertEqual(failure["reason"], "activation-failed")
+        self.assertTrue(failure["at"])
+        self.assertNotIn(home, failure["detail"])
+        self.assertNotIn("alice", failure["detail"])
+        self.assertIn("~/…", failure["detail"])
+        self.assertEqual(distribution.managed_status()["auto_update_failure"], failure)
+        self.assertEqual(distribution.managed_status()["version"], "v1.0.0")
+        # The next success, here the scheduled one, writes the state without it.
+        self._fail_activation_of("v9.9.9", "unused")
+        self.assertEqual(distribution.update(automatic=True)["version"], "v1.1.0")
+        self.assertNotIn("auto_update_failure", self._state())
+        self.assertIsNone(distribution.managed_status()["auto_update_failure"])
+
+    def test_an_up_to_date_run_also_clears_the_failure(self) -> None:
+        self._make_release("v1.0.0")
+        distribution.bootstrap("example/harness", "v1.0.0", ["claude"], True)
+        installed_index = self.index.read_text()
+        self._make_release("v1.1.0")
+        self._fail_activation_of("v1.1.0", "runtime activation timed out after 300s")
+        with self.assertRaises(distribution.DistributionError):
+            distribution.update(automatic=True)
+        self.assertEqual(self._state()["auto_update_failure"]["reason"], "activation-timeout")
+        self.index.write_text(installed_index)  # the newer release is withdrawn
+        self.assertEqual(distribution.update()["status"], "up-to-date")
+        self.assertNotIn("auto_update_failure", self._state())
+
 
 class ActivationFailureDiagnosticTest(unittest.TestCase):
+    def test_an_activation_past_its_bound_is_named_without_its_command(self) -> None:
+        command = ["sh", "/home/alice/.local/share/hearting/releases/v1/tools/install/harness.sh"]
+        with mock.patch.object(
+            distribution.subprocess, "run",
+            side_effect=subprocess.TimeoutExpired(command, 300),
+        ):
+            with self.assertRaises(distribution.DistributionError) as raised:
+                distribution._activate_release(Path("/release"), ["claude"])
+        self.assertEqual(str(raised.exception), "runtime activation timed out after 300s")
+
     def test_stdout_json_precedence_and_last_lines_entry(self) -> None:
         self.assertEqual(
             distribution._activation_failure_detail(

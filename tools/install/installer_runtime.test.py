@@ -603,6 +603,26 @@ class StatusVersionSkewTest(unittest.TestCase):
             result = installer.cmd_status(args)
         self.assertEqual(result["version_skew"]["versions"], ["0.9.0", "1.0.0"])
 
+    def _managed_status_lines(self, failure):
+        args = Namespace(runtimes=["claude"], target=None, scope="global", plugin=False)
+        managed = {"channel": "managed-release", "version": "v1.0.0", "release_root": "/r/v1.0.0",
+                   "runtimes": ["claude"], "pinned_version": None, "auto_update_failure": failure}
+        with mock.patch.object(installer.distribution, "managed_status", return_value=managed), \
+             mock.patch.object(runtime_activation, "status",
+                               side_effect=lambda rt, scope: self._fake_activation("/r/v1.0.0")):
+            result = installer.cmd_status(args)
+        self.assertEqual(result["exit"], installer.EXIT_OK)
+        return [line for line in result["lines"] if line.startswith("auto-update:")]
+
+    def test_status_says_in_one_line_that_the_last_scheduled_update_failed(self):
+        failure = {"at": "2026-12-09T08:52:30.000001+00:00", "reason": "activation-timeout",
+                   "detail": "runtime activation timed out after 300s"}
+        self.assertEqual(self._managed_status_lines(failure), [
+            "auto-update: last scheduled update failed at 2026-12-09T08:52:30Z"
+            " (activation-timeout: runtime activation timed out after 300s)"
+        ])
+        self.assertEqual(self._managed_status_lines(None), [])
+
 
 class InstalledRuntimeTargetsTest(unittest.TestCase):
     """No target, or ``all``, names the runtimes installed here, not every known one."""
