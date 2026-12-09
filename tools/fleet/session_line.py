@@ -432,10 +432,10 @@ def claude_native_statusline(callback, environ):
     record = None
     pid = environ.get("HEARTING_STATUS_DISPLAY_PID", "")
     if pid.isdigit() and int(pid) > 1:
-        from .collectors.procscan import read_proc_start
+        from .collectors.procscan import read_proc_start, same_start
         before = read_proc_start(int(pid))
         record = session_registry.read("claude", int(pid))
-        if (not record or str(record.get("procStart")) != before or read_proc_start(int(pid)) != before):
+        if (not record or not same_start(str(record.get("procStart")), before) or read_proc_start(int(pid)) != before):
             record = None
     state = "unknown"
     if record and record.get("sessionId") == sid:

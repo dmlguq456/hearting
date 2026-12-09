@@ -104,7 +104,7 @@ def _inventory(sessions):
     from .session_handle import _claude_tag_candidate, derived_tag
     from .collectors.herdr import list_agents
     from . import session_registry
-    from .collectors.procscan import read_proc_start
+    from .collectors.procscan import read_proc_start, same_start
     live = {}
     claude_processes = {}
     viewers = _parked(sessions)
@@ -137,7 +137,7 @@ def _inventory(sessions):
                 continue
             if harness != "claude" and record.get("procStart") is None:
                 continue
-            if record.get("procStart") is not None and str(record["procStart"]) != str(start):
+            if record.get("procStart") is not None and not same_start(str(record["procStart"]), str(start)):
                 continue
             sid = record.get("sessionId")
             if not isinstance(sid, str) or not sid:
