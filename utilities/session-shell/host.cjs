@@ -62,15 +62,10 @@ let widthProvider;
 new Unicode11Addon().activate({unicode:{register:provider=>{widthProvider=provider;}}});
 const cellWidth=text=>[...text].reduce((width,char)=>width+widthProvider.wcwidth(char.codePointAt(0)),0);
 const incarnation = crypto.randomBytes(24).toString('hex'), token = process.env.HEARTING_SHELL_TOKEN;
-function processRow(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 1) return null;
-  try {
-    const st = fs.statSync(`/proc/${pid}`), text = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const fields = text.slice(text.lastIndexOf(') ')+2).trim().split(/\s+/);
-    if (st.uid !== process.getuid() || ['Z','X'].includes(fields[0])) return null;
-    return {pid, start:fields[19], parent:Number(fields[1])};
-  } catch { return null; }
-}
+// Linux /proc, macOS `ps`: the same start token utilities/process_row.py reads.
+const processRows=require('./process-row.cjs');
+const DARWIN=process.platform==='darwin';
+function processRow(pid) { return processRows.processRow(pid); }
 function descends(pid, ancestor) {
   const seen = new Set();
   for (let i=0; i<32; i++) {
@@ -83,6 +78,8 @@ function descends(pid, ancestor) {
 const host = processRow(process.pid);
 if (!host) bypass();
 function sameTerminal(pid, root) {
+  // macOS has no /proc/<pid>/fd: the two processes' controlling terminal stands in for it.
+  if (DARWIN) { const terminal=processRows.controllingTerminal(pid); return terminal>0&&terminal===processRows.controllingTerminal(root); }
   try {
     const candidate = fs.statSync(`/proc/${pid}/fd/0`), original = fs.statSync(`/proc/${root}/fd/0`);
     return candidate.isCharacterDevice() && original.isCharacterDevice() && candidate.rdev === original.rdev;

@@ -537,7 +537,8 @@ class PerReleaseRetentionTest(unittest.TestCase):
         source = Path(__file__).resolve().parents[2]
         before = release.stat()
         for relative in ("utilities/session-shell/entry.py", "utilities/session-shell/host.cjs",
-                         "utilities/session_shell.py", "hooks/peer-steward-rewake.py"):
+                         "utilities/session-shell/process-row.cjs", "utilities/session_shell.py",
+                         "utilities/process_row.py", "hooks/peer-steward-rewake.py"):
             target = release / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((source / relative).read_bytes())

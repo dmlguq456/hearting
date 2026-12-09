@@ -5848,7 +5848,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`), and a
     list of entry keys (or of the entries a role it holds carries) moves those entries into this one
     (it inherits their `start_ts` and `ts`): a target re-armed or continued after a /clear, not a new choice.
-    ``chosen``: the time such a target was chosen when no entry is left to carry it (a re-arm: its watch's `armed_ts`).
+    ``chosen``: the time such a target was chosen when no entry is left to carry it (a re-arm: its watch's `armed_ts`);
+    without such a list, the time a choice was made before now (a `wait`: as it began), never older than an entry it renews.
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
@@ -5906,9 +5907,11 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     break
         if start_ts is missing and source == "start":
             start_ts = ts
-        # A target re-armed or continued (`admit` named its entries: a follow, a re-arm) keeps the time it was chosen.
-        chosen_ts = next((e["ts"] for e in previous_entries if absorbed and isinstance(e, dict) and e.get("ts")),
-                         (absorbed and chosen) or ts)
+        # A target re-armed or continued (`admit` named its entries: a follow, a re-arm) keeps the time it was chosen;
+        # one chosen earlier than now (a `wait` answered) takes that time, never older than an entry it renews.
+        times = [e["ts"] for e in previous_entries if isinstance(e, dict) and e.get("ts")]
+        chosen_ts = ((times[0] if times else chosen or ts) if absorbed
+                     else max([chosen, *(t for t in times if isinstance(t, str))]) if chosen else ts)
         targets[key] = {"harness": to.get("harness"), "session_id": to.get("session_id"),
                          "name": to.get("name"), "kind": kind, "ts": chosen_ts, "source": source}
         if start_ts is not missing:
