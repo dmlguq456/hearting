@@ -1264,8 +1264,12 @@ function stewardAsk(t,step,extra={}){
     // The flag follows the relation read again at once, the popup standing or not.
     if(step!=='read'&&selected===selection&&r&&r.ok&&typeof r.steward==='boolean'){panelModel={...panelModel,steward:r.steward};queueProjection();}
     if(table!==t)return;t.busy='';
-    if(!r||!r.ok||!Array.isArray(r.rows)){t.error=String(r&&r.reason||'unread');queueDisplay();return;}
-    t.list=r.rows;t.steward=r.steward===true;t.done=Array.isArray(r.results)?r.results:null;t.error=String(r.note||'');
+    // 12-09: a SAVE or TURN OFF that failed as a whole leaves none of the last answer's lines (its ✓ would read as this one's), and
+    // one whose answer never came says so: what it did is read when the popup opens again.
+    if(!r||!r.ok||!Array.isArray(r.rows)){const why=String(r&&r.reason||'unread');t.done=null;t.answer=null;
+      t.error=step!=='read'&&/^(action-unavailable|source-unavailable|unread)$/.test(why)?'result-unread':why;queueDisplay();return;}
+    t.list=r.rows;t.steward=r.steward===true;t.done=Array.isArray(r.results)?r.results:null;t.answer=r;t.error='';
+    t.unchanged=step==='save'&&!(extra.changes||[]).length;
     t.opened=new Set(r.rows.filter(x=>x.held).map(stewardKey));t.checked=new Set(t.opened);t.sel=Math.min(t.sel,r.rows.length+1);
     queueDisplay();
   });
@@ -1273,7 +1277,7 @@ function stewardAsk(t,step,extra={}){
 function stewardPress(t,at){
   if(t.busy||!t.list)return;
   const n=t.list.length;t.sel=at;
-  if(at<n){const k=stewardKey(t.list[at]);if(t.checked.has(k))t.checked.delete(k);else t.checked.add(k);t.done=null;}
+  if(at<n){const k=stewardKey(t.list[at]);if(t.checked.has(k))t.checked.delete(k);else t.checked.add(k);t.done=null;t.unchanged=false;}
   else if(at===n)stewardAsk(t,'save',{changes:t.list.filter(x=>t.checked.has(stewardKey(x))!==t.opened.has(stewardKey(x))).map(x=>({harness:x.harness,sid:x.sid,want:t.checked.has(stewardKey(x))}))});
   else if(at===n+1&&t.steward)stewardAsk(t,'off');
   queueDisplay();
@@ -1291,21 +1295,45 @@ function stewardRows(t,inner){
   const S=panelModel.styles||{},dim=v=>({text:v,dim:true}),mark=d=>({text:d.ok?'✓':'✕',...(S[d.ok?'lvl_g':'lvl_r']||{})});
   if(!t.list)return [[dim(t.error?'✕ '+stewardWhy(t.error):'⠏')]];
   const done=t.done||[],n=t.list.length,lead=i=>({text:t.sel===i?'▶ ':'  ',...(t.sel===i&&i<n?{tint:true}:{})});
-  const number=x=>({text:'['+(x.tag||String(x.sid).slice(0,8))+']',...(S['hb_'+x.harness]||{})}),sent=x=>done.find(d=>stewardKey(d)===stewardKey(x));
+  const number=x=>({text:'['+(x.tag||String(x.sid).slice(0,8))+']',...(S['hb_'+x.harness]||{}),...(x.own?{bold:true}:{})}),sent=x=>done.find(d=>stewardKey(d)===stewardKey(x));
   const rows=n?t.list.map((x,i)=>[lead(i),{text:t.checked.has(stewardKey(x))?'[x] ':'[ ] '},number(x),dim(' '+x.harness),...(sent(x)?[{text:'  '},mark(sent(x))]:[])])
     :[[dim('  '+label('steward_none','no other open session here'))]];
   t.hits=t.list.map((x,i)=>({row:i,left:0,right:inner-1,action:['steward',i]}));
   const at=rows.length,off='[TURN OFF]';
   rows.push([lead(n),{text:'[SAVE]',bold:true},{text:'  '},lead(n+1),t.steward?{text:off}:dim(off)]);
   t.hits.push({row:at,left:0,right:9,action:['steward',n]},{row:at,left:10,right:21,action:['steward',n+1]});
-  // Under the buttons, why a row sent failed (its number in its harness hue, then the reason), and how a row went that the list no
-  // longer has (a target let go whose window is closed).
-  for(const d of done)if(!d.ok||!t.list.some(x=>stewardKey(x)===stewardKey(d)))rows.push([mark(d),{text:' '},number(d),dim(d.reason?' · '+stewardWhy(d.reason):' '+d.harness)]);
+  // 12-09 (sian SIAN-STEWARD-PANEL-RESULT-1209): words where a row's check and ✓ do not say it, its number then ` · ` and the words,
+  // with a number in them painted as one (three and more: the first and `+N`, as PEERS folds them).
+  const a=t.answer||{},said=String(a.note||''),numbers=list=>list.length>2?[number(list[0]),dim(' +'+(list.length-1))]:list.flatMap((x,i)=>i?[dim(' '),number(x)]:[number(x)]);
+  const fill=(words,values)=>String(words).split(/(\{\w+\})/).filter(Boolean).flatMap(part=>{const m=/^\{(\w+)\}$/.exec(part),v=m?values[m[1]]:undefined;
+    return v===undefined?[dim(part)]:Array.isArray(v)?numbers(v):[dim(String(v))];});
+  const named=d=>Array.isArray(d.from)&&d.from.length;
+  // Under the buttons: a target taken over (from whom) or kept by the steward who chose it later, a row the list no longer has, and
+  // why a row failed; a reason the last line says once (the role's) stands there alone, the row's ✕ in the list.
+  for(const d of done){
+    const why=String(d.why||d.reason||''),listed=t.list.some(x=>stewardKey(x)===stewardKey(d));
+    const words=d.ok?why==='took-over'&&named(d)?fill(label('steward_taken_from','taken over from {from}'),{from:d.from})
+      :listed?null:[dim(d.want?label('steward_took','now supervised'):label('steward_let_go','let go'))]
+      :why===said?null:why==='newer'&&named(d)?fill(label('steward_kept_by','kept by {from} (chose later)'),{from:d.from}):[dim(stewardWhy(why))];
+    if(words)rows.push([mark(d),{text:' '},number(d),dim(' · '),...words]);
+  }
   // Piece E: a row whose notice of the change its session has not taken yet (a person typing there), as of this list's reading.
   for(const x of t.list)if(x.notice)rows.push([dim('✉ '),number(x),dim(' · '+label('steward_notice_waiting','notice waiting'))]);
-  const note=t.busy==='read'?'⠏':t.busy?'⠏ '+(t.busy==='off'?label('steward_turning_off','turning off'):label('steward_saving','saving')):
-    t.error?'✕ '+stewardWhy(t.error):t.steward?'':label('steward_turn_on','SAVE turns supervision on');
-  if(note)rows.push([dim(note)]);
+  // The last line: the work under way, or what the answer said once (the role's reason, or its change with the flag's own icon), or
+  // nothing changed; else the hint while this session is no steward.
+  const gone=done.filter(d=>d.ok&&!d.want).length,holders=a.limit&&Array.isArray(a.limit.holders)?a.limit.holders:[];
+  const last=t.busy==='read'?[dim('⠏')]:t.busy?[dim('⠏ '+(t.busy==='off'?label('steward_turning_off','turning off'):label('steward_saving','saving')))]
+    :t.error?[dim('✕ '+stewardWhy(t.error))]
+    :said==='limited'&&holders.length?[dim('✕ '),...fill(label('steward_limited_by','already {n} stewards · {holders}'),{n:a.limit.count||holders.length,holders})]
+    :said==='handed-over'&&a.holder?[dim('↪ '),...fill(label('steward_handed_over_to','now with new session {holder} · reopen'),{holder:[{...a.holder,own:true}]})]
+    :said?[dim('✕ '+stewardWhy(said))]
+    :a.role==='on'?[dim('⚑ '+label('steward_on','supervision on'))]
+    :a.role==='off'?[dim('⚐ '),...fill(gone?label('steward_off_count','supervision off · let go of {n}'):label('steward_off','supervision off'),{n:gone})]
+    :t.unchanged?[dim(label('steward_unchanged','nothing changed'))]
+    :t.steward?null:[dim(label('steward_turn_on','SAVE turns supervision on'))];
+  if(last)rows.push(last);
+  // A notice not registered: a line of its own, whatever the last line says.
+  if(!t.busy&&a.lost===true)rows.push([dim('✕ '+label('steward_notice_failed','notice not sent · saved'))]);
   return rows;
 }
 // Opening a popup (a press on its section, Ctrl+], ←→ inside one). The keys are its own from now on.

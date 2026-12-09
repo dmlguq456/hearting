@@ -10019,6 +10019,8 @@ def cmd_steward(args):
         result = peer_message.grant_steward(harness, sid, {"harness": "unknown", "name": "-"},
                                             "explicit", ts, source="explicit")
         if result["status"] == "limited":
+            # (12-09: the stewards counted against the limit, on the caller's arguments for the panel to name)
+            args.holders = [holder for holder in result.get("holders") or () if holder.get("counted")]
             print(peer_message.format_steward_limited(result))
             return 1
         ok = result["written"]
