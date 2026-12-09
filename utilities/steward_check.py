@@ -691,8 +691,11 @@ def _observe_role(harness: str, session_id: str) -> dict:
     flagged = False
     observation = _end_observation()
     if collector is not None:
-        # Native registry rows only (as `_holder_cwd` and `grant_steward`): no Herdr agent list.
+        # Native registry rows only (as `_holder_cwd` and `grant_steward`): no Herdr agent list. An entry a person's
+        # /clear left on the target's old ID is that target's row, its state read by the ID it has now (12-09).
         rows = collector._registry_sessions()
+        with contextlib.suppress(Exception):  # unjoined, such an entry stays unresolved (as before)
+            rows = collector.join_old_ids(rows)
         resolved = collector.role_targets(harness, session_id, sessions=rows, include_native=True) or []
         unresolved_reader = getattr(collector, "unresolved_role_targets", None)
         unresolved = unresolved_reader(harness, session_id, sessions=rows) if callable(unresolved_reader) else []

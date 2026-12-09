@@ -5833,7 +5833,7 @@ _SEAT_UNRESOLVED = object()
 
 
 def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=None,
-                  steward_seat=_SEAT_UNRESOLVED, admit=None, chosen=None):
+                  steward_seat=_SEAT_UNRESOLVED, admit=None, chosen=None, same=None):
     """Raise (or extend) the session's steward marker with one evidence entry.
 
     ``source`` is required and says why the entry counts (`explicit` | `watch` |
@@ -5850,6 +5850,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     (it inherits their `start_ts` and `ts`): a target re-armed or continued after a /clear, not a new choice.
     ``chosen``: the time such a target was chosen when no entry is left to carry it (a re-arm: its watch's `armed_ts`);
     without such a list, the time a choice was made before now (a `wait`: as it began), never older than an entry it renews.
+    ``same`` (optional, asked under the grant lock): whether an entry under another ID is this target's (an old ID a
+    person's /clear left: `peer-steward`'s Fleet rule); such an entry is renewed under this ID as a launch entry is.
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
@@ -5858,6 +5860,12 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         return result
     seat, absorbed, chose = None, [], []  # `chose`: the take-back of a new target's waiting notice, joined after the locks
     path = steward_marker_path(harness, session_id)
+
+    def renews(entry):
+        try:
+            return same is not None and bool(same(entry))
+        except Exception:  # noqa: BLE001 - unread, it stays an entry of its own
+            return False
 
     def write_locked(repository=None):
         # The check goes on first, so a marker never shows a steward without one.
@@ -5887,12 +5895,13 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         if to.get("session_id"):
             # A later SID completes the name-only entry `start` wrote under its name (as before) or for the same window
             # (`_window`: as recorded, as seen in the session's environment), keeping its record; a dead launch: a reused pane.
+            # An entry under an old ID of the same target (``same``) is renewed so too: its record, no new choice (12-09).
             for previous_key, entry in list(targets.items()):
-                if (previous_key != key and isinstance(entry, dict) and not entry.get("session_id")
-                        and entry.get("harness") == to.get("harness")
+                if (previous_key != key and isinstance(entry, dict) and entry.get("harness") == to.get("harness") and (
+                        entry.get("session_id") and renews(entry) or not entry.get("session_id")
                         and (to.get("name") and entry.get("name") == to["name"] and entry.get("pane") in (None, to.get("pane"))
                              or (seen := _window(entry.get("pane"), entry.get("server"))) and seen == _window(to.get("pane"), to.get("server")))
-                        and not (entry.get("start_process") and process_identity_disposition(*entry["start_process"]) == "dead")):
+                        and not (entry.get("start_process") and process_identity_disposition(*entry["start_process"]) == "dead"))):
                     previous_entries.append(entry)
                     targets.pop(previous_key)
         missing = object()

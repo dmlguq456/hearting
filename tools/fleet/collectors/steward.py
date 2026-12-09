@@ -150,6 +150,105 @@ def _session_keys(sess):
     return keys
 
 
+def _utility(name):
+    """A ``utilities`` module (the seat ledger, the /clear lineage) by its import name."""
+    import importlib
+    import sys
+    if str(_utilities_dir()) not in sys.path:
+        sys.path.insert(0, str(_utilities_dir()))
+    return importlib.import_module(name)
+
+
+def row_keys(harness, rows):
+    """``{session_id: (the IDs its row joins, its lineage's end then)}`` for ``harness``'s rows: the screen's
+    (`_projection_sessions`) or the native registry's (each its current ID alone). What `own_row` reads."""
+    handover = _utility("dispatch_seat_handover")
+    return {row.session_id: ({sid for h, sid in _session_keys(row) if h == harness}, handover.chain_end(
+        harness, row.session_id)[0]) for row in rows if row.harness == harness and row.session_id}
+
+
+def own_row(keys, harness, lineage, sid):
+    """Whether ``keys`` (`row_keys`) draw ``sid`` a row of its own: one joining no confirmed successor of it
+    (Herdr still naming a cleared window by its old ID), unless it ended its lineage then and is succeeded now."""
+    handover = _utility("dispatch_seat_handover")
+    (joins, then), end = keys.get(sid, (None, None)), lineage(sid)
+    return joins is not None and (then != sid or end == sid) and not (end != sid and any(
+        other != sid and handover.seat_chain_contains(harness, sid, other) for other in joins))
+
+
+def target_aim(harness, sid, keys=None):
+    """The one rule (12-09) naming a steward's entry, or a watch's agent, this target: the row Fleet shows. Its ID, an
+    ID on its confirmed /clear lineage, or an earlier ID of the window the entry recorded that Fleet's window join gives
+    this target (`session_tidy.pane_session_aliases`, this process's endpoint, Herdr unasked: a person's /clear leaves
+    the entry there); an ID with a row of its own (`own_row`) is its own target. ``keys`` reads the rows (`row_keys`)
+    once, only for an ID that could be another's; None: the native registry's, no Herdr read. ``aimed.lock()``: from
+    then on no rows are read (unread, none counts) and the lineage and the window join are read again (a lock taken:
+    X2 may be X3 now)."""
+    import functools
+    handover, tidy = _utility("dispatch_seat_handover"), _utility("session_tidy")
+    rows, locked = functools.cache(keys or (lambda: row_keys(harness, _registry_sessions()))), []
+    lineage = functools.cache(lambda one: handover.chain_end(harness, one)[0])
+    live = lambda one: own_row(rows() if rows.cache_info().currsize or not locked else {}, harness, lineage, one)  # noqa: E731
+
+    @functools.cache
+    def joined(pane):  # empty unless this target ran in that window
+        window = tidy._pane_seat_of(pane, endpoint=tidy._env_endpoint_scope(os.environ)) if pane else None
+        cwd = window and tidy.session_summary(window).get((harness, sid), {}).get("cwd")
+        return set(tidy.pane_session_aliases(harness, sid, pane, cwd, endpoint=window.endpoint)) if cwd else set()
+
+    def aimed(entry):
+        entry = entry if isinstance(entry, dict) else {}
+        one, end = entry.get("session_id"), lineage(sid)
+        return entry.get("harness") == harness and bool(one) and (one == sid or (
+            lineage(one) == end and all(other == end or not live(other) for other in (one, sid))) or (
+            one in joined(entry.get("pane")) and not live(one)))
+    aimed.lock = lambda: (lineage.cache_clear(), joined.cache_clear(), locked.append(True))
+    return aimed
+
+
+def entry_row(entry, keys):
+    """The session ID of the row of ``keys`` (`row_keys`) an entry names now by `target_aim`: the one its ID is an
+    earlier ID of (its lineage's end, or a session its window held since), else its own when that has a row."""
+    handover, tidy = _utility("dispatch_seat_handover"), _utility("session_tidy")
+    harness, sid = entry.get("harness"), entry.get("session_id")
+    if not sid:
+        return None
+    window = tidy._pane_seat_of(entry["pane"], endpoint=tidy._env_endpoint_scope(os.environ)) if entry.get("pane") else None
+    since = {other for h, other in (tidy.session_summary(window) if window else {}) if h == harness}
+    found = [other for other in {handover.chain_end(harness, sid)[0], *since} - {sid}
+             if other in keys and target_aim(harness, other, lambda: keys)(entry)]
+    return found[0] if len(found) == 1 else sid if sid in keys and not found else None
+
+
+def join_old_ids(rows, markers=None, relations=None):
+    """The native registry's ``rows`` (each session its current ID alone), copied, each joined to the earlier IDs that
+    steward entries still name after a person's /clear and that name its row now (`entry_row`), as Fleet's window join
+    joins the screen's rows. No Herdr read: the steward check reads its targets' state by them (12-09)."""
+    markers = read_markers() if markers is None else markers
+    relations = read_relations() if relations is None else relations
+    evidence, entries = getattr(_peer_message_module(), "steward_evidence_targets", None), []
+    for marker in markers.values() if evidence else ():
+        try:
+            entries += evidence(marker)
+        except Exception:  # an unreadable marker joins nothing (as `_role_winners` skips it)
+            continue
+    entries += [entry for relation in relations if relation.get("released") is not True
+                for entry in relation.get("targets") or ()]
+    rows, keys = [copy.copy(row) for row in rows], {}
+    present, by_id = {key for row in rows for key in _session_keys(row)}, {(row.harness, row.session_id): row for row in rows}
+    for entry in entries:
+        harness, sid = str(entry.get("harness") or "").lower(), entry.get("session_id")
+        if not sid or (harness, sid) in present:
+            continue
+        if harness not in keys:
+            keys[harness] = row_keys(harness, rows)
+        row = by_id.get((harness, entry_row(entry, keys[harness])))
+        if row is not None:
+            row.session_aliases = [*(getattr(row, "session_aliases", None) or ()), sid]
+            present.add((harness, sid))
+    return rows
+
+
 def _repository_key(cwd):
     from ..gitinfo import resolve_gitdir
     from . import dispatch

@@ -163,6 +163,10 @@ def _prepare_watch_notice(watch_id, arm, receipt, more=False):
             f"target={target}; exact watch receipt is available")
     if more:  # a panel watch's first, its second armed
         body += "\nThe target may only have read its assignment notice; one more notice comes when its next work ends."
+    elif (arm or {}).get("told") and (receipt or {}).get("state") in {"idle", "done", "blocked"}:  # that second: the last
+        address = (f"{agent['harness']}:{agent['session_id']}" if agent.get("harness") and agent.get("session_id")
+                   else (arm or {}).get("target") or target)
+        body += f"\nNo more notices come on their own; to keep watching the target, run `hearting run peer-steward watch {address}`."
     sender = {"harness": harness, "session_id": sid}
     if steward.get("project"):
         sender["project"] = steward["project"]

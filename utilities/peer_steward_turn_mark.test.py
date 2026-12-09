@@ -849,6 +849,7 @@ class TargetShell(PANEL.Shell):
 
 
 LINE = "The target may only have read its assignment notice; one more notice comes when its next work ends."
+LAST = "No more notices come on their own; to keep watching the target, run `hearting run peer-steward watch {}`."
 
 
 class _Twice(_Marked):
@@ -864,12 +865,14 @@ class _Twice(_Marked):
 
     def noticed(self, watch_id, steward, first, state="idle"):
         """The watch ended ``state`` with one notice duty; its first notice says one more comes, and only that one does;
-        the watch it leaves behind (its observer's follow, armed before it exited, as that notice found the target:
-        `told`). Returns that follow or None."""
+        the second (its arm `told`), the last, says so and how to watch on (12-09); the watch it leaves behind (its
+        observer's follow, armed before it exited, as that notice found the target: `told`). Returns that follow or None."""
         self.assertEqual(self._wait_for_receipt(watch_id)["state"], state)
         self._wait_for_watcher_exit(watch_id)   # its follow is armed before it exits
         self.assertEqual((len(self.duties(watch_id)), self.undelivered(steward)), (1, []))
-        self.assertEqual(LINE in self.notice_text(watch_id), first)
+        text = self.notice_text(watch_id)
+        self.assertEqual((LINE in text, LAST.format(f"claude:{self.seat.sid}") in text),
+                         (first, bool(self.arm(watch_id).get("told"))))
         follows = self.follows(watch_id)
         self.assertEqual(len(follows), 1 if first else 0)
         if not follows:
@@ -909,6 +912,39 @@ class _Twice(_Marked):
 
     def release(self, steward):
         self.panel(steward, {"step": "save", "changes": [{"harness": "claude", "sid": self.seat.sid, "want": False}]})
+
+
+class LastNoticeTextTest(unittest.TestCase):
+    """(12-09, the 4th live check) A panel watch notices twice; its second notice, the last, says no more come and the
+    command that watches the target on. Its first notice and any other watch's read word for word as before."""
+
+    def body(self, arm, state, more=False):
+        """The notice text `_prepare_watch_notice` seals for a watch that ended ``state`` (sealed nowhere: read alone)."""
+        import peer_steward_watch
+        seen = []
+
+        def prepare(body, *args, **kwargs):
+            seen.append(body)
+            raise RuntimeError("read only")
+        with mock.patch.object(peer_steward_watch.peer_message, "prepare_peer_message", side_effect=prepare):
+            self.assertIsNone(peer_steward_watch._prepare_watch_notice("w1", arm, {"state": state, "agent": arm["agent"]},
+                                                                       more=more))
+        return seen[0]
+
+    def test_only_a_panel_watchs_second_notice_says_it_is_the_last(self):
+        head = "[peer-steward] watch_id=w1 state={} target=x-name; exact watch receipt is available"
+        for steward in HARNESSES:
+            for harness in HARNESSES:
+                arm = {"steward": {"harness": steward, "session_id": "steward-1"}, "steward_seat": {"kind": "pane", "key": "k"},
+                       "agent": {"harness": harness, "session_id": "x-sid", "name": "x-name"}, "target": f"{harness}:x-sid"}
+                with self.subTest(steward=steward, target=harness):
+                    for state in ("idle", "done", "blocked"):
+                        self.assertEqual(self.body({**arm, "told": True}, state),
+                                         head.format(state) + "\n" + LAST.format(f"{harness}:x-sid"))
+                    self.assertEqual(self.body({**arm, "again": True}, "idle", more=True), head.format("idle") + "\n" + LINE)
+                    for one, state in (({**arm, "again": True}, "idle"), (arm, "idle"), (arm, "done"),
+                                       ({**arm, "told": True}, "timeout"), ({**arm, "told": True}, "session-ended")):
+                        self.assertEqual(self.body(one, state), head.format(state))
 
 
 class TwiceWatchTest(_Twice, unittest.TestCase):
