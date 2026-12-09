@@ -889,6 +889,56 @@ class CardConsumeTest(TidyCase):
         self.assertIn("오래된 카드", got)                                      # an old card is never dropped
 
 
+class BoardLineTest(TidyCase):
+    """12-09 (sian SIAN-PANEL-BOARD-SKIM-1209, part 2): the card's board line says the board's rule, the command that shows and
+    writes it and what runs over now, in place of its path; one place builds it for every harness."""
+
+    def test_the_board_line_says_the_rule_and_what_runs_over_the_same_on_every_harness(self):
+        root = self.cwd / ".agent_reports"
+        root.mkdir()
+        board = root / "board.md"
+        rule = "프로젝트 메모판: 한 줄 60칸 · 칸마다 5개 · hearting run board로 보고 씀"
+        over = "## a\n" + "".join(f"- {n}\n" for n in range(7)) + "- " + "가" * 31 + "\n"
+        cases = [(None, []), ("# 메모판\n## 마감\n- 하나\n", [rule]), (over, [rule + " · 지금 넘친 줄 1 · 숨은 항목 3"]),
+                 ("## a\n" + "".join(f"- {n}\n" for n in range(6)), [rule + " · 지금 숨은 항목 1"])]
+        said = {}
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness), self.library():
+                sid = f"board-{harness}"
+                self.card(sid, f"card-{harness}", harness=harness)
+                st.run_hook(harness, "start", sid, source="compact", cwd=str(self.cwd), render_context=False,
+                            emit=[].append, deferred=[])
+                for text, want in cases:
+                    board.unlink(missing_ok=True)
+                    if text is not None:
+                        board.write_text(text, encoding="utf-8")
+                    sent = []                     # (the receipt not applied: the card stays due for the next case)
+                    st.run_hook(harness, "prompt", sid, cwd=str(self.cwd), emit=sent.append, deferred=[], startup_context={})
+                    got = "\n".join(sent)
+                    self.assertIn(f"card-{harness}", got)
+                    self.assertEqual([line for line in got.splitlines() if "메모판" in line], want)
+                    self.assertNotIn(str(board), got)                   # (the path is the command's to say)
+                    said[(harness, text)] = want
+                # The hook as each harness's shell or plugin runs it (the same command line) says the same line.
+                printed = self.hook(harness, "prompt", sid)
+                self.assertIn(f"card-{harness}", printed)
+                self.assertEqual([line for line in printed.splitlines() if "메모판" in line], cases[-1][1])
+                self.assertLessEqual(len(printed.encode("utf-8")), st.INJECTION_MAX_BYTES)
+        self.assertEqual(len({tuple(said[(h, text)]) for h in ("claude", "codex", "opencode") for text, _ in cases}), len(cases))
+        # A card as long as a card can be: the injection keeps to its bytes and the board line stands whole.
+        with self.library():
+            board.write_text(over, encoding="utf-8")
+            self.card("board-long", "가나다라 " * 900)
+            st.run_hook("claude", "start", "board-long", source="compact", cwd=str(self.cwd), render_context=False,
+                        emit=[].append, deferred=[])
+            sent = []
+            st.run_hook("claude", "prompt", "board-long", cwd=str(self.cwd), emit=sent.append, deferred=[], startup_context={})
+            got = "\n".join(sent)
+        self.assertLessEqual(len(got.encode("utf-8")) + 1, st.INJECTION_MAX_BYTES)
+        self.assertIn("\n" + rule + " · 지금 넘친 줄 1 · 숨은 항목 3", got)
+        self.assertTrue("이하 생략" in got or "원문 참조:" in got)          # (the card itself is what gives way)
+
+
 class ProjectFallbackTest(TidyCase):
 
     def write_legacy_project_card(self, seat, harness, sid, body):

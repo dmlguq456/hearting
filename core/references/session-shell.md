@@ -546,15 +546,19 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   (`fleet.session_board.parse`, the one place the board is read): a `## ` heading (or a deeper one) is a part
   and each line under it, `- ` (`*`, `+`, `1.` too) or plain words, one item; the words before the first part, a `#` title and a comment are no
   item (a list line before the first part is an item of a part with no name); an indented line and a fenced block are the detail of the item
-  above them (how an older board is read); a Markdown link at an item's end, `[›](path)` or `[words](path)`, is the item's detail. Two
+  above them (how an older board is read; on a board whose fence is left open to its end a part's heading ends it), and a Setext underline
+  is none; a Markdown link at an item's end, `[›](path)` or `[words](path)` (a path in `<…>` or with matched parentheses or a title too; a
+  picture is none), is the item's detail. An item's
+  key is made of its line as written, so the panel's choice and a press on the records tab follow that line whatever other line goes. Two
   numbers: a line is 60 cells (the backlog title's), a part shows five; there is no limit on the whole board. A new board's parts are
   deadlines / your turn / decided / to read (the summary lines already say what is doing, next, waiting and done). An existing board is not
   moved: it reads as it stands, only drawn anew. Its popup is the STATUS popup's frame: the summary lines where STATUS has Fleet's lines, the
   `── board.md ──` rule, then the board as the STATUS list screen (`status-list.cjs`, the entries of `session_board.board_entries`): a part's
   name and count, one row per item cut with `…` (Enter opens its whole words in place, and an older item's detail under it), the sixth item
   on behind `+N more ▸`, and over a board that runs over one line, `! lines over 38 · hidden items 18 · one line 60 cells · 5 a part`. Enter on
-  an item with a link (` ›` at the row's right end) opens that file in the popup, the item's words over it, and Esc goes back to the list; the
-  backend opens it only under the artifact root (relative to it) or the repository, through no symbolic link, and says why otherwise. The
+  an item with a link (` ›` at the row's right end) opens that file in the popup, the item's whole words and detail lines over it, and Esc goes
+  back to the list; the backend opens it only under the artifact root (relative to it) or the repository, name by name with no symbolic
+  link on the way and no wait on a FIFO, and otherwise says why on the same screen, in place of the file. The
   file is never rewritten by the drawing. Every summary line is this repository's by one rule, the
   sessions whose folder is in it (a linked worktree too), never Fleet's project name: their TITLE · NOW, the session cards' next step, the
   questions they wait on (or whose route is this root's) and the open requests to them with `q` to the questions board, the routes recorded
@@ -562,9 +566,34 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   person's edit (made from its template the first time) with a copy of it in `.runtime/board-copies/`, and saves the copy only over the board
   it read, checked again right before it replaces it: a board changed meanwhile is not overwritten (`changed`) and the copy stays (the popup
   names copies not saved). A save tells each steward (flag) session of the project once, the changed lines alone (a line that reads `---` or
-  `++ …` is one; blank lines are none), through the steward popup's notice path; every save answers how many stewards there are. An agent edits the board as any file: the status read watches it, so the panel shows the
-  edit at once and no one is told. A session card's injection names the board's path when it stands; nothing makes keeping it a duty, and
-  nothing tells anyone that it runs over (the drawing shows it).
+  `++ …` is one; blank lines are none), through the steward popup's notice path; every save answers how many stewards there are.
+  12-09 (part 2, the writing path; the person: "기억에 의존하면 또 이렇게 하겠지 뭐"): whoever writes meets the rule where they write. A new
+  board's first line is the rule as a comment (`<!-- 메모판: 훑어보는 판입니다. … 쓰기: hearting run board -->`, drawn nowhere). `hearting run
+  board` (`utilities/board.py`, every harness the same shell command) prints the board as the person sees it, 60-cell lines cut with `…`,
+  `+N 더`, what runs over counted on top, then the rule and the file; `add "<one line>" [--part P] [--link F]` refuses a line past 60
+  cells, with a line break or with a control character (C0 and C1 controls, a tab among them, the direction controls, U+FEFF; ZWNJ
+  and ZWJ are taken), in its words or its part's name (`62칸입니다. 60칸으로 줄이고 자세한 것은 --link 파일로. 쓰지 않음`, exit 1), takes
+  a link only to a file the popup would open, and says when a part goes past five (`칸 '사용자 차례' 6/5 · 1개는 판에서 숨음`); `done
+  "<line start>"` takes out the one line its words start: none removes nothing, and more than one removes nothing unless exactly one
+  line's words are those words in full (that line goes), and it says how many detail lines went with it (`지움 · A · a2 · 딸린 5줄도`).
+  Its only target is the root's `board.md`. Both write through the backend's line edits (`session_board.add_line` / `drop_line` /
+  `change_line`, the popup's line keys' too): the board read by the one rule, the one line changed and every other byte kept (a byte
+  order mark and bytes that are not UTF-8 too), an item pointed at as it was read, by its key (its part, its line as written and its
+  order among the same lines there), its line as written and its detail lines, all checked again on the board read right before the
+  write, so an item gone or changed meanwhile is not written over (two lines of the same words and other links stay two) and another
+  line changed is no conflict; an added line meets none: it goes after the last line its part holds (never above a code block it would
+  take for its detail), in a new part at the board's end, or in a new board from the template, and its link reads back as written (a
+  path with a blank goes in `<…>`). A change keeps the line's end as written (a link, a web address, a picture) unless a link is given
+  or taken off. One invariant holds every line edit: the board it would write, read by the one rule, is the board it read with only
+  that one item put in, taken out or changed (every other item's line, words, link and detail lines and the parts' names as they
+  were), else nothing is written. Every write, the person's `e` save too, holds `.runtime/board.lock`, reads the board again right
+  before it replaces it, swaps it whole and keeps the replaced bytes in `.runtime/board.md.bak`; a save another write holds off is
+  said as such (`busy`), and one that cannot be written (the disk, `.runtime`) as not written, its text kept in its copy. A board with
+  no rule line gets it on top the first time a line edit writes it, and the command says so; reading writes nothing, and no line
+  already written is cut or rewritten. An agent may still edit the board as any file: the status read watches it, so the panel shows
+  the edit at once and no one is told. A session card's injection, when the board stands, says its rule, the command and what runs
+  over now (`프로젝트 메모판: 한 줄 60칸 · 칸마다 5개 · hearting run board로 보고 씀 · 지금 넘친 줄 38 · 숨은 항목 18`; the sessions that get
+  a card, as the sian chose); nothing tells anyone that it runs over (the drawing, the command and that line show it).
   In the popup `e` opens the board in the person's own editor (`$VISUAL`, else `$EDITOR`, else `vi`) on that copy, over the whole window
   as Fleet's explorer opens (every key the editor's, `Ctrl+]` too): an editor the person knows, none written into the panel. When it ends well,
   a changed copy is saved through that operation, waited for however long it takes (as the steward popup's save), and the popup opens again

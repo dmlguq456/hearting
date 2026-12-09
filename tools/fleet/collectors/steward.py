@@ -1060,7 +1060,7 @@ def session_liveness(harness, session_id, *, agents=None, observation=None):
     a herdr row means live; Claude, Codex and OpenCode then answer from the processes that
     hold the session (``_process_proof``); otherwise the registry record's process is checked
     (dead pid, recycled pid, or an ``exited`` status). Anything unobserved is
-    ``unknown`` and keeps counting."""
+    ``unknown``; the per-repository count takes only ``live``."""
     harness = str(harness or "").lower()
     if not session_id:
         return "unknown"
@@ -1176,8 +1176,9 @@ def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None
 
     A holder belongs to the repository when its role shows there (``basis="role"``,
     the Fleet flag rule) or its marker recorded the repository at grant time
-    (``basis="grant"``) while no row says otherwise. ``counted`` is False only for
-    a session whose exit is proven."""
+    (``basis="grant"``) while no row says otherwise. Only a session seen open
+    (``liveness == "live"``) is ``counted``; an ended or unobserved one is listed and
+    takes no place (the limit bounds what open stewards run; passing beats blocking)."""
     if not repository_key:
         return []
     markers = read_markers() if markers is None else markers
@@ -1228,29 +1229,18 @@ def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None
                   markers.get((str(origin.get("harness") or "").lower(), origin.get("sid"))) or {})
         out.append({"harness": harness, "session_id": sid,
                     "name": _holder_name(harness, sid, rows), "liveness": liveness,
-                    "basis": basis, "counted": liveness != "ended",
-                    "seat_key": relation.get("seat_key") or marker.get("seat_key"),
+                    "basis": basis, "counted": liveness == "live",
                     "last_activity": marker.get("updated") or marker.get("since"),
                     "activity_basis": "role-marker",
-                    "count_reason": "end-unproven" if liveness == "unknown" else liveness})
-    # A new holder at the same physical seat does not consume two places.
-    # Keep uncertainty and history; this is counting, never authority to end work.
-    for holder in out:
-        seat_key = holder["seat_key"]
-        if not seat_key or holder["liveness"] == "live":
-            continue
-        if any(other is not holder and other["seat_key"] == seat_key
-               and other["liveness"] != "ended"
-               and other["last_activity"] and holder["last_activity"]
-               and other["last_activity"] > holder["last_activity"] for other in out):
-            holder.update(counted=False, count_reason="same-seat-successor")
+                    "count_reason": "not-seen-open" if liveness == "unknown" else liveness})
     return out
 
 
 def repo_supervision(cwd=None, *, repository_key=None, limit=None, markers=None, relations=None,
                      sessions=None, agents=None, observation=None, _read=None):
     """The one count of current supervisors in a repository (linked worktrees fold
-    into their primary). The grant limit and the Fleet display both call this."""
+    into their primary): the holders seen open. The grant limit and the Fleet display
+    both call this."""
     key = repository_key or _repository_key(cwd)
     limit = _steward_limit() if limit is None else limit
     holders = _repo_holders(key, markers=markers, relations=relations, sessions=sessions,

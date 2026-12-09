@@ -1531,8 +1531,9 @@ class _TargetClear:
     def test_6_a_second_clear_follows_again_with_no_new_supervisor_or_check(self):
         repository = f.fleet_steward.repository_for_session('claude', 'a1', sessions=list(self.rows))
 
-        def census():
-            seen = f.fleet_steward.repo_supervision(repository_key=repository, sessions=list(self.rows), agents=())
+        def census():  # a1 is open (the limit counts only sessions seen open)
+            with mock.patch.object(f.fleet_steward, 'session_liveness', return_value='live'):
+                seen = f.fleet_steward.repo_supervision(repository_key=repository, sessions=list(self.rows), agents=())
             return seen['counted'], [holder['session_id'] for holder in seen['holders']]
         before = census()
         self.clear('x', 'x2')
@@ -2466,7 +2467,10 @@ class _Takeover:
         self.session('sc', self.primary)   # a third steward fills the repository's two
         self.assertEqual(f.peer_message.grant_steward('claude', 'sc', f.EXPLICIT_TO, 'explicit', f.TS, source='explicit',
                                                       steward_seat=None)['status'], 'granted')
-        self.assertEqual(self.panel(self.B, ('x', True)), [('x', False, 'limited')])
+        real, seen_open = f.fleet_steward.session_liveness, {self.A[1], 'sc'}   # the limit counts only sessions seen open
+        with mock.patch.object(f.fleet_steward, 'session_liveness',
+                               side_effect=lambda h, sid, **kw: 'live' if sid in seen_open else real(h, sid, **kw)):
+            self.assertEqual(self.panel(self.B, ('x', True)), [('x', False, 'limited')])
         self.assertEqual((self.winners(), self.held(self.A), self.watching(), self.told_to(self.A)),
                          ({'x': self.A[1]}, {'x'}, [(self.A[1], 'x')], []))
 

@@ -34,7 +34,7 @@ HOST = ROOT / "utilities/session-shell/host.cjs"
 from fleet.config import ui_text  # noqa: E402
 
 NAMES = ("popup_board", "board_told", "board_no_steward", "board_notice_failed", "board_same", "board_changed", "board_failed",
-         "board_unread", "board_blank", "board_quick", "board_editor_failed")
+         "board_unread", "board_blank", "board_quick", "board_editor_failed", "board_busy", "board_unwritten")
 
 SCRIPT = r"""
 const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),cp=require('node:child_process'),assert=require('node:assert/strict');
@@ -84,6 +84,11 @@ const plain=v=>JSON.parse(JSON.stringify(v));
     c=host(lang,input.append);c.boardEdit();o=opened('x\n');c.answers.shift()(o);await until('the save is asked',()=>c.answers.length>0);
     c.answers.shift()({ok:false,reason:'changed',path:'/p/.agent_reports/board.md',copy:o.copy});await until('the note stands',()=>!c.editing());
     out[lang+'_changed']=rows(c)[0];out[lang+'_kept']=fs.readFileSync(o.copy,'utf8');out[lang+'_copy']=o.copy;
+    // 12-09 (part 2): another write held the board (busy), and a board that could not be written, are said as such; the copy stays.
+    for(const why of ['busy','board-unwritten']){
+      c=host(lang,input.append);c.boardEdit();o=opened('x\n');c.answers.shift()(o);await until('the save is asked',()=>c.answers.length>0);
+      c.answers.shift()({ok:false,reason:why,path:'/p/.agent_reports/board.md',copy:o.copy});await until('the note stands',()=>!c.editing());
+      out[lang+'_'+why]=rows(c)[0].replace(o.copy,'<copy>');assert(fs.existsSync(o.copy));}
     // The editor left it as it was, after a while: nothing is saved and its copy goes.
     c=host(lang,'true',2100);c.boardEdit();o=opened('x\n');c.answers.shift()(o);await until('the note stands',()=>!c.editing());
     assert.equal(c.asked.length,1);out[lang+'_same']=rows(c)[0];assert(!fs.existsSync(o.copy));
@@ -140,6 +145,10 @@ class BoardEdit(unittest.TestCase):
         self.assertEqual(out["ko_changed"], "저장 안 함: 그 사이 판이 바뀜 · 고친 글: " + out["ko_copy"])
         self.assertEqual(out["en_changed"], "not saved: the board changed meanwhile · your text: " + out["en_copy"])
         self.assertEqual((out["ko_kept"], out["en_kept"]), ("x\n- 새 일\n", "x\n- 새 일\n"))
+        self.assertEqual([out[lang + "_" + why] for lang in ("ko", "en") for why in ("busy", "board-unwritten")],
+                         ["저장 안 함: 다른 쓰기가 판을 쥐고 있음 · 고친 글: <copy>", "저장 못 함: 판을 쓰지 못함 · 고친 글: <copy>",
+                          "not saved: another write holds the board · your text: <copy>",
+                          "not saved: the board could not be written · your text: <copy>"])
         self.assertTrue(out["ko_quick"].startswith("편집기가 바로 끝남 · 사본은 그대로: "), out["ko_quick"])
         self.assertTrue(out["en_quick"].startswith("the editor ended at once · your copy stays: "), out["en_quick"])
         self.assertEqual([out[lang + "_" + k + "_copy"] for lang in ("ko", "en") for k in ("cq", "missing")], [True, False, True, False])
