@@ -546,15 +546,19 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   (`fleet.session_board.parse`, the one place the board is read): a `## ` heading (or a deeper one) is a part
   and each line under it, `- ` (`*`, `+`, `1.` too) or plain words, one item; the words before the first part, a `#` title and a comment are no
   item (a list line before the first part is an item of a part with no name); an indented line and a fenced block are the detail of the item
-  above them (how an older board is read); a Markdown link at an item's end, `[›](path)` or `[words](path)`, is the item's detail. Two
+  above them (how an older board is read; on a board whose fence is left open to its end a part's heading ends it), and a Setext underline
+  is none; a Markdown link at an item's end, `[›](path)` or `[words](path)` (a path in `<…>` or with matched parentheses or a title too; a
+  picture is none), is the item's detail. An item's
+  key is made of its line as written, so the panel's choice and a press on the records tab follow that line whatever other line goes. Two
   numbers: a line is 60 cells (the backlog title's), a part shows five; there is no limit on the whole board. A new board's parts are
   deadlines / your turn / decided / to read (the summary lines already say what is doing, next, waiting and done). An existing board is not
   moved: it reads as it stands, only drawn anew. Its popup is the STATUS popup's frame: the summary lines where STATUS has Fleet's lines, the
   `── board.md ──` rule, then the board as the STATUS list screen (`status-list.cjs`, the entries of `session_board.board_entries`): a part's
   name and count, one row per item cut with `…` (Enter opens its whole words in place, and an older item's detail under it), the sixth item
   on behind `+N more ▸`, and over a board that runs over one line, `! lines over 38 · hidden items 18 · one line 60 cells · 5 a part`. Enter on
-  an item with a link (` ›` at the row's right end) opens that file in the popup, the item's words over it, and Esc goes back to the list; the
-  backend opens it only under the artifact root (relative to it) or the repository, through no symbolic link, and says why otherwise. The
+  an item with a link (` ›` at the row's right end) opens that file in the popup, the item's whole words and detail lines over it, and Esc goes
+  back to the list; the backend opens it only under the artifact root (relative to it) or the repository, name by name with no symbolic
+  link on the way and no wait on a FIFO, and otherwise says why on the same screen, in place of the file. The
   file is never rewritten by the drawing. Every summary line is this repository's by one rule, the
   sessions whose folder is in it (a linked worktree too), never Fleet's project name: their TITLE · NOW, the session cards' next step, the
   questions they wait on (or whose route is this root's) and the open requests to them with `q` to the questions board, the routes recorded

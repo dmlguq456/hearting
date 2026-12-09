@@ -115,7 +115,7 @@ def done(root, args):
             print("  %s · %s" % (part["name"] or t("board.run.no_part"), _text(S.transcript._cut([(item["text"], None)], S.LINE_CELLS))))
         return 1
     part, item = found[0]
-    answer = S.drop_line(root, S.anchor(parts, item))
+    answer = S.drop_line(root, item["key"])
     if not answer.get("ok"):
         print(_refused(answer))
         return 1

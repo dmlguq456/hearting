@@ -6,8 +6,8 @@ writes the board meets its rule where they write:
 1. the line edits (``session_board.add_line`` / ``drop_line`` / ``change_line``): one line changed and every other byte kept; an add
    goes to its part's end, the first part, a new part at the board's end, or a new board made from the template; the bytes replaced
    are kept in one copy;
-2. an item is pointed at by its line as written and its order among the same lines in its part: gone or changed meanwhile, nothing
-   is written; another line changed meanwhile is no conflict, and the same line twice in a part is told by its order;
+2. an item is pointed at by its key (its part, its line as written and its order among the same lines there): gone or changed
+   meanwhile, nothing is written; another line changed meanwhile is no conflict, and the same line twice in a part is told by its order;
 3. the rule line: a new board carries it; a board without it gets it on top the first time a line edit writes it (once); reading
    never writes, and no drawing shows it;
 4. ``hearting run board``: the board as the person sees it, with the panel's counts; ``add`` refuses past 60 cells (Korean and wide
@@ -80,9 +80,9 @@ class Folder(unittest.TestCase):
         return self.board.read_bytes().decode("utf-8")
 
     def item(self, part, words, nth=1):
+        """The key of the ``nth`` item of ``part`` whose words are ``words`` (what the popup and the command point at)."""
         parts = session_board.parse(self.read())
-        found = [item for p in parts if p["name"] == part for item in p["items"] if item["text"] == words]
-        return session_board.anchor(parts, found[nth - 1])
+        return [item for p in parts if p["name"] == part for item in p["items"] if item["text"] == words][nth - 1]["key"]
 
     def run_board(self, *args, lang="ko"):
         env = {**os.environ, "AGENT_ARTIFACT_ROOT": str(self.root), "FLEET_NOW_LANG": lang}
@@ -136,12 +136,16 @@ class LineEdits(Folder):
         self.board.write_bytes(raw)
         session_board.add_line(str(self.root), "둘")
         self.assertEqual(self.board.read_bytes(), raw + "- 둘\r\n".encode("utf-8"))
+        # A byte order mark stays the board's first character when the rule line goes on top.
+        self.board.write_bytes("\ufeff## 마감\n- 하나\n".encode("utf-8"))
+        self.assertTrue(session_board.add_line(str(self.root), "둘")["headed"])
+        self.assertEqual(self.read(), "\ufeff" + HEAD_KO + "\n## 마감\n- 하나\n- 둘\n")
 
     def test_3_drop_and_change_one_line_by_its_words_and_order(self):
         self.write(HEAD_KO + "\n" + OLD)
         # The same line twice in a part: the second is pointed at by its order; its detail lines go with the first.
         second = self.item("사용자 차례", "같은 줄", 2)
-        self.assertEqual(second, {"part": second["part"], "raw": "- 같은 줄", "nth": 2})
+        self.assertEqual(second, self.item("사용자 차례", "같은 줄") + ":2")
         dropped = session_board.drop_line(str(self.root), second)
         self.assertEqual((dropped["ok"], dropped["part"], dropped["text"]), (True, "사용자 차례", "같은 줄"))
         self.assertEqual(self.read(), HEAD_KO + "\n" + OLD.replace("  자세한 줄\n- 같은 줄\n", "  자세한 줄\n"))

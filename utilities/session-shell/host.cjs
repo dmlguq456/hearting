@@ -429,7 +429,7 @@ function readAction(extra,operation='action',own=false) {
     worker.stdout.setEncoding('utf8');
     worker.stdout.on('data',bytes=>{
       if(settled)return;
-      raw+=bytes;if(Buffer.byteLength(raw)>262144){finish({ok:false,reason:'action-unavailable'});return;}   // (256 KiB: the backlog's list of titles is up to 200 KiB; every other answer is kept to 60 KiB by the backend)
+      raw+=bytes;if(Buffer.byteLength(raw)>262144){finish({ok:false,reason:'action-unavailable'});return;}   // (256 KiB: the backlog's list of titles and the memo board's list are up to 200 KiB, a heavier board answering its document; every other answer is kept to 60 KiB by the backend)
       if(raw.includes('\n'))try{finish(JSON.parse(raw.split('\n')[0]));}catch{finish({ok:false,reason:'action-unavailable'});}
     });
     worker.stdin.end(JSON.stringify({op:operation,binding:binding(),...extra})+'\n');
@@ -1496,18 +1496,16 @@ function popupBack(){
   if(!t||!listed(t.kind)||!t.listing||t.screen!=='full'&&t.screen!=='link')return false;
   statusBack(t);return true;
 }
-// 12-09 (sian 1209 §3.3): Enter on a board item that ends in a link opens that file in the popup, the item's whole words over it; Esc or
-// Enter goes back to the list, on that item. The backend reads it only under the artifact root or the repository and through no
-// symbolic link; one it does not open says why, with the link as written.
+// 12-09 (sian 1209 §3.3): Enter on a board item that ends in a link opens that file in the popup, the item's whole words and detail lines
+// over it; Esc or Enter goes back to the list, on that item. The backend reads it only under the artifact root or the repository and
+// through no symbolic link; one it does not open is the same screen, the words why in place of the file. No answer: the popup's own word.
 function boardLink(t,key){
   t.listScroll=t.scroll;t.screen='link';t.scroll=0;t.linkRows=null;t.linkError='';
   const columns=Math.max(20,Math.min(200,t.width-4)),selected=selection;
   readAction({kind:POPUP_KIND.BOARD,columns,open:key,page:false,rows:6,cwd:process.cwd(),routes:statusRoutes(),status:statusHeld(),part:'link'},'popup',true).then(result=>{
     if(selected!==selection||table!==t||t.screen!=='link')return;
     if(result?.ok)t.linkRows=tableParts(result);
-    else{const link=typeof result?.link==='string'?result.link:'';
-      t.linkError=result?.reason==='link-outside'?label('board_link_outside','not opened: outside the artifact root and the repository · {path}').replace('{path}',link)
-        :link?label('board_link_unread','could not read · {path}').replace('{path}',link):label('popup_unread','could not read');}
+    else t.linkError=label('popup_unread','could not read');
     queueDisplay();
   });
   queueDisplay();
