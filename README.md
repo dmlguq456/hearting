@@ -289,7 +289,10 @@ session, or a restart. The daily check follows the latest release. To pin a
 release or skip scheduled checks, use that release's installer with
 `--no-auto-update`; `hearting update --version <tag>` also pins a release.
 `hearting update --version latest` follows new releases again; an install from
-an earlier installer, which pinned its own release, needs it once. The checksum
+an earlier installer, which pinned its own release, needs it once. On macOS, an
+install from v4.105.2 or earlier needs `hearting update` run by hand twice: its
+daily check ran as a throttled background job that could not finish an update,
+and the second run registers it again as a standard job. The checksum
 detects transfer or asset corruption; publisher authenticity rests on this
 repository's GitHub Releases over HTTPS, and there is no separate signature.
 

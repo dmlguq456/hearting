@@ -416,12 +416,18 @@ def managed_status() -> Optional[dict]:
     state = _load_state()
     if state is None:
         return None
+    failure = state.get("auto_update_failure")
+    if not (isinstance(failure, dict) and all(
+        isinstance(failure.get(key), str) for key in ("at", "reason", "detail")
+    )):
+        failure = None
     return {
         "channel": "managed-release",
         "version": state["version"],
         "release_root": state["release_root"],
         "runtimes": list(state["runtimes"]),
         "pinned_version": state.get("pinned_version"),
+        "auto_update_failure": failure,
     }
 
 
@@ -1236,9 +1242,15 @@ def _activate_release(root: Path, runtimes: Iterable[str]) -> dict:
     )
     env = os.environ.copy()
     env["AGENT_HOME"] = str(root)
-    result = subprocess.run(
-        command, env=env, capture_output=True, text=True, timeout=300
-    )
+    try:
+        result = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=300
+        )
+    except subprocess.TimeoutExpired as exc:
+        # The expired command's text carries the release and home paths.
+        raise DistributionError(
+            f"runtime activation timed out after {exc.timeout:g}s"
+        ) from exc
     try:
         report = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -1316,6 +1328,7 @@ def _activation_failure_detail(stdout: str, stderr: str) -> str:
         for char in selected
     )
     selected = re.sub(r"\s+", " ", selected).strip()
+    selected = re.sub(r"(?i)\b(bearer)\s+[^\s,;]+", r"\1 [REDACTED]", selected)
     assignment = re.compile(
         r"(?i)\b(token|password|secret|authorization|api[-_]?key)\b"
         r"(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;?&#]+)"
@@ -5682,6 +5695,7 @@ def _install_or_update(
                 previous_state["channel"] = channel
                 previous_state["pinned_version"] = pinned_version
                 previous_state["last_checked_at"] = _utc_now()
+                previous_state.pop("auto_update_failure", None)
                 state_postimage = _write_distribution_state(
                     previous_state, expected=previous_state_leaf
                 )
@@ -6107,16 +6121,81 @@ def _handled_runtimes(runtimes: Optional[Iterable[str]]) -> list[str]:
         return []
 
 
+# Fixed reason words for a failed scheduled update, first match wins.
+_UPDATE_FAILURE_REASONS = (
+    ("rollback-incomplete", "rollback was incomplete"),
+    ("activation-timeout", "runtime activation timed out"),
+    ("activation-failed", "runtime activation failed"),
+    ("release-unavailable", "release request failed"),
+    ("release-unavailable", "release download failed"),
+    ("release-unavailable", "invalid release metadata"),
+)
+
+
+def _short_path(text: str) -> str:
+    """The memory exchange's `_short_where` rule: home, a top-level dir, or `/…`."""
+    target = Path(text)
+    with contextlib.suppress(OSError, RuntimeError):
+        for home in (_home(), _home().resolve(strict=False)):
+            if target == home:
+                return "~"
+            if home in target.parents:
+                return "~/…"
+    return text if len(target.parts) <= 2 else "/…"
+
+
+def _record_update_failure(error: BaseException, started: str) -> None:
+    """Keep when and why the scheduled update failed in the install state.
+
+    Only a fixed reason word and one short line with secrets redacted and every
+    absolute path shortened are kept; a message of several lines is joined so
+    its first, the cause, stays. A later successful update writes the state
+    without them, and an update that succeeded after this one `started` (one
+    run by hand that waited for the lock) is not written over. Never raises:
+    the failure itself is what is reported.
+    """
+    message = " ".join(line.strip() for line in str(error).splitlines() if line.strip())
+    reason = next(
+        (word for word, text in _UPDATE_FAILURE_REASONS if text in message),
+        "update-failed",
+    )
+    detail = re.sub(
+        r"(?<![\w.~])/[^\s'\"`,;:()\[\]{}<>]*",
+        lambda match: _short_path(match.group(0)),
+        _activation_failure_detail("", message[:1000]),
+    )[:200]
+    with contextlib.suppress(Exception):
+        with _distribution_lock():
+            state = _load_state()
+            if not state:
+                return
+            with contextlib.suppress(TypeError, ValueError):
+                checked = dt.datetime.fromisoformat(state.get("last_checked_at"))
+                if checked > dt.datetime.fromisoformat(started):
+                    return
+            state["auto_update_failure"] = {
+                "at": _utc_now(), "reason": reason, "detail": detail,
+            }
+            _write_distribution_state(state)
+
+
 def update(
     version: Optional[str] = None,
     runtimes: Optional[Iterable[str]] = None,
     automatic: bool = False,
     force_prune_unproven: bool = False,
 ) -> dict:
+    started = _utc_now()
     handled = _handled_runtimes(runtimes)
     token = _list_refresh_begin(handled)
     try:
-        result = _update_release(version, runtimes, automatic, force_prune_unproven)
+        try:
+            result = _update_release(version, runtimes, automatic, force_prune_unproven)
+        except Exception as exc:
+            # No one reads a scheduled run's output; a run by hand says it on the terminal.
+            if automatic:
+                _record_update_failure(exc, started)
+            raise
         lines, written = _model_follow_pass(handled)
         if written and isinstance(result, dict):
             try:
@@ -6152,7 +6231,8 @@ def _update_release(
                 "runtimes": [],
                 "skipped": {},
                 "session_action": {},
-            }
+            },
+            automatic,
         )
     if version is None:
         requested_version = pinned_version if channel == "pinned" else "latest"
@@ -6173,7 +6253,8 @@ def _update_release(
             channel=channel,
             pinned_version=pinned_version,
             force_prune_unproven=force_prune_unproven,
-        )
+        ),
+        automatic,
     )
 
 
@@ -6330,16 +6411,25 @@ def _launch_agent_path() -> Path:
     return _home() / "Library/LaunchAgents/com.hearting.update.plist"
 
 
+# launchd throttles a `Background` job's CPU and I/O so hard that on a real Mac
+# the runtime activation ran past its 300 s bound (over 480 s; 23 s as
+# `Standard`) and every scheduled update rolled back. `Standard` is launchd's
+# default class, the one a job without ProcessType gets.
+_LAUNCH_AGENT_TEMPLATE = {
+    "Label": "com.hearting.update",
+    "RunAtLoad": False,
+    "StartInterval": 86400,
+    "ProcessType": "Standard",
+}
+
+
 def _write_launch_agent() -> Path:
     path = _launch_agent_path()
     before = _owned_scheduler_state(path, "launch-agent")
     payload = plistlib.dumps(
         {
-            "Label": "com.hearting.update",
+            **_LAUNCH_AGENT_TEMPLATE,
             "ProgramArguments": [str(launcher_path()), "update", "--auto"],
-            "RunAtLoad": False,
-            "StartInterval": 86400,
-            "ProcessType": "Background",
             "EnvironmentVariables": _scheduler_environment(),
         },
         fmt=plistlib.FMT_XML,
@@ -6347,6 +6437,45 @@ def _write_launch_agent() -> Path:
     )
     _atomic_bytes(path, payload, 0o644, expected=before)
     return path
+
+
+def _refresh_launch_agent() -> dict:
+    """Keep an owned LaunchAgent on the current template and registered.
+
+    As with the systemd service, the baked ProgramArguments and
+    EnvironmentVariables stay. launchd only reads a plist when the job is
+    bootstrapped, so a changed plist is registered again (`refreshed`), and a
+    current one launchd does not hold, left so by a `bootstrap` that failed
+    after its `bootout`, is bootstrapped (`registered`). One attempt per call,
+    under the distribution lock, so a scheduled run is never stopped
+    mid-transaction. A missing or foreign plist is left untouched (`absent`,
+    `skipped`); an owned one this could not register is `configured-manual`.
+    """
+
+    path = _launch_agent_path()
+    state = _owned_scheduler_state(path, "launch-agent")
+    result = {"kind": "launch-agent", "files": [str(path)]}
+    if state.kind == "missing":
+        return {**result, "status": "absent"}
+    domain = f"gui/{os.getuid()}"
+    status = "registered"
+    try:
+        current = plistlib.loads(path.read_bytes())
+        wanted = {**current, **_LAUNCH_AGENT_TEMPLATE}
+        if wanted == current and _probe_command(
+            ["launchctl", "print", f"{domain}/com.hearting.update"]
+        )[0]:
+            return {**result, "status": "current"}
+        with _distribution_lock():
+            if wanted != current:
+                payload = plistlib.dumps(wanted, fmt=plistlib.FMT_XML, sort_keys=True)
+                _atomic_bytes(path, payload, 0o644, expected=state)
+                _run_scheduler(["launchctl", "bootout", domain, str(path)])
+                status = "refreshed"
+            active, detail = _run_scheduler(["launchctl", "bootstrap", domain, str(path)])
+    except Exception as exc:  # launchctl that cannot run, a write or lock refused
+        active, detail = False, str(exc)
+    return {**result, "status": status if active else "configured-manual", "detail": detail}
 
 
 def _run_scheduler(command: list[str]) -> tuple[bool, str]:
@@ -6627,19 +6756,26 @@ def _refresh_systemd_timer() -> dict:
     }
 
 
-def _refresh_update_timer(result: dict) -> dict:
-    if scheduler_kind() != "systemd-user":
-        result["timer_refresh"] = {
-            "status": "not-applicable",
-            "kind": scheduler_kind(),
-        }
+def _refresh_update_timer(result: dict, automatic: bool = False) -> dict:
+    kind = scheduler_kind()
+    refresh = {
+        "systemd-user": _refresh_systemd_timer,
+        "launch-agent": _refresh_launch_agent,
+    }.get(kind)
+    if refresh is None:
+        result["timer_refresh"] = {"status": "not-applicable", "kind": kind}
+        return result
+    if automatic and kind == "launch-agent":
+        # Registering the job again stops its running process, which is this
+        # scheduled run. The next update run by hand moves it.
+        result["timer_refresh"] = {"status": "deferred", "kind": kind}
         return result
     try:
-        result["timer_refresh"] = _refresh_systemd_timer()
+        result["timer_refresh"] = refresh()
     except Exception as exc:  # a scheduler refresh must not fail an update
         result["timer_refresh"] = {
             "status": "skipped",
-            "kind": "systemd-user",
+            "kind": kind,
             "detail": str(exc),
         }
     return result
