@@ -1064,11 +1064,15 @@ def shell_rows(raw, now=None):
     """12-08 (the person: "그 세션이 돌리는 쉘이나 명령들이 패널에 떴으면", then "작업 탭에 SHELL 상자"): the work tab's SHELL box rows
     from the producer's ``session_shells`` (running first, a finished one for Fleet's 15 minutes). Its mark (``⠋`` running, ``✓`` exit
     0, ``✕ <code>`` (``✕`` without one), ``◌`` unknown), its name (the description, else the redacted command, else the Codex cell),
-    its time (elapsed, or how long it took), the output's last lines and the popup's command, start time and output file."""
+    its time (elapsed, or how long it took), the output's last lines and the popup's command, start time and output file.
+    12-09 (the person: "실제 쉘파일 명령어나 종류 같은 것들도 함께 표시해서 두줄 정도가 뜨게끔 해줘."): its second row's values, the kind
+    (``background``, ``Bash``, ``exec_command``, ``write_stdin``, ``exec``, ``shell``, worded; none where the producer did not tell it)
+    and, where the name is the description, the redacted command (``detail``); a name that is the command already is not repeated."""
     import time
     from .session_line import elapsed_text, when_text
     now = time.time() if now is None else now
     clean = lambda value: sanitize_title(str(value))[:320] if isinstance(value, str) else ""
+    kinds = ("background", "bash", "exec_command", "write_stdin", "exec", "shell")
     rows = []
     for job in raw if isinstance(raw, list) else ():
         if not isinstance(job, dict) or job.get("state") not in ("running", "done", "unknown"):
@@ -1078,10 +1082,12 @@ def shell_rows(raw, now=None):
             ("✕" + (" %d" % code if code else ""), "g_dead") if job.get("failed") is True or code else ("✓", "lvl_g"))
         seconds = (job.get("elapsed_s") if job["state"] == "done" else
                    int(now - started) if type(started) in (int, float) and started <= now else None)
-        cell = clean(job.get("cell"))
+        cell, described = clean(job.get("cell")), clean(job.get("description"))
         rows.append({"state": job["state"], "mark": mark, "mark_key": key,
-                     "name": clean(job.get("description")) or clean(job.get("command"))
+                     "name": described or clean(job.get("command"))
                      or ui_text("fleet.session_panel.shell_cell") + (" " + cell if cell else ""),
+                     "kind": ui_text("fleet.session_panel.shell_kind_" + job["kind"]) if job.get("kind") in kinds else "",
+                     "detail": clean(job.get("command")) if described else "",
                      "time": ("%ds" % seconds if seconds < 60 else elapsed_text(seconds // 60))
                      if type(seconds) is int and seconds >= 0 else "",
                      "command": clean(job.get("command")), "started": when_text(started, now), "output": clean(job.get("output")),

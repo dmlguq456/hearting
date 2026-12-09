@@ -1675,7 +1675,7 @@ def _valid_shells(value):
     text = lambda x: x is None or isinstance(x, str) and len(x) <= 320 and x.isprintable()
     number = lambda x: x is None or isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
     row_ok = lambda r: (isinstance(r, dict) and r.get("state") in ("running", "done", "unknown") and isinstance(r.get("failed"), bool)
-                        and all(text(r.get(k)) for k in ("description", "command", "cell", "output"))
+                        and all(text(r.get(k)) for k in ("description", "command", "kind", "cell", "output"))
                         and all(number(r.get(k)) for k in ("exit", "started_at", "completed_at", "elapsed_s"))
                         and isinstance(r.get("tail"), list) and len(r["tail"]) <= 3 and all(isinstance(x, str) and text(x) for x in r["tail"]))
     kept, room = {}, _CACHE_MAX_BYTES // 8
