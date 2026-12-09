@@ -3682,15 +3682,23 @@ def previous_transcript_line(harness: str, sid: str, location, t=None) -> str:
 
 
 def _board_line(card: dict, t) -> str:
-    """12-08: the project's memo board, where it stands: one line, so the agent knows where the board it may edit is."""
+    """12-08: the project's memo board, when it stands: one line. 12-09 (sian SIAN-PANEL-BOARD-SKIM-1209 §3.4): its rule and the
+    command that shows and writes it in place of its path, and what runs over now (the board read by the panel's one rule)."""
     try:
         tools = str(Path(__file__).resolve().parents[1] / "tools")
         if tools not in sys.path:
             sys.path.insert(0, tools)
+        from fleet import session_board
         from fleet.collectors.project_status import artifact_root
         root = artifact_root(str(card.get("cwd") or "")) if card.get("cwd") else None
-        board = os.path.join(root, "board.md") if root else ""
-        return "\n" + t("tidy.card.board", path=board) if board and os.path.isfile(board) else ""
+        parts = session_board.read_parts(root) if root else None
+        if parts is None:
+            return ""
+        tally = session_board.counts(parts)
+        said = " · ".join(t(name, n=tally[key]) for key, name in (("over", "fleet.board.over"), ("hidden", "fleet.board.hidden"))
+                          if tally[key])
+        return "\n" + t("tidy.card.board", cells=session_board.LINE_CELLS, items=session_board.PART_ITEMS,
+                        now=" · " + t("tidy.card.board_now", said=said) if said else "")
     except Exception:  # noqa: BLE001 -- the card is injected without the line
         return ""
 

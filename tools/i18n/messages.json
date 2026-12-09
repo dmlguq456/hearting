@@ -2,6 +2,94 @@
  "schema": 1,
  "note": "User-facing text. Korean entries match the pre-catalog strings byte for byte. {name} fields are filled by str.format.",
  "messages": {
+  "board.run.added": {
+   "en": "Added · {part}",
+   "ko": "넣음 · {part}"
+  },
+  "board.run.big": {
+   "en": "The board is over 48 KiB, so this command does not write it; shorten the file: {path}",
+   "ko": "판이 48 KiB를 넘어 이 명령으로는 쓰지 않습니다. 파일을 직접 줄이세요: {path}"
+  },
+  "board.run.busy": {
+   "en": "Another write holds the board, or it keeps changing. Nothing written",
+   "ko": "다른 쓰기가 판을 쥐고 있거나 판이 계속 바뀝니다. 쓰지 않음"
+  },
+  "board.run.changed": {
+   "en": "That line changed meanwhile; look at the board again. Nothing written",
+   "ko": "그 줄이 그 사이 바뀌었습니다. 판을 다시 보고 하세요. 쓰지 않음"
+  },
+  "board.run.dropped": {
+   "en": "Removed · {part} · {text}",
+   "ko": "지움 · {part} · {text}"
+  },
+  "board.run.file": {
+   "en": "File: {path}",
+   "ko": "파일: {path}"
+  },
+  "board.run.full": {
+   "en": "part '{part}' {n}/{items} · {hidden} hidden on the board",
+   "ko": "칸 '{part}' {n}/{items} · {hidden}개는 판에서 숨음"
+  },
+  "board.run.headed": {
+   "en": "put the rule line on top of the board",
+   "ko": "판 맨 위에 규칙 한 줄을 넣음"
+  },
+  "board.run.link": {
+   "en": "Cannot open the link: {link} (only a file that stands under the artifact root or in the repository). Nothing written",
+   "ko": "링크를 열 수 없습니다: {link} (artifact root나 저장소 안에 있는 파일만). 쓰지 않음"
+  },
+  "board.run.long": {
+   "en": "{cells} cells. Keep it to {limit} and put the detail in a file with --link. Nothing written",
+   "ko": "{cells}칸입니다. {limit}칸으로 줄이고 자세한 것은 --link 파일로. 쓰지 않음"
+  },
+  "board.run.made": {
+   "en": "made the board from the template: {path}",
+   "ko": "판을 틀로 만듦: {path}"
+  },
+  "board.run.many": {
+   "en": "{n} lines start with '{prefix}'. Nothing removed · point at one with a longer start or --part PART:",
+   "ko": "줄 앞부분 '{prefix}'에 맞는 줄이 {n}개입니다. 지우지 않음 · 더 긴 앞부분이나 --part 칸으로 하나만 가리키세요:"
+  },
+  "board.run.new_part": {
+   "en": "a new part at the board's end",
+   "ko": "새 칸을 판 끝에 만듦"
+  },
+  "board.run.no_match": {
+   "en": "No line starts with '{prefix}'. Nothing removed",
+   "ko": "줄 앞부분 '{prefix}'에 맞는 줄이 없습니다. 지우지 않음"
+  },
+  "board.run.no_part": {
+   "en": "(no part)",
+   "ko": "(칸 없음)"
+  },
+  "board.run.none": {
+   "en": "No board yet: {path}",
+   "ko": "메모판이 아직 없습니다: {path}"
+  },
+  "board.run.none_hint": {
+   "en": "To write: hearting run board add \"<one line>\" [--part PART] [--link FILE] (the board is made from the template first)",
+   "ko": "쓰기: hearting run board add \"<한 줄>\" [--part 칸] [--link 파일] (판은 틀로 만든 뒤 넣음)"
+  },
+  "board.run.not_read": {
+   "en": "The line would not be read as an item where it goes (look at the part names and code fences). Nothing written",
+   "ko": "이 줄은 넣는 자리에서 항목으로 읽히지 않습니다(칸 이름과 코드 블록을 보세요). 쓰지 않음"
+  },
+  "board.run.nothing": {
+   "en": "nothing written",
+   "ko": "쓰지 않음"
+  },
+  "board.run.one_line": {
+   "en": "One line of words only (it is empty or has a line break). Nothing written",
+   "ko": "글 한 줄만 받습니다(비었거나 줄바꿈이 있음). 쓰지 않음"
+  },
+  "board.run.rule": {
+   "en": "Rule: one-line items (- ) under parts (## ) · one line {cells} cells · {items} a part · the detail in a file with --link · add \"<one line>\" [--part PART] · done \"<line start>\"",
+   "ko": "규칙: 칸(## ) 아래 한 줄 항목(- ) · 한 줄 {cells}칸 · 칸마다 {items}개 · 자세한 것은 --link 파일 · 더하기 add \"<한 줄>\" [--part 칸] · 지우기 done \"<줄 앞부분>\""
+  },
+  "board.run.unreadable": {
+   "en": "Cannot read the board: {path}",
+   "ko": "메모판을 읽지 못함: {path}"
+  },
   "completion.artifact": {
    "en": "Artifact: {path}",
    "ko": "산출물: {path}"
@@ -877,6 +965,10 @@
   "fleet.board.fold": {
    "en": "fold",
    "ko": "접기"
+  },
+  "fleet.board.head": {
+   "en": "<!-- Board: a board to skim. Write one-line items (- ) under parts (## ) only. One line {cells} cells, {items} a part. The detail goes in a file linked at the line's end, [›](file). To write: hearting run board -->",
+   "ko": "<!-- 메모판: 훑어보는 판입니다. 칸(## ) 아래 한 줄 항목(- )만 씁니다. 한 줄 {cells}칸, 칸마다 {items}개. 자세한 것은 줄 끝에 [›](파일). 쓰기: hearting run board -->"
   },
   "fleet.board.hidden": {
    "en": "hidden items {n}",
@@ -3607,8 +3699,12 @@
    "ko": "갱신 {count}"
   },
   "tidy.card.board": {
-   "en": "Project board (the person and the agents edit it together): {path}",
-   "ko": "프로젝트 메모판(사용자와 에이전트가 함께 고침): {path}"
+   "en": "Project board: one line {cells} cells · {items} a part · see and write it with hearting run board{now}",
+   "ko": "프로젝트 메모판: 한 줄 {cells}칸 · 칸마다 {items}개 · hearting run board로 보고 씀{now}"
+  },
+  "tidy.card.board_now": {
+   "en": "now {said}",
+   "ko": "지금 {said}"
   },
   "tidy.card.cut": {
    "en": "…(rest omitted)",
