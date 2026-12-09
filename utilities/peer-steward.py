@@ -36,6 +36,7 @@ callers that go through this module. `split_module_fixture.patch_split` and
 `set_split` reach this file and every part that binds the name.
 """
 import argparse
+import calendar
 import contextlib
 import datetime
 import errno
@@ -839,14 +840,19 @@ def _recorded_target_server(from_harness, from_sid, to):
 
 
 def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pane=None,
-                   target_cwd=None, steward_seat=_SEAT_UNPROVEN, server=None, admit=None, chosen=None):
+                   target_cwd=None, steward_seat=_SEAT_UNPROVEN, server=None, admit=None, chosen=None, aimed=None):
     """F-100c-2 — the ONE place `source=watch` steward evidence is written: after
     the shared observer answered about a real target (`wait` returned a typed state other than
     agent-not-found, or `watch` armed its watcher). The `kind=watch` ledger row itself
     is only the message; `record` never marks (review round 1, #1/#2). ``server`` is the
     Herdr server the pane was seen on: the entry keeps it as `start` does, so the check
     reads that server's window list for it. A server already recorded for this target on
-    this same pane (:func:`_recorded_target_server`) stays; ``server`` fills only none."""
+    this same pane (:func:`_recorded_target_server`) stays; ``server`` fills only none. An entry
+    the steward still has under an old ID of the target's row (a person's /clear with no watch to
+    move it: Fleet's `target_aim`) is this target's: the grant renews it under this ID with its
+    record (12-09), judged on the native registry's rows (the grant asks Herdr nothing; an ID with
+    a row of its own there is its own target, #2213). ``aimed``: a wait's rule, locked here so its
+    admission under the grant lock reads no screen."""
     if from_identity is not None:
         from_sid, from_harness = from_identity[0], from_identity[1]
     else:
@@ -862,9 +868,14 @@ def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pa
     # asking Herdr about other panes (`_steward_seat`); `watch` has already done so.
     if steward_seat is _SEAT_UNPROVEN:
         steward_seat = _steward_seat(from_harness, from_sid)
+    same, fleet = None, peer_message._fleet_steward()
+    with contextlib.suppress(Exception):  # unread, the entry under this ID alone is renewed (as before)
+        same = fleet.target_aim(to["harness"], sid, whole=False) if fleet and sid else None
+    if aimed is not None:
+        aimed.lock()  # under the grant lock, no screen read
     result = peer_message.grant_steward(from_harness, from_sid, to, "watch", _utc_now(),
                                         source="watch", target_cwd=target_cwd,
-                                        steward_seat=steward_seat, admit=admit, chosen=chosen)
+                                        steward_seat=steward_seat, admit=admit, chosen=chosen, same=same)
     _print_steward_limited(result)
     return result
 
@@ -902,12 +913,33 @@ def _observe_target(payload, target, *, server=None):
     return native_state, current, 0, None
 
 
-def _names_target(steward, harness, sid, pane=None):
-    """Whether ``steward`` (``(sid, harness)``) names this target now: an entry of its marker (under the target's ID, or a
-    launch entry on its window), else one a role it holds after its own /clear carries. Unreadable: None."""
-    mine = lambda e: isinstance(e, dict) and e.get("harness") == harness and (  # noqa: E731
-        e.get("session_id") == sid or bool(pane) and not e.get("session_id") and e.get("pane") == pane)
+def _aims_at(harness, sid, screens=None):
+    """Fleet's one rule naming an entry or a watch's agent this target, the row it shows (`target_aim`: after a person's
+    /clear, an old ID with no row of its own is the target's), on the screen's rows read at most once per harness
+    (``screens`` shares that read: a panel SAVE's releases; a wait as it begins and under the grant lock)."""
+    fleet = peer_message._fleet_steward()
+    if fleet is None:  # no Fleet: the target's own ID alone
+        aimed = lambda e: isinstance(e, dict) and e.get("harness") == harness and bool(sid) and e.get("session_id") == sid  # noqa: E731
+        aimed.lock = lambda: None
+        return aimed
+    screens, lineage = {} if screens is None else screens, fleet.Lineage()  # one lineage read for the pass
+    return fleet.target_aim(harness, sid, lambda: screens[harness] if harness in screens else screens.setdefault(
+        harness, _live_keys(harness, lineage)), lineage)
+
+
+def _watch_agent(record):
+    """A watch's (its arm, receipt or reference) agent on the server it watches: what `_aims_at` reads its window by."""
+    return {"server": (record or {}).get("server"), **((record or {}).get("agent") or {})}
+
+
+def _names_target(steward, harness, sid, pane=None, aimed=None):
+    """Whether ``steward`` (``(sid, harness)``) names this target now: an entry of its marker (under the target's ID or an
+    old one of its row, ``aimed`` (`_aims_at`), or a launch entry on its window), else one a role it holds after its own
+    /clear carries. Unreadable: None."""
     try:
+        aimed = aimed or _aims_at(harness, sid)
+        mine = lambda e: isinstance(e, dict) and (aimed(e) or e.get("harness") == harness and (  # noqa: E731
+            bool(pane) and not e.get("session_id") and e.get("pane") == pane))
         holder = {"harness": steward[1], "sid": steward[0]}
         return any(map(mine, peer_message.steward_evidence_targets(_read_json(peer_message.steward_marker_path(
             steward[1], steward[0]))))) or any(mine(entry) for row in peer_message.open_roles_of(steward[1], steward[0])
@@ -916,10 +948,11 @@ def _names_target(steward, harness, sid, pane=None):
         return None
 
 
-def _target_watches(steward, harness, sid, ids=None):
-    """``{watch_id: why}`` for ``steward``'s (``(sid, harness)``) watches on this target: why each ended or is ending (its
-    receipt's, else its end request's reason), None while open. ``ids``: those alone, read again (under the grant lock);
-    else one listing of the watch folder, an arm `.steward-index.json` gives another steward left unread. None: unreadable."""
+def _target_watches(steward, harness, sid, ids=None, aimed=None):
+    """``{watch_id: why}`` for ``steward``'s (``(sid, harness)``) watches on this target (``aimed``, `_aims_at`: an old ID of
+    its row too): why each ended or is ending (its receipt's, else its end request's reason), None while open. ``ids``:
+    those alone, read again (under the grant lock); else one listing of the watch folder, an arm `.steward-index.json`
+    gives another steward left unread. None: unreadable."""
     root = _watch_root()
     if ids is None:
         try:
@@ -933,13 +966,17 @@ def _target_watches(steward, harness, sid, ids=None):
         ids = {name[: -len(".receipt.json") if name.endswith(".receipt.json") else -len(".json")] for name in names
                if name.endswith(".json") and not name.endswith((".ack.json", ".observation.json"))}
         ids = [watch_id for watch_id in ids if (known.get(watch_id) or [steward[1], steward[0]])[:2] == [steward[1], steward[0]]]
-    found = {}
+    found, aimed = {}, aimed or _aims_at(harness, sid)
     for watch_id in ids:
         paths = _watch_paths(watch_id, root)
         receipt, pending = _read_json(paths.receipt), _read_json(paths.observation) or {}
         seen = receipt if isinstance(receipt, dict) else _read_json(paths.arm) or {}
-        if (((seen.get("steward") or {}).get("harness"), (seen.get("steward") or {}).get("session_id")) == (steward[1], steward[0])
-                and ((seen.get("agent") or {}).get("harness"), (seen.get("agent") or {}).get("session_id")) == (harness, sid)):
+        try:
+            ours = (((seen.get("steward") or {}).get("harness"), (seen.get("steward") or {}).get("session_id"))
+                    == (steward[1], steward[0]) and aimed(_watch_agent(seen)))
+        except Exception:  # noqa: BLE001 - the lineage or a window's ledger unread
+            return None
+        if ours:
             found[watch_id] = (receipt.get("reason") or "-" if isinstance(receipt, dict)
                                else pending.get("reason") or "-" if pending.get("state") == "terminal_pending" else None)
     return found
@@ -965,9 +1002,11 @@ def cmd_wait(args):
         return _unavailable("native-session-unresolved")
     # Chosen as it begins: an answer after the steward let go of the target meanwhile (a panel takeover, its own release:
     # its entry gone, or a watch of its on the target not yet ending as the wait began released since) takes nothing back,
-    # and one landing as a takeover runs is no newer than the claim taking it over. Unreadable as it begins: named.
-    begun, me = _utc_now(), _current_session_identity()
-    named, ended = _names_target(me, harness, sid, pane) is not False, _target_watches(me, harness, sid)
+    # and one landing as a takeover runs is no newer than the claim taking it over. Unreadable as it begins: named. Its
+    # entry or watch on an old ID of the target's row (a person's /clear) is on the target, by the rule a takeover lets go
+    # by (`_aims_at`), the screen read here once and never under the grant lock.
+    begun, me, aimed = _utc_now(), _current_session_identity(), _aims_at(harness, sid)
+    named, ended = _names_target(me, harness, sid, pane, aimed) is not False, _target_watches(me, harness, sid, aimed=aimed)
     try:
         payload = terminal_surface.wait_native(
             harness, sid, args.until, args.timeout, pane=pane, server=server)
@@ -990,13 +1029,20 @@ def cmd_wait(args):
         state = "unknown"
     if state != "unknown":
         # Its watches on the target not ending as the wait began, listed here and read again under the grant lock alone.
-        since = _target_watches(me, harness, sid)
+        since = _target_watches(me, harness, sid, aimed=aimed)
         since = None if since is None or ended is None else [watch_id for watch_id in since if not ended.get(watch_id)]
+
+        def admit():  # it names the target now; or named none as it began and has let none of those watches go since
+            if _names_target(me, harness, sid, pane, aimed) is True:
+                return True
+            if named or since is None:
+                return False
+            watches = _target_watches(me, harness, sid, since, aimed=aimed)
+            return watches is not None and _TARGET_RELEASED not in watches.values()
         _mark_observed(harness, sid, agent.get("name") or target,
                        pane=agent.get("pane_id") or pane,
                        target_cwd=agent.get("cwd"), server=agent.get("server") or server,
-                       admit=lambda: _names_target(me, harness, sid, pane) is True or not (named or since is None or (
-                           _TARGET_RELEASED in _target_watches(me, harness, sid, since).values())), chosen=begun)
+                       admit=admit, chosen=begun, aimed=aimed)
     print(_typed_line(state, harness, sid, agent.get("name") or target,
                       agent.get("pane_id") or pane or "-"))
     return 2 if state == "session-ended" else 0
@@ -3551,30 +3597,19 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
 _ARMING = []  # the seat claims this process's `watch` holds now: a follow set off there would wait on its own
 
 
-def _live_keys(harness):
+def _live_keys(harness, lineage=None):
     """The rows the screen draws for ``harness``, read once (Fleet's `_projection_sessions`: Herdr's, or the
-    registry's alone when Herdr does not answer), each with the IDs it joins and its lineage's end then."""
-    import dispatch_seat_handover as handover
+    registry's alone when Herdr does not answer), each with the IDs it joins and its lineage's end then (`row_keys`,
+    on ``lineage``: the pass's one read)."""
     fleet = peer_message._fleet_steward()
-    return {row.session_id: ({sid for h, sid in fleet._session_keys(row) if h == harness}, handover.chain_end(
-        harness, row.session_id)[0]) for row in (fleet._projection_sessions() if fleet else ()) if row.harness == harness
-        and row.session_id}
-
-
-def _own_row(rows, harness, lineage, sid):
-    """Whether the screen (`_live_keys`) draws ``sid`` a row of its own: one joining no confirmed successor of it
-    (Herdr still naming a cleared window by its old ID), unless it ended its lineage then and is succeeded now."""
-    import dispatch_seat_handover as handover
-    (joins, then), end = rows.get(sid, (None, None)), lineage(sid)
-    return joins is not None and (then != sid or end == sid) and not (end != sid and any(
-        other != sid and handover.seat_chain_contains(harness, sid, other) for other in joins))
+    return fleet.row_keys(harness, fleet._projection_sessions(), lineage or fleet.Lineage()) if fleet else {}
 
 
 def _follow_successor(watch_id, arm, receipt, again=None, told=None):
     """Scene 5 (a target's /clear): a watch ended by a confirmed successor goes on at the end of
     its lineage, armed for the living steward holding it now (after the steward's own /clear, its
     successor) with the same until, wake and seat, while that steward still names its new ID or an
-    old one with no row of its own (`_own_row`); that entry moves to the new ID. Asked again
+    old one with no row of its own (Fleet's `own_row`); that entry moves to the new ID. Asked again
     under the grant lock: a release first refuses it, and the new watch ends released. A hook
     wake rides the courier, as a panel watch's does. A panel watch's second notice (`again`)
     takes the same way, its "successor" the target it watched, armed as its first notice ``told``
@@ -3588,9 +3623,11 @@ def _follow_successor(watch_id, arm, receipt, again=None, told=None):
     lineage = functools.cache(lambda sid: named if (end := handover.chain_end(harness, sid)[0]) == sid == agent.get(
         "session_id") and named in rows().get(sid, ((),))[0] else end)  # a successor seen in place, on its window's row
 
+    own_row = getattr(peer_message._fleet_steward(), "own_row", None) or (lambda *_: False)  # no Fleet: no row drawn
+
     def holds():  # the holder's marker keys naming the target, else the entries a role it holds has on it (their times)
         mine = lambda e: e.get("harness") == harness and e.get("session_id") in ids and (  # noqa: E731
-            e["session_id"] == successor or not _own_row(rows(), harness, lineage, e["session_id"]))
+            e["session_id"] == successor or not own_row(rows(), harness, lineage, e["session_id"]))
         marker = _read_json(peer_message.steward_marker_path(holder["harness"], holder["sid"])) or {}
         evidence = {id(entry) for entry in peer_message.steward_evidence_targets(marker)}
         keys = [key for key, entry in (marker.get("targets") or {}).items() if id(entry) in evidence and mine(entry)]
@@ -5088,7 +5125,7 @@ def undelivered_watch_rows(entries=None, root=None, *, deadline=None):
             row = _status_entry(watch_id, arm, root)
             recipient = row.get("recipient") or {}
             if (row["state"] == "receipt" and recipient.get("session_id") == sid
-                    and recipient.get("harness") == harness):
+                    and recipient.get("harness") == harness and not _notice_deciding(watch_id, arm, root)):
                 rows.append(row)
     if not rows:
         return rows
@@ -5103,6 +5140,18 @@ def undelivered_watch_rows(entries=None, root=None, *, deadline=None):
     if deadline is not None and time.monotonic() >= deadline:
         return []
     return [row for row in rows if f"peer-watch:{row['watch_id']}" not in queued]
+
+
+def _notice_deciding(watch_id, arm, root):
+    """A panel watch's first receipt whose observer is still arming its second watch, so what its notice adds is not
+    written yet (`notice_lines`): the OpenCode sweep lists it a pass later, never later than half a minute on."""
+    if not (isinstance(arm, dict) and arm.get("wake") == "opencode" and arm.get("again") and "notice_lines" not in arm):
+        return False
+    done = str((_read_json(_watch_paths(watch_id, root).receipt) or {}).get("done_ts") or "")
+    try:
+        return time.time() - calendar.timegm(time.strptime(done, "%Y-%m-%dT%H:%M:%SZ")) < 30
+    except ValueError:
+        return False
 
 
 def cmd_status(args):
@@ -9874,7 +9923,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     is an answer, never an exception. Rerunning the same call finishes a partial release.
     The target is the row Fleet shows: an ID on its confirmed /clear lineage, or an earlier ID
     of the window an entry or watch recorded that Fleet's window join gives the target's row; an
-    ID with a row of its own (`_own_row`, the screen read before the locks; ``screens`` shares one
+    ID with a row of its own (`_aims_at`, the screen read before the locks; ``screens`` shares one
     read per harness across a panel SAVE or OFF) is its own target.
     ``before`` (another steward's panel SAVE taking the target over, its claim's time) lets go of what is
     no newer, its watches asked to end under the grant lock: an entry or watch of this steward's on it
@@ -9888,24 +9937,8 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     me, keys, followed, ending = {"harness": steward_harness, "sid": steward_sid}, [], [], []
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
-    screens = {} if screens is None else screens
-    lineage = functools.cache(lambda sid: handover.chain_end(target_harness, sid)[0])
-    rows, locked = functools.cache(lambda: screens[target_harness] if target_harness in screens else screens.setdefault(
-        target_harness, _live_keys(target_harness))), []
-    live = lambda sid: _own_row(rows() if rows.cache_info().currsize or not locked else {}, target_harness, lineage, sid)  # noqa: E731
+    aimed = _aims_at(target_harness, target_sid, screens)  # an ID live on its own row is never another row's (as in Fleet)
     newer = lambda ts: before is not None and str(ts or "") > before  # noqa: E731 -- both `%Y-%m-%dT%H:%M:%SZ`
-
-    @functools.cache
-    def joined(pane):  # Fleet's window join on this process's endpoint, Herdr unasked: empty unless the target is there
-        window = tidy._pane_seat_of(pane, endpoint=tidy._env_endpoint_scope(os.environ)) if pane else None
-        cwd = window and tidy.session_summary(window).get((target_harness, target_sid), {}).get("cwd")
-        return set(tidy.pane_session_aliases(target_harness, target_sid, pane, cwd, endpoint=window.endpoint)) if cwd else set()
-
-    def aimed(agent):  # an ID live on its own row is never another row's (as in Fleet)
-        sid, end = (agent or {}).get("session_id"), lineage(target_sid)
-        return (agent or {}).get("harness") == target_harness and bool(sid) and (sid == target_sid or (
-            lineage(sid) == end and all(one == end or not live(one) for one in (sid, target_sid))) or (
-            sid in joined((agent or {}).get("pane")) and not live(sid)))
 
     def booked_open(key):
         """A /clear booked here with this steward's roles that can still be confirmed: no
@@ -9942,7 +9975,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
         keys[:] = sorted({str(row["seat_key"]) for row in held if row.get("seat_key")})
         asked = [ref["watch_id"] for ref in handover.resolved_watch_references(
             steward_harness, steward_sid, strict=True)  # a failed read is a failure, not "no watch"
-                 if aimed(ref.get("agent")) and not newer(ref.get("armed_ts"))
+                 if aimed(_watch_agent(ref)) and not newer(ref.get("armed_ts"))
                  and not _watch_ending(_watch_paths(ref["watch_id"], root))]
         for watch_id in asked if before is None else ():  # a takeover asks under the grant lock (below)
             result["watches"] += settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED)
@@ -9968,12 +10001,12 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             moved = [row for row in held if row.get("origin") != me and row.get("seat_key") in keys]
             marker = _read_json(path)
             targets = merged(marker, moved)
-            lineage.cache_clear(), joined.cache_clear(), locked.append(True)  # X2 may be X3 now; no screen read
+            aimed.lock()  # X2 may be X3 now; no screen read
             # A `watch` writes its arm before its grant, so one armed since the pass above (this
             # steward's own arm) is open here: a person's keeps the entries (the later act wins); one
             # a follow armed (`followed_from`) is no such act and ends after the locks.
             opened = [(watch_id, arm) for watch_id, arm in _watch_entries(root) if watch_id not in asked
-                      and isinstance(arm, dict) and aimed(arm.get("agent"))
+                      and isinstance(arm, dict) and aimed(_watch_agent(arm))
                       and ((arm.get("steward") or {}).get("harness"), (arm.get("steward") or {}).get("session_id"))
                       == (steward_harness, steward_sid) and not _watch_ending(_watch_paths(watch_id, root))]
             followed[:] = [watch_id for watch_id, arm in opened if arm.get("followed_from")]
