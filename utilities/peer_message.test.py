@@ -2097,6 +2097,28 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
             row = peer_message._read_pending(ref)
             self.assertEqual((row["state"], row.get("rpc_claim")), ("pending", None))
 
+    def test_hook_row_whose_check_raises_stays_pending_and_the_boundary_goes_on(self):
+        # A resume notice whose observation is unknown makes the check raise; the boundary
+        # must still deliver the rows behind it instead of failing as a whole.
+        recipient = dict(self.recipient, harness="claude")
+        stale, (unknown, live) = self.hook_rows_with_stale_front(recipient, 2)
+        text = peer_message._read_pending(live)["text"]
+
+        def current(row, original_body=None):
+            if row["ref"] == unknown:
+                raise ValueError("resume-observation-unknown")
+            return row["ref"] not in stale
+
+        stream = io.StringIO()
+        with mock.patch("peer_obligations.registered_submission_current", side_effect=current):
+            peer_message.emit_peer_context(recipient, "UserPromptSubmit", stream=stream,
+                                           native_delivery=True)
+        context = json.loads(stream.getvalue())["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(context, text)
+        self.assertEqual(peer_message._read_pending(live)["state"], "received")
+        row = peer_message._read_pending(unknown)
+        self.assertEqual((row["state"], row.get("rpc_claim")), ("pending", None))
+
     def test_claude_hook_still_drops_a_row_that_goes_stale_after_its_reservation(self):
         recipient = dict(self.recipient, harness="claude")
         _stale, (ref,) = self.hook_rows_with_stale_front(recipient, 1, stale_count=0)
