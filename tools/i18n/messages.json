@@ -2314,6 +2314,30 @@
    "en": "exec cell",
    "ko": "exec 셀"
   },
+  "fleet.session_panel.shell_kind_background": {
+   "en": "background",
+   "ko": "백그라운드"
+  },
+  "fleet.session_panel.shell_kind_bash": {
+   "en": "Bash",
+   "ko": "Bash"
+  },
+  "fleet.session_panel.shell_kind_exec": {
+   "en": "exec",
+   "ko": "exec"
+  },
+  "fleet.session_panel.shell_kind_exec_command": {
+   "en": "exec_command",
+   "ko": "exec_command"
+  },
+  "fleet.session_panel.shell_kind_shell": {
+   "en": "shell",
+   "ko": "셸"
+  },
+  "fleet.session_panel.shell_kind_write_stdin": {
+   "en": "write_stdin",
+   "ko": "write_stdin"
+  },
   "fleet.session_panel.short_ci_same_head": {
    "en": "CI record",
    "ko": "CI 기록"

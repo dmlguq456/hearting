@@ -2164,9 +2164,22 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // running, the last line of its output, dim. A finished one stays Fleet's 15 minutes. A press anywhere opens the SHELL popup.
     // Short of rows it gives way before any other box: the output's line, then its rows (`↓ 2 more` counts the rest), then all but
     // its head row; its head goes just before the route box would.
+    // 12-09 (the person: "실제 쉘파일 명령어나 종류 같은 것들도 함께 표시해서 두줄 정도가 뜨게끔 해줘."): each command takes a second row, two
+    // cells in, dim: its kind (`background`, `exec_command`, `셸` …) and, where the first row is the description, the command as
+    // redacted (`background python3 tools/run-tests.py`); a first row that is the command already is not repeated (its kind alone), and a
+    // command with neither has no second row. Past the box its end is cut, no `…`; where the program's name would not stand whole the kind
+    // goes first. The kind is this session's own (all its commands are), so it takes no harness color (PEERS and requests color another
+    // session's). Short of rows the second rows go after the output's line and before the rows, the last command's first (`take.SHELL_TWO`).
     const shells=view.tab==='work'&&Array.isArray(model.shells)?model.shells.filter(j=>j&&typeof j==='object'&&clean(j.name).trim()):[];
     const shellTail=()=>take.SHELL_TAIL>0&&take.SHELL>0&&shells[0]?.state==='running'&&Array.isArray(shells[0].lines)&&clean(shells[0].lines.at(-1)||'').trim()?1:0;
-    const shellSize=()=>!kept.SHELL?0:take.SHELL>0?2+Math.min(take.SHELL,shells.length)+shellTail():1;
+    const shellSecond=j=>{
+      const kind=clean(j.kind).trim(),detail=clean(j.detail).trim(),room=inner-box-2,program=detail.split(/\s+/)[0]||'';
+      const lead=kind&&(!detail||measure(kind)+1+measure(program)<=room)?[text(kind,'dim')]:[];
+      return [...lead,...(lead.length&&detail?[text(' ','dim')]:[]),...(detail?[text(detail,'dim')]:[])];
+    };
+    // (`take.SHELL_TWO`: how many of the shown commands' second rows stand, from the first; a command with none is not counted.)
+    const shellTwos=()=>take.SHELL>0?Math.min(take.SHELL_TWO,shells.slice(0,Math.min(take.SHELL,shells.length)).filter(j=>shellSecond(j).length).length):0;
+    const shellSize=()=>!kept.SHELL?0:take.SHELL>0?2+Math.min(take.SHELL,shells.length)+shellTail()+shellTwos():1;
     const shellLine=j=>{
       const room=inner-box,mark=j.state==='running'?{...text(spinGlyph.text,'g_work'),spin:true}:text(clean(j.mark),j.mark_key||'dim');
       const time=clean(j.time)?[text(' '),text(clean(j.time),'dim')]:[],name=cut([text(clean(j.name),'loc_repo')],Math.max(0,room-size([mark])-1-size(time)));
@@ -2176,7 +2189,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const count=String(shells.length),act='popup:SHELL',head=[shells.some(j=>j.state==='running')?pulse(count):text(count,'g_idle'),text(' '),{...text('SHELL','dim'),role:'title'}];
       if(!(take.SHELL>0))return [{parts:sectionHead([head[0]],'SHELL'),action:act}];
       const n=Math.min(take.SHELL,shells.length),hidden=shells.length-n,block=[boxTop(head,'dim',{action:act,arrow:true})];
+      let twos=0;
       shells.slice(0,n).forEach((j,i)=>{block.push(boxRow({parts:shellLine(j),action:act},'dim'));
+        const second=shellSecond(j);
+        if(second.length&&twos++<take.SHELL_TWO)block.push(boxRow({parts:[pad(2),...second],action:act},'dim'));
         if(!i&&shellTail())block.push(boxRow({parts:cut([text('  └ ','dim'),text(clean(j.lines.at(-1)),'dim')],inner-box),action:act},'dim'));});
       block.push(boxBottom('dim',hidden?hiddenNote('↓',hidden):[],act,hidden?hiddenShort('↓',hidden):[]));
       return block;
@@ -2199,7 +2215,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       {name:'MESSAGES',on:messageTotal>0,max:side?MESSAGES_TAB:MESSAGES_MAX,head:()=>messagesHead(take.MESSAGES),rows:n=>messageRows(n),action:'popup:MESSAGES'},
       // (11-20: the head and every record open the MEM popup, the record pressed first on screen: `popup:MEM:<n>`.)
       {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
-    const take={SHELL_TAIL:1},kept={};
+    const take={SHELL_TAIL:1,SHELL_TWO:SHELL_MAX},kept={};
     for(const s of SECTIONS){take[s.name]=s.max;kept[s.name]=s.on;}
     // 12-08 (the memo board; the person: "아냐 패널에 전부 동등한 위치로 뜨게해", and no part pushes another out): the tab is laid out as it is
     // without BOARD, the frame's rows and every other part alike; BOARD then stands on a row left over (below), else not at all.
@@ -2588,6 +2604,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // (12-01: a route title's second rows, the middle's, give way on their own, just before the head's further rows, `keepExtra`, the frame's;
     // they come back only after the route's NOW rows, as the route steps below do.)
     give(()=>kept.SHELL&&shellTail()>0,()=>{take.SHELL_TAIL=0;},()=>{take.SHELL_TAIL=1;},'route');
+    // (12-09: one second row a step, the last command's first.)
+    give(()=>kept.SHELL&&shellTwos()>0,()=>{take.SHELL_TWO=shellTwos()-1;},()=>{take.SHELL_TWO++;},'route');
     give(()=>kept.SHELL&&take.SHELL>1,()=>{take.SHELL--;},()=>{take.SHELL++;},'route');
     give(()=>kept.SHELL&&take.SHELL>0,()=>{take.SHELL=0;},()=>{take.SHELL=1;},'route');
     give(()=>keepMulti,()=>{keepMulti=false;},()=>{keepMulti=true;},'route');
@@ -3245,6 +3263,7 @@ function memoryBody({model={},columns=72,cellWidth}={}){
 }
 // 12-08: the SHELL popup's rows, drawn from the rows the panel already holds (`shells`): each command's mark, name and time,
 // then its command, start time and output file (where known, dim) and the last lines of its output, two cells in.
+// (12-09: its kind too, as the panel's second row has it: the first row as the panel's, then `kind` before `command`.)
 function shellBody({model={},columns=72,cellWidth}={}){
   const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
   const styles=model.styles||{},text=(value,key='dim')=>({text:String(value??''),...(styles[key]||{dim:key==='dim'})});
@@ -3255,7 +3274,7 @@ function shellBody({model={},columns=72,cellWidth}={}){
     const mark=clean(j.mark)||'·',head=wrapText(clean(j.name)+(clean(j.time)?'  '+clean(j.time):''),'loc_repo',columns,' '.repeat(measure(mark)+1));
     if(head.length)head[0][0]=text(mark+' ',j.mark_key||'dim');
     out.push(...head);
-    for(const [word,value] of [['command',j.command],['started',j.started],['output',j.output]])
+    for(const [word,value] of [['kind',j.kind],['command',j.command],['started',j.started],['output',j.output]])
       if(clean(value).trim())out.push(...wrapText(word+'  '+clean(value),'dim',columns));
     for(const line of Array.isArray(j.lines)?j.lines:[])out.push(...wrapText(clean(line),'loc_repo',columns,'  │ '));
   }
