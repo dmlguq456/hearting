@@ -2854,6 +2854,157 @@ class _Takeover:
                          ({self.first, other}, 0, [other]))
         self.assertEqual(([w for w in self.watching() if w[0] == self.A[1]], 'x' in self.held(self.A)), ([(self.A[1], 'x')], False))
 
+    # -- S4 (12-09): the takeover wins; after it, only an act A makes since makes X A's -----------------------------------
+
+    def wait(self, who, begun, answered, meanwhile=lambda: None):
+        """``who`` runs `peer-steward wait <harness>:x --until idle` itself: it begins at ``begun``, ``meanwhile`` runs (at the
+        real time) while it waits, and X answers idle at ``answered``. The typed line it prints."""
+        real, clock = self.ps._utc_now, [begun]
+
+        def native(harness, sid, until, timeout, pane=None, server=None):
+            clock[0] = None
+            meanwhile()
+            clock[0] = answered
+            return {'result': {'agent': {'agent_status': 'idle', 'name': sid, 'pane_id': self.PANE, 'cwd': str(self.primary)}}}
+        with mock.patch.object(self.ps, '_current_session_identity', return_value=(who[1], who[0])), \
+                mock.patch.object(self.ps, '_steward_seat', return_value=None), \
+                mock.patch.object(self.ps, '_utc_now', side_effect=lambda: clock[0] or real()), \
+                mock.patch.object(self.ps.terminal_surface, 'wait_native', side_effect=native), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.ps.cmd_wait(self.ps.build_parser().parse_args(['wait', f'{self.h}:x', '--until', 'idle'])), 0)
+        return out.getvalue()
+
+    def test_26_a_wait_a_began_before_the_takeover_answers_after_it_and_x_stays_bs(self):
+        """(rv-2220 A 🟡2, N5; S4: the answer goes to A, the steward stays B) A's `wait` on X began before B's SAVE and X
+        answers after it: A gets its answer, and the wait counts as chosen when it began, so the later takeover wins. X and
+        its watch stay B's, and nobody is told anything more."""
+        told = []
+        line = self.wait(self.A, later(-30), later(90), lambda: (self.panel(self.B, ('x', True)), told.extend(self.told)))
+        self.assertEqual(line.split()[:3], ['state=idle', f'agent={self.h}', 'session_id=x'])
+        self.taken_over()
+        self.assertEqual(self.told, told)
+
+    def test_26b_that_answer_landing_as_the_takeover_runs_is_no_newer_than_bs_claim(self):
+        """(N5 under the takeover) The same wait answers as A's release starts, A's X entry still there: written at the time
+        the wait began, it is no newer than B's claim, so the release lets it go and X is B's (3c's wait began after it)."""
+        with self.while_taking_over(lambda: self.wait(self.A, later(-30), later(90)), start=True):
+            self.panel(self.B, ('x', True))
+        self.taken_over()
+
+    def test_27_a_panel_check_or_a_wait_a_makes_after_the_takeover_is_its_new_choice(self):
+        """(S4) After B's SAVE, A checking X in its panel again takes X back (B told once); after B's next SAVE, a `wait` A
+        begins on X then makes X A's too, at the time it began."""
+        self.panel(self.B, ('x', True))
+        told = len(self.told_to(self.B))   # B's own SAVE
+        self.assertEqual(self.panel(self.A, ('x', True)), [('x', True, '')])
+        self.assertEqual((self.winners(), self.held(self.B), self.watching(), len(self.told_to(self.B))),
+                         ({'x': self.A[1]}, {'-'}, [(self.A[1], 'x')], told + 1))
+        self.assertEqual(self.panel(self.B, ('x', True)), [('x', True, '')])
+        begun = later(30)
+        self.assertEqual(self.wait(self.A, begun, later(60)).split()[0], 'state=idle')
+        self.assertEqual((self.winners(), self.ts(self.A)), ({'x': self.A[1]}, begun))
+
+    # -- reviews of #2232 (12-09): a wait's answer takes nothing back once its steward let go of X since it began, by
+    #    the watches of its on X not ending then; an unreadable marker or watch folder takes nothing back either ------
+
+    def test_32_a_wait_begun_naming_no_x_takes_nothing_back_after_a_checks_it_and_b_takes_it_over_meanwhile(self):
+        """(rv-2232 A 🟡1, Q8; #2232 residual 1, example 2) A let X go before its `wait` on X began, so it named no X then.
+        Meanwhile A checks X in its panel and B's SAVE takes it over, ending that watch (one not ending as the wait began)
+        released: that keeps the answer from taking X back. X is B's, and once B lets it go, X has no steward."""
+        with mock.patch.object(self.ps, '_utc_now', return_value=later(-60)):
+            self.ps.release_steward_target(*self.A, self.h, 'x')   # a minute before; the wait begins half a minute before
+
+        def meanwhile():
+            self.panel(self.A, ('x', True))
+            self.panel(self.B, ('x', True))
+        self.assertEqual(self.wait(self.A, later(-30), later(90), meanwhile).split()[0], 'state=idle')
+        self.assertEqual((self.winners(), 'x' in self.held(self.A), self.watching()), ({'x': self.B[1]}, False, [(self.B[1], 'x')]))
+        self.panel(self.B, ('x', False))
+        self.assertEqual(self.winners(), {})
+
+    def test_33_a_marker_unreadable_as_the_wait_begins_counts_as_naming_x(self):
+        """(rv-2232 A 🟡1, Q7) A's marker cannot be read as its `wait` begins: that counts as naming X, so after B's SAVE took X
+        over meanwhile the answer takes nothing back, and once B lets X go, X has no steward. The answer still reaches A."""
+        real, calls = self.ps._names_target, []
+
+        def names(*args, **kwargs):   # the first read, as the wait begins, fails inside
+            calls.append(None)
+            with (mock.patch.object(self.ps.peer_message, 'steward_evidence_targets', side_effect=OSError('unreadable'))
+                  if len(calls) == 1 else contextlib.nullcontext()):
+                return real(*args, **kwargs)
+        with mock.patch.object(self.ps, '_names_target', side_effect=names):
+            line = self.wait(self.A, later(-30), later(90), lambda: self.panel(self.B, ('x', True)))
+        self.assertEqual(line.split()[0], 'state=idle')
+        self.taken_over()
+        self.panel(self.B, ('x', False))
+        self.assertEqual(self.winners(), {})
+
+    def observer_holds(self, watch_id):
+        """``watch_id``'s observer is live: it holds the watch lock, so a release only leaves its end request."""
+        fd = os.open(self.ps._watch_paths(watch_id, self.root).lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def test_34_a_wait_begun_in_the_second_its_steward_let_x_go_itself_is_its_new_choice(self):
+        """(rv-2232 B 🔴2, W2) A lets X go itself and begins `wait X` in that same second: its watch on X had ended as the wait
+        began, so nothing was let go since. The answer writes X at the time the wait began, as on main."""
+        begun = later(-30)
+        with mock.patch.object(self.ps, '_utc_now', return_value=begun):
+            self.ps.release_steward_target(*self.A, self.h, 'x')
+        self.assertEqual(self.wait(self.A, begun, later(90)).split()[0], 'state=idle')
+        self.assertEqual((self.winners(), self.ts(self.A)), ({'x': self.A[1]}, begun))
+
+    def test_35_a_release_whose_receipt_comes_after_the_wait_began_is_no_release_since(self):
+        """(rv-2232 B 🔴2, W3) A lets X go while X's observer is live: only the end request stands as the wait begins, and the
+        observer writes the receipt while the wait runs. That watch was ending already, so the answer writes X."""
+        fd = self.observer_holds(self.first)
+        with mock.patch.object(self.ps, '_utc_now', return_value=later(-60)):
+            self.ps.release_steward_target(*self.A, self.h, 'x')
+        self.assertFalse(self.ps._watch_paths(self.first, self.root).receipt.exists())
+
+        def observer_settles():
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            arm = json.loads(self.ps._watch_paths(self.first, self.root).arm.read_text())
+            self.ps._settle_terminal_watch_if_unobserved(self.first, arm, self.root, reason_override='target-released')
+        self.assertEqual(self.wait(self.A, later(-30), later(90), observer_settles).split()[0], 'state=idle')
+        self.assertEqual((self.receipt(self.first)['reason'], self.winners()), ('target-released', {'x': self.A[1]}))
+
+    def test_36_an_end_request_left_pending_before_the_wait_began_is_no_release_since(self):
+        """(rv-2232 B 🔴2, W4) A let X go an hour ago and X's observer never settled it (its end request still pending): A's
+        `wait X` now writes X, as on main."""
+        self.observer_holds(self.first)
+        with mock.patch.object(self.ps, '_utc_now', return_value=later(-3600)):
+            self.ps.release_steward_target(*self.A, self.h, 'x')
+        self.assertEqual(self.wait(self.A, later(-30), later(90)).split()[0], 'state=idle')
+        self.assertFalse(self.ps._watch_paths(self.first, self.root).receipt.exists())
+        self.assertEqual(self.winners(), {'x': self.A[1]})
+
+    def test_37_a_new_wait_begun_in_the_second_of_the_takeover_writes_x(self):
+        """(rv-2232 B 🔴2, W5) B's SAVE takes X over and A begins a new `wait X` in that same second: A's watch had ended as
+        the wait began, so the answer writes X, chosen at that second (B's claim's own; the screen breaks that tie as for a
+        `watch` A made in it)."""
+        begun = later(-30)
+        with mock.patch.object(self.ps, '_utc_now', return_value=begun):
+            self.panel(self.B, ('x', True))
+        self.assertEqual(self.wait(self.A, begun, later(90)).split()[0], 'state=idle')
+        self.assertEqual((self.held(self.A), self.ts(self.A), self.ts(self.B)), ({'-', 'x'}, begun, begun))
+
+    def test_38_an_unreadable_watch_folder_takes_nothing_back_and_a_missing_one_is_no_release(self):
+        """(rv-2232 B 🟡1, W6) A let X go long before its `wait X`. A watch folder that cannot be listed may hide a release
+        since the wait began, so the answer writes nothing (the answer still reaches A); a folder that is not there holds no
+        watch at all, and the answer writes X."""
+        with mock.patch.object(self.ps, '_utc_now', return_value=later(-600)):
+            self.ps.release_steward_target(*self.A, self.h, 'x')
+        unlistable = self.base / 'watches-unlistable'
+        unlistable.write_text('')   # (a listing fails: not a folder)
+        with mock.patch.object(self.ps, '_watch_root', return_value=unlistable):
+            self.assertEqual(self.wait(self.A, later(-30), later(90)).split()[0], 'state=idle')
+        self.assertNotIn('x', self.held(self.A))
+        with mock.patch.object(self.ps, '_watch_root', return_value=self.base / 'watches-missing'):
+            self.assertEqual(self.wait(self.A, later(-30), later(90)).split()[0], 'state=idle')
+        self.assertIn('x', self.held(self.A))
+
 
 class ClaudeToCodexTakeoverTest(_Takeover, f.GrantFixture):
     harness, stewards = 'opencode', (('claude', 'sa'), ('codex', 'sb'))

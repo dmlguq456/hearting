@@ -20,6 +20,12 @@ import struct
 import sys
 from typing import Mapping
 
+# The process reader beside this file, also when it is run or loaded by its path alone
+# (a backend started through runpy, a test's spec loader). Appended: never shadows a caller's.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
+import process_row  # noqa: E402
+
 HARNESSES = frozenset(("claude", "codex", "opencode"))
 SCHEMA = "hearting-session-shell-v1"
 MAX_RECORD_BYTES = 8192
@@ -139,18 +145,13 @@ def save_display_policy(settings, environ=None):
 
 
 def process(pid: int) -> dict | None:
-    """Fresh Linux identity; unknown is never a live attachment."""
+    """Fresh identity (Linux /proc, macOS libproc); unknown is never a live attachment."""
     if type(pid) is not int or pid <= 1:
         return None
-    try:
-        directory = Path("/proc") / str(pid)
-        info = directory.stat()
-        body = (directory / "stat").read_text().rsplit(") ", 1)[1].split()
-        if body[0] in ("Z", "X") or info.st_uid != os.getuid():
-            return None
-        return {"pid": pid, "start": body[19], "parent": int(body[1]), "uid": info.st_uid}
-    except (OSError, ValueError, IndexError):
+    row = process_row.row(pid)
+    if row is None or row["state"] in ("Z", "X") or row["uid"] != os.getuid():
         return None
+    return {"pid": pid, "start": row["start"], "parent": row["parent"], "uid": row["uid"]}
 
 
 def _descends(pid: int, ancestor: int) -> bool:
@@ -274,22 +275,17 @@ def release_behind(binding: dict) -> bool | None:
     """
     if not valid_binding(binding):
         return None
-    host = Path("/proc") / str(binding["host_pid"])
-    try:
-        launch = next((entry.split(b"=", 1)[1] for entry in (host / "environ").read_bytes().split(b"\0")
-                       if entry.startswith(b"HEARTING_SHELL_HOST_PATH=")), b"")
-        children = set()
-        for task in os.listdir(host / "task"):
-            with contextlib.suppress(OSError):
-                children.update((host / "task" / task / "children").read_text().split())
-    except OSError:
+    environment = process_row.environ(binding["host_pid"])
+    children = process_row.children(binding["host_pid"])
+    if environment is None or children is None:
         return None
+    launch = next((entry.split(b"=", 1)[1] for entry in environment
+                   if entry.startswith(b"HEARTING_SHELL_HOST_PATH=")), b"")
     if not launch:
         return None
-    for child in sorted(children):
-        try:
-            argv = (Path("/proc") / child / "cmdline").read_bytes().split(b"\0")
-        except OSError:
+    for child in sorted(children, key=str):
+        argv = process_row.argv(child)
+        if argv is None:
             continue
         if len(argv) >= 3 and argv[1].endswith(b"/session_shell.py") and argv[2] == b"backend":
             running = Path(os.fsdecode(argv[1])).resolve().parent
@@ -482,6 +478,23 @@ def input_latency(harness: str, sid: str) -> dict | None:
     return metrics if isinstance(metrics, dict) else None
 
 
+def _peer(stream: socket.socket) -> tuple[int, int]:
+    """(pid, uid) of a connected unix socket's other end.
+
+    Linux: SO_PEERCRED. macOS: LOCAL_PEERPID and LOCAL_PEERCRED at SOL_LOCAL (0); Python
+    exports neither number there under these names. Elsewhere OSError, never a guess.
+    """
+    peercred = getattr(socket, "SO_PEERCRED", None)
+    if peercred is not None:
+        pid, uid, _gid = struct.unpack("3i", stream.getsockopt(socket.SOL_SOCKET, peercred, 12))
+        return pid, uid
+    if sys.platform == "darwin":
+        (pid,) = struct.unpack("i", stream.getsockopt(0, 2, 4))
+        _version, uid = struct.unpack_from("II", stream.getsockopt(0, 1, 76))
+        return pid, uid
+    raise OSError("unix socket peer credentials unavailable")
+
+
 def control(binding: dict, operation: str, **fields) -> dict:
     """One bounded request to the same live attachment, never a different fallback."""
     if not valid_binding(binding):
@@ -503,7 +516,7 @@ def control(binding: dict, operation: str, **fields) -> dict:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
             stream.settimeout(2)
             stream.connect(binding["socket"])
-            peer_pid, uid, _gid = struct.unpack("3i", stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            peer_pid, uid = _peer(stream)
             if peer_pid != binding["host_pid"] or uid != os.getuid() or not valid_binding(binding):
                 raise ValueError("attachment peer changed")
             started = True
