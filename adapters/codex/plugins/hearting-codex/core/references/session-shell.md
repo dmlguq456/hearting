@@ -600,6 +600,33 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   saying what came of it (stewards told, none to tell, only blank lines, nothing changed, or not saved because the board changed meanwhile,
   the copy's path said). An editor that failed (`:cq`, none found) saves nothing; one that ended at once (a GUI editor that does not wait)
   leaves its copy; `q` opens the questions board. Both keys come with the BOARD part: the two changes are released together.
+  12-10 (part 3, the line keys; the person: "그리고 편집도 여전히 좀 번거롭고 말이야"): on the board's list `a` stands an input line right
+  under the chosen item (after its detail lines; on a part's head or its `+N more ▸`, at that part's end; with nothing chosen or no board,
+  at the first part's end, the board made from its template), `c` turns the chosen item's row into one filled with its words as written
+  (its indent, list mark and the end a change keeps left out, that end drawn dim after the words: the backend gives the words' place in the
+  line and the end's cells, the host reads no Markdown), `x` takes the item out with what the reading rule gives it (its indented lines and
+  fenced block and the blank lines among them; a comment, a `#` title, a rule or a Setext underline between them stays, and `done` is the
+  same) and `u` undoes the last `a`, `c` or `x` while the popup stands (on a board unchanged since, byte for byte, a line taken out back
+  among the lines it left; else the line put in is taken out and the line changed set back, each only where it still reads as that edit
+  left it, and the line taken out goes back under the item before it, at its part's end, or as an add puts it). A part's head can be chosen
+  (the mark stands in front of it); `c` and `x` write only on an item. Each Enter (and `x`, `u`) is one write of the `board` operation's
+  `line` step (`{op: add|change|drop|undo, part, anchor, text}`, `session_board.line_edit`), the command's own line edits: one lock, read
+  again right before the write, one copy, 60 cells, the characters refused (a surrogate with no pair among them), the rule line put on top.
+  A line changed meanwhile is written nothing over (`그 줄이 그 사이 바뀜 · 다시 읽음`, the input line keeps its words), another line changed
+  is no conflict, and an add meets none (an anchor gone: its part's end). The list is read again, the line written chosen (its part opened
+  where it stands past five), and one line over the list says what came of it (`넣음 · 사용자 차례 · 감독 1에게 알림`, `고침 · …`, `끝냄:
+  <words> · u 되돌림`, `되돌림 · …`; the command's words where a part goes past five or the line is refused or cannot be written). Each write
+  tells each steward once, that one line (what was done, its part and words); with none, nothing is told. The input line
+  (`board-line.cjs`) is `  + words▏` with `32/60칸` at its right end (the caution yellow past 60: a long old line opened with `c` takes
+  deletions only): letters, ←→ Home End Backspace Delete, Enter puts it in (nothing with no words or with `c`'s words unchanged), Esc
+  closes it alone; a paste's line break is one blank, a control and ESC are dropped, and it stops at 60 cells; the bytes are read as a
+  UTF-8 stream. What it counts and drops by is the backend's own (`session_board.measure`, asked with the board's first list), so its
+  count is the backend's; the backend still judges the line it is sent (60 cells of the words as drawn, which Markdown marks may make
+  fewer). While it stands every key is its own (`q` `e` `a` `c` `x` `u` `p` `f` are letters; ↑↓, PgUp/PgDn, the sections and a press
+  elsewhere do nothing; only Esc and `✕` leave it), a board read again behind it keeps it with its words and caret (an anchor gone: at its
+  part's end), and the terminal's cursor stands at its caret and shows, so an input method composes there (with no input line a table
+  popup's cursor stays hidden). Keys: `↑↓ · Enter open · a add · c change · x done · e whole board · q questions · ←→ section`, while
+  typing `Enter put in · Esc stop · ←→ between letters · up to 60 cells`; short of rows, `a` `c` `x` are the last to go.
 
 The head, the failure row, TITLE, NOW, the tab row, QUESTIONS, RESOURCES, USAGE and the last row stand in every tab on the same rows: the frame
 gives way as though the middle took eight rows, whatever the tab shows (12-02: its three rows without a word, the tab row's rule under it, the

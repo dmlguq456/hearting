@@ -1846,13 +1846,15 @@ def _panel_board(binding, request):
     and the person's copy of it beside the board; ``save`` writes the copy's text only over the board it was read from (``sign``),
     else answers ``changed`` and writes nothing (the copy stays). A save tells each steward of the project once, by the steward
     popup's path, the changed lines alone (``stewards``: how many, in every save's answer; ``changed``: how many lines). An agent's
-    own edit is a file edit and tells no one."""
+    own edit is a file edit and tells no one. 12-10 (sian SIAN-PANEL-BOARD-SKIM-1209 §3.6, part 3): ``line`` is the popup's `a`, `c`,
+    `x` and `u` on one line (``session_board.line_edit``: the command's own line edits), each write told to each steward once, that
+    one line (what was done, its part and words); ``note`` is the one line the popup says over its list."""
     import contextlib
     import io
     import time
     named = _status_request({"cwd": request.get("cwd"), "routes": []})
     step = request.get("step")
-    if named is None or step not in ("open", "save"):
+    if named is None or step not in ("open", "save", "line"):
         return {"ok": False, "reason": "invalid-board"}
     registry_root()
     from fleet import session_board, session_panel, session_status
@@ -1861,6 +1863,19 @@ def _panel_board(binding, request):
         return {"ok": False, "reason": "no-status"}
     if step == "open":
         return session_board.open_board(root)
+    if step == "line":
+        done = session_board.line_edit(root, named[0], request.get("line"))
+        if not done.get("ok"):
+            return {**done, "note": session_board.line_note(done)}
+        # (written: each steward is told this one line, once; a refusal or a line changed meanwhile tells no one)
+        stewards, lost = session_panel.board_stewards(named[0]), False
+        if stewards:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                steward = _peer_message("peer-steward.py")
+            steward._current_session_identity = lambda: (binding["sid"], binding["harness"])
+            lost = _tell(steward, [(h, s, session_board.line_notice(done)) for h, s in stewards], "board-panel")
+        return {**done, "changed": len(done.get("changed") or []), "stewards": len(stewards), "lost": lost,
+                "note": session_board.line_note(done, len(stewards), lost)}
     text = session_board.read_copy(root, request.get("copy"))
     if text is None:
         return {"ok": False, "reason": "invalid-board"}
@@ -2191,6 +2206,10 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
     def lay(rows_of):
         return [[[text, style(key), cell_width(text)] for text, key in row if text] for row in rows_of]
     result = {"ok": True, "kind": kind, "rows": [], "styles": styles, "hits": [], "page": False}
+    if board and part == "list" and request.get("measure") is True:
+        # (12-10: what the board's input line counts and drops by, the backend's own; the host asks once and keeps it)
+        from fleet import session_board
+        result["measure"] = session_board.measure()
     if part != "fleet":
         result.update(title=view.get("title") or view.get("word") or "", has_doc=view.get("has_doc") is True)
     if part:
