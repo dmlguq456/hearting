@@ -320,7 +320,9 @@ class ReleaseLivenessTest(unittest.TestCase):
         # Passes before and after the fix: the Linux reading did not change.
         real = str(self.old)
         environment = {"PATH": os.environ.get("PATH", "")}
-        sleeper = self.old / "bin" / "sleeper"
+        # The copy keeps the name `sleep`: a multi-call coreutils picks its
+        # program by that name (CI: "coreutils: unknown program 'sleeper'").
+        sleeper = self.old / "bin" / "sleep"
         sleeper.parent.mkdir()
         shutil.copy2(shutil.which("sleep"), sleeper)
         opener = ("import sys; handle = open(sys.stdin.readline().strip()); "
@@ -340,13 +342,15 @@ class ReleaseLivenessTest(unittest.TestCase):
                                  (True, f"live-process:{process.pid}"))
                 self._stop(process)
         with self.subTest("executable"):
-            process = subprocess.Popen(["sleeper", "60"], executable=sleeper, env=environment,
+            # argv names no path: only the executable is in the release.
+            process = subprocess.Popen(["sleep", "60"], executable=sleeper, env=environment,
                                        stdin=subprocess.DEVNULL)
             self.addCleanup(lambda: (process.kill(), process.wait()))
             for _ in range(200):  # until exec has replaced the forked image
                 if os.path.realpath(f"/proc/{process.pid}/exe") == str(sleeper):
                     break
                 time.sleep(0.01)
+            self.assertIsNone(process.poll(), "the copied sleep ended before the scan")
             self.assertEqual(distribution._release_held_by_live_process(self.old),
                              (True, f"live-process:{process.pid}"))
             process.kill()
