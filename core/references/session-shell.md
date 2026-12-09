@@ -546,8 +546,9 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   (`fleet.session_board.parse`, the one place the board is read): a `## ` heading (or a deeper one) is a part
   and each line under it, `- ` (`*`, `+`, `1.` too) or plain words, one item; the words before the first part, a `#` title and a comment are no
   item (a list line before the first part is an item of a part with no name); an indented line and a fenced block are the detail of the item
-  above them (how an older board is read; a part's heading ends a fence left open), and a Setext underline is none; a Markdown link at an
-  item's end, `[›](path)` or `[words](path)` (a path in `<…>` or with matched parentheses or a title too), is the item's detail. An item's
+  above them (how an older board is read; on a board whose fence is left open to its end a part's heading ends it), and a Setext underline
+  is none; a Markdown link at an item's end, `[›](path)` or `[words](path)` (a path in `<…>` or with matched parentheses or a title too; a
+  picture is none), is the item's detail. An item's
   key is made of its line as written, so the panel's choice and a press on the records tab follow that line whatever other line goes. Two
   numbers: a line is 60 cells (the backlog title's), a part shows five; there is no limit on the whole board. A new board's parts are
   deadlines / your turn / decided / to read (the summary lines already say what is doing, next, waiting and done). An existing board is not

@@ -84,7 +84,8 @@ def _text(raw):
 # and a fenced block are the detail of the item right above them (how an older board is read; the board is written in single
 # lines). A Markdown link at an item's end, ``[›](path)`` or ``[words](path)``, is the item's detail: its path is the item's ``link``
 # and its words (``›`` none) end the item's words. (12-09, the review of #2236: a path may hold matched parentheses, stand in ``<…>``
-# with blanks, or have a title; a part's heading ends a fence left open; a Setext underline is no item; a byte order mark is no word.)
+# with blanks, or have a title (a picture is no link); on a board whose fence is left open to its end, a part's heading ends a fence;
+# a Setext underline is no item; a byte order mark is no word.)
 
 def cells(text):
     """The cells ``text`` takes on the panel (Fleet's measure)."""
@@ -98,8 +99,8 @@ def _tail_link(body):
         depth += {")": 1, "(": -1}.get(body[at], 0)
         if depth == 0:
             start = body.rfind("[", 0, at - 1) if body[at - 1:at] == "]" else -1
-            if start < 0 or "]" in body[start + 1:at - 1] or body[start - 1:start] == "\\":
-                return None
+            if start < 0 or "]" in body[start + 1:at - 1] or body[start - 1:start] in ("\\", "!"):
+                return None             # (an escaped `[`, or a picture: no link of the item's)
             return start, body[start + 1:at - 1], body[at + 1:-1]
     return None
 
@@ -118,19 +119,21 @@ def _item(body, index, raw):
     return {"text": transcript.clean(project_status._plain(words)), "link": link, "more": [], "line": index, "raw": raw}
 
 
-def parse(text):
+def parse(text, ends=False):
     """The board's parts as the reading rule reads them, in the file's order: ``[{id, name, line, items}]``, an item
     ``{key, text, link, more, line, raw}``. ``line`` is the 0-based line the part's heading or the item stands on (``None`` for the
     part with no name), ``raw`` the item's line as written, ``more`` its detail lines. ``id`` and ``key`` are short names made of the
     part's name and the item's line as written (as the STATUS list's: ``i:<part>:<line>[:N]``), so a choice follows the same line when
-    the board is read again, whatever other line goes (12-09: two lines of the same words and other links are two keys)."""
+    the board is read again, whatever other line goes (12-09: two lines of the same words and other links are two keys). A board
+    whose fence is left open to its end is read once more with ``ends``: a part's heading then ends a fence (the parts after it stand);
+    a board whose fences all close is read as written, a ``## `` line in a code block being code."""
     from .session_status import _group_ids, _item_key
     parts, part, item, fence, comment = [], None, None, None, False
     for index, raw in enumerate(text[1:].splitlines() if text.startswith("\ufeff") else text.splitlines()):
         line = raw.rstrip().expandtabs(4)
         stripped = line.strip()
-        if fence and raw[:1] not in (" ", "\t") and _PART.match(stripped):
-            fence = None                # (a part's heading ends a fence left open: the parts after it stand)
+        if ends and fence and raw[:1] not in (" ", "\t") and _PART.match(stripped):
+            fence = None                # (on a board left open to its end, a part's heading ends a fence: the parts after it stand)
         if fence:
             if stripped.startswith(fence) and not stripped.strip(fence[0]):
                 fence = None
@@ -171,6 +174,8 @@ def parse(text):
         if found["text"] or found["link"]:
             item = found
             part["items"].append(item)
+    if fence and not ends:
+        return parse(text, ends=True)
     for part, gid in zip(parts, _group_ids(parts)):
         part["id"], taken = gid, {}
         for found in part["items"]:

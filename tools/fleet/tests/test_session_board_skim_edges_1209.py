@@ -10,7 +10,8 @@ found, each a step the writing command and the line edits (parts 2 and 3) stand 
    opened, so a cut item is read whole whatever becomes of its link;
 4. the reading rule's edges: a board saved with a byte order mark keeps its first part's name, ``## C#`` is the part ``C#``, a link's
    path with matched parentheses, in ``<…>`` (blanks too) or with a title is still its link (and one that is no path leaves no
-   ``.md)`` behind), a part's heading ends a fence left open, and a Setext underline is no item;
+   ``.md)`` behind; a picture at an item's end is no link), on a board whose fence is left open to its end a part's heading ends it
+   (a board whose fences all close reads as before: a ``## `` line in a code block is code), and a Setext underline is no item;
 5. an item's key is made of its line as written: two lines of the same words and other links have their own keys, and a line taken
    out leaves the others' keys (the records tab's press and the popup's choice follow the same line);
 6. the host's reading limit says which answers pass 60 KiB (the memo board's list as the backlog's), and a board too heavy for its
@@ -156,7 +157,7 @@ class ReadingEdges(unittest.TestCase):
     def test_4_the_reading_rules_edges(self):
         parse = session_board.parse
         # A byte order mark before the first heading.
-        self.assertEqual(names(parse("﻿## 첫 칸\n- 하나\n")), [("첫 칸", ["하나"])])
+        self.assertEqual(names(parse("\ufeff## 첫 칸\n- 하나\n")), [("첫 칸", ["하나"])])
         # The closing `#`s are a closing sequence only after a blank.
         self.assertEqual([part["name"] for part in parse("## C#\n- a\n## 이름 ##\n- b\n## F# 메모 #\n- c\n")], ["C#", "이름", "F# 메모"])
         # A link's path: matched parentheses, `<…>` with blanks, a title; one that is no path leaves no `)` or `.md)` behind.
@@ -164,6 +165,9 @@ class ReadingEdges(unittest.TestCase):
                       "- 웹 [›](https://example.invalid/a(b))\n- 짝 없음 [›](reports/a(b.md)\n")[0]["items"]
         self.assertEqual([(item["text"], item["link"]) for item in items], [
             ("괄호", "reports/a(b).md"), ("빈칸", "reports/my file.md"), ("제목 표", "reports/t.md"), ("웹 ›", None), ("짝 없음 ›", None)])
+        # A picture at an item's end is no link: its words are what the plain reading makes of them.
+        picture, = parse("## 볼 것\n- x ![말](a.png)\n")[0]["items"]
+        self.assertEqual((picture["text"], picture["link"]), (session_board.project_status._plain("x ![말](a.png)"), None))
         # A fence left open: the next part's heading ends it, and the parts after it stand (the fenced lines are the item's detail).
         parts = parse("## A\n- x\n```\ncode\n## B\n- y\n## C\n- z\n")
         self.assertEqual(names(parts), [("A", ["x"]), ("B", ["y"]), ("C", ["z"])])
@@ -171,6 +175,19 @@ class ReadingEdges(unittest.TestCase):
         self.assertEqual(session_board.counts(parts)["items"], 3)
         # A Setext underline is no item (`---` was a rule already; `===`, `--` and a lone `-` are none either).
         self.assertEqual(names(parse("## A\n- x\n제목 같은 줄\n===\n--\n-\n")), [("A", ["x", "제목 같은 줄"])])
+
+    def test_4b_a_fence_ends_at_a_parts_heading_only_on_a_board_left_open(self):
+        """(12-09, the supervisor's probe of #2238) A board whose fences all close reads as #2236 read it: a `## ` line in a code block
+        is code (`git status -sb`'s `## main...origin/main`, a Markdown sample), and the closing fence is no opening one."""
+        parse = session_board.parse
+        parts = parse("## A\n- a\n```\n## in code\n```\n- after\n## B\n- b\n")
+        self.assertEqual(names(parts), [("A", ["a", "after"]), ("B", ["b"])])
+        self.assertEqual([(item["more"], item["line"], item["raw"]) for item in parts[0]["items"]], [(["## in code"], 1, "- a"), ([], 5, "- after")])
+        self.assertEqual([part["line"] for part in parts], [0, 6])
+        # A fence left open to the board's end: a part's heading ends it, and a code block that closes after it is its item's detail.
+        parts = parse("## A\n- x\n```\ncode\n## B\n- y\n```\nmore code\n```\n## C\n- z\n")
+        self.assertEqual(names(parts), [("A", ["x"]), ("B", ["y"]), ("C", ["z"])])
+        self.assertEqual([item["more"] for part in parts for item in part["items"]], [["code"], ["more code"], []])
 
 
 class Keys(Folder):
