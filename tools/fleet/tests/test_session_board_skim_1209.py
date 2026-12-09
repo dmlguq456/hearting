@@ -228,9 +228,12 @@ class Links(Folder):
         self.assertEqual([text(row) for row in answers["root"]["rows"]], ["선택지", "reports/options.md", "", "선택지", "• 버린다", "• 다시 돌린다"])
         self.assertEqual([text(row) for row in answers["repo"]["rows"]][-1], "CORE")
         self.assertTrue(answers["repo_abs"]["ok"])
+        # (12-09: one not opened is the same screen, the item's words over the words why in place of the file)
         for name in ("outside", "climb", "through", "symlink"):
-            self.assertEqual((answers[name]["ok"], answers[name]["reason"]), (False, "link-outside"), name)
-        self.assertEqual({k: answers["missing"][k] for k in ("ok", "reason", "link")}, {"ok": False, "reason": "link-unread", "link": "reports/none.md"})
+            self.assertTrue(answers[name]["ok"], name)
+            self.assertTrue(text(answers[name]["rows"][-1]).startswith("열지 않음: artifact root와 저장소 밖 · "), name)
+            self.assertNotIn("밖", [text(row) for row in answers[name]["rows"]][3:-1], name)
+        self.assertEqual([text(row) for row in answers["missing"]["rows"]], ["없음", "reports/none.md", "", "읽지 못함 · reports/none.md"])
         self.assertEqual((answers["plain"]["ok"], answers["plain"]["reason"]), (False, "no-item"))
         # A key that is no item's, and a request that is not one, are refused; the part is the board's alone.
         self.assertEqual(self.popup("link", open="i:nothing")["reason"], "no-item")
@@ -272,10 +275,11 @@ const settle=()=>new Promise(done=>setTimeout(done,10));
   out.asked=c.asked.map(a=>[a.op,a.kind,a.part,a.open===linked]);out.waiting=plain(c.tableRows(40));out.linkKeys=c.tableGuide('BOARD');
   c.answers.shift()(input.link);await settle();out.link=plain(c.tableRows(40));
   out.back=c.popupBack();out.after=[t.screen,t.sel===linked,plain(c.tableRows(40)).some(r=>r.startsWith('▶ · 실패'))];
-  // One the backend does not open says why, with the link as written; Enter goes back too.
-  c.enterRow();c.answers.shift()({ok:false,reason:'link-outside',link:'../../outside/secret.md'});await settle();out.refused=plain(c.tableRows(40));
+  // An answer that did not come: the popup's own word; Enter goes back too.
+  c.enterRow();c.answers.shift()({ok:false,reason:'action-unavailable'});await settle();out.refused=plain(c.tableRows(40));
   c.enterRow();out.again=t.screen;
-  c.enterRow();c.answers.shift()({ok:false,reason:'link-unread',link:'reports/none.md'});await settle();out.unread=plain(c.tableRows(40));c.popupBack();
+  // A file that cannot be read (12-09): the item's words and its link still stand, the words why in place of the file.
+  t.sel=input.unreadKey;c.enterRow();c.answers.shift()(input.unread);await settle();out.unread=plain(c.tableRows(40));c.popupBack();
   // What the last edit came to stands over the summary lines.
   c.note('저장함 · 감독 1에게 알림');out.noted=plain(c.tableRows(40)).slice(0,3);
   process.stdout.write(JSON.stringify(out));
@@ -289,16 +293,17 @@ class HostList(Folder):
         (self.root / "reports" / "options.md").write_text("# 선택지\n- 버린다\n", encoding="utf-8")
         self.board.write_text(BOARD, encoding="utf-8")
         answer = self.popup("list", columns=40)
-        linked = session_board.read_parts(str(self.root))[2]["items"][0]["key"]
+        linked, unread = (item["key"] for item in session_board.read_parts(str(self.root))[2]["items"][:2])
         labels = {}
         from fleet.config import ui_text
-        for name in ("popup_status", "popup_board", "popup_keys", "popup_unfold", "board_link_outside", "board_link_unread"):
+        for name in ("popup_status", "popup_board", "popup_keys", "popup_unfold", "popup_unread"):
             labels[name] = ui_text("fleet.session_panel." + name)
         with mock.patch.object(session_shell, "_popup_view_model", lambda *a: None), \
                 mock.patch.object(session_board, "gather", lambda *a: {"sessions": [("e9", "색인", "")]}):
             head = session_shell._panel_popup({"harness": "claude", "sid": ME}, {"kind": "board", "columns": 40, "cwd": str(self.cwd), "routes": [], "part": "fleet"})
         done = subprocess.run(["node", "-e", HOST_SCRIPT, str(HOST), str(LIST)], capture_output=True, text=True, timeout=60,
-                              input=json.dumps({"list": answer, "head": head, "labels": labels, "link": self.popup("link", columns=40, open=linked)}))
+                              input=json.dumps({"list": answer, "head": head, "labels": labels, "link": self.popup("link", columns=40, open=linked),
+                                                "unreadKey": unread, "unread": self.popup("link", columns=40, open=unread)}))
         self.assertEqual(done.returncode, 0, done.stderr)
         out = json.loads(done.stdout)
         # The first read is the list (drawn at once), then the summary lines are asked for.
@@ -324,9 +329,9 @@ class HostList(Folder):
         self.assertEqual(out["waiting"], ["⠏"])
         self.assertEqual(out["link"][:4], ["실패 312건을 버릴지", "reports/options.md", "", "선택지"])
         self.assertEqual((out["back"], out["after"]), (True, ["list", True, True]))
-        self.assertEqual(out["refused"], ["열지 않음: artifact root와 저장소 밖 · ../../outside/secret.md"])
+        self.assertEqual(out["refused"], [labels["popup_unread"]])
         self.assertEqual(out["again"], "list")
-        self.assertEqual(out["unread"], ["읽지 못함 · reports/none.md"])
+        self.assertEqual(out["unread"], ["평가 B 결과 표", "reports/table.md", "", "읽지 못함 · reports/table.md"])
         self.assertEqual(out["noted"], ["저장함 · 감독 1에게 알림", "", "하는 중     [e9] 색인"])
 
 

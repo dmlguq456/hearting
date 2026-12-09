@@ -43,7 +43,7 @@ _TITLE = re.compile(r"^#(?:\s|$)")
 _LINE = re.compile(r"^(?:[-*+]|\d+[.)])\s+(.*)$")
 _RULE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
 _FENCE = re.compile(r"^(`{3,}|~{3,})")
-_TAIL_LINK = re.compile(r"\[([^\][]*)\]\(\s*<?([^()<>\s]+)>?\s*\)\s*$")
+_DESTINATION = re.compile(r"""\s*(?:<([^<>\n]*)>|(\S+))(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*$""")   # a path, `<a path>`, and a title
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
@@ -52,9 +52,10 @@ def board_path(root):
 
 
 def _read_file(path, limit):
-    """At most ``limit`` + 1 bytes of the file ``path``; None when there is none. A link is not followed, and only a file is read."""
+    """At most ``limit`` + 1 bytes of the file ``path``; None when there is none. A link is not followed, and only a file is read
+    (a FIFO is opened without waiting on a writer, and is not read)."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "rb") as source:
@@ -82,21 +83,38 @@ def _text(raw):
 # no item; a list line before the first part is an item of a part with no name (a board with no part still lists). An indented line
 # and a fenced block are the detail of the item right above them (how an older board is read; the board is written in single
 # lines). A Markdown link at an item's end, ``[›](path)`` or ``[words](path)``, is the item's detail: its path is the item's ``link``
-# and its words (``›`` none) end the item's words.
+# and its words (``›`` none) end the item's words. (12-09, the review of #2236: a path may hold matched parentheses, stand in ``<…>``
+# with blanks, or have a title; a part's heading ends a fence left open; a Setext underline is no item; a byte order mark is no word.)
 
 def cells(text):
     """The cells ``text`` takes on the panel (Fleet's measure)."""
     return sum(cell_width(char) for char in text)
 
 
+def _tail_link(body):
+    """``(start, words, destination)`` of the Markdown link that ends ``body``, its destination's parentheses matched; else None."""
+    body, depth = body.rstrip(), 0
+    for at in range(len(body) - 1, -1, -1) if body.endswith(")") else ():
+        depth += {")": 1, "(": -1}.get(body[at], 0)
+        if depth == 0:
+            start = body.rfind("[", 0, at - 1) if body[at - 1:at] == "]" else -1
+            if start < 0 or "]" in body[start + 1:at - 1] or body[start - 1:start] == "\\":
+                return None
+            return start, body[start + 1:at - 1], body[at + 1:-1]
+    return None
+
+
 def _item(body, index, raw):
-    link, words = None, body
-    found = _TAIL_LINK.search(body)
-    if found and not body[:found.start()].endswith("\\") and not _SCHEME.match(found.group(2)) and not found.group(2).startswith("#"):
-        link = found.group(2).split("#", 1)[0] or None
-        label = found.group(1).strip()
-        if link:
-            words = body[:found.start()].rstrip() + ("" if label in ("", "›", ">") else " " + label)
+    link, words, found = None, body, _tail_link(body)
+    path = found and _DESTINATION.match(found[2])
+    if path:
+        link = (path.group(1) if path.group(1) is not None else path.group(2)).split("#", 1)[0].strip()
+        label = found[1].strip()
+        if _SCHEME.match(link) or not link:
+            # (a link that is no path to open, a web address or `#…`, leaves its words, and no part of its destination, in the item's)
+            link, words = None, body[:found[0]] + found[1]
+        else:
+            words = body[:found[0]].rstrip() + ("" if label in ("", "›", ">") else " " + label)
     return {"text": transcript.clean(project_status._plain(words)), "link": link, "more": [], "line": index, "raw": raw}
 
 
@@ -104,12 +122,15 @@ def parse(text):
     """The board's parts as the reading rule reads them, in the file's order: ``[{id, name, line, items}]``, an item
     ``{key, text, link, more, line, raw}``. ``line`` is the 0-based line the part's heading or the item stands on (``None`` for the
     part with no name), ``raw`` the item's line as written, ``more`` its detail lines. ``id`` and ``key`` are short names made of the
-    words (as the STATUS list's: ``i:<part>:<words>[:N]``), so a choice follows the same item when the board is read again."""
+    part's name and the item's line as written (as the STATUS list's: ``i:<part>:<line>[:N]``), so a choice follows the same line when
+    the board is read again, whatever other line goes (12-09: two lines of the same words and other links are two keys)."""
     from .session_status import _group_ids, _item_key
     parts, part, item, fence, comment = [], None, None, None, False
-    for index, raw in enumerate(text.splitlines()):
+    for index, raw in enumerate(text[1:].splitlines() if text.startswith("\ufeff") else text.splitlines()):
         line = raw.rstrip().expandtabs(4)
         stripped = line.strip()
+        if fence and raw[:1] not in (" ", "\t") and _PART.match(stripped):
+            fence = None                # (a part's heading ends a fence left open: the parts after it stand)
         if fence:
             if stripped.startswith(fence) and not stripped.strip(fence[0]):
                 fence = None
@@ -134,11 +155,12 @@ def parse(text):
             continue
         head = None if indented else _PART.match(stripped)
         if head:
-            part, item = {"name": transcript.clean(project_status._plain(head.group(1))), "line": index, "items": []}, None
+            name = re.sub(r"(?:^|\s)#+$", "", stripped.lstrip("#").strip())        # (`## C#` is `C#`: a closing `#` follows a blank)
+            part, item = {"name": transcript.clean(project_status._plain(name)), "line": index, "items": []}, None
             parts.append(part)
             continue
-        if _TITLE.match(stripped) or _RULE.match(stripped):
-            continue
+        if _TITLE.match(stripped) or _RULE.match(stripped) or not stripped.strip("=") or not stripped.strip("-"):
+            continue                    # (and a Setext underline, `===` or `--`)
         bullet = _LINE.match(stripped)
         if part is None and not bullet:
             continue                    # (the words before the first part: the older template's line, a note on the board itself)
@@ -152,8 +174,8 @@ def parse(text):
     for part, gid in zip(parts, _group_ids(parts)):
         part["id"], taken = gid, {}
         for found in part["items"]:
-            taken[found["text"]] = taken.get(found["text"], 0) + 1
-            found["key"] = _item_key(gid, found["text"], taken[found["text"]])
+            taken[found["raw"]] = taken.get(found["raw"], 0) + 1
+            found["key"] = _item_key(gid, found["raw"], taken[found["raw"]])
     return parts
 
 
@@ -264,13 +286,37 @@ def _repository(folder):
     return folder
 
 
+def _bases(root, cwd):
+    """The places a link may be opened under: the artifact root, then the repository of ``cwd`` and the root's own checkout."""
+    return [os.path.abspath(root)] + [top for top in (_repository(cwd), _repository(root)) if top]
+
+
+def _open_under(base, path):
+    """A descriptor of the file ``path`` (under ``base``), opened one name at a time from ``base``'s own folder with none of the names a
+    symbolic link: a name swapped for one after ``link_path`` looked is refused here, the same on Linux and macOS (no ``/proc``). A
+    FIFO is not waited on; only a file is opened."""
+    flags, folder = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), getattr(os, "O_DIRECTORY", 0)
+    fd, names = os.open(os.path.realpath(base), os.O_RDONLY | folder), os.path.relpath(path, base).split(os.sep)
+    try:
+        for name in names[:-1]:
+            fd, up = os.open(name, flags | folder, dir_fd=fd), fd
+            os.close(up)
+        found = os.open(names[-1], flags, dir_fd=fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(os.fstat(found).st_mode):
+        os.close(found)
+        raise OSError(path + " is not a file")
+    return found
+
+
 def link_path(root, cwd, link):
     """The file an item's ``link`` names, or None where it may not be opened. A path is opened only under the artifact root (a
     relative one is the board's own, then the repository's) or the repository (of ``cwd``, or the root's own checkout), and with no
     symbolic link on its way from there (the board's own reading follows none either)."""
     if not isinstance(link, str) or not link or "\0" in link or len(link) > 1024:
         return None
-    bases = [os.path.abspath(root)] + [top for top in (_repository(cwd), _repository(root)) if top]
+    bases = _bases(root, cwd)
     candidates = [link] if os.path.isabs(link) else [os.path.join(base, link) for base in bases]
     allowed, refused = [], False
     for candidate in (os.path.normpath(path) for path in candidates):
@@ -287,9 +333,10 @@ def link_path(root, cwd, link):
 
 
 def link_rows(root, cwd, key, width):
-    """``(rows, reason, link)`` of the file the item ``key`` links to, at ``width`` cells: the item's whole words and the link on top,
-    then the file as a document. ``rows`` is None where it is not opened: ``no-item`` (no board, or no such item with a link),
-    ``link-outside`` (outside the artifact root and the repository, or through a symbolic link) or ``link-unread``."""
+    """``(rows, reason, link)`` of the item ``key`` and the file it links to, at ``width`` cells: the item's whole words, its detail
+    lines and the link on top, then the file as a document, or the words that say why it is not opened (``reason``: ``link-outside``,
+    outside the artifact root and the repository or through a symbolic link; ``link-unread``), so a cut item is read whole whatever
+    becomes of its link (12-09). ``rows`` is None only where there is no such item with a link (``no-item``)."""
     try:
         parts = read_parts(root)
     except OSError:
@@ -297,19 +344,22 @@ def link_rows(root, cwd, key, width):
     item = find(parts or [], key)
     if item is None or not item["link"]:
         return None, "no-item", ""
-    path = link_path(root, cwd, item["link"])
+    width, link = max(1, int(width)), item["link"]
+    rows = (transcript.wrap_spans([(item["text"], "sect")], width) + _detail_rows(item["more"], width)
+            + [transcript._cut([(link, "dim")], width), []])
+    said = lambda words: rows + [transcript._cut([(ui_text(words, path=link), "dim")], width)]
+    path = link_path(root, cwd, link)
     if path is None:
-        return None, "link-outside", item["link"]
+        return said("fleet.session_panel.board_link_outside"), "link-outside", link
     try:
-        raw = _read_file(path, LINK_LIMIT)
-    except OSError:
-        raw = None
-    if raw is None:
-        return None, "link-unread", item["link"]
-    width = max(1, int(width))
-    rows = transcript.wrap_spans([(item["text"], "sect")], width) + [transcript._cut([(item["link"], "dim")], width), []]
+        # (opened from the place it was checked under, name by name: the check and the read are of the same file)
+        fd = _open_under(next(base for base in _bases(root, cwd) if os.path.commonpath([path, base]) == base), path)
+        with os.fdopen(fd, "rb") as source:
+            raw = source.read(LINK_LIMIT + 1)
+    except (OSError, StopIteration):
+        return said("fleet.session_panel.board_link_unread"), "link-unread", link
     rows += transcript.doc_rows(raw[:LINK_LIMIT].decode("utf-8", "replace").splitlines(), width)
-    return rows + ([[("… 64 KiB", "dim")]] if len(raw) > LINK_LIMIT else []), "", item["link"]
+    return rows + ([[("… 64 KiB", "dim")]] if len(raw) > LINK_LIMIT else []), "", link
 
 
 def _copy_rows(root, width, entry=False):
