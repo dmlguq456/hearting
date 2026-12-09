@@ -1480,6 +1480,18 @@ class ManagedRuntimeAdoptionTest(unittest.TestCase):
         self.assertEqual(distribution.update()["status"], "up-to-date")
         self.assertNotIn("auto_update_failure", self._state())
 
+    def test_an_unreachable_release_is_kept_as_release_unavailable(self) -> None:
+        # An offline laptop: the release index cannot be read at all.
+        self._make_release("v1.0.0")
+        distribution.bootstrap("example/harness", "v1.0.0", ["claude"], True)
+        self.index.unlink()
+        with self.assertRaises(distribution.DistributionError):
+            distribution.update(automatic=True)
+        failure = self._state()["auto_update_failure"]
+        self.assertEqual(failure["reason"], "release-unavailable")
+        self.assertIn("release request failed", failure["detail"])
+        self.assertNotIn(str(self.index.parent), failure["detail"])
+
 
 class ActivationFailureDiagnosticTest(unittest.TestCase):
     def test_an_activation_past_its_bound_is_named_without_its_command(self) -> None:

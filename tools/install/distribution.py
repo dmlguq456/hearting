@@ -6125,6 +6125,7 @@ _UPDATE_FAILURE_REASONS = (
     ("rollback-incomplete", "rollback was incomplete"),
     ("activation-timeout", "runtime activation timed out"),
     ("activation-failed", "runtime activation failed"),
+    ("release-unavailable", "release request failed"),
     ("release-unavailable", "release download failed"),
     ("release-unavailable", "invalid release metadata"),
 )
