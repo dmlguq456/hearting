@@ -1693,7 +1693,9 @@ def _panel_steward(binding, request):
         changes = [{"harness": h, "sid": s, "want": False} for (h, s), row in known.items() if row["held"]]
     # Each failure is one short reason the panel words (`limited`, `target-gone`, `not-on`, `not-watched`, `not-released`,
     # `not-off`); a refused grant says `steward=limited`. A release that failed is a ✕ whatever the relation shows.
-    reasons, failed = {}, set()
+    # (12-09: what the commands answered beside, for the panel's lines: each release's reason, the takeover's stewards, the
+    # stewards a refused role was counted against, and the session a /clear handed the role to.)
+    reasons, failed, released, seen, on = {}, set(), {}, {}, Namespace(state="on")
     refused = lambda text, other: "limited" if "steward=limited" in text else other
     with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
         steward = _peer_message("peer-steward.py")
@@ -1703,7 +1705,7 @@ def _panel_steward(binding, request):
         # off alone (a target left in another repository's folder) never turns it on. Refused, no watch is armed for a new
         # check (the panel could not take one back: its check would read as the list did).
         if step == "save" and not before["steward"] and (not changes or any(change["want"] for change in changes)):
-            if steward.cmd_steward(Namespace(state="on")):
+            if steward.cmd_steward(on):
                 reasons["on"] = refused(out.getvalue(), "not-on")
         screens = {}  # the screen's rows each release reads, once per harness for this SAVE or OFF
         for change in changes:
@@ -1722,21 +1724,34 @@ def _panel_steward(binding, request):
                 reasons[key] = refused(out.getvalue()[start:], "not-watched")
             else:
                 reasons[key] = "not-released"
-                if steward.release_steward_target(harness, sid, *key, screens=screens).get("status") == "failed":
+                answer = steward.release_steward_target(harness, sid, *key, screens=screens)
+                if answer.get("status") == "failed":
                     failed.add(key)
+                released[key] = str(answer.get("reason") or "")
         # Scene 4 (12-08): with this SAVE's watches standing, each target it newly checks is this steward's own.
         chosen = [(change["harness"], change["sid"]) for change in changes if change["want"] and step == "save"]
-        taken_over = _take_over(steward, harness, sid, screens, chosen, screen) if chosen else []
+        taken_over = _take_over(steward, harness, sid, screens, chosen, screen, seen) if chosen else []
         # TURN OFF stops when a target was not let go: its open watch would bring the role back.
+        start = len(out.getvalue())
         if step == "off" and (failed or steward.cmd_steward(Namespace(state="off"))):
             reasons["off"] = "not-off"
+        # (the role's holder after a /clear: a release's `handed-over holder=`, or `steward off`'s for a role of no target)
+        handed = re.search(r"handed-over holder=(\w+):(\S+)", " ".join([*released.values(), out.getvalue()[start:]]))
+    from fleet.session_tags import assigned_tag
+    numbered = lambda h, s: {"harness": h, "sid": s, "tag": assigned_tag(h, s)}  # noqa: E731
     after = steward_choices(harness, sid)
     held = {(row["harness"], row["sid"]) for row in after["rows"] if row["held"]}
     results, moved = [], {True: [], False: []}
     for h, s, want in ((c["harness"], c["sid"], c["want"]) for c in changes):
-        ok = ((h, s) in held) == want and (h, s) not in failed
-        results.append({"harness": h, "sid": s, "tag": (known.get((h, s)) or {}).get("tag"), "ok": ok,
-                        "reason": "" if ok else reasons.get((h, s), "")})
+        # 12-09 (F1): a target its earlier steward chose again while this SAVE ran stays that steward's (`newer`): a ✕.
+        took, kept = (seen.get((h, s)) or {}).get("took-over"), (seen.get((h, s)) or {}).get("newer")
+        ok = ((h, s) in held) == want and (h, s) not in failed and not kept
+        results.append({"harness": h, "sid": s, "tag": (known.get((h, s)) or {}).get("tag"), "want": want, "ok": ok,
+                        "reason": "" if ok else "newer" if kept else reasons.get((h, s), "")})
+        if kept or ok and took:   # from whom it was taken over, or who keeps it
+            results[-1].update({"why": "newer" if kept else "took-over", "from": [numbered(*shown) for shown in kept or took]})
+        elif not ok and released.get((h, s), "").split(" ")[0] in ("clear-pending", "handed-over", "rewatched"):
+            results[-1]["why"] = released[(h, s)].split(" ")[0]
         if ok and bool((known.get((h, s)) or {}).get("held")) != want:   # a ✓ that the relation read before did not show
             moved[want].append((h, s, results[-1]["tag"]))
     # Piece E: the steward and each target taken or let go are told what changed; a notice not registered changes no relation.
@@ -1744,14 +1759,23 @@ def _panel_steward(binding, request):
     lost = _steward_notices(steward, harness, sid, moved[True], moved[False], role)
     lost = _tell(steward, taken_over, "steward-panel") or lost
     note = reasons.get("off", "") if step == "off" else "" if after["steward"] else reasons.get("on", "")
-    return {"ok": True, **_steward_waiting(harness, sid, after), "results": results, "note": note or ("notice-failed" if lost else "")}
+    # 12-09: a release the role's state refused is said once (the role is a newer session's; its /clear is not confirmed yet),
+    # and a notice not registered on its own (``lost``), never in place of another reason.
+    note = "handed-over" if handed else "clear-pending" if "clear-pending" in released.values() else note
+    more = {"holder": numbered(*handed.groups())} if handed else {}
+    counted = [holder for holder in getattr(on, "holders", None) or () if isinstance(holder, dict)]
+    if note == "limited" and counted:
+        more["limit"] = {"count": len(counted), "holders": [numbered(row.get("harness"), row.get("session_id")) for row in counted]}
+    return {"ok": True, **_steward_waiting(harness, sid, after), "results": results, "note": note, "role": role, "lost": lost, **more}
 
 
-def _take_over(steward, harness, sid, screens, chosen, screen):
+def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
     """Scene 4 (12-08): a panel SAVE (never a CLI `watch`) takes over each target it newly checks (``chosen``), on the list's own
     screen rows (``screen``): another same-repository steward's claim there no newer than this one's (Fleet's claim table: no worker's
     wait for its launcher) is let go ``before=`` it, judged under the grant lock while this one's claim (``taker=``) still stands
-    there. ``[(harness, sid, notice)]``: one per steward shown."""
+    there. ``[(harness, sid, notice)]``: one per steward shown. ``seen`` (12-09, the panel's lines), filled when given:
+    ``{target: {"took-over" | "newer": {steward shown: None}}}``, each release that let that steward go or that it kept, chosen
+    again since (``newer``: an entry of its since; ``rewatched``: a watch it armed since)."""
     from fleet.collectors import steward as fleet
     from fleet.config import ui_text
     from fleet.session_tags import assigned_tag
@@ -1762,8 +1786,11 @@ def _take_over(steward, harness, sid, screens, chosen, screen):
         mine = max((claim for claim in claims if claim[1] == me), key=lambda claim: claim[0], default=None)
         # Let go by its marker or holder key, told to the steward the screen shows (an old ID's marker joins its row).
         for key, shown in dict.fromkeys((c[2], c[1]) for c in claims if mine and c[1] != me and c[0] <= mine[0]):
-            if steward.release_steward_target(*key, *target, screens=screens, before=mine[3], taker=mine[2]).get("marker") == "removed":
+            answer = steward.release_steward_target(*key, *target, screens=screens, before=mine[3], taker=mine[2])
+            if answer.get("marker") == "removed":
                 told.setdefault(shown, {})[target] = None
+            if seen is not None and (answer.get("marker") == "removed" or answer.get("reason") in ("newer", "rewatched")):
+                seen.setdefault(target, {}).setdefault("took-over" if answer.get("marker") == "removed" else "newer", {})[shown] = None
     name = lambda h, s: ("[%s] " % tag if (tag := assigned_tag(h, s)) else "") + "%s:%s" % (h, s)  # noqa: E731
     return [(*shown, ui_text("peer.steward_panel.taken_over", steward=name(*me), targets=", ".join(name(*t) for t in targets)))
             for shown, targets in told.items()]
