@@ -2096,7 +2096,8 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
     answer it always was, rows and budget, whatever the list weighs); a list that alone passes the answer's size, and any
     other document (a hand-written page, none, a cut one), answers as ``doc`` does, with no ``list``. 12-09: the memo board's ``list``
     is its list screen (``session_board.board_entries``) and ``link`` the file one of its items links to (``open``: the item's key),
-    read only under the artifact root or the repository (``ok: False`` with the reason and the link where it is not opened)."""
+    read only under the artifact root or the repository, under the item's whole words (where it is not opened, the words why in its
+    place; ``ok: False`` only where there is no such item)."""
     named = _status_request(request)
     if named is None:
         return {"ok": False, "reason": "invalid-status"}
