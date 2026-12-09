@@ -579,14 +579,15 @@ def _cut_row(segments, width):
     return transcript._cut([(transcript.clean(text), key) for text, key in segments], width)
 
 
-def _entry(rows, key=None, group=None, when=None, alt=None, text=None, more=None):
+def _entry(rows, key=None, group=None, when=None, alt=None, text=None, more=None, link=None):
     """One part of the screen.  ``key`` makes it a row the person can choose; ``group`` the heading it belongs to
     (the id of the group the host's open state is kept by); ``when="open"`` shows it only while that group is open;
     ``alt`` the rows shown instead while the group is open; ``text`` (the whole words of an item whose row was cut)
     is what the host sets in place of the cut row, wrapped, while the person has the item open; ``more`` (the backlog's
-    indented lines under an item) is the rows that stand under the item's row while the person has it open."""
+    indented lines under an item) is the rows that stand under the item's row while the person has it open; ``link``
+    (12-09, the memo board's item that ends in a link) makes Enter on it open that file (the host asks for it by the key)."""
     entry = {"rows": rows}
-    for name, value in (("key", key), ("group", group), ("when", when), ("alt", alt), ("text", text), ("more", more)):
+    for name, value in (("key", key), ("group", group), ("when", when), ("alt", alt), ("text", text), ("more", more), ("link", link)):
         if value:
             entry[name] = value
     return entry

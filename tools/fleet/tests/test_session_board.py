@@ -9,7 +9,8 @@ steward popup's notice path; an agent's edit is a file edit the panel's file wat
 2. the summary lines say what each session of the project is doing, the cards' next steps, the questions and open requests, and
    what ended today (routes, merged PRs);
 3. the records tab shows BOARD as STATUS, BACKLOG and MEM stand (one head row, a press opens its popup; a session with no route),
-   STATUS as it was and no part pushed out; the popup's answers are the board and the summary lines;
+   STATUS as it was and no part pushed out; the popup's answers are the board (12-09: its list screen, ``test_session_board_skim_1209``)
+   and the summary lines;
 4. a save tells each steward once (one of each harness, through each one's carrier), the changed lines alone;
 5. no steward: the answer says so (``stewards: 0``) and nothing is sent;
 6. the board changed since it was read: nothing is written and the answer says ``changed``;
@@ -49,8 +50,9 @@ from test_steward_panel_notify_1207 import A, B, C, ME, Ends, RealPrompt, langua
 VIEW = ROOT / "utilities/session-shell/panel-view.cjs"
 HOST = ROOT / "utilities/session-shell/host.cjs"
 STEWARDS = [("claude", A), ("opencode", B), ("codex", C)]
-TEMPLATE = {"ko": "# 메모판\n\n사용자와 에이전트가 함께 고치는 메모입니다. 칸은 마음대로 바꿔도 됩니다.\n\n## 한 것\n\n## 하는 중\n\n## 할 것\n\n## 기다리는 것\n",
-            "en": "# Board\n\nNotes the person and the agents keep together. Change the parts as you like.\n\n## Done\n\n## Doing\n\n## Next\n\n## Waiting\n"}
+# (12-09, sian 1209 §3.5: the parts the summary lines do not already say, so a new board is not a second, longer summary)
+TEMPLATE = {"ko": "# 메모판\n\n사용자와 에이전트가 함께 고치는 메모입니다. 칸은 마음대로 바꿔도 됩니다.\n\n## 마감\n\n## 사용자 차례\n\n## 정한 것\n\n## 볼 것\n",
+            "en": "# Board\n\nNotes the person and the agents keep together. Change the parts as you like.\n\n## Deadlines\n\n## Your turn\n\n## Decided\n\n## To read\n"}
 
 
 def text(row):
@@ -269,13 +271,14 @@ class Panel(Folder):
         # Another tab has no BOARD part.
         self.assertNotIn("popup:BOARD", [a for a, _r in render({"width": 40, "height": 30, "board": {"total": 4}, "tab": "work"})[0]["hits"]])
         # The popup's two answers: the board (with its title) and the summary lines, for a session with no route.
+        # (12-09: the board's first screen is its list, one row per item; the document read whole is still its `doc` answer.)
         self.board.write_text("# 메모판\n\n## 할 것\n- 출판 전 검토\n", encoding="utf-8")
         ask = lambda part: session_shell._panel_popup({"harness": "claude", "sid": ME}, {"kind": "board", "columns": 40, "cwd": str(self.cwd),
                                                                                          "routes": [], "part": part})
         doc = ask("list")
         self.assertEqual((doc["ok"], doc["has_doc"], doc["title"].split(" · ")[0]), (True, True, "BOARD"))
-        self.assertNotIn("list", doc)
-        self.assertEqual(["".join(run[0] for run in row) for row in doc["rows"]], ["메모판", "", "할 것", "• 출판 전 검토"])   # (Fleet's document rows)
+        self.assertEqual(["".join(run[0] for run in row) for entry in doc["list"] for row in entry["rows"]], ["할 것 1", "  · 출판 전 검토", ""])
+        self.assertEqual(["".join(run[0] for run in row) for row in ask("doc")["rows"]], ["메모판", "", "할 것", "• 출판 전 검토"])   # (Fleet's document rows)
         with mock.patch.object(session_shell, "_popup_view_model", lambda *a: SimpleNamespace()), \
                 mock.patch.object(session_board, "gather", lambda vm, cwd, root, now: {"sessions": [("74", "판", "")]}):
             head = ask("fleet")

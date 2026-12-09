@@ -1190,7 +1190,9 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
                                          "result_unread")),
         # 12-08: the memo board popup's keys and what its edit came to.
         "popup_board", *("board_" + what for what in ("told", "no_steward", "notice_failed", "same", "changed", "failed", "unread", "blank", "quick",
-                                         "editor_failed")))}
+                                         "editor_failed",
+                                         # 12-09: the records tab's word on a board that runs over, and an item's link not opened.
+                                         "over", "link_outside", "link_unread")))}
     # Fixed words are English in every language (spec rule 3).
     labels.update(settings="Settings", routes="route", context="context", route_line="route line", worker_box="worker box",
                   rule_motion="rule motion")

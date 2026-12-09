@@ -870,6 +870,22 @@
    "en": "routes {routes} · PR {prs}",
    "ko": "route {routes} · PR {prs}"
   },
+  "fleet.board.empty": {
+   "en": "No items yet · e edits board.md",
+   "ko": "항목이 아직 없습니다 · e로 board.md를 고칩니다"
+  },
+  "fleet.board.fold": {
+   "en": "fold",
+   "ko": "접기"
+  },
+  "fleet.board.hidden": {
+   "en": "hidden items {n}",
+   "ko": "숨은 항목 {n}"
+  },
+  "fleet.board.more": {
+   "en": "+{n} more",
+   "ko": "+{n} 더"
+  },
   "fleet.board.next": {
    "en": "Next",
    "ko": "할 것"
@@ -878,9 +894,17 @@
    "en": "No board yet · e makes board.md",
    "ko": "아직 판이 없습니다 · e로 board.md를 만듭니다"
   },
+  "fleet.board.over": {
+   "en": "lines over {n}",
+   "ko": "넘친 줄 {n}"
+  },
+  "fleet.board.rule": {
+   "en": "one line {cells} cells · {items} a part",
+   "ko": "한 줄 {cells}칸 · 칸마다 {items}개"
+  },
   "fleet.board.template": {
-   "en": "# Board\n\nNotes the person and the agents keep together. Change the parts as you like.\n\n## Done\n\n## Doing\n\n## Next\n\n## Waiting\n",
-   "ko": "# 메모판\n\n사용자와 에이전트가 함께 고치는 메모입니다. 칸은 마음대로 바꿔도 됩니다.\n\n## 한 것\n\n## 하는 중\n\n## 할 것\n\n## 기다리는 것\n"
+   "en": "# Board\n\nNotes the person and the agents keep together. Change the parts as you like.\n\n## Deadlines\n\n## Your turn\n\n## Decided\n\n## To read\n",
+   "ko": "# 메모판\n\n사용자와 에이전트가 함께 고치는 메모입니다. 칸은 마음대로 바꿔도 됩니다.\n\n## 마감\n\n## 사용자 차례\n\n## 정한 것\n\n## 볼 것\n"
   },
   "fleet.board.waiting": {
    "en": "Waiting",
@@ -1746,6 +1770,14 @@
    "en": "not saved · your text: {path}",
    "ko": "저장 못 함 · 고친 글: {path}"
   },
+  "fleet.session_panel.board_link_outside": {
+   "en": "not opened: outside the artifact root and the repository · {path}",
+   "ko": "열지 않음: artifact root와 저장소 밖 · {path}"
+  },
+  "fleet.session_panel.board_link_unread": {
+   "en": "could not read · {path}",
+   "ko": "읽지 못함 · {path}"
+  },
   "fleet.session_panel.board_no_steward": {
    "en": "saved · no steward to tell",
    "ko": "저장함 · 받을 감독 없음"
@@ -1753,6 +1785,10 @@
   "fleet.session_panel.board_notice_failed": {
    "en": "saved · a notice was not queued",
    "ko": "저장함 · 알림을 등록하지 못함"
+  },
+  "fleet.session_panel.board_over": {
+   "en": "over",
+   "ko": "넘침"
   },
   "fleet.session_panel.board_quick": {
    "en": "the editor ended at once · your copy stays: {path}",

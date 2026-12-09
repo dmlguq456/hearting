@@ -2081,13 +2081,16 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
     answers ``list``, the list screen as entries the host lays out by its own state (``session_status.listing_entries``),
     and no rows (the document read whole is asked for with ``doc`` when ``full document ›`` is opened, and is the
     answer it always was, rows and budget, whatever the list weighs); a list that alone passes the answer's size, and any
-    other document (a hand-written page, none, a cut one), answers as ``doc`` does, with no ``list``."""
+    other document (a hand-written page, none, a cut one), answers as ``doc`` does, with no ``list``. 12-09: the memo board's ``list``
+    is its list screen (``session_board.board_entries``) and ``link`` the file one of its items links to (``open``: the item's key),
+    read only under the artifact root or the repository (``ok: False`` with the reason and the link where it is not opened)."""
     named = _status_request(request)
     if named is None:
         return {"ok": False, "reason": "invalid-status"}
     part = request.get("part")
     backlog, board = kind == "backlog", kind == "board"
-    if part not in (None, "doc", "fleet", "list", "detail") or (backlog and part == "fleet") or (part == "detail" and not backlog):
+    if (part not in (None, "doc", "fleet", "list", "detail", "link") or (backlog and part == "fleet") or (part == "detail" and not backlog)
+            or (part == "link" and not board)):
         return {"ok": False, "reason": "invalid-status"}
     from fleet import session_status
     if part == "detail":
@@ -2098,7 +2101,7 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
         if view is None:
             return {"ok": False, "reason": "no-status"}
     rows = []
-    if part not in ("doc", "list") and board:
+    if part in (None, "fleet") and board:
         # 12-08 (the memo board, `fleet.session_board`): its summary lines stand where the STATUS popup's Fleet lines do.
         import time
         from fleet import session_board
@@ -2108,7 +2111,7 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
         except Exception:  # noqa: BLE001 -- the board reads on without its summary
             if part == "fleet":
                 return {"ok": False, "reason": "no-fleet"}
-    elif part not in ("doc", "list") and not backlog:
+    elif part in (None, "fleet") and not backlog:
         status = None
         try:
             from fleet.session_tags import assigned_tag
@@ -2137,11 +2140,20 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
             root = session_status._root(named[0], time.time())
             if not root:
                 return {"ok": False, "reason": "no-status"}
-            try:
-                doc, title, has = session_board.popup_doc(root, columns, time.time())
-                view = {"title": title, "has_doc": has}
-            except OSError:
-                doc = None
+            if part == "link":
+                key = request.get("open")
+                if not isinstance(key, str) or not key.startswith("i:") or len(key) > 64:
+                    return {"ok": False, "reason": "invalid-status"}
+                doc, reason, link = session_board.link_rows(root, named[0], key, columns)
+                if doc is None:
+                    return {"ok": False, "reason": reason, "link": link[:300]}
+                view = {"title": "BOARD", "has_doc": True}
+            else:
+                try:
+                    doc, title, has, listing = session_board.popup_doc(root, columns, time.time(), want_list=part == "list")
+                    view = {"title": title, "has_doc": has}
+                except OSError:
+                    doc = None
         else:
             doc, listing = session_status.popup_doc(view, columns, want_list=part == "list")
         if doc is None:
@@ -2218,8 +2230,10 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
             if low >= 0:
                 return {**result, "list": entries_of(listing(low))}
         else:
+            # (12-09: the memo board's list is of a board of 48 KiB at most, and holds the whole words of every item it cut: it may weigh
+            # what the backlog's may)
             listed = {**result, "list": entries_of(listing)}
-            if weight(listed) <= POPUP_ANSWER_BYTES:
+            if weight(listed) <= (BACKLOG_ANSWER_BYTES if board else POPUP_ANSWER_BYTES):
                 return listed
         forget()
     runs = lay(rows + (later() if later else []))
