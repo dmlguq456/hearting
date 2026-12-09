@@ -5932,7 +5932,11 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             if isinstance(to.get("server"), str) and to["server"]:
                 targets[key]["server"] = to["server"]
             targets[key].update({field: to[field] for field in ("namespace", "start_process") if field in to})
-        targets[key].update({field: entry[field] for entry in previous_entries[1:] for field in ("pane", "server", "namespace") if entry.get(field)})
+        # An old ID's entry (``same``) passes on the window and server recorded for it only while the target is on that
+        # window now (a pane id is exact on its server); in another window now, the target's own stand (12-09).
+        targets[key].update({field: entry[field] for entry in previous_entries[1:] for field in ("pane", "server", "namespace")
+                             if entry.get(field) and not (entry.get("session_id") and to.get("pane")
+                                                          and entry.get("pane") != to["pane"])})
         if len(targets) > _STEWARD_TARGETS_MAX:
             oldest = sorted(targets, key=lambda k: targets[k].get("ts") or "")
             for k in oldest[: len(targets) - _STEWARD_TARGETS_MAX]:

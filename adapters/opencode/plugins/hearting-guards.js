@@ -2126,9 +2126,12 @@ function userTextShown(messages, sid, text) {
 
 function watchReceiptLine(row) {
   const agent = row?.agent && typeof row.agent === "object" ? row.agent : {}
-  return `state=${row?.receipt_state || row?.state || "unknown"} agent=${agent.harness || "-"} `
+  // What the notice adds (a panel watch's "one more" / last-notice line) comes made from the status row
+  // (`watch_notice_lines`), the same text the other harnesses' notices carry.
+  const added = Array.isArray(row?.notice_lines) ? row.notice_lines.filter(line => typeof line === "string" && line) : []
+  return [`state=${row?.receipt_state || row?.state || "unknown"} agent=${agent.harness || "-"} `
     + `session_id=${agent.session_id || "-"} name=${agent.name || row?.target || "-"} `
-    + `pane=${agent.pane || "-"} watch_id=${row?.watch_id || "-"} receipt=${row?.receipt || "-"}`
+    + `pane=${agent.pane || "-"} watch_id=${row?.watch_id || "-"} receipt=${row?.receipt || "-"}`, ...added].join("\n")
 }
 
 // One bounded sweep step; any failure is null. Ordinary steps are asynchronous;

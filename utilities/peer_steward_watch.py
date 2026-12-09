@@ -2,6 +2,7 @@
 
 Split out of `peer-steward.py`, which re-exports every name defined here.
 """
+import contextlib
 import datetime
 import fcntl
 import hashlib
@@ -143,14 +144,33 @@ def _watch_paths(watch_id, root=None):
     )
 
 
+def watch_notice_lines(arm, receipt, more=False):
+    """What a watch's notice adds under its receipt line, one text for the three harnesses (a queued notice's body,
+    the OpenCode sweep's row): a panel watch's first says one more comes (``more``: its second watch stands), and
+    that second one (`told`), the last armed by itself, says no more come and how to watch on (12-09)."""
+    if more:
+        return ["The target may only have read its assignment notice; one more notice comes when its next work ends."]
+    if not ((arm or {}).get("told") and (receipt or {}).get("state") in {"idle", "done", "blocked"}):
+        return []
+    agent = (receipt or {}).get("agent") or (arm or {}).get("agent") or {}
+    address = (f"{agent['harness']}:{agent['session_id']}" if agent.get("harness") and agent.get("session_id")
+               else (arm or {}).get("target") or agent.get("name") or "unknown")
+    return [f"No more notices come on their own; to keep watching the target, run `hearting run peer-steward watch {address}`."]
+
+
 def _prepare_watch_notice(watch_id, arm, receipt, more=False):
     """Queue one stable exact-ref notice under the original steward identity."""
     steward = (arm or {}).get("steward") or {}
     steward_seat = (arm or {}).get("steward_seat") or {}
     harness, sid = steward.get("harness"), steward.get("session_id")
+    lines = watch_notice_lines(arm, receipt, more)
     if (arm or {}).get("wake") == "opencode":
         # The OpenCode plugin carries the receipt itself from the undelivered sweep; a queued
-        # self-notice would hide that receipt from the sweep and nothing would deliver it.
+        # self-notice would hide that receipt from the sweep and nothing would deliver it. What
+        # the notice adds rides that sweep's row (`notice_lines`), written beside the receipt.
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            current = _read_json(_watch_paths(watch_id).arm) or dict(arm or {})
+            _write_json_atomic(_watch_paths(watch_id).arm, {**current, "notice_lines": lines})
         return None
     if (harness not in {"claude", "codex", "opencode"}
             or not peer_message.usable_session_id(sid)
@@ -159,14 +179,8 @@ def _prepare_watch_notice(watch_id, arm, receipt, more=False):
         return None
     agent = (receipt or {}).get("agent") or (arm or {}).get("agent") or {}
     target = agent.get("name") or agent.get("session_id") or (arm or {}).get("target") or "unknown"
-    body = (f"[peer-steward] watch_id={watch_id} state={(receipt or {}).get('state', 'unknown')} "
-            f"target={target}; exact watch receipt is available")
-    if more:  # a panel watch's first, its second armed
-        body += "\nThe target may only have read its assignment notice; one more notice comes when its next work ends."
-    elif (arm or {}).get("told") and (receipt or {}).get("state") in {"idle", "done", "blocked"}:  # that second: the last
-        address = (f"{agent['harness']}:{agent['session_id']}" if agent.get("harness") and agent.get("session_id")
-                   else (arm or {}).get("target") or target)
-        body += f"\nNo more notices come on their own; to keep watching the target, run `hearting run peer-steward watch {address}`."
+    body = "\n".join([f"[peer-steward] watch_id={watch_id} state={(receipt or {}).get('state', 'unknown')} "
+                      f"target={target}; exact watch receipt is available", *lines])
     sender = {"harness": harness, "session_id": sid}
     if steward.get("project"):
         sender["project"] = steward["project"]

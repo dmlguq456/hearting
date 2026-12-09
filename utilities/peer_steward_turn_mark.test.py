@@ -946,6 +946,35 @@ class LastNoticeTextTest(unittest.TestCase):
                                        ({**arm, "told": True}, "timeout"), ({**arm, "told": True}, "session-ended")):
                         self.assertEqual(self.body(one, state), head.format(state))
 
+    def test_an_opencode_stewards_sweep_row_carries_the_same_lines(self):
+        """(12-10, rv-2240 🟡1) An OpenCode steward's notice is the plugin's sweep of its undelivered receipts, not a queued
+        message: what a notice adds rides that sweep's row (`notice_lines`), the same lines the other harnesses' notices
+        carry, for the first notice its observer wrote (`one more`) and the last; none for any other watch. A first
+        receipt whose lines are not written yet waits a sweep (half a minute at most)."""
+        import peer_steward_status
+        import peer_steward_watch
+        with tempfile.TemporaryDirectory(dir="/tmp") as root, \
+                mock.patch.object(peer_steward_watch, "_watch_root", return_value=Path(root)):
+            for n, (extra, state, more, lines) in enumerate((
+                    ({"again": True}, "idle", True, [LINE]), ({"told": True}, "done", False, [LAST.format("claude:x-sid")]),
+                    ({}, "idle", False, []), ({"told": True}, "timeout", False, []))):
+                watch_id = f"{n:016x}"
+                arm = {"watch_id": watch_id, "target": "claude:x-sid", "wake": "opencode", **extra,
+                       "steward": {"harness": "opencode", "session_id": "ses-oc-steward"},
+                       "agent": {"harness": "claude", "session_id": "x-sid", "name": "x-name", "pane": "w1:p1"}}
+                paths = peer_steward_watch._watch_paths(watch_id, Path(root))
+                peer_steward_watch._write_json_atomic(paths.arm, arm)
+                receipt = {"watch_id": watch_id, "state": state, "agent": arm["agent"], "done_ts": peer_steward._utc_now()}
+                peer_steward_watch._write_json_atomic(paths.receipt, receipt)
+                if extra.get("again"):
+                    self.assertTrue(peer_steward._notice_deciding(watch_id, peer_steward._read_json(paths.arm), Path(root)))
+                self.assertIsNone(peer_steward_watch._prepare_watch_notice(watch_id, arm, receipt, more=more))
+                written = peer_steward._read_json(paths.arm)
+                with self.subTest(arm=extra, state=state):
+                    self.assertEqual(peer_steward_status._status_entry(watch_id, written, Path(root)).get("notice_lines"), lines)
+                    self.assertEqual(peer_steward_watch.watch_notice_lines(arm, receipt, more), lines)
+                    self.assertFalse(peer_steward._notice_deciding(watch_id, written, Path(root)))
+
 
 class TwiceWatchTest(_Twice, unittest.TestCase):
     """The user's choice (12-08, "대상에도 바로, 감시는 두 번까지"): the panel's SAVE tells the target at once, and its

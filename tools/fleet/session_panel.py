@@ -1270,19 +1270,10 @@ def steward_choices(harness, sid, sessions=None):
     repository = steward.repository_for_session(harness, sid, sessions=rows)
     agents, seen = herdr.list_agents(), steward.end_observation()
     evidence = getattr(steward._peer_message_module(), "steward_evidence_targets", None)
-    targets, keys = steward.role_targets(harness, sid, sessions=rows, include_native=True), {}
+    targets = steward.role_targets(harness, sid, sessions=rows, include_native=True)
     held = {(str(target.get("harness") or "").lower(), target.get("session_id")) for target in targets if target.get("session_id")}
-
-    def now(target):  # an entry a person's /clear left on an old ID is the row it names now (`entry_row`): one checked row
-        key = (str(target.get("harness") or "").lower(), target.get("session_id"))
-        if key in held or key[0] not in ("claude", "codex", "opencode"):
-            return key
-        try:
-            keys[key[0]] = keys.get(key[0]) or steward.row_keys(key[0], rows)
-            return key[0], steward.entry_row(target, keys[key[0]]) or key[1]
-        except Exception:  # noqa: BLE001 - unread, the entry stays its own row
-            return key
-    held |= {now(target) for target in (evidence(steward.read_markers().get(me)) if evidence else ()) if target.get("session_id")}
+    # An entry a person's /clear left on an old ID is the row it names now (`named_rows`): one checked row, never two.
+    held |= steward.named_rows(evidence(steward.read_markers().get(me)) if evidence else (), rows, held)
     live = {(row.harness, row.session_id) for row in rows if row.session_id and repository
             and steward._repository_key(row.cwd) == repository
             and steward.session_liveness(row.harness, row.session_id, agents=agents, observation=seen) != "ended"}
