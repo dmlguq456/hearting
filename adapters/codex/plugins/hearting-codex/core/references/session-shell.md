@@ -575,9 +575,11 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   popup would open, and says when a part goes past five (`칸 '사용자 차례' 6/5 · 1개는 판에서 숨음`); `done "<line start>"` takes out the one
   line its words start (more than one match or none removes nothing). Its only target is the root's `board.md`. Both write through the
   backend's line edits (`session_board.add_line` / `drop_line` / `change_line`, the popup's line keys' too): the board read by the one
-  rule, the one line changed and every other byte kept, an item pointed at by its line as written and its order among the same lines
-  in its part, so an item gone or changed meanwhile is not written over and another line changed is no conflict; an added line meets
-  none (its part's end, a new part at the board's end, a new board from the template). Every write, the person's `e` save too, holds
+  rule, the one line changed and every other byte kept (a byte order mark too), an item pointed at by its key (its part, its line as
+  written and its order among the same lines there) and its line as written, checked again on the board read right before the
+  write, so an item gone or changed meanwhile is not written over (two lines of the same words and other links stay two) and another
+  line changed is no conflict; an added line meets none (its part's end, a new part at the board's end, a new board from the
+  template), and its link reads back as written (a path with a blank goes in `<…>`). Every write, the person's `e` save too, holds
   `.runtime/board.lock`, reads the board again right before it replaces it, swaps it whole and keeps the replaced bytes in
   `.runtime/board.md.bak`. A board with no rule line gets it on top the first time a line edit writes it, and the command says so;
   reading writes nothing, and no line already written is cut or rewritten. An agent may still edit the board as any file: the status

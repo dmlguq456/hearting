@@ -11,8 +11,9 @@ over the board it was read from; ``changed_lines`` are what the stewards are tol
 12-09 (part 2, the writing path; the person: "기억에 의존하면 또 이렇게 하겠지 뭐"): whoever writes meets the rule where they write. A
 new board starts with the rule in one comment line (``template``); ``add_line``/``drop_line``/``change_line`` are the line edits the
 ``hearting run board`` command (``utilities/board.py``) and the popup's line keys write through: each reads the board by ``parse``,
-changes that one line (an item is pointed at by its key: its line as written and its order among the same lines in its part) and
-keeps every other byte; an item gone or changed meanwhile is not written over (another line changed is no conflict). Every write
+changes that one line (an item is pointed at by its key, its order among the same lines in its part, and its line as written,
+checked again on the board read right before the write) and keeps every other byte; an item gone or changed meanwhile is not
+written over (another line changed is no conflict). Every write
 (the person's `e` too) holds ``.runtime/board.lock``, reads the board again right before it replaces it, swaps it whole and keeps the
 bytes it replaced in one copy (``.runtime/board.md.bak``), as ``utilities/backlog.py``. A board with no rule line gets it on top the
 first time a line edit writes it; reading never writes, and no line already written is cut or rewritten.
@@ -659,8 +660,9 @@ def head():
 
 
 def has_head(text):
-    """Whether ``text`` carries the rule line (a comment line that names ``hearting run board``, in any language, anywhere)."""
-    return bool(_HEAD.search(text))
+    """Whether ``text`` carries the rule line (a comment line that names ``hearting run board``, in any language, anywhere; a byte
+    order mark before it is no word)."""
+    return bool(_HEAD.search(text[1:] if text.startswith("\ufeff") else text))
 
 
 def _hold(lock):
@@ -755,7 +757,9 @@ def _body(root, cwd, words, link):
     words = words.strip() if isinstance(words, str) else ""
     if not words or len(words.splitlines()) != 1:
         return None, {"reason": "one-line"}
-    body = words + (" [›](%s)" % link if link else "")
+    link = link.strip() if isinstance(link, str) else None
+    # (a path with a blank is written in `<…>`, the form the reading rule reads it back from; parentheses stay as they are)
+    body = words + (" [›](%s)" % ("<%s>" % link if re.search(r"\s", link) else link) if link else "")
     read = _item(body, 0, body)
     if cells(read["text"]) > LINE_CELLS:
         return None, {"reason": "too-long", "cells": cells(read["text"])}
@@ -848,19 +852,22 @@ def add_line(root, words, part=None, link=None, cwd=None):
     return _write(root, change)
 
 
-def _found(text, key):
-    """``(item, its part)`` of the item ``key`` names on the board ``text``; the item None where it is gone or written otherwise."""
+def _found(text, key, raw):
+    """``(item, its part)`` of the item ``key`` names on the board ``text``, its line still ``raw`` as written; the item None where it
+    is gone or written otherwise (sian §3.6: the line is checked on the board read right before the write, not trusted to the key)."""
     parts = parse(text) if text is not None else []
     item = find(parts, key) if isinstance(key, str) else None
+    item = item if item is not None and item["raw"] == raw else None
     return item, next((part for part in parts if any(found is item for found in part["items"])), None)
 
 
-def drop_line(root, key):
+def drop_line(root, key, raw):
     """Take the item ``key`` names (``parse``'s: its part, its line as written and its order among the same lines there) out, with
-    its detail lines (an older board's indented ones). ``changed`` where it is gone or written otherwise now: nothing is written
-    (another line changed meanwhile is no conflict). ``{ok, path, part, text, headed, changed}``."""
+    its detail lines (an older board's indented ones), where its line still reads ``raw`` (the item's ``raw`` as it was read).
+    ``changed`` where it is gone or written otherwise now: nothing is written (another line changed meanwhile is no conflict).
+    ``{ok, path, part, text, headed, changed}``."""
     def change(text):
-        item, part = _found(text, key)
+        item, part = _found(text, key, raw)
         if item is None:
             return None, {"ok": False, "reason": "changed"}
         lines = text.splitlines(keepends=True)
@@ -873,27 +880,26 @@ def drop_line(root, key):
     return _write(root, change)
 
 
-def change_line(root, key, words, link=None, cwd=None):
-    """Write the item ``key`` names anew: ``words`` in place of its words, its list mark, detail lines and line break kept; its link
-    kept with ``link`` None, taken off with ``""``, else ``link``. ``changed`` where the item is gone or written otherwise now:
-    nothing is written (another line changed meanwhile is no conflict). ``{ok, path, part, headed, changed}``, else ``_body``'s
-    reasons too."""
+def change_line(root, key, raw, words, link=None, cwd=None):
+    """Write the item ``key`` names, where its line still reads ``raw``, anew: ``words`` in place of its words, its list mark, detail
+    lines and line break kept; its link kept with ``link`` None, taken off with ``""``, else ``link``. ``changed`` where the item is
+    gone or written otherwise now: nothing is written (another line changed meanwhile is no conflict). ``{ok, path, part, headed,
+    changed}``, else ``_body``'s reasons too."""
     def change(text):
-        item, part = _found(text, key)
+        item, part = _found(text, key, raw)
         if item is None:
             return None, {"ok": False, "reason": "changed"}
-        raw = item["raw"]
-        kept = _tail_link(raw) if link is None and item["link"] else None
-        mark = _MARK.match(raw.lstrip())
+        kept = _tail_link(item["raw"]) if link is None and item["link"] else None
+        mark = _MARK.match(item["raw"].lstrip())
         body, refused = _body(root, cwd, words, link or None)
         if body and kept:                               # (its link as written stays, checked as a new one is)
-            body, refused = _body(root, cwd, words.strip() + " " + raw.rstrip()[kept[0]:], None)
+            body, refused = _body(root, cwd, words.strip() + " " + item["raw"].rstrip()[kept[0]:], None)
         if refused:
             return None, {"ok": False, **refused}
         lines = text.splitlines(keepends=True)
         old = lines[item["line"]]
         lead = "\ufeff" if item["line"] == 0 and old.startswith("\ufeff") else ""
-        lines[item["line"]] = (lead + raw[:len(raw) - len(raw.lstrip())] + (mark.group(0) if mark else "- ") + body
+        lines[item["line"]] = (lead + item["raw"][:len(item["raw"]) - len(item["raw"].lstrip())] + (mark.group(0) if mark else "- ") + body
                                + old[len(old.rstrip("\r\n")):])
         lines, headed = _headed(text, lines, _eol(lines))
         return "".join(lines), {"part": part["name"], "headed": headed}

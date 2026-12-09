@@ -6,8 +6,9 @@ writes the board meets its rule where they write:
 1. the line edits (``session_board.add_line`` / ``drop_line`` / ``change_line``): one line changed and every other byte kept; an add
    goes to its part's end, the first part, a new part at the board's end, or a new board made from the template; the bytes replaced
    are kept in one copy;
-2. an item is pointed at by its key (its part, its line as written and its order among the same lines there): gone or changed
-   meanwhile, nothing is written; another line changed meanwhile is no conflict, and the same line twice in a part is told by its order;
+2. an item is pointed at by its key (its part, its line as written and its order among the same lines there) and its line as
+   written, checked again on the board read right before the write: gone or changed meanwhile, nothing is written (two lines of
+   the same words and other links stay two lines); another line changed meanwhile is no conflict, and the same line twice in a part is told by its order;
 3. the rule line: a new board carries it; a board without it gets it on top the first time a line edit writes it (once); reading
    never writes, and no drawing shows it;
 4. ``hearting run board``: the board as the person sees it, with the panel's counts; ``add`` refuses past 60 cells (Korean and wide
@@ -80,9 +81,11 @@ class Folder(unittest.TestCase):
         return self.board.read_bytes().decode("utf-8")
 
     def item(self, part, words, nth=1):
-        """The key of the ``nth`` item of ``part`` whose words are ``words`` (what the popup and the command point at)."""
+        """``(key, raw)`` of the ``nth`` item of ``part`` whose words are ``words``, as read now (what the popup and the command
+        point at a line with: its key, and its line as written to check again right before the write)."""
         parts = session_board.parse(self.read())
-        return [item for p in parts if p["name"] == part for item in p["items"] if item["text"] == words][nth - 1]["key"]
+        found = [item for p in parts if p["name"] == part for item in p["items"] if item["text"] == words][nth - 1]
+        return found["key"], found["raw"]
 
     def run_board(self, *args, lang="ko"):
         env = {**os.environ, "AGENT_ARTIFACT_ROOT": str(self.root), "FLEET_NOW_LANG": lang}
@@ -145,24 +148,24 @@ class LineEdits(Folder):
         self.write(HEAD_KO + "\n" + OLD)
         # The same line twice in a part: the second is pointed at by its order; its detail lines go with the first.
         second = self.item("사용자 차례", "같은 줄", 2)
-        self.assertEqual(second, self.item("사용자 차례", "같은 줄") + ":2")
-        dropped = session_board.drop_line(str(self.root), second)
+        self.assertEqual(second, (self.item("사용자 차례", "같은 줄")[0] + ":2", "- 같은 줄"))
+        dropped = session_board.drop_line(str(self.root), *second)
         self.assertEqual((dropped["ok"], dropped["part"], dropped["text"]), (True, "사용자 차례", "같은 줄"))
         self.assertEqual(self.read(), HEAD_KO + "\n" + OLD.replace("  자세한 줄\n- 같은 줄\n", "  자세한 줄\n"))
         first = self.item("사용자 차례", "같은 줄")
-        session_board.drop_line(str(self.root), first)
+        session_board.drop_line(str(self.root), *first)
         self.assertEqual(self.read(), HEAD_KO + "\n" + OLD.replace("- 같은 줄\n  자세한 줄\n- 같은 줄\n", ""))
         # A change: the words, the list mark and the line break kept, the link kept unless another or none is given.
         self.write(HEAD_KO + "\n" + OLD.replace("* 평가는 A · B\n", "* 평가는 A · B\r\n"))
-        changed = session_board.change_line(str(self.root), self.item("정한 것", "평가는 A · B"), "평가는 A · B · C")
+        changed = session_board.change_line(str(self.root), *self.item("정한 것", "평가는 A · B"), "평가는 A · B · C")
         self.assertEqual((changed["ok"], changed["part"]), (True, "정한 것"))
         self.assertTrue(self.read().endswith("## 정한 것\n* 평가는 A · B · C\r\n"))
-        session_board.change_line(str(self.root), self.item("사용자 차례", "실패 312건"), "실패 312건 버릴지", cwd=str(self.cwd))
+        session_board.change_line(str(self.root), *self.item("사용자 차례", "실패 312건"), "실패 312건 버릴지", cwd=str(self.cwd))
         self.assertIn("- 실패 312건 버릴지 [›](reports/options.md)\n", self.read())
-        session_board.change_line(str(self.root), self.item("사용자 차례", "실패 312건 버릴지"), "실패 312건 버릴지", link="")
+        session_board.change_line(str(self.root), *self.item("사용자 차례", "실패 312건 버릴지"), "실패 312건 버릴지", link="")
         self.assertIn("- 실패 312건 버릴지\n- 같은 줄", self.read())
         # A change past 60 cells is refused as an add is.
-        refused = session_board.change_line(str(self.root), self.item("마감", "12-19 전환"), "가" * 31)
+        refused = session_board.change_line(str(self.root), *self.item("마감", "12-19 전환"), "가" * 31)
         self.assertEqual((refused["ok"], refused["reason"], refused["cells"]), (False, "too-long", 62))
 
     def test_4_a_line_changed_meanwhile_is_not_written_over_another_line_is_no_conflict(self):
@@ -170,13 +173,13 @@ class LineEdits(Folder):
         target = self.item("마감", "12-19 전환")
         # Another line changed after the line was read: no conflict, the edit lands on the board as it is now.
         self.write(self.read().replace("- 12-12 중간 발표", "- 12-12 중간 발표 (장소 정함)"))
-        self.assertTrue(session_board.change_line(str(self.root), target, "12-20 전환")["ok"])
+        self.assertTrue(session_board.change_line(str(self.root), *target, "12-20 전환")["ok"])
         self.assertIn("- 12-12 중간 발표 (장소 정함)\n- 12-20 전환\n", self.read())
         # The line itself changed (or went): nothing written, and the answer says so.
         stale = self.item("마감", "12-20 전환")
         self.write(self.read().replace("- 12-20 전환", "- 12-21 전환"))
         before = self.board.read_bytes()
-        for answer in (session_board.change_line(str(self.root), stale, "다른 글"), session_board.drop_line(str(self.root), stale)):
+        for answer in (session_board.change_line(str(self.root), *stale, "다른 글"), session_board.drop_line(str(self.root), *stale)):
             self.assertEqual((answer["ok"], answer["reason"]), (False, "changed"))
         self.assertEqual(self.board.read_bytes(), before)
         # A write that lands while the new bytes are staged, right before the swap: read again and made over it (an add), or
@@ -201,10 +204,52 @@ class LineEdits(Folder):
                 self.write(self.read().replace("- 명령의 줄\n", ""))
             return real(*args, **kwargs)
         with mock.patch.object(session_board.tempfile, "mkstemp", remove_it):
-            self.assertEqual(session_board.drop_line(str(self.root), gone)["reason"], "changed")
+            self.assertEqual(session_board.drop_line(str(self.root), *gone)["reason"], "changed")
         self.assertNotIn("명령의 줄", self.read())
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), [".runtime", "board.md", "reports"])
         self.assertEqual(sorted(p.name for p in (self.root / ".runtime").iterdir()), ["board.lock", "board.md.bak"])
+
+
+    def test_11_the_same_words_with_other_links_are_two_lines_and_the_line_is_checked_before_the_write(self):
+        """Two lines of the same words and other links (the review of #2236, 🟡5): the first gone meanwhile, an edit of it writes
+        nothing and the second is not taken for it; a key is not trusted alone, its line as written is checked on the board read
+        right before the write."""
+        for name in ("a.md", "b.md"):
+            (self.root / "reports" / name).write_text(name + "\n", encoding="utf-8")
+        board = HEAD_KO + "\n## 볼 것\n- 확인 [›](reports/a.md)\n- 확인 [›](reports/b.md)\n- 끝\n"
+        self.write(board)
+        first, second = session_board.parse(board)[0]["items"][:2]
+        self.assertNotEqual(first["key"], second["key"])
+        self.write(board.replace("- 확인 [›](reports/a.md)\n", ""))           # (the first line goes, by hand)
+        before = self.board.read_bytes()
+        for answer in (session_board.change_line(str(self.root), first["key"], first["raw"], "고친 확인"),
+                       session_board.drop_line(str(self.root), first["key"], first["raw"])):
+            self.assertEqual((answer["ok"], answer["reason"]), (False, "changed"))
+        self.assertEqual(self.board.read_bytes(), before)
+        # The second, read before the first went, is still itself: its edit writes it alone, its link kept.
+        self.assertTrue(session_board.change_line(str(self.root), second["key"], second["raw"], "확인 B")["ok"])
+        self.assertEqual(self.read(), HEAD_KO + "\n## 볼 것\n- 확인 B [›](reports/b.md)\n- 끝\n")
+        # A key that names a line written otherwise than the line read: nothing written.
+        now = session_board.parse(self.read())[0]["items"][0]
+        self.assertEqual(session_board.drop_line(str(self.root), now["key"], second["raw"])["reason"], "changed")
+        self.assertEqual(session_board.drop_line(str(self.root), now["key"], now["raw"])["text"], "확인 B")
+        self.assertEqual(self.read(), HEAD_KO + "\n## 볼 것\n- 끝\n")
+
+    def test_12_a_board_that_starts_with_a_byte_order_mark_keeps_it_and_every_other_byte(self):
+        board = "\ufeff" + HEAD_KO + "\r\n## 마감\r\n- 하나\r\n- 둘\r\n"
+        self.board.write_bytes(board.encode("utf-8"))
+        self.assertFalse(session_board.add_line(str(self.root), "셋")["headed"])        # (the rule line after the mark is the board's)
+        self.assertEqual(self.board.read_bytes(), (board + "- 셋\r\n").encode("utf-8"))
+        session_board.drop_line(str(self.root), *self.item("마감", "하나"))
+        session_board.change_line(str(self.root), *self.item("마감", "둘"), "둘 고침")
+        self.assertEqual(self.board.read_bytes(), ("\ufeff" + HEAD_KO + "\r\n## 마감\r\n- 둘 고침\r\n- 셋\r\n").encode("utf-8"))
+        # An item on the first line, right after the mark: its line as read has no mark, and the mark stays the first character.
+        self.write("\ufeff- 첫 줄\n" + HEAD_KO + "\n## 마감\n- 하나\n")
+        self.assertEqual(self.item("", "첫 줄")[1], "- 첫 줄")
+        self.assertTrue(session_board.change_line(str(self.root), *self.item("", "첫 줄"), "첫 줄 고침")["ok"])
+        self.assertEqual(self.read(), "\ufeff- 첫 줄 고침\n" + HEAD_KO + "\n## 마감\n- 하나\n")
+        self.assertTrue(session_board.drop_line(str(self.root), *self.item("", "첫 줄 고침"))["ok"])
+        self.assertEqual(self.read(), "\ufeff" + HEAD_KO + "\n## 마감\n- 하나\n")
 
 
 class RuleLine(Folder):
@@ -221,7 +266,7 @@ class RuleLine(Folder):
         first = session_board.add_line(str(self.root), "하나")
         self.assertTrue(first["headed"])
         self.assertTrue(self.read().startswith(HEAD_KO + "\n# 메모판\n"))
-        second = session_board.drop_line(str(self.root), self.item("마감", "하나"))
+        second = session_board.drop_line(str(self.root), *self.item("마감", "하나"))
         self.assertFalse(second["headed"])
         self.assertEqual(self.read(), HEAD_KO + "\n" + OLD)
         self.assertEqual(self.read().count("hearting run board"), 1)
@@ -327,6 +372,33 @@ class Command(Folder):
         self.assertEqual(self.run_board("done", "차례 1").stdout, "지움 · 사용자 차례 · 차례 1\n")
         # The same line twice: more than one, nothing removed.
         self.assertEqual(self.run_board("done", "같은 줄").returncode, 1)
+
+
+    def test_13_a_link_the_command_writes_reads_back_as_the_same_link(self):
+        """``--link`` with parentheses or blanks in its path (the reading rule of #2238: ``_tail_link`` and ``_DESTINATION``): the line
+        written reads back as that link, and the popup opens it."""
+        self.write(HEAD_KO + "\n## 볼 것\n")
+        names = ["표(1).md", "a b.md", "c (2) d.md", "deep/x y/z.md"]
+        for name in names:
+            (self.root / "reports" / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / "reports" / name).write_text("내용 " + name + "\n", encoding="utf-8")
+            link = "reports/" + name + ("#part" if name.startswith("deep") else "")
+            taken = self.run_board("add", "자료 " + name, "--link", link)
+            self.assertEqual((taken.returncode, taken.stdout), (0, "넣음 · 볼 것\n"), name)
+        self.assertIn("- 자료 a b.md [›](<reports/a b.md>)\n", self.read())
+        self.assertIn("- 자료 표(1).md [›](reports/표(1).md)\n", self.read())
+        items = session_board.parse(self.read())[0]["items"]
+        self.assertEqual([item["link"] for item in items], ["reports/" + name for name in names])
+        for item, name in zip(items, names):
+            rows, reason, _link = session_board.link_rows(str(self.root), str(self.cwd), item["key"], 80)
+            self.assertEqual(reason, "", name)
+            self.assertIn("내용 " + name, ["".join(run[0] for run in row) for row in rows])
+        # A path the reading rule cannot read back as a link (a parenthesis left open) is refused, nothing written.
+        (self.root / "reports" / "odd(.md").write_text("x\n", encoding="utf-8")
+        before = self.board.read_bytes()
+        refused = self.run_board("add", "열린 괄호", "--link", "reports/odd(.md")
+        self.assertEqual((refused.returncode, refused.stdout.startswith("링크를 열 수 없습니다: ")), (1, True))
+        self.assertEqual(self.board.read_bytes(), before)
 
 
 class TwoWrites(Folder):
