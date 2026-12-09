@@ -26,6 +26,7 @@ shared-utility-deferred	artifact_workflow_group_review.py
 shared-utility-deferred	atomic_publish.py
 shared-utility-deferred	backlog.py
 shared-utility-deferred	backlog_items.py
+shared-utility-deferred	board.py
 shared-utility-deferred	campaign_title_repair.py
 shared-utility-deferred	claude_process_identity.py
 shared-utility-deferred	detached_lifetime.py

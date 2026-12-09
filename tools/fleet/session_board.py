@@ -6,10 +6,20 @@ under it one item, at most ``LINE_CELLS`` cells, ``PART_ITEMS`` of them shown pe
 records tab's BOARD popup is the summary lines (``summary_rows``, from the records that stand, never written) over the board's list
 (``board_entries``: one row per item, cut, the rest of a part folded, what runs over counted on top); an item's link opens in the popup
 (``link_rows``). The file is never rewritten for it. ``open_board``/``save_board`` are the panel's `e`: the person's copy written only
-over the board it was read from; ``changed_lines`` are what the stewards are told. Agents edit the file as any file. No process but a
-read-only ``git log``.
+over the board it was read from; ``changed_lines`` are what the stewards are told. No process but a read-only ``git log``.
+
+12-09 (part 2, the writing path; the person: "기억에 의존하면 또 이렇게 하겠지 뭐"): whoever writes meets the rule where they write. A
+new board starts with the rule in one comment line (``template``); ``add_line``/``drop_line``/``change_line`` are the line edits the
+``hearting run board`` command (``utilities/board.py``) and the popup's line keys write through: each reads the board by ``parse``,
+changes that one line (an item is pointed at by its key, its order among the same lines in its part, and its line as written,
+checked again on the board read right before the write) and keeps every other byte; an item gone or changed meanwhile is not
+written over (another line changed is no conflict). Every write
+(the person's `e` too) holds ``.runtime/board.lock``, reads the board again right before it replaces it, swaps it whole and keeps the
+bytes it replaced in one copy (``.runtime/board.md.bak``), as ``utilities/backlog.py``. A board with no rule line gets it on top the
+first time a line edit writes it; reading never writes, and no line already written is cut or rewritten.
 """
 import difflib
+import fcntl
 import hashlib
 import os
 import re
@@ -38,6 +48,13 @@ PART_ITEMS = 5
 PANEL_TEXT = 200              # characters of an item the records tab's answer carries
 DETAIL_LINES = 12             # an item's detail lines (indented, fenced: an older board's) shown under it when it is opened
 LINK_LIMIT = 64 * 1024        # bytes of a linked file the popup reads
+LOCK = os.path.join(".runtime", "board.lock")       # (12-09: every write of the board holds it; under the root's runtime folder)
+BACKUP = os.path.join(".runtime", "board.md.bak")   # the bytes the last write replaced (one copy)
+LOCK_WAIT = 10.0              # seconds a write waits for another write's lock (a test may shorten it)
+TRIES = 3                     # reads of a board that changes while a write is made, before the write gives up
+_HEAD = re.compile(r"^[ \t]*<!--.*\bhearting run board\b.*-->[ \t\r]*$", re.M)
+_MARK = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")   # (`refused_char`)
 _PART = re.compile(r"^#{2,6}\s+(.*?)\s*#*\s*$")
 _TITLE = re.compile(r"^#(?:\s|$)")
 _LINE = re.compile(r"^(?:[-*+]|\d+[.)])\s+(.*)$")
@@ -121,12 +138,14 @@ def _item(body, index, raw):
 
 def parse(text, ends=False):
     """The board's parts as the reading rule reads them, in the file's order: ``[{id, name, line, items}]``, an item
-    ``{key, text, link, more, line, raw}``. ``line`` is the 0-based line the part's heading or the item stands on (``None`` for the
-    part with no name), ``raw`` the item's line as written, ``more`` its detail lines. ``id`` and ``key`` are short names made of the
-    part's name and the item's line as written (as the STATUS list's: ``i:<part>:<line>[:N]``), so a choice follows the same line when
-    the board is read again, whatever other line goes (12-09: two lines of the same words and other links are two keys). A board
-    whose fence is left open to its end is read once more with ``ends``: a part's heading then ends a fence (the parts after it stand);
-    a board whose fences all close is read as written, a ``## `` line in a code block being code."""
+    ``{key, text, link, more, line, end, raw}``. ``line`` is the 0-based line the part's heading or the item stands on (``None`` for
+    the part with no name), ``end`` the line after the item's last detail line (12-09, part 2: what a line edit takes out with it),
+    ``raw`` the item's line as written, ``more`` its detail lines (``str.splitlines`` numbers the lines). ``id`` and ``key`` are short
+    names made of the part's name and the item's line as written (as the STATUS list's: ``i:<part>:<line>[:N]``), so a choice follows
+    the same line when the board is read again, whatever other line goes (12-09: two lines of the same words and other links are two
+    keys; the line edits point at an item by its key). A board whose fence is left open to its end is read once more with ``ends``: a
+    part's heading then ends a fence (the parts after it stand); a board whose fences all close is read as written, a ``## `` line in
+    a code block being code."""
     from .session_status import _group_ids, _item_key
     parts, part, item, fence, comment = [], None, None, None, False
     for index, raw in enumerate(text[1:].splitlines() if text.startswith("\ufeff") else text.splitlines()):
@@ -139,6 +158,8 @@ def parse(text, ends=False):
                 fence = None
             elif item is not None and stripped:
                 item["more"].append(line)
+            if item is not None:
+                item["end"] = index + 1
             continue
         if comment:
             comment = "-->" not in stripped
@@ -148,6 +169,8 @@ def parse(text, ends=False):
         opened = _FENCE.match(stripped)
         if opened:
             fence = opened.group(1)
+            if item is not None:
+                item["end"] = index + 1
             continue
         if stripped.startswith("<!--"):
             comment = "-->" not in stripped
@@ -155,6 +178,7 @@ def parse(text, ends=False):
         indented = raw[:1] in (" ", "\t")
         if indented and item is not None:
             item["more"].append(line)
+            item["end"] = index + 1
             continue
         head = None if indented else _PART.match(stripped)
         if head:
@@ -170,7 +194,7 @@ def parse(text, ends=False):
         if part is None:
             part = {"name": "", "line": None, "items": []}
             parts.append(part)
-        found = _item(bullet.group(1) if bullet else stripped, index, raw)
+        found = dict(_item(bullet.group(1) if bullet else stripped, index, raw), end=index + 1)
         if found["text"] or found["link"]:
             item = found
             part["items"].append(item)
@@ -226,11 +250,12 @@ def over_row(tally, width):
                             (" · " + ui_text("fleet.board.rule", cells=LINE_CELLS, items=PART_ITEMS), "dim")], width)
 
 
-def board_entries(parts, width):
+def board_entries(parts, width, line=None):
     """The board's list screen at ``width`` cells as entries (``session_status._entry``; the host lays them out with
     ``status-list.cjs``, as the STATUS list): the line over a board that runs over, then each part's head (its name and count) and
     one row per item, cut with ``…`` (its whole words come with it, to open in place) and ``›`` at the right end of an item with a
-    link (Enter opens it); a part's items past ``PART_ITEMS`` stand only while its ``+N more ▸`` is open."""
+    link (Enter opens it); a part's items past ``PART_ITEMS`` stand only while its ``+N more ▸`` is open. With ``line``, an item's
+    words are cut at ``line`` cells whether it has a link or not (``hearting run board`` draws the board as 60-cell lines)."""
     from . import session_status as status
     width = max(8, int(width))
     out, over = [], over_row(counts(parts), width)
@@ -243,6 +268,8 @@ def board_entries(parts, width):
         for index, item in enumerate(items):
             later = index >= PART_ITEMS
             lead, room = [status._SLOT, ("· ", "dim")], width - (2 if item["link"] else 0)
+            if line is not None:
+                room = min(room, cells(status._SLOT[0]) + 2 + line)
             whole = lead + [(item["text"], "soft")]
             row = status._cut_row(whole, room)
             cut = cells("".join(text for text, _key in row)) < cells("".join(text for text, _key in whole))
@@ -569,7 +596,7 @@ def open_board(root):
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as out:
-            out.write(ui_text("fleet.board.template"))
+            out.write(template())
     except FileExistsError:
         pass
     try:
@@ -606,34 +633,361 @@ def read_copy(root, copy):
 
 def save_board(root, sign, text):
     """Write the person's ``text`` over the board read with ``sign``. ``changed`` (``reason: "changed"``) when the board is not
-    the one read: nothing is written. ``changed_lines`` of what was written (none when the text is the board's)."""
+    the one read: nothing is written; ``busy`` while another write holds the board, ``board-unwritten`` where it cannot be written.
+    ``changed_lines`` of what was written (none when the text is the board's)."""
     path = board_path(root)
     if not isinstance(sign, str) or not isinstance(text, str) or len(text.encode("utf-8")) > TEXT_LIMIT:
         return {"ok": False, "reason": "invalid-board", "path": path}
+
+    def change(old):
+        now_sign = "" if old is None else hashlib.sha256(old.encode("utf-8", "surrogateescape")).hexdigest()
+        if now_sign != sign:
+            return None, {"ok": False, "reason": "changed"}
+        return (None, {"ok": True, "changed": []}) if text == old else (text, {})
+    return _write(root, change)
+
+
+# -- the writing path (12-09, sian §3.4 and §3.6) ---------------------------------------------------------------------------------
+
+def template():
+    """A new board: the rule in one comment line (the drawing shows no comment), then the template's parts."""
+    return head() + "\n" + ui_text("fleet.board.template")
+
+
+def head():
+    """The rule line on top of a board: ``<!-- … 쓰기: hearting run board -->``."""
+    return ui_text("fleet.board.head", cells=LINE_CELLS, items=PART_ITEMS)
+
+
+def has_head(text):
+    """Whether ``text`` carries the rule line (a comment line that names ``hearting run board``, in any language, anywhere; a byte
+    order mark before it is no word)."""
+    return bool(_HEAD.search(text[1:] if text.startswith("﻿") else text))
+
+
+def refused_char(text):
+    """The first character no line edit writes into the board, as ``U+XXXX`` (C0 and C1 controls, a tab, ESC, BEL and DEL among them;
+    the direction controls; U+FEFF), else None. A line written with one would move whoever reads the file (``cat``) or turn its words
+    around. ZWNJ and ZWJ (U+200C, U+200D), which emoji and some scripts need, are taken."""
+    found = _CONTROL.search(text) if isinstance(text, str) else None
+    return "U+%04X" % ord(found.group()) if found else None
+
+
+def _hold(lock):
+    """Take the write lock, waiting at most ``LOCK_WAIT`` seconds (a lock whose holder ended is free at once)."""
+    end = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.05)
+
+
+def _stage(path, payload, mode):
+    """A temporary file beside ``path`` holding ``payload`` on disk, so that putting it in place is one rename."""
+    fd, scratch = tempfile.mkstemp(dir=os.path.dirname(path), prefix="." + os.path.basename(path) + ".", suffix=".tmp")
     try:
-        raw, now_sign = _read(root)
-    except OSError:
-        return {"ok": False, "reason": "board-unreadable", "path": path}
-    if now_sign != sign:
-        return {"ok": False, "reason": "changed", "path": path}
-    old = raw.decode("utf-8", "replace") if raw is not None else ""
-    if text == old:
-        return {"ok": True, "path": path, "changed": []}
-    fd, scratch = tempfile.mkstemp(dir=root, prefix=".board.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            out.write(text)
-        os.chmod(scratch, 0o644)
-        # (the board read once more right before it is replaced: an edit that came while the text was written is not overwritten)
-        if _read(root)[1] != sign:
-            os.unlink(scratch)
-            return {"ok": False, "reason": "changed", "path": path}
-        os.replace(scratch, path)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
     except BaseException:
-        if os.path.exists(scratch):
+        if os.path.lexists(scratch):
             os.unlink(scratch)
         raise
-    return {"ok": True, "path": path, "changed": changed_lines(old, text)}
+    return scratch
+
+
+def _write(root, change):
+    """One write of the board. ``change(text)`` (``text`` None where there is no board) answers ``(new text, answer)``, or
+    ``(None, answer)`` to write nothing. The write holds ``LOCK``, reads the board again right before it replaces it (a write that
+    came meanwhile, by hand or by another command, is read and ``change`` made over it again, ``TRIES`` times at most), swaps it
+    whole and keeps the bytes it replaced in ``BACKUP``. ``{ok, path, changed, …}``; ``reason`` where nothing is written:
+    ``busy`` (another write holds the board, or it kept changing), ``board-big`` (past ``TEXT_LIMIT``), ``board-unreadable``,
+    ``board-unwritten`` (the lock, the copy or the board could not be written: the disk, ``.runtime``)."""
+    path = board_path(root)
+    runtime = os.path.join(root, ".runtime")
+    unreadable, unwritten = ({"ok": False, "reason": why, "path": path} for why in ("board-unreadable", "board-unwritten"))
+    try:
+        if os.path.islink(runtime):
+            raise OSError(runtime + " is a symbolic link")
+        os.makedirs(runtime, exist_ok=True)
+        fd = os.open(os.path.join(root, LOCK), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError:
+        return unwritten
+    with os.fdopen(fd, "a") as lock:
+        if not _hold(lock):
+            return {"ok": False, "reason": "busy", "path": path}
+        for _try in range(TRIES):
+            try:
+                old = _read_file(path, TEXT_LIMIT)
+            except OSError:
+                return unreadable
+            if old is not None and len(old) > TEXT_LIMIT:
+                return {"ok": False, "reason": "board-big", "path": path}
+            text = None if old is None else old.decode("utf-8", "surrogateescape")
+            new, answer = change(text)
+            if new is None:
+                return {"path": path, **answer}
+            payload = new.encode("utf-8", "surrogateescape")
+            if len(payload) > TEXT_LIMIT:
+                return {"ok": False, "reason": "board-big", "path": path}
+            staged = []
+            try:
+                mode = stat.S_IMODE(os.lstat(path).st_mode) if old is not None else 0o644
+                if old is not None:
+                    staged.append(_stage(os.path.join(root, BACKUP), old, mode))
+                staged.append(_stage(path, payload, mode))
+                # (the board read once more right before it is replaced: a write that came meanwhile is not overwritten)
+                try:
+                    again = _read_file(path, TEXT_LIMIT)
+                except OSError:
+                    return unreadable
+                if again != old:
+                    continue
+                os.replace(staged.pop(), path)
+                if staged:
+                    try:
+                        os.replace(staged[-1], os.path.join(root, BACKUP))
+                        staged.pop()
+                    except OSError:
+                        pass                                        # (the board is written; only its copy is not new)
+            except OSError:
+                return unwritten
+            finally:
+                for scratch in staged:
+                    if os.path.lexists(scratch):
+                        os.unlink(scratch)
+            before = "" if old is None else old.decode("utf-8", "replace")
+            return {**answer, "ok": True, "path": path, "changed": changed_lines(before, payload.decode("utf-8", "replace"))}
+        return {"ok": False, "reason": "busy", "path": path}
+
+
+def _readable(text):
+    """``text`` (bytes not UTF-8 kept as surrogates) as the readers read it (each such byte run a U+FFFD, as ``read_parts``): the line
+    edits find an item, its key and its line as written the way the popup and the command read them, and keep the bytes as they are."""
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def _end_link(body):
+    """The Markdown link or picture that ends ``body`` as written (``[…](…)``, ``![…](…)``; a web address too), else None."""
+    body, depth = body.rstrip(), 0
+    for at in range(len(body) - 1, -1, -1) if body.endswith(")") else ():
+        depth += {")": 1, "(": -1}.get(body[at], 0)
+        if depth == 0:
+            start = body.rfind("[", 0, at - 1) if body[at - 1:at] == "]" else -1
+            if start < 0 or "]" in body[start + 1:at - 1] or body[start - 1:start] == "\\":
+                return None
+            return body[start - (body[start - 1:start] == "!"):]
+    return None
+
+
+def _body(root, cwd, words, link, tail=None):
+    """``(body, None)``: an item's words as the line edits write them, with ``tail`` after them as it was written (an item's own end,
+    not checked again) or else ``[›](link)``; else ``(None, refusal)``: ``one-line`` (empty, or more than one line), ``control``
+    (``refused_char``), ``too-long`` (past ``LINE_CELLS`` as the board draws it) or ``link`` (a link the popup would not open: outside
+    the artifact root and the repository, through a symbolic link, or no file; or one the reading rule would not read back)."""
+    words = words.strip() if isinstance(words, str) else ""
+    if not words or len(words.splitlines()) != 1:
+        return None, {"reason": "one-line"}
+    link = link.strip() if isinstance(link, str) and link.strip() else None
+    char = refused_char(words) or refused_char(link)
+    if char:
+        return None, {"reason": "control", "char": char}
+    if tail:
+        body = words + " " + tail
+    else:
+        # (a path with a blank is written in `<…>`, the form the reading rule reads it back from; parentheses stay as they are)
+        body = words + (" [›](%s)" % ("<%s>" % link if re.search(r"\s", link) else link) if link else "")
+    read = _item(body, 0, body)
+    if cells(read["text"]) > LINE_CELLS:
+        return None, {"reason": "too-long", "cells": cells(read["text"])}
+    if not tail and link and read["link"] != link.split("#", 1)[0]:
+        return None, {"reason": "link", "link": link}
+    if not tail and read["link"] and not _opens(root, cwd or root, read["link"]):
+        return None, {"reason": "link", "link": read["link"]}
+    return body, None
+
+
+def _opens(root, cwd, link):
+    """Whether the popup opens ``link`` (``link_rows``' own check: under the artifact root or the repository, a file, reached name by
+    name with no symbolic link on the way)."""
+    path = link_path(root, cwd, link)
+    try:
+        os.close(_open_under(next(base for base in _bases(root, cwd) if os.path.commonpath([path, base]) == base), path))
+        return True
+    except (OSError, StopIteration, TypeError, ValueError):
+        return False
+
+
+def _eol(lines):
+    """The line break the board is written with (its first line's), ``\n`` for one with none."""
+    first = lines[0] if lines else ""
+    return first[len(first.rstrip("\r\n")):] or "\n"
+
+
+def _put(lines, at, line, eol):
+    """``line`` put in as the line ``at`` of ``lines`` (each with its break): after a last line with no break, the break first."""
+    if at and not lines[at - 1].endswith(("\n", "\r")):
+        lines[at - 1] += eol
+    lines.insert(at, line + eol)
+
+
+def _headed(text, lines, eol):
+    """``lines`` with the rule line on top where ``text`` has none (after a byte order mark): ``(lines, whether it was put in)``."""
+    if has_head(text):
+        return lines, False
+    mark = "﻿" if lines and lines[0].startswith("﻿") else ""
+    return [mark + head() + eol] + ([lines[0][len(mark):]] + lines[1:] if lines else []), True
+
+
+def named_parts(parts, name):
+    """The parts called ``name`` (the same words, or the same but for case)."""
+    name = " ".join(str(name or "").split())
+    return [part for part in parts if part["name"] == name] or [part for part in parts if part["name"].casefold() == name.casefold()]
+
+
+def _items(parts):
+    """Every item as the reading rule reads it, in the file's order: ``(part, line as written, words, link, detail lines)``."""
+    return [(part["name"], item["raw"], item["text"], item["link"], tuple(item["more"])) for part in parts for item in part["items"]]
+
+
+def _only(before, after, at, kind, line=None, new_part=None):
+    """The invariant of a line edit (12-09, the review of #2239): the board it would write, read by the reading rule, is the board it
+    read with only the item at ``at`` (in the file's order) put in (``add``: ``line`` as written, no detail lines), taken out
+    (``drop``) or written anew (``change``: ``line``, in its part, its detail lines the same); every other item's part, line, words,
+    link and detail lines and the parts' names (``new_part`` one more at the end) as they were."""
+    old, new = _items(before), _items(after)
+    names = [part["name"] for part in after if part["name"]] == [part["name"] for part in before if part["name"]] + ([new_part] if new_part else [])
+    if kind == "add":
+        return names and len(new) == len(old) + 1 and new[:at] + new[at + 1:] == old and new[at][1] == line and not new[at][4]
+    if kind == "drop":
+        return names and old[:at] + old[at + 1:] == new
+    return (names and len(new) == len(old) and new[:at] == old[:at] and new[at + 1:] == old[at + 1:]
+            and new[at][0] == old[at][0] and new[at][4] == old[at][4] and new[at][1] == line)
+
+
+def _order(parts, item):
+    """``item``'s place among all the items of ``parts``, in the file's order."""
+    return next(n for n, found in enumerate(found for part in parts for found in part["items"]) if found is item)
+
+
+def add_line(root, words, part=None, link=None, cwd=None):
+    """Put one item in: after the last line of the part named ``part`` (the first part with a name without one; a part that is not
+    there is made at the board's end), its words ``words`` and ``[›](link)`` after them. A board that is not there is made from the
+    template first. An added line meets no conflict: a board changed meanwhile is read again and the line put in that one. It is
+    written only where the board then reads as before with this one item more (``_only``). ``{ok, path, part, count, made, headed,
+    new_part, changed}`` (``count`` the items of the part now), else ``{ok: False, reason, …}`` (``_body``'s, the part's name as
+    words are, ``not-read`` where the line would not be read as that one item where it goes, or ``_write``'s)."""
+    named = " ".join(str(part).split()) if isinstance(part, str) and part.strip() else None
+    if named is not None:
+        char = refused_char(part.strip())
+        if char or len(part.strip().splitlines()) != 1:
+            return {"ok": False, "path": board_path(root), **({"reason": "control", "char": char} if char else {"reason": "one-line"})}
+    body, refused = _body(root, cwd, words, link)
+    if refused:
+        return {"ok": False, "path": board_path(root), **refused}
+    line = "- " + body
+
+    def change(text):
+        made = text is None
+        text = template() if made else text
+        lines, parts = text.splitlines(keepends=True), parse(_readable(text))
+        eol = _eol(lines)
+        found = named_parts(parts, named) if named is not None else [p for p in parts if p["name"]][:1] or parts[:1]
+        if found:
+            into = found[0]
+            index = next(n for n, p in enumerate(parts) if p is into)
+            end = next((p["line"] for p in parts[index + 1:] if p["line"] is not None), len(lines))
+            begin = into["line"] + 1 if into["line"] is not None else 0
+            # (after the part's last line that is not blank, before the blank lines and the next part's heading: the line goes under
+            # whatever the part holds, never above a code block or words it would take for its own detail)
+            _put(lines, max((n + 1 for n in range(begin, end) if lines[n].strip()), default=begin), line, eol)
+            name, at = into["name"], sum(len(p["items"]) for p in parts[:index + 1])
+        else:
+            name, at = named or "", len(_items(parts))
+            if named is not None:
+                if lines and lines[-1].strip():
+                    _put(lines, len(lines), "", eol)
+                _put(lines, len(lines), "## " + named, eol)
+            _put(lines, len(lines), line, eol)
+        lines, headed = (lines, False) if made else _headed(text, lines, eol)
+        new = "".join(lines)
+        after = parse(_readable(new))
+        if not _only(parts, after, at, "add", line=line, new_part=named if not found else None):
+            return None, {"ok": False, "reason": "not-read"}
+        count = len(((named_parts(after, name) if name else [p for p in after if not p["name"]]) or [{"items": []}])[0]["items"])
+        return new, {"part": name, "count": count, "made": made, "headed": headed, "new_part": bool(named is not None and not found)}
+    return _write(root, change)
+
+
+def _found(text, key, raw, more):
+    """``(parts, item)`` of the item ``key`` names on the board ``text`` (read as the readers read it), its line still ``raw`` as written
+    and its detail lines still ``more``; the item None where it is gone or written otherwise (sian §3.6: the line is checked on the
+    board read right before the write, not trusted to the key)."""
+    parts = parse(_readable(text)) if text is not None else []
+    item = find(parts, key) if isinstance(key, str) else None
+    same = item is not None and item["raw"] == raw and isinstance(more, (list, tuple)) and item["more"] == list(more)
+    return parts, (item if same else None)
+
+
+def drop_line(root, key, raw, more):
+    """Take the item ``key`` names (``parse``'s: its part, its line as written and its order among the same lines there) out, with
+    its detail lines (an older board's indented ones and fenced block), where its line still reads ``raw`` and its detail lines
+    ``more`` (the item's as it was read). ``changed`` where it is gone or written otherwise now: nothing is written (another line
+    changed meanwhile is no conflict). ``{ok, path, part, text, removed, headed, changed}``: ``removed`` the lines taken out, its own
+    and the detail's."""
+    def change(text):
+        parts, item = _found(text, key, raw, more)
+        if item is None:
+            return None, {"ok": False, "reason": "changed"}
+        lines = text.splitlines(keepends=True)
+        eol = _eol(lines)
+        bom = item["line"] == 0 and lines[0].startswith("﻿")
+        del lines[item["line"]:item["end"]]
+        lines[:0] = ["﻿"] if bom else []              # (a byte order mark stays the board's first character)
+        lines, headed = _headed(text, lines, eol)
+        new = "".join(lines)
+        if not _only(parts, parse(_readable(new)), _order(parts, item), "drop"):
+            return None, {"ok": False, "reason": "not-read"}
+        part = next(p for p in parts if any(found is item for found in p["items"]))
+        return new, {"part": part["name"], "text": item["text"], "removed": item["end"] - item["line"], "headed": headed}
+    return _write(root, change)
+
+
+def change_line(root, key, raw, more, words, link=None, cwd=None):
+    """Write the item ``key`` names, where its line still reads ``raw`` and its detail lines ``more``, anew: ``words`` in place of its
+    words, its list mark, detail lines and line break kept. With ``link`` None the line's end stays as written (a link, a web address
+    or a picture, not checked again); ``""`` takes it off, a path puts that link there (checked as an add's). ``changed`` where the
+    item is gone or written otherwise now: nothing is written (another line changed meanwhile is no conflict). ``{ok, path, part,
+    headed, changed}``, else ``_body``'s reasons and ``not-read``."""
+    def change(text):
+        parts, item = _found(text, key, raw, more)
+        if item is None:
+            return None, {"ok": False, "reason": "changed"}
+        lines = text.splitlines(keepends=True)
+        old = lines[item["line"]]
+        lead = "﻿" if item["line"] == 0 and old.startswith("﻿") else ""
+        written = old[len(lead):len(old.rstrip("\r\n"))]                 # (the line as its bytes are, not as it reads)
+        indent = written[:len(written) - len(written.lstrip())]
+        mark = _MARK.match(written.lstrip())
+        rest = written.lstrip()[mark.end() if mark else 0:]
+        body, refused = _body(root, cwd, words, link, tail=_end_link(rest) if link is None else None)
+        if refused:
+            return None, {"ok": False, **refused}
+        new_line = indent + (mark.group(0) if mark else "- ") + body
+        lines[item["line"]] = lead + new_line + old[len(old.rstrip("\r\n")):]
+        lines, headed = _headed(text, lines, _eol(lines))
+        new = "".join(lines)
+        if not _only(parts, parse(_readable(new)), _order(parts, item), "change", line=_readable(new_line)):
+            return None, {"ok": False, "reason": "not-read"}
+        part = next(p for p in parts if any(found is item for found in p["items"]))
+        return new, {"part": part["name"], "headed": headed}
+    return _write(root, change)
 
 
 def changed_lines(old, new):
