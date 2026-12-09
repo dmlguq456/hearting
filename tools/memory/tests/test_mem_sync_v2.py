@@ -243,6 +243,60 @@ class MemTwoServerSyncTest(unittest.TestCase):
         self.assertEqual(states[0][0], "rendered")
         self.assertRegex(states[0][1], r"^protocol/v2/ops/[0-9a-f]{2}/[0-9a-f]{64}\.json$")
 
+    def _outbox_states(self, name: str) -> list[str]:
+        connection = sqlite3.connect(self.stores[name] / "memory.db")
+        try:
+            return [row[0] for row in connection.execute("SELECT state FROM sync_outbox")]
+        finally:
+            connection.close()
+
+    def test_macos_exchange_config_keys_sync_to_remote_confirmed(self):
+        # macOS ``git init --bare`` writes ignorecase and precomposeunicode.
+        exchange = init_bare(self.exchanges["a"])
+        for key in ("core.ignorecase", "core.precomposeunicode"):
+            git(exchange, "--git-dir", str(exchange), "config", key, "true")
+        added = self._mem("a", "add", "durable", "lesson", "a mac exchange still syncs")
+        self.assertEqual(added.returncode, 0, added.stderr + added.stdout)
+        self.assertEqual(self._sync("a")["status"], "remote-confirmed")
+        self.assertEqual(self._outbox_states("a"), ["confirmed"])
+
+        git(exchange, "--git-dir", str(exchange), "config", "core.sharedRepository", "group")
+        refused = self._mem("a", "sync", "--json", remote=True)
+        self.assertEqual(refused.returncode, 2, refused.stderr + refused.stdout)
+        self.assertEqual(json.loads(refused.stdout)["reason"], "exchange-validation-failed")
+
+    def test_empty_fetched_ref_heals_and_sync_reaches_remote_confirmed(self):
+        first = self._mem("a", "add", "durable", "lesson", "sent before the power loss")
+        self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+        self._sync("a")
+        fetched = self.exchanges["a"] / "refs" / "hearting" / "memory" / "v2" / "fetched"
+        self.assertTrue(fetched.is_file())
+        fetched.write_bytes(b"")
+        second = self._mem("a", "add", "durable", "lesson", "queued after the power loss")
+        self.assertEqual(second.returncode, 0, second.stderr + second.stdout)
+
+        payload = self._sync("a")
+        self.assertEqual(payload["status"], "remote-confirmed")
+        self.assertEqual(self._outbox_states("a"), ["confirmed", "confirmed"])
+        self.assertRegex(fetched.read_text(), r"^[0-9a-f]{40,64}\n$")
+
+    def test_broken_integration_ref_names_its_cause_instead_of_offline(self):
+        added = self._mem("a", "add", "durable", "lesson", "integration evidence")
+        self.assertEqual(added.returncode, 0, added.stderr + added.stdout)
+        self._sync("a")
+        integration = (self.exchanges["a"] / "refs" / "hearting" / "memory" / "v2"
+                       / "integration")
+        integration.write_bytes(b"")
+
+        result = self._mem("a", "sync", "--json", remote=True)
+        self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["status"], "hard-failure")
+        self.assertEqual(payload["reason"],
+                         "exchange-validation-failed:integration-ref-broken at /…")
+        self.assertNotIn(str(self.root), result.stdout)
+        self.assertEqual(integration.read_bytes(), b"")
+
     def test_sync_json_redacts_host_paths_from_exchange_errors(self):
         env = self._environment("a", remote=True)
         unsafe = self.project / "unsafe-exchange"
