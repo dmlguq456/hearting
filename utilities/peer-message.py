@@ -5821,7 +5821,8 @@ def format_steward_limited(result):
     return (f"steward=limited repo={result.get('repository') or '-'} "
             f"holders={','.join(names) or '-'} limit={result.get('limit')}\n"
             + format_steward_census(result)
-            + "\nRelease in the holder session with `steward off`; the next normal check releases proven-ended sessions.")
+            + "\nOnly sessions seen open count; to free a place, turn supervision off in one of those"
+            " sessions' panels or run `steward off` there.")
 
 
 def mark_steward(harness, session_id, to, kind, ts, source=None):
@@ -5841,7 +5842,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     nothing, so no send path can raise the flag by accident again. Every entry carries
     its ``source`` so the reader can show the grounds.
 
-    New holders are limited by the repository census; unknown holders count.
+    New holders are limited by the repository census, which counts only sessions seen open.
     The existing grant lock serializes the census and marker write. ``steward_seat`` is the caller's already-proven seat (a dict with
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
@@ -5993,14 +5994,9 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                 result["counted"] = supervision["counted"]
                 held = [h for h in supervision["holders"]
                         if (h["harness"], h["session_id"]) == (str(harness).lower(), session_id)]
-                # A proven same-seat successor replaces its non-live predecessor.
-                key = seat.get("key") if isinstance(seat, dict) else getattr(seat, "key", None)
-                counted = supervision["counted"] - sum(
-                    1 for h in supervision["holders"] if h.get("counted")
-                    and key and h.get("seat_key") == key and h.get("liveness") != "live")
                 if held:
                     result["status"] = "extended"
-                elif counted >= supervision["limit"]:
+                elif supervision["counted"] >= supervision["limit"]:
                     result["status"] = "limited"
                     return
                 else:

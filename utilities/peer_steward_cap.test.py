@@ -113,6 +113,17 @@ class GrantFixture(unittest.TestCase):
         patcher = mock.patch.dict(sys.modules, {"steward_check": self.check})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # 12-09: the limit counts only sessions seen open. A class that sets SEEN_OPEN sees every
+        # Claude session it set up open in Claude's census, less those in ``self.closed``.
+        self.closed = set()
+        if self.SEEN_OPEN:
+            import claude_process_identity
+            patcher = mock.patch.object(claude_process_identity, "claude_session_census", side_effect=lambda *a, **k: (
+                True, {row.session_id for row in self.rows if row.harness == "claude"} - self.closed, set()))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    SEEN_OPEN = False
 
     def session(self, sid, cwd, harness="claude"):
         self.rows.append(SimpleNamespace(harness=harness, session_id=sid, cwd=str(cwd)))
@@ -135,14 +146,15 @@ class GrantFixture(unittest.TestCase):
 
 
 class GrantLimitTest(GrantFixture):
+    SEEN_OPEN = True
+
     def test_limited_names_only_counted_holders_and_never_shows_seat_hash(self):
         holders = [dict(name=name, harness='claude', session_id=name, counted=counted,
                         seat_key='0123456789abcdef', liveness=live)
-                   for name, counted, live in (('current', True, 'live'),
-                       ('uncertain', True, 'unknown'), ('ended', False, 'ended'),
-                       ('prior-seat', False, 'unknown'))]
+                   for name, counted, live in (('current', True, 'live'), ('also-open', True, 'live'),
+                       ('uncertain', False, 'unknown'), ('ended', False, 'ended'))]
         line = peer_message.format_steward_limited(dict(holders=holders, counted=2, limit=2))
-        self.assertIn('holders=current,uncertain limit=2', line.splitlines()[0])
+        self.assertIn('holders=current,also-open limit=2', line.splitlines()[0])
         self.assertNotIn('0123456789abcdef', line)
         self.assertNotIn('seat=', line)
 
@@ -161,7 +173,7 @@ class GrantLimitTest(GrantFixture):
         line = peer_message.format_steward_limited(result)
         self.assertTrue(line.startswith("steward=limited repo=alpha holders="), line)
         self.assertIn("limit=2", line)
-        self.assertIn("liveness=unknown", line)
+        self.assertIn("liveness=live", line)
         self.assertIn("last_activity=", line)
         self.assertIn("steward off", line)
 
@@ -204,6 +216,7 @@ class GrantLimitTest(GrantFixture):
 
     def test_ended_holder_frees_a_slot_and_revival_only_marks_over_limit(self):
         self.fill("s1", "s2")
+        self.closed.add("s1")
         dead = subprocess.Popen([sys.executable, "-c", "pass"])
         dead.wait()
         sessions = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions"
@@ -212,7 +225,8 @@ class GrantLimitTest(GrantFixture):
         record.write_text(json.dumps({"pid": dead.pid, "sessionId": "s1"}), encoding="utf-8")
         self.session("s3", self.primary)
         self.assertEqual(self.grant("s3")["status"], "granted")
-        record.unlink()                                  # s1 is no longer proven ended
+        record.unlink()                                  # s1 is no longer proven ended ...
+        self.closed.discard("s1")                        # ... and is seen open again (resumed)
         census = fleet_steward.repo_supervision(
             repository_key=fleet_steward._repository_key(str(self.primary)))
         self.assertEqual((census["counted"], census["over_limit"]), (3, True))
@@ -261,6 +275,8 @@ class GrantLimitTest(GrantFixture):
 
 
 class ConcurrentGrantTest(GrantFixture):
+    SEEN_OPEN = True
+
     def test_simultaneous_grants_never_pass_the_limit(self):
         self.session("s0", self.primary)
         self.assertEqual(self.grant("s0")["status"], "granted")
@@ -300,6 +316,8 @@ class ConcurrentGrantTest(GrantFixture):
 
 
 class SettingsConsumptionTest(GrantFixture):
+    SEEN_OPEN = True
+
     def test_limit_read_back_from_the_settings_file(self):
         self.settings(limit=3)
         for sid in ("s1", "s2", "s3"):
@@ -320,6 +338,8 @@ class SettingsConsumptionTest(GrantFixture):
 
 
 class PeerStewardWiringTest(GrantFixture):
+    SEEN_OPEN = True
+
     def identity(self, sid, harness="claude"):
         return mock.patch.object(peer_steward, "_current_session_identity",
                                  return_value=(sid, harness))
