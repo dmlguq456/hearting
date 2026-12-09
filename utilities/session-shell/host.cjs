@@ -780,10 +780,13 @@ function backlogDoc(){
   const source=panelLists.backlog;
   const items=listItems(Array.isArray(source?.topic_rows)?{items:source.topic_rows}:source,5);   // (12-02: the records tab's five)
   return {word:'BACKLOG',has_doc:panelLists.backlog?.has_doc===true,items,total:listTotal(panelLists.backlog,items),more:panelLists.backlog?.more===true,...(listCounts(panelLists.backlog)?{counts:listCounts(panelLists.backlog)}:{})};}
-// 12-08: the memo board's part (whether `board.md` stands, its items), wherever the status one stands.
+// 12-08: the memo board's part (whether `board.md` stands, its items), wherever the status one stands. 12-09 (sian 1209 §3.7): with its first
+// five items (`link`: the item ends in a link) and whether it runs over (`over`), as the backend read them.
 function boardDoc(){
   if(!(statusValue&&typeof statusValue.word==='string'))return null;
-  const b=panelLists.board;return {word:'BOARD',has_doc:b?.has_doc===true,items:[],total:Number.isInteger(b?.total)&&b.total>=0?b.total:0};}
+  const b=panelLists.board,items=(Array.isArray(b?.items)?b.items:[]).filter(i=>i&&typeof i.text==='string').slice(0,5)
+    .map(i=>({text:i.text,key:typeof i.key==='string'?i.key:'',...(i.link===true?{link:true}:{})}));
+  return {word:'BOARD',has_doc:b?.has_doc===true,items,total:Number.isInteger(b?.total)&&b.total>=0?b.total:0,...(b?.over===true?{over:true}:{})};}
 function askStatus(dirty=false,routes=statusRoutes()){
   if(statusAsking){statusAgain=true;statusAgainDirty=statusAgainDirty||dirty;return;}
   statusAsking=true;statusAgain=false;statusAgainDirty=false;
@@ -833,7 +836,9 @@ function tableGuide(kind){
     :kind==='BACKLOG'&&table?.board&&table.screen!=='full'?label('popup_backlog','↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End')
     :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open'):'';
   if(kind==='STEWARD')return [label('popup_steward','↑↓ · Space/Enter check or press · Esc close')];
-  if(kind==='BOARD')return [label('popup_board','e edit · q questions'),label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel'))];
+  // (12-09: on its list screen the board names ↑↓ and Enter as the status list does; a file an item links to has the keys every popup has)
+  if(kind==='BOARD')return [...(table?.screen==='link'?[]:[...(statusListing(table)?[label('popup_status','↑↓ · Enter open')]:[]),label('popup_board','e edit · q questions')]),
+    label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel'))];
   const fold=label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel');
   return [own,label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',fold)].filter(Boolean);
 }
@@ -876,12 +881,16 @@ function tableRows(inner){
   if(t.kind==='STEWARD')return stewardRows(t,inner);
   if(!t.loaded)return [[{text:t.error?label('popup_unread','could not read'):'⠏',dim:true}]];
   if(listed(t.kind))t.hits=[];
+  // 12-09: the file a board item links to (`boardLink`), until it comes a spinner; not opened, the words why and the link.
+  if(t.kind==='BOARD'&&t.screen==='link')return t.linkRows||[[{text:t.linkError||'⠏',dim:true}]];
   // 11-26: the backlog's board makes its entries from its rows by its own state (grouping, state shown, what is found) at this width.
   if(t.board&&t.screen==='list')t.listing=boardEntries(t,inner);
   if(statusListing(t)){
     // 11-21: the list screen, laid out by the popup's own state. A line chosen that the document no longer has (read again,
     // or its group closed) falls to the first one, at the top.
-    const view=statusList.layout(t.listing,t,{width:inner,measure:cellWidth});
+    // (12-09: the memo board's list stands under what its last edit came to and its summary lines, neither a line to choose)
+    const entries=t.kind==='BOARD'?[...(boardNote?[{rows:[[{text:boardNote,bold:true}],[]]}]:[]),...(Array.isArray(t.head)&&t.head.length?[{rows:t.head}]:[]),...t.listing]:t.listing;
+    const view=statusList.layout(entries,t,{width:inner,measure:cellWidth});
     if(view.fellBack&&t.sel!==view.sel){t.sel=view.sel;t.scroll=0;}
     t.listView=view;t.hits=statusList.hits(view);
     return view.rows;
@@ -1119,7 +1128,8 @@ function askTable(){
     if(tableAgain)askTable();
     // Fleet's lines stand above the document read whole: on a list screen neither are asked for until `full document ›` is opened
     // (and a page read again while that is on screen asks for its document and Fleet's lines again, as the popup always did).
-    else if(headed(t.kind)&&loaded&&!t.listing)askFleet();
+    // (12-09: the memo board's summary lines stand over its list screen too)
+    else if(headed(t.kind)&&loaded&&(!t.listing||t.kind==='BOARD'))askFleet();
     else if(status&&loaded&&t.screen==='full')askDoc();
   });
 }
@@ -1426,7 +1436,7 @@ function moveRow(delta){
 function enterRow(){
   const t=table;if(!t)return;
   if(t.kind==='NOW'){enterNow(t);return;}
-  if(listed(t.kind)&&t.listing){if(t.screen==='full')statusBack(t);else statusActivate(t,statusList.layout(t.listing,t).sel);return;}
+  if(listed(t.kind)&&t.listing){if(t.screen==='full'||t.screen==='link')statusBack(t);else statusActivate(t,statusList.layout(t.listing,t).sel);return;}
   // (A popup opened on a route's page has not followed the unfolded row yet: back at the table it does.)
   if(t.kind==='ROUTE'&&t.open){
     t.page=!t.page;t.scroll=0;t.pageTop=t.page;t.follow=!t.page;
@@ -1443,6 +1453,7 @@ function enterRow(){
 function statusActivate(t,key){
   const did=statusList.press(t,statusList.layout(t.listing,t),key);
   if(did==='full')statusFull(t);
+  else if(did==='link')boardLink(t,key);
   else if(did){t.reveal=true;if(did==='item')askDetail(t,key);queueDisplay();}
 }
 // 11-21: an item of the backlog whose indented lines are not in the list answer (`lazy`, the titles being all the answer carries) has them asked for
@@ -1482,8 +1493,24 @@ function popupBack(){
   const t=table;
   // 11-26: on the backlog's board Esc first undoes the board's own state (what is being typed, the opened items, what was found, the state shown).
   if(boardOn(t)&&backlogBoard.back(t.board,t.boardState,t)){boardChanged(t);return true;}
-  if(!t||!listed(t.kind)||!t.listing||t.screen!=='full')return false;
+  if(!t||!listed(t.kind)||!t.listing||t.screen!=='full'&&t.screen!=='link')return false;
   statusBack(t);return true;
+}
+// 12-09 (sian 1209 §3.3): Enter on a board item that ends in a link opens that file in the popup, the item's whole words over it; Esc or
+// Enter goes back to the list, on that item. The backend reads it only under the artifact root or the repository and through no
+// symbolic link; one it does not open says why, with the link as written.
+function boardLink(t,key){
+  t.listScroll=t.scroll;t.screen='link';t.scroll=0;t.linkRows=null;t.linkError='';
+  const columns=Math.max(20,Math.min(200,t.width-4)),selected=selection;
+  readAction({kind:POPUP_KIND.BOARD,columns,open:key,page:false,rows:6,cwd:process.cwd(),routes:statusRoutes(),status:statusHeld(),part:'link'},'popup',true).then(result=>{
+    if(selected!==selection||table!==t||t.screen!=='link')return;
+    if(result?.ok)t.linkRows=tableParts(result);
+    else{const link=typeof result?.link==='string'?result.link:'';
+      t.linkError=result?.reason==='link-outside'?label('board_link_outside','not opened: outside the artifact root and the repository · {path}').replace('{path}',link)
+        :link?label('board_link_unread','could not read · {path}').replace('{path}',link):label('popup_unread','could not read');}
+    queueDisplay();
+  });
+  queueDisplay();
 }
 // Enter in the NOW popup: a prompt or NOW row reads its part of the conversation here (Enter again is back at
 // the list, on that row); a route, question or message row opens that section's popup. No key goes to the window.
