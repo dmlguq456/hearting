@@ -264,6 +264,32 @@ class LauncherCommitBoundaryTest(unittest.TestCase):
         self.assertTrue(inventory.is_file())
         self.assertEqual(inventory.stat().st_mode & 0o777, 0o600)
 
+    def test_activation_holding_more_path_locks_than_the_soft_open_file_limit_succeeds(self):
+        # macOS starts every process, the launchd update job included, at a soft
+        # limit of 256 open files, and a full activation holds about 250 path locks.
+        import resource
+        soft_limit = 64
+        hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        if hard != resource.RLIM_INFINITY and hard < 1024:
+            self.skipTest("hard open-file limit too low to raise")
+        root = Path(__file__).resolve().parents[2]
+        needed = len(runtime_activation._activation_owned_paths("codex", str(root), "global"))
+        self.assertGreater(needed, soft_limit)
+        env = os.environ.copy()
+        env["HARNESS_SCHEDULER_NO_ACTIVATE"] = "1"
+        (Path(env["CODEX_HOME"]) / "config.toml").write_text("", encoding="utf-8")
+
+        def lower_soft_limit():
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft_limit, hard))
+
+        result = subprocess.run(
+            ["sh", str(root / "tools/install/harness.sh"), "runtime", "activate",
+             "--runtime", "codex", "--mode", "linked", "--source", str(root), "--json"],
+            env=env, text=True, capture_output=True, timeout=180, preexec_fn=lower_soft_limit,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(json.loads(result.stdout)["exit"], installer.EXIT_OK)
+
     def test_refresh_keeps_shared_history_key_in_common_ensure_path(self):
         target = self.home / ".local/bin/hearting"
         target.parent.mkdir(parents=True)

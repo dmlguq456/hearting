@@ -285,10 +285,13 @@ hearting session shell status           # whether new terminals open with the pa
 
 An update does not reload instructions in sessions that are already open;
 `runtime status` says whether each runtime needs a re-invocation, a new
-session, or a restart. To pin a release or skip scheduled checks, use that
-release's installer with `--no-auto-update`. The checksum detects transfer or
-asset corruption; publisher authenticity rests on this repository's GitHub
-Releases over HTTPS, and there is no separate signature.
+session, or a restart. The daily check follows the latest release. To pin a
+release or skip scheduled checks, use that release's installer with
+`--no-auto-update`; `hearting update --version <tag>` also pins a release.
+`hearting update --version latest` follows new releases again; an install from
+an earlier installer, which pinned its own release, needs it once. The checksum
+detects transfer or asset corruption; publisher authenticity rests on this
+repository's GitHub Releases over HTTPS, and there is no separate signature.
 
 ## Artifacts and memory
 

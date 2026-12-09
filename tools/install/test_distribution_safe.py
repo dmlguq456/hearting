@@ -1306,6 +1306,42 @@ class ManagedRuntimeAdoptionTest(unittest.TestCase):
         ])
         self.assertNotIn("activate: claude projection refreshed", result["report_lines"])
 
+    def _state(self) -> dict:
+        return json.loads(distribution.state_path().read_text(encoding="utf-8"))
+
+    def test_release_bound_install_follows_the_latest_release_on_the_scheduled_check(self) -> None:
+        # The release-bound install.sh always passes its own tag to bootstrap.
+        self._make_release("v1.0.0")
+        installed = distribution.bootstrap("example/harness", "v1.0.0", ["claude"], True)
+        self.assertEqual(installed["auto_update"]["status"], "configured-manual")
+        self.assertEqual((self._state()["channel"], self._state()["pinned_version"]), ("stable", None))
+        self._make_release("v1.1.0")
+        scheduled = distribution.update(automatic=True)
+        self.assertEqual(scheduled["version"], "v1.1.0", scheduled)
+        self.assertEqual(distribution.managed_status()["version"], "v1.1.0")
+        self.assertEqual(self.activations[-1], ("v1.1.0", ("claude",)))
+
+    def test_installer_without_the_daily_check_keeps_its_release(self) -> None:
+        self._make_release("v1.0.0")
+        installed = distribution.bootstrap("example/harness", "v1.0.0", ["claude"], False)
+        self.assertEqual(installed["auto_update"]["status"], "disabled")
+        self.assertEqual((self._state()["channel"], self._state()["pinned_version"]), ("pinned", "v1.0.0"))
+        self._make_release("v1.1.0")
+        self.assertEqual(distribution.update(automatic=True)["status"], "pinned")
+        self.assertEqual(distribution.managed_status()["version"], "v1.0.0")
+
+    def test_a_pin_chosen_with_update_version_survives_the_scheduled_check(self) -> None:
+        self._make_release("v1.0.0")
+        distribution.bootstrap("example/harness", "v1.0.0", ["claude"], True)
+        distribution.update(version="v1.0.0")
+        self.assertEqual((self._state()["channel"], self._state()["pinned_version"]), ("pinned", "v1.0.0"))
+        self._make_release("v1.1.0")
+        self.assertEqual(distribution.update(automatic=True)["status"], "pinned")
+        self.assertEqual(distribution.managed_status()["version"], "v1.0.0")
+        distribution.update(version="latest")
+        self.assertEqual(distribution.managed_status()["version"], "v1.1.0")
+        self.assertEqual(self._state()["channel"], "stable")
+
     def test_update_forwards_activation_notices_to_the_person(self) -> None:
         self._bootstrap_claude_codex_then_activate_opencode()
         self._make_release("v1.1.0")
