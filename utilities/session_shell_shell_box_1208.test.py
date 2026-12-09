@@ -91,18 +91,21 @@ def render(*cases):
     return json.loads(result.stdout)
 
 
-def shell_part(rows):
-    """(mode, shown command rows, tail rows, hidden count) of the SHELL box, and the route box's row count above it."""
+def shell_part(rows, seconds=False):
+    """(mode, shown command rows, tail rows, hidden count) of the SHELL box, and the route box's row count above it; with
+    ``seconds`` the commands' second rows (12-09) end the tuple."""
     at = next((i for i, row in enumerate(rows) if re.search(r"\d SHELL", row)), None)
     routes = sum(1 for row in rows[:at] if re.match(r"│ [╭│╰]", row)) if at is not None else None
     if at is None:
-        return ("none", 0, 0, 0), None
+        return ("none", 0, 0, 0, *((0,) if seconds else ())), None
     if "╭" not in rows[at]:
-        return ("head", 0, 0, 0), routes
+        return ("head", 0, 0, 0, *((0,) if seconds else ())), routes
     end = next(i for i in range(at + 1, len(rows)) if "╰" in rows[i])
+    col = rows[at].index("╭") + 2                               # (a command's mark stands here; its second row and the tail two cells further)
     body = rows[at + 1:end]
     hidden = re.search(r"↓ (\d+) more", rows[end])
-    return ("box", sum(1 for r in body if "└" not in r), sum(1 for r in body if "└" in r), int(hidden.group(1)) if hidden else 0), routes
+    tail, commands = sum(1 for r in body if "└" in r), sum(1 for r in body if r[col] != " ")
+    return ("box", commands, tail, int(hidden.group(1)) if hidden else 0, *((len(body) - commands - tail,) if seconds else ())), routes
 
 
 class ShellBoxTests(unittest.TestCase):
@@ -129,31 +132,32 @@ class ShellBoxTests(unittest.TestCase):
             self.assertTrue(all(sum(2 if ord(ch) > 0x2e7f else 1 for ch in row) == width for row in rows), rows)
             at = next(i for i, row in enumerate(rows) if "7 SHELL" in row)
             self.assertIn("DISPATCH", "".join(rows[:at]))
-            box = [row[2:-2] for row in rows[at:at + 9]]
+            box = [row[2:-2] for row in rows[at:at + 10]]
             self.assertRegex(box[0], r"^╭─ 7 SHELL ─+ ›─╮$")
             self.assertRegex(box[1], r"^│ ⠙ Run the whole suite +12m │$")
-            self.assertRegex(box[2], r"^│   └ 1532 passed, 3 failed in 12\S* *│$")
-            self.assertRegex(box[3], r"^│ ✕ 3 pytest -x +1m │$")
-            self.assertRegex(box[4], r"^│ ✓ git fetch origin +40s │$")
-            self.assertRegex(box[5], r"^│ ◌ exec cell 3 +5m │$")
-            self.assertRegex(box[6], r"^│ ✓ make step1 +1s │$")
-            self.assertRegex(box[7], r"^╰─+ ↓ 2 more ─╯$")
-            presses = {hit["row"]: hit["action"] for hit in v["hits"] if hit["row"] in range(at, at + 8)}
+            self.assertRegex(box[2], r"^│   python3 tools/run-tests.py +│$")     # (12-09: its second row, the command under the description)
+            self.assertRegex(box[3], r"^│   └ 1532 passed, 3 failed in 12\S* *│$")
+            self.assertRegex(box[4], r"^│ ✕ 3 pytest -x +1m │$")
+            self.assertRegex(box[5], r"^│ ✓ git fetch origin +40s │$")
+            self.assertRegex(box[6], r"^│ ◌ exec cell 3 +5m │$")
+            self.assertRegex(box[7], r"^│ ✓ make step1 +1s │$")
+            self.assertRegex(box[8], r"^╰─+ ↓ 2 more ─╯$")
+            presses = {hit["row"]: hit["action"] for hit in v["hits"] if hit["row"] in range(at, at + 9)}
             self.assertEqual(set(presses.values()), {"popup:SHELL"})
-            self.assertEqual(sorted(presses), list(range(at, at + 8)))
+            self.assertEqual(sorted(presses), list(range(at, at + 9)))
             self.assertIn(at + 1, v["spins"])                      # the running mark turns with the panel's spinner
         # a session with no route has its SHELL box too (three commands: no hidden count)
         rows = render({"width": 40, "height": 30, "routes": 0, "shells": 3, "tab": "work"})[0]["rows"]
-        self.assertEqual(shell_part(rows)[0], ("box", 3, 1, 0))
+        self.assertEqual(shell_part(rows, seconds=True)[0], ("box", 3, 1, 0, 1))
 
     def test_low_window_gives_the_shell_box_first_and_keeps_its_head(self):
         heights = list(range(40, 10, -1))
         views = render(*[{"width": 40, "height": h, "routes": 2, "shells": 7, "tab": "work"} for h in heights])
-        parts = [shell_part(v["rows"]) for v in views]
+        parts = [shell_part(v["rows"], seconds=True) for v in views]
         full_routes = parts[0][1]
         order = {"none": 0, "head": 1, "box": 2}
         seen = set()
-        for height, ((mode, n, tail, hidden), routes) in zip(heights, parts):
+        for height, ((mode, n, tail, hidden, _two), routes) in zip(heights, parts):
             seen.add((mode, n, tail))
             if mode == "box":
                 self.assertEqual(hidden, 7 - n, height)
@@ -162,7 +166,7 @@ class ShellBoxTests(unittest.TestCase):
             if routes:
                 self.assertNotEqual(mode, "none", height)          # its head stays while the route box stands
         for (taller, _), (lower, _) in zip(parts, parts[1:]):     # a taller panel never shows less of it
-            self.assertGreaterEqual((order[taller[0]], taller[1], taller[2]), (order[lower[0]], lower[1], lower[2]))
+            self.assertGreaterEqual((order[taller[0]], taller[1], taller[4], taller[2]), (order[lower[0]], lower[1], lower[4], lower[2]))
         self.assertTrue({("box", 5, 1), ("box", 5, 0), ("box", 1, 0), ("head", 0, 0)} <= seen, seen)
         # widths 32, 40, 60, routes 1, 2, 4, heights 44 to 6 (review of #2212: its head came back in the route box's place)
         cases = [{"width": w, "height": h, "routes": r, "shells": 7, "tab": "work", "lean": False}
@@ -173,8 +177,8 @@ class ShellBoxTests(unittest.TestCase):
                 before = None
                 for h in range(44, 5, -1):
                     rows = next(views)["rows"]
-                    (mode, n, tail, _hidden), _ = shell_part(rows)
-                    now = (any(re.search(r"DIRECT|DISPATCH|ROUTE", row) for row in rows), order[mode], n, tail)
+                    (mode, n, tail, _hidden, two), _ = shell_part(rows, seconds=True)
+                    now = (any(re.search(r"DIRECT|DISPATCH|ROUTE", row) for row in rows), order[mode], n, two, tail)
                     self.assertTrue(now[0] or mode == "none", (w, r, h))       # never in the route box's place
                     if before:
                         self.assertGreaterEqual(before, now, (w, r, h))       # one row lower never shows more
