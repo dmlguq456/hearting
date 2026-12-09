@@ -1836,7 +1836,11 @@ function boardEdit(){
         else{drop();say('board_same','nothing changed');}
         return;}
       readAction({cwd:process.cwd(),step:'save',sign:opened.sign,copy},'board',true).then(saved=>{
-        if(!saved?.ok){say(saved?.reason==='changed'?'board_changed':'board_failed',saved?.reason==='changed'?'not saved: the board changed meanwhile · your text: {path}':'not saved · your text: {path}',{path:copy});return;}
+        // (12-09: another write holding the board, and a board that could not be written, are said as such; the text stays in its copy)
+        if(!saved?.ok){const [name,words]={changed:['board_changed','not saved: the board changed meanwhile · your text: {path}'],
+          busy:['board_busy','not saved: another write holds the board · your text: {path}'],
+          'board-unwritten':['board_unwritten','not saved: the board could not be written · your text: {path}']}[saved?.reason]
+          ||['board_failed','not saved · your text: {path}'];say(name,words,{path:copy});return;}
         if(saved.changed===0)say('board_blank','saved · only blank lines changed, no one told');
         else if(!(saved.stewards>0))say('board_no_steward','saved · no steward to tell');
         else say(saved.lost?'board_notice_failed':'board_told',saved.lost?'saved · a notice was not queued':'saved · told {n} steward(s)',{n:String(saved.stewards)});

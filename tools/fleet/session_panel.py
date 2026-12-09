@@ -1191,6 +1191,8 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         # 12-08: the memo board popup's keys and what its edit came to.
         "popup_board", *("board_" + what for what in ("told", "no_steward", "notice_failed", "same", "changed", "failed", "unread", "blank", "quick",
                                          "editor_failed",
+                                         # 12-09 (part 2): a save another write held off, and one that could not be written.
+                                         "busy", "unwritten",
                                          # 12-09: the records tab's word on a board that runs over.
                                          "over")))}
     # Fixed words are English in every language (spec rule 3).

@@ -50,9 +50,12 @@ from test_steward_panel_notify_1207 import A, B, C, ME, Ends, RealPrompt, langua
 VIEW = ROOT / "utilities/session-shell/panel-view.cjs"
 HOST = ROOT / "utilities/session-shell/host.cjs"
 STEWARDS = [("claude", A), ("opencode", B), ("codex", C)]
-# (12-09, sian 1209 §3.5: the parts the summary lines do not already say, so a new board is not a second, longer summary)
-TEMPLATE = {"ko": "# 메모판\n\n사용자와 에이전트가 함께 고치는 메모입니다. 칸은 마음대로 바꿔도 됩니다.\n\n## 마감\n\n## 사용자 차례\n\n## 정한 것\n\n## 볼 것\n",
-            "en": "# Board\n\nNotes the person and the agents keep together. Change the parts as you like.\n\n## Deadlines\n\n## Your turn\n\n## Decided\n\n## To read\n"}
+# (12-09, sian 1209 §3.5: the parts the summary lines do not already say, so a new board is not a second, longer summary; part 2:
+# the rule in one comment line on top, which no drawing shows)
+HEAD = {"ko": "<!-- 메모판: 훑어보는 판입니다. 칸(## ) 아래 한 줄 항목(- )만 씁니다. 한 줄 60칸, 칸마다 5개. 자세한 것은 줄 끝에 [›](파일). 쓰기: hearting run board -->\n",
+        "en": "<!-- Board: a board to skim. Write one-line items (- ) under parts (## ) only. One line 60 cells, 5 a part. The detail goes in a file linked at the line's end, [›](file). To write: hearting run board -->\n"}
+TEMPLATE = {"ko": HEAD["ko"] + "# 메모판\n\n사용자와 에이전트가 함께 고치는 메모입니다. 칸은 마음대로 바꿔도 됩니다.\n\n## 마감\n\n## 사용자 차례\n\n## 정한 것\n\n## 볼 것\n",
+            "en": HEAD["en"] + "# Board\n\nNotes the person and the agents keep together. Change the parts as you like.\n\n## Deadlines\n\n## Your turn\n\n## Decided\n\n## To read\n"}
 
 
 def text(row):
