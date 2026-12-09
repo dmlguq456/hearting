@@ -18,9 +18,17 @@
    "en": "That line changed meanwhile; look at the board again. Nothing written",
    "ko": "그 줄이 그 사이 바뀌었습니다. 판을 다시 보고 하세요. 쓰지 않음"
   },
+  "board.run.control": {
+   "en": "A control character ({char}) is not written into the board. Nothing written",
+   "ko": "제어 문자({char})는 판에 쓰지 않습니다. 쓰지 않음"
+  },
   "board.run.dropped": {
    "en": "Removed · {part} · {text}",
    "ko": "지움 · {part} · {text}"
+  },
+  "board.run.dropped_more": {
+   "en": "with its {n} detail line(s)",
+   "ko": "딸린 {n}줄도"
   },
   "board.run.file": {
    "en": "File: {path}",
@@ -89,6 +97,10 @@
   "board.run.unreadable": {
    "en": "Cannot read the board: {path}",
    "ko": "메모판을 읽지 못함: {path}"
+  },
+  "board.run.unwritten": {
+   "en": "Could not write the board: {path} (look at the disk and the .runtime folder). Nothing written",
+   "ko": "메모판을 쓰지 못함: {path} (디스크와 .runtime 폴더를 보세요). 쓰지 않음"
   },
   "completion.artifact": {
    "en": "Artifact: {path}",
@@ -1850,6 +1862,10 @@
    "en": "saved · only blank lines changed, no one told",
    "ko": "저장함 · 빈 줄만 바뀌어 알리지 않음"
   },
+  "fleet.session_panel.board_busy": {
+   "en": "not saved: another write holds the board · your text: {path}",
+   "ko": "저장 안 함: 다른 쓰기가 판을 쥐고 있음 · 고친 글: {path}"
+  },
   "fleet.session_panel.board_changed": {
    "en": "not saved: the board changed meanwhile · your text: {path}",
    "ko": "저장 안 함: 그 사이 판이 바뀜 · 고친 글: {path}"
@@ -1897,6 +1913,10 @@
   "fleet.session_panel.board_unread": {
    "en": "could not open the board",
    "ko": "판을 열지 못함"
+  },
+  "fleet.session_panel.board_unwritten": {
+   "en": "not saved: the board could not be written · your text: {path}",
+   "ko": "저장 못 함: 판을 쓰지 못함 · 고친 글: {path}"
   },
   "fleet.session_panel.bottom": {
    "en": "Bottom",

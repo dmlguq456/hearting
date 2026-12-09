@@ -133,7 +133,6 @@ dispatch depth, model role, tests, safety, or validation.
 - Capabilities, roles, modes: `capabilities/README.md`, `roles/README.md`, `roles/MODES.md`
 - Route health: `hearting run workflow-supervisor status --route <id> --json`
 - Asked to backlog: `hearting run backlog add` (only `<artifact root>/backlog.md`, no dated or campaign copy); rule: `core/ARTIFACT_META.md` `backlog.md`
-- Asked to write the memo board: `hearting run board` (shows it; `add`, `done` write one line of `<artifact root>/board.md`); one line 60 cells, five a part
 - Compute hosts: `compute-hosts`, `~/.config/hearting/compute-hosts.yaml`; receipts show GPU headroom
 - This runtime's commands and edge cases: the adapter `README.md` and `ADAPTATION.md`
 

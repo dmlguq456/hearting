@@ -571,22 +571,29 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   board's first line is the rule as a comment (`<!-- 메모판: 훑어보는 판입니다. … 쓰기: hearting run board -->`, drawn nowhere). `hearting run
   board` (`utilities/board.py`, every harness the same shell command) prints the board as the person sees it, 60-cell lines cut with `…`,
   `+N 더`, what runs over counted on top, then the rule and the file; `add "<one line>" [--part P] [--link F]` refuses a line past 60
-  cells or with a line break (`62칸입니다. 60칸으로 줄이고 자세한 것은 --link 파일로. 쓰지 않음`, exit 1), takes a link only to a file the
-  popup would open, and says when a part goes past five (`칸 '사용자 차례' 6/5 · 1개는 판에서 숨음`); `done "<line start>"` takes out the one
-  line its words start (more than one match or none removes nothing). Its only target is the root's `board.md`. Both write through the
-  backend's line edits (`session_board.add_line` / `drop_line` / `change_line`, the popup's line keys' too): the board read by the one
-  rule, the one line changed and every other byte kept (a byte order mark too), an item pointed at by its key (its part, its line as
-  written and its order among the same lines there) and its line as written, checked again on the board read right before the
+  cells, with a line break or with a control character (C0 and C1 controls, a tab among them, the direction controls, U+FEFF; ZWNJ
+  and ZWJ are taken), in its words or its part's name (`62칸입니다. 60칸으로 줄이고 자세한 것은 --link 파일로. 쓰지 않음`, exit 1), takes
+  a link only to a file the popup would open, and says when a part goes past five (`칸 '사용자 차례' 6/5 · 1개는 판에서 숨음`); `done
+  "<line start>"` takes out the one line its words start: none removes nothing, and more than one removes nothing unless exactly one
+  line's words are those words in full (that line goes), and it says how many detail lines went with it (`지움 · A · a2 · 딸린 5줄도`).
+  Its only target is the root's `board.md`. Both write through the backend's line edits (`session_board.add_line` / `drop_line` /
+  `change_line`, the popup's line keys' too): the board read by the one rule, the one line changed and every other byte kept (a byte
+  order mark and bytes that are not UTF-8 too), an item pointed at as it was read, by its key (its part, its line as written and its
+  order among the same lines there), its line as written and its detail lines, all checked again on the board read right before the
   write, so an item gone or changed meanwhile is not written over (two lines of the same words and other links stay two) and another
-  line changed is no conflict; an added line meets none (its part's end, a new part at the board's end, a new board from the
-  template), and its link reads back as written (a path with a blank goes in `<…>`). Every write, the person's `e` save too, holds
-  `.runtime/board.lock`, reads the board again right before it replaces it, swaps it whole and keeps the replaced bytes in
-  `.runtime/board.md.bak`. A board with no rule line gets it on top the first time a line edit writes it, and the command says so;
-  reading writes nothing, and no line already written is cut or rewritten. An agent may still edit the board as any file: the status
-  read watches it, so the panel shows the edit at once and no one is told. A session card's injection, when the board stands, says its
-  rule, the command and what runs over now (`프로젝트 메모판: 한 줄 60칸 · 칸마다 5개 · hearting run board로 보고 씀 · 지금 넘친 줄 38 ·
-  숨은 항목 18`), and the start documents name the command beside the backlog's; nothing tells anyone that it runs over (the drawing,
-  the command and that line show it).
+  line changed is no conflict; an added line meets none: it goes after the last line its part holds (never above a code block it would
+  take for its detail), in a new part at the board's end, or in a new board from the template, and its link reads back as written (a
+  path with a blank goes in `<…>`). A change keeps the line's end as written (a link, a web address, a picture) unless a link is given
+  or taken off. One invariant holds every line edit: the board it would write, read by the one rule, is the board it read with only
+  that one item put in, taken out or changed (every other item's line, words, link and detail lines and the parts' names as they
+  were), else nothing is written. Every write, the person's `e` save too, holds `.runtime/board.lock`, reads the board again right
+  before it replaces it, swaps it whole and keeps the replaced bytes in `.runtime/board.md.bak`; a save another write holds off is
+  said as such (`busy`), and one that cannot be written (the disk, `.runtime`) as not written, its text kept in its copy. A board with
+  no rule line gets it on top the first time a line edit writes it, and the command says so; reading writes nothing, and no line
+  already written is cut or rewritten. An agent may still edit the board as any file: the status read watches it, so the panel shows
+  the edit at once and no one is told. A session card's injection, when the board stands, says its rule, the command and what runs
+  over now (`프로젝트 메모판: 한 줄 60칸 · 칸마다 5개 · hearting run board로 보고 씀 · 지금 넘친 줄 38 · 숨은 항목 18`; the sessions that get
+  a card, as the sian chose); nothing tells anyone that it runs over (the drawing, the command and that line show it).
   In the popup `e` opens the board in the person's own editor (`$VISUAL`, else `$EDITOR`, else `vi`) on that copy, over the whole window
   as Fleet's explorer opens (every key the editor's, `Ctrl+]` too): an editor the person knows, none written into the panel. When it ends well,
   a changed copy is saved through that operation, waited for however long it takes (as the steward popup's save), and the popup opens again

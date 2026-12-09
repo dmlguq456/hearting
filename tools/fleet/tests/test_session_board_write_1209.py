@@ -15,7 +15,6 @@ writes the board meets its rule where they write:
    characters counted as the board counts them; exactly 60 is taken), a line break and a link the popup would not open, and says
    when a part goes past five; ``done`` removes nothing for more than one match or none; exit codes 0 / 1 / 2;
 5. two writes at once (two commands; a command and the person's `e` save): neither one's words are lost without a word;
-6. the three start documents carry the same board line beside the backlog's.
 
 Every file is in a ``TemporaryDirectory``; the command runs as a process with ``AGENT_ARTIFACT_ROOT`` naming the fixture root. No
 real board, session, window or card is touched.
@@ -81,11 +80,11 @@ class Folder(unittest.TestCase):
         return self.board.read_bytes().decode("utf-8")
 
     def item(self, part, words, nth=1):
-        """``(key, raw)`` of the ``nth`` item of ``part`` whose words are ``words``, as read now (what the popup and the command
-        point at a line with: its key, and its line as written to check again right before the write)."""
-        parts = session_board.parse(self.read())
+        """``(key, raw, more)`` of the ``nth`` item of ``part`` whose words are ``words``, as read now (what the popup and the command
+        point at a line with: its key, and its line as written and detail lines to check again right before the write)."""
+        parts = session_board.read_parts(str(self.root))
         found = [item for p in parts if p["name"] == part for item in p["items"] if item["text"] == words][nth - 1]
-        return found["key"], found["raw"]
+        return found["key"], found["raw"], found["more"]
 
     def run_board(self, *args, lang="ko"):
         env = {**os.environ, "AGENT_ARTIFACT_ROOT": str(self.root), "FLEET_NOW_LANG": lang}
@@ -148,7 +147,7 @@ class LineEdits(Folder):
         self.write(HEAD_KO + "\n" + OLD)
         # The same line twice in a part: the second is pointed at by its order; its detail lines go with the first.
         second = self.item("사용자 차례", "같은 줄", 2)
-        self.assertEqual(second, (self.item("사용자 차례", "같은 줄")[0] + ":2", "- 같은 줄"))
+        self.assertEqual(second, (self.item("사용자 차례", "같은 줄")[0] + ":2", "- 같은 줄", []))
         dropped = session_board.drop_line(str(self.root), *second)
         self.assertEqual((dropped["ok"], dropped["part"], dropped["text"]), (True, "사용자 차례", "같은 줄"))
         self.assertEqual(self.read(), HEAD_KO + "\n" + OLD.replace("  자세한 줄\n- 같은 줄\n", "  자세한 줄\n"))
@@ -222,17 +221,17 @@ class LineEdits(Folder):
         self.assertNotEqual(first["key"], second["key"])
         self.write(board.replace("- 확인 [›](reports/a.md)\n", ""))           # (the first line goes, by hand)
         before = self.board.read_bytes()
-        for answer in (session_board.change_line(str(self.root), first["key"], first["raw"], "고친 확인"),
-                       session_board.drop_line(str(self.root), first["key"], first["raw"])):
+        for answer in (session_board.change_line(str(self.root), first["key"], first["raw"], first["more"], "고친 확인"),
+                       session_board.drop_line(str(self.root), first["key"], first["raw"], first["more"])):
             self.assertEqual((answer["ok"], answer["reason"]), (False, "changed"))
         self.assertEqual(self.board.read_bytes(), before)
         # The second, read before the first went, is still itself: its edit writes it alone, its link kept.
-        self.assertTrue(session_board.change_line(str(self.root), second["key"], second["raw"], "확인 B")["ok"])
+        self.assertTrue(session_board.change_line(str(self.root), second["key"], second["raw"], second["more"], "확인 B")["ok"])
         self.assertEqual(self.read(), HEAD_KO + "\n## 볼 것\n- 확인 B [›](reports/b.md)\n- 끝\n")
         # A key that names a line written otherwise than the line read: nothing written.
         now = session_board.parse(self.read())[0]["items"][0]
-        self.assertEqual(session_board.drop_line(str(self.root), now["key"], second["raw"])["reason"], "changed")
-        self.assertEqual(session_board.drop_line(str(self.root), now["key"], now["raw"])["text"], "확인 B")
+        self.assertEqual(session_board.drop_line(str(self.root), now["key"], second["raw"], [])["reason"], "changed")
+        self.assertEqual(session_board.drop_line(str(self.root), now["key"], now["raw"], now["more"])["text"], "확인 B")
         self.assertEqual(self.read(), HEAD_KO + "\n## 볼 것\n- 끝\n")
 
     def test_12_a_board_that_starts_with_a_byte_order_mark_keeps_it_and_every_other_byte(self):
@@ -250,6 +249,82 @@ class LineEdits(Folder):
         self.assertEqual(self.read(), "\ufeff- 첫 줄 고침\n" + HEAD_KO + "\n## 마감\n- 하나\n")
         self.assertTrue(session_board.drop_line(str(self.root), *self.item("", "첫 줄 고침"))["ok"])
         self.assertEqual(self.read(), "\ufeff" + HEAD_KO + "\n## 마감\n- 하나\n")
+
+
+    def test_14_an_add_goes_after_all_its_part_holds_never_above_a_code_block(self):
+        """A part with no item and a code block (or a comment) only: the new line goes after it, so the block is no detail of the
+        new line, and taking the new line out again leaves the block (the review of #2239, 🔴2)."""
+        board = HEAD_KO + "\n## 명령\n```\npython run.py --all\n```\n\n## 메모\n<!-- 손으로 쓴 메모 -->\n\n## B\n- b1\n"
+        self.write(board)
+        added = session_board.add_line(str(self.root), "새 줄", part="명령")
+        self.assertTrue(added["ok"], added)
+        session_board.add_line(str(self.root), "메모 줄", part="메모")
+        self.assertEqual(self.read(), board.replace("```\n\n## 메모", "```\n- 새 줄\n\n## 메모").replace("-->\n\n## B", "-->\n- 메모 줄\n\n## B"))
+        self.assertEqual(self.item("명령", "새 줄")[2], [])                     # (no detail lines of its own)
+        done = self.run_board("done", "새 줄")
+        self.assertEqual((done.returncode, done.stdout), (0, "지움 · 명령 · 새 줄\n"))
+        self.assertIn("## 명령\n```\npython run.py --all\n```\n\n## 메모", self.read())
+        # A part whose last item has a fenced detail: the line goes after the fence, and that item keeps it.
+        self.write(HEAD_KO + "\n## A\n- a\n```\nx\n```\n")
+        session_board.add_line(str(self.root), "b", part="A")
+        self.assertEqual((self.item("A", "a")[2], self.item("A", "b")[2]), (["x"], []))
+
+    def test_15_a_line_edit_writes_only_where_just_that_one_item_changes(self):
+        """The invariant (the review of #2239): the board a line edit would write, read by the reading rule, is the board it read with
+        only that one item put in, taken out or changed; else nothing is written (`not-read`)."""
+        board = HEAD_KO + "\n## A\n- a\n- b\n"
+        self.write(board)
+        for words in ("**", "``", "[]()"):                     # (words the reading rule reads as no item: the line would go)
+            answer = session_board.change_line(str(self.root), *self.item("A", "a"), words)
+            self.assertEqual((answer["ok"], answer["reason"]), (False, "not-read"), words)
+            answer = session_board.add_line(str(self.root), words, part="A")
+            self.assertEqual((answer["ok"], answer["reason"]), (False, "not-read"), words)
+        self.assertEqual(self.read(), board)
+        # The check itself: one item more at its place and nothing else; one item less; one item's line only.
+        before = session_board.parse("## A\n- a\n  d\n- b\n")
+        self.assertTrue(session_board._only(before, session_board.parse("## A\n- a\n  d\n- b\n- c\n"), 2, "add", line="- c"))
+        self.assertFalse(session_board._only(before, session_board.parse("## A\n- a\n- b\n- c\n"), 2, "add", line="- c"))
+        self.assertFalse(session_board._only(before, session_board.parse("## A\n- a\n  d\n- b\n- c\n  e\n"), 2, "add", line="- c"))
+        self.assertTrue(session_board._only(before, session_board.parse("## A\n- b\n"), 0, "drop"))
+        self.assertFalse(session_board._only(before, session_board.parse("## B\n- b\n"), 0, "drop"))
+        self.assertTrue(session_board._only(before, session_board.parse("## A\n- x\n  d\n- b\n"), 0, "change", line="- x"))
+        self.assertFalse(session_board._only(before, session_board.parse("## A\n- x\n- b\n"), 0, "change", line="- x"))
+
+    def test_16_an_item_is_pointed_at_with_its_detail_lines_too(self):
+        """Three lines alike with other detail lines: the second read, the first taken out meanwhile; the edit of the second (its key
+        now the third's) finds other detail lines and writes nothing (the review of #2239, 🟡3, probe p2-C)."""
+        board = HEAD_KO + "\n## A\n- same\n  d1\n- same\n  d2\n- same\n  d3\n"
+        self.write(board)
+        second = self.item("A", "same", 2)
+        self.assertEqual(second[1:], ("- same", ["  d2"]))
+        session_board.drop_line(str(self.root), *self.item("A", "same", 1))
+        before = self.board.read_bytes()
+        for answer in (session_board.drop_line(str(self.root), *second), session_board.change_line(str(self.root), *second, "other")):
+            self.assertEqual((answer["ok"], answer["reason"]), (False, "changed"))
+        self.assertEqual(self.board.read_bytes(), before)
+        self.assertEqual(self.read(), HEAD_KO + "\n## A\n- same\n  d2\n- same\n  d3\n")
+
+    def test_17_a_change_keeps_the_lines_end_as_written(self):
+        """``change_line`` with ``link`` None keeps the line's end as written: a web address and a picture stay, and a linked file that
+        is gone does not stop a change of the words; only a link given is checked (the review of #2239, 🟡5)."""
+        board = (HEAD_KO + "\n## A\n- 스펙 [spec](https://example.invalid/s)\n- 그림 ![p](a.png)\n- 사라진 파일 [›](reports/gone.md)\n")
+        self.write(board)
+        for words, new in (("스펙 spec", "스펙 B"), ("그림 !p", "그림 B"), ("사라진 파일", "사라진 파일 B")):
+            answer = session_board.change_line(str(self.root), *self.item("A", words), new)
+            self.assertTrue(answer["ok"], (words, answer))
+        self.assertEqual(self.read(), HEAD_KO + "\n## A\n- 스펙 B [spec](https://example.invalid/s)\n- 그림 B ![p](a.png)\n"
+                                                "- 사라진 파일 B [›](reports/gone.md)\n")
+        refused = session_board.change_line(str(self.root), *self.item("A", "사라진 파일 B"), "새 링크", link="reports/gone.md")
+        self.assertEqual((refused["ok"], refused["reason"]), (False, "link"))
+
+    def test_18_a_line_with_bytes_that_are_not_utf8_is_taken_out_and_the_rest_kept(self):
+        raw = (HEAD_KO + "\n## A\n- ok\n").encode("utf-8") + b"- bad \xff byte\n- \xfe odd \xc3\n"
+        self.board.write_bytes(raw)
+        done = self.run_board("done", "bad")
+        self.assertEqual((done.returncode, done.stdout), (0, "지움 · A · bad � byte\n"))
+        self.assertEqual(self.board.read_bytes(), raw.replace(b"- bad \xff byte\n", b""))
+        self.assertTrue(session_board.change_line(str(self.root), *self.item("A", "ok"), "좋음")["ok"])
+        self.assertEqual(self.board.read_bytes(), raw.replace(b"- bad \xff byte\n", b"").replace(b"- ok\n", "- 좋음\n".encode("utf-8")))
 
 
 class RuleLine(Folder):
@@ -401,6 +476,47 @@ class Command(Folder):
         self.assertEqual(self.board.read_bytes(), before)
 
 
+    def test_19_control_characters_are_refused_in_words_and_part_names(self):
+        """C0 and C1 controls (ESC, BEL, DEL, a tab), the direction controls and U+FEFF are refused, in the words and in ``--part``;
+        ZWNJ and ZWJ are taken (the review of #2239, 🔴1)."""
+        self.write(HEAD_KO + "\n" + OLD)
+        before = self.board.read_bytes()
+        for char in ("\x1b", "\x07", "\x7f", "\t", "\x9b", "؜", "‎", "‏", "‪", "‮", "⁦", "⁩", "﻿"):
+            refused = self.run_board("add", "앞" + char + "뒤")
+            self.assertEqual((refused.returncode, refused.stdout),
+                             (1, "제어 문자(U+%04X)는 판에 쓰지 않습니다. 쓰지 않음\n" % ord(char)), repr(char))
+        refused = self.run_board("add", "칸 이름", "--part", "새\x1b[2J칸")
+        self.assertEqual((refused.returncode, refused.stdout), (1, "제어 문자(U+001B)는 판에 쓰지 않습니다. 쓰지 않음\n"))
+        self.assertEqual(self.board.read_bytes(), before)
+        answer = session_board.change_line(str(self.root), *self.item("마감", "12-19 전환"), "12-19\x1b[31m 전환")
+        self.assertEqual((answer["ok"], answer["reason"], answer["char"]), (False, "control", "U+001B"))
+        self.assertEqual(session_board.refused_char("\x00"), "U+0000")
+        for words in ("가족 \U0001F468‍\U0001F469‍\U0001F467", "می‌خواهم"):
+            self.assertEqual(self.run_board("add", words, "--part", "정한 것").returncode, 0, words)
+        self.assertIn("- 가족 \U0001F468‍\U0001F469‍\U0001F467\n- می‌خواهم\n", self.read())
+
+    def test_20_done_says_the_detail_lines_that_went_with_the_line(self):
+        self.write(HEAD_KO + "\n## A\n- a1\n- a2\n  detail\n\n```\nfence\n```\n- a3\n")
+        gone = self.run_board("done", "a2")
+        self.assertEqual((gone.returncode, gone.stdout), (0, "지움 · A · a2 · 딸린 5줄도\n"))
+        self.assertEqual(self.read(), HEAD_KO + "\n## A\n- a1\n- a3\n")
+        answer = session_board.drop_line(str(self.root), *self.item("A", "a1"))
+        self.assertEqual((answer["removed"], answer["text"]), (1, "a1"))
+        self.assertEqual(self.run_board("done", "a3").stdout, "지움 · A · a3\n")
+
+    def test_21_a_board_that_cannot_be_written_is_said_so(self):
+        """`.runtime` that cannot be made (a file there): the command and the person's save say the board could not be written, not
+        that it could not be read (the review of #2239, 🟡4); the person's save under a held lock says busy."""
+        self.write(HEAD_KO + "\n" + OLD)
+        (self.root / ".runtime").write_text("not a folder\n", encoding="utf-8")
+        failed = self.run_board("add", "못 씀")
+        self.assertEqual((failed.returncode, failed.stdout),
+                         (1, "메모판을 쓰지 못함: %s (디스크와 .runtime 폴더를 보세요). 쓰지 않음\n" % self.board))
+        sign = hashlib.sha256(self.board.read_bytes()).hexdigest()
+        self.assertEqual(session_board.save_board(str(self.root), sign, "x\n")["reason"], "board-unwritten")
+        self.assertEqual(self.read(), HEAD_KO + "\n" + OLD)
+
+
 class TwoWrites(Folder):
     def test_9_two_writes_at_once_lose_no_ones_words(self):
         self.write(HEAD_KO + "\n" + OLD)
@@ -452,24 +568,8 @@ class TwoWrites(Folder):
             fcntl.flock(lock, fcntl.LOCK_EX)
             before = self.board.read_bytes()
             self.assertEqual(session_board.add_line(str(self.root), "못 씀")["reason"], "busy")
-            self.assertEqual(session_board.save_board(str(self.root), hashlib.sha256(before).hexdigest(), "y\n")["reason"], "changed")
+            self.assertEqual(session_board.save_board(str(self.root), hashlib.sha256(before).hexdigest(), "y\n")["reason"], "busy")
             self.assertEqual(self.board.read_bytes(), before)
-
-
-class StartDocuments(unittest.TestCase):
-    def test_10_the_three_start_documents_carry_the_same_board_line(self):
-        lines = {}
-        for name in ("core/fragments/bootstrap-body.md", "adapters/claude/CLAUDE.md", "adapters/codex/AGENTS.md", "adapters/opencode/AGENTS.md"):
-            text = (ROOT / name).read_text(encoding="utf-8")
-            found = [line for line in text.splitlines() if "`hearting run board`" in line]
-            self.assertEqual(len(found), 1, name)
-            backlog = [n for n, line in enumerate(text.splitlines()) if "hearting run backlog add" in line]
-            self.assertEqual(text.splitlines()[backlog[0] + 1], found[0], name)     # (beside the backlog's line)
-            lines[name] = found[0]
-        self.assertEqual(len(set(lines.values())), 1, lines)
-        for part in ("Asked to write the memo board", "`hearting run board`", "`add`", "`done`", "`<artifact root>/board.md`",
-                     "60 cells", "five a part"):
-            self.assertIn(part, next(iter(lines.values())))
 
 
 if __name__ == "__main__":
