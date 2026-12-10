@@ -2727,6 +2727,25 @@ def _same_transfer_session(left, right):
             and all(left.get(key) == right.get(key) for key in ("harness", "session_id")))
 
 
+def _is_self_watch_notice(row):
+    """A peer-watch receipt queued to the steward itself: sender == recipient.
+
+    Such a row's overdue sender notice would be a second message about the
+    same event to the same window, so both sender-notice paths skip it; its
+    own delivery and retry are untouched. A watch ref addressed elsewhere, or
+    a self message without a watch ref, keeps the ordinary sender notice.
+    """
+    if not isinstance(row, dict) or not _same_transfer_session(row.get("from"), row.get("to")):
+        return False
+    if not usable_session_id((row.get("from") or {}).get("session_id")):
+        return False
+    refs = row.get("refs")
+    if not isinstance(refs, (list, tuple)):
+        return False
+    return any(isinstance(ref, str) and ref.startswith("peer-watch:")
+               and ref[len("peer-watch:")] for ref in refs)
+
+
 def _raw_pending_row(path):
     """``(row, raw bytes)`` of one pending file without validation; ``(None, b"")``
     when it cannot be read or parsed (the caller's full read then owns it)."""
@@ -5360,6 +5379,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
         except (TypeError, ValueError):
             continue
         if (row["state"] not in {"pending", "queued", "unverified"} or row.get("sender_notice_at")
+                or _is_self_watch_notice(row)
                 or any(row["from"].get(k) != recipient[k] for k in ("harness", "session_id"))
                 or not math.isfinite(age) or age < 3600):
             continue
@@ -5371,6 +5391,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
             with pending_lock(row["ref"]):
                 current = _read_pending(row["ref"])
                 if (not current or current["state"] == "received" or current.get("sender_notice_at")
+                        or _is_self_watch_notice(current)
                         or any(current["from"].get(k) != recipient[k] for k in ("harness", "session_id"))):
                     continue
                 # The courier takes this same lock when it claims the notice.
