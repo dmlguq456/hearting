@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "utilities"))
 sys.path.insert(0, str(ROOT / "tools/memory/tests"))
 
-from tidy_isolation import isolated_env
+from tidy_isolation import _safe_path, isolated_env
 import pane_ownership
 import session_tidy as st
 import session_tidy_clear as clear
@@ -75,6 +75,19 @@ class IdleObserverTests(unittest.TestCase):
         fake = self.iso.root / "fake-herdr"
         fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         fake.chmod(0o755)
+        # Registering a signal notifies in-process (human_wait_state.open_signal ->
+        # _notify_item -> shutil.which("herdr")), bypassing HEARTING_TIDY_HERDR.
+        # Keep that lookup on a fake at the front of PATH, never the real binary.
+        fake_bin = self.iso.root / "bin"
+        fake_bin.mkdir()
+        fake_herdr = fake_bin / "herdr"
+        fake_herdr.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + str(self.iso.root / "herdr.calls") + "'\n"
+            "case \" $* \" in *\" notification show \"*) "
+            "printf '%s\\n' '{\"result\":{\"shown\":true,\"type\":\"notification_show\"}}';; "
+            "*) printf '%s\\n' '{}';; esac\n", encoding="utf-8")
+        fake_herdr.chmod(0o755)
+        self.extra["PATH"] = str(fake_bin) + os.pathsep + _safe_path(os.environ.get("PATH", ""))
         self.pane_patch = mock.patch.object(pane_ownership, "verified_pane", side_effect=lambda pane, *a, **kw: pane or "")
         self.pane_patch.start()
         self.addCleanup(self.pane_patch.stop)
