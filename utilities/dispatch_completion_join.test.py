@@ -1672,7 +1672,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
     def test_unexpected_join_failure_exits_typed_as_a_subprocess(self):
         # The supervisor consumes this over a pipe: stdout must be exactly one
         # JSON receipt and the exit code must stay inside the join protocol.
-        self.jobs.write_text(row("open", "att-a", "att-parent", "a"), encoding="utf-8")
+        self.jobs.write_text(row("open", "att-a", PARENT_ATTEMPT, "a"), encoding="utf-8")
         harness = (
             "import importlib.util,sys\n"
             "spec=importlib.util.spec_from_file_location('j',%r)\n"
@@ -1687,7 +1687,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         )
         result = subprocess.run(
             [sys.executable, "-c", harness,
-             "--jobs", str(self.jobs), "--parent-attempt-id", "att-parent"],
+             "--jobs", str(self.jobs), "--parent-attempt-id", PARENT_ATTEMPT],
             text=True, capture_output=True, check=False,
         )
         self.assertEqual(result.returncode, 69, result.stderr)

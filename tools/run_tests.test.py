@@ -27,6 +27,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
 from fixture_processes import unique_attempt_id  # noqa: E402
 RUNNER = ROOT / "tools" / "run-tests.py"
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith((
