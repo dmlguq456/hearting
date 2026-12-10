@@ -511,6 +511,7 @@ class NoticeWatcher:
                     expected_sealed_batch_id=str(receipt.get("sealed_batch_id") or ""),
                 )
             if queue_socket:
+                from dispatch_notice_state import keep_claim
                 from dispatch_recipient_receipt import claimed_send_current
                 body, _legacy = self._native_notice_text(claimed, storage_key)
                 fresh_target = queue_target(
@@ -534,6 +535,18 @@ class NoticeWatcher:
                     if not claimed_send_current(self.root, storage_key, claimed,
                             self.owner, "codex", target, jobs=self.args.jobs):
                         raise CompletionError("native-queue-target-changed")
+                    if receipt.get("kind") == "notice" and not keep_claim(
+                            self.root, storage_key, claimed["delivery_id"], claimed,
+                            self.owner, jobs=self.args.jobs):
+                        fresh = pending_delivery.read(
+                            self.root, storage_key, claimed["delivery_id"])
+                        if not (fresh and fresh.get("state") == "claimed"
+                                and fresh.get("claim_owner") == self.owner):
+                            # Proven stale (keep_claim rejected it) or handed
+                            # back (deferred): never reach the queue.
+                            raise CompletionError("notice-obligation-resolved")
+                        # Unreadable evidence stays recoverable: keep_claim
+                        # left our claim untouched, so send as before.
                     prepared = pending_delivery.prepare_submission_fence(
                         self.root, storage_key, claimed["delivery_id"],
                         claim_owner=self.owner, expected_identity=fence_identity)
