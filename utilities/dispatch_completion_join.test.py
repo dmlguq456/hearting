@@ -46,6 +46,7 @@ import dispatch_supervision  # noqa: E402
 from split_module_fixture import patch_split, split_patch  # noqa: E402
 
 MISSING_WATCHER_ATTEMPT = unique_attempt_id("att-missing-watcher")
+PARENT_ATTEMPT = unique_attempt_id("att-parent")
 
 # D-42 hermeticity: `classify_supervised_shell_command` and the supervisor
 # state readers consult the LIVE session's dispatch environment on purpose, so
@@ -219,7 +220,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
 
     def test_exact_attempt_row_reads_inside_a_passive_registry_scope(self):
         import dispatch_registry_cache
-        self.jobs.write_text(row("open", "att-scope", "att-parent", "scope"), encoding="utf-8")
+        self.jobs.write_text(row("open", "att-scope", PARENT_ATTEMPT, "scope"), encoding="utf-8")
         original = JOIN.registry_view
         observed = []
 
@@ -233,10 +234,10 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         self.assertEqual(observed, [True])
 
     def test_cli_still_waits_for_a_live_parent_and_returns_its_receipt(self):
-        self.jobs.write_text(row("open", "att-a", "att-parent", "a"), encoding="utf-8")
+        self.jobs.write_text(row("open", "att-a", PARENT_ATTEMPT, "a"), encoding="utf-8")
         result = subprocess.run(
             [sys.executable, str(HERE / "dispatch_completion_join.py"),
-             "--jobs", str(self.jobs), "--parent-attempt-id", "att-parent",
+             "--jobs", str(self.jobs), "--parent-attempt-id", PARENT_ATTEMPT,
              "--interval", "0.02", "--timeout", "0.08"],
             text=True, capture_output=True, check=False, timeout=3,
         )
@@ -285,13 +286,13 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         self.assertIn("parent-death guard failed", stderr.getvalue())
 
     def test_non_linux_cli_keeps_timeout_receipt_behavior_and_discloses_limit(self):
-        self.jobs.write_text(row("open", "att-a", "att-parent", "a"), encoding="utf-8")
+        self.jobs.write_text(row("open", "att-a", PARENT_ATTEMPT, "a"), encoding="utf-8")
         runner = (
             "import runpy,sys; sys.platform='darwin'; "
-            "sys.argv=[%r,'--jobs',%r,'--parent-attempt-id','att-parent',"
+            "sys.argv=[%r,'--jobs',%r,'--parent-attempt-id',%r,"
             "'--interval','0.02','--timeout','0.08']; "
             "runpy.run_path(%r,run_name='__main__')"
-        ) % (str(HERE / "dispatch_completion_join.py"), str(self.jobs),
+        ) % (str(HERE / "dispatch_completion_join.py"), str(self.jobs), PARENT_ATTEMPT,
              str(HERE / "dispatch_completion_join.py"))
         env = os.environ.copy()
         env["HEARTING_JOIN_CONSUMER_PID"] = str(os.getpid())
@@ -334,7 +335,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
                     spec.loader.exec_module(module)
                     args = SimpleNamespace(
                         join_command="custom-join --keep-this", jobs=str(self.jobs),
-                        parent_attempt_id="att-parent", **timing,
+                        parent_attempt_id=PARENT_ATTEMPT, **timing,
                     )
                     captured = {}
 
@@ -373,7 +374,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux process guard evidence")
     def test_parent_loss_before_interpreter_start_is_rejected_before_registry_access(self):
-        original_jobs = row("open", "att-a", "att-parent", "a").encode()
+        original_jobs = row("open", "att-a", PARENT_ATTEMPT, "a").encode()
         self.jobs.write_bytes(original_jobs)
         wrapper = self.root / "late-python"
         wrapper.write_text(
@@ -384,7 +385,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         )
         wrapper.chmod(0o755)
         command = [str(wrapper), "--jobs", str(self.jobs), "--parent-attempt-id",
-                   "att-parent", "--interval", "0.02", "--timeout", "60"]
+                   PARENT_ATTEMPT, "--interval", "0.02", "--timeout", "60"]
         parent_script = (
             "import os,subprocess,sys\n"
             "env=os.environ.copy(); env['HEARTING_JOIN_CONSUMER_PID']=str(os.getpid())\n"
@@ -402,7 +403,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux process guard evidence")
     def test_parent_loss_after_guard_install_and_during_project_import_exits_join(self):
-        original_jobs = row("open", "att-a", "att-parent", "a").encode()
+        original_jobs = row("open", "att-a", PARENT_ATTEMPT, "a").encode()
         self.jobs.write_bytes(original_jobs)
         cases = ("after-install", "slow-import")
         for case in cases:
@@ -434,7 +435,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
                 (fixture / "sitecustomize.py").write_text(sitecustomize, encoding="utf-8")
                 join_command = [
                     sys.executable, str(HERE / "dispatch_completion_join.py"),
-                    "--jobs", str(self.jobs), "--parent-attempt-id", "att-parent",
+                    "--jobs", str(self.jobs), "--parent-attempt-id", PARENT_ATTEMPT,
                     "--interval", "0.02", "--timeout", "60",
                 ]
                 parent_script = (
@@ -471,7 +472,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux child-subreaper evidence")
     def test_expected_parent_fence_survives_subreaper_reparenting(self):
-        self.jobs.write_text(row("open", "att-a", "att-parent", "a"), encoding="utf-8")
+        self.jobs.write_text(row("open", "att-a", PARENT_ATTEMPT, "a"), encoding="utf-8")
         fixture = self.root / "subreaper"
         fixture.mkdir()
         marker = fixture / "installed"
@@ -487,7 +488,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         )
         join_command = [
             sys.executable, str(HERE / "dispatch_completion_join.py"),
-            "--jobs", str(self.jobs), "--parent-attempt-id", "att-parent",
+            "--jobs", str(self.jobs), "--parent-attempt-id", PARENT_ATTEMPT,
             "--interval", "0.02", "--timeout", "60",
         ]
         parent_script = (
@@ -525,14 +526,14 @@ class DispatchCompletionJoinTest(unittest.TestCase):
             self.skipTest("PR_SET_CHILD_SUBREAPER is unavailable")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), str(-signal.SIGTERM))
-        self.assertEqual(self.jobs.read_bytes(), row("open", "att-a", "att-parent", "a").encode())
+        self.assertEqual(self.jobs.read_bytes(), row("open", "att-a", PARENT_ATTEMPT, "a").encode())
 
     @unittest.skipUnless(sys.platform == "linux", "PR_SET_PDEATHSIG is Linux-specific")
     def test_cli_exits_when_its_direct_result_consumer_dies(self):
-        self.jobs.write_text(row("open", "att-a", "att-parent", "a"), encoding="utf-8")
+        self.jobs.write_text(row("open", "att-a", PARENT_ATTEMPT, "a"), encoding="utf-8")
         join_command = [
             sys.executable, str(HERE / "dispatch_completion_join.py"),
-            "--jobs", str(self.jobs), "--parent-attempt-id", "att-parent",
+            "--jobs", str(self.jobs), "--parent-attempt-id", PARENT_ATTEMPT,
             "--interval", "0.02", "--timeout", "60",
         ]
         parent_script = (
@@ -585,21 +586,21 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         # successors registered up front were then demanded to start, twice, until the owner died.
         chain = ",session_chain_id=ssc-fixture,subsession_mode=serial,launch_claimed=0"
         self.jobs.write_text(
-            row("open", "att-s2", "att-parent", "s2", process_metadata={"subsession_index": "2"}).replace("\n", chain + "\n")
-            + row("open", "att-s3", "att-parent", "s3", process_metadata={"subsession_index": "3"}).replace("\n", chain + "\n")
-            + row("open", "att-seen", "att-parent", "seen").replace("\n", chain + "\n")
-            + row("open", "att-plain", "att-parent", "plain").replace("\n", ",launch_claimed=0\n")
-            + row("open", "att-running", "att-parent", "running", process_metadata={
+            row("open", "att-s2", PARENT_ATTEMPT, "s2", process_metadata={"subsession_index": "2"}).replace("\n", chain + "\n")
+            + row("open", "att-s3", PARENT_ATTEMPT, "s3", process_metadata={"subsession_index": "3"}).replace("\n", chain + "\n")
+            + row("open", "att-seen", PARENT_ATTEMPT, "seen").replace("\n", chain + "\n")
+            + row("open", "att-plain", PARENT_ATTEMPT, "plain").replace("\n", ",launch_claimed=0\n")
+            + row("open", "att-running", PARENT_ATTEMPT, "running", process_metadata={
                 "launch_claimed": "1", "launch_started": "1"}).replace("\n", chain + "\n").replace(
                     ",launch_claimed=0\n", "\n"),
             encoding="utf-8")
-        rows = JOIN.current_children(self.jobs, "att-parent")
+        rows = JOIN.current_children(self.jobs, PARENT_ATTEMPT)
         handoff = "artifact: -\nverdict: BLOCKED\nblocker: the user reduced verification"
         for text in ("runtime_wait: registered-children", "Stopping the chain.", None):
             self.assertEqual(JOIN.cancel_unstarted_chain_successors(self.jobs, set(), rows, text), frozenset())
         self.assertEqual(JOIN.cancel_unstarted_chain_successors(self.jobs, {"att-seen"}, rows, handoff),
                          frozenset({"att-s2", "att-s3"}))
-        after = {child.attempt_id: child for child in JOIN.current_children(self.jobs, "att-parent")}
+        after = {child.attempt_id: child for child in JOIN.current_children(self.jobs, PARENT_ATTEMPT)}
         for attempt in ("att-s2", "att-s3"):
             self.assertEqual(after[attempt].status, "done")
             self.assertEqual(after[attempt].metadata["launch_outcome"], "never-launched")

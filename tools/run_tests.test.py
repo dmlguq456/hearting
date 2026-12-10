@@ -27,6 +27,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+from fixture_processes import unique_attempt_id  # noqa: E402
 RUNNER = ROOT / "tools" / "run-tests.py"
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith((
     "AGENT_DISPATCH_", "AGENT_ROUTE_", "AGENT_REVIEW_", "AGENT_ARTIFACT_"))}
@@ -557,7 +558,9 @@ class DirectRunEntersIsolation(unittest.TestCase):
             "AGENT_ARTIFACT_ROOT", "AGENT_ARTIFACT_CYCLE_DIR", "AGENT_RAW_DATA_DIR", "AGENT_DISPATCH_JOBS",
             "AGENT_HOME", "AGENT_ROUTE_FILE", "REPORT_BUNDLE_ROOT", "HEARTING_MODEL_CONFIG_HOME",
             "HEARTING_WORKER_HOME", "HEARTING_SHELL_SOCKET", "HEARTING_SHELL_TOKEN", "CLAUDE_PLUGIN_DATA")}
-        worker.update(AGENT_DISPATCH_ATTEMPT_ID="att-real", AGENT_DISPATCH_PARENT_ATTEMPT_ID="att-parent",
+        real_attempt_id = unique_attempt_id("att-real")
+        parent_attempt_id = unique_attempt_id("att-parent")
+        worker.update(AGENT_DISPATCH_ATTEMPT_ID=real_attempt_id, AGENT_DISPATCH_PARENT_ATTEMPT_ID=parent_attempt_id,
                       HERDR_AGENT="claude", HERDR_TAB_ID="tab-real", HERDR_WORKSPACE_ID="ws-real",
                       TMUX_PANE="%0")
         (self.root / "fixture-tmp").mkdir()
@@ -586,7 +589,7 @@ class DirectRunEntersIsolation(unittest.TestCase):
                 for key in rewritten & seen.keys():
                     self.assertTrue(Path(seen[key]).is_relative_to(private), key)
                 self.assertFalse([key for key, value in seen.items()
-                                  if str(real) in value or value in ("att-real", "tab-real", "%0")])
+                                  if str(real) in value or value in (real_attempt_id, "tab-real", "%0")])
 
     def test_a_one_off_utility_follows_its_working_directory_not_the_callers_artifact_root(self):
         decoy = self.root / "decoy"
