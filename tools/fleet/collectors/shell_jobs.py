@@ -27,6 +27,12 @@ MAX_COMMAND = 120
 # every regex pass is bounded by it however a shape costs (12-08, #2218).
 MAX_SUMMARY_INPUT = 2048
 MAX_READ_PER_TICK = 64 * 1024
+# Cold catch-up (12-10): when a reader starts far behind EOF, one tick reads
+# chunk after chunk until the entry-size snapshot is covered or the monotonic
+# budget expires (checked after each chunk, so at least one chunk advances).
+# Steady-state increments stay a single MAX_READ_PER_TICK read.
+CATCHUP_CHUNK_BYTES = 4 * 1024 * 1024
+CATCHUP_BUDGET_S = 0.5
 MAX_PARTIAL_JSON_LINE = 1024 * 1024
 MAX_RETAINED_TASKS = 1024
 MAX_PENDING_CALLS = 512
@@ -220,84 +226,116 @@ def jsonl_delta(path, cache_key, *, max_bytes=MAX_READ_PER_TICK):
     Cold readers start at byte zero and advance over later ticks. Rotation or
     truncation starts a new generation; no tail-only read silently loses an open
     task. The caller owns its reduced records and must reset them on ``reset``.
+
+    ``max_bytes`` caps one steady-state increment. When this reader is far
+    behind the entry-size snapshot, catch-up reads ``CATCHUP_CHUNK_BYTES``
+    chunks until the snapshot is covered or ``CATCHUP_BUDGET_S`` (monotonic,
+    checked after each chunk) expires; the entry snapshot stops at the size
+    seen on entry, so growth during the read lands in the next tick. All
+    chunks read from one pinned fd (entry ``fstat`` stamp/size fixed), so a
+    rename/rewrite mid-loop cannot splice two generations into one stream;
+    the next tick sees the stamp change and resets. Lines are always
+    delivered in file order, exactly once: a failed chunk keeps the cursor
+    at the last good chunk end, and already-processed lines are returned
+    with that chunk's ``unavailable`` state.
     """
     identity = (str(cache_key), os.path.abspath(path))
     try:
-        st = os.stat(path)
-        stamp = (st.st_dev, st.st_ino)
-        size = st.st_size
+        fd = os.open(path, os.O_RDONLY)
     except OSError as exc:
         return {"lines": [], "state": "unavailable", "reason": type(exc).__name__,
                 "reset": False, "covered": False, "source": identity,
                 "generation": None}
-    state = _STREAMS.get(identity)
-    reset = not isinstance(state, dict) or state.get("stamp") != stamp or size < state.get("offset", 0)
-    if isinstance(state, dict) and not reset and state.get("offset", 0) > 0:
+    try:
         try:
-            with open(path, "rb") as stream:
-                boundary_start = max(0, state["offset"] - 256)
-                stream.seek(boundary_start)
-                boundary = stream.read(state["offset"] - boundary_start)
-            reset = boundary != state.get("boundary", b"")
+            st = os.fstat(fd)
         except OSError as exc:
             return {"lines": [], "state": "unavailable", "reason": type(exc).__name__,
                     "reset": False, "covered": False, "source": identity,
-                    "generation": state.get("generation")}
-    if reset:
-        revision = state.get("revision", 0) + 1 if isinstance(state, dict) else 0
-        state = {"stamp": stamp, "offset": 0, "carry": b"", "read_error": None,
-                 "revision": revision, "boundary": b""}
-    start = state["offset"]
-    end = min(size, start + max(1, int(max_bytes)))
-    try:
-        with open(path, "rb") as stream:
-            stream.seek(start)
-            data = stream.read(end - start)
-        if len(data) != end - start:
-            raise OSError("short-read")
-    except OSError as exc:
-        state["read_error"] = type(exc).__name__
-        _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
-        return {"lines": [], "state": "unavailable", "reason": state["read_error"],
-                "reset": reset, "covered": False, "source": identity,
-                "generation": stamp}
-    state["read_error"] = None
-    state["offset"] = end
-    raw = state["carry"] + data
-    pieces = raw.split(b"\n")
-    state["carry"] = pieces.pop() if pieces else raw
-    lines = []
-    for item in pieces:
-        if not item:
-            continue
+                    "generation": None}
+        stamp = (st.st_dev, st.st_ino)
+        size = st.st_size
+        state = _STREAMS.get(identity)
+        reset = not isinstance(state, dict) or state.get("stamp") != stamp or size < state.get("offset", 0)
+        if isinstance(state, dict) and not reset and state.get("offset", 0) > 0:
+            try:
+                boundary_start = max(0, state["offset"] - 256)
+                boundary = os.pread(fd, state["offset"] - boundary_start, boundary_start)
+            except OSError as exc:
+                return {"lines": [], "state": "unavailable", "reason": type(exc).__name__,
+                        "reset": False, "covered": False, "source": identity,
+                        "generation": state.get("generation")}
+            reset = boundary != state.get("boundary", b"")
+        if reset:
+            revision = state.get("revision", 0) + 1 if isinstance(state, dict) else 0
+            state = {"stamp": stamp, "offset": 0, "carry": b"", "read_error": None,
+                     "revision": revision, "boundary": b""}
+        start = state["offset"]
+        budget = max(1, int(max_bytes))
+        catchup = size - start > budget
+        chunk_bytes = CATCHUP_CHUNK_BYTES if catchup else budget
+        deadline = time.monotonic() + CATCHUP_BUDGET_S if catchup else None
+        offset = start
+        lines = []
+        state["read_error"] = None
+        while offset < size:
+            chunk_end = min(size, offset + max(1, int(chunk_bytes)))
+            expected = chunk_end - offset
+            try:
+                data = b""
+                while len(data) < expected:
+                    part = os.pread(fd, expected - len(data), offset + len(data))
+                    if not part:
+                        break
+                    data += part
+                if len(data) != expected:
+                    raise OSError("short-read")
+            except OSError as exc:
+                state["read_error"] = type(exc).__name__
+                _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+                return {"lines": lines, "state": "unavailable", "reason": state["read_error"],
+                        "reset": reset, "covered": False, "source": identity,
+                        "generation": (stamp[0], stamp[1], state["revision"])}
+            raw = state["carry"] + data
+            pieces = raw.split(b"\n")
+            state["carry"] = pieces.pop() if pieces else raw
+            for item in pieces:
+                if not item:
+                    continue
+                try:
+                    row = json.loads(item.decode("utf-8", "replace"))
+                except (ValueError, TypeError):
+                    state["gap"] = state.get("gap") or "malformed-json-line"
+                    continue
+                if isinstance(row, dict):
+                    lines.append(row)
+            if len(state["carry"]) > MAX_PARTIAL_JSON_LINE:
+                state["carry"] = b""
+                state["gap"] = state.get("gap") or "partial-json-line-exceeds-limit"
+            offset = chunk_end
+            state["offset"] = offset
+            if not catchup or offset >= size:
+                break
+            if time.monotonic() >= deadline:
+                break
+        end = offset
         try:
-            row = json.loads(item.decode("utf-8", "replace"))
-        except (ValueError, TypeError):
-            state["gap"] = state.get("gap") or "malformed-json-line"
-            continue
-        if isinstance(row, dict):
-            lines.append(row)
-    if len(state["carry"]) > MAX_PARTIAL_JSON_LINE:
-        state["carry"] = b""
-        state["gap"] = state.get("gap") or "partial-json-line-exceeds-limit"
-    try:
-        with open(path, "rb") as stream:
             boundary_start = max(0, end - 256)
-            stream.seek(boundary_start)
-            state["boundary"] = stream.read(end - boundary_start)
-    except OSError as exc:
-        state["read_error"] = type(exc).__name__
+            state["boundary"] = os.pread(fd, end - boundary_start, boundary_start) if end > boundary_start else b""
+        except OSError as exc:
+            state["read_error"] = type(exc).__name__
+            _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+            return {"lines": lines, "state": "unavailable", "reason": state["read_error"],
+                    "reset": reset, "covered": False, "source": identity,
+                    "generation": (stamp[0], stamp[1], state["revision"])}
         _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
-        return {"lines": lines, "state": "unavailable", "reason": state["read_error"],
-                "reset": reset, "covered": False, "source": identity,
+        return {"lines": lines, "state": "partial" if state.get("gap") else "observed",
+                "reason": state.get("gap"),
+                "reset": reset, "covered": end >= size and not state["carry"],
+                "offset": end, "size": size, "source": identity,
                 "generation": (stamp[0], stamp[1], state["revision"])}
-    _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
-    return {"lines": lines, "state": "partial" if state.get("gap") else "observed",
-            "reason": state.get("gap"),
-            "reset": reset, "covered": end >= size and not state["carry"],
-            "offset": end, "size": size, "source": identity,
-            "generation": (stamp[0], stamp[1], state["revision"])}
-
+    finally:
+        os.close(fd)
 
 def source_status(path, cache_key):
     """Describe exact source coverage without interpreting a miss as no jobs."""
