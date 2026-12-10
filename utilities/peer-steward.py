@@ -5772,9 +5772,12 @@ def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=Non
     if harness == "codex" or peer_message._unresolved_target(recipient):
         import peer_address
         address = row.get("original_target") or recipient.get("name")
-        if peer_address.is_pane_address(address):
-            identity.update(pane=address, server=row.get("server") or identity["server"])
-            if peer_address.is_herdr_pane_address(address):
+        # An explicit pane the caller proved for this recipient wins over the
+        # row's original address; both are fail-closed at delivery time.
+        effective = pane if peer_address.is_pane_address(pane) else address
+        if peer_address.is_pane_address(effective):
+            identity.update(pane=effective, server=row.get("server") or identity["server"])
+            if peer_address.is_herdr_pane_address(effective):
                 identity["namespace"] = row.get("namespace") or peer_address.caller_endpoint(
                     server=_HERDR_SESSION, namespace=_PEER_NAMESPACE)["socket"]
     intent = {"ref": row.get("ref"), "body_digest": row.get("body_sha256"),
@@ -6150,6 +6153,13 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             row = dict(row, held={"reason": hold})
     elif harness == "codex" and (row.get("state") == "pending" or held_codex_restart):
         pane = (intent.get("identity") or {}).get("pane") or row.get("original_target")
+        import peer_address
+        if not peer_address.is_pane_address(pane):
+            # Rows sealed through a name/tag/sid address carry no pane. Prove the
+            # pinned session's pane now so the retry can take the first-input
+            # gate; the row and duty identity are left as sealed.
+            pane = _proven_pane(harness, sid,
+                                sessions=_pass_native_sessions(read_context)) or pane
         outcome = peer_message.deliver_pending_codex(
             ref, timeout=0.25, start_interrupted=_codex_shell_start_gate(attachment),
             **_codex_submission(sid, attachment, pane))
@@ -8834,6 +8844,51 @@ def _codex_shell_start_gate(binding):
                 and not status.get("focused"))
 
 
+def _proven_pane(harness, sid, sessions=None):
+    """The one pane a live native session provably sits in, else None.
+
+    A name, tag or ``harness:sid`` address resolves the session but not its
+    window, and the first-input gate needs the window. The session process's own
+    environment names the pane it was given (Herdr first, tmux otherwise, as in
+    `_verified_caller_pane`); the candidate is qualified against the caller's
+    endpoint exactly as a pane address is and cross-checked to exactly one live
+    row for that pane. No candidate, several candidates, or an unreadable table
+    is None: callers fall back to the pre-proof behaviour rather than guess a
+    window. The pane only reaches the first-input gate, which re-proves owner,
+    root and empty input immediately before the add."""
+    import peer_address
+    try:
+        snapshot = sessions if sessions is not None else peer_address.native_sessions()
+        endpoint = peer_address.caller_endpoint(server=_HERDR_SESSION)
+        candidates = set()
+        for row in snapshot or ():
+            if not isinstance(row, dict) or (row.get("harness"), row.get("sid")) != (harness, sid):
+                continue
+            env = row.get("env")
+            if not isinstance(env, dict):
+                continue
+            if env.get("HERDR_PANE_ID"):
+                server = peer_address._server_name(env)
+                entry = {"pane": env["HERDR_PANE_ID"], "server": server,
+                         "namespace": peer_address.herdr_namespace(env, server)}
+            elif env.get("TMUX_PANE") and env.get("TMUX"):
+                socket = peer_address._real(str(env["TMUX"]).split(",", 1)[0].strip())
+                if not socket:
+                    continue
+                entry = {"pane": f"{env['TMUX_PANE']}@{socket}", "server": f"tmux:{socket}"}
+            else:
+                continue
+            pane = peer_address.started_pane_address(entry, endpoint)
+            if not pane:
+                continue
+            rows = peer_address.pane_sessions(pane, endpoint, sessions=snapshot)
+            if len(rows) == 1 and (rows[0].get("harness"), rows[0].get("sid")) == (harness, sid):
+                candidates.add(pane)
+        return next(iter(candidates)) if len(candidates) == 1 else None
+    except Exception:  # noqa: BLE001 - an unreadable table is no proof, never a guess
+        return None
+
+
 def _codex_submission(sid, binding, pane, native_owner=None):
     import peer_address
     from codex_queue_delivery import QueueDeliveryError
@@ -8920,6 +8975,9 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         # The same retained request may outlive its original name association. Keep
         # its exact recipient and controller; a current namesake is no send authority.
         if producer_binding is None:
+            # No pane here: this duty keeps the pinned recipient, so the current
+            # namesake's pane must not be paired with it. The runner re-proves
+            # the pinned session's pane at retry time.
             _schedule_message_obligation(row, row.get("original_target") or args.target)
         print(f"prompted=unverified reason=target-identity-changed ref={ref}")
         _prompt_carrier_note(ref, row.get("original_target") or args.target, "unverified")
@@ -8956,7 +9014,7 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         "queued" if current.get("state") in {"pending", "queued"} else "unverified")
     reason = result.get("reason") or "awaiting-exact-receiver-ref"
     if producer_binding is None and outcome != "true":
-        _schedule_message_obligation(current, f"{harness}:{sid}")
+        _schedule_message_obligation(current, f"{harness}:{sid}", pane=pane)
     surface = "codex-queue" if harness == "codex" else harness + "-native"
     elapsed_ms = int((time.monotonic() - started) * 1000)
     _record(to_harness=harness, to_name=args.target, kind=_prompt_message_kind(body, request),
@@ -9104,6 +9162,13 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
                                from_identity=from_identity, from_name=from_name)
         print("prompted=false reason=target-identity-changed")
         return 5
+    # The pane a first Codex input may use: the addressed window, else the pane
+    # the resolved identity carries, else the one live row proving this exact
+    # session's window. Codex only; None keeps the pre-proof behaviour.
+    effective_pane = (args.target if peer_address.is_pane_address(args.target)
+                      else identity.get("pane"))
+    if not effective_pane and t_harness == "codex":
+        effective_pane = _proven_pane(t_harness, t_sid)
     binding, binding_reason = _current_shell_binding(t_harness, t_sid)
     if binding_reason in {"attachment-ambiguous", "target-identity-changed"}:
         return unresolved_reply(args, body, binding_reason, **unresolved)
@@ -9113,7 +9178,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         if native_owner is None and _prompt_codex_owner_conflict(t_sid):
             return unresolved_reply(args, body, "target-identity-changed", **unresolved)
     return _cmd_prompt_native(args, body, t_harness, t_sid, binding=binding,
-        pane=args.target if peer_address.is_pane_address(args.target) else None,
+        pane=effective_pane,
         native_owner=native_owner, from_identity=from_identity, from_name=from_name,
         expected_recipient=expected_recipient, on_prepared=on_prepared,
         producer_binding=producer_binding, handoff=handoff, sender_row=sender_row,
@@ -9191,12 +9256,6 @@ def _read_screen_reason(target, *, seat=None, seen=None):
     if proc.returncode != 0 or not (proc.stdout or "").strip():
         return None, ""
     return _screen_lines(proc.stdout), ""
-
-
-_CODEX_UNMATERIALIZED = "not materialized yet"
-_CODEX_FIRST_PROMPT_POLL_SEC = 4.0
-_CODEX_FIRST_ENTER_RETRIES = 3
-_CODEX_ENTER_GAP_SEC = 2.0
 
 
 def _process_session(pane, harness):
