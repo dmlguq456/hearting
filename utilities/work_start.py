@@ -3044,6 +3044,17 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                        "its files kept) and no owner runs again.")
                     + " Do not recompose the route."}
     if replacement.get("state") == "needs-attention":
+        if (not wait and replacement.get("reason") == "handover-unreadable"
+                and str(replacement.get("detail", "")).endswith("readable again on a second look")
+                and result.get("owner_started") and status in {"open", "running"}):
+            # The first read failed, the wait's own second read confirms the handover, and this
+            # same owner already started and is still live: that answer is running, not an alarm.
+            directive, reason, _ = parent_next(metadata.get("parent_completion_delivery", ""), aid, agent_home=ROOT)
+            return {**result, "state": "running", "parent_next": directive, "parent_next_reason": reason,
+                    "parent_next_command": resume + " --wait" if directive == "bounded-wait" else "",
+                    "next_step": "You are the parent session; the owner runs as a separate attempt. Do not kill, "
+                        "replace, or redo its work inline. Follow parent_next: end-turn means yield; "
+                        "bounded-wait means run parent_next_command once."}
         result["replacement_attention"] = [replacement]
         if replacement["reason"] == "replacement-capacity-wait":
             return _capacity_pause(result, replacement, resume)
