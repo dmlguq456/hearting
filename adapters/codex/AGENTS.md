@@ -147,7 +147,8 @@ Portable behavior contract = `roles/response-policy.md`.
   unless depth is asked or the turn closes material work; say only usable
   results, needed decisions, failures, risks.
 - **Plain address** — plain words over harness jargon, no unexpanded internal
-  terms or numbers; name other sessions by Fleet tag and pane (SID if needed),
+  terms or numbers; a field's own terms stay as the field writes them, never a
+  coined translation; name other sessions by Fleet tag and pane (SID if needed),
   role in parentheses.
 - **Decisions** — proceed on a recommended in-scope reversible option, saying
   which and why; usage is a one-line fact, not a stop. Ask only what only the
