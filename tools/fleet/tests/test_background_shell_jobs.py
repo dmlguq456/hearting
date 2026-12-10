@@ -1566,6 +1566,102 @@ class BackgroundShellJobsTests(unittest.TestCase):
         self.assertEqual(session.shell_job_observation["state"], "partial")
         self.assertEqual(session.shell_job_observation["coverage"], "partial")
 
+    def test_opencode_foreground_assistant_shell_runs_then_is_done_on_the_panel(self):
+        # 12-11: a foreground shell tool (no background mark) is the execution
+        # itself — running on the panel, then done with its exit — while a
+        # background invocation stays background, other tools stay out, and
+        # secrets in the command never reach a panel row.
+        runtime = opencode._opencode_v2_runtime()
+        db = self.root / "opencode-foreground.db"
+        sid = "ses_foregroundfixture123"
+        now_ms = int(time.time() * 1000)
+        ran_ms, done_ms = now_ms - 60000, now_ms - 55000
+
+        def message(status):
+            state = {"status": status,
+                     "input": {"command": "pytest -x --token=fgsecret123"}}
+            if status == "completed":
+                state["metadata"] = {"status": "completed", "exit": 3}
+            return {"content": [
+                {"type": "tool", "id": "call-fg1", "name": "shell", "state": state,
+                 "time": {"created": ran_ms, "ran": ran_ms,
+                          "completed": done_ms if status == "completed" else None}},
+                {"type": "tool", "id": "call-read1", "name": "read",
+                 "state": {"status": "running", "input": {"path": "/x"}},
+                 "time": {"created": ran_ms, "ran": ran_ms}},
+                {"type": "tool", "id": "call-bg1", "name": "shell",
+                 "state": {"status": "completed",
+                           "input": {"command": "bgcmd --password=bgsecret",
+                                     "background": True},
+                           "metadata": {"status": "running", "shellID": "sh-bg1"}},
+                 "time": {"created": ran_ms, "ran": ran_ms, "completed": ran_ms + 10}},
+            ]}
+
+        with sqlite3.connect(db) as connection:
+            connection.executescript("""
+                CREATE TABLE session_v2 (id TEXT, directory TEXT, time_created INTEGER,
+                                         time_updated INTEGER);
+                CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+                                              time_created INTEGER, time_updated INTEGER, data TEXT);
+            """)
+            connection.execute("INSERT INTO session_v2 VALUES(?,?,?,?)",
+                               (sid, str(self.root), ran_ms, ran_ms))
+            connection.execute("INSERT INTO session_message VALUES(?,?,?,?,?,?,?)",
+                               ("m1", sid, "assistant", 1, ran_ms, ran_ms,
+                                json.dumps(message("running"))))
+
+        observed = runtime.read_session_observation(
+            sid, db_path=db, generation="v2", shell_after_seq=0)
+        session = SimpleNamespace(pid=None, proc_start=None, attempt_id=None)
+        opencode._attach_v2_shell_tasks(session, observed, db, sid)
+        self.assertEqual({job["native_id"] for job in session.shell_jobs},
+                         {"call-fg1", "call-bg1"})          # the read tool is not a shell row
+        jobs = {job["native_id"]: job for job in session.shell_jobs}
+        foreground = jobs["call-fg1"]
+        self.assertEqual(foreground["background_state"], "unknown")
+        self.assertIsNone(foreground["background_source"])
+        self.assertEqual(foreground["native_status"], "running")
+        self.assertEqual(foreground["current_execution_state"], "running")
+        self.assertEqual(foreground["invocation_status"], "running")
+        self.assertEqual(jobs["call-bg1"]["background_state"], "confirmed")
+        self.assertEqual(jobs["call-bg1"]["background_source"],
+                         "opencode.v2.assistant-shell.input-background-true")
+        self.assertEqual(jobs["call-bg1"]["native_status"], "acknowledged")
+        self.assertEqual(current_background_shell_jobs(session.shell_jobs), [])
+        rows = {row["command"]: row for row in shell_jobs.panel_shell_rows(
+            session.shell_jobs, now=time.time())}
+        self.assertEqual(len(rows), 2)
+        running_row = next(row for row in rows.values() if "pytest" in (row["command"] or ""))
+        self.assertEqual((running_row["state"], running_row["kind"]), ("running", "shell"))
+        background_row = next(row for row in rows.values() if "bgcmd" in (row["command"] or ""))
+        self.assertEqual(background_row["kind"], "background")
+        shown = json.dumps(rows)
+        self.assertNotIn("fgsecret123", shown)
+        self.assertNotIn("bgsecret", shown)
+        self.assertIn("[redacted]", json.dumps(rows))
+
+        with sqlite3.connect(db) as connection:
+            connection.execute("UPDATE session_message SET data=?, time_updated=? "
+                               "WHERE session_id=? AND seq=1",
+                               (json.dumps(message("completed")), done_ms, sid))
+        refreshed = runtime.read_session_observation(
+            sid, db_path=db, generation="v2",
+            shell_after_seq=observed["shell_cursor"]["next_seq"],
+            shell_refresh_seqs=observed["shell_cursor"]["mutable_seqs"])
+        opencode._attach_v2_shell_tasks(session, refreshed, db, sid)
+        jobs = {job["native_id"]: job for job in session.shell_jobs}
+        foreground = jobs["call-fg1"]
+        self.assertEqual(foreground["native_status"], "completed")
+        self.assertEqual(foreground["lifecycle_state"], "completed")
+        self.assertEqual(foreground["exit_code"], 3)
+        self.assertEqual(foreground["process_state"], "dead")
+        self.assertAlmostEqual(foreground["completed_at"], done_ms / 1000, places=3)
+        rows = shell_jobs.panel_shell_rows(session.shell_jobs, now=time.time())
+        done_row = next(row for row in rows if "pytest" in (row["command"] or ""))
+        self.assertEqual((done_row["state"], done_row["exit"], done_row["kind"], done_row["elapsed_s"]),
+                         ("done", 3, "shell", 5))
+        self.assertNotIn("fgsecret123", json.dumps(rows))
+
     def test_opencode_native_shell_rows_flow_to_common_jobs_render_and_json(self):
         runtime = opencode._opencode_v2_runtime()
         snapshot_dir = self.root / "private-snapshot"
