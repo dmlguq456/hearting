@@ -2303,6 +2303,27 @@ class _TargetClear:
         self.runner_pass()
         self.assert_followed_to(new)
 
+    def test_24_a_successor_stewards_release_of_an_inherited_watch_acks_as_the_successor_not_the_old_id(self):
+        """(12-10 t2b) Steward a1 armed the watch; a1's /clear hands it to a2; a2 lets the target go.
+        The released receipt must be acknowledged as a2 -- the confirmed current holder -- not as a1:
+        acknowledging as a1 is not-recipient, so the watch's released notice goes out beside the
+        unwatch answer itself (two notices). No notice is queued when the ack lands as a2."""
+        with self.tidy.seat_lock(self.seat.key):
+            self.ho.write_snapshot_locked(self.tidy.session_seat(self.seat, 'claude', 'a1'), 'claude', 'a1',
+                                          now=time.time())
+        self.tidy._append_ledger_entry(self.seat, {'ts': time.time(), 'harness': 'claude', 'sid': 'a2',
+                                                   'event': 'start', 'source': 'clear'})
+        with self.tidy.seat_lock(self.seat.key):
+            row = self.ho._record_locked(self.seat, 'claude', 'a2', 'start', 'clear', time.time())
+        self.assertEqual((len(row['steward']['roles']), len(row['steward']['watches'])), (1, 1))
+        self.assertEqual(self.unwatch('a2', f'{self.h}:x'), self.released('x', 1))
+        self.assertEqual(self.receipt(self.first)['reason'], 'target-released')
+        paths = self.ps._watch_paths(self.first, self.root)
+        self.assertTrue(self.ho.watch_ack_valid(paths.ack, self.first, 'claude', 'a2'))
+        arm = json.loads(paths.arm.read_text())
+        self.assertNotIn('notice_transfer_ref', arm)
+        self.assertEqual((self.targets_of('a2'), self.open_watches(), self.winners()), ({'-'}, [], {}))
+
 
 def herdr_socket(server='default'):
     """Where a Herdr server listens under this environment's own configuration folder: what its panes' hooks find in
