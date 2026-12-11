@@ -100,7 +100,13 @@ def main(argv=None):
     harness, executable, *native_args = args
     command = [executable, *native_args]
     def original():
-        os.execvpe(executable, command, os.environ)
+        try:
+            os.execvpe(executable, command, os.environ)
+        except OSError as exc:
+            # The CLI file itself cannot run (gone in an update, not executable): one line, and
+            # 127 as a shell ends a command it could not start.
+            sys.stderr.write(f"hearting: cannot run {executable}: {exc.strerror or exc}\n")
+            raise SystemExit(127) from None
     if (os.environ.get("HEARTING_SHELL_SOCKET") or not sys.stdin.isatty() or not sys.stdout.isatty()
             or not session_shell.policy()[0] or not interactive(harness, native_args)):
         original()
@@ -134,6 +140,9 @@ def main(argv=None):
             return pty_owner.run(harness, command, wrapped_command(harness, command), node,
                                  Path(__file__).with_name("host.cjs"), env, directory)
         except pty_owner.BeforeStartError:
+            # No native CLI ran (before the fork, or its child failed before exec): the original CLI
+            # takes the window. Its exec skips this block's own removal, so the session directory goes first.
+            shutil.rmtree(directory, ignore_errors=True)
             original()
 
 

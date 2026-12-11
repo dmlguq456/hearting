@@ -10,6 +10,25 @@ const readline = require('node:readline');
 // window lives, as dispatch_contract._CODE_ROOT_FD does; Node opens it close-on-exec, so the
 // native child never sees it. An update moves the link this host was started through.
 try { fs.openSync(path.resolve(__dirname, '..', '..'), 'r'); } catch {}
+// 12-11: process.cwd() throws where the folder's path cannot be read (a macOS network mount answers EPERM, a removed
+// folder ENOENT), and this host reads it for its panel, its status reads and an opened view. There the inherited PWD
+// stands for the folder when it is this same folder, else '' (those reads answer that they have none). A readable folder
+// is read as before; this host never changes its folder.
+{
+  const read = process.cwd.bind(process);
+  let unreadable;
+  process.cwd = () => {
+    if (unreadable === undefined) {
+      try { return read(); } catch {}
+      unreadable = '';
+      try {
+        const named = process.env.PWD || '', here = fs.statSync('.'), there = path.isAbsolute(named) && fs.statSync(named);
+        if (there && there.dev === here.dev && there.ino === here.ino) unreadable = named;
+      } catch {}
+    }
+    return unreadable;
+  };
+}
 const args = process.argv.slice(2), harness = args.shift(), command = args;
 let activated = false, child, inputOwner, mouseInput, backend, server, projectionTimer, frameTimer, ended = false;
 function startupResult(value) {
@@ -1934,7 +1953,7 @@ function openFull(command,args,editor=false,done=()=>{}){
   try{
     const vt=new Terminal({cols,rows,allowProposedApi:true,scrollback:1000,logLevel:'off'});
     vt.loadAddon(new Unicode11Addon());vt.unicode.activeVersion='11';
-    const session=pty.spawn(command,args,{cols,rows,cwd:process.cwd(),env:{...process.env}});
+    const session=pty.spawn(command,args,{cols,rows,cwd:process.cwd()||'.',env:{...process.env}});
     const view={terminal:vt,child:session,closing:false,inputTail:'',paste:false,editor};
     fleetView=view;table=null;heldStop();block.leave();repaintWhole();emit('\x1b[2J');
     vt.onData(data=>session.write(data));vt.onWriteParsed(schedule);
