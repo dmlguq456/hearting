@@ -2091,9 +2091,15 @@ def _completion_unproven(route, node, marker, currency, marker_path=None):
         # revision that reopens it instead of a same-start retry.
         producer, producer_evidence, author = _review_input_revision_evidence(
             node, marker, marker_path)
-        action = DC.route_state_next_action(
-            currency.reason, producer or node_id, route.get('route_id'), producer or node_id,
-            evidence=producer_evidence, producer=producer, author_attempt_id=author)
+        if producer is None:
+            # No confirmed producer (e.g. a review of a sealed plan input):
+            # revising the review node itself always refuses, so keep the
+            # existing inspect guidance instead of naming that dead path.
+            action = '-'
+        else:
+            action = DC.route_state_next_action(
+                currency.reason, producer, route.get('route_id'), producer,
+                evidence=producer_evidence, producer=producer, author_attempt_id=author)
     else:
         action = DC.route_state_next_action(currency.reason, node_id, route.get('route_id'), node,
                                             evidence=evidence or None)

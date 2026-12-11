@@ -4618,6 +4618,37 @@ class NeverStartedReplacementNormalStartTest(unittest.TestCase):
                       f"--evidence {shlex.quote(plan_evidence)}", action)
         self.assertIn("--author-attempt-id att-editor-fixture", action)
 
+    def test_review_input_changed_without_producer_carries_no_revise_line(self):
+        # Sealed-input shape: the review consumed a sealed plan input, so no
+        # producer node is known (no provenance route_node, no `plan`
+        # dependency). Naming the review node itself as the revise target
+        # always refuses, so neither surface may carry a revise line; the
+        # existing inspect guidance stands instead.
+        import dispatch_contract as D
+        directory = self.root / "sealed-review-fixture"
+        directory.mkdir(parents=True, exist_ok=True)
+        marker = {"evidence": {"path": str(self.root / "doc-review.md")}}
+        marker_path = directory / "doc-review.json"
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        refusal = self.replacement._completion_unproven(
+            {"route_id": "rt-fixture"},
+            {"id": "doc-review", "depends_on": ["sources"]},
+            marker, D.GateCurrency("completion-evidence-unreadable",
+                                   "review-input-content-changed"),
+            marker_path=marker_path)
+        self.assertNotIn("revise --route", refusal.next_step)
+        self.assertNotIn("--node doc-review", refusal.next_step)
+        self.assertIn("Inspect that node's completion marker", refusal.next_step)
+        # The shared helper itself: no confirmed producer, no revise line on
+        # either reason shape the start surfaces re-derive.
+        self.assertEqual(D.route_state_next_action(
+            "review-input-content-changed", "doc-review", "rt-fixture",
+            "doc-review"), "-")
+        self.assertEqual(D.route_state_next_action(
+            "completion-marker-integrity-broken",
+            "doc-review:completion-evidence-unreadable:review-input-content-changed",
+            None, "execute"), "-")
+
     def test_full_blocked_chain_normal_start_carries_late_correction_and_replays_once(self):
         owner_a, owner_b, owner_c, _ = self._build_unstarted_chain()
         late = self._store(owner_b, "late correction after C reservation", "input-late")

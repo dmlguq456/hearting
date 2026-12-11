@@ -1511,11 +1511,16 @@ def route_state_next_action(reason: str, detail: str, route_file: str | None,
     if reason == "review-input-content-changed":
         # The review's input changed after its PASS: revising the producer
         # node (not the review node) reopens the review on the new evidence.
-        return _revise_line(producer or target)
+        # Without a confirmed producer no such revision exists — naming the
+        # review node itself always refuses — so fall through to "-".
+        if producer:
+            return _revise_line(producer)
     if reason == "completion-marker-integrity-broken" and detail.endswith(
             ":review-input-content-changed"):
         dep_id = detail.split(":", 1)[0]
-        return _revise_line(producer or _route_file_plan_producer(route_file, dep_id) or dep_id or target)
+        confirmed = producer or _route_file_plan_producer(route_file, dep_id)
+        if confirmed:
+            return _revise_line(confirmed)
     if reason == "completion-marker-missing":
         return (
             f"wait for node {target} to publish a completion marker, or if its "
