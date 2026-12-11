@@ -420,7 +420,7 @@ const fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync(process.argv[1],'utf8');
 const cut=(from,to)=>{const a=source.indexOf(from),b=source.indexOf(to,a);if(a<0||b<a)throw new Error(from);return source.slice(a,b);};
 const host=()=>{const c={asked:[],answers:[],table:null,statusGeneration:1,rows:40,expanded:false,height:()=>20,panelView:{popupRoom:()=>30},
-  statusRoutes:()=>[],statusHeld:()=>null,process:{cwd:()=>'/p'},folder:()=>'/p',queueDisplay(){},keepStatus(){},statusListing:()=>false,tableParts:r=>r.rows,
+  statusRoutes:()=>[],statusHeld:()=>null,process:{cwd:()=>'/p'},queueDisplay(){},keepStatus(){},statusListing:()=>false,tableParts:r=>r.rows,
   readAction(extra){c.asked.push(extra.kind);return new Promise(done=>c.answers.push(done));}};
   vm.createContext(c);vm.runInContext(cut('const POPUP_KIND=','const tableKind')+cut('let fleetAsking=false','// The NOW popup')+';this.set=t=>{table=t};',c);return c;};
 const popup=kind=>({kind,loaded:true,listing:null,doc:[['d']],width:60,scroll:0});
@@ -444,7 +444,7 @@ HOST_SCRIPT = r"""
 const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const source=fs.readFileSync(process.argv[1],'utf8'),input=JSON.parse(fs.readFileSync(0,'utf8'));
 const cut=(from,to)=>{const a=source.indexOf(from),b=source.indexOf(to,a);if(a<0||b<a)throw new Error(from);return source.slice(a,b);};
-const c={asked:[],answers:[],tables:0,path,process:{cwd:()=>'/p'},folder:()=>'/p',selection:1,panelModel:{routes:[]},table:null,
+const c={asked:[],answers:[],tables:0,path,process:{cwd:()=>'/p'},selection:1,panelModel:{routes:[]},table:null,
   readAction(extra,op){c.asked.push({op,...extra});return new Promise(done=>c.answers.push(done));},
   observeFiles:()=>false,queueProjection(){},queueDisplay(){},askTable(){c.tables++;}};
 vm.createContext(c);vm.runInContext(cut("const listed=","const tableKind")+cut('let statusValue=null','// At a projection')+';this.get=()=>({panelModel,panelLists});',c);

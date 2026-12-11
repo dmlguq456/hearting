@@ -58,7 +58,7 @@ function fixture({width=44,height=50,side=true,lang='en',extra=false}={}){
     fleetView:null,paste:false,keyTail:'',stale:null,displayValues:{},sid:'s',harness:'claude',routeScroll:0,panelTab:'work',
     displayConfiguration:{rule_motion:'off'},terminalBackground:'',resourcesOpen:false,
     shownState:()=>'idle',motionSince:()=>0,spinFrame:()=>0,geometry:()=>({side}),
-    panelColumns:()=>width,maxHeight:()=>height,process:{cwd:()=>dir},folder:()=>dir,
+    panelColumns:()=>width,maxHeight:()=>height,process:{cwd:()=>dir},
     resetTableInput(){},heldStop(){},queueDisplay(){},popupShown:()=>block.focused,sections:()=>['QUESTIONS'],
     observeInput(){},latencyWrite(){},child:{write:buffer=>native.push(buffer.toString())}};
   vm.createContext(ctx);

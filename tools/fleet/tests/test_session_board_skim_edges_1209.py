@@ -228,7 +228,7 @@ const cut=(from,to)=>{const a=source.indexOf(from),b=source.indexOf(to,a);assert
 const body=[cut('function tableRows(inner){',"// The backlog board's entries"),cut('let fleetAsking=false',"// The NOW popup's answer"),
   cut("// Enter: the unfolded route's page","// Enter in the NOW popup")].join('\n');
 const c={statusList,cellWidth:t=>[...String(t)].reduce((n,ch)=>n+(ch.codePointAt(0)>0x2e7f?2:1),0),asked:[],answers:[],selection:1,expanded:false,
-  boardNote:'',POPUP_KIND:{BOARD:'board'},process:{cwd:()=>'/p'},folder:()=>'/p',rows:40,height:()=>20,panelView:{popupRoom:()=>30},statusGeneration:1,popupKeys:{},
+  boardNote:'',POPUP_KIND:{BOARD:'board'},process:{cwd:()=>'/p'},rows:40,height:()=>20,panelView:{popupRoom:()=>30},statusGeneration:1,popupKeys:{},
   routePopup:null,backlogBoard:{fromAnswer:()=>null},statusRoutes:()=>[],statusHeld:()=>null,ownFolder:()=>'',queueDisplay(){},boardOn:()=>false,
   listed:k=>k==='STATUS'||k==='BACKLOG'||k==='BOARD',headed:k=>k==='STATUS'||k==='BOARD',label:(n,f)=>f,tableParts:r=>statusList.rowsOf(r),
   statusEntries:r=>statusList.entriesOf(r),pending:[],readAction(extra){return new Promise(done=>c.pending.push({extra,done}));}};

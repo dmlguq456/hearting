@@ -10,21 +10,24 @@ const readline = require('node:readline');
 // window lives, as dispatch_contract._CODE_ROOT_FD does; Node opens it close-on-exec, so the
 // native child never sees it. An update moves the link this host was started through.
 try { fs.openSync(path.resolve(__dirname, '..', '..'), 'r'); } catch {}
-// 12-11: the folder this window runs in, for its status reads and an opened view. process.cwd() throws where the
-// folder's path cannot be read (a macOS network mount answers EPERM, a removed folder ENOENT); there the inherited
-// PWD stands for it when it is this same folder, else '' (those reads answer that they have none). Read once:
-// this host never changes its folder, and Node keeps process.cwd()'s answer the same way.
-let folderRead;
-function folder() {
-  if (folderRead !== undefined) return folderRead;
-  try { folderRead = process.cwd(); } catch {
-    folderRead = '';
-    try {
-      const named = process.env.PWD || '', here = fs.statSync('.'), there = path.isAbsolute(named) && fs.statSync(named);
-      if (there && there.dev === here.dev && there.ino === here.ino) folderRead = named;
-    } catch {}
-  }
-  return folderRead;
+// 12-11: process.cwd() throws where the folder's path cannot be read (a macOS network mount answers EPERM, a removed
+// folder ENOENT), and this host reads it for its panel, its status reads and an opened view. There the inherited PWD
+// stands for the folder when it is this same folder, else '' (those reads answer that they have none). A readable folder
+// is read as before; this host never changes its folder.
+{
+  const read = process.cwd.bind(process);
+  let unreadable;
+  process.cwd = () => {
+    if (unreadable === undefined) {
+      try { return read(); } catch {}
+      unreadable = '';
+      try {
+        const named = process.env.PWD || '', here = fs.statSync('.'), there = path.isAbsolute(named) && fs.statSync(named);
+        if (there && there.dev === here.dev && there.ino === here.ino) unreadable = named;
+      } catch {}
+    }
+    return unreadable;
+  };
 }
 const args = process.argv.slice(2), harness = args.shift(), command = args;
 let activated = false, child, inputOwner, mouseInput, backend, server, projectionTimer, frameTimer, ended = false;
@@ -548,7 +551,7 @@ function panelViewNow(){
   const model=stale?{...panelModel,stale}:panelModel;
   return panelView.render({width:panelColumns(),height:maxHeight(),side:geometry().side,
     model,native:displayValues,state:shown,sid,harness,frame:spinFrame(),since:motionSince(shown),sections:panelSections,configuration:displayConfiguration,
-    settings,routeScroll,focused:block.focused,cwd:folder(),cellWidth,background:terminalBackground,folded:!expanded,resourcesOpen,tab:panelTab,
+    settings,routeScroll,focused:block.focused,cwd:process.cwd(),cellWidth,background:terminalBackground,folded:!expanded,resourcesOpen,tab:panelTab,
     brief:()=>block.summary(),sent:()=>block.sent()});
 }
 // One beat for everything that runs (Fleet's 100 ms spinner frame and its
@@ -808,7 +811,7 @@ function askStatus(dirty=false,routes=statusRoutes()){
   statusAsking=true;statusAgain=false;statusAgainDirty=false;
   const selected=selection;
   const have={};for(const name of ['status','backlog','board'])if(typeof panelLists[name]?.sign==='string')have[name]=panelLists[name].sign;
-  readAction({cwd:folder(),routes,have},'status',true).then(result=>{
+  readAction({cwd:process.cwd(),routes,have},'status',true).then(result=>{
     if(selected!==selection)return;
     // A read that failed or ran out its time is asked again at the next projection event (the key it stood for is
     // forgotten), never by a timer; one asks at a time, so a failure that goes on stacks no worker.
@@ -829,7 +832,7 @@ function askStatus(dirty=false,routes=statusRoutes()){
 }
 // At a projection: the value is read again when this session's route list changed or a watch event came on its paths.
 function observeStatus(panel){
-  const key=JSON.stringify([folder(),statusRoutes(panel)]);
+  const key=JSON.stringify([process.cwd(),statusRoutes(panel)]);
   if(key!==statusKey||statusDirty){const dirty=statusDirty;statusKey=key;statusDirty=false;askStatus(dirty,statusRoutes(panel));}
 }
 function popupShown(){return (block.focused||!!table)&&activated&&!relay&&!ended&&!fleetView&&!settings&&!succeeding;}
@@ -1046,7 +1049,7 @@ function askTable(){
   const reuse=routeTable&&!collect&&t.readKey!==undefined&&t.readKey===(popupKeys.ROUTE??null);
   const ask=extra=>{
     const asked={kind:POPUP_KIND[t.kind],columns,open:now?t.sel||'':t.open||'',page:!!t.page,rows:room,...(framedAsked?{framed:true}:{}),
-      ...(status?{cwd:folder(),routes:statusRoutes(),status:statusHeld(),own:ownFolder(),...extra}:{}),...(reuse?{reuse:true}:{})};
+      ...(status?{cwd:process.cwd(),routes:statusRoutes(),status:statusHeld(),own:ownFolder(),...extra}:{}),...(reuse?{reuse:true}:{})};
     if(!(now||routeTable)||t.noWorker)return readAction(asked,'popup',true);
     // The popup's own backend answers. A read it did not answer is made the one-shot way (and the popup reads
     // that way from then on); a popup that is gone by then starts nothing.
@@ -1170,7 +1173,7 @@ function askDoc(){
   docAsking=true;docAgain=false;docWidth=width;docGeneration=generation;t.docError=false;
   const columns=Math.max(20,Math.min(200,width-4));
   const room=Math.max(6,Math.min(200,panelView.popupRoom(rows,expanded?0:height())-2));
-  readAction({kind:POPUP_KIND[kind],columns,open:'',page:false,rows:room,cwd:folder(),
+  readAction({kind:POPUP_KIND[kind],columns,open:'',page:false,rows:room,cwd:process.cwd(),
     routes:statusRoutes(),status:statusHeld(),own:ownFolder(),part:'doc'},'popup',true).then(result=>{
     const cur=table;
     if(selected!==selection||!cur||cur.kind!==kind||!cur.listing)return;
@@ -1200,7 +1203,7 @@ function askFleet(){
   fleetAsking=true;fleetAgain=false;fleetWidth=width;fleetGeneration=generation;fleetKind=kind;
   const columns=Math.max(20,Math.min(200,width-4));
   const room=Math.max(6,Math.min(200,panelView.popupRoom(rows,expanded?0:height())-2));
-  readAction({kind:POPUP_KIND[kind],columns,open:t.open||'',page:false,rows:room,cwd:folder(),
+  readAction({kind:POPUP_KIND[kind],columns,open:t.open||'',page:false,rows:room,cwd:process.cwd(),
     routes:statusRoutes(),status:statusHeld(),part:'fleet'},'popup',true).then(more=>{
     const cur=table;
     // A failed or late Fleet part leaves the document as it stands; it is not kept, so the next opening reads again.
@@ -1482,7 +1485,7 @@ function askDetail(t,key){
   t.more=t.more||{};t.moreAsking=t.moreAsking||new Set();t.moreAsking.add(key);
   // (an answer for a list read again is dropped: the board's entries are made again at every drawing, so for it the read is its board's)
   const columns=Math.max(20,Math.min(200,t.width-4)),selected=selection,listing=t.board||t.listing;
-  readAction({kind:POPUP_KIND.BACKLOG,columns,open:key,page:false,rows:6,cwd:folder(),routes:statusRoutes(),status:statusHeld(),own:ownFolder(),part:'detail',
+  readAction({kind:POPUP_KIND.BACKLOG,columns,open:key,page:false,rows:6,cwd:process.cwd(),routes:statusRoutes(),status:statusHeld(),own:ownFolder(),part:'detail',
     ...(t.board?{indent:backlogBoard.DETAIL_INDENT}:{})},'popup',true).then(result=>{
     if(t.moreAsking)t.moreAsking.delete(key);
     if(selected!==selection||table!==t||(t.board||t.listing)!==listing)return;
@@ -1518,7 +1521,7 @@ function popupBack(){
 function boardLink(t,key){
   t.listScroll=t.scroll;t.screen='link';t.scroll=0;t.linkRows=null;t.linkError='';
   const columns=Math.max(20,Math.min(200,t.width-4)),selected=selection;
-  readAction({kind:POPUP_KIND.BOARD,columns,open:key,page:false,rows:6,cwd:folder(),routes:statusRoutes(),status:statusHeld(),part:'link'},'popup',true).then(result=>{
+  readAction({kind:POPUP_KIND.BOARD,columns,open:key,page:false,rows:6,cwd:process.cwd(),routes:statusRoutes(),status:statusHeld(),part:'link'},'popup',true).then(result=>{
     if(selected!==selection||table!==t||t.screen!=='link')return;
     if(result?.ok)t.linkRows=tableParts(result);
     else t.linkError=label('popup_unread','could not read');
@@ -1816,7 +1819,7 @@ function openFull(command,args,editor=false,done=()=>{}){
   try{
     const vt=new Terminal({cols,rows,allowProposedApi:true,scrollback:1000,logLevel:'off'});
     vt.loadAddon(new Unicode11Addon());vt.unicode.activeVersion='11';
-    const session=pty.spawn(command,args,{cols,rows,cwd:folder()||'.',env:{...process.env}});
+    const session=pty.spawn(command,args,{cols,rows,cwd:process.cwd()||'.',env:{...process.env}});
     const view={terminal:vt,child:session,closing:false,inputTail:'',paste:false,editor};
     fleetView=view;table=null;heldStop();block.leave();repaintWhole();emit('\x1b[2J');
     vt.onData(data=>session.write(data));vt.onWriteParsed(schedule);
@@ -1839,7 +1842,7 @@ function boardEdit(){
   const say=(name,fallback,fields={})=>{boardEditing=false;boardNote=Object.entries(fields).reduce((s,[k,v])=>s.replace('{'+k+'}',v),label(name,fallback));
     if(!fleetView)openPopup('BOARD');queueDisplay();};
   // (the copy is the backend's, beside the board under its root: what the person wrote is found again however the edit ends)
-  readAction({cwd:folder(),step:'open'},'board',true).then(opened=>{
+  readAction({cwd:process.cwd(),step:'open'},'board',true).then(opened=>{
     if(!opened?.ok||typeof opened.copy!=='string'){say('board_unread','could not open the board');return;}
     const copy=opened.copy,editor=process.env.VISUAL||process.env.EDITOR||'vi',began=Date.now(),drop=()=>{try{fs.rmSync(copy,{force:true});}catch{}};
     const opens=openFull('/bin/sh',['-c',editor+' "$1"','editor',copy],true,code=>{
@@ -1851,7 +1854,7 @@ function boardEdit(){
         if(Date.now()-began<2000)say('board_quick','the editor ended at once · your copy stays: {path}',{path:copy});
         else{drop();say('board_same','nothing changed');}
         return;}
-      readAction({cwd:folder(),step:'save',sign:opened.sign,copy},'board',true).then(saved=>{
+      readAction({cwd:process.cwd(),step:'save',sign:opened.sign,copy},'board',true).then(saved=>{
         // (12-09: another write holding the board, and a board that could not be written, are said as such; the text stays in its copy)
         if(!saved?.ok){const [name,words]={changed:['board_changed','not saved: the board changed meanwhile · your text: {path}'],
           busy:['board_busy','not saved: another write holds the board · your text: {path}'],

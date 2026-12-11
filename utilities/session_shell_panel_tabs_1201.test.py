@@ -285,7 +285,7 @@ const ctx={panelModel:{tag:'[e9]',repo_side:[P('hearting')],selected:[P('Opus 5.
   panelView:view,settings:undefined,epoch:0,empty:false,stale:null,displayValues:{},sid:'s',harness:'claude',routeScroll:3,
   panelTab:SOURCE_TAB,displayConfiguration:{rule_motion:'off'},terminalBackground:'',resourcesOpen:false,panelSections:null,
   shownState:()=>'idle',motionSince:()=>0,spinFrame:()=>0,geometry:()=>({side:true}),panelColumns:()=>40,maxHeight:()=>40,
-  process:{cwd:()=>dir},folder:()=>dir,expanded:true,cellWidth:undefined,block:{focused:false,summary:()=>null,sent:()=>[]},
+  process:{cwd:()=>dir},expanded:true,cellWidth:undefined,block:{focused:false,summary:()=>null,sent:()=>[]},
   queueDisplay(){queued.push(1);},SECTIONS:[]};
 vm.createContext(ctx);vm.runInContext(host,ctx);
 const text=()=>ctx.panelViewNow().rows.map(r=>r.map(p=>p.text).join('')).join('\n');
