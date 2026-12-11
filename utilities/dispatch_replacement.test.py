@@ -5048,7 +5048,8 @@ class ReplacementTest(unittest.TestCase):
 
 
 class RowsMemoTest(unittest.TestCase):
-    """The rows memo answers like a fresh parse without keeping a split copy of each line."""
+    """The rows memo parses each registry generation once, answers like a fresh parse,
+    and hands out copies a caller cannot use to pollute the cached generation."""
 
     LINES = ("t\tdone\t/r\t/w\tslug-a\tattempt_id=att-a,harness=codex",
              "malformed row",
@@ -5065,8 +5066,27 @@ class RowsMemoTest(unittest.TestCase):
         self.assertEqual(R._rows(self.LINES), expected)
         key, cached = R._ROWS_MEMO
         self.assertEqual(key, self.LINES)
-        self.assertEqual({aid: index for aid, (index, _meta) in cached.items()},
-                         {"att-a": 0, "att-b": 2})
+        self.assertEqual(cached, expected)
+
+    def test_repeated_rows_for_one_generation_parse_once(self):
+        # One deliver pass asks for the same generation again and again (the
+        # claim disposition, its projection, each recovery state): only the
+        # first ask parses, whether the lines arrive as the same tuple object
+        # or as an equal fresh list, and a changed generation parses again.
+        real_parse = R._parse_rows
+        calls = []
+        def counting(lines, **kwargs):
+            calls.append(lines)
+            return real_parse(lines, **kwargs)
+        with mock.patch.object(R, "_parse_rows", side_effect=counting):
+            first = R._rows(self.LINES)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(R._rows(self.LINES), first)
+            self.assertEqual(R._rows(list(self.LINES)), first)
+            self.assertEqual(len(calls), 1)
+            changed = self.LINES + ("t\tdone\t/r\t/w\tslug-d\tattempt_id=att-d",)
+            self.assertIn("att-d", R._rows(changed))
+            self.assertEqual(len(calls), 2)
 
     def test_a_changed_registry_is_parsed_again_and_duplicates_stay_ambiguous(self):
         R._rows(self.LINES)

@@ -149,15 +149,21 @@ def registry_text(jobs):
 
 def _rows(lines):
     """Registry rows by attempt id. Callers re-read the same registry many times in one
-    process, so the last parse is reused for identical content; each call gets copies.
-    The memo keeps each row's line index, not a second split copy of every line: a
-    resident observer would otherwise hold the whole registry text twice."""
+    process (a deliver pass alone asks a claim's disposition, its projection and its
+    recovery state for the same generation), so the last parse is reused while the
+    lines are unchanged: the identical lines object -- ``registry_text`` under one
+    read scope or one cached registry view, whose stat signature already kept the
+    file from being read again -- hits at once, and equal fresh lines hit by
+    content. Each call gets copies of the cached fields and metadata, so a caller
+    mutating what it received cannot pollute the memo (values are strings), and the
+    same lines always answer the same rows. The memo holds the one last generation
+    only; the next different generation replaces it."""
     lines = tuple(lines)
     key, cached = _ROWS_MEMO
-    if cached is None or key != lines:
-        cached = _parse_rows(lines, keep_fields=False)
+    if cached is None or (key is not lines and key != lines):
+        cached = _parse_rows(lines)
         _ROWS_MEMO[:] = [lines, cached]
-    return {aid: (lines[index].split('\t'), dict(meta)) for aid, (index, meta) in cached.items()}
+    return {aid: (list(fields), dict(meta)) for aid, (fields, meta) in cached.items()}
 
 
 _REGISTRY_ROWS_MEMO = [None, None, None]
