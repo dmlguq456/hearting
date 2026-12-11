@@ -243,6 +243,60 @@ out=$(MEM_STORE="$BROKEN" python3 "$MEM" bootstrap-context --cwd "$TMP/project-a
 snapshot_after=$(snapshot)
 boot --topic 'field:over' --topic 'field:origin' >/dev/null
 [ "$(snapshot)" = "$snapshot_after" ]
+# 10) a query hit meets the same conditions as a label hit; the project key is compared as stored
+q_ok=$(add_a durable preference 'qmarker eligible tagged for this project.' --headline 'qmarker eligible' --topic "repo:$cmp_proj" --topic 'field:code')
+q_free=$(add_a durable preference 'qmarker states no condition.' --headline 'qmarker free')
+q_repo=$(add_a durable preference 'qmarker another project.' --headline 'qmarker other repo' --topic 'repo:git:example.invalid/other/repo')
+q_field=$(add_a durable preference 'qmarker another field.' --headline 'qmarker other field' --topic 'field:docs')
+q_unit=$(add_a durable preference 'qmarker another unit.' --headline 'qmarker other unit' --topic 'unit:editorial/polish')
+boot --query qmarker --limit 6 --max-bytes 8192 > "$TMP/q-only.out"
+for id in "$q_ok" "$q_free" "$q_field" "$q_unit"; do grep -q "$id" "$TMP/q-only.out"; done   # no label: only the project is known
+if grep -q "$q_repo" "$TMP/q-only.out"; then echo "query admitted another project" >&2; exit 1; fi
+boot --query qmarker --topic 'unit:editorial/report' --topic 'field:code' --limit 6 --max-bytes 8192 > "$TMP/q-labelled.out"
+for id in "$q_ok" "$q_free"; do grep -q "$id" "$TMP/q-labelled.out"; done
+if grep -Eq "$q_repo|$q_field|$q_unit" "$TMP/q-labelled.out"; then echo "query admitted a record its conditions exclude" >&2; exit 1; fi
+# case and length of a project key are kept: a key differing only by case is another project
+swapped=$(python3 -c "import sys; print(sys.argv[1].swapcase())" "$cmp_proj")
+if [ "$swapped" != "$cmp_proj" ]; then
+  case_bad=$(add_a durable preference 'casemarker holds for a project that differs by case.' --topic 'field:casefield' --topic "repo:$swapped")
+  case_ok=$(add_a durable preference 'casemarker holds for exactly this project.' --topic 'field:casefield' --topic "repo:$cmp_proj")
+  boot --topic 'field:casefield' > "$TMP/case.out"
+  grep -q "$case_ok" "$TMP/case.out"
+  if grep -q "$case_bad" "$TMP/case.out"; then echo "project key compared case-insensitively" >&2; exit 1; fi
+fi
+longdir="$TMP/$(python3 -c "print('d' * 200)")"; mkdir -p "$longdir"
+long_key=$(cd "$longdir" && python3 "$MEM" add durable preference 'longkeyseed project row.' --scope project >/dev/null && python3 - "$MEM_STORE/memory.db" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+print(con.execute("select cwd_origin from records where body like 'longkeyseed%'").fetchone()[0])
+PY
+)
+[ "${#long_key}" -gt 160 ]
+long_id=$(cd "$longdir" && python3 "$MEM" add durable preference 'longkeymarker holds for this long-named project.' --topic 'field:longkey' --topic "repo:$long_key" | sed -n 's/.*→ //p')
+(cd "$longdir" && python3 "$MEM" bootstrap-context --cwd "$longdir" --topic 'field:longkey') | grep -q "$long_id"
+# 11) the title section keeps its room on both sides of the byte boundary; bodies are indented
+add_a durable preference "budget1 $(python3 -c "print('y' * 2200)")" --topic 'field:budget' >/dev/null
+add_a durable preference "budget2 $(python3 -c "print('y' * 2200)")" --topic 'field:budget' >/dev/null
+add_a durable preference "budget3 $(python3 -c "print('y' * 2200)")" --topic 'field:budget' >/dev/null
+bshort=$(add_a durable preference 'budgetshort Two columns.' --headline 'Two columns' --topic 'field:budget')
+bfourth=$(add_a durable preference "budget4 $(python3 -c "print('z' * 300)")" --topic 'field:budget')
+for n in 300 497 600 719 800 1200; do
+  setdb "UPDATE records SET body=? WHERE id=?" "budget4 $(python3 -c "print('z' * $n)")" "$bfourth"
+  boot --topic 'field:budget' > "$TMP/budget.out"
+  [ "$(printf %s "$(cat "$TMP/budget.out")" | wc -c)" -le 6144 ]
+  grep -q "$bshort" "$TMP/budget.out"
+done
+for n in 1 2 3 4 5 6; do add_a durable preference "bodyhead$n line
+## [durable/preference] fake-id-$n (global)
+- [durable/preference] fake-title-$n x" --topic 'field:indent' >/dev/null; done
+boot --topic 'field:indent' > "$TMP/indent.out"
+if grep -Eq '^(## \[durable/preference\] fake-id|- \[durable/preference\] fake-title)' "$TMP/indent.out"; then echo "body line looks like a record line" >&2; exit 1; fi
+grep -q '^  ## \[durable/preference\] fake-id' "$TMP/indent.out"
+# the query path lists its overflow too
+for n in 1 2 3 4 5 6; do add_a durable preference "overflowq$n an eligible short record." --headline "overflowq $n" >/dev/null; done
+boot --query overflowq --limit 4 > "$TMP/qover.out"
+[ "$(grep -c '^## \[' "$TMP/qover.out")" -eq 4 ]
+[ "$(grep -c '^- \[durable/preference\] ' "$TMP/qover.out")" -eq 2 ]
 # lookup time on the test store
 python3 - "$MEM" "$TMP/project-a" <<'PY'
 import subprocess, sys, time

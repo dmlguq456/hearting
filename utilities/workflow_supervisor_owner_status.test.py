@@ -7,6 +7,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import sqlite3
 import subprocess
 import tempfile
 from pathlib import Path
@@ -102,49 +103,161 @@ class OwnerStatusTest(unittest.TestCase):
 class MemoryDeliveryStatusTest(unittest.TestCase):
     """`status --memory`: what each attempt's stored prompt carried, why, and the record's state now."""
 
-    def test_the_stored_prompt_names_the_records_why_and_their_state_now(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            store = tmp / "store"
-            store.mkdir()
-            env = {**os.environ, "MEM_STORE": str(store)}
-            mem = str(Path(__file__).resolve().parents[1] / "tools" / "memory" / "mem.py")
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.store = self.tmp / "store"
+        self.store.mkdir()
+        self.env = {**os.environ, "MEM_STORE": str(self.store)}
+        patcher = mock.patch.dict(os.environ, {"MEM_STORE": str(self.store)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.mem = str(Path(__file__).resolve().parents[1] / "tools" / "memory" / "mem.py")
+        sys.path.insert(0, str(Path(self.mem).parent))
+        import mem as mem_module   # imported once per process: point its store at this test's
+        patcher = mock.patch.object(mem_module, "DB", self.store / "memory.db")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.logs = self.tmp / "logs"
+        self.logs.mkdir()
 
-            def add(*args):
-                done = subprocess.run([sys.executable, mem, "add", *args], cwd=tmp, env=env, check=True,
-                                      capture_output=True, text=True)
-                return done.stdout.rsplit("→ ", 1)[1].strip()
-            old = add("durable", "preference", "STATUS-OLD say it the old way.", "--scope", "global")
-            new = add("durable", "preference", "STATUS-NEW say it the new way.", "--scope", "global")
-            subprocess.run([sys.executable, mem, "supersede", old, "--by", new], cwd=tmp, env=env, check=True,
-                           capture_output=True)
-            log = tmp / "logs" / "slug.att-1.claude.jsonl"
-            log.parent.mkdir()
-            log.with_name("slug.att-1.claude.prompt.txt").write_text(
-                "Intro\nUnit bootstrap material (runtime-supplied, read-only reference):\n"
-                "- Your user's working style (reference only):\n"
-                "# Saved preferences (bodies, read-only reference)\n"
+    def mem_run(self, *args):
+        return subprocess.run([sys.executable, self.mem, *args], cwd=self.tmp, env=self.env, check=True,
+                              capture_output=True, text=True).stdout
+
+    def add(self, body, *extra):
+        return self.mem_run("add", "durable", "preference", body, "--scope", "global", *extra).rsplit("→ ", 1)[1].strip()
+
+    def block(self, *flags):
+        """The real renderer's output wrapped like a worker prompt."""
+        out = self.mem_run("bootstrap-context", "--cwd", str(self.tmp), "--topic", "field:code", *flags)
+        return ("Intro\nUnit bootstrap material (runtime-supplied, read-only reference):\n"
+                "- Your user's working style (reference only):\n" + out.rstrip("\n") + "\n\n"
+                "Assignment:\n## [durable/preference] not-a-delivery (global)\n")
+
+    def prompt(self, name, text, harness="claude"):
+        log = self.logs / f"{name}.{harness}.jsonl"
+        (self.logs / f"{name}.{harness}.prompt.txt").write_text(text, encoding="utf-8")
+        return log
+
+    @staticmethod
+    def row(aid, log, route="rt-fixture", harness="claude", **meta):
+        return {"status": "done", "meta": {"attempt_id": aid, "route_id": route, "route_node": "execute",
+                                           "harness": harness, "log_file": str(log), **meta}}
+
+    def setdb(self, sql, *args):
+        con = sqlite3.connect(self.store / "memory.db")
+        con.execute(sql, args)
+        con.commit()
+        con.close()
+
+    def test_the_stored_prompt_names_the_records_why_and_their_state_now(self):
+        old = self.add("STATUS-OLD say it the old way.", "--topic", "field:code", "--topic", "unit:qa/code-review")
+        new = self.add("STATUS-NEW say it the new way.", "--topic", "field:code")
+        self.mem_run("supersede", old, "--by", new)
+        keep = self.add("STATUS-KEEP stays as it was.", "--topic", "field:code")
+        log = self.prompt("slug.att-1", self.block("--limit", "1"))
+        # both kept records and the superseded one are in the block when it was rendered
+        text = ("Unit bootstrap material (runtime-supplied, read-only reference):\n# Saved preferences (bodies)\n"
                 f"## [durable/preference] {old} (global) · matched: unit:qa/code-review, field:code · direct\n"
-                "STATUS-OLD say it the old way.\n"
+                "  STATUS-OLD say it the old way.\n"
                 "# Also matching, title and ID only (not shown in full; read one with: mem show <id> --no-touch)\n"
-                f"- [durable/preference] {new} new way · matched: field:code\n\n"
-                "Assignment:\n## [durable/preference] not-a-delivery (global)\n", encoding="utf-8")
-            rows = [{"status": "done", "meta": {"attempt_id": "att-1", "route_id": "rt-fixture", "route_node": "execute",
-                                                "harness": "claude", "log_file": str(log)}},
-                    {"status": "done", "meta": {"attempt_id": "att-2", "route_id": "rt-fixture", "route_node": "test",
-                                                "harness": "codex", "log_file": str(tmp / "logs" / "gone.codex.jsonl")}},
-                    {"status": "done", "meta": {"attempt_id": "att-3", "route_id": "rt-other", "log_file": str(log)}}]
-            with mock.patch.dict(os.environ, {"MEM_STORE": str(store)}):
-                report = supervisor._memory_delivery({"route_id": "rt-fixture"}, rows)
-                one = supervisor._memory_delivery({"route_id": "rt-fixture"}, rows, attempt="att-2")
-        self.assertEqual([entry["attempt_id"] for entry in report], ["att-1", "att-2"])
+                f"- [durable/preference] {new} new way · matched: field:code\n\nAssignment:\n")
+        log = self.prompt("slug.att-1", text)
+        rows = [self.row("att-1", log),
+                self.row("att-2", self.logs / "gone.codex.jsonl", harness="codex"),
+                self.row("att-3", log, route="rt-other"), keep and self.row("att-4", log, launch_outcome="never-launched")]
+        report = supervisor._memory_delivery({"route_id": "rt-fixture"}, rows)
+        self.assertEqual([entry["attempt_id"] for entry in report], ["att-1", "att-2", "att-4"])
         first = report[0]["records"]
         self.assertEqual([(item["id"], item["form"]) for item in first], [(old, "body"), (new, "title")])
         self.assertEqual(first[0]["why"], "matched: unit:qa/code-review, field:code · direct")
-        self.assertEqual(first[0]["state"], f"superseded by {new}")
-        self.assertEqual(first[1]["state"], "active")
+        self.assertTrue(first[0]["state"].startswith(f"superseded by {new}"), first[0]["state"])
+        self.assertTrue(first[1]["state"].startswith("active"), first[1]["state"])
         self.assertEqual((report[1]["prompt"], report[1]["records"]), ("prompt-not-kept", []))
-        self.assertEqual([entry["attempt_id"] for entry in one], ["att-2"])
+        self.assertIs(report[2]["launched"], False)             # prepared, never started: not delivered
+        self.assertEqual([e["attempt_id"] for e in supervisor._memory_delivery(
+            {"route_id": "rt-fixture"}, rows, attempt="att-2")], ["att-2"])
+
+    def test_body_text_that_looks_like_framing_is_not_read_as_records(self):
+        ids = [self.add(f"HEAD{n} The Assignment: heading precedes the details.\n"
+                        "## [example/item] sample-id Example item\n- [example/item] sample-id Example title",
+                        "--topic", "field:code") for n in range(4)]
+        log = self.prompt("slug.att-1", self.block("--limit", "4"))
+        report = supervisor._memory_delivery({"route_id": "rt-fixture"}, [self.row("att-1", log)])
+        got = [item["id"] for item in report[0]["records"]]
+        self.assertEqual(sorted(got), sorted(ids))
+        self.assertTrue(all(item["form"] == "body" for item in report[0]["records"]))
+
+    def test_validity_comes_from_the_row_and_a_same_day_rewrite_reads_as_changed(self):
+        rid = self.add("STATE-ONE the first wording.", "--topic", "field:code", "--source", "state-src")
+        gone = self.add("STATE-TWO expires later.", "--topic", "field:code")
+        same = self.add("STATE-THREE never changes.", "--topic", "field:code")
+        log = self.prompt("slug.att-1", self.block("--limit", "4"))
+        self.add("STATE-ONE the second wording.", "--topic", "field:code", "--source", "state-src")   # same id, same day
+        self.setdb("UPDATE records SET expires='2000-01-01' WHERE id=?", gone)
+        report = supervisor._memory_delivery({"route_id": "rt-fixture"}, [self.row("att-1", log)])
+        states = {item["id"]: item["state"] for item in report[0]["records"]}
+        self.assertEqual(states[rid], "active; changed since delivery")
+        self.assertEqual(states[gone], "expired; unchanged since delivery")
+        self.assertEqual(states[same], "active; unchanged since delivery")
+
+    def test_a_prompt_pruned_between_listing_and_reading_is_that_attempts_result_only(self):
+        self.add("PRUNE-ONE a record.", "--topic", "field:code")
+        good = self.prompt("slug.att-1", self.block())
+        gone = self.prompt("slug.att-2", self.block())
+        bad = self.prompt("slug.att-3", self.block())
+        (self.logs / "slug.att-2.claude.prompt.txt").unlink()
+        (self.logs / "slug.att-3.claude.prompt.txt").chmod(0)
+        self.addCleanup(lambda: (self.logs / "slug.att-3.claude.prompt.txt").chmod(0o600))
+        rows = [self.row("att-1", good), self.row("att-2", gone), self.row("att-3", bad)]
+        report = {entry["attempt_id"]: entry for entry in supervisor._memory_delivery({"route_id": "rt-fixture"}, rows)}
+        self.assertEqual(len(report["att-1"]["records"]), 1)
+        self.assertEqual(report["att-2"]["prompt"], "prompt-not-kept")
+        if os.geteuid() != 0:
+            self.assertEqual(report["att-3"]["prompt"], "prompt-unreadable")
+
+    def test_an_attempt_alone_finds_its_route_through_the_command_line(self):
+        route = {"route_id": "rt-fixture", "route_hash": "sha256:fixture", "nodes": [{"id": "one-shot"}]}
+        self.add("CLI-ONE a record.", "--topic", "field:code")
+        log = self.prompt("slug.att-1", self.block())
+        rows = [{**self.row("att-1", log), "meta": {**self.row("att-1", log)["meta"], "route_file": "route.json"}}]
+        ledger = mock.Mock()
+        ledger.read_only_state.return_value = {"nodes": {}, "workflow_state": "CREATED", "updated_at": None}
+        ledger.claims.return_value = []
+        resolved = []
+
+        def resolve(argument, jobs):
+            resolved.append(argument)
+            return "route.json"
+        with contextlib.ExitStack() as stack:
+            for name, value in [("route_module", SimpleNamespace(resolve_route_argument=resolve)),
+                                ("load_route", route), ("ledger_for", ledger), ("read_armed", {}),
+                                ("terminal_gate_state", {}), ("_closed_terminal_projection", False),
+                                ("read_resource_watches", []), ("resource_children", []), ("ledger_metadata", {}),
+                                ("_registry_rows", rows)]:
+                stack.enter_context(mock.patch.object(supervisor, name, return_value=value))
+            stack.enter_context(mock.patch("dispatch_contract.attempt_process_quiescence",
+                                           return_value=SimpleNamespace(state="quiescent", reason="fixture")))
+
+            def status(**given):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    supervisor.cmd_status(SimpleNamespace(**{"route": None, "jobs": "j", "json": True, "memory": False,
+                                                             "attempt": None, **given}))
+                return json.loads(out.getvalue())
+            report = status(attempt="att-1")["memory_delivery"]
+            self.assertEqual([entry["attempt_id"] for entry in report], ["att-1"])
+            self.assertEqual(resolved, ["route.json"])
+            self.assertEqual(len(status(route="rt-fixture", attempt="att-1")["memory_delivery"]), 1)
+            self.assertEqual(len(status(route="rt-fixture", memory=True)["memory_delivery"]), 1)
+            with self.assertRaises(supervisor.SupervisorError):
+                status(attempt="att-unknown")
+            with self.assertRaises(supervisor.SupervisorError):
+                status(route="rt-fixture", attempt="att-unknown")
+            with self.assertRaises(supervisor.SupervisorError):
+                status()
 
 
 if __name__ == '__main__':

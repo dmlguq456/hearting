@@ -4747,9 +4747,12 @@ def owner_completion_delivery(route, route_file, jobs_path, rows=None):
 def _memory_delivery(route, rows, attempt=None):
     """Which saved preferences each attempt's stored prompt carried, why, and their state now (read-only).
 
-    The evidence is the prompt file the launcher already keeps; a pruned prompt reads as ``prompt-not-kept``.
+    The evidence is the prompt file the launcher keeps next to the attempt's log. It is written before the
+    process starts, so each entry also says whether the attempt launched; a pruned or unreadable prompt is
+    that attempt's own result and never stops the others.
     """
     import worker_bootstrap as WB
+    from dispatch_log_retention import _prompt_name_for_log_name
     identity = route["route_id"]
     seen, report = set(), []
     for row in rows or ():
@@ -4760,23 +4763,55 @@ def _memory_delivery(route, rows, attempt=None):
             continue
         seen.add(aid)
         log = Path(str(meta.get("log_file") or ""))
-        prompt = log.with_name(re.sub(r"\.jsonl$", ".prompt.txt", log.name)) if log.name else None
+        name = _prompt_name_for_log_name(log.name, meta.get("harness")) if log.name else None
+        launched = (False if meta.get("launch_outcome") == "never-launched"
+                    else True if log.name and log.is_file() else None)
         entry = {"attempt_id": aid, "node": meta.get("route_node"), "harness": meta.get("harness"),
-                 "unit": meta.get("unit"), "records": [], "prompt": "prompt-not-kept"}
-        if prompt is not None and prompt.is_file():
-            entry["prompt"] = "kept"
-            delivered = WB.delivered_memory(prompt)
-            since = datetime.fromtimestamp(prompt.stat().st_mtime).isoformat(timespec="seconds")
-            states = WB.memory_record_states([item["id"] for item in delivered], since)
-            entry["records"] = [{**item, "state": states[item["id"]]} for item in delivered]
+                 "unit": meta.get("unit"), "launched": launched, "records": [], "prompt": "prompt-not-kept"}
+        if name:
+            try:
+                with open(log.with_name(name), "rb") as handle:   # text and time from the one opened file
+                    mtime = os.fstat(handle.fileno()).st_mtime
+                    text = handle.read().decode("utf-8", "replace")
+                delivered = WB.parse_delivered_memory(text)
+                states = WB.memory_record_states(
+                    delivered, datetime.fromtimestamp(mtime).isoformat(timespec="seconds"))
+                entry["prompt"] = "kept"
+                entry["records"] = [{k: v for k, v in item.items() if k != "body"} | {"state": states[item["id"]]}
+                                    for item in delivered]
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                entry["prompt"] = "prompt-unreadable"
         report.append(entry)
     return report
 
 
+def _attempt_route(attempt, jobs):
+    """The one route an attempt id belongs to, from the registry: its route file, or an error."""
+    _path, rows = _status_registry(jobs)
+    found = {}
+    for row in rows or ():
+        meta = row["meta"]
+        if meta.get("attempt_id") == attempt:
+            route_id = meta.get("route_id") or meta.get("owner_route_id")
+            if route_id:
+                found[route_id] = meta.get("route_file") or route_id
+    if not found:
+        raise SupervisorError(f"unknown attempt {attempt}: no registry row carries a route for it")
+    if len(found) > 1:
+        raise SupervisorError(f"attempt {attempt} belongs to more than one route: {sorted(found)}")
+    return next(iter(found.values()))
+
+
 def cmd_status(args):
     jobs = getattr(args, "jobs", None)
+    given_attempt = getattr(args, "attempt", None)
+    if not args.route and not given_attempt:
+        raise SupervisorError("status needs --route, or --attempt alone to find its route")
     try:
-        route_file = route_module().resolve_route_argument(args.route, jobs)
+        route_file = route_module().resolve_route_argument(
+            args.route or _attempt_route(given_attempt, jobs), jobs)
     except ValueError as exc:
         raise SupervisorError(str(exc)) from exc
     route = load_route(route_file)
@@ -4890,7 +4925,9 @@ def cmd_status(args):
         steps = {}
     payload["next_steps"] = {node: line for node, line in steps.items() if line}
     if getattr(args, "memory", False) or getattr(args, "attempt", None):
-        payload["memory_delivery"] = _memory_delivery(route, registry_rows, getattr(args, "attempt", None))
+        payload["memory_delivery"] = _memory_delivery(route, registry_rows, given_attempt)
+        if given_attempt and not payload["memory_delivery"]:
+            raise SupervisorError(f"attempt {given_attempt} is not an attempt of route {route['route_id']}")
     if args.json:
         print(json.dumps(payload, sort_keys=True, indent=2))
     else:
@@ -4917,8 +4954,9 @@ def cmd_status(args):
         for item in tier_notes:
             print(f"tier       {item['node']} {item[TIER_NOTE_KEY]}")
         for entry in payload.get("memory_delivery") or []:
+            launch = {True: "launched", False: "prepared only, never launched", None: "launch not shown"}[entry["launched"]]
             print(f"memory     {entry['attempt_id']} {entry['node'] or '-'} {entry['harness'] or '-'}: "
-                  f"{len(entry['records'])} record(s), prompt {entry['prompt']}")
+                  f"{len(entry['records'])} record(s), prompt {entry['prompt']}, {launch}")
             for item in entry["records"]:
                 print(f"           {item['id']} [{item['form']}] {item['why'] or 'matched: (not recorded)'} -> {item['state']}")
     return 0
@@ -5472,12 +5510,12 @@ def build_parser():
                                     "so `frame_interview.py render-intent` can consume them")
 
     status = sub.add_parser("status", help="portable workflow/stage/resource projection")
-    status.add_argument("--route", required=True, help="route ID or route file")
+    status.add_argument("--route", help="route ID or route file (optional with --attempt)")
     status.add_argument("--jobs")
     status.add_argument("--json", action="store_true")
     status.add_argument("--memory", action="store_true",
                         help="also list the saved preferences each attempt's prompt carried, why, and their state now")
-    status.add_argument("--attempt", help="with --memory: one attempt id only")
+    status.add_argument("--attempt", help="one attempt id: lists its memory; alone it finds the attempt's route")
 
     complete = sub.add_parser("complete", help="verify terminal gates, then close the workflow")
     complete.add_argument("--route", required=True)

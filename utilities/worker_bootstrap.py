@@ -3081,41 +3081,52 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
     return out
 
 
-_DELIVERED_LINE = re.compile(
-    r"^(?:## \[(?P<kind>[^\]]+)\] (?P<full>\S+) \((?P<scope>[^)]*)\)|- \[(?P<tkind>[^\]]+)\] (?P<title>\S+) .*?)"
-    r"(?: · (?P<why>matched: .*))?$")
+_DELIVERED_HEAD = re.compile(
+    r"^## \[(?P<kind>[^\]]+)\] (?P<id>\S+) \((?P<scope>[^)]*)\)(?: · (?P<why>matched: .*))?$")
+_DELIVERED_TITLE = re.compile(r"^- \[(?P<kind>[^\]]+)\] (?P<id>\S+)(?: .*?)?(?: · (?P<why>matched: .*))?$")
 
 
-def delivered_memory(prompt_path) -> list[dict]:
-    """The records one stored worker prompt carried: ``id``, ``form`` (body or title), ``why``.
+def parse_delivered_memory(text: str) -> list[dict]:
+    """The records one worker prompt's saved-preferences block carried: ``id``, ``form`` (body or title),
+    ``why`` and, for a body, ``body`` (the text as delivered).
 
-    Reads only the saved prompt file's work-style section, so nothing new is recorded; a prompt from
-    before the matched-condition tail has ``why`` ``None``. Any failure is an empty list.
+    The renderer indents every body line two spaces, so only a record's own header or title line starts
+    in column zero; the block ends at the first empty line. A prompt from before the indent (no body
+    text recoverable) still lists its headers with ``body`` ``None``. Anything unexpected is no record.
     """
+    lines = text.split("\n")
     try:
-        text = Path(prompt_path).read_text(encoding="utf-8", errors="replace")
-        start = text.find("Unit bootstrap material (runtime-supplied")
-        if start < 0:
-            return []
-        end = text.find("Assignment:", start)
-        found = []
-        for line in text[start:end if end > 0 else len(text)].splitlines():
-            m = _DELIVERED_LINE.match(line)
-            if m and (m.group("full") or m.group("title")):
-                found.append({"id": m.group("full") or m.group("title"),
-                              "form": "body" if m.group("full") else "title",
-                              "why": m.group("why")})
-        return found
-    except (OSError, ValueError):
+        at = next(n for n, line in enumerate(lines) if line.startswith("Unit bootstrap material (runtime-supplied"))
+        at = next(n for n in range(at, len(lines)) if lines[n].startswith("# Saved preferences (bodies"))
+    except StopIteration:
         return []
+    found, current = [], None
+    for line in lines[at + 1:]:
+        if line == "":
+            break
+        head, title = _DELIVERED_HEAD.match(line), _DELIVERED_TITLE.match(line)
+        if head:
+            current = {"id": head.group("id"), "form": "body", "why": head.group("why"), "body": None}
+            found.append(current)
+        elif title:
+            current = None
+            found.append({"id": title.group("id"), "form": "title", "why": title.group("why"), "body": None})
+        elif line.startswith("  ") and current is not None:
+            current["body"] = (current["body"] + "\n" if current["body"] is not None else "") + line[2:]
+        else:
+            current = None
+    return found
 
 
-def memory_record_states(ids, since: str = "") -> dict[str, str]:
-    """Each record's state now, read-only: ``active``, ``superseded by <id>``, ``not found``…, plus
-    ``changed since delivery`` when it was updated after ``since`` (an ISO time). Failure: ``unknown``."""
-    ids = list(dict.fromkeys(ids))
-    states = {rid: "unknown" for rid in ids}
-    if not ids:
+def memory_record_states(items, since: str = "") -> dict[str, str]:
+    """Each delivered record's state now, read-only. Validity comes from the current row and the same
+    fences the lookup applies (``active``, ``expired``, ``superseded by <id>``, ``withheld``,
+    ``not found``); whether the delivered text changed is read from the body in the prompt (``changed`` /
+    ``unchanged since delivery``) and, when only a title or an older prompt remains, from the record's
+    date against ``since`` (an ISO time). Failure: ``unknown``."""
+    items = list(items)
+    states = {item["id"]: "unknown" for item in items}
+    if not items:
         return states
     try:
         mem_dir = str(Path(_REPO_ROOT) / "tools" / "memory")
@@ -3124,24 +3135,39 @@ def memory_record_states(ids, since: str = "") -> dict[str, str]:
         import mem as _mem
         if not _mem.DB.is_file():
             return states
+        ids = list(dict.fromkeys(item["id"] for item in items))
         con = sqlite3.connect(_mem.DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
         try:
             found = {row[0]: row for row in con.execute(
-                "SELECT id,status,superseded_by,updated FROM records WHERE id IN (%s)" % ",".join("?" * len(ids)),
-                ids)}
+                "SELECT id,status,superseded_by,updated,expires,injection_flag,body FROM records WHERE id IN (%s)"
+                % ",".join("?" * len(ids)), ids)}
         finally:
             con.close()
-        for rid in ids:
-            row = found.get(rid)
+        today = datetime.now().date().isoformat()
+        for item in items:
+            row = found.get(item["id"])
             if row is None:
-                states[rid] = "not found"
+                states[item["id"]] = "not found"
                 continue
-            state = ("active" if row[1] == "active" else
-                     f"superseded by {row[2]}" if row[1] == "superseded" and row[2] else str(row[1] or "unknown"))
-            updated = str(row[3] or "")
-            if since and updated and updated[:min(len(updated), len(since))] > since[:min(len(updated), len(since))]:
+            _id, status, successor, updated, expires, flagged, body = row
+            if status == "superseded" and successor:
+                state = f"superseded by {successor}"
+            elif status != "active":
+                state = str(status or "unknown")
+            elif flagged:
+                state = "withheld (flagged)"
+            elif expires and str(expires) < today:
+                state = "expired"
+            else:
+                state = "active"
+            if item.get("form") == "body" and item.get("body") is not None:
+                same = _mem.bootstrap_clean_body(body) == item["body"]
+                state += "; " + ("unchanged since delivery" if same else "changed since delivery")
+            elif since and updated and str(updated)[:10] > since[:10]:
                 state += "; changed since delivery"
-            states[rid] = state
+            else:
+                state += "; delivered text not recoverable"
+            states[item["id"]] = state
     except Exception:
         pass
     return states
@@ -3172,9 +3198,16 @@ def _work_style_labels(args) -> tuple[str, ...]:
         except Exception:
             route = {}
         nodes = route.get("nodes") or []
-        if worker_type == "owner" and any(n.get("dispatch_depth") == 2 for n in nodes):
+        # A one-shot owner does the work itself even when its route also has independent review
+        # nodes at depth 2; only an owner that runs the stages is a conductor.
+        if worker_type == "owner" and not one_shot_owner(route) and any(
+                isinstance(n, dict) and n.get("dispatch_depth") == 2 for n in nodes):
             return ()
         field = route.get("field")
+        if not field and worker_type == "frame":
+            # A frame route seals no field; the field the caller typed is recorded as a request hint.
+            hints = (route.get("work_request") or {}).get("routing_hints")
+            field = hints.get("field") if isinstance(hints, dict) else None
         if isinstance(field, str) and _FIELD_LABEL_RE.match(field):
             labels.append(f"field:{field}")
         return tuple(labels)
