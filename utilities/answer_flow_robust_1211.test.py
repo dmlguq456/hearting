@@ -21,6 +21,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import contextlib
 import io
+import json
 import unittest
 from unittest import mock
 
@@ -140,6 +141,74 @@ class BrokenQuestionFileTest(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), foreign)
         self.assertEqual(self.aside(), [])
         self.assertEqual(waits._read(waits._signal_path(other))["lifecycle"], "open")
+
+    def test_quarantine_leaves_a_file_repaired_mid_check_alone(self):
+        # A concurrent writer completes between the quarantine's reads and its move:
+        # the judgement is stale, and the now-valid store must stay at its address.
+        valid = self.path.read_bytes()
+        self.path.write_text("{broken")
+        real_datetime = waits.datetime
+
+        class RepairedDateTime:
+            @staticmethod
+            def now(*args, **kwargs):
+                incoming = self.path.with_name(self.path.name + ".incoming")
+                incoming.write_bytes(valid)
+                os.replace(incoming, self.path)
+                return real_datetime.now(*args, **kwargs)
+
+        with mock.patch.object(waits, "datetime", RepairedDateTime):
+            with waits._cache_write_lock():
+                kept = waits._quarantine_broken_questions_file(self.path)
+        self.assertIsNone(kept)
+        self.assertEqual(self.path.read_bytes(), valid)
+        self.assertEqual(self.aside(), [])
+
+    def test_quarantine_never_overwrites_an_existing_kept_file(self):
+        moment = waits.datetime.now()
+        stamp = moment.strftime("%Y%m%d-%H%M%S")
+        existing = self.path.with_name(self.path.name + ".broken-" + stamp)
+        existing.write_text("first kept")
+        self.path.write_text("{broken again")
+
+        class FixedDateTime:
+            @staticmethod
+            def now(*args, **kwargs):
+                return moment
+
+        with mock.patch.object(waits, "datetime", FixedDateTime):
+            with waits._cache_write_lock():
+                kept = waits._quarantine_broken_questions_file(self.path)
+        self.assertEqual(existing.read_text(), "first kept")
+        self.assertIsNotNone(kept)
+        self.assertNotEqual(kept, existing)
+        self.assertEqual(kept.read_text(), "{broken again")
+
+    def test_a_foreign_file_over_two_mib_is_never_moved(self):
+        other, _ = self.f.ask(sid="another-session", text="Theirs?")
+        foreign_obj = json.loads(waits._questions_path("claude", "another-session").read_text())
+        foreign_obj["pad"] = "x" * (3 * 1024 * 1024)
+        foreign = json.dumps(foreign_obj, ensure_ascii=False, separators=(",", ":")).encode()
+        self.assertGreater(len(foreign), 2 * 1024 * 1024)
+        self.path.write_bytes(foreign)
+        self.path.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "question-storage-unreadable"):
+            self.f.ask(text="Over a large foreign file?")
+        self.assertEqual(self.path.read_bytes(), foreign)
+        self.assertEqual(self.aside(), [])
+        self.assertEqual(waits._read(waits._signal_path(other))["lifecycle"], "open")
+
+    def test_an_oversized_own_broken_file_is_kept_aside(self):
+        own_obj = json.loads(self.path.read_text())
+        own_obj["pad"] = "x" * (3 * 1024 * 1024)
+        raw = json.dumps(own_obj, ensure_ascii=False, separators=(",", ":")).encode()[:-1]
+        self.assertGreater(len(raw), 2 * 1024 * 1024)
+        self.path.write_bytes(raw)
+        self.path.chmod(0o600)
+        with contextlib.redirect_stderr(io.StringIO()):
+            added, _envelope = self.f.ask(text="Over the large broken file?")
+        self.assertEqual([p.read_bytes() for p in self.aside()], [raw])
+        self.assertEqual(sorted(waits._read_questions_file(self.path)), [added["id"]])
 
     def test_quarantine_helper_leaves_an_unreadable_file_alone(self):
         # A file that cannot even be read (not proved broken content) is not moved:

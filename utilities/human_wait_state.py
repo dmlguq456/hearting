@@ -327,13 +327,56 @@ def _read_questions_file(path):
         return None
 
 
+_QUESTIONS_OWNER_PREFIX = re.compile(
+    rb'^\s*\{\s*"schema_version"\s*:\s*1\s*,\s*"source"\s*:\s*"S4-questions"\s*,'
+    rb'\s*"harness"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"session_id"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_QUESTIONS_OWNER_PREFIX_BYTES = 64 * 1024
+
+
+def _questions_file_owner(path, size):
+    """The ``(harness, session_id)`` a questions file claims, or None when it cannot be told.
+
+    The writer emits both fields at the head of the object, so a bounded prefix decides the
+    owner at any file size; below the old read cap a whole parse decides files written any
+    other way. Raises OSError when the file cannot be read at all."""
+    with open(path, "rb") as stream:
+        prefix = stream.read(min(size, _QUESTIONS_OWNER_PREFIX_BYTES))
+    match = _QUESTIONS_OWNER_PREFIX.match(prefix)
+    if match:
+        try:
+            owner = (json.loads(b'"' + match.group(1) + b'"'),
+                     json.loads(b'"' + match.group(2) + b'"'))
+        except ValueError:
+            owner = None
+        if owner is not None and all(isinstance(part, str) and part for part in owner):
+            return owner
+    if size > _CACHE_MAX_BYTES:
+        return None
+    with open(path, "rb") as stream:
+        raw = stream.read(_CACHE_MAX_BYTES + 1)
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return None
+    if isinstance(value, dict):
+        owner = (value.get("harness"), value.get("session_id"))
+        if all(isinstance(part, str) and part for part in owner):
+            return owner
+    return None
+
+
 def _quarantine_broken_questions_file(path):
     """Move this session's own unreadable questions file aside and say so in one line.
 
+    The caller holds ``_cache_write_lock`` — the lock every writer of this file takes — so
+    the judgement, the kept name and the move are one step; right before the address is
+    removed the file is proved again to be the same (dev, inode) still unreadable, and the
+    kept name is claimed exclusively (a link, never an overwrite of an earlier kept file).
     Returns the kept path, or None when the file is absent, still readable, another
-    session's, or could not be read at all (one failed read proves nothing and must
-    not discard a store). The kept file is never deleted or rewritten; the address
-    is left absent so the next writer starts a fresh empty store."""
+    session's, its owner cannot be told at this size, or it could not be read at all (one
+    failed read proves nothing and must not discard a store). The kept file is never
+    deleted or rewritten; the address is left absent so the next writer starts a fresh
+    empty store."""
     if _read_questions_file(path) is not None:
         return None
     try:
@@ -342,29 +385,45 @@ def _quarantine_broken_questions_file(path):
         return None
     if not stat.S_ISREG(meta.st_mode) or Path(path).is_symlink():
         return None
+    identified = (meta.st_dev, meta.st_ino)
     try:
-        with open(path, "rb") as stream:
-            raw = stream.read(2 * 1024 * 1024 + 1)
+        owner = _questions_file_owner(path, meta.st_size)
     except OSError:
         return None
-    if len(raw) <= 2 * 1024 * 1024:
-        try:
-            value = json.loads(raw.decode("utf-8"))
-        except ValueError:
-            value = None
-        if isinstance(value, dict):
-            owner = (value.get("harness"), value.get("session_id"))
-            if all(isinstance(part, str) and part for part in owner) \
-                    and Path(path).name != _questions_path(*owner).name:
-                return None  # another session's file at this address: not ours to move
+    if owner is not None and Path(path).name != _questions_path(*owner).name:
+        return None  # another session's file at this address: not ours to move
+    if owner is None and meta.st_size > _CACHE_MAX_BYTES:
+        return None  # the owner cannot be told to the end at this size: leave it alone
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    kept = path.with_name(path.name + ".broken-" + stamp)
-    suffix = 2
-    while os.path.lexists(kept):
-        kept = path.with_name("%s.broken-%s-%d" % (path.name, stamp, suffix))
-        suffix += 1
+    kept = None
+    suffix = 1
+    while kept is None:
+        name = (path.name + ".broken-" + stamp if suffix == 1
+                else "%s.broken-%s-%d" % (path.name, stamp, suffix))
+        candidate = path.with_name(name)
+        try:
+            os.link(path, candidate)
+        except FileExistsError:
+            suffix += 1
+            continue
+        except OSError:
+            return None
+        kept = candidate
+    still_judged = False
+    if _read_questions_file(path) is None:
+        try:
+            current = os.lstat(path)
+            kept_meta = os.lstat(kept)
+            still_judged = ((current.st_dev, current.st_ino) == identified
+                            and (kept_meta.st_dev, kept_meta.st_ino) == identified)
+        except OSError:
+            still_judged = False
+    if not still_judged:
+        with suppress(OSError):
+            os.unlink(kept)
+        return None
     try:
-        os.replace(path, kept)
+        os.unlink(path)
     except OSError:
         return None
     print("questions: unreadable question file %s kept aside as %s; "
@@ -972,7 +1031,8 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
             raise ValueError("question-prompt-changed")
         read = message_questions(harness, session_id, seat.key)
         if read[1] != "ok":
-            _quarantine_broken_questions_file(_questions_path(harness, session_id))
+            with _cache_write_lock():
+                _quarantine_broken_questions_file(_questions_path(harness, session_id))
             read = message_questions(harness, session_id, seat.key)
         if read[1] != "ok":
             raise ValueError("question-storage-unreadable")
@@ -1002,7 +1062,13 @@ def close_message(harness, session_id, seat_key, item_id):
     import session_tidy as tidy
     rows, state = message_questions(harness, session_id, seat_key)
     if state != "ok":
-        _quarantine_broken_questions_file(_questions_path(harness, session_id))
+        if seat_key:
+            with tidy.seat_lock(seat_key):
+                with _cache_write_lock():
+                    _quarantine_broken_questions_file(_questions_path(harness, session_id))
+        else:
+            with _cache_write_lock():
+                _quarantine_broken_questions_file(_questions_path(harness, session_id))
         rows, state = message_questions(harness, session_id, seat_key)
     if state != "ok":
         raise ValueError("question-storage-unreadable")
