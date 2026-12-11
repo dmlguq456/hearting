@@ -6532,6 +6532,19 @@ class FrameTopCapacityTest(unittest.TestCase):
         self.assertEqual((fields[1],meta['note'],meta['failure_class']),('done','dead-capacity','capacity'))
         self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),R.FRAME_CAPACITY)
 
+    def test_a_codex_raw_exec_overload_without_limit_evidence_is_a_runtime_death(self):
+        # The bare overload sentence with no limit wording and no status is
+        # transient congestion, not an account limit: the first-call death
+        # stays runtime instead of taking the capacity replacement road.
+        message="Selected model is at capacity. Please try a different model."
+        death=self._first_call_end_harness('codex',[
+            {'type':'thread.started','thread_id':'t'},{'type':'turn.started'},
+            {'type':'error','message':message},{'type':'turn.failed','error':{'message':message}}])
+        self.assertEqual(death,('launch-exit-1',''))
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((fields[1],meta['note'],meta.get('failure_class')),('done','dead-launch-exit-1',None))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),'runtime')
+
     def test_a_waiting_hold_is_not_a_death_and_writes_nothing(self):
         hold={'until_epoch':4102444800,'label':'2100-01-01T00:00:00Z'}
         with mock.patch.object(R,'_authorized'),mock.patch('dispatch_capacity_evidence.harness_hold',return_value=hold),\

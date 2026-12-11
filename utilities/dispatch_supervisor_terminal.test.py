@@ -705,6 +705,34 @@ class RuntimeFailureClassifierTest(unittest.TestCase):
                 70, runtime="opencode")
             self.assertEqual(upstream.failure_class, "runtime")
 
+    def test_raw_overload_message_without_limit_evidence_stays_runtime(self):
+        # The real transient-overload rows (retained 2026-10-26): a bare
+        # Codex `error` + `turn.failed` pair whose only text is the overload
+        # sentence, with no structured code and no status. That sentence
+        # alone is congestion, not an account limit, so it must not seal
+        # `dead-capacity` the way the usage-limit message above does.
+        message = "Selected model is at capacity. Please try a different model."
+        raw = [{"type": "error", "message": message},
+               {"type": "turn.failed", "error": {"message": message}}]
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "att.codex.jsonl"
+            log.write_text("".join(json.dumps(row) + "\n" for row in raw), encoding="utf-8")
+            result = SUPERVISOR.classify_supervisor_log(str(log), "codex")
+            self.assertEqual((result.note, result.failure_class),
+                             ("dead-runtime-error", "runtime"))
+            self.assertEqual(result, SUPERVISOR.codex_turn_failure_terminal(raw[-1]))
+        # A direct OpenCode message-only error row with the same sentence and
+        # no 429 status is likewise not capacity evidence.
+        direct = [{"type": "error", "timestamp": 1, "sessionID": "ses_x",
+                   "error": {"name": "APIError", "data": {"message": message}}}]
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "att.opencode.jsonl"
+            log.write_text("".join(json.dumps(row) + "\n" for row in direct), encoding="utf-8")
+            result = SUPERVISOR.classify_supervisor_log(str(log), "opencode")
+            self.assertNotEqual(result.failure_class, "capacity")
+            self.assertEqual((result.note, result.failure_class),
+                             ("dead-protocol", "protocol"))
+
     def test_missing_result_opencode_capacity(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
