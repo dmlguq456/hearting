@@ -9036,18 +9036,23 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
     if producer_binding is None and outcome != "true":
         _schedule_message_obligation(current, f"{harness}:{sid}", pane=pane)
     surface = "codex-queue" if harness == "codex" else harness + "-native"
+    # The receipt/via names name the path actually taken, not the attachment
+    # that exists: an OpenCode row with a shell attachment still leaves by the
+    # native callback (`session_shell.deliver_pending` refuses the screen
+    # inject), so it is not stamped session-shell.
+    shell_path = binding is not None and harness != "opencode"
     elapsed_ms = int((time.monotonic() - started) * 1000)
     _record(to_harness=harness, to_name=args.target, kind=_prompt_message_kind(body, request),
             summary_text=text, to_session_id=sid, to_pane=None, ref=row.get("refs", args.ref),
             status=_PROMPT_LEDGER_STATUS[outcome],
             receipt=(("native-process:" if native_owner is not None else
-                      "session-shell:" if binding is not None else
+                      "session-shell:" if shell_path else
                       "codex-queue:" if harness == "codex" else "native-callback:") + reason),
             from_identity=from_identity, from_name=from_name, transfer_ref=ref,
             surface=surface, producer_binding=producer_binding)
     print(f"prompted={outcome} target={args.target} to_harness={harness} "
           f"to_alias={peer_message.peer_alias(harness, sid)} kind={_prompt_message_kind(body, request)} "
-          f"ref={ref} via={'session-shell' if binding is not None else surface} "
+          f"ref={ref} via={'session-shell' if shell_path else surface} "
           f"ms={elapsed_ms} reason={reason}")
     _prompt_carrier_note(ref, args.target, outcome)
     return _PROMPT_EXIT[outcome]

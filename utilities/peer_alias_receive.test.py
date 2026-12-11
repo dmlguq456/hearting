@@ -30,6 +30,7 @@ def module(name, path):
 
 
 pm = module("alias_peer_message", "utilities/peer-message.py")
+shell_module = module("alias_session_shell", "utilities/session_shell.py")
 fixture_processes = module("alias_fixture_processes", "tools/fixture_processes.py")
 
 
@@ -2118,6 +2119,56 @@ console.log(JSON.stringify({saves, resumes, queued, messages, bindingBeforeIdle,
         self.assertEqual((row["state"], row["receipt"], row["actual_message_id"]),
                          ("received", "exact-native-history", "native-message-1"))
         self.assertEqual(len([r for r in self.rows() if r.get("transfer_ref") == ref]), 1)
+
+    def test_opencode_row_left_pending_by_the_shell_guard_is_closed_by_plugin_history(self):
+        # The shell carrier refuses OpenCode without reserving or injecting; the
+        # row it leaves pending is the one the plugin callback path closes.
+        recipient = {"harness": "opencode", "session_id": "ses_A"}
+        _text, ref = pm.prepare_peer_message("guard-left OpenCode body", self.sender, recipient, defer=True)
+        refused = shell_module.deliver_pending(ref, "opencode", "ses_A")
+        self.assertEqual(refused, {"ok": False, "reason": "awaiting-native-callback",
+                                   "not_started": True})
+        held = pm._read_pending(ref)
+        self.assertEqual(held["state"], "pending")
+        self.assertFalse(held.get("rpc_claim"))
+        result = self.run_pending_agent_initializer_fixture(r'''
+const sid = "ses_A", messages = [];
+let status = "idle", saves = 0, resumes = 0;
+const sdkResult = (data, status = 200) => ({data, error: undefined,
+  response: {ok: true, status}});
+const rootDto = id => ({id, projectID: "project_fixture", directory: process.cwd(), slug: "fixture-root",
+  title: "fixture root", version: "1.19.0", time: {created: Date.now(), updated: Date.now()}});
+const session = {
+  status: async () => sdkResult({}),
+  get: async ({path}) => sdkResult(rootDto(path.id)),
+  messages: async () => sdkResult(messages),
+  prompt: async args => {
+    saves++;
+    const row = {info: {id: "saved-before-lost-response", role: "user", sessionID: sid,
+      time: {created: Date.now()}}, parts: args.body.parts};
+    messages.push(row);
+    throw Error("response-lost-after-persist");
+  },
+  promptAsync: async args => { resumes++; status = "busy";
+    if (args.body.messageID !== "saved-before-lost-response" || args.body.parts.length !== 0)
+      throw Error("wrong noReply continuation");
+    return sdkResult(undefined, 204);
+  },
+};
+const hooks = await AgentHarnessGuards({directory: process.cwd(), worktree: process.cwd(), client: {session}});
+await hooks.event({event: {type: "session.idle", properties: {sessionID: sid}}});
+messages.push({info: {id: "assistant-1", sessionID: sid, role: "assistant",
+  parentID: "saved-before-lost-response", time: {completed: Date.now()}}, parts: []});
+status = "idle";
+await hooks.event({event: {type: "session.status", properties: {sessionID: sid, status: {type: "idle"}}}});
+await hooks.event({event: {type: "session.idle", properties: {sessionID: sid}}});
+hooks.dispose();
+console.log(JSON.stringify({saves, resumes}));
+''', ref=ref, disable_intervals=True)
+        self.assertEqual((result["saves"], result["resumes"]), (1, 1))
+        row = pm._read_pending(ref)
+        self.assertEqual((row["state"], row["actual_message_id"], row["receipt"]),
+                         ("received", "saved-before-lost-response", "exact-native-history"), result)
 
     def test_opencode_bare_tui_requires_exact_pid_birth_selection_record(self):
         recipient = {"harness": "opencode", "session_id": "ses_A"}

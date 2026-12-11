@@ -85,7 +85,9 @@ class _Delivery:
         ref = self.send(harness, body)
         time.sleep(max(0.0, QUIET + 0.3 - (time.monotonic() - self.pressed_at)))
         results = self.deliver(harness, ref, passes=3)
-        self.assertEqual([result.get("reason") for result in results], ["not-idle-empty"] * 3)
+        # OpenCode rows never enter by injection; they wait for the plugin callback.
+        expected = "awaiting-native-callback" if harness == "opencode" else "not-idle-empty"
+        self.assertEqual([result.get("reason") for result in results], [expected] * 3)
         self.assertEqual(len(rig.prompts()), before)
         self.assertEqual(self.pending_state(ref), "pending")
         return ref
