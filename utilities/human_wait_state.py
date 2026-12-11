@@ -327,6 +327,51 @@ def _read_questions_file(path):
         return None
 
 
+def _quarantine_broken_questions_file(path):
+    """Move this session's own unreadable questions file aside and say so in one line.
+
+    Returns the kept path, or None when the file is absent, still readable, another
+    session's, or could not be read at all (one failed read proves nothing and must
+    not discard a store). The kept file is never deleted or rewritten; the address
+    is left absent so the next writer starts a fresh empty store."""
+    if _read_questions_file(path) is not None:
+        return None
+    try:
+        meta = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(meta.st_mode) or Path(path).is_symlink():
+        return None
+    try:
+        with open(path, "rb") as stream:
+            raw = stream.read(2 * 1024 * 1024 + 1)
+    except OSError:
+        return None
+    if len(raw) <= 2 * 1024 * 1024:
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            value = None
+        if isinstance(value, dict):
+            owner = (value.get("harness"), value.get("session_id"))
+            if all(isinstance(part, str) and part for part in owner) \
+                    and Path(path).name != _questions_path(*owner).name:
+                return None  # another session's file at this address: not ours to move
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    kept = path.with_name(path.name + ".broken-" + stamp)
+    suffix = 2
+    while os.path.lexists(kept):
+        kept = path.with_name("%s.broken-%s-%d" % (path.name, stamp, suffix))
+        suffix += 1
+    try:
+        os.replace(path, kept)
+    except OSError:
+        return None
+    print("questions: unreadable question file %s kept aside as %s; "
+          "continuing with a fresh empty store" % (path.name, kept.name), file=sys.stderr)
+    return kept
+
+
 def _question_files():
     try:
         return sorted(state_root().glob("*" + _QUESTIONS_SUFFIX))
@@ -377,7 +422,10 @@ def _write_message(signal, fresh=None):
     with _cache_write_lock():
         rows = _read_questions_file(path)
         if rows is None:
-            raise OSError("question-storage-unreadable")
+            _quarantine_broken_questions_file(path)
+            rows = _read_questions_file(path)
+            if rows is None:
+                raise OSError("question-storage-unreadable")
         added = fresh() if fresh else [signal]
         if not added:
             return
@@ -924,6 +972,9 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
             raise ValueError("question-prompt-changed")
         read = message_questions(harness, session_id, seat.key)
         if read[1] != "ok":
+            _quarantine_broken_questions_file(_questions_path(harness, session_id))
+            read = message_questions(harness, session_id, seat.key)
+        if read[1] != "ok":
             raise ValueError("question-storage-unreadable")
         if fresh(read):                 # none new: what was read is the answer, without the store lock
             _write_message(values[0], fresh)
@@ -950,6 +1001,9 @@ def close_message(harness, session_id, seat_key, item_id):
     No other question or draft is touched."""
     import session_tidy as tidy
     rows, state = message_questions(harness, session_id, seat_key)
+    if state != "ok":
+        _quarantine_broken_questions_file(_questions_path(harness, session_id))
+        rows, state = message_questions(harness, session_id, seat_key)
     if state != "ok":
         raise ValueError("question-storage-unreadable")
     if item_id not in rows:

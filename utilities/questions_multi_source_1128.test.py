@@ -271,9 +271,18 @@ console.log(JSON.stringify([block.summary().count,block.references().length,(lin
         health = []
         self.assertEqual([s for s in waits.read_signals(health=health) if s["session_id"] == SID], [])
         self.assertIn({"source": "S4", "state": "unknown", "reason": "question-file-unreadable"}, health)
-        with self.assertRaisesRegex(ValueError, "question-storage-unreadable"):
-            self.f.ask(text="Over it?")
+        # A write moves the broken file aside (kept, timestamped) and continues fresh:
+        # the new question registers, the kept bytes are never deleted, and `a` is gone
+        # from the store (its prompt is no longer an answer) until its bytes are restored.
+        import contextlib, io
         self.prompt(a, "1")                                          # not an answer while unknown
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            added, _ = self.f.ask(text="Over it?")
+        self.assertEqual(len([line for line in err.getvalue().splitlines() if line.strip()]), 1)
+        aside = sorted(path.parent.glob(path.name + ".broken-*"))
+        self.assertEqual([p.read_bytes() for p in aside], [b"{broken"])
+        self.assertEqual(self.open_ids(), [added["id"]])
         path.write_bytes(kept)
         self.assertEqual(self.source(a)["lifecycle"], "open")
         self.assertEqual(self.open_ids(), [a["id"]])
@@ -411,8 +420,18 @@ console.log(JSON.stringify([block.summary().count,block.references().length,(lin
                 with self.caller():
                     code, out, _err = _run("list", "--json")
                     self.assertEqual((code, json.loads(out)["complete"]), (0, False))
-                    for argv in (("ask", "C?"), ("close", b["id"]), ("close", other["id"])):
-                        self.assertEqual(_run(*argv)[::2], (2, "questions: question-storage-unreadable\n"))
+                    if name == "foreign file":
+                        # Another session's file at this address is never moved or taken over.
+                        for argv in (("ask", "C?"), ("close", b["id"]), ("close", other["id"])):
+                            self.assertEqual(_run(*argv)[::2], (2, "questions: question-storage-unreadable\n"))
+                        self.assertEqual(path.read_bytes(), raw)
+                    else:
+                        # This session's own broken file is kept aside and the session continues.
+                        self.assertEqual(_run("ask", "C?")[0], 0)
+                        self.assertIn(raw, [p.read_bytes() for p in
+                                            path.parent.glob(path.name + ".broken-*")])
+                        for argv in (("close", b["id"]), ("close", other["id"])):
+                            self.assertEqual(_run(*argv)[::2], (2, "questions: question-not-in-this-session\n"))
                 self.assertEqual(self.source(other)["lifecycle"], "open")
         path.write_bytes(kept)
         self.assertEqual(self.open_ids(), sorted([a["id"], b["id"]]))
