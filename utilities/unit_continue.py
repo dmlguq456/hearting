@@ -26,11 +26,12 @@ from typing import NamedTuple, Optional
 
 from dispatch_contract_roots import dispatch_state_root
 from environment_inheritance import inherited_environment
+from context_alert import THRESHOLDS, claude_usage, codex_usage, input_tokens
 
 STORE = "unit-continue"
 TEXT_BYTES = 65536                                   # the same limit an owner's answer has
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")     # the same id shape an owner's answer has
-REASONS = ("session-missing", "harness-changed", "store-unsupported", "resume-refused")
+REASONS = ("session-missing", "harness-changed", "store-unsupported", "resume-refused", "context-boundary")
 
 
 class ContinueError(ValueError):
@@ -409,6 +410,39 @@ def owner_predecessor(args) -> str:
     return getattr(args, "automatic_retry_of", None) or getattr(args, "continues_attempt_id", None) or ""
 
 
+def owner_last_context(jobs, prev, plan, harness) -> Optional[int]:
+    """Last request input from the exact previous owner, bounded and unknown on missing evidence."""
+    from dispatch_completion_join import exact_attempt_row
+    try:
+        meta = exact_attempt_row(Path(jobs), prev).metadata
+        if harness == "claude":
+            return claude_usage(plan.source, plan.session_id)
+        if harness != "codex":
+            return None  # OpenCode's existing context reader includes output, so it is not this measure.
+        path = Path(meta.get("log_file") or meta.get("log") or "")
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            start = max(0, stream.tell() - 8 * 1024 * 1024)
+            stream.seek(start)
+            if start:
+                stream.readline()
+            lines = stream.read().splitlines()
+        for line in reversed(lines):
+            try:
+                row = json.loads(line)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(row, dict) and row.get("type") == "dispatch.supervisor.token_usage":
+                usage = row.get("token_usage")
+                last = usage.get("last") if isinstance(usage, dict) else None
+                return input_tokens(last, ("input_tokens",))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    except Exception:  # unreadable attempt metadata cannot justify a boundary decision
+        return None
+    return codex_usage(plan.source, plan.session_id) if harness == "codex" else None
+
+
 def owner_plan_for_args(args, jobs, harness, *, keeps_session=True) -> Optional[SessionPlan]:
     """The same session decision a unit turn uses, for an owner that takes over from an earlier owner.
 
@@ -420,6 +454,11 @@ def owner_plan_for_args(args, jobs, harness, *, keeps_session=True) -> Optional[
         plan = session_plan(jobs, prev, harness)
         if plan.kind == "resumed" and not keeps_session:
             plan = SessionPlan("fresh", "resume-refused", "", "")
+        if (plan.kind == "resumed" and getattr(args, "continues_attempt_id", None)
+                and not getattr(args, "automatic_retry_of", None)):
+            tokens = owner_last_context(jobs, prev, plan, harness)
+            if tokens is not None and tokens >= THRESHOLDS[1] and previous_result(jobs, prev):
+                plan = SessionPlan("fresh", "context-boundary", "", "")
         args.session_plan = plan
     return args.session_plan
 
@@ -602,8 +641,11 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
             return (f"This is turn {number} of the same assignment on the same route, in the same session. {kept} "
                     f"{OWNER_SCOPE} The dispatch facts below are this turn's: write this turn's report under its "
                     f"artifact_output_dir. End with the final handoff as before.\n\n{metadata_block}\n{request}")
-        return (f"{prompt.rstrip()}\n\nThis is turn {number} of this assignment. {kept} Its session could not be "
-                f"woken ({reason}), so you start fresh; write this turn's report under your artifact_output_dir."
+        why = ("The earlier session ended at or above the 700K work boundary, so you start fresh from the "
+               "assignment and the previous turn's result" if reason == "context-boundary" else
+               f"Its session could not be woken ({reason}), so you start fresh")
+        return (f"{prompt.rstrip()}\n\nThis is turn {number} of this assignment. {kept} {why}; "
+                f"write this turn's report under your artifact_output_dir."
                 f"\n\n{request}")
     if resumed:
         if getattr(args, "automatic_retry_of", None):

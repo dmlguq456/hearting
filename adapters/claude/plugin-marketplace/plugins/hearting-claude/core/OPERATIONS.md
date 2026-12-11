@@ -1796,6 +1796,10 @@ another caller is refused. A stopped route takes no later request; a BLOCKED or 
 the owner input path above. A route with review nodes keeps its review records and takes the new request as a new
 route. A shared Codex owner home drops session files no owner holds an hour after their last write.
 
+For a later owner request after PASS, when the earlier session ended at or above the 700K work boundary
+(`context_alert.THRESHOLDS[1]`) and its sealed summary is available, start `fresh:context-boundary`
+with that summary; in-flight recovery and unit turns keep their existing session decisions.
+
 ### §5.11. Commit and Push Policy for `<agent-home>`
 
 Fleet's two-hex session numbers have one shared resolver,

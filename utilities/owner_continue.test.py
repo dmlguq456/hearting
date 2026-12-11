@@ -87,6 +87,50 @@ class OwnerSessionPlanTest(unittest.TestCase):
         plan = self.plan(owner(log_file=str(self.log), runtime_home=str(self.home)), launch(continues_attempt_id=FIRST))
         self.assertEqual(plan.row_value, "resumed")
 
+    def test_boundary_uses_last_codex_request_and_requires_summary(self):
+        path = self.home / "sessions" / "2026" / "12" / "11" / f"rollout-x{SESSION}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"type": "session_meta", "payload": {"id": SESSION}}) + "\n" +
+                        json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                            "last_token_usage": {"input_tokens": 701193}}}}) + "\n")
+        previous = owner(harness="codex", session_id=SESSION, log_file=str(self.log), runtime_home=str(self.home))
+        def log_usage(n):
+            rows = [{"type": "dispatch.supervisor.token_usage", "token_usage": {"last": {"input_tokens": 12}}},
+                    {"type": "dispatch.supervisor.token_usage", "token_usage": {"last": {"input_tokens": n}}}]
+            self.log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        with mock.patch.object(UC, "previous_result", return_value="sealed"):
+            for n, expected in [(701193, "fresh:context-boundary"), (700000, "fresh:context-boundary"),
+                                (699999, "resumed")]:
+                log_usage(n)
+                self.assertEqual(self.plan(previous, launch(continues_attempt_id=FIRST), "codex").row_value, expected)
+            log_usage(701193)
+            self.assertEqual(self.plan(previous, launch(continues_attempt_id=FIRST, automatic_retry_of=FIRST),
+                                       "codex").row_value, "resumed")
+            self.log.write_text("{}\n")  # rollout fallback
+            self.assertEqual(self.plan(previous, launch(continues_attempt_id=FIRST), "codex").row_value,
+                             "fresh:context-boundary")
+            path.write_text("unreadable\n")
+            self.assertEqual(self.plan(previous, launch(continues_attempt_id=FIRST), "codex").row_value, "resumed")
+        log_usage(701193)
+        with mock.patch.object(UC, "previous_result", return_value=""):
+            self.assertEqual(self.plan(previous, launch(continues_attempt_id=FIRST), "codex").row_value, "resumed")
+
+    def test_boundary_reads_claude_last_assistant_input_and_preserves_unit_turn(self):
+        self.transcript()
+        path = self.home / "projects" / "-w" / f"{SESSION}.jsonl"
+        previous = owner(log_file=str(self.log), runtime_home=str(self.home))
+        with mock.patch.object(UC, "previous_result", return_value="sealed"):
+            for cached, expected in [(699900, "fresh:context-boundary"), (699899, "resumed")]:
+                path.write_text(json.dumps({"type": "assistant", "sessionId": SESSION, "message": {"usage": {
+                    "input_tokens": 50, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 50}}}) + "\n")
+                self.assertEqual(self.plan(previous, launch(continues_attempt_id=FIRST)).row_value, expected)
+            path.write_text("broken\n")
+            self.assertEqual(self.plan(previous, launch(continues_attempt_id=FIRST)).row_value, "resumed")
+            path.write_text(json.dumps({"type": "assistant", "sessionId": SESSION,
+                                        "message": {"usage": {"input_tokens": 701193}}}) + "\n")
+            with mock.patch("dispatch_completion_join.exact_attempt_row", return_value=types.SimpleNamespace(metadata=previous)):
+                self.assertEqual(UC.session_plan(self.root / "jobs", FIRST, "claude").row_value, "resumed")
+
     def test_no_session_another_harness_or_no_supervisor_start_fresh_with_the_reason(self):
         previous = owner(log_file=str(self.log), runtime_home=str(self.home))
         self.assertEqual(self.plan(previous, launch(automatic_retry_of=FIRST)).row_value, "fresh:session-missing")
@@ -167,6 +211,15 @@ class OwnerTurnPromptTest(unittest.TestCase):
     RESUMED = UC.SessionPlan("resumed", "", SESSION, "f", "r")
     FRESH = UC.SessionPlan("fresh", "harness-changed", "", "")
     RECOVERY = "\n\n## Verified recovery context\nThe previous owner ended BLOCKED and a person has answered it.\n"
+
+    def test_boundary_fresh_prompt_carries_assignment_summary_and_request(self):
+        args = launch(continues_attempt_id=FIRST, turn=2, continuation_text="later request")
+        with mock.patch.object(UC, "previous_result", return_value="sealed result"):
+            text = UC.owner_turn_prompt(args, UC.SessionPlan("fresh", "context-boundary", "", ""),
+                                        "META", "FULL ASSIGNMENT", "", "jobs.log")
+        for value in ("FULL ASSIGNMENT", "sealed result", "later request", "700K work boundary"):
+            self.assertIn(value, text)
+        self.assertNotIn("could not be woken", text)
 
     def test_a_woken_replacement_gets_this_attempts_facts_and_the_recovery_context_only(self):
         text = UC.owner_turn_prompt(launch(automatic_retry_of=FIRST), self.RESUMED, "Dispatch metadata:\n- x\n",
@@ -331,6 +384,9 @@ class OwnerRowAndNoticeTest(unittest.TestCase):
                                                    turn="2"))[0],
                          "Turn 2 of this route (session: fresh:harness-changed).")
         self.assertEqual(UC.notice_lines("", owner()), ("", ""))
+        self.assertEqual(UC.notice_lines("", owner(session="fresh:context-boundary", continues_attempt_id=FIRST,
+                                                   turn="2"))[0],
+                         "Turn 2 of this route (session: fresh:context-boundary).")
 
 
 class OwnerChainTest(unittest.TestCase):
