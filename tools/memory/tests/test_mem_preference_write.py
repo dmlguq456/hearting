@@ -705,6 +705,87 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual(self.result("b3")["skipped"][-1]["reason"], "preference-raced")
         self.assertEqual(self.record(rid)[:2], ("superseded", LAST))
 
+    def test_a_resumed_undo_keeps_a_rule_written_again_after_its_add_was_undone(self):
+        self.mem("add", "durable", "decision", "Tables always start with a heading row.", "--scope", "project")
+        lesson = self.id_of("Tables always start with a heading row.")
+        (rid,) = self.tidy([self.pref_action(source_key="s1", new_ref="p"),
+                            {"kind": "supersede", "old_id": lesson, "new_ref": "p"}], "b1",
+                           convo(("user", SAID, T1)))["added"]
+        stop = "mem.activate = lambda rid: os._exit(74)\n"
+        self.assertEqual(self.patched(stop, "tidy-undo", "b1").returncode, 74)
+        self.assertEqual((self.record(rid)[0], self.record(lesson)[0]), ("superseded", "superseded"))
+        self.add("--source", "s1", "--tags", "preference-origin:direct", "--headline", "Written again", scope="project")
+        again = self.record(rid)
+        self.assertEqual(again[:2], ("active", RULE))
+        for _ in range(2):  # every retry keeps the rule written again and says why it stops
+            retry = self.mem("tidy-undo", "b1", ok=False)
+            self.assertEqual(retry.returncode, 1)
+            self.assertIn(rid, retry.stdout)
+            self.assertEqual(self.record(rid), again)
+        self.assertFalse(json.loads(self.journal("b1").read_text())["undone"])
+        # Two references to one record made in the batch: a stopped undo resumes and brings both back.
+        lessons = []
+        for text in ("Tables keep units in the caption.", "Tables keep units in the header."):
+            self.mem("add", "durable", "decision", text, "--scope", "project")
+            lessons.append(self.id_of(text))
+        (two,) = self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="s2", new_ref="q")] + [
+            {"kind": "supersede", "old_id": old, "new_ref": "q"} for old in lessons], "b2",
+            convo(("user", SAID_LAST, T1)))["added"]
+        self.assertEqual(self.patched(stop, "tidy-undo", "b2").returncode, 74)
+        self.assertEqual(self.mem("tidy-undo", "b2").returncode, 0)
+        self.assertEqual([self.record(old)[0] for old in lessons], ["active", "active"])
+        self.assertEqual(self.record(two)[0], "superseded")
+
+    def test_an_interrupted_entry_that_cannot_be_settled_keeps_the_journal_open(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
+        after_write = ("real = mem.write_preference\n"
+                       "def wrap(*a, **k):\n    real(*a, **k)\n    os._exit(73)\nmem.write_preference = wrap\n")
+        later = [self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1")]
+        self.assertEqual(self.patched(after_write, *self.tidy_files(later, "b2", convo(("user", SAID_LAST, T2))))
+                         .returncode, 73)
+        doc = json.loads(self.journal("b2").read_text())
+        del doc["ops"][0]["planned"]                                      # an earlier build's entry
+        self.journal("b2").write_text(json.dumps(doc))
+        for _ in range(2):
+            self.assertEqual(self.mem("tidy-undo", "b2", ok=False).returncode, 1)
+            self.assertFalse(json.loads(self.journal("b2").read_text())["undone"])
+        self.assertEqual(self.active()[rid]["body"], LAST)
+        # The same entry stopped before its write: the record is what the batch read, so it closes with 0.
+        before_write = "mem.write_preference = lambda *a, **k: os._exit(72)\n"
+        self.assertEqual(self.patched(before_write, *self.tidy_files(
+            [self.pref_action(body=RULE, quote=SAID, source_key="s1")], "b3", convo(("user", SAID, FUTURE))))
+            .returncode, 72)
+        doc = json.loads(self.journal("b3").read_text())
+        del doc["ops"][0]["planned"]
+        self.journal("b3").write_text(json.dumps(doc))
+        self.assertEqual(self.mem("tidy-undo", "b3").returncode, 0)
+        self.assertEqual(self.active()[rid]["body"], LAST)
+
+    def test_a_body_supersede_takes_the_key_parts_it_leaves_out_from_the_kept_rule(self):
+        cases = (("subject-only", {"source_key": "k1"}), ("audience-only", {"topics": ["field:code"]}),
+                 ("neither", {}))
+        for n, (name, given) in enumerate(cases):
+            (rid,) = self.tidy([self.pref_action(source_key="k1" if name != "subject-only" else "k1",
+                                                 topics=["field:code"])], f"base{n}",
+                               convo(("user", SAID, T1)))["added"]
+            change = {"kind": "supersede", "old_id": rid, "body": f"{LAST} ({name})", "origin": "direct",
+                      "evidence": {"session": "sess-tidy-1", "quote": SAID_LAST}, **given}
+            result = self.tidy([change], f"change{n}", convo(("user", SAID_LAST, T2)))
+            self.assertEqual((result["added"], result["preference_updated"]), ([], [rid]), name)
+            self.assertEqual(self.active()[rid]["topics"], ["field:code"], name)
+            self.mem("tidy-undo", f"change{n}")
+            self.mem("tidy-undo", f"base{n}")
+        (rid,) = self.tidy([self.pref_action(source_key="k1", topics=["field:code"])], "base9",
+                           convo(("user", SAID, T1)))["added"]
+        unknown = {"kind": "supersede", "old_id": rid, "body": LAST, "origin": "direct", "topics": ["field:docs"],
+                   "evidence": {"session": "sess-tidy-1", "quote": SAID_LAST}}
+        result = self.tidy([unknown], "change9", convo(("user", SAID_LAST, T2)))
+        self.assertEqual(result["rejected"][0]["reason"], "preference-key-unknown")   # the subject is only a hash
+        other = {**unknown, "source_key": "k1"}
+        result = self.tidy([other], "change10", convo(("user", SAID_LAST, T2)))
+        (new,) = result["added"]
+        self.assertEqual((self.active()[new]["topics"], self.active()[rid]["body"]), (["field:docs"], RULE))
+
     def test_an_observation_the_user_approved_stays_observed(self):
         choice = {"session": "sess-tidy-1", "question": "Keep it?", "answers": ["기억해 둬"], "note": ""}
         result = self.tidy([self.pref_action(body="Reports open with a one-line answer.", origin="observed",

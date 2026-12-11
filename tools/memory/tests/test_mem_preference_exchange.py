@@ -274,6 +274,70 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
         self.assertFalse([t for t in tags if t.startswith(("preference-said:", "preference-origin:"))])
         self.assertFalse([link for link in links if link.startswith(("evidence:", "approval:"))])
 
+    def test_an_interrupted_write_among_peer_variants_keeps_its_journal_open(self):
+        (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1)["added"]
+        self.sync("a", "b")
+        stop = ("real = mem.write_preference\n"
+                "def wrap(*a, **k):\n    real(*a, **k)\n    os._exit(73)\nmem.write_preference = wrap\n")
+        line = f"[user] {SAID_OTHER}"
+        work = self.root / "work"
+        (work / "cut.json").write_text(json.dumps({"schema_version": 1, "batch_id": "cut", "actions": [
+            {"kind": "add", "type": "preference", "tier": "durable", "body": OTHER, "origin": "direct",
+             "evidence": {"session": "sess-1", "quote": SAID_OTHER}, "source_key": "table-date"}]}))
+        (work / "cut-input.json").write_text(json.dumps({"schema_version": 1, "sessions": [
+            {"harness": "claude", "sid": "sess-1", "text": line, "said": [[0, T2]]}], "user_choices": []}))
+        script = (f"import os, sys\nsys.path.insert(0, {str(MEMORY_DIR)!r})\n"
+                  f"sys.argv = ['mem', 'tidy-apply', {str(work / 'cut.json')!r}, '--input', "
+                  f"{str(work / 'cut-input.json')!r}, '--cwd', {str(self.project)!r}]\n"
+                  "import mem, tidy_apply\n" + stop + "mem.main()\n")
+        cut = subprocess.run([sys.executable, "-c", script], cwd=self.project, env=self.env("a"), text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        self.assertEqual(cut.returncode, 73, cut.stderr)
+        self.assertEqual(self.tidy("b", "b2", LAST, SAID_LAST, T3)["preference_updated"], [rid])
+        self.sync("a", "b", "a")
+        before = json.loads(self.mem("a", "show-conflict", rid, "--json").stdout)["variants"]
+        self.assertEqual(len(before), 2)
+        journal = self.root / "state-a" / "hearting" / "session-tidy" / "runs" / "cut" / "undo.json"
+        for _ in range(2):
+            undo = self.mem("a", "tidy-undo", "cut", ok=False)
+            self.assertEqual(undo.returncode, 1, undo.stdout)
+            self.assertFalse(json.loads(journal.read_text())["undone"])
+        self.assertEqual(json.loads(self.mem("a", "show-conflict", rid, "--json").stdout)["variants"], before)
+
+    def test_independently_issued_addresses_of_one_rule_are_one_conflict_to_settle(self):
+        for first, second in (("a", "b"), ("b", "a")):
+            key = "Maße" if first == "a" else "Größe"
+            old = self.driver("a", (
+                "from pathlib import Path\n"
+                "key = mem.project_key(Path.cwd(), seed=True)\n"
+                f"source = mem.preference_source('project', key, [], {key!r})\n"
+                f"rid = 'preference_' + mem.slugify('preference ' + {key!r}) + '_' + source[5:11]\n"
+                f"mem.write_record('durable', 'project', 'preference', {FIRST!r}, cwd_origin=key, source=source,\n"
+                f"    tags=['preference-origin:direct', 'preference-said:{T1}'], links=['evidence:old'],\n"
+                "    record_id=rid, dedup_body=False, quiet=True)\n"
+                "print(rid)\n"))
+            (new,) = self.tidy("b", f"new-{first}", LAST, SAID_LAST, T4, key=key.upper())["added"]
+            self.assertNotEqual(old, new)
+            self.sync(first, second, first)
+            for name in ("a", "b"):
+                (split,) = [c for c in self.conflicts(name) if c.get("kind") == "split-key"]
+                self.assertEqual(sorted(split["record_ids"]), sorted([old, new]), name)
+            blocked = self.tidy("a", f"blocked-{first}", OTHER, SAID_OTHER, T5, key=key.lower())
+            self.assertEqual(blocked["skipped"][0]["reason"], "preference-conflict")
+            shown = json.loads(self.mem(second, "show-conflict", new, "--json").stdout)["variants"]
+            self.assertEqual(sorted(v["record_id"] for v in shown), sorted([old, new]))
+            partial = self.mem(second, "resolve", new, LAST, "--parents", shown[0]["op_id"], ok=False)
+            self.assertNotEqual(partial.returncode, 0)
+            self.mem(second, "resolve", new, LAST, "--parents", *[v["op_id"] for v in shown])
+            self.sync(second, first, second)
+            for name in ("a", "b"):
+                with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
+                    rows = dict(con.execute("SELECT id, status FROM records WHERE id IN (?, ?)", (old, new)))
+                self.assertEqual(rows, {new: "active", old: "superseded"}, name)   # both kept, one in use
+                self.assertFalse([c for c in self.conflicts(name) if c.get("kind") == "split-key"], name)
+                tags, _links = self.row(name, new)
+                self.assertIn("preference-said:" + T4, tags)
+
     def test_resolving_with_a_pending_variant_keeps_it_pending_and_both_stores_exchange(self):
         (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1)["added"]
         self.sync("a", "b")

@@ -380,13 +380,21 @@ the write is the earlier one. With it, `source` and ID come from scope, project,
 record, another audience stays separate, and an observation never replaces a direct instruction.
 One key is one ID on every store (the subject is compared case-folded): a key keeps the ID any
 store already gave it, an older build's included, and writing a rule's key again after a tidy undo
-brings that ID back (session tidy never brings back a rule a person retired: `preference-retired`). `preference-said:<UTC time>` records when the user said the kept words. A
+brings that ID back (session tidy never brings back a rule a person retired: `preference-retired`).
+Two stores that gave one key different IDs before they met hold it in several active records: `mem
+conflicts` lists that as a `split-key` conflict, `mem show-conflict <id>` shows each record with its
+head, session tidy does not write it (`preference-conflict`), and `mem resolve <id> [words] --parents
+<every head>` keeps `<id>` and retires the others into it in one operation (D-63: no automatic
+winner; a pending record must be consumed first). `preference-said:<UTC time>` records when the user said the kept words. A
 manual write is said now and replaces the body (`mem history <id>` keeps the old body, tags and
 links in the store that replaced it). Session tidy writes only words quoted from its own input,
 timed by the transcript row that holds them (the input's `said` list; an answer's `answered_at`;
 an OpenCode message's own `time_created`, never its `time_updated`, which moves on later edits). It changes a kept
 rule, same ID, only with direct words said later, through `add` with the rule's key or `supersede`
-with its `old_id` and a body: older words, the same words again, an observation, a quote found in rows
+with its `old_id` and a body (a part of the key it leaves out — subject or audience — is the kept
+rule's; another subject or audience given there is another rule, and another audience without a
+subject is refused, `preference-key-unknown`, since a rule's subject survives only in its hashed
+source): older words, the same words again, an observation, a quote found in rows
 of different times or any unknown time leave it (`preference-stale`, `source-exists`,
 `preference-kept`, `preference-order-unknown`), and so do a pending or flagged rule and one with
 unresolved sync variants (`preference-conflict`: D-63 leaves them to `mem resolve`, which keeps the
@@ -398,7 +406,10 @@ words, grounds and time a batch replaced only while the rule, inside that restor
 holds what the batch wrote, strength and pending delivery included (lists compared as sets: an
 exchange may reorder them); a run that stopped before its journal said done is judged by that
 planned state, so a later edit is never taken for its own, and a journal that does not say what
-it wrote leaves its record as it is. A change to a kept rule does not use the batch's ten new
+it wrote leaves its record as it is. An entry whose write may sit among sync variants, or an earlier
+build's entry whose record is no longer what it read, keeps the journal open with its reason
+(`mem tidy-undo` again after `mem resolve`); a resumed undo never takes down a record the batch
+added that was written again since. A change to a kept rule does not use the batch's ten new
 records. Times compare as UTC: in one session the harness's own clock orders its rows; across
 sessions and servers the order is only as good as their clocks agree. One `route:<id>` link of this
 session's own route fills a missing `field:`/`unit:` even among several routes.

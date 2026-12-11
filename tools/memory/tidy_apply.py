@@ -460,6 +460,32 @@ class Batch:
                 "said": said.pop() if len(said) == 1 else None,
                 "source": self.mem.preference_source("project", self.pkey, topics, subject)}, ""
 
+    def _kept_key(self, action: dict, pref: dict):
+        """For a body ``supersede`` of a kept rule: ``(old_id, "")`` when it names that rule, the parts it
+        leaves out (subject, audience) taken from ``old_id``; ``(None, "")`` when it names another rule
+        (``pref`` then holds that rule's key); ``(None, reason)`` when the key cannot be known. A rule's
+        subject is kept only in its hashed source, so an omitted subject is known only as the old one."""
+        mem, old_id = self.mem, action["old_id"]
+        con = mem.get_con()
+        try:
+            source, topics = con.execute("SELECT source, topics FROM records WHERE id=?", (old_id,)).fetchone()
+        finally:
+            con.close()
+        old_topics = json.loads(topics or "[]")
+        given = action.get("topics") or old_topics
+        audience = mem.preference_source("project", self.pkey, given, "") == \
+            mem.preference_source("project", self.pkey, old_topics, "")
+        if action.get("source_key"):
+            named = mem.preference_source("project", self.pkey, given, action["source_key"])
+        elif audience:
+            named = source
+        else:
+            return None, "preference-key-unknown"  # another audience, and the subject only the old hash knows
+        if named == source:
+            return old_id, ""
+        pref.update(source=named, topics=given, subject=action["source_key"])
+        return None, ""
+
     def _write_preference(self, action: dict, pref: dict, label: str, target: Optional[str] = None,
                           room: int = 1):
         """The one keyed preference write: a new rule (journal ``add``; only with ``room`` left among the
@@ -482,9 +508,10 @@ class Batch:
         links = pref["links"] + ["tidy-batch:" + self.batch_id]
         if found:
             op = self.journal.intent(op="update", id=found, source=source, before=before,
-                                     body_sha=_sha(mem.sanitize(action["body"])[0]))
+                                     body_sha=_sha(mem.sanitize(action["body"])[0]), planned=None)
         else:
-            op = self.journal.intent(op="add", source=source, tier="durable", type="preference", via=label)
+            op = self.journal.intent(op="add", source=source, tier="durable", type="preference", via=label,
+                                     planned=None)  # filled just before the write; still None: never written
         keep = {"strength": before["strength"], "delivery_state": before["delivery_state"]} if found else {}
 
         def plan(planned):
@@ -600,11 +627,11 @@ class Batch:
                 if pref is None:
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
                     continue
-                named = action.get("source_key") or action.get("topics")
-                if keyed and not (named and pref["source"] != _source_of(mem, action["old_id"])):
-                    target = action["old_id"]
-                # A kept rule named with another subject or audience is not this rule: that one is written
-                # (or updated) by its own key and the rule named by ``old_id`` stays as it is.
+                if keyed:
+                    target, why = self._kept_key(action, pref)
+                    if why:
+                        self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
+                        continue
             if pref is None and remaining <= 0:
                 self.result["discarded_over_budget"] += 1
                 continue
@@ -860,16 +887,19 @@ def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
     write, so a later edit is never taken for this batch's (None: the journal cannot say)."""
     keyed = str(op.get("source") or "").startswith("pref:")
     if op["op"] in ("add", "update") and keyed:
-        rid = op.get("id")
-        if not rid:
-            where = ("tier='durable' AND scope='project' AND type='preference' AND source=? AND cwd_origin=?")
-            row = con.execute(f"SELECT id FROM records WHERE {where} ORDER BY status!='active', id LIMIT 1",
-                              (op.get("source"), pkey)).fetchone()
-            rid = row[0] if row else None
+        rid, conflicted = mem._preference_address(con, "project", pkey, op.get("source"), op.get("id"))
+        rid = op.get("id") or rid
         now = _state(con, rid)
+        if conflicted or _in_v2_conflict(con, rid):
+            op["unsettled"] = "conflict"  # the write may sit among sync variants: nothing here can tell
+            return False
         if now and "tidy-batch:" + batch_id in now["links"]:
             op["id"], op["after"], op["written"] = rid, _digest(con, rid), op.get("planned")
             return True
+        if "planned" not in op and (now is not None if op["op"] == "add" else _rule(now) != _rule(op["before"])):
+            # An earlier build's entry carries no link: a record that is no longer what the batch read
+            # may hold its committed write. Keep the journal open rather than call it undone.
+            op["unsettled"] = "unknown"
         return False
     if op["op"] == "add":
         found = mem.find_by_source(op.get("tier"), "project", op.get("type"), op.get("source"),
@@ -893,6 +923,14 @@ def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
     return False
 
 
+def _in_v2_conflict(con, rid: Optional[str]) -> bool:
+    try:
+        return bool(rid) and con.execute("SELECT 1 FROM sync_conflicts WHERE record_id=? AND resolved_by IS NULL",
+                                         (rid,)).fetchone() is not None
+    except Exception:  # noqa: BLE001 - an old schema has no sync tables
+        return False
+
+
 def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> Optional[str]:
     """Reason undo must refuse (something changed the records after the batch), else None."""
     t = st._ui_translator()
@@ -901,7 +939,14 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
         for op in journal.doc["ops"]:
             if op.get("state") == "intent" and _adopt(mem, con, op, pkey, journal.doc.get("batch_id")):
                 op["state"] = "done"
+            unsettled = op.pop("unsettled", None)
+            if unsettled:  # the journal stays open for a later undo
+                return t("tidy.undo.conflict" if unsettled == "conflict" else "tidy.undo.unknown_state",
+                         record=op.get("id") or op.get("source"))
         done = [op for op in journal.doc["ops"] if op.get("state") == "done"]
+        for op in done:
+            if op["op"] in ("add", "update") and _in_v2_conflict(con, op.get("id")):
+                return t("tidy.undo.conflict", record=op["id"])
         # Only a record's last op in this batch must still hold; undoing that one brings the earlier back.
         last = {rid: op["seq"] for op in done for rid in (op.get("id"), op.get("old_id"), op.get("new_id")) if rid}
         for op in done:
@@ -983,8 +1028,17 @@ def _restore_update(mem, op: dict, pkey: str, cwd: str) -> bool:
     return rid == op["id"]
 
 
-def _takedown(mem, rid: str, marker: str, op: Optional[dict] = None) -> tuple:
-    """Retire a row once, checking an add's journal evidence inside the write."""
+def _taken_down(mem, rid: str, marker: Optional[str]) -> bool:
+    con = mem.get_con()
+    try:
+        now = _digest(con, rid)
+    finally:
+        con.close()
+    return bool(now and marker and now["status"] == "superseded" and now["superseded_by"] == marker)
+
+
+def _takedown(mem, rid: str, marker: str, op: Optional[dict] = None, expect: Optional[dict] = None) -> tuple:
+    """Retire a row once, checking an add's journal evidence (or the ``expect`` digest) inside the write."""
     con = mem.get_con()
     try:
         now = _digest(con, rid)
@@ -992,7 +1046,8 @@ def _takedown(mem, rid: str, marker: str, op: Optional[dict] = None) -> tuple:
         con.close()
     if now and now["status"] == "superseded" and now["superseded_by"] == marker:
         return True, ""
-    guard = (lambda c: not _matches_journal_write(c, op)) if op is not None else None
+    guard = ((lambda c: not _matches_journal_write(c, op)) if op is not None
+             else (lambda c: _digest(c, rid) != expect) if expect else None)
     return _quiet(mem.supersede, rid, marker, guard=guard)
 
 
@@ -1026,7 +1081,8 @@ def undo_batch(mem, batch_id: str) -> tuple:
     if needs_marker and not marker:
         return 1, _tidy_line(t, batch_id, t("tidy.undo.no_marker"))
     restored, deferred = 0, []
-    added_here = {op["id"] for op in ops if op["op"] == "add"}
+    # Every record this batch added, its add already undone on an earlier run included.
+    added_here = {op["id"] for op in journal.doc["ops"] if op["op"] == "add" and op.get("state") in ("done", "undone")}
     for op in reversed(ops):
         if op["op"] == "supersede" and op["new_id"] in added_here:
             deferred.append(op)  # its successor is taken down by its own add's undo; the old comes back after
@@ -1038,7 +1094,8 @@ def undo_batch(mem, batch_id: str) -> tuple:
             ok = _restore_update(mem, op, pkey, cwd)
             fail = "" if ok else t("tidy.undo.changed", record=op["id"])
         elif op["op"] == "supersede":
-            ok, text = _takedown(mem, op["new_id"], marker)
+            new_after = (op.get("after") or {}).get("new")
+            ok, text = _takedown(mem, op["new_id"], marker, expect=new_after)
             if ok:
                 ok, text = _quiet(mem.activate, op["old_id"])
             fail = "" if ok else t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
@@ -1052,12 +1109,15 @@ def undo_batch(mem, batch_id: str) -> tuple:
         restored += 1
         journal.flush()
     for op in deferred:
-        ok, text = _takedown(mem, op["new_id"], marker)
+        # Its successor came from this batch and its own undo took it out of use: the old one comes back
+        # only while that still holds (a record written again since is a later edit and stays).
+        ok, text = _taken_down(mem, op["new_id"], marker), ""
         if ok:
             ok, text = _quiet(mem.activate, op["old_id"])
         if not ok:
             journal.flush()
-            fail = t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
+            fail = (t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100]) if text
+                    else t("tidy.undo.changed", record=op["new_id"]))
             return 1, _tidy_line(t, batch_id, t("tidy.undo.stopped", count=restored, failure=fail, batch=batch_id))
         op["state"] = "undone"
         restored += 1

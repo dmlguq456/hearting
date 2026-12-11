@@ -1700,9 +1700,12 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
         record_id = f"preference_{slugify('preference ' + subject)}_{source[5:11]}"
     con = get_con()
     try:
-        record_id = _preference_address(con, scope, cwd_origin, source, record_id)[0]
+        record_id, split = _preference_address(con, scope, cwd_origin, source, record_id)
     finally:
         con.close()
+    if split and not ordered and not quiet:
+        sys.stderr.write(f"[preference] this rule is kept in several records; `mem conflicts` lists them and "
+                         f"`mem resolve {record_id} --parents …` settles it\n")
     clean, outcome = sanitize(body)[0], ["written"]
 
     def planned(prev):
@@ -1787,9 +1790,35 @@ def _preference_address(con, scope, cwd_origin, source, fallback):
     where, params = "tier='durable' AND type='preference' AND scope=? AND source=?", [scope, source]
     if scope == "project":
         where, params = where + " AND cwd_origin=?", params + [cwd_origin]
-    row = con.execute(f"SELECT id FROM records WHERE {where} ORDER BY status!='active', id LIMIT 1",
-                      params).fetchone()
-    return (row[0] if row else fallback), False
+    rows = con.execute(f"SELECT id, status FROM records WHERE {where} ORDER BY status!='active', id",
+                       params).fetchall()
+    # Two stores that gave one key different ids before they met hold it in several active records:
+    # that is a conflict a person settles (``mem resolve``), never a silent pick.
+    return (rows[0][0] if rows else fallback), sum(1 for row in rows if row[1] == "active") > 1
+
+
+def _split_keys(con, visible, rid=None):
+    """``[{"project_key", "source", "ids"}]`` of the keyed preferences held by several active records
+    in ``visible`` projects (only the key holding ``rid`` when given)."""
+    groups = {}
+    for scope, origin, source, record in con.execute(
+            "SELECT scope, cwd_origin, source, id FROM records WHERE type='preference' AND tier='durable' "
+            "AND status='active' AND source LIKE 'pref:%' ORDER BY id"):
+        groups.setdefault(("global" if scope == "global" else origin, source), []).append(record)
+    return [{"project_key": project, "source": source, "ids": ids}
+            for (project, source), ids in sorted(groups.items())
+            if len(ids) > 1 and project in visible and (rid is None or rid in ids)]
+
+
+def _split_variants(con, split):
+    """One variant per active record of a split key: its frontier head (``record:<id>`` without one)."""
+    out = []
+    for record in split["ids"]:
+        heads = [row[0] for row in con.execute("SELECT op_id FROM sync_frontier WHERE record_id=? ORDER BY op_id",
+                                               (record,))] or ["record:" + record]
+        out += [{"project_key": split["project_key"], "op_id": head, "diagnostic_id": "split-key",
+                 "provisional": False, "record_id": record, "state": _record_state(con, record)} for head in heads]
+    return out
 
 
 # ---------- index ----------
@@ -5310,18 +5339,22 @@ def conflicts(json_output=False):
             "GROUP BY project_key,record_id ORDER BY project_key,record_id",
             visible,
         ).fetchall()
+        splits = _split_keys(con, visible)
     finally:
         con.close()
     data = [{"project_key": row[0], "record_id": row[1],
              "variants": row[2], "provisional_variants": row[3]} for row in rows]
+    data += [{"project_key": item["project_key"], "record_id": item["ids"][0], "variants": len(item["ids"]),
+              "provisional_variants": 0, "kind": "split-key", "record_ids": item["ids"]} for item in splits]
     if json_output:
         print(json.dumps({"count": len(data), "conflicts": data},
                          sort_keys=True, ensure_ascii=False))
     else:
         print(f"# unresolved conflicts ({len(data)})")
         for item in data:
+            same = f"  one rule in {', '.join(item['record_ids'])}" if item.get("kind") == "split-key" else ""
             print(f"  {item['record_id']}  variants={item['variants']}  "
-                  f"project={item['project_key']}")
+                  f"project={item['project_key']}{same}")
     return len(data)
 
 
@@ -5338,12 +5371,14 @@ def show_conflict(rid, json_output=False):
             f"AND project_key IN ({placeholders}) ORDER BY op_id",
             (rid, *visible),
         ).fetchall()
+        split = [] if rows else _split_keys(con, visible, rid)
+        variants = _split_variants(con, split[0]) if split else []
     finally:
         con.close()
-    variants = [{"project_key": row[0], "op_id": row[1],
-                 "diagnostic_id": row[2], "provisional": bool(row[3]),
-                 "state": protocol_v2.canonical_loads(bytes(row[4]))}
-                for row in rows]
+    variants += [{"project_key": row[0], "op_id": row[1],
+                  "diagnostic_id": row[2], "provisional": bool(row[3]),
+                  "state": protocol_v2.canonical_loads(bytes(row[4]))}
+                 for row in rows]
     if not variants:
         print(f"[conflict] unresolved visible conflict not found: {rid}")
         return False
@@ -5377,6 +5412,10 @@ def resolve_conflict(rid, body=None, *, parents=None, headline=None, aliases=Non
             (rid, *visible),
         ).fetchall()
         if not rows:
+            split = _split_keys(con, visible, rid)
+            if split:
+                return _resolve_split(con, rid, split[0], body, parents, headline=headline, aliases=aliases,
+                                      entities=entities, topics=topics, artifact_refs=artifact_refs)
             print(f"[resolve] unresolved visible conflict not found: {rid}")
             return False
         projects = {item[0] for item in rows}
@@ -5389,22 +5428,7 @@ def resolve_conflict(rid, body=None, *, parents=None, headline=None, aliases=Non
             return False
         row = next((item for item in rows if item[2]), rows[-1])
         variants = [dict(protocol_v2.canonical_loads(bytes(item[3]))) for item in rows]
-        chosen = [index for index, item in enumerate(variants) if body is not None and item.get("body") == body]
-        state = variants[chosen[0]] if chosen else dict(protocol_v2.canonical_loads(bytes(row[3])))
-        if any(str(tag).startswith((ORIGIN_TAG, SAID_TAG)) for tag in state.get("tags") or ()):
-            # A preference keeps only the time and grounds its chosen words really have: one variant's own,
-            # a time all same-worded variants share, none for words written here.
-            said = {_said_of(variants[index].get("tags")) for index in chosen}
-            if chosen:
-                state["links"] = sorted({link for index in chosen for link in variants[index].get("links") or ()})
-            if len(said) > 1 or (body is not None and not chosen):
-                state["tags"] = [tag for tag in state.get("tags") or () if not str(tag).startswith(
-                    (SAID_TAG,) if chosen else (SAID_TAG, ORIGIN_TAG))]
-            if body is not None and not chosen:
-                state["links"] = [link for link in state.get("links") or ()
-                                  if not str(link).startswith(("evidence:", "approval:"))]
-        if any(item.get("delivery_state") == "pending" for item in variants):
-            state["delivery_state"], state["expires"] = "pending", None  # D-63: pending holds across the frontier
+        state = _settled_state(variants, body, dict(protocol_v2.canonical_loads(bytes(row[3]))))
         # Before the first successful rename, resolve in the preserved address;
         # the next ordinary sync can then rekey this now-settled record.
         project_addresses = sync_v2.project_aliases(con, pkey)
@@ -5447,6 +5471,71 @@ def resolve_conflict(rid, body=None, *, parents=None, headline=None, aliases=Non
         raise
     finally:
         con.close()
+
+
+def _settled_state(variants, body, fallback):
+    """The state an explicit resolution starts from: the variant whose words ``body`` names, else
+    ``fallback``. A preference keeps only the time and grounds its chosen words really have (one
+    variant's own, a time all same-worded variants share, none for words written at the resolve);
+    a pending variant keeps the result pending (D-63)."""
+    chosen = [index for index, item in enumerate(variants) if body is not None and item.get("body") == body]
+    state = dict(variants[chosen[0]]) if chosen else dict(fallback)
+    if any(str(tag).startswith((ORIGIN_TAG, SAID_TAG)) for tag in state.get("tags") or ()):
+        said = {_said_of(variants[index].get("tags")) for index in chosen}
+        if chosen:
+            state["links"] = sorted({link for index in chosen for link in variants[index].get("links") or ()})
+        if len(said) > 1 or (body is not None and not chosen):
+            state["tags"] = [tag for tag in state.get("tags") or () if not str(tag).startswith(
+                (SAID_TAG,) if chosen else (SAID_TAG, ORIGIN_TAG))]
+        if body is not None and not chosen:
+            state["links"] = [link for link in state.get("links") or ()
+                              if not str(link).startswith(("evidence:", "approval:"))]
+    if any(item.get("delivery_state") == "pending" for item in variants):
+        state["delivery_state"], state["expires"] = "pending", None  # D-63: pending holds across the frontier
+    return state
+
+
+def _resolve_split(con, rid, split, body, parents, *, headline=None, aliases=None, entities=None,
+                   topics=None, artifact_refs=None):
+    """Settle one key held by several active records (inside the caller's transaction): ``rid`` keeps
+    the chosen words and the others are retired into it by one supersede operation that names every
+    record's head. Every record stays in the history; a pending one must be consumed first."""
+    variants = _split_variants(con, split)
+    if sorted(set(parents or [])) != sorted(item["op_id"] for item in variants):
+        print(f"[resolve] refused (complete-frontier-required): {rid}")
+        return False
+    states = {item["record_id"]: dict(item["state"]) for item in variants}
+    if any(state.get("delivery_state") == "pending" for state in states.values()):
+        print(f"[resolve] refused (pending-delivery record; consume it first): {rid}")
+        return False
+    state = _settled_state(list(states.values()), body, states[rid])
+    old_body = state["body"]
+    body = old_body if body is None else body
+    state.update({"id": rid, "body": body, "updated": today(), "last_accessed": today(), "status": "active",
+                  "canonical_id": rid, "superseded_by": None})
+    if headline is not None:
+        state["headline"] = headline
+    elif body != old_body:
+        state["headline"] = _default_headline(body)
+    for name, value in (("aliases", aliases), ("entities", entities),
+                        ("topics", topics), ("artifact_refs", artifact_refs)):
+        if value is not None:
+            state[name] = sorted(set(value))
+    _validate_apid_state(state.get("entities", []), state.get("artifact_refs", []))
+    _materialize_fold_state(con, rid, state)
+    others = [record for record in split["ids"] if record != rid]
+    for record in others:
+        con.execute("UPDATE records SET status='superseded',canonical_id=?,superseded_by=?,updated=? WHERE id=?",
+                    (rid, rid, today(), record))
+        _sync_capsule_row(con, record)
+    namespace = _state_namespace(_record_state(con, rid))
+    operation = _capture_v2_operation(
+        con, "supersede", post_ids=[*others, rid],
+        edges={record: {"source": record, "target": rid, "scope": namespace} for record in others},
+        reason="explicit-split-key-resolution")
+    con.commit()
+    print(f"[resolve] {rid} keeps the rule; {', '.join(others)} retired into it → {operation['op_id']}")
+    return True
 
 
 def replica_status(json_output=False):
