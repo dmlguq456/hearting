@@ -304,6 +304,10 @@ const cellsOf=y=>{const line=term.buffer.active.getLine(y),out=[];for(let x=0;x<
 const screen=async()=>{await whole();return Array.from({length:rows},(_,y)=>cellsOf(y).join('').trimEnd());};
 const at=async needle=>{await whole();for(let y=0;y<rows;y++){const c=cellsOf(y),where=[];let text='';
   c.forEach((ch,x)=>{for(const _ of ch)where.push(x);text+=ch;});const m=needle instanceof RegExp?needle.exec(text):null,i=needle instanceof RegExp?(m?m.index:-1):text.indexOf(needle);if(i>=0)return {x:where[i],y};}return null;};
+// A press aims at the layout the host will hit-test when it reads the press, which may be one redraw
+// past the screen scanned here (after a popup closes the panel settles a few rows lower within a
+// frame or two): take the spot only once two scans a poll apart agree, never a transient row.
+const stillAt=async needle=>{let spot=await at(needle);for(let i=0;i<400&&spot;i++){await sleep(50);const next=await at(needle);if(next&&next.x===spot.x&&next.y===spot.y)return spot;spot=next;}return spot;};
 const until=async(test,what,ms=20000)=>{const began=Date.now();while(Date.now()-began<ms){const s=await screen();if(test(s))return {s,ms:Date.now()-began};await sleep(25);}
   throw Error('never '+what+'\n'+(await screen()).join('\n'));};
 const has=word=>s=>s.some(line=>word instanceof RegExp?word.test(line):line.includes(word));
@@ -528,8 +532,9 @@ const checks={};
     // (Both records fit the popup, so it stands at its top: the first row is the newest record's head.)
     checks.first_row=body(r.s)[0];
     await close();
-    // The head opens it too; ←→ walk the sections (MEM is the last).
-    const head=await at(/MEM +› │/);await press(head.x+2,head.y,0);
+    // The head opens it too; ←→ walk the sections (MEM is the last). The panel is still settling
+    // from the close above, so the press waits for the head's row to stand twice (stillAt).
+    const head=await stillAt(/MEM +› │/);await press(head.x+2,head.y,0);
     r=await until(popupHas('MEMREC_ONE_END'),'the MEM popup from its head');checks.head_first=body(r.s)[0];
     await key('\x1b[D',300);r=await until(s=>{const b=box(s);return !!b&&b.rows[0].includes('MESSAGES')||!!b&&!b.rows[0].includes('MEM');},'a section before MEM');
     await key('\x1b[C',300);r=await until(popupHas('MEMREC_ONE_END'),'MEM again by →');checks.walk=true;
