@@ -29,12 +29,16 @@ _MAX_TAIL_BYTES = 1024 * 1024
 # (route_authority.HANDOFF_RE), so no surface reads a child as finished while
 # another calls it malformed.
 _HANDOFF_RE = HANDOFF_RE
-_CAPACITY_RE = re.compile(
+_LIMIT_PATTERN = (
     r"(?:reached|hit) your .{0,80}limit|"
     r"session limit|usage limit|weekly limit|rate limit(?:ed)?|"
-    r"model.{0,80}at capacity|insufficient quota",
-    re.I,
+    r"insufficient quota"
 )
+# Limit evidence proper: a usage/session/weekly/rate-limit wording (or the
+# 429 status handled before the text scan). The bare "model at capacity"
+# overload sentence is NOT limit evidence on its own (see the guard below).
+_LIMIT_EVIDENCE_RE = re.compile(_LIMIT_PATTERN, re.I)
+_CAPACITY_RE = re.compile(_LIMIT_PATTERN + r"|model.{0,80}at capacity", re.I)
 _AUTH_RE = re.compile(
     r"authentication_error|invalid api key|not logged in|unauthorized|forbidden",
     re.I,
@@ -160,7 +164,7 @@ def _api_status(value: object) -> str:
         for key, raw in item.items():
             if isinstance(raw, dict):
                 pending.append(raw)
-            elif key in {"api_error_status", "status", "status_code", "http_status"}:
+            elif key in {"api_error_status", "status", "status_code", "http_status", "statusCode"}:
                 normalized = str(raw).strip()
                 if normalized.isdigit():
                     return normalized
@@ -276,7 +280,13 @@ def classify_runtime_failure(
     # like "Selected model is at capacity"; `_CAPACITY_RE`'s
     # `model.{0,80}at capacity` alternative flips it to `dead-capacity`, and a
     # consumer blocks that verdict for an hour.
-    if not structured_code and _CAPACITY_RE.search(text):
+    # The raw message-only shapes (a bare Codex `turn.failed`, a direct
+    # OpenCode `error` row) carry no structured code at all, so the same
+    # invariant applies by evidence instead: for those runtimes the bare
+    # overload sentence without limit wording (a 429 already returned above)
+    # stays runtime; only limit evidence seals capacity.
+    if not structured_code and _CAPACITY_RE.search(text) and (
+            runtime not in {"codex", "opencode"} or _LIMIT_EVIDENCE_RE.search(text)):
         return SupervisorTerminal(
             "dead-capacity",
             "capacity",
@@ -454,7 +464,7 @@ def latest_codex_turn_failure(rows: list[dict[str, Any]]) -> dict[str, Any] | No
     """Locate a structured failure of the latest turn only."""
     for row in reversed(rows):
         event = row.get("type")
-        if event == "dispatch.supervisor.turn.failed":
+        if event in {"dispatch.supervisor.turn.failed", "turn.failed"}:
             return row
         if event in {"turn.completed", "turn.started", "dispatch.supervisor.turn.started"} or (
                 event == "dispatch.supervisor.turn.completed" and row.get("status") == "completed"):
@@ -481,8 +491,19 @@ def codex_turn_failure_terminal(payload: dict[str, Any]) -> SupervisorTerminal:
         http_status = codex_error_info.get("http_status")
         structured_code = kind if isinstance(kind, str) else ""
         status = str(http_status) if isinstance(http_status, int) else ""
+    error = payload.get("error")
+    error_text = ""
+    if isinstance(error, dict):
+        error_text = str(error.get("message") or "")
+        if not status:
+            for key in ("http_status", "status", "statusCode", "status_code"):
+                if isinstance(error.get(key), int):
+                    status = str(error[key])
+                    break
+    elif isinstance(error, str):
+        error_text = error
     text = "\n".join(
-        str(payload.get(key) or "") for key in ("message", "additional_details")
+        [*(str(payload.get(key) or "") for key in ("message", "additional_details")), error_text]
     )
     terminal = classify_runtime_failure(
         "codex",
@@ -870,7 +891,7 @@ def classify_supervisor_rows(
             sid = last["sessionID"]
             if isinstance(sid, str) and all(row.get("sessionID") in (None, sid) for row in rows):
                 terminal = classify_session_result(last, 70, runtime="opencode")
-                if content_refusal(terminal.provider_failure_kind):
+                if content_refusal(terminal.provider_failure_kind) or terminal.failure_class == "capacity":
                     return terminal
                 native_kind = terminal.provider_failure_kind   # other kinds keep the verdict below
         # R1 (Gap 1): last step_finish.reason=="stop" is the exact opencode
