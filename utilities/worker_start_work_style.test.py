@@ -193,7 +193,7 @@ class WorkStylePromptTest(unittest.TestCase):
             prompt, _ = self.prompt(harness, unit="dev/frontend", worker_type="stage", route=self.route(), node="execute")
             self.assertIn("WS-REPO-HERE", prompt, harness)
             self.assertNotIn("WS-REPO-ELSEWHERE", prompt)
-            self.assertIn("matched: field:code, repo:" + key, prompt)
+            self.assertIn("matched: field:code, repo:sha256:", prompt)
 
     def test_a_staged_unit_gets_its_unit_and_field_records_first_and_only_those(self):
         route = self.route()

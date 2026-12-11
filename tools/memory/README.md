@@ -287,9 +287,23 @@ prints nothing when no label matches or the lookup fails. Without `--topic` its
 output differs only by the matched-condition tail on each record line.
 
 A labelled record may state three kinds of condition: `unit:`, `field:`, and
-`repo:<project key>` (the same key a project record's origin uses, for a rule that
+`repo:<project key>` (the key `mem` gives a project record's origin, for a rule that
 holds in one repository only; no `repo:` label means every repository, as before).
-All kinds a record states must hold, for a record found by a declared query as well as by a label; several values of one kind are alternatives. The `repo:` value is stored whole (case kept, up to 1,024 characters, where other topics stop at 160) and compared exactly, so two keys that differ only by case, or only after a long shared prefix, are two repositories; a value an older install clipped never equals the longer key and holds for none.
+All kinds a record states must hold, for a record found by a declared query as well as
+by a label; several values of one kind are alternatives.
+
+`mem add --topic repo:<project key>` (and `resolve --topic`) stores the target as
+`repo:sha256:<24 hex>`: short and lowercase, so the topic normalization every install
+applies (160 characters, case-folded de-duplication), exchange, a same-source update
+on an older install, and dump restore all keep it whole, and keys that differ only by
+case or after a long shared prefix stay different repositories. A raw `repo:<key>`
+that a writer without the digest left counts only when it is shorter than the
+160-character cap; at the cap it may be a clipped longer key and holds for no
+repository. `repo:` is a filter the reading install honors: an older install ignores
+it and delivers the record wherever its other labels match, so the boundary every
+install enforces is still a project record (`scope=project`, its origin). No existing
+record is re-targeted by this.
+
 The worker answers only the kinds it knows: a single owner carries a field and no
 unit, a frame carries a unit and (today) no field, the project is always known. A
 kind the worker cannot answer never drops the record, so a record that names both
@@ -298,30 +312,42 @@ direct instruction (`preference-origin:direct` in the record's tags), then a rec
 with no stated origin, then an observation (`preference-origin:observed`); inside a
 rank, `unit:` before `field:`, then strength and update order. A record that does
 not fit the four bodies or 6 KB is kept as one `- [tier/type] <id> <title> · <why>`
-line (at most eight, then an exact count of the qualifying records not listed) that always keeps its
-room inside the byte cap and is never cut mid-line, so a short instruction behind long ones is not
-lost. A declared query's hits are judged in rank order without a fixed window, so rejected hits
-never push out an eligible one. Body lines are indented two spaces. A record line reads `## [tier/type] <id> (scope) · matched: <labels> [· direct|observed]`;
-the stored worker prompt therefore shows why each record arrived.
+line (at most eight, then an exact count of the qualifying records not listed) that
+always keeps its room inside the byte cap and is never cut mid-line; when the cap is
+too small for even one whole line, the block is the heading and that count. A declared
+query's hits are judged in rank order without a fixed window, so rejected hits never
+push out an eligible one. Body lines are indented two spaces. A record line reads
+`## [tier/type] <id> (scope) · matched: <labels> [· direct|observed]`, and the
+assembly closes the block with `# End of saved preferences for attempt <attempt id>`;
+the stored worker prompt therefore shows what each attempt was given and why.
+
 `python3 utilities/workflow-supervisor.py status --route <id> --memory [--attempt <id>]`
-reads those stored prompts back (read-only) and lists, per attempt, the records it
-carried, whether each came as a body or a title, why, whether the attempt launched
-(a prompt is written before launch), and one state line per record:
-`<record>; <text>; <recipient>`. `<record>` is the current row against the lookup's
-fences (`active`, `expired`, `superseded by <id>`, `withheld (flagged)`, `not found`).
-`<text>` compares what the prompt carried: a whole body `unchanged`/`changed since
-delivery`, a body the renderer cut only as `delivered excerpt unchanged; full text not
-compared`, a title or older prompt by the record's date. `<recipient>` says whether the
-record's conditions still hold for that attempt's labels and worktree project (`still`
-/ `no longer qualifies for this recipient`, or `unknown` once the worktree is gone).
-Only the bootstrap section the assembly wrote is read (its heading up to the empty line
-before the assignment or a frame's goal); a quoted copy elsewhere is not, two such
-sections claim nothing (`evidence ambiguous`), and a block from before the indented
-format lists its ids as unconfirmed (`evidence older-format`). No record text or label
-leaves the status. A pruned or unreadable prompt or log is that attempt's own
-`prompt-not-kept`/`prompt-unreadable`. `--attempt <id>` alone resolves the attempt's
-route through the same lookup `--route` accepts (a stale recorded path falls back to
-the route id; a settled row in the registry archive is read there, not restored).
+is for the person and the main session (the adopted direction): a registered worker
+(the session-tidy worker markers or `AGENT_SESSION_ROLE` owner/worker/auxiliary/reviewer)
+gets exit 64 for `--memory`/`--attempt`, in text and JSON alike, and keeps the ordinary
+`status`. It reads the stored prompts back (read-only) and lists, per attempt, the
+records carried, whether each came as a body or a title, why, the launch evidence the
+registry holds (`launched`: true once the launch fence recorded `launch_started=1`,
+false for a typed never-launched or reaped-before-publish outcome, else unknown; a log
+or prompt file is not start evidence, since both are written before launch), and one
+state line per record: `<record>; <text>; <recipient>`. `<record>` is the current row
+against the lookup's fences (`active`, `expired`, `superseded by <id>`,
+`withheld (flagged)`, `not found`). `<text>` compares what the prompt carried: a whole
+body `unchanged`/`changed since delivery`, a body the renderer cut only as
+`delivered excerpt unchanged; full text not compared`, a title or older prompt by the
+record's date. `<recipient>` says whether the record's conditions still hold for that
+attempt's labels and worktree project (`still` / `no longer qualifies for this
+recipient`, or `unknown` once the worktree is gone). Evidence levels: `current` is the
+block the assembly closed with that attempt's id, which no task text can carry, so a
+quoted copy is never read as delivered; `older-format` is a prompt from before that
+closing line whose one bootstrap section holds the older renderer's record headers
+(unconfirmed: its unindented bodies could hold look-alike lines); `ambiguous` (two such
+sections) and `none` claim nothing. What the model then read and used is not observed.
+No record text or label leaves the status. A pruned or unreadable prompt is that
+attempt's own `prompt-not-kept`/`prompt-unreadable`. `--attempt <id>` alone resolves
+the attempt's route through the same lookup `--route` accepts (a stale recorded path
+falls back to the route id; a settled row in the registry archive is read there, not
+restored).
 The runtime calls it with the node's `unit:` label and the route's `field:` label
 when it assembles a worker prompt (a route's one-shot owner: the field label only; an owner that runs stages: none); records tagged with those labels, attached read-only, are not automatic
 memory injection (2026-11-17 user direction).

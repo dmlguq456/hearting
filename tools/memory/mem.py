@@ -109,7 +109,8 @@ from mem_base import (  # noqa: F401
     _utf8_prefix, _v2_restore_candidate, _validate_apid_state,
     _validate_repository_apply_group, _validate_repository_undo_group,
     _visible_conflict_projects, _with_lineage_access, _write_actor, _WRITE_EVENT_CWD_UNSET,
-    ApidCapacityError, artifact_root, AUTO_DUMP_MSG_PREFIX, BOOTSTRAP_MAX_RESULTS,
+    ApidCapacityError, artifact_root, AUTO_DUMP_MSG_PREFIX, BOOTSTRAP_MAX_RESULTS, canonical_repo_topics,
+    repo_topic,
     BOOTSTRAP_MAX_UTF8_BYTES, BOOTSTRAP_TYPE_FENCE, CANDIDATE_BODY_MAX_CHARS,
     CANDIDATE_BODY_MIN_BYTES, CANDIDATE_BODY_MIN_GAP, CANDIDATE_HOOK_STDIN_SECONDS,
     CANDIDATE_MAX_FTS_TERMS, CANDIDATE_MAX_QUERY_CHARS, CANDIDATE_MAX_RESULTS,
@@ -1353,9 +1354,11 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     """DB write primitive: one write, one connection, one transaction.
 
     ``auto_topics`` are labels the runtime offers (not the caller's ``topics``): they are
-    merged into a record's topics, never replacing its existing or given ones.
+    merged into a record's topics, never replacing its existing or given ones. A given
+    ``repo:<project key>`` is stored in its digest form (``canonical_repo_topics``).
     """
     assert tier in TIERS and scope in SCOPES
+    topics = canonical_repo_topics(topics)
     ok, why = quality_ok(body)
     if not ok:
         if not quiet:
@@ -2133,9 +2136,8 @@ def _bootstrap_origin(raw_tags):
 def _bootstrap_stated(raw_topics):
     """``{kind: values}`` a record states, read from its own topics in the same row as its body.
 
-    ``unit:``/``field:`` values casefold like the topic index; a ``repo:`` value keeps the project
-    key exactly as the storage normalization kept it (case and length). A value that storage had to
-    clip never equals a longer key, so an ambiguous clipped label holds for no repository.
+    ``unit:``/``field:`` values casefold like the topic index; a ``repo:`` value is kept as stored:
+    the digest form a local write produces, or a raw key an older writer left (see ``_bootstrap_known``).
     """
     stated = {}
     for item in _normalize_capsule_list(raw_topics):
@@ -2160,14 +2162,24 @@ def _bootstrap_matched(stated, known):
     return matched
 
 
-def bootstrap_qualifies(raw_topics, labels, project):
-    """Whether a record's stated conditions hold for a worker with ``labels`` in ``project`` — the
-    same predicate the lookup applies — as ``True``/``False``."""
+def _bootstrap_known(labels, project):
+    """What a worker answers with: its labels by kind, and its project as a ``repo:`` value.
+
+    The project matches the digest form every current write stores. A raw ``repo:<key>`` (from a writer
+    without the digest) matches only when it is shorter than the 160-character topic cap: a stored
+    value at the cap may be a clipped longer key, so it is not taken as any project."""
     known = {}
     for label in _normalize_capsule_list(list(labels or [])):
         known.setdefault(label.casefold().split(":", 1)[0], set()).add(label.casefold())
-    known["repo"] = {"repo:" + project}
-    return _bootstrap_matched(_bootstrap_stated(raw_topics), known) is not None
+    raw = "repo:" + project
+    known["repo"] = {repo_topic(project), *([raw] if len(raw) < 160 else [])}
+    return known
+
+
+def bootstrap_qualifies(raw_topics, labels, project):
+    """Whether a record's stated conditions hold for a worker with ``labels`` in ``project`` — the
+    same predicate the lookup applies — as ``True``/``False``."""
+    return _bootstrap_matched(_bootstrap_stated(raw_topics), _bootstrap_known(labels, project)) is not None
 
 
 def bootstrap_clean_body(body, per_record_bytes=1600):
@@ -2227,10 +2239,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         ).fetchone():
             return ""
         today_s = datetime.date.today().isoformat()
-        known = {}  # kind -> what the worker answers with; the project is always known
-        for label in labels:
-            known.setdefault(label.split(":", 1)[0], set()).add(label)
-        known["repo"] = {"repo:" + project}
+        known = _bootstrap_known(labels, project)  # the project is always known
         seen, uncollected = set(), set()
         if labels:
             marks = ",".join("?" * len(labels))
@@ -2342,6 +2351,9 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         used -= size(block)
         rest.append(at)
     if not bodies and not lines:
+        # Not one record fits whole: say how many qualify rather than print nothing, when that fits.
+        if unlisted and size(header + count_line(unlisted)) <= max_bytes:
+            return (header + count_line(unlisted)).rstrip()
         return ""
     output = header + "".join(block for _at, block in bodies)
     if lines:
@@ -5088,6 +5100,7 @@ def show_conflict(rid, json_output=False):
 def resolve_conflict(rid, body=None, *, parents=None, headline=None, aliases=None,
                      entities=None, topics=None, artifact_refs=None):
     """Author an explicit resolution from the provisional variant."""
+    topics = canonical_repo_topics(topics)
     con = get_con()
     try:
         con.execute("BEGIN IMMEDIATE")

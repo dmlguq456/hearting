@@ -4745,6 +4745,28 @@ def owner_completion_delivery(route, route_file, jobs_path, rows=None):
         return None
 
 
+def _launch_evidence(meta):
+    """What the registry says about the native start: ``True`` once the launch fence attested it
+    (``launch_started=1``, written right before the payload runs), ``False`` for a typed never-started
+    outcome, else ``None``. A log or prompt file on disk is not start evidence: both exist before launch."""
+    if meta.get("launch_started") == "1":
+        return True
+    if meta.get("launch_outcome") in {"never-launched", "reaped-before-publish"}:
+        return False
+    return None
+
+
+def _memory_reader_refusal():
+    """Why the caller may not read the memory delivery detail, or None. The detail is for the person
+    and the main session (the adopted direction); a registered worker keeps the ordinary status."""
+    import session_tidy
+    if session_tidy.is_worker() or os.environ.get("AGENT_SESSION_ROLE", "").lower() in {
+            "owner", "worker", "auxiliary", "reviewer"}:
+        return ("memory-detail-main-session-only: the memory delivery detail is read by the person and "
+                "the main session; a worker reads status without --memory/--attempt")
+    return None
+
+
 def _memory_delivery(route, rows, attempt=None, *, route_file=None, jobs_path=None):
     """Which saved preferences each attempt's stored prompt carried, why, and their state now (read-only).
 
@@ -4774,14 +4796,9 @@ def _memory_delivery(route, rows, attempt=None, *, route_file=None, jobs_path=No
         seen.add(aid)
         log = Path(str(meta.get("log_file") or ""))
         name = _prompt_name_for_log_name(log.name, meta.get("harness")) if log.name else None
-        try:
-            launched = (False if meta.get("launch_outcome") == "never-launched"
-                        else True if log.name and log.is_file() else None)
-        except OSError:
-            launched = None  # The prompt may still be readable when the launch log is not.
         entry = {"attempt_id": aid, "node": meta.get("route_node"), "harness": meta.get("harness"),
-                 "unit": meta.get("unit"), "launched": launched, "evidence": "none", "records": [],
-                 "prompt": "prompt-not-kept"}
+                 "unit": meta.get("unit"), "launched": _launch_evidence(meta), "evidence": "none",
+                 "records": [], "prompt": "prompt-not-kept"}
         if name:
             try:
                 with open(log.with_name(name), "rb") as handle:   # text and time from the one opened file
@@ -4793,7 +4810,7 @@ def _memory_delivery(route, rows, attempt=None, *, route_file=None, jobs_path=No
             except (OSError, ValueError):
                 text, entry["prompt"] = None, "prompt-unreadable"
             if text is not None:
-                delivered = WB.parse_delivered_memory(text)
+                delivered = WB.parse_delivered_memory(text, aid)
                 try:
                     labels = list(WB._work_style_labels(SimpleNamespace(
                         worker_type=meta.get("worker_type"), unit=meta.get("unit"),
@@ -4816,6 +4833,10 @@ def cmd_status(args):
     given_attempt = getattr(args, "attempt", None)
     if not args.route and not given_attempt:
         raise SupervisorError("status needs --route, or --attempt alone to find its route")
+    if getattr(args, "memory", False) or given_attempt:
+        refusal = _memory_reader_refusal()
+        if refusal:
+            raise SupervisorError(refusal)
     try:   # an attempt id resolves through the same registry/archive lookup `--route` already accepts
         route_file = route_module().resolve_route_argument(args.route or given_attempt, jobs)
     except ValueError as exc:
@@ -4963,7 +4984,8 @@ def cmd_status(args):
         for item in tier_notes:
             print(f"tier       {item['node']} {item[TIER_NOTE_KEY]}")
         for entry in payload.get("memory_delivery") or []:
-            launch = {True: "launched", False: "prepared only, never launched", None: "launch not shown"}[entry["launched"]]
+            launch = {True: "launch attested", False: "prepared only, never launched",
+                      None: "launch not recorded"}[entry["launched"]]
             print(f"memory     {entry['attempt_id']} {entry['node'] or '-'} {entry['harness'] or '-'}: "
                   f"{len(entry['records'])} record(s), prompt {entry['prompt']}, {launch}, "
                   f"evidence {entry['evidence']}")

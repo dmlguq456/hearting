@@ -328,39 +328,57 @@ boot --query countquery > "$TMP/count.out"
 bodies=$(grep -c '^## \[' "$TMP/count.out"); titles=$(grep -c '^- \[' "$TMP/count.out")
 more=$(sed -n 's/^(+\([0-9]*\) more matching records not listed)$/\1/p' "$TMP/count.out")
 [ "$((bodies + titles + more))" -eq 35 ]
-# two long keys sharing their first 160 characters, and two keys that differ only by case
+# repository targets: a local write stores each repo:<project key> as its digest, which every install's
+# topic normalization (160 characters, case-folded de-duplication) and exchange keep unchanged
 long_a="git:example.invalid/$(python3 -c "print('p' * 200)")/alpha"
 long_b="git:example.invalid/$(python3 -c "print('p' * 200)")/bravo"
 lk=$(add_a durable preference 'longprefixmarker holds for alpha only.' --topic 'field:lk' --topic "repo:$long_a")
-python3 - "$MEM_STORE/memory.db" "$lk" "repo:$long_a" <<'PY'
-import json, sqlite3, sys
-con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
-assert sys.argv[3] in json.loads(con.execute("select topics from records where id=?", (sys.argv[2],)).fetchone()[0])
-PY
-python3 - "$ROOT/tools/memory" "$long_a" "$long_b" "$MEM_STORE" <<'PY'
-import os, sys
-sys.path.insert(0, sys.argv[1])
-os.environ["MEM_STORE"] = sys.argv[4]
-import mem
-a, b = sys.argv[2], sys.argv[3]
-topics = __import__("json").dumps(["field:lk", "repo:" + a])
-assert mem.bootstrap_qualifies(topics, ["field:lk"], a) is True
-assert mem.bootstrap_qualifies(topics, ["field:lk"], b) is False
-both = __import__("json").dumps(["field:lk", "repo:git:x/CaseRepo", "repo:git:x/caserepo"])
-assert mem._normalize_capsule_list(both) == ["field:lk", "repo:git:x/CaseRepo", "repo:git:x/caserepo"]
-assert mem.bootstrap_qualifies(both, [], "git:x/caserepo") and mem.bootstrap_qualifies(both, [], "git:x/CaseRepo")
-assert not mem.bootstrap_qualifies(both, [], "git:x/CASEREPO")
-clipped = __import__("json").dumps(["repo:" + ("git:" + "q" * 300)[:155]])   # a label an older install clipped
-assert not mem.bootstrap_qualifies(clipped, [], "git:" + "q" * 300)
-PY
 cases=$(add_a durable preference 'casealternatives holds for two case-distinct projects.' --topic 'field:casealt' --topic "repo:$cmp_proj" --topic "repo:$swapped")
-python3 - "$MEM_STORE/memory.db" "$cases" "repo:$cmp_proj" "repo:$swapped" <<'PY'
-import json, sqlite3, sys
-con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
-kept = json.loads(con.execute("select topics from records where id=?", (sys.argv[2],)).fetchone()[0])
-assert sys.argv[3] in kept and sys.argv[4] in kept, kept
+python3 - "$ROOT/tools/memory" "$MEM_STORE" "$lk" "$long_a" "$long_b" "$cases" "$cmp_proj" "$swapped" <<'PY'
+import json, os, sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+os.environ["MEM_STORE"] = sys.argv[2]
+import mem
+lk, a, b, cases, proj, swapped = sys.argv[3:9]
+con = sqlite3.connect("file:" + sys.argv[2] + "/memory.db?mode=ro", uri=True)
+topics = lambda rid: json.loads(con.execute("select topics from records where id=?", (rid,)).fetchone()[0])
+digest = mem.repo_topic
+assert topics(lk) == ["field:lk", digest(a)], topics(lk)                  # stored whole, as a digest
+assert len(digest(a)) < 40 and digest(a) == digest(a).casefold()
+assert set(topics(cases)) == {"field:casealt", digest(proj), digest(swapped)}, topics(cases)
+# the shared normalization (the one an older install and every fold applies) keeps them unchanged
+for rid in (lk, cases):
+    assert mem._normalize_capsule_list(json.dumps(topics(rid))) == topics(rid)
+assert mem.bootstrap_qualifies(json.dumps(topics(lk)), ["field:lk"], a) is True
+assert mem.bootstrap_qualifies(json.dumps(topics(lk)), ["field:lk"], b) is False
+assert mem.bootstrap_qualifies(json.dumps(topics(cases)), [], proj) and mem.bootstrap_qualifies(json.dumps(topics(cases)), [], swapped)
+assert not mem.bootstrap_qualifies(json.dumps(topics(cases)), [], proj.upper() + "x")
+# a raw key an older writer left: whole when shorter than the 160-character cap, else possibly clipped
+short_raw = json.dumps(["repo:git:x/CaseRepo"])
+assert mem.bootstrap_qualifies(short_raw, [], "git:x/CaseRepo") and not mem.bootstrap_qualifies(short_raw, [], "git:x/caserepo")
+long_key = "git:" + "q" * 300
+clipped = json.dumps(mem._normalize_capsule_list(["repo:" + long_key]))   # what an older install stores
+assert len(json.loads(clipped)[0]) == 160
+assert not mem.bootstrap_qualifies(clipped, [], long_key)                  # not the long project
+assert not mem.bootstrap_qualifies(clipped, [], long_key[:155])            # nor the project its prefix names
+print("repo digests ok")
 PY
+if boot --topic 'field:lk' | grep -q "$lk"; then echo "a record for another repository reached project-a" >&2; exit 1; fi
 boot --topic 'field:casealt' | grep -q "$cases"
+grep -q "matched: field:casealt, repo:sha256:" <(boot --topic 'field:casealt')
+# a tiny byte cap with not one whole record line: the block still says how many qualify
+narrow=$(boot --topic 'field:casealt' --max-bytes 160)
+printf '%s\n' "$narrow" | grep -Eq '^\(\+1 more matching records not listed\)$'
+[ "$(printf %s "$narrow" | wc -c)" -le 159 ]
+han=$(add_a durable preference '한글 지시 본문입니다. 작은 한도에서도 온전한 줄만 남깁니다.' --headline "$(python3 -c "print('한글제목' * 20)")" --topic 'field:hangul')
+for cap in 160 200 300 400 512; do
+  out=$(boot --topic 'field:hangul' --max-bytes "$cap")
+  [ "$(printf %s "$out" | wc -c)" -lt "$cap" ]
+  python3 -c "import sys; sys.stdin.buffer.read().decode('utf-8')" <<< "$out"      # whole UTF-8
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out" | grep -q "$han" || printf '%s\n' "$out" | grep -Eq '^\(\+1 more matching records not listed\)$'
+  fi
+done
 # whole title lines and an honest count across the byte boundary, with a long title among short ones
 setdb "DELETE FROM records WHERE body LIKE 'budget%'"
 for n in 1 2 3; do add_a durable preference "edge$n $(python3 -c "print('y' * 2200)")" --topic 'field:edge' >/dev/null; done

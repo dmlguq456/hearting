@@ -389,17 +389,8 @@ def _cjk_query_expr(q):
     return " OR ".join(terms)
 
 
-# A ``repo:<project key>`` topic names one repository exactly: the key keeps its case and its
-# length (project keys built from long paths pass 160 characters), and two keys that differ only
-# by case are two repositories.
-REPO_TOPIC_CHARS = 1024
-
-
 def _normalize_capsule_list(value, *, limit=24, item_chars=160):
-    """Return a bounded, order-preserving list of non-empty strings.
-
-    Items deduplicate case-insensitively and stop at ``item_chars``, except a ``repo:`` item, which
-    keeps its key exactly (case-sensitive, up to ``REPO_TOPIC_CHARS``)."""
+    """Return a bounded, order-preserving list of non-empty strings."""
     if value is None:
         return []
     if isinstance(value, str):
@@ -414,19 +405,51 @@ def _normalize_capsule_list(value, *, limit=24, item_chars=160):
     for raw in value:
         if not isinstance(raw, str):
             continue
-        item = re.sub(r"[\x00-\x1f\x7f]", " ", raw).strip()
-        kind, sep, rest = item.partition(":")
-        if sep and rest.strip() and kind.strip().casefold() == "repo":
-            item = ("repo:" + rest.strip())[:REPO_TOPIC_CHARS]
-            key = item
-        else:
-            item = item[:item_chars]
-            key = item.casefold()
+        item = re.sub(r"[\x00-\x1f\x7f]", " ", raw).strip()[:item_chars]
+        key = item.casefold()
         if item and key not in seen:
             seen.add(key)
             out.append(item)
         if len(out) >= limit:
             break
+    return out
+
+
+# ``repo:<project key>`` names one repository for a work-style record. The key is written as a short
+# lowercase digest so it survives every install's topic normalization (160 characters, case-folded
+# de-duplication) and exchange unchanged; the record keeps its other labels as given.
+REPO_TOPIC_PREFIX = "repo:sha256:"
+_REPO_DIGEST_RE = re.compile(r"^repo:sha256:[0-9a-f]{24}$")
+
+
+def repo_topic(project_key):
+    """The stored ``repo:`` topic for one project key (the key ``project_key`` returns)."""
+    return REPO_TOPIC_PREFIX + hashlib.sha256(str(project_key).encode("utf-8")).hexdigest()[:24]
+
+
+def canonical_repo_topics(topics):
+    """Topics as a local write stores them: each ``repo:<project key>`` becomes its digest form.
+
+    Applied where a caller hands topics to a local write, never in the shared normalization a
+    received record goes through, so every install folds the same value."""
+    if topics is None:
+        return None
+    if isinstance(topics, str):   # the same forms the shared normalization accepts
+        try:
+            decoded = json.loads(topics)
+            topics = decoded if isinstance(decoded, list) else [topics]
+        except (json.JSONDecodeError, TypeError):
+            topics = [topics]
+    if not isinstance(topics, (list, tuple)):
+        return topics
+    out = []
+    for item in topics:
+        if isinstance(item, str):
+            kind, sep, rest = item.strip().partition(":")
+            if sep and kind.strip().casefold() == "repo" and rest.strip():
+                value = "repo:" + rest.strip()
+                item = value if _REPO_DIGEST_RE.match(value) else repo_topic(rest.strip())
+        out.append(item)
     return out
 
 

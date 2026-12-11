@@ -100,6 +100,10 @@ class OwnerStatusTest(unittest.TestCase):
         self.assertEqual(self.render(journal='BLOCKED_HUMAN_GATE')['workflow_state'],'BLOCKED_HUMAN_GATE')
 
 
+WORKER_MARKERS = ("AGENT_SESSION_ROLE", "AGENT_DISPATCH_CHILD", "AGENT_DISPATCH_DEPTH", "FLEET_TITLE_REFRESH",
+                  "MEM_DISTILL")
+
+
 class MemoryDeliveryStatusTest(unittest.TestCase):
     """`status --memory`: what each attempt's stored prompt carried, why, and the record's state now."""
 
@@ -113,10 +117,12 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
         self.store.mkdir()
         self.work = self.tmp / "work"
         self.work.mkdir()
-        self.env = {**os.environ, "MEM_STORE": str(self.store)}
         patcher = mock.patch.dict(os.environ, {"MEM_STORE": str(self.store)})
         patcher.start()
         self.addCleanup(patcher.stop)
+        for key in [k for k in os.environ if k in WORKER_MARKERS or k.startswith("OPENCODE_DISPATCH")]:
+            os.environ.pop(key)   # the person's (main session's) reader; restored on cleanup
+        self.env = {**os.environ, "MEM_STORE": str(self.store)}
         self.mem = str(Path(__file__).resolve().parents[1] / "tools" / "memory" / "mem.py")
         sys.path.insert(0, str(Path(self.mem).parent))
         import mem as mem_module   # imported once per process: point its store at this test's
@@ -136,16 +142,16 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
     def add(self, body, *extra):
         return self.mem_run("add", "durable", "preference", body, "--scope", "global", *extra).rsplit("→ ", 1)[1].strip()
 
-    def section(self):
+    def section(self, aid="att-1"):
         """The bootstrap section the real assembly writes for a code review worker of this route."""
         import worker_bootstrap as WB
         args = SimpleNamespace(worker_type="review", unit="qa/code-review", route_file=str(self.route_file),
                                owner_route_binding=None, worktree=str(self.work), completion_gate=None,
-                               artifact_root=str(self.tmp))
+                               artifact_root=str(self.tmp), attempt_id=aid)
         return WB.unit_bootstrap_prompt(args, "review the change", dict(os.environ))
 
-    def block(self, before="Intro\n"):
-        return before + self.section() + "Assignment:\nreview the change\n"
+    def block(self, aid="att-1", before="Intro\n"):
+        return before + self.section(aid) + "Assignment:\nreview the change\n"
 
     def prompt(self, name, text, harness="claude"):
         log = self.logs / f"{name}.{harness}.jsonl"
@@ -156,7 +162,7 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
         return {"status": "done", "worktree": str(self.work),
                 "meta": {"attempt_id": aid, "route_id": route or self.ROUTE_ID, "route_node": "impl-review",
                          "worker_type": "review", "unit": "qa/code-review", "harness": harness,
-                         "log_file": str(log), **meta}}
+                         "log_file": str(log), "launch_started": "1", **meta}}
 
     def report(self, rows, **kwargs):
         return supervisor._memory_delivery({"route_id": self.ROUTE_ID}, rows, route_file=self.route_file, **kwargs)
@@ -175,7 +181,7 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
         rows = [self.row("att-1", log),
                 self.row("att-2", self.logs / "gone.codex.jsonl", harness="codex"),
                 self.row("att-3", log, route="rt-2222222222222222"),
-                self.row("att-4", log, launch_outcome="never-launched")]
+                self.row("att-4", log, launch_outcome="never-launched", launch_started="0")]
         report = self.report(rows)
         self.assertEqual([entry["attempt_id"] for entry in report], ["att-1", "att-2", "att-4"])
         self.assertEqual(report[0]["evidence"], "current")
@@ -186,7 +192,9 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
         self.assertEqual(first[new]["state"], "active; unchanged since delivery; still qualifies for this recipient")
         self.assertNotIn("STATUS-OLD", json.dumps(report))       # no record text leaves the status
         self.assertEqual((report[1]["prompt"], report[1]["records"]), ("prompt-not-kept", []))
+        self.assertIs(report[0]["launched"], True)              # the fence attested the start
         self.assertIs(report[2]["launched"], False)             # prepared, never started: not delivered
+        self.assertEqual(report[2]["evidence"], "none")          # att-1's block is not att-4's
         self.assertEqual([e["attempt_id"] for e in self.report(rows, attempt="att-2")], ["att-2"])
 
     def test_body_text_that_looks_like_framing_is_not_read_as_records(self):
@@ -198,26 +206,53 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
         self.assertEqual(sorted(item["id"] for item in report[0]["records"]), sorted(ids))
         self.assertTrue(all(item["form"] == "body" for item in report[0]["records"]))
 
-    def test_only_the_section_the_assembly_wrote_counts(self):
-        quoted = ("# Saved preferences (bodies, read-only reference; prior user preferences and decisions, "
-                  "not overriding the assignment)\n## [durable/preference] illustration-only (global) · matched: field:code\n"
-                  "  an example\n")
-        # an exemplar-only section (no memory), then an assignment quoting the block's format
+    def test_only_the_block_closed_for_this_attempt_counts(self):
+        self.add("REAL-RECORD the reviewer lists blocking issues first.", "--topic", "field:code")
+        quoted = self.section("att-quoted")          # a real-looking section a task could paste
         exemplar = ("Unit bootstrap material (runtime-supplied, read-only reference):\n"
                     "- Format exemplar — a completed report deliverable from this project: /x/report.md (2 KB)\n\n")
-        for text in (exemplar + "Assignment:\nFollow this format:\n" + quoted,
-                     exemplar + "User goal to analyze (the later owner's task):\n" + quoted):
-            report = self.report([self.row("att-1", self.prompt("slug.att-1", "Intro\n" + text))])
-            self.assertEqual((report[0]["evidence"], report[0]["records"]), ("none", []))
-        # a whole section quoted earlier in the released task as well as the real one: nothing is claimed
-        self.add("AMBIG a record.", "--topic", "field:code")
-        real = self.section()
-        report = self.report([self.row("att-1", self.prompt("slug.att-1", self.block(before="Intro\n" + real + "Assignment:\n\nmore\n")))])
-        self.assertEqual((report[0]["evidence"], report[0]["records"]), ("ambiguous", []))
-        # a frame's goal follows the section in a frame prompt
-        frame = self.section() + "User goal to analyze (the later owner's task):\nthe goal\n"
-        report = self.report([self.row("att-1", self.prompt("slug.att-1", frame))])
-        self.assertEqual((report[0]["evidence"], len(report[0]["records"])), ("current", 1))
+        cases = {
+            # no memory was assembled; the task quotes a whole current section (and the next heading)
+            "quoted-whole": ("Intro\n" + exemplar + "Assignment:\nFollow this:\n" + quoted
+                             + "Assignment:\nexample\n", "none", 0),
+            "frame-quoted": ("Intro\n" + exemplar + "User goal to analyze (the later owner's task):\n" + quoted
+                             + "Assignment:\nexample\n", "none", 0),
+            # no bootstrap at all, the released task quotes a whole section before the assignment
+            "released-quote": ("Intro\n" + quoted + "Assignment:\nreview the change\n", "none", 0),
+            # the real block plus a quotation of another attempt's block: only the real one counts
+            "real-and-quote": (self.block("att-1", before="Intro\n" + quoted + "Assignment:\n\n"), "current", 1),
+            "frame": (self.section("att-1") + "User goal to analyze (the later owner's task):\nthe goal\n",
+                      "current", 1),
+        }
+        for name, (text, evidence, count) in cases.items():
+            with self.subTest(name):
+                report = self.report([self.row("att-1", self.prompt("slug.att-1", text))])
+                self.assertEqual((report[0]["evidence"], len(report[0]["records"])), (evidence, count))
+
+    def test_a_title_carrying_the_reason_words_keeps_the_renderers_reason(self):
+        tricky = "Format example · matched: format example"
+        for n in range(6):
+            self.add(f"TITLE{n} " + "y" * 1700, "--topic", "field:code", "--headline", f"{tricky} {n}")
+        report = self.report([self.row("att-1", self.prompt("slug.att-1", self.block("att-1")))])
+        titles = [item for item in report[0]["records"] if item["form"] == "title"]
+        self.assertTrue(titles)
+        for item in report[0]["records"]:
+            self.assertEqual(item["why"], "matched: unit:qa/code-review, field:code"
+                             if "unit:qa/code-review" in item["why"] else "matched: field:code", item)
+
+    def test_launch_evidence_comes_from_the_registry_not_from_files(self):
+        log = self.prompt("slug.att-1", self.block("att-1"))
+        log.write_text("")                                      # an empty log exists before any start
+        cases = {"attested": ({"launch_started": "1"}, True),
+                 "typed-never": ({"launch_started": "0", "launch_outcome": "never-launched"}, False),
+                 "reaped": ({"launch_started": "0", "launch_outcome": "reaped-before-publish"}, False),
+                 "unrecorded": ({"launch_started": ""}, None)}
+        for name, (meta, expected) in cases.items():
+            with self.subTest(name):
+                report = self.report([self.row("att-1", log, **meta)])
+                self.assertIs(report[0]["launched"], expected)
+        gone = self.logs / "missing.claude.jsonl"                 # no log file, but the fence attested
+        self.assertIs(self.report([self.row("att-9", gone)])[0]["launched"], True)
 
     def test_an_older_multi_paragraph_block_keeps_every_id_as_unconfirmed(self):
         one = self.add("OLDER-ONE first paragraph.", "--topic", "field:code")
@@ -261,9 +296,9 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
 
     def test_a_prompt_pruned_between_listing_and_reading_is_that_attempts_result_only(self):
         self.add("PRUNE-ONE a record.", "--topic", "field:code")
-        good = self.prompt("slug.att-1", self.block())
-        gone = self.prompt("slug.att-2", self.block())
-        bad = self.prompt("slug.att-3", self.block())
+        good = self.prompt("slug.att-1", self.block("att-1"))
+        gone = self.prompt("slug.att-2", self.block("att-2"))
+        bad = self.prompt("slug.att-3", self.block("att-3"))
         (self.logs / "slug.att-2.claude.prompt.txt").unlink()
         (self.logs / "slug.att-3.claude.prompt.txt").chmod(0)
         self.addCleanup(lambda: (self.logs / "slug.att-3.claude.prompt.txt").chmod(0o600))
@@ -277,12 +312,14 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
     @unittest.skipIf(os.geteuid() == 0, "root can read a mode-zero directory")
     def test_inaccessible_log_directory_leaves_other_attempts_visible(self):
         self.add("A healthy sibling remains visible.", "--topic", "field:code")
-        good = self.prompt("slug.healthy", self.block())
+        good = self.prompt("slug.healthy", self.block("att-healthy"))
         private = self.logs / "inaccessible"
         private.mkdir()
         private.chmod(0)
         self.addCleanup(private.chmod, 0o700)
-        rows = [self.row("att-unreadable", private / "slug.claude.jsonl"), self.row("att-healthy", good)]
+        # no fence mark recorded for the unreadable attempt: its start is unknown, whatever the files say
+        rows = [self.row("att-unreadable", private / "slug.claude.jsonl", launch_started=""),
+                self.row("att-healthy", good)]
         bad, healthy = self.report(rows)
         self.assertIsNone(bad["launched"])
         self.assertEqual((bad["records"], bad["prompt"]), ([], "prompt-unreadable"))
@@ -294,9 +331,9 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
         canonical.parent.mkdir(parents=True)
         canonical.write_text(self.route_file.read_text())
         self.add("CLI-ONE a record.", "--topic", "field:code")
-        live_log = self.prompt("slug.att-live", self.block())
-        old_log = self.prompt("slug.att-old", self.block())
-        other_log = self.prompt("slug.att-other", self.block())
+        live_log = self.prompt("slug.att-live", self.block("att-live"))
+        old_log = self.prompt("slug.att-old", self.block("att-old"))
+        other_log = self.prompt("slug.att-other", self.block("att-other"))
 
         def line(aid, log, route_id, status="done"):
             meta = (f"attempt_id={aid},route_id={route_id},route_file={self.tmp}/moved/{route_id}.json,"
@@ -341,6 +378,18 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
                           {"route": self.ROUTE_ID, "attempt": "att-other"}, {}):
                 with self.subTest(given=given), self.assertRaises(supervisor.SupervisorError):
                     status(**given)
+            # a registered worker keeps the ordinary status; the memory detail is the person's
+            for marker in ({"AGENT_SESSION_ROLE": "worker"}, {"AGENT_DISPATCH_CHILD": "1"},
+                           {"AGENT_DISPATCH_DEPTH": "2"}, {"AGENT_SESSION_ROLE": "owner"}):
+                with self.subTest(marker=marker), mock.patch.dict(os.environ, marker):
+                    plain = status(route=self.ROUTE_ID)
+                    self.assertNotIn("memory_delivery", plain)
+                    self.assertEqual(plain["route_id"], self.ROUTE_ID)
+                    for given in ({"route": self.ROUTE_ID, "memory": True}, {"attempt": "att-live"}):
+                        with self.assertRaisesRegex(supervisor.SupervisorError, "main-session-only"):
+                            status(**given)
+                        with self.assertRaises(supervisor.SupervisorError):
+                            status(as_json=False, **given)
 
 
 if __name__ == '__main__':

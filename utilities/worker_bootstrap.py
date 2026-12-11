@@ -3094,54 +3094,96 @@ _DELIVERED_HEAD = re.compile(
 _DELIVERED_TITLE = re.compile(r"^- \[(?P<kind>[^\]]+)\] (?P<id>\S+)(?: .*?)?(?: · (?P<why>matched: .*))?$")
 
 
-def parse_delivered_memory(text: str) -> dict:
-    """What one stored worker prompt's saved-preferences block carried.
+_MEMORY_CLOSE = "# End of saved preferences for attempt "
+_ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WHY_SEP = " · matched: "
+
+
+def _delivered_line(line: str):
+    """``(form, id, why)`` of one current-format record or title line, else None. The reason is the
+    renderer's own tail: the last `` · matched: ``, so a title that carries those words stays a title."""
+    head, title = _DELIVERED_HEAD.match(line), line.startswith("- [") and _DELIVERED_TITLE.match(line)
+    at = line.rfind(_WHY_SEP)
+    if at < 0:
+        return None
+    why = line[at + 3:]
+    if head and head.group("why"):
+        return "body", head.group("id"), why
+    if title:
+        return "title", title.group("id"), why
+    return None
+
+
+def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
+    """What one stored worker prompt's saved-preferences block carried, for the attempt that owns it.
 
     Returns ``{"evidence": ..., "records": [...]}``; each record has ``id``, ``form`` (body or title),
-    ``why`` and, for a body, ``body`` (the text as delivered). Only the bootstrap section the assembly
-    wrote counts: its exact heading, up to the empty line right before the assignment (or a frame's goal),
-    so a quoted example elsewhere in the prompt is never read. ``evidence`` is ``current`` (the indented
-    format, read exactly), ``older-format`` (record headers of an older renderer, whose bodies could hold
-    look-alike lines: the ids are unconfirmed), ``ambiguous`` (more than one such section: nothing is
-    claimed) or ``none``.
+    ``why`` and, for a body, ``body`` (the text as delivered). ``evidence``:
+
+    - ``current``: the block the assembly closed with this attempt's id (``# End of saved preferences for
+      attempt <id>``), read exactly. The id exists only once the launch has begun, so no task text can carry
+      it; any other block in the prompt is not evidence.
+    - ``older-format``: a prompt from before that closing line, whose one bootstrap section (heading up to
+      the empty line before the assignment or a frame's goal) holds record headers of the older renderer.
+      Its bodies were not indented and could hold look-alike lines, so the ids are unconfirmed.
+    - ``ambiguous``: such an older prompt with more than one candidate section; nothing is claimed.
+    - ``none``: no block for this attempt (a block in the current format without this attempt's closing
+      line is a quotation, not a delivery).
     """
     lines = text.split("\n")
-    spans = []
-    for n, line in enumerate(lines):
-        if line == BOOTSTRAP_SECTION_HEAD:
-            end = next((e for e in range(n + 1, len(lines) - 1)
-                        if lines[e] == "" and lines[e + 1] in _BOOTSTRAP_NEXT_HEADS), None)
-            if end is not None:
-                spans.append((n + 1, end))
-    if len(spans) != 1:
-        return {"evidence": "ambiguous" if spans else "none", "records": []}
-    section = lines[spans[0][0]:spans[0][1]]
-    if _MEMORY_HEAD not in section:
-        return {"evidence": "none", "records": []}
-    block = section[section.index(_MEMORY_HEAD) + 1:]
-    records, current, exact = [], None, True
-    for line in block:
-        if line.startswith(_BOOTSTRAP_TAIL):
-            break
-        head, title = _DELIVERED_HEAD.match(line), _DELIVERED_TITLE.match(line)
-        if head and head.group("why"):
-            current = {"id": head.group("id"), "form": "body", "why": head.group("why"), "body": None}
-            records.append(current)
-        elif title and title.group("why"):
-            current = None
-            records.append({"id": title.group("id"), "form": "title", "why": title.group("why"), "body": None})
-        elif line.startswith("  ") and current is not None:
-            current["body"] = (current["body"] + "\n" if current["body"] is not None else "") + line[2:]
-        elif line.startswith(_MEMORY_TITLE_LEAD) or _MEMORY_COUNT.match(line):
-            current = None
-        else:
-            exact = False
-            break
-    if exact and records:
+    close = f"{_MEMORY_CLOSE}{attempt_id}" if attempt_id and _ATTEMPT_ID_RE.match(attempt_id) else None
+    if close and close in lines:
+        end = len(lines) - 1 - lines[::-1].index(close)
+        start = next((n for n in range(end - 1, -1, -1) if lines[n] == _MEMORY_HEAD), None)
+        if start is None:
+            return {"evidence": "none", "records": []}
+        records, current = [], None
+        for line in lines[start + 1:end]:
+            found = _delivered_line(line)
+            if found:
+                current = {"id": found[1], "form": found[0], "why": found[2], "body": None}
+                records.append(current)
+                current = current if found[0] == "body" else None
+            elif line.startswith("  ") and current is not None:
+                current["body"] = (current["body"] + "\n" if current["body"] is not None else "") + line[2:]
+            elif line.startswith(_MEMORY_TITLE_LEAD) or _MEMORY_COUNT.match(line):
+                current = None
+            else:   # the assembly writes nothing else here
+                return {"evidence": "none", "records": []}
         return {"evidence": "current", "records": records}
-    older = [{"id": m.group("id"), "form": "body", "why": m.group("why"), "body": None}
-             for line in block if (m := _DELIVERED_HEAD.match(line))]
-    return {"evidence": "older-format" if older else "none", "records": older}
+    # Older prompts: the bootstrap section by its structure, record headers of the older renderer only.
+    # A section whose block is in the current format but lacks this attempt's closing line is a quotation.
+    older_blocks = []
+    for n, line in enumerate(lines):
+        if line != BOOTSTRAP_SECTION_HEAD:
+            continue
+        end = next((e for e in range(n + 1, len(lines) - 1)
+                    if lines[e] == "" and lines[e + 1] in _BOOTSTRAP_NEXT_HEADS), None)
+        section = lines[n + 1:end] if end is not None else []
+        if _MEMORY_HEAD not in section:
+            continue
+        block = section[section.index(_MEMORY_HEAD) + 1:]
+        ids, quotation = [], False
+        for at, item in enumerate(block):
+            if item.startswith(_BOOTSTRAP_TAIL):
+                break
+            m = _DELIVERED_HEAD.match(item)
+            # Only the current renderer indents bodies or closes a block: such a block without this
+            # attempt's closing line is a quotation, not an older delivery.
+            if item.startswith(_MEMORY_CLOSE) or (
+                    m and m.group("why") and at + 1 < len(block) and block[at + 1].startswith("  ")):
+                quotation = True
+                break
+            if m:
+                ids.append((m.group("id"), m.group("why")))
+        if ids and not quotation:
+            older_blocks.append(ids)
+    if len(older_blocks) > 1:
+        return {"evidence": "ambiguous", "records": []}
+    if not older_blocks:
+        return {"evidence": "none", "records": []}
+    return {"evidence": "older-format",
+            "records": [{"id": rid, "form": "body", "why": why, "body": None} for rid, why in older_blocks[0]]}
 
 
 def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
@@ -3305,8 +3347,12 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
                         "(after this turn's instruction and the project's conventions, before the unit's defaults; ")
             else:
                 head = "Saved preferences from memory ("
+            attempt = str(getattr(args, "attempt_id", None) or "")
+            # The closing line names the attempt this block was assembled for: the status readback takes
+            # only a block it closes, so a copy quoted in a task can never pass for the delivered one.
+            close = f"{_MEMORY_CLOSE}{attempt}\n" if _ATTEMPT_ID_RE.match(attempt) else ""
             lines.append(f"- {head}reference only; apply only what fits your assignment; "
-                         "do not write, curate, or sync memory):\n" + memory + "\n")
+                         "do not write, curate, or sync memory):\n" + memory + "\n" + close)
         if not lines:
             return ""
         tail = ("- If format guidance and your inputs disagree: content follows the inputs, "
