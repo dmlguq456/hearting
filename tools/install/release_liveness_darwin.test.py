@@ -24,6 +24,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -64,12 +65,15 @@ class Process:
     `read`: "all"; "identity" (its owner reads, nothing else does: a same-user
     process that cannot be inspected, or one that ended after its first read);
     "none" (nothing reads: another user's process, measured, or one already gone).
+    `withheld`: macOS gives argv but not the environment, as for its platform
+    binaries (`/bin/zsh`, `/bin/sleep`, `ssh`: 402 of 454 own processes, 12-10).
     """
 
     def __init__(self, *, argv=(b"python3",), env=(), cwd=None, exe=None, files=(),
-                 uid=UID, start=START, read="all"):
+                 uid=UID, start=START, read="all", withheld=False):
         self.argv, self.env, self.cwd, self.exe = list(argv), list(env), cwd, exe
         self.files, self.uid, self.start, self.read = list(files), uid, start, read
+        self.withheld = withheld
 
 
 class FakeLibproc:
@@ -79,7 +83,7 @@ class FakeLibproc:
         self.processes, self.listed, self.estimate = processes, listed, estimate
 
     def _process(self, pid, identity=False):
-        process = self.processes.get(pid)
+        process = self.processes.get(ctypes.c_int(pid).value)  # a pid_t, as ctypes passes it
         if process is None or process.read == "none" or (
                 process.read == "identity" and not identity):
             return None
@@ -135,7 +139,8 @@ class FakeLibproc:
             return -1
         raw = (struct.pack("=i", len(process.argv)) + b"/usr/bin/python3\0" + b"\0" * 7
                + b"".join(word + b"\0" for word in process.argv)
-               + b"".join(entry + b"\0" for entry in process.env) + b"\0" + b"ptr_munge=\0")
+               + b"".join(entry + b"\0" for entry in ([] if process.withheld else process.env))
+               + b"\0" + b"ptr_munge=\0")
         if old is None:
             size._obj.value = len(raw) + 64
         else:
@@ -159,8 +164,34 @@ def as_macos(processes: dict[int, Process], *, listed: bool = True, reader=proce
             mock.patch.object(sys, "platform", "darwin"), \
             mock.patch.object(Path, "iterdir", iterdir), \
             mock.patch.object(distribution, "_process_row_module", return_value=reader,
-                              create=True):
+                              create=True), \
+            mock.patch.object(distribution, "_UNANSWERED_PATHS", set(), create=True), \
+            mock.patch.object(distribution, "_PATH_WORKER", [], create=True):
         yield fake
+
+
+@contextlib.contextmanager
+def unanswered(prefix: str, *, within: float = 0.3, stall: float = 10.0):
+    """`os.path.realpath` of paths under `prefix` does not answer for `stall` seconds.
+
+    A stalled network mount; the scan's bound is shortened to `within`. Yields the
+    list of paths asked. Leaving the block lets the stalled calls answer.
+    """
+    real_realpath = os.path.realpath
+    answered, asked = threading.Event(), []
+
+    def realpath(path, *args, **kwargs):
+        if os.fspath(path).startswith(prefix):
+            asked.append(os.fspath(path))
+            answered.wait(stall)
+        return real_realpath(path, *args, **kwargs)
+
+    try:
+        with mock.patch.object(os.path, "realpath", realpath), \
+                mock.patch.object(distribution, "_PATH_ANSWER_SECONDS", within, create=True):
+            yield asked
+    finally:
+        answered.set()
 
 
 class ReleaseLivenessTest(unittest.TestCase):
@@ -298,6 +329,77 @@ class ReleaseLivenessTest(unittest.TestCase):
         self.assertTrue(cache.exists())
         self.assertIn("(proc-unreadable)", stderr.getvalue())
 
+    # -- what macOS does not show -------------------------------------------
+    def test_a_process_whose_environment_macos_withholds_is_judged_by_its_other_facts(self):
+        # Pins present behaviour (12-10, fix1): argv, cwd and open files still place it,
+        # and an empty environment is a reading, not an unreadable process.
+        real = str(self.old)
+        cases = {
+            "argv": Process(argv=[b"/bin/sh", (real + "/hooks/run.sh").encode()], withheld=True),
+            "cwd": Process(argv=[b"/bin/zsh"], cwd=real + "/utilities", withheld=True),
+            "open file": Process(argv=[b"/bin/sleep", b"60"], withheld=True,
+                                 files=[(5, 1, real + "/notes", stat.S_IFREG)]),
+        }
+        for source, process in cases.items():
+            with self.subTest(source), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(self.held({self.pid: process}),
+                                 (True, f"live-process:{self.pid}"))
+                self.assertNotIn("could not be inspected", stderr.getvalue())
+
+    def test_known_limit_a_release_named_only_in_a_withheld_environment_is_not_seen(self):
+        # Pins a known limit (12-10, fix1), not a goal: `AGENT_HOME` given to `/bin/sleep`
+        # reads as no environment on macOS, so nothing names the release. On Linux the
+        # same process holds it (the Linux table above).
+        sleeper = Process(argv=[b"/bin/sleep", b"600"], withheld=True,
+                          env=[b"AGENT_HOME=" + str(self.old).encode()])
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(self.held({self.pid: sleeper}), (False, ""))
+        self.assertEqual(stderr.getvalue(), "")
+
+    # -- an argv path that does not answer (a stalled network mount) -----------
+    def test_an_unanswered_argv_path_keeps_the_release_and_is_asked_once(self):
+        # Failed before the fix: the scan waited as long as the path did, once per release.
+        stalled = Process(argv=[b"/bin/zsh", b"/stalled/nas/project/run.sh"])
+        with unanswered("/stalled/") as asked, as_macos({self.pid: stalled}):  # one update
+            began = time.monotonic()
+            verdicts = [distribution._release_held_by_live_process(release)
+                        for release in (self.old, self.old, self.new)]
+            took = time.monotonic() - began
+        self.assertEqual(verdicts, [(True, f"live-process:{self.pid}:path-unanswered")] * 3)
+        self.assertLess(took, 3)
+        self.assertEqual(asked, ["/stalled/nas/project/run.sh"])
+
+    def test_answering_paths_are_judged_as_before_beside_an_unanswered_one(self):
+        # Passes before and after the fix: only a path that does not answer is bounded.
+        local = Process(argv=[b"/bin/zsh", str(self.base / "project" / "run.sh").encode()])
+        named = Process(argv=[b"python3", (str(self.old) + "/notes").encode()])
+        with unanswered("/stalled/"):
+            self.assertEqual(self.held({self.pid: local}), (False, ""))
+            self.assertEqual(self.held({self.pid: local, self.pid + 1: named}),
+                             (True, f"live-process:{self.pid + 1}"))
+
+    def test_pruning_does_not_hold_its_locks_on_an_unanswered_path(self):
+        # Failed before the fix: about the stall times the releases, every lock held.
+        older = []
+        for order, name in enumerate(("v0.8.0", "v0.9.0")):
+            release = self.releases / name
+            (release / "utilities").mkdir(parents=True)
+            os.utime(release, (1_700_000_000 + order,) * 2)
+            older.append(release)
+        os.utime(self.old, (1_700_000_010,) * 2)
+        stalled = Process(argv=[b"/bin/zsh", b"/stalled/nas/project/run.sh"])
+        with unanswered("/stalled/") as asked, as_macos({self.pid: stalled}), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            began = time.monotonic()
+            with distribution._distribution_lock():
+                distribution._cleanup_releases({self.new})
+            took = time.monotonic() - began
+        self.assertLess(took, 3)
+        self.assertEqual(len(asked), 1)
+        self.assertTrue(all(release.is_dir() for release in (*older, self.old, self.new)))
+        # The two newest stay as always; each older one is kept for the unanswered path.
+        self.assertEqual(stderr.getvalue().count(f"(live-process:{self.pid}:path-unanswered)"), 2)
+
     # -- the same table, on Linux ---------------------------------------------
     def _started(self, argv, **options):
         process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -406,6 +508,10 @@ class ReleaseLivenessTest(unittest.TestCase):
                 (3, "/Users/someone/work", True), (4, "/Users/someone/work/notes", False)])
             self.assertEqual((process_row.cwd(101), process_row.open_files(101)), (None, None))
             self.assertIsNone(process_row.executable(999))
+            # A number past pid_t is no pid: ctypes would cut it to pid 100.
+            for read in (process_row.cwd, process_row.executable, process_row.open_files):
+                with self.subTest(read.__name__):
+                    self.assertIsNone(read(2**32 + 100))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux /proc")
     def test_process_row_reads_paths_on_linux(self):

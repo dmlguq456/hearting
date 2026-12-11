@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import plistlib
+import queue
 import re
 import shutil
 import stat
@@ -4551,7 +4552,12 @@ class _ProcEntry:
 class _LibprocProcess:
     """One macOS process, read through `utilities/process_row.py` (libproc, sysctl).
 
-    The same facts as `_ProcEntry`: environment, argv, cwd, executable, open files.
+    The same kinds of facts as `_ProcEntry`: environment, argv, cwd, executable,
+    open files. One differs: macOS withholds the environment of its platform
+    binaries (`/bin/zsh`, `/bin/sh`, `/bin/bash`, `/bin/sleep`, `ssh`) and of some
+    app helpers -- `KERN_PROCARGS2` ends after argv, so `environ()` reads an empty
+    list (402 of 454 own processes on a Mac, 12-10). Such a process is judged by
+    argv, cwd, executable and open files alone, and is not counted as unreadable.
     """
 
     def __init__(self, reader, pid: int) -> None:
@@ -4600,6 +4606,51 @@ def _darwin_path(value: str) -> str:
     """A path macOS may name through the data volume, as the same path from `/`."""
     data = "/System/Volumes/Data/"
     return value[len(data) - 1:] if value.startswith(data) else value
+
+
+# A Mac's network mount stops answering while its tunnel is down (12-10: 4 of
+# 453 own processes had an argv path on nfs or autofs). Pruning runs inside the
+# update's distribution lock and the dispatch admission locks, and the
+# scheduled job has no time bound: one such path held every lock until it
+# answered, asked again for each release (measured: 8 s per ask, 24 s for three).
+_PATH_ANSWER_SECONDS = 5.0
+_UNANSWERED_PATHS: set[str] = set()
+_PATH_WORKER: list = []  # the requests queue of the thread resolving paths now
+
+
+def _resolved(value: str) -> str | None:
+    """`os.path.realpath(value)`; on macOS None when it has not answered in time.
+
+    A path that did not answer is not asked again in this process, and the
+    thread left waiting on it is a daemon. Linux resolves directly, as before.
+    """
+    if sys.platform != "darwin":
+        return os.path.realpath(value)
+    if value in _UNANSWERED_PATHS:
+        return None
+    if not _PATH_WORKER:
+        requests = queue.SimpleQueue()
+
+        def serve() -> None:
+            while True:
+                path, answer, done = requests.get()
+                try:
+                    answer.append(os.path.realpath(path))
+                except Exception as exc:  # noqa: BLE001 - raised again by the asker
+                    answer.append(exc)
+                done.set()
+
+        threading.Thread(target=serve, name="release-path-resolver", daemon=True).start()
+        _PATH_WORKER.append(requests)
+    answer, done = [], threading.Event()
+    _PATH_WORKER[0].put((value, answer, done))
+    if not done.wait(_PATH_ANSWER_SECONDS):
+        _UNANSWERED_PATHS.add(value)
+        _PATH_WORKER.clear()  # the next path gets a thread of its own
+        return None
+    if isinstance(answer[0], Exception):
+        raise answer[0]
+    return answer[0]
 
 
 @functools.cache
@@ -4667,6 +4718,12 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
     here. A pid that disappears mid-scan is skipped -- that one is decidable
     (it is gone). Linux reads `/proc`; macOS reads the same facts through
     libproc (`_live_processes`), and the verdict below is the same for both.
+    Known macOS limit, stated rather than hidden: most processes there (shells,
+    `sleep`, `ssh`) show no environment, so a release named only in such a
+    process's environment is not seen. On Linux (12-10) 1 of 55 holds came from
+    the environment alone, an opencode process -- a kind macOS does read. Also
+    macOS only: an argv path that does not answer (`_resolved`) keeps the
+    release instead of holding the update and its locks until it does.
     """
 
     real = os.path.realpath(candidate)
@@ -4720,7 +4777,7 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
         # superseded.
         script = _interpreted_script(arguments)
         if (script and script.startswith(family)
-                and os.path.realpath(script) == script):
+                and _resolved(script) == script):
             release_reference = True
         for value, descriptor in process.paths():
             readable = True
@@ -4759,10 +4816,16 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
             # boundary its descriptors include lock files inside releases, so
             # it read as a projection into the family. The process's own
             # descriptors are read directly above.
-            projections = [value for value in arguments if value.startswith("/")
-                           and not value.startswith("/proc/")
-                           and os.path.realpath(value) != value
-                           and os.path.realpath(value).startswith(family)]
+            projections = []
+            for value in arguments:
+                if not value.startswith("/") or value.startswith("/proc/"):
+                    continue
+                resolved = _resolved(value)
+                if resolved is None:
+                    # It may lead anywhere, this release included.
+                    return True, f"live-process:{process.pid}:path-unanswered"
+                if resolved != value and resolved.startswith(family):
+                    projections.append(value)
             if projections:
                 targets = _projection_targets(process.started_at(), projections, family)
                 if targets is None or real in targets:
