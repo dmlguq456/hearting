@@ -2519,6 +2519,19 @@ class QuietOwnerStopTest(unittest.TestCase):
         with mock.patch.object(dispatch_replacement, "owner_parked_gate", return_value=None):
             self.assertIsNotNone(self.expiry(self.stop(), [0, 100]))  # an ended BLOCKED alone is no wait
 
+    def test_a_pass_proposal_waiting_for_a_persons_answer_at_a_gate_never_runs_the_clock(self):
+        import dispatch_replacement
+        proposal = row("att-proposal", status="done", worker_type="owner", launch_started="1",
+                       note="completed-supervisor", failure_class="pass",
+                       workflow_completion="runtime-v1", launch_outcome="reaped-before-publish")
+        self.write(self.stuck(), proposal)
+        gate = {"gate": "decision-review", "status": "raised", "epoch": 1}
+        with mock.patch.object(dispatch_replacement, "owner_parked_gate",
+                               side_effect=lambda _jobs, aid, **_kw: gate if aid == "att-proposal" else None):
+            self.assertIsNone(self.expiry(self.stop(), [0, 100, 1000, 10000]))
+        with mock.patch.object(dispatch_replacement, "owner_parked_gate", return_value=None):
+            self.assertIsNotNone(self.expiry(self.stop(), [0, 100]))  # a proposal no gate holds is no wait
+
     def test_a_start_waiting_for_its_slot_never_runs_the_clock_but_a_chain_successor_does_not_hold_it(self):
         self.write(self.stuck(), row("att-unstarted", launch_started="0", launch_claimed="0"))
         self.assertIsNone(self.expiry(self.stop(), [0, 100, 1000, 10000]))

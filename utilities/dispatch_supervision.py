@@ -2526,7 +2526,7 @@ def _quiet_children(jobs: Path, owner: str) -> list[str]:
         if not is_open and not any(aid in (m.get("replacement_original_attempt_id"), m.get("automatic_retry_of"))
                                    for _s, m in rows.values()) and (
                 _replacement_kind(status, meta, jobs=jobs) in DR.PAUSE_KINDS | {DR.FRAME_CAPACITY, "parked"}
-                or meta.get("note") == "dead-worker-blocked" and DR.owner_parked_gate(jobs, aid) is not None):
+                or DR.owner_parked_gate(jobs, aid) is not None):
             return []  # a usage-limit, answer or gate pause that a timer or a person resumes
         if not is_open and not _pending({aid: rows[aid]}, [aid], jobs):
             continue
