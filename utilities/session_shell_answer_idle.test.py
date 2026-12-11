@@ -10,6 +10,8 @@ detached runner, so the suite owns every process it starts.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import hashlib
+import json
 import shutil
 import time
 import unittest
@@ -146,6 +148,290 @@ class AnswerReachesIdleSessionTest(AnswerReachesIdleShellTest):
         self.move(link, self.case / "following-release")
         rig.wait(lambda: self.upgrade_note(rig), "a Herdr window never noticed the next release")
         self.assertTrue(session_shell.release_behind(rig.current_binding()))
+
+
+class HeldAnswerGoesInWhenTheWindowFreesTest(AnswerReachesIdleShellTest):
+    """12-11: a Fleet answer to a resting Claude window was turned away once and then waited for
+    the person. The window's own popup held it (``form``), nothing woke the courier when it closed,
+    the first refusal kept no reason, and the courier's message duty came only on its next turn."""
+
+    def wake_reader(self):
+        """This suite plays the runner: it holds the runner's wake input and counts its wakes."""
+        import peer_obligations
+        import shared_readiness
+        root = peer_obligations.ObligationStore(self.state).root
+        root.mkdir(parents=True, exist_ok=True)
+        fd = shared_readiness.open_runner_wake(root)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    @staticmethod
+    def wakes(fd):
+        count = 0
+        while True:
+            try:
+                data = os.read(fd, 4096)
+            except BlockingIOError:
+                return count
+            if not data:
+                return count
+            count += len(data)
+
+    def transfer(self):
+        import peer_obligations as obligations
+        refs = [(duty.get("observation") or {}).get("transfer_ref")
+                for duty in obligations.ObligationStore(self.state).list()]
+        ref = next((value for value in refs if value), None)
+        from fixtures.session_shell_rig import _peer_module
+        return (_peer_module()._read_pending(ref) or {}) if ref else {}
+
+    def test_an_answer_held_by_the_windows_popup_goes_in_once_the_popup_closes(self):
+        rig = ShellRig(self, ROOT / "utilities/session-shell/entry.py", "popup").start()
+        signal_ = self.ask()
+        woke = self.wake_reader()
+        # The person opens the window's question popup (Ctrl+]) and answers from Fleet meanwhile.
+        rig.type("\x1d")
+        rig.wait(lambda: rig.status().get("hold") == "form", "the popup never held the window")
+        self.fleet_answer(signal_)
+        self.courier()
+        self.assertEqual(rig.prompts(), [], "the answer was typed under the person's popup")
+        # The first refusal says why, with what the host read (before: nothing was kept).
+        held = self.transfer().get("held") or {}
+        self.assertEqual({key: held.get(key) for key in ("reason", "step", "state", "empty")},
+                         {"reason": "form", "step": "status", "state": "idle", "empty": False}, held)
+        self.wakes(woke)
+        # The popup closes; the host reads its now free window once and wakes the courier.
+        rig.type("\x1d")
+        rig.wait(lambda: self.wakes(woke), "closing the popup never woke the courier", timeout=10)
+        # That one wake's pass delivers it: the message duty was kept from the first refusal.
+        self.courier()
+        rig.wait(lambda: rig.prompts(), "the freed window never took the answer")
+        self.courier(passes=2)
+        time.sleep(3)
+        prompts = rig.prompts()
+        self.assertEqual(len(prompts), 1, prompts)
+        self.assertIn("PRIVATE-ANSWER", prompts[0]["prompt"])
+        states = self.states(signal_)
+        self.assertEqual(states["delivery"]["state"], "acked", states)
+        self.assertEqual(states["request_state"], "applied", states)
+
+    def test_the_persons_next_prompt_carries_a_held_answer_once(self):
+        rig = ShellRig(self, ROOT / "utilities/session-shell/entry.py", "typed").start()
+        signal_ = self.ask()
+        rig.type("still typing")
+        rig.wait_for(b"still typing", "the draft never painted")
+        self.fleet_answer(signal_)
+        self.courier()
+        # Its keys not yet quiet, or the draft read: either way the reason is kept from this first try.
+        held = self.transfer().get("held") or {}
+        self.assertIn(held.get("reason"), ("unsettled", "draft"), held)
+        self.assertEqual(held.get("step"), "status", held)
+        # The courier keeps trying while the person types; its claim is the one the prompt uses.
+        self.courier(passes=2)
+        self.assertEqual(rig.prompts(), [])
+        rig.type("\r")
+        rig.wait(lambda: rig.prompts(), "the person's prompt never ran")
+        # Its turn ends and the window rests: the courier and the host's wake find nothing owed.
+        rig.wait(rig.idle_empty, "the window did not come back to rest")
+        self.courier(passes=2)
+        time.sleep(3)
+        prompts = rig.prompts()
+        self.assertEqual([row["prompt"] for row in prompts], ["still typing"])
+        self.assertIn("PRIVATE-ANSWER", prompts[0]["context"])
+        states = self.states(signal_)
+        self.assertEqual(states["delivery"]["state"], "acked", states)
+        self.assertEqual(states["request_state"], "applied", states)
+
+    def test_a_resting_window_handed_over_to_a_new_release_takes_the_answer_at_once(self):
+        import session_shell
+        release = self.case / "release-before"
+        release.mkdir()
+        for part in ("utilities", "tools", "hooks"):
+            shutil.copytree(ROOT / part, release / part, symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__", "node_modules", "*.test.py"))
+        link = self.install(release)
+        rig = ShellRig(self, link / "utilities/session-shell/entry.py", "handed").start()
+        signal_ = self.ask()
+        first = rig.binding["host_pid"]
+        # The install moves the link: the resting window's host hands over to the new release's.
+        self.move(link, ROOT)
+        rig.wait(lambda: (session_shell.exact_binding("claude", SID)[0] or {}).get("host_pid") not in (None, first),
+                 "the resting window never handed over", timeout=90)
+        time.sleep(3)  # it rests on: no key, no turn, no paint after the hand-over
+        self.fleet_answer(signal_)
+        self.courier()
+        rig.wait(lambda: rig.prompts(), "the handed-over window never took the answer")
+        self.courier(passes=2)
+        self.assertEqual(len(rig.prompts()), 1, rig.prompts())
+        self.assertEqual(self.states(signal_)["request_state"], "applied", self.states(signal_))
+
+    def test_an_inject_turned_away_names_what_held_it(self):
+        import session_shell
+        rig = ShellRig(self, ROOT / "utilities/session-shell/entry.py", "refused").start()
+        reading = rig.status()
+        self.assertEqual((reading.get("state"), reading.get("empty"), reading.get("hold")), ("idle", True, ""))
+        # A reading older than the window's last input: the inject's own check turns it away.
+        rig.type("\x1b[I")
+        result = session_shell.control(rig.current_binding(), "inject", ref="0" * 32, claim={}, epoch=reading["epoch"])
+        self.assertEqual({key: result.get(key) for key in ("ok", "reason", "not_started", "refused", "state")},
+                         {"ok": False, "reason": "not-idle-empty", "not_started": True, "refused": "epoch",
+                          "state": "idle"}, result)
+        self.assertTrue(result.get("hold"), result)
+        self.assertEqual(rig.prompts(), [])
+
+
+class AnswerBehindAnUnconfirmedAnswerTest(AnswerReachesIdleShellTest):
+    """12-11 (the supervisor's own window): two Fleet answers stayed unclaimed for hours. An earlier
+    answer's transfer had been pasted into the window and never confirmed (``queued``), and the
+    session ran many turns after it; the courier met it first in that session's notices on every
+    pass and stopped there, so no later answer to the session was ever prepared, and neither its
+    prompts nor its turn ends could carry one. The later answers still wait for a handed-over one
+    until the session has taken a prompt since (``answer_bundle_1128``)."""
+
+    def delivery_id(self, signal_):
+        return "delivery-" + hashlib.sha256(("notice\0question-answer:" + signal_["id"]).encode()).hexdigest()
+
+    def transfer_of(self, signal_):
+        import peer_obligations as obligations
+        from fixtures.session_shell_rig import _peer_module
+        delivery = self.delivery_id(signal_)
+        for duty in obligations.ObligationStore(self.state).list(kinds={"run-notice"}):
+            if (duty.get("intent") or {}).get("delivery_id") == delivery:
+                ref = (duty.get("observation") or {}).get("transfer_ref")
+                return ref, (_peer_module()._read_pending(ref) or {}) if ref else {}
+        return None, {}
+
+    def unconfirmed_earlier_answer(self, rig):
+        """An answer the window took as a pasted prompt whose receipt never came (12-10, field)."""
+        from fixtures.session_shell_rig import _peer_module
+        peer = _peer_module()
+        first = self.ask(text="EARLIER-QUESTION?")
+        rig.type("zq")
+        rig.wait_for(b"zq", "the draft never painted")
+        self.fleet_answer(first, text="EARLIER-ANSWER")
+        self.courier()
+        ref, row = self.transfer_of(first)
+        self.assertEqual(row.get("state"), "pending", row)
+        with peer.pending_lock(ref):
+            row = peer._read_pending(ref)
+            peer._save_pending(dict(row, state="queued", receipt="claude-pty-prompt-submitted", rpc_claim=None))
+        rig.type("\x7f\x7f")
+        rig.wait(rig.idle_empty, "the window did not come back to rest")
+        return first, ref
+
+    def prompt_taken(self):
+        """The session takes a prompt (its prompt hook's own boundary), as it did many times after."""
+        import session_tidy as tidy
+        seat = tidy.session_seat(tidy.Seat("pane", "question-seat-claude", pane="fixture:p1", harness="claude"),
+                                 "claude", SID)
+        time.sleep(0.05)
+        with tidy.seat_lock(seat.key):
+            tidy.bump_prompt_seq(seat, "claude", SID, time.time())
+
+    def native_status(self, rig, status):
+        """Claude's own session record, as its REPL writes it while a turn runs (``busy``) or rests."""
+        path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions" / (str(rig.binding["native_pid"]) + ".json")
+        record = json.loads(path.read_text())
+        record.update(status=status, statusUpdatedAt=int(time.time() * 1000))
+        path.with_suffix(".tmp").write_text(json.dumps(record))
+        os.replace(path.with_suffix(".tmp"), path)
+
+    def assert_later_only(self, prompts, first, ref, second, field):
+        self.assertEqual(len(prompts), 1, prompts)
+        self.assertIn("LATER-ANSWER", prompts[0][field])
+        self.assertNotIn("EARLIER-ANSWER", json.dumps(prompts))   # the unconfirmed one is never resent
+        self.assertEqual(self.transfer_of(first)[1].get("state"), "queued")
+        self.assertEqual(self.states(second)["request_state"], "applied", self.states(second))
+
+    def test_a_resting_window_takes_a_later_answer_behind_an_unconfirmed_one(self):
+        rig = ShellRig(self, ROOT / "utilities/session-shell/entry.py", "behind-rest").start()
+        first, ref = self.unconfirmed_earlier_answer(rig)
+        second = self.ask(text="LATER-QUESTION?")
+        self.fleet_answer(second, text="LATER-ANSWER")
+        # Right after the hand-over the later answer waits for its receipt, as designed.
+        self.courier(passes=2)
+        self.assertEqual(rig.prompts(), [])
+        self.assertEqual(self.transfer_of(second), (None, {}))
+        self.prompt_taken()
+        self.courier()
+        rig.wait(lambda: rig.prompts(), "the resting window never took the later answer")
+        self.courier(passes=2)
+        time.sleep(2)
+        self.assert_later_only(rig.prompts(), first, ref, second, "prompt")
+
+    def test_a_working_window_takes_a_later_answer_once_its_turn_ends(self):
+        rig = ShellRig(self, ROOT / "utilities/session-shell/entry.py", "behind-work").start()
+        first, ref = self.unconfirmed_earlier_answer(rig)
+        self.prompt_taken()
+        second = self.ask(text="LATER-QUESTION?")
+        self.native_status(rig, "busy")   # a turn runs
+        self.fleet_answer(second, text="LATER-ANSWER")
+        self.courier()
+        self.assertEqual(rig.prompts(), [], "the answer was typed into a running turn")
+        self.assertTrue((self.transfer_of(second)[1].get("held") or {}).get("reason"), self.transfer_of(second))
+        self.native_status(rig, "idle")   # the turn ends
+        self.courier()
+        rig.wait(lambda: rig.prompts(), "the window never took the later answer after its turn")
+        self.courier(passes=2)
+        time.sleep(2)
+        self.assert_later_only(rig.prompts(), first, ref, second, "prompt")
+
+    def test_the_persons_prompt_carries_a_later_answer_behind_an_unconfirmed_one(self):
+        rig = ShellRig(self, ROOT / "utilities/session-shell/entry.py", "behind-typed").start()
+        first, ref = self.unconfirmed_earlier_answer(rig)
+        self.prompt_taken()
+        second = self.ask(text="LATER-QUESTION?")
+        rig.type("my own words")
+        rig.wait_for(b"my own words", "the draft never painted")
+        self.fleet_answer(second, text="LATER-ANSWER")
+        self.courier()
+        self.assertEqual(rig.prompts(), [])
+        rig.type("\r")
+        rig.wait(lambda: rig.prompts(), "the person's prompt never ran")
+        rig.wait(rig.idle_empty, "the window did not come back to rest")
+        self.courier(passes=2)
+        time.sleep(2)
+        prompts = rig.prompts()
+        self.assertEqual([row["prompt"] for row in prompts], ["my own words"])
+        self.assert_later_only(prompts, first, ref, second, "context")
+
+
+class OwedWakeKeepsInjectRulesTest(unittest.TestCase):
+    """Review A of #2297: the host's owed-wake reading frees the courier only when ``inject`` would
+    take the message too. With bracketed paste off the window reads idle and empty, but ``inject``
+    refuses it (``paste-mode``); a wake then met the same refusal and owed the same wake every 2 s."""
+
+    SCRIPT = r"""
+const fs=require('fs'),vm=require('vm');
+const text=fs.readFileSync(process.argv[1],'utf8');
+const code=text.slice(text.indexOf('let owed=false'),text.indexOf('function injectRefusal('));
+const calls=[];
+const c={relay:false,ended:false,succeeding:false,running:true,sid:'sid-a',currentDelivery:null,KEY_QUIET_MS:20,
+  terminal:{modes:{bracketedPasteMode:false}},status:()=>({hold:''}),refreshReadiness:async()=>{},
+  source:op=>{calls.push(op);return Promise.resolve({ok:true});},setTimeout,clearTimeout};
+vm.createContext(c);vm.runInContext(code+';this.owe=owe;this.armOwed=armOwed;',c);
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+(async()=>{
+  c.owe();await wait(80);c.armOwed();await wait(80);
+  const off=calls.length;
+  c.terminal.modes.bracketedPasteMode=true;c.armOwed();await wait(80);
+  const on=calls.length;c.armOwed();await wait(80);
+  process.stdout.write(JSON.stringify({off,on,after:calls.length,ops:calls}));
+})();
+"""
+
+    def test_no_wake_while_inject_would_still_refuse_and_one_once_it_would_not(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not available")
+        import subprocess
+        done = subprocess.run([node, "-e", self.SCRIPT, str(ROOT / "utilities/session-shell/host.cjs")],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(done.stdout)
+        # Paste mode off: two readings, no wake. On: one wake, and the debt is paid (no second).
+        self.assertEqual((result["off"], result["on"], result["after"]), (0, 1, 1), result)
+        self.assertEqual(result["ops"], ["courier-wake"])
 
 
 class SentAnswerLineTest(unittest.TestCase):

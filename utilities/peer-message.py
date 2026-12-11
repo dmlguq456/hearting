@@ -2526,7 +2526,31 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
     return result
 
 
+# The states a row takes once its native write began (``begin_pending_write``, a native queue add,
+# a hook's context) until its receipt: the moment it first took one is kept as ``handed_over_at``.
+_HANDED_OVER_STATES = frozenset(("unverified", "queued"))
+
+
+def _stamp_handover(row):
+    """Keep when this row was first handed to its native I/O (``handed_over_at``, ``time.time()``).
+
+    Every writer of a row goes through ``_save_pending``, so one rule serves them all: the first
+    save in ``unverified``/``queued`` stamps it, later saves keep it, and a row returned to
+    ``pending`` before any write (a reservation released, a refused add) drops it. A courier reads
+    it to tell whether the recipient took a prompt after the hand-over (peer-steward notice pass)."""
+    state = row.get("state")
+    stamped = row.get("handed_over_at")
+    if state in _HANDED_OVER_STATES:
+        if type(stamped) in (int, float) and math.isfinite(stamped):
+            return row
+        return dict(row, handed_over_at=time.time())
+    if state == "pending" and "handed_over_at" in row:
+        return {key: value for key, value in row.items() if key != "handed_over_at"}
+    return row
+
+
 def _save_pending(row):
+    row = _stamp_handover(row)
     path = _pending_path(row["ref"])
     if len(json.dumps(row, ensure_ascii=False).encode("utf-8")) > 65536:
         raise ValueError("peer-pending-oversized")
@@ -3440,26 +3464,61 @@ def release_unstarted_pending_write(row, *, receipt="herdr-not-started"):
         return True
 
 
-def note_pending_hold(ref, hold):
+_HELD_DETAIL = {"step": str, "state": str, "empty": bool, "refused": str}
+
+
+def note_pending_hold(ref, hold, detail=None):
     """Keep on a still-pending row why its receiving window holds it (``held``), for the sender.
 
     ``hold`` is the receiving host's word (``session_shell._hold``) or ``no-shell``; ``""``
-    clears it. Written only when it changes, so an unchanged pass rewrites nothing."""
+    clears it. ``detail`` is what that refusal read (``session_shell._held_detail``: the step
+    that refused, the host's ``state`` and ``empty``, an inject's own refusal), so a later
+    reader can tell the causes apart; only its known short fields are kept. Written only when
+    it changes, so an unchanged pass rewrites nothing."""
     if not isinstance(hold, str) or len(hold) > 32:
         return False
+    extra = {key: value for key, value in (detail or {}).items()
+             if isinstance(value, _HELD_DETAIL.get(key, ())) and (not isinstance(value, str) or len(value) <= 32)}
     with pending_lock(ref):
         current = _read_pending(ref)
         if not current or current.get("state") != "pending":
             return False
-        if ((current.get("held") or {}).get("reason") or "") == hold:
+        held = current.get("held") or {}
+        if ((held.get("reason") or "") == hold
+                and (not hold or {key: held.get(key) for key in _HELD_DETAIL if key in held} == extra)):
             return True
         row = dict(current)
         if hold:
-            row["held"] = {"reason": hold, "at": time.time()}
+            row["held"] = {"reason": hold, "at": time.time(), **extra}
         else:
             row.pop("held", None)
         _save_pending(row)
         return True
+
+
+def note_prompt_miss(ref, reason):
+    """Keep on a still-pending row why a native boundary of its own session did not carry it.
+
+    ``claimed``: another live process held its reservation (a courier's inject in flight);
+    ``reserve-refused``: the reservation was turned away otherwise (the session's input slot);
+    ``not-current``: its delivery authority did not hold at the write. Written only when the
+    reason changes; never fails the boundary (12-11: a person's prompt did not carry a held
+    answer, and nothing said why)."""
+    try:
+        with pending_lock(ref):
+            current = _read_pending(ref)
+            if not current or current.get("state") != "pending":
+                return False
+            if reason == "reserve":
+                # Another live process holds its reservation (a courier's inject in flight), or the
+                # session's input slot or the row's own state turned the reservation away.
+                reason = "claimed" if current.get("rpc_claim") else "reserve-refused"
+            if (current.get("prompt_miss") or {}).get("reason") == reason:
+                return True
+            _save_pending(dict(current, prompt_miss={"reason": reason, "at": time.time()}))
+            return True
+    except (OSError, ValueError, BlockingIOError):
+        return False
 
 
 def release_unsent_herdr_claim(row, *, receipt="target-form-open"):
@@ -5465,6 +5524,8 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                     allow_hook_context_recovery=native_boundary)
             except BlockingIOError:
                 continue
+            if not claimed and native_boundary and row.get("state") == "pending":
+                note_prompt_miss(row["ref"], "reserve")
             if claimed:
                 shown = claimed["text"]
                 agent = _secret_answer_agent_text(secret, claimed["ref"]) if secret else ""
@@ -5545,6 +5606,8 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
             begun.append(writing)
         else:
             release_pending_herdr_claim(row)
+            if native_delivery and event in _NATIVE_BOUNDARY_EVENTS:
+                note_prompt_miss(row["ref"], "not-current")
             try:
                 context.remove(row.get("shown_text", row["text"]))
                 if row.get("system_text"):

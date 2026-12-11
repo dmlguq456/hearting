@@ -330,6 +330,42 @@ function status() {
     :table||settings||fleetView||block.focused&&!block.waitingForReceipt?'form':keyTail?'unsettled':lastHold||'unsettled';
   return {...identity(),epoch,state,empty:ready,hold,alive:live(),expanded,focused:block.focused||!!table||!!settings||!!fleetView,held_bytes:heldBytes,projection_state:relay||sourceError?"unavailable":"current"};
 }
+// A courier this window turned away (its `status` asked for a delivery and read a hold, or its
+// `inject` was refused) is owed one wake once the window is free again: a closed popup, Fleet or
+// settings, an erased draft, a turn's end. Nothing else retries in between (12-11: an answer chosen
+// while a popup stood waited minutes for the courier's next pass). One reading after the window's
+// keys have been quiet for KEY_QUIET_MS decides; it is armed by those events, never polled.
+let owed=false,owedTimer;
+function owe(){owed=true;armOwed();}
+function armOwed(){
+  if(!owed||relay||ended)return;
+  clearTimeout(owedTimer);
+  owedTimer=setTimeout(async()=>{
+    owedTimer=undefined;
+    if(!owed||relay||ended||succeeding||!running||!sid||currentDelivery)return;
+    await refreshReadiness();
+    // Still held (a draft, a form, a turn), or still refused the way `inject` refuses it (its
+    // `safe()`: bracketed paste off, a delivery or hand-over under way): the next event arms the
+    // reading again. A wake now would only meet the same refusal and owe the same wake.
+    if(!owed||status().hold!==''||!terminal.modes.bracketedPasteMode||succeeding||currentDelivery)return;
+    owed=false;
+    // The backend wakes the existing runner only when this session still has a message waiting.
+    source('courier-wake');
+  },KEY_QUIET_MS);
+}
+// Why an `inject` is refused, in the order `safe()` reads it: the first condition that held the
+// window ('' when none did). Recorded with the waiting message so a refusal is told apart later.
+function injectRefusal(req){
+  return relay?'relay':ended?'ended':succeeding?'succeeding':!running?'not-running':!exact(req)?'attachment':req.epoch!==epoch?'epoch'
+    :state!=='idle'?'state':!empty?'not-empty':paste?'paste':keyTail?'keys':block.focused&&!block.waitingForReceipt?'form'
+    :settings?'settings':fleetView?'fleet':currentDelivery?'delivery':!terminal.modes.bracketedPasteMode?'paste-mode':'';
+}
+function refused(req,word){
+  owe();
+  const now=status();
+  return {ok:false,reason:'not-idle-empty',not_started:true,refused:word||injectRefusal(req)||'input-changed',
+    hold:now.hold||'unobserved',state:now.state,empty:now.empty};
+}
 // A projection reply past the 1.5 s limit is still awaited and painted: one
 // projection is in flight at a time, so no older reply can follow a newer one.
 // Values left unanswered or failed for STALE_MS stop claiming a route state
@@ -1960,7 +1996,7 @@ function openFull(command,args,editor=false,done=()=>{}){
     session.onData(data=>{try{vt.write(data);}catch{if(editor)session.kill();else session.write('q');rawRelay();}});
     session.onExit(event=>{
       vt.dispose();if(fleetView!==view)return;
-      fleetView=undefined;block.leave();applyLayout();done(event?.exitCode);
+      fleetView=undefined;block.leave();applyLayout();done(event?.exitCode);armOwed();
     });
     schedule();return true;
   }catch{actionLines=[[{text:editor?'editor unavailable':'Fleet unavailable',dim:true}]];rebuildDisplay();return false;}
@@ -2797,7 +2833,13 @@ async function request(req) {
   if(!exact(req))return {ok:false,reason:'attachment-changed',not_started:true};
   if(req.op==='input-latency')return {ok:true,input_latency:readLatency()};
   if(req.op==='native-selection')return {ok:!relay,native_frame:nativeSelectionFrame()};
-  if(req.op==='status'){await refreshReadiness();if(empty)checkRelease();return {ok:true,...status()};}
+  if(req.op==='status'){
+    await refreshReadiness();if(empty)checkRelease();
+    const now=status();
+    // A courier's own reading (`courier`): a hold now owes it a wake when the window frees.
+    if(req.courier===true&&now.hold)owe();
+    return {ok:true,...now};
+  }
   // The native cells under the panel and frame: the seat's own screen for draft/form judgments.
   if(req.op==='screen'){
     if(relay)return {ok:false,reason:'display-unavailable'};
@@ -2807,13 +2849,16 @@ async function request(req) {
   if(req.op==='panel'&&relay)return {ok:false,reason:'display-unavailable'};
   if(req.op==='panel'){foldByHand(req.expanded!==true);applyLayout();return {ok:true,...status()};}
   if(req.op!=='inject'||harness==='codex')return {ok:false,reason:'unsupported-operation',not_started:true};
-  if(!running||succeeding)return {ok:false,reason:'not-idle-empty',not_started:true};
+  if(!running||succeeding)return refused(req,succeeding?'succeeding':'not-running');
   if(typeof req.ref!=='string'||req.ref.length>128)return {ok:false,reason:'peer-ref-unavailable',not_started:true};
   if(deliveries.has(req.ref))return {ok:true,duplicate:true,state:deliveries.get(req.ref)};
   const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode;
-  if(!safe())return {ok:false,reason:'not-idle-empty',not_started:true};
+  if(!safe())return refused(req);
   const selected=selection,revision=screenRevision;
   const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state});
+  // The window moved while the backend read the payload: owed a wake like any refusal. A payload the
+  // backend refused (its authority, not the window) keeps its own reason.
+  if(data.ok&&(selected!==selection||revision!==screenRevision||!safe()))return {...refused(req,injectRefusal(req)||'input-changed'),reason:'input-changed'};
   if(!data.ok||selected!==selection||revision!==screenRevision||!safe())return {ok:false,reason:data.reason||'input-changed',not_started:true};
   interruptLatency('overlap');
   currentDelivery=req.ref;state='submitting';eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=nativeEpoch;queueDisplay();queueProjection();
@@ -2843,7 +2888,9 @@ function serve(conn,line) {
       if(req?.op==='event'||req?.op==='display-observation'){
         await (eventsRead=eventsRead.then(()=>held.reading.ready([req.pid,rootNative?.pid,native?.pid],[req.pid,rootNative?.pid])).catch(()=>{}));
       }else await held.reading.ready([native?.pid]);
-      try{result=await requestRows.run(held,()=>request(req));}finally{held.open=false;}}
+      try{result=await requestRows.run(held,()=>request(req));}finally{held.open=false;}
+      // A turn's end (or any event that leaves the window resting) may free a window that turned a courier away.
+      if(req?.op==='event'&&state==='idle')armOwed();}
     catch{result={ok:false,reason:'control-unavailable',not_started:false};}
     conn.end(JSON.stringify({...result,...identity()})+'\n');
   });
@@ -2911,7 +2958,8 @@ function wireDisplay() {
     try{if(!ended&&!relay)emit(nativeDisplay.titleSequence(title));}catch{rawRelay();}
   });
   child.onData(data=>{if(relay)emit(data);else try{terminal.write(data,observeLatencyOutput());}catch{rawRelay();emit(data);}});
-  process.stdin.on('data',userInput);
+  // Every key, click or report may free a window that turned a courier away (a popup closed, a draft erased).
+  process.stdin.on('data',data=>{userInput(data);armOwed();});
   process.on('SIGCONT',()=>{
     if(ended||relay||!switched)return;
     repaintWhole();schedule();
