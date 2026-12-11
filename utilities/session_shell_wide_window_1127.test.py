@@ -292,7 +292,17 @@ class WideWindowDeliveryTest(AnswerReachesIdleShellTest):
                             self.window(harness, size, name, **({"ARI_NATIVE_FILL": fill} if fill else {})) as rig:
                         self.assertLessEqual(self.screen_bytes(rig), SCREEN_BYTES)
                         body = "PEER-WIDE-%d-%d-%s" % (size[0], size[1], fill or "empty")
-                        results = self.deliver(harness, self.send(harness, body))
+                        ref = self.send(harness, body)
+                        if harness == "opencode":
+                            # Peer rows are left pending for the plugin callback; the
+                            # shell never injects them, at any window size.
+                            refused = session_shell.deliver_pending(ref, harness, SID)
+                            self.assertEqual(refused, {"ok": False, "reason": "awaiting-native-callback",
+                                                       "not_started": True})
+                            self.assertEqual(_peer_module()._read_pending(ref)["state"], "pending")
+                            rig.wait(lambda: rig.prompts() == [], "the native took a shell-injected peer row")
+                            continue
+                        results = self.deliver(harness, ref)
                         self.assertTrue(results[-1].get("ok"), results)
                         # The native itself took the exact body, not only the socket.
                         rig.wait(lambda: any(body in row["prompt"] for row in rig.prompts()), "the native never took it")
