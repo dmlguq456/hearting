@@ -301,8 +301,11 @@ that a writer without the digest left counts only when it is shorter than the
 160-character cap; at the cap it may be a clipped longer key and holds for no
 repository. `repo:` is a filter the reading install honors: an older install ignores
 it and delivers the record wherever its other labels match, so the boundary every
-install enforces is still a project record (`scope=project`, its origin). No existing
-record is re-targeted by this.
+install enforces is still a project record (`scope=project`, its origin).
+
+For `mem recall --topic` and `mem topics`, use the same repository topic supplied to
+`mem add` or its stored digest. The original spelling also finds short legacy topics
+with the same case-sensitive project key.
 
 The worker answers only the kinds it knows: a single owner carries a field and no
 unit, a frame carries a unit and (today) no field, the project is always known. A

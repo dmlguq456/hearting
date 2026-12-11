@@ -2400,6 +2400,32 @@ def _append_write_event(action, rid, tier=None, scope=None, rtype=None, actor=No
         pass
 
 
+def _topic_filter(con, topic):
+    """SQL and parameters for an exact public topic lookup on t.topic and r.topics."""
+    stored = canonical_repo_topics([topic])[0]
+    if stored == topic:  # An ordinary topic or an already-canonical digest.
+        return "t.topic=?", [stored.casefold()]
+    key = topic.strip().partition(":")[2].strip()
+    raw = "repo:" + key
+    if raw == stored or len(raw) >= 160:
+        # A legacy raw topic at the storage cap may be a clipped longer project key.
+        return "t.topic=?", [stored.casefold()]
+
+    def legacy_matches(raw_topics):
+        # The legacy index folds case. Check the original spelling on the same row.
+        try:
+            values = json.loads(raw_topics or "[]")
+        except (TypeError, ValueError):
+            return False
+        return isinstance(values, list) and any(
+            isinstance(value, str) and value[:5].lower() == "repo:" and value[5:] == key
+            for value in values
+        )
+
+    con.create_function("mem_legacy_repo_matches", 1, legacy_matches)
+    return "(t.topic=? OR (t.topic=? AND mem_legacy_repo_matches(r.topics)))", [stored, raw.casefold()]
+
+
 def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
            full=False, touch=True, json_output=False, topic=None,
            include_superseded=False, gate_id=None):
@@ -2423,6 +2449,9 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
             encc = project_key(Path.cwd()) if cwd else None
 
             # Build the WHERE clause.
+            if topic:
+                topic_clause, topic_params = _topic_filter(con, topic)
+
             def build_where(base_cond=None):
                 conds, p = [], []
                 if base_cond:
@@ -2437,9 +2466,9 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     conds.append("r.status='active'")
                     conds.append(_unexpired_sql("r")); p.append(today())
                 if topic:
-                    conds.append("EXISTS (SELECT 1 FROM record_topics rt "
-                                 "WHERE rt.record_id=r.id AND rt.topic=?)")
-                    p.append(topic.casefold())
+                    conds.append("EXISTS (SELECT 1 FROM record_topics t "
+                                 f"WHERE t.record_id=r.id AND {topic_clause})")
+                    p.extend(topic_params)
                 # Exclude injection-flagged records across every retrieval path.
                 conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
                 return (" AND ".join(conds) if conds else "1"), p
@@ -2716,10 +2745,11 @@ def topics(query=None, limit=30, include_superseded=False):
         status = "1" if include_superseded else "r.status='active'"
         visible = "(r.scope='global' OR r.cwd_origin=?)"
         if query:
+            clause, params = _topic_filter(con, query)
             rows = con.execute(
-                "SELECT r.id,r.tier,r.scope,r.type,r.headline,r.status FROM record_topics t "
-                f"JOIN records r ON r.id=t.record_id WHERE t.topic=? AND {status} AND {visible} "
-                "ORDER BY r.updated DESC LIMIT ?", (query.casefold(), pkey, limit)).fetchall()
+                "SELECT DISTINCT r.id,r.tier,r.scope,r.type,r.headline,r.status FROM record_topics t "
+                f"JOIN records r ON r.id=t.record_id WHERE {clause} AND {status} AND {visible} "
+                "ORDER BY r.updated DESC LIMIT ?", [*params, pkey, limit]).fetchall()
             print(f"# topic: {query}")
             for rid, tier, scope, rtype, headline, record_status in rows:
                 print(f"  [{tier}/{scope}/{rtype}/{record_status}] {rid}: {headline or ''}")

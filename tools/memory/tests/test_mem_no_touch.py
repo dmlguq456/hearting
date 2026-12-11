@@ -84,6 +84,42 @@ class NoTouchCliTest(unittest.TestCase):
             self.assertEqual(con.execute("SELECT last_accessed FROM records WHERE id=?",
                                          (self.rid,)).fetchone()[0], "2001-01-01")
 
+    def test_repo_topic_round_trip_through_both_public_readers(self):
+        target = "repo:git:example.invalid/Team/Alpha"
+        other = target.lower()
+        marker = "topicroundtrip"
+
+        def add(label, *topics):
+            cmd = ["add", "durable", "preference", f"{marker} {label}", "--scope", "global"]
+            for topic in topics:
+                cmd.extend(["--topic", topic])
+            result = self.run_mem(*cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.split("→ ")[-1].strip()
+
+        fresh = add("fresh", target)
+        elsewhere = add("elsewhere", other)
+        legacy = add("legacy", "field:test")
+        at_cap = target.ljust(160, "x")
+        long_record = add("long", at_cap + "suffix")
+        clipped = add("clipped", "field:test")
+        with sqlite3.connect(self.store / "memory.db") as con:
+            # The legacy topic index folds case, while the original topics retain spelling.
+            for rid, old_topic in ((legacy, target), (clipped, at_cap)):
+                con.execute("UPDATE records SET topics=? WHERE id=?", (json.dumps([old_topic]), rid))
+                con.execute("DELETE FROM record_topics WHERE record_id=?", (rid,))
+                con.execute("INSERT INTO record_topics(record_id, topic) VALUES (?,?)", (rid, old_topic.casefold()))
+            digest = json.loads(con.execute("SELECT topics FROM records WHERE id=?", (fresh,)).fetchone()[0])[0]
+
+        for query, expected in [(target, {fresh, legacy}), (other, {elsewhere}), (digest, {fresh}),
+                                (at_cap + "suffix", {long_record}), (at_cap, set())]:
+            for args in [("topics", query), ("recall", marker, "--topic", query, "--no-touch")]:
+                with self.subTest(args=args):
+                    result = self.run_mem(*args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    ids = (fresh, legacy, elsewhere, long_record, clipped)
+                    self.assertEqual({rid for rid in ids if rid in result.stdout}, expected)
+
     def test_wal_only_update_is_visible_without_changing_serving_files(self):
         writer = sqlite3.connect(self.store / "memory.db")
         self.addCleanup(writer.close)
