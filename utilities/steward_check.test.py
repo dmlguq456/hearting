@@ -924,9 +924,10 @@ class StewardCheckPeerRequestCountTest(CheckBase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def row(self, harness, sid, *, sender="runtime", state="pending", receipt=None, text="x"):
+    def row(self, harness, sid, *, sender="runtime", state="pending", receipt=None, text="x",
+            refs=()):
         binding = ({"schema": "session-notice-runtime-v1"} if sender == "runtime" else None)
-        row = {"ref": f"{len(self.rows):032x}", "state": state, "text": text,
+        row = {"ref": f"{len(self.rows):032x}", "state": state, "text": text, "refs": list(refs),
                "from": {"harness": sender, "session_id": None if sender == "runtime" else "sid-other"},
                "to": {"harness": harness, "session_id": sid},
                "receipt": receipt or self.RECEIPTS[harness], "producer_binding": binding}
@@ -991,6 +992,44 @@ class StewardCheckPeerRequestCountTest(CheckBase):
         with mock.patch.object(SC, "_session_liveness", return_value="live"):
             seen = REAL_OBSERVE("claude", SID)
         self.assertEqual(seen["targets"][0]["owed"], 1)
+
+    def test_sender_delay_notices_are_not_peer_requests(self):
+        # The automatic "[notice] … is still pending delivery" tells the holder its
+        # own sent message has not arrived yet; the original recipient is recorded
+        # as its sender, so it must not count as a request received.
+        for harness in self.RECEIPTS:
+            with self.subTest(harness=harness):
+                self.rows.clear()
+                orig = "a" * 32
+                delay_text = ("[notice] Your peer message ref %s is still pending "
+                              "delivery; it was sent at 2026-12-07 18:00 UTC." % orig)
+                self.row(harness, SID, text="route completion")
+                self.row(harness, SID, sender="codex" if harness != "codex" else "claude",
+                         text=delay_text, refs=["delay-notice:" + orig, orig],
+                         receipt="sender-delay-notice")
+                # Body shape alone (no delay ref/receipt) is the same notice.
+                self.row(harness, SID, sender="codex" if harness != "codex" else "claude",
+                         text=delay_text)
+                seen = REAL_OBSERVE(harness, SID)
+                self.assertEqual(seen["pending_messages"], 0)
+                self.assertFalse(SC._remaining(seen))
+                self.assertNotIn("queued for you", " ".join(SC.next_actions(seen, {}, T0)))
+                expected = 1
+                if harness == "codex":
+                    # A held genuine request still counts, but a held delay notice
+                    # (its receipt rewritten by the delivery attempt) does not.
+                    self.row("codex", SID, sender="claude", state="queued",
+                             receipt="native-queue-held-interrupted:draft",
+                             text="held request")
+                    expected += 1
+                    self.row("codex", SID, sender="claude", state="queued",
+                             receipt="native-queue-held-interrupted:draft",
+                             text=delay_text, refs=["delay-notice:" + orig, orig])
+                self.row(harness, SID, sender="claude", text="please review")
+                seen = REAL_OBSERVE(harness, SID)
+                self.assertEqual(seen["pending_messages"], expected)
+                self.assertIn("%d peer request(s) queued for you" % expected,
+                              " ".join(SC.next_actions(seen, {}, T0)))
 
 
 class StewardCheckOwnTargetsTest(CheckBase):
