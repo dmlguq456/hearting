@@ -1147,6 +1147,57 @@ class WorkStartTest(unittest.TestCase):
         self.assertEqual((result['state'],result['reason'],result['next_action'],result['retry_when'],result['detail']),
                          ('needs-attention','handover-unreadable','same-command',wait['retry_when'],wait['detail']),result)
 
+    def _handover_wait(self, owner, detail):
+        return {'state': 'needs-attention', 'reason': 'handover-unreadable', 'source_attempt_id': owner,
+                'node': '__owner__', 'next_action': 'same-command',
+                'retry_when': 'The seat lineage can be read again.',
+                'detail': detail}
+
+    def test_owner_handover_readable_again_on_second_look_with_owner_started_is_running(self):
+        # The first lineage read failed, the wait's own second read confirms the handover
+        # ("readable again on a second look"), and this same owner already started (live row):
+        # the final start receipt is running, not a handover-unreadable alarm.
+        self.start(); self.ready = self.released = True; created = self.start()
+        owner = created['owner_attempt_id']
+        self.assertTrue(created['owner_started'], created)
+        detail = f'attempt {owner}, registered parent parent: readable again on a second look'
+        with mock.patch('dispatch_replacement.advance',
+                        return_value=self._handover_wait(owner, detail)):
+            result = self.start()
+        self.assertEqual(result['state'], 'running', result)
+        self.assertTrue(result['owner_started'], result)
+        self.assertNotEqual(result.get('reason'), 'handover-unreadable', result)
+        self.assertNotIn('replacement_attention', result)
+        self.assertIn('parent_next', result)
+
+    def test_owner_handover_still_unreadable_on_second_look_stays_needs_attention(self):
+        # Contrast: the second look still cannot read the lineage, so the wait stands.
+        self.start(); self.ready = self.released = True; created = self.start()
+        owner = created['owner_attempt_id']
+        detail = f'attempt {owner}, registered parent parent: lineage-directory-changed'
+        with mock.patch('dispatch_replacement.advance',
+                        return_value=self._handover_wait(owner, detail)):
+            result = self.start()
+        self.assertEqual((result['state'], result['reason']), ('needs-attention', 'handover-unreadable'), result)
+        self.assertEqual(result['replacement_attention'][0]['detail'], detail)
+
+    def test_owner_handover_readable_again_without_owner_started_stays_needs_attention(self):
+        # Contrast: no evidence this same owner started (launch_started unset on its live row),
+        # so a readable second look alone does not turn the receipt into running.
+        self.start(); self.ready = self.released = True; created = self.start()
+        owner = created['owner_attempt_id']
+        row = next(line for line in self.jobs.read_text().splitlines()
+                   if 'attempt_id=' + owner + ',' in line)
+        self.assertIn('launch_started=1', row)
+        self.jobs.write_text(self.jobs.read_text().replace(
+            row, row.replace('launch_started=1', 'launch_started=0')))
+        detail = f'attempt {owner}, registered parent parent: readable again on a second look'
+        with mock.patch('dispatch_replacement.advance',
+                        return_value=self._handover_wait(owner, detail)):
+            result = self.start()
+        self.assertFalse(result['owner_started'], result)
+        self.assertEqual((result['state'], result['reason']), ('needs-attention', 'handover-unreadable'), result)
+
     def test_owner_replacement_refused_admission_busy_is_started_again_by_the_runtime(self):
         import capacity_auto_resume as CAP
         self.start();self.ready=self.released=True;self.start()
