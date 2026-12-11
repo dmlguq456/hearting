@@ -32,7 +32,7 @@ from stage_session_contract import load_manifest
 from dispatch_contract_base import (
     _route_module, agent_home_equivalent, attempt_row_never_started, ATTEMPT_SCHEMA_VERSION,
     AttemptReadiness, DispatchContractError, owner_closure_shape, parse_registry_metadata,
-    route_state_next_action, row_is_subsession,
+    review_input_producer_id, route_state_next_action, row_is_subsession,
 )
 
 from dispatch_contract_roots import (
@@ -500,6 +500,41 @@ def evidence_digest(evidence):
     return digest.hexdigest()
 
 
+def _review_input_revision_action(route_file, dep_node, marker, marker_path):
+    """The `revise` line for a review whose input changed after its PASS.
+
+    The revision targets the producer node whose evidence changed (the
+    review marker's provenance names it), with that producer's current
+    evidence path; revising it tombstones the downstream review marker so
+    the next start reruns the review on the new input. The author attempt
+    is the producer evidence-change history's recording attempt when one
+    was recorded as an attempt id; otherwise the shared guidance keeps its
+    placeholder. None when no producer is known.
+    """
+    producer = review_input_producer_id(dep_node, marker)
+    if producer is None:
+        return None
+    producer_path = marker_path.parent / f"{producer}.json"
+    evidence = None
+    try:
+        producer_marker = json.loads(producer_path.read_text(encoding="utf-8"))
+        record = producer_marker.get("evidence") if isinstance(producer_marker, dict) else None
+        if isinstance(record, dict) and isinstance(record.get("path"), str):
+            evidence = record["path"]
+    except (OSError, ValueError):
+        pass
+    author = None
+    for row in reversed(evidence_change_history(producer_path, producer)):
+        observed_by = row.get("observed_by")
+        if isinstance(observed_by, str) and re.fullmatch(r"att-[A-Za-z0-9._:-]+", observed_by):
+            author = observed_by
+            break
+    return route_state_next_action(
+        "review-input-content-changed", producer,
+        str(route_file) if route_file else None, producer,
+        evidence=evidence, producer=producer, author_attempt_id=author)
+
+
 def completion_marker_gate(
     route_file: str | None,
     route_node: str | None,
@@ -612,6 +647,8 @@ def completion_marker_gate(
                 raise DispatchContractError(
                     "completion-marker-integrity-broken",
                     f"{dep}:{currency.state}:{currency.reason}",
+                    next_action=(_review_input_revision_action(route_file, dep_node, marker, marker_path)
+                                if currency.reason == "review-input-content-changed" else None),
                 )
             missing.append(dep)
             if currency.state == "resource-stage-not-current":
