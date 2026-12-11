@@ -327,6 +327,90 @@ class AdoptionTest(unittest.TestCase):
                 else:  # the 20 s claims write no public record
                     self.assertEqual(len(writes), main_writes)
 
+    def _shown_by(self, interval, case, *, rises=(), until=300):
+        """The real observer alone at `interval` s on a run whose progress is only in its output folder
+        (2, plus one at each of `rises`), with `case`: 'bindings' (a valid source binding beside it),
+        'status' (the process ends without exit evidence at t=30) or 'first-write' (the first public
+        record write fails). Returns what the public record shows before each look, and the notices
+        registered with when."""
+        import resource_progress as progress
+        import resource_run_registry as registry_api
+        import session_notice
+        process = None
+        if case == 'status':
+            process = subprocess.Popen(['sleep', '600'])
+            self.addCleanup(lambda: (process.kill(), process.wait()))
+            while registry_api.proc_identity(process.pid) is None:  # once the payload is exec'd
+                time.sleep(0.01)
+        root, run, start = self._live_run('shown-run', session={'harness': 'claude', 'id': 'owner'})
+        if process is not None:
+            run.update(registry_api.proc_identity(process.pid))
+            start = registry_api.normalize_run('shown-run', run, root / 'index.json')['started_at']
+        writer = root / 'writer.json'
+        if case == 'bindings':
+            proof = root / 'writer-proof.json'
+            proof.write_text(json.dumps({'target': 'shown-run', 'writer': 'writer-run'}))
+            run['observation'] = {'source_bindings': [{'target_run_id': 'shown-run', 'row_key': 'run',
+                'path': str(writer), 'writer_run_id': 'writer-run', 'timestamp_pointer': '/observed_at',
+                'scope': 'shared-results',
+                'counters': [{'name': 'cells', 'pointer': '/cells', 'comparison_eligible': False}],
+                'proofs': [{'path': str(proof), 'sha256': hashlib.sha256(proof.read_bytes()).hexdigest(),
+                            'assertions': [{'pointer': '/target', 'equals': 'shown-run'},
+                                           {'pointer': '/writer', 'equals': 'writer-run'}]}]}]}
+        shown, registered, clock = {}, {}, [0.0]
+        def world(now):
+            clock[0] = now
+            record = progress.read_public_run_record(run['artifact_root'], run['run_id'])
+            shown[now] = record and (record['status'], record['progress']['reached'], record['eta'],
+                                     (record['stagnation'] or {}).get('state'),
+                                     [item.get('value') for item in record['progress']['observed_counters']])
+            done = [at for at in rises if at <= now]
+            changed = start + (done[-1] if done else 0)  # on the virtual clock, not this host's
+            (root / 'output' / 'progress.json').write_text(json.dumps(
+                {'reached_epoch': 2 + len(done), 'total_epochs': 10, 'updated_at': changed}))
+            os.utime(root / 'output' / 'progress.json', (changed, changed))
+            writer.write_text(json.dumps({'observed_at': start + now, 'cells': 21}))
+            if process is not None and now >= 30 and process.poll() is None:
+                process.kill(); process.wait()
+        writes, write = [], progress.write_public_run_record
+        def first_fails(*a, **kw):
+            writes.append(clock[0])
+            return None if case == 'first-write' and len(writes) == 1 else write(*a, **kw)
+        def notify(_harness, _session, **kw):
+            registered.setdefault(kw['key'], clock[0])
+            return {'state': 'acked'}
+        with mock.patch.object(progress, '_observation_state_path', return_value=root / 'state.json'), \
+             mock.patch.object(progress, 'write_public_run_record', side_effect=first_fails), \
+             mock.patch.object(session_notice, 'notify', side_effect=notify):
+            self._watch_alone(run, world=world, until=until, interval=interval, base=start)
+        return shown, registered
+
+    def test_a_look_between_minute_reads_shows_the_progress_last_read_whatever_skips_its_claim(self):
+        # A source binding, a failed first public write and a status change each made the observer's
+        # 20 s look judge without reading the metric files, so its progress showed null/unknown until
+        # the next minute read. Now a binding or an unwritten record only claims between minute looks:
+        # before every 20 s look the public record shows what the one-minute observer's shows, so no
+        # stale value is judged (the counter still for almost two hours that rises between two looks
+        # raises no stop). A changed status is still told at once, with the files read for it.
+        for case, rises, until in (('bindings', (25, 90, 7285), 7380),
+                                   ('first-write', (25,), 300), ('status', (25,), 300)):
+            with self.subTest(case=case):
+                twenty, told = self._shown_by(20.0, case, rises=rises, until=until)
+                minute, minute_told = self._shown_by(60.0, case, rises=rises, until=until)
+                reached = [record[1] for _, record in sorted(twenty.items()) if record]
+                self.assertTrue(reached and None not in reached, twenty)
+                self.assertEqual(reached[-1], 2 + len(rises))
+                self.assertNotIn('stagnant', {record[3] for record in twenty.values() if record})
+                kinds = lambda notices: sorted((key.split(':')[2], at) for key, at in notices.items())
+                if case == 'status':  # the process ended at t=30: the look at 40 tells it, with 3 read
+                    self.assertEqual((twenty[40][0], twenty[60][:2]), ('working', ('unknown', 3)))
+                    self.assertEqual([kind for kind, _ in kinds(told)], [kind for kind, _ in kinds(minute_told)])
+                    continue
+                for now, record in twenty.items():
+                    if now:
+                        self.assertEqual(record, minute[60 * ((int(now) - 1) // 60) + 60], now)
+                self.assertEqual(kinds(told), kinds(minute_told))
+
     def test_a_rule_already_told_is_not_registered_again_under_twenty_second_looks(self):
         import resource_progress as progress
         import session_notice
