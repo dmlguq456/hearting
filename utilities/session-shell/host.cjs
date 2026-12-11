@@ -1700,14 +1700,15 @@ const terminalBackground=(()=>{const value=String(process.env.COLORFGBG||''),bg=
 // #1586 review follow-up 5: the press targets carry the placement they were drawn for; a press
 // while the panel is being drawn for another placement (folding or opening) is dropped.
 let panelHitsPlacement='';
+let preparedPanelTargets=null;
 function placement(){const g=geometry();return [expanded,g.side,g.folded,g.left,g.panelCols,cols,rows,!!settings].join(':');}
-function panelContent(){const view=panelViewNow();panelHits=view.hits;panelHitsPlacement=placement();routeArea=view.routeArea||null;if(routeArea)routeScroll=routeArea.offset;viewGroups=view.groups||[];viewSpins=view.spins||[];viewMotion=view.motion||null;viewBlinks=!!view.blinks;viewAnimated=!!view.animated;return view.rows;}
+function panelContent(){const view=panelViewNow();routeArea=view.routeArea||null;if(routeArea)routeScroll=routeArea.offset;viewGroups=view.groups||[];viewSpins=view.spins||[];viewMotion=view.motion||null;viewBlinks=!!view.blinks;viewAnimated=!!view.animated;return view;}
 function height(){
   if(fleetView)return 0;
   if(geometry().side)return rows;
   if(!expanded)return maxHeight();
   const content=panelContent();
-  return Math.min(maxHeight(),Math.max(content.length,currentDelivery?1:0));
+  return Math.min(maxHeight(),Math.max(content.rows.length,currentDelivery?1:0));
 
 }
 function schedule() { if(!frameTimer&&!succeeding)frameTimer=setTimeout(render,8); }
@@ -1839,6 +1840,8 @@ function render() {
       emit(frame);
       if(at!==undefined){const sample=liveLatency(at);if(sample){sample.f=at;if(sample.c!==undefined)recordLatencyFrame(sample);}}
     }
+    // Hit-test the panel that was actually painted, not a newer asynchronous layout.
+    if(preparedPanelTargets){panelHits=preparedPanelTargets.hits;panelHitsPlacement=preparedPanelTargets.placement;}
     armBeat();checkRelease();
   } catch { rawRelay(); }
 }
@@ -1882,18 +1885,20 @@ function rebuildDisplay() {
   if(!height()){panelRows=[];panelKey=[];paintedCommon=[];paintedGroups=new Set();paintedSpins=new Set();paintedMotion=null;motionShown.clear();panelBlinks=false;panelAnimated=false;displayFooter='';schedule();return;}
   if(rebuilding){rebuildPending=true;return;}rebuilding=true;rebuildPending=false;
   const extra=deliveryNote();
-  let lines,groups=[],spins=[],animated=false,motion=null,blinks=false;
+  let lines,view,groups=[],spins=[],animated=false,motion=null,blinks=false;
   if(expanded){
-    lines=panelContent();groups=viewGroups;spins=viewSpins;motion=viewMotion;blinks=viewBlinks;animated=viewAnimated;
+    view=panelContent();lines=view.rows;groups=viewGroups;spins=viewSpins;motion=viewMotion;blinks=viewBlinks;animated=viewAnimated;
     if(extra)lines=[...lines.slice(0,height()-1),[{text:extra,dim:true}]];
   }else{
     // Spec rule 49 (c): folded, the strip under the native area.
     // (11-15: the answer wait's blink is the strip's moving cells.)
-    lines=panelContent();groups=viewGroups;spins=viewSpins;motion=viewMotion;animated=viewAnimated;
+    view=panelContent();lines=view.rows;groups=viewGroups;spins=viewSpins;motion=viewMotion;animated=viewAnimated;
     if(extra)lines=[...lines.slice(0,height()-1),[{text:extra,dim:true}]];
   }
+  const targets={hits:view.hits,placement:placement()};
   displayLines(lines,height(),(painted,lengths,plain)=>{
     panelRows=painted;paintedGroups=new Set(groups);paintedSpins=new Set(spins);panelAnimated=animated;
+    preparedPanelTargets=targets;
     // The moving frame's cells as painted (the delivery note's row, which replaces the last one,
     // keeps none); what the terminal shows at them stays known (`motionShown`).
     paintedMotion=motionPlan(motion,painted,extra?lines.length-1:-1);

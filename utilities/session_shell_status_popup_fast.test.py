@@ -552,6 +552,37 @@ def route_row(rid, title):
             'stages': [{'name': 'one-shot', 'st': 'active'}], 'harness': 'claude', 'model': 'Opus 5.5', 'effort': 'high'}
 
 
+class PanelPaintTargetsTest(unittest.TestCase):
+    def test_press_uses_the_panel_on_screen_while_new_layout_is_prepared(self):
+        # Hold displayLines' callback: the new layout exists but no new frame has been painted.
+        script = r"""
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const src=fs.readFileSync(process.argv[1],'utf8');
+const cut=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
+const code=cut('function panelContent(){','function height(){')+
+  cut('function rebuildDisplay() {','async function blockAction(')+
+  cut('function panelMouse(code,x,y,release){','function displayReporter(');
+const calls=[],shown=[{row:3,left:1,right:20,action:'popup:MEM'}],
+  next=[{row:3,left:1,right:20,action:'popup:STATUS'}];
+let held;
+const c={panelHits:shown,panelHitsPlacement:'same',placement:()=> 'same',
+ panelViewNow:()=>({rows:['new layout'],hits:next}),routeArea:null,routeScroll:0,
+ popupNow:()=>null,relay:false,ended:false,fleetView:false,schedule(){},height:()=>10,
+ rebuilding:false,rebuildPending:false,deliveryNote:()=>null,expanded:true,
+ displayLines:(lines,height,done)=>{held=done;},
+ geometry:()=>({side:true,folded:false,left:false,panelColumn:0}),panelRow:()=>0,panelColumns:()=>40,
+ paste:false,dragging:false,settings:null,terminal:{modes:{mouseTrackingMode:'none'}},
+ panelAction:action=>calls.push(action)};
+vm.createContext(c);vm.runInContext(code,c);
+c.rebuildDisplay();assert.equal(typeof held,'function');
+c.panelMouse(0,3,4,false);
+assert.deepStrictEqual(calls,['popup:MEM'],'press must target the layout still on screen');
+"""
+        result = subprocess.run(['node', '-e', script, str(ROOT / 'utilities/session-shell/host.cjs')],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class PtyTest(unittest.TestCase):
     """Part B: the real host over a synthetic root."""
 
