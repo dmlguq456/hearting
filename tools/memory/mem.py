@@ -5556,14 +5556,14 @@ def _settled_state(variants, body, fallback):
 def _resolve_split(con, rid, split, body, parents, *, headline=None, aliases=None, entities=None,
                    topics=None, artifact_refs=None):
     """Settle one key held by several active records (inside the caller's transaction): ``rid`` keeps
-    the chosen words and the others are retired into it by one supersede operation that names every
-    record's head. Every record stays in the history; a pending one must be consumed first."""
+    the chosen words and each other address is retired into it. The content write and all edges
+    commit together. Every record stays in the history; a pending one must be consumed first."""
     variants = _split_variants(con, split)
     for item in variants:
         if item["diagnostic_id"] != "split-key":
             print(f"[resolve] settle the concurrent versions of {item['record_id']} before choosing an address")
             return False
-    if sorted(set(parents or [])) != sorted(item["op_id"] for item in variants):
+    if set(parents or ()) != {item["op_id"] for item in variants}:
         print(f"[resolve] refused (complete-frontier-required): {rid}")
         return False
     states = {item["record_id"]: dict(item["state"]) for item in variants}
@@ -5585,16 +5585,20 @@ def _resolve_split(con, rid, split, body, parents, *, headline=None, aliases=Non
             state[name] = sorted(set(value))
     _validate_apid_state(state.get("entities", []), state.get("artifact_refs", []))
     _materialize_fold_state(con, rid, state)
+    # A supersede changes only its source. Its target must already replay to the selected state.
+    retained = _record_state(con, rid)
+    namespace = _state_namespace(retained)
+    if retained != states[rid]:
+        _capture_v2_operation(con, "put", post_ids=[rid], reason="explicit-split-key-resolution")
     others = [record for record in split["ids"] if record != rid]
     for record in others:
         con.execute("UPDATE records SET status='superseded',canonical_id=?,superseded_by=?,updated=? WHERE id=?",
                     (rid, rid, today(), record))
         _sync_capsule_row(con, record)
-    namespace = _state_namespace(_record_state(con, rid))
-    operation = _capture_v2_operation(
-        con, "supersede", post_ids=[*others, rid],
-        edges={record: {"source": record, "target": rid, "scope": namespace} for record in others},
-        reason="explicit-split-key-resolution")
+        operation = _capture_v2_operation(
+            con, "supersede", post_ids=[record, rid],
+            edges={record: {"source": record, "target": rid, "scope": namespace}},
+            reason="explicit-split-key-resolution")
     con.commit()
     print(f"[resolve] {rid} keeps the rule; {', '.join(others)} retired into it → {operation['op_id']}")
     return True

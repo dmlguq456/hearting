@@ -388,8 +388,9 @@ inspect and resolve those versions at that ID first. The other address stays wit
 the remaining address conflict is settled. Worker inputs, session summaries, candidates
 and recall omit the disputed records until resolution. The original prompt remains evidence of
 what an earlier worker was given. `mem resolve <id> [words] --parents
-<every head>` keeps `<id>` and retires the others into it in one operation (D-63: no automatic
-winner; a pending record must be consumed first). `preference-said:<UTC time>` records when the user said the kept words. A
+<every head>` saves the chosen words at `<id>` and retires the other addresses in one transaction.
+Peers replay a changed target before the individual retirements. A pending record must be consumed
+first. `preference-said:<UTC time>` records when the user said the kept words. A
 manual write is said now and replaces the body (`mem history <id>` keeps the old body, tags and
 links in the store that replaced it). Session tidy writes only words quoted from its own input,
 timed by the transcript row that holds them (the input's `said` list; an answer's `answered_at`;

@@ -353,6 +353,47 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
                 if first == "a":
                     check_default_reads(name, resolved=True)
 
+    def test_a_split_key_keeps_the_other_address_words_and_syncs(self):
+        self._check_split_resolution(["a", "b"], LAST)
+
+    def test_a_split_key_retires_three_addresses_to_one_with_new_words(self):
+        self.init_replica("c")
+        self._check_split_resolution(["a", "b", "c"], "Use the sidebar for all dates in a table.")
+
+    def _check_split_resolution(self, stores, chosen):
+        key = "date-placement"
+        (keep,) = self.tidy("a", "first", FIRST, SAID_FIRST, T1, key=key)["added"]
+        addresses = [keep]
+        for name in stores[1:]:
+            body = LAST if name == "b" else OTHER
+            addresses.append(self.driver(name, (
+                "from pathlib import Path\n"
+                "project = mem.project_key(Path.cwd(), seed=True)\n"
+                f"source = mem.preference_source('project', project, [], {key!r})\n"
+                f"print(mem.write_record('durable', 'project', 'preference', {body!r}, "
+                f"cwd_origin=project, source=source, record_id='legacy-{name}', "
+                f"tags=['preference-origin:direct','preference-said:{T4}'], "
+                "links=['evidence:legacy'], quiet=True))")))
+        self.sync(*stores, *stores)
+        variants = json.loads(self.mem("a", "show-conflict", keep, "--json").stdout)["variants"]
+        self.assertEqual({v["record_id"] for v in variants}, set(addresses))
+        self.mem("a", "resolve", keep, chosen, "--parents", *[v["op_id"] for v in variants])
+        for name in stores * 2:
+            self.mem(name, "sync", "--json", remote=True)
+        for name in stores:
+            self.assertEqual(self.conflicts(name), [])
+            with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
+                for rid in addresses:
+                    status, body, canonical = con.execute(
+                        "SELECT status,body,canonical_id FROM records WHERE id=?", (rid,)).fetchone()
+                    self.assertEqual(canonical, keep)
+                    self.assertEqual(status, "active" if rid == keep else "superseded")
+                    if rid == keep:
+                        self.assertEqual(body, chosen)
+            tags, links = self.row(name, keep)
+            self.assertEqual("preference-said:" + T4 in tags, chosen == LAST)
+            self.assertEqual("evidence:legacy" in links, chosen == LAST)
+
     def test_one_address_has_rival_heads_while_another_holds_the_same_key(self):
         self.init_replica("c")
         key = "Maße"
