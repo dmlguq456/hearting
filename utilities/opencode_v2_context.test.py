@@ -5,10 +5,13 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import hashlib
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -351,14 +354,23 @@ class OpenCodeV2ContextTest(unittest.TestCase):
     def test_a_model_api_that_does_not_answer_in_time_is_an_unavailable_runtime(self):
         executable, calls = self.fake_opencode()
         with mock.patch.object(context, "INSPECTION_TIMEOUT_SECONDS", 0.3):
-            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "timed out"):
+            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "timed out") as raised:
                 self.prepare(executable, {"OPENCODE_RUNTIME_VERSION": "2.0.32"})
-        self.assertEqual(calls.read_text().splitlines(), ["api --standalone GET /api/model"])
+        # A stall is asked once more (the failed group is already reaped);
+        # the second stall settles it.
+        self.assertEqual(calls.read_text().splitlines(), [
+            "api --standalone GET /api/model", "api --standalone GET /api/model"])
+        self.assertEqual(raised.exception.stage, "before")
+        self.assertTrue(raised.exception.timeout_like)
 
     def test_a_model_api_that_fails_is_an_unavailable_runtime_and_a_missing_model_is_not(self):
-        executable, _calls = self.fake_opencode(api="exit 3")
-        with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "exited 3"):
+        executable, calls = self.fake_opencode(api="exit 3")
+        with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "exited 3") as raised:
             self.prepare(executable, {"OPENCODE_RUNTIME_VERSION": "2.0.32"})
+        # A non-zero exit is a settled answer: no retry, and not a stall.
+        self.assertEqual(calls.read_text().splitlines(), ["api --standalone GET /api/model"])
+        self.assertEqual(raised.exception.stage, "before")
+        self.assertFalse(raised.exception.timeout_like)
         answer = json.dumps({"location": self.location, "data": [model_info(model_id="other")]})
         executable, _calls = self.fake_opencode(api=f"echo '{answer}'")
         with self.assertRaisesRegex(context.OpenCodeContextError, "missing or ambiguous") as raised:
@@ -368,17 +380,108 @@ class OpenCodeV2ContextTest(unittest.TestCase):
     def test_an_unread_version_does_not_take_the_v1_path(self):
         executable, calls = self.fake_opencode()
         with mock.patch.object(context, "VERSION_TIMEOUT_SECONDS", 0.3):
-            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "did not report its version"):
+            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "did not report its version") as raised:
                 self.prepare(executable, {})
         self.assertEqual(calls.read_text().splitlines(), ["--version"])   # no `debug config`
+        self.assertEqual(raised.exception.stage, "version")
 
     def test_version_probe_uses_shared_parser_for_v_prefixed_output(self):
-        completed = subprocess.CompletedProcess(
-            ["opencode-fixture", "--version"], 0, "opencode v2.0.32\n", "",
-        )
-        with mock.patch.object(context.subprocess, "run", return_value=completed):
+        class FakeProcess:
+            pid = 424242
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return "opencode v2.0.32\n", ""
+
+            def poll(self):
+                return 0
+
+        with mock.patch.object(context.subprocess, "Popen", return_value=FakeProcess()) as popen:
             self.assertEqual(context._installed_version(
                 "opencode-fixture", cwd=str(self.cwd), env={}), "2.0.32")
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+
+    # -- the probe owns its process group and retakes a stalled snapshot -------------------
+
+    def _process_dead(self, pid: int, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            except OSError:
+                return True
+            if stat.rsplit(")", 1)[-1].split()[0] == "Z":
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_a_timed_out_inspection_reaps_its_whole_group_including_the_grandchild(self):
+        client_pid = self.cwd / "client.pid"
+        grandchild_pid = self.cwd / "grandchild.pid"
+        executable = self.cwd / "opencode-fixture"
+        executable.write_text(
+            "#!/bin/sh\n"
+            f'echo "$$" > "{client_pid}"\n'
+            f'sleep 30 &\n'
+            f'echo "$!" > "{grandchild_pid}"\n'
+            "wait\n", encoding="utf-8")
+        executable.chmod(0o755)
+        with mock.patch.object(context, "INSPECTION_TIMEOUT_SECONDS", 0.3), \
+                mock.patch.object(context, "_GROUP_TERMINATE_GRACE_SECONDS", 0.5):
+            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "timed out"):
+                context._run([str(executable), "api", "--standalone", "GET", "/api/model"],
+                             cwd=str(self.cwd), env={})
+        pids = [int(client_pid.read_text().strip()), int(grandchild_pid.read_text().strip())]
+        dead = [self._process_dead(pid) for pid in pids]
+        for pid, gone in zip(pids, dead):
+            if not gone:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        self.assertEqual(dead, [True, True],
+                         f"client and grandchild must both be reaped, pids={pids}")
+
+    def test_a_stalled_snapshot_that_recovers_is_retried_once_and_launches(self):
+        before = self.model_response(model_info(context_limit=900000, input_limit=500000,
+                                                output_limit=16000))
+        after = self.model_response(model_info(context_limit=800000, input_limit=500000,
+                                               output_limit=16000))
+        before_file = self.cwd / "before.json"
+        after_file = self.cwd / "after.json"
+        before_file.write_text(json.dumps(before), encoding="utf-8")
+        after_file.write_text(json.dumps(after), encoding="utf-8")
+        calls = self.cwd / "calls"
+        counter = self.cwd / "count"
+        executable = self.cwd / "opencode-fixture"
+        executable.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{calls}"\n'
+            f'n=$(cat "{counter}" 2>/dev/null || echo 0)\n'
+            "n=$((n + 1))\n"
+            f'echo "$n" > "{counter}"\n'
+            'case "$1" in\n'
+            "  api)\n"
+            '    if [ "$n" -eq 1 ]; then exec sleep 5; fi\n'
+            f'    if [ "$n" -eq 2 ]; then cat "{before_file}"; else cat "{after_file}"; fi\n'
+            "    ;;\n"
+            "esac\n", encoding="utf-8")
+        executable.chmod(0o755)
+        config = {"providers": {"fixture": {"models": {"catalog-name": {
+            "limit": {"context": 900000, "input": 500000, "output": 16000}}}}}}
+        with mock.patch.object(context, "INSPECTION_TIMEOUT_SECONDS", 0.3), \
+                mock.patch.object(context, "_GROUP_TERMINATE_GRACE_SECONDS", 0.5):
+            launch = context.prepare_launch_context(
+                model="fixture/catalog-name", context_window="800000",
+                config_content=json.dumps(config), cwd=str(self.cwd),
+                environ={"OPENCODE_RUNTIME_VERSION": "2.0.32"}, command=str(executable))
+        self.assertEqual(launch["final_limits"]["context"], 800000)
+        self.assertEqual(calls.read_text().splitlines(), [
+            "api --standalone GET /api/model",
+            "api --standalone GET /api/model",
+            "api --standalone GET /api/model",
+        ])
 
 
 if __name__ == "__main__":

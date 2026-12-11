@@ -1375,7 +1375,20 @@ def main(argv: list[str]) -> int:
             reason = ("opencode-runtime-inspection-failed"
                       if isinstance(exc, opencode_context.OpenCodeInspectionUnavailable)
                       else "opencode-context-limit-unavailable")
-            annotate_attempt_row(jobs, args.attempt_id, {"launch_outcome": "never-launched"})
+            # Keep the failure's own words and the preparation step that was
+            # running (version/before/after, stamped by the preparation flow
+            # itself) on the row, not only in this stdout receipt: without
+            # them the next investigation cannot tell a stall from an exit
+            # or a missing model. One line, bounded: the row is a
+            # comma-joined, tab-delimited registry line.
+            annotation = {
+                "launch_outcome": "never-launched",
+                "detail": " ".join(str(exc).split())[:512],
+            }
+            stage = getattr(exc, "stage", None)
+            if stage:
+                annotation["inspection_stage"] = stage
+            annotate_attempt_row(jobs, args.attempt_id, annotation)
             cancel_governor_reservation(governor, governor_root, reservation_token)
             close_job_row(jobs, args.slug, args.worktree, reason, "", args.attempt_id)
             return fail(reason, 69, detail=str(exc), attempt_id=args.attempt_id, child_spawned="0")
