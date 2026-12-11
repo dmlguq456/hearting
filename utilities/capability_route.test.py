@@ -1874,6 +1874,22 @@ class TestRoute(unittest.TestCase):
    self.assertEqual(R.outcome_path(path).read_bytes(),raw)
    self.assertEqual(list(path.parent.glob("*.historical-false-*")),[])
 
+ def test_plain_replay_of_a_cancelled_false_close_is_settled_without_conflict(self):
+  # Scene C pin: a settled parent close leaves a cancelled-disposition false
+  # outcome. A plain close_route naming no identity replays it settled (the
+  # promote gate early-returns cancelled dispositions) instead of raising
+  # route-close-outcome-conflict; foreign-identity refusal stays as tested below.
+  with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,{"AGENT_DISPATCH_JOBS":str(Path(tmp)/"jobs.log")}):
+   route,node,path,jobs,evidence,raw=self._false_closed_route(tmp)
+   R.write_completion_marker(route,node,node["id"],evidence,jobs=jobs)
+   cancelled=json.loads(raw); cancelled["disposition"]="cancelled"; cancelled["reason"]="cancelled-by-parent"
+   R.outcome_path(path).write_text(json.dumps(cancelled,indent=2)+"\n",encoding="utf-8")
+   kept,created=R.close_route(route,path,jobs=jobs)
+   self.assertFalse(created)
+   self.assertEqual(kept,cancelled)
+   self.assertFalse(kept["terminal_gate_proven"])
+   self.assertEqual(list(path.parent.glob("*.historical-false-*")),[])
+
  def test_actual_cancelled_workflow_keeps_historical_false_and_does_not_repair_cache(self):
   import workflow_state
   with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,{"AGENT_DISPATCH_JOBS":str(Path(tmp)/"jobs.log")}):
