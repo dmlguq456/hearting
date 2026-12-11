@@ -371,7 +371,9 @@ def _quarantine_broken_questions_file(path):
     The caller holds ``_cache_write_lock`` — the lock every writer of this file takes — so
     the judgement, the kept name and the move are one step; right before the address is
     removed the file is proved again to be the same (dev, inode) still unreadable, and the
-    kept name is claimed exclusively (a link, never an overwrite of an earlier kept file).
+    kept name is claimed exclusively (a link, never an overwrite of an earlier kept file;
+    where hard links are unsupported, an exclusive empty placeholder claimed the same way
+    and the move is a replace onto it instead).
     Returns the kept path, or None when the file is absent, still readable, another
     session's, its owner cannot be told at this size, or it could not be read at all (one
     failed read proves nothing and must not discard a store). The kept file is never
@@ -396,6 +398,8 @@ def _quarantine_broken_questions_file(path):
         return None  # the owner cannot be told to the end at this size: leave it alone
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     kept = None
+    placeholder = False
+    claimed = identified
     suffix = 1
     while kept is None:
         name = (path.name + ".broken-" + stamp if suffix == 1
@@ -407,7 +411,25 @@ def _quarantine_broken_questions_file(path):
             suffix += 1
             continue
         except OSError:
-            return None
+            # This filesystem has no hard links (sshfs/FUSE, FAT, some NAS/CIFS):
+            # claim the name exclusively with an empty placeholder instead — the
+            # same suffix retry, so an earlier kept file is still never overwritten
+            # — and move onto it with os.replace below, under this same lock.
+            try:
+                fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                suffix += 1
+                continue
+            except OSError:
+                return None
+            try:
+                held_meta = os.fstat(fd)
+                claimed = (held_meta.st_dev, held_meta.st_ino)
+            except OSError:
+                pass  # the claim check below then refuses: fail closed, path intact
+            finally:
+                os.close(fd)
+            placeholder = True
         kept = candidate
     still_judged = False
     if _read_questions_file(path) is None:
@@ -415,15 +437,26 @@ def _quarantine_broken_questions_file(path):
             current = os.lstat(path)
             kept_meta = os.lstat(kept)
             still_judged = ((current.st_dev, current.st_ino) == identified
-                            and (kept_meta.st_dev, kept_meta.st_ino) == identified)
+                            and (kept_meta.st_dev, kept_meta.st_ino) == claimed)
         except OSError:
             still_judged = False
     if not still_judged:
+        # Drop the name claimed above. A link's name was just created by that link
+        # alone; a placeholder is dropped only while it is still the placeholder
+        # claimed above, never a file since put at that name by someone else.
         with suppress(OSError):
-            os.unlink(kept)
+            if not placeholder:
+                os.unlink(kept)
+            else:
+                kept_meta = os.lstat(kept)
+                if (kept_meta.st_dev, kept_meta.st_ino) == claimed:
+                    os.unlink(kept)
         return None
     try:
-        os.unlink(path)
+        if placeholder:
+            os.replace(path, kept)
+        else:
+            os.unlink(path)
     except OSError:
         return None
     print("questions: unreadable question file %s kept aside as %s; "
@@ -1058,7 +1091,8 @@ def close_message(harness, session_id, seat_key, item_id):
     Only that id becomes ``cancelled``, under its seat lock, and a draft of it goes with it. One
     already answered or closed returns that end state; one whose chosen answer is on its way, or
     whose answer record cannot be read, stays for that answer's own receipt (``submitted``).
-    No other question or draft is touched."""
+    No other question or draft is touched. The caller must hold neither this seat's
+    seat lock nor ``_cache_write_lock`` (both are non-reentrant flocks)."""
     import session_tidy as tidy
     rows, state = message_questions(harness, session_id, seat_key)
     if state != "ok":

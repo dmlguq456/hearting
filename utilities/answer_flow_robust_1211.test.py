@@ -20,6 +20,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import contextlib
+import errno
 import io
 import json
 import unittest
@@ -103,6 +104,19 @@ class BrokenQuestionFileTest(unittest.TestCase):
     def aside(self):
         return sorted(self.path.parent.glob(self.path.name + ".broken-*"))
 
+    def no_hard_links(self):
+        # Simulate a state root on a filesystem without hard links (sshfs/FUSE,
+        # FAT, some NAS/CIFS): os.link fails for this file, other links still work.
+        real_link = os.link
+        target = os.fspath(self.path)
+
+        def refuse(src, dst, *args, **kwargs):
+            if os.fspath(src) == target:
+                raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+            return real_link(src, dst, *args, **kwargs)
+
+        return mock.patch.object(os, "link", side_effect=refuse)
+
     def test_a_broken_file_is_kept_aside_and_registration_continues(self):
         self.path.write_text("{broken")
         health = []
@@ -183,6 +197,68 @@ class BrokenQuestionFileTest(unittest.TestCase):
         self.assertIsNotNone(kept)
         self.assertNotEqual(kept, existing)
         self.assertEqual(kept.read_text(), "{broken again")
+
+    def test_without_hard_links_a_broken_file_is_kept_aside_and_registration_continues(self):
+        self.path.write_text("{broken")
+        err = io.StringIO()
+        with self.no_hard_links():
+            with contextlib.redirect_stderr(err):
+                added, _envelope = self.f.ask(text="Over the broken file without hard links?")
+        lines = [line for line in err.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, "the move is told in one line: %r" % err.getvalue())
+        self.assertIn(self.path.name, lines[0])
+        kept = self.aside()
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].read_text(), "{broken", "kept aside, never deleted or rewritten")
+        rows = waits._read_questions_file(self.path)
+        self.assertEqual(sorted(rows), [added["id"]], "a fresh store holds only the new question")
+        self.assertEqual(waits.message_questions("claude", self.signal["session_id"])[1], "ok")
+
+    def test_without_hard_links_quarantine_never_overwrites_an_existing_kept_file(self):
+        moment = waits.datetime.now()
+        stamp = moment.strftime("%Y%m%d-%H%M%S")
+        existing = self.path.with_name(self.path.name + ".broken-" + stamp)
+        existing.write_text("first kept")
+        self.path.write_text("{broken again")
+
+        class FixedDateTime:
+            @staticmethod
+            def now(*args, **kwargs):
+                return moment
+
+        with self.no_hard_links():
+            with mock.patch.object(waits, "datetime", FixedDateTime):
+                with waits._cache_write_lock():
+                    kept = waits._quarantine_broken_questions_file(self.path)
+        self.assertEqual(existing.read_text(), "first kept")
+        self.assertIsNotNone(kept)
+        self.assertNotEqual(kept, existing)
+        self.assertEqual(kept.read_text(), "{broken again")
+        self.assertFalse(self.path.exists())
+
+    def test_without_hard_links_quarantine_leaves_a_file_repaired_mid_check_alone(self):
+        # The file is repaired between the claim and the re-proof: the fallback
+        # replace must not overwrite the now-valid store, and no placeholder stays.
+        valid = self.path.read_bytes()
+        self.path.write_text("{broken")
+        real_read = waits._read_questions_file
+        reads = []
+
+        def repairing_read(path):
+            reads.append(path)
+            if len(reads) == 2:  # the re-proof read, after the candidate is claimed
+                incoming = self.path.with_name(self.path.name + ".incoming")
+                incoming.write_bytes(valid)
+                os.replace(incoming, self.path)
+            return real_read(path)
+
+        with self.no_hard_links():
+            with mock.patch.object(waits, "_read_questions_file", side_effect=repairing_read):
+                with waits._cache_write_lock():
+                    kept = waits._quarantine_broken_questions_file(self.path)
+        self.assertIsNone(kept)
+        self.assertEqual(self.path.read_bytes(), valid)
+        self.assertEqual(self.aside(), [])
 
     def test_a_foreign_file_over_two_mib_is_never_moved(self):
         other, _ = self.f.ask(sid="another-session", text="Theirs?")
