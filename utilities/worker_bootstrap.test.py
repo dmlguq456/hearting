@@ -1379,6 +1379,8 @@ class WorkerEndingPromptTest(unittest.TestCase):
     WAIT = (
         "End an intermediate child-registration or resource-wait turn only with the "
         "standalone line `runtime_wait: registered-children`, without a three-line handoff. "
+        "That line must be your entire message — no receipt, summary, or other text before "
+        "or after it. Never write a completion receipt; the runtime supplies it. "
     )
 
     @classmethod
@@ -1452,6 +1454,22 @@ class WorkerEndingPromptTest(unittest.TestCase):
                     prompt = self.render(harness, worker_type=worker_type)
                     self.assertTrue(prompt.endswith(self.TERMINAL))
                     self.assertNotIn(self.WAIT, prompt)
+
+    def test_supervised_owner_prompt_pins_sentinel_as_entire_message(self):
+        # A supervised owner once appended a forged receipt after the sentinel and
+        # read it back next turn; both shared clauses must forbid any text around it.
+        clause = W.supervised_owner_prompt()
+        self.assertIn(
+            "Yield exactly `runtime_wait: registered-children` as your entire message "
+            "— no receipt, summary, or other text before or after it.", clause)
+        self.assertIn("Never write a completion receipt; the runtime supplies it.", clause)
+        ending = W.worker_ending_prompt(supervised_owner=True)
+        self.assertIn("That line must be your entire message", ending)
+        self.assertIn("Never write a completion receipt; the runtime supplies it.", ending)
+        self.assertNotIn("Never write a completion receipt", W.worker_ending_prompt())
+        contract = " ".join(W.worker_terminal_contract(ROOT).split())
+        self.assertIn("as its entire message", contract)
+        self.assertIn("Never write a completion receipt; the runtime supplies it.", contract)
 
 
 class OwnerInlineMarkerPromptTest(OPA.OwnerRefineBase):

@@ -590,6 +590,11 @@ class CodexSD78CompletionDelivery(unittest.TestCase):
             prompt, _source = WH.dispatch_prompt(args)
         self.assertTrue(prompt.startswith("Runtime-owned completion join:"))
         self.assertIn("runtime_wait: registered-children", prompt)
+        self.assertIn(
+            "Yield exactly `runtime_wait: registered-children` as your entire message "
+            "— no receipt, summary, or other text before or after it.", prompt)
+        self.assertIn("Never write a completion receipt; the runtime supplies it.", prompt)
+        self.assertIn("That line must be your entire message", prompt)
         self.assertIn("runtime waits and resumes this owner", prompt)
         self.assertIn("acknowledges delivery and retains unresolved cleanup", prompt)
         self.assertIn("Inspection commands are available when needed", prompt)
