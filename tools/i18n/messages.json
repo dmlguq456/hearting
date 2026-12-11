@@ -4186,6 +4186,10 @@
    "en": "could not restore {record}: {error}",
    "ko": "{record} 되살리기 실패: {error}"
   },
+  "tidy.undo.already_back": {
+   "en": "already as before the batch, nothing written: {records}",
+   "ko": "이미 묶음 전 상태라 쓰지 않음: {records}"
+  },
   "tidy.undo.conflict": {
    "en": "record {record} has unresolved sync variants; settle them with mem resolve, then run undo again",
    "ko": "{record} 기록에 풀리지 않은 동기화 변형이 있습니다. mem resolve로 정한 뒤 다시 되돌리세요"

@@ -757,6 +757,72 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual([self.record(rid)[0] for rid in result["added"]], ["superseded", "superseded"])
         self.assertTrue(json.loads(self.journal("b1").read_text())["undone"])
 
+    def test_a_retry_finishes_an_undo_that_stopped_after_its_restoring_write(self):
+        self.mem("add", "durable", "decision", "Tables always start with a heading row.", "--scope", "project")
+        lesson = self.id_of("Tables always start with a heading row.")
+        batch = [self.pref_action(source_key="s1", new_ref="p"), {"kind": "supersede", "old_id": lesson, "new_ref": "p"}]
+        after_activate = "real = mem.activate\ndef wrap(rid):\n    real(rid)\n    os._exit(75)\nmem.activate = wrap\n"
+        (rid,) = self.tidy(batch, "b1", convo(("user", SAID, T1)))["added"]
+        self.assertEqual(self.patched(after_activate, "tidy-undo", "b1").returncode, 75)
+        self.assertEqual((self.record(lesson)[0], self.record(rid)[0]), ("active", "superseded"))  # already back
+        retry = self.mem("tidy-undo", "b1")
+        self.assertIn(lesson, retry.stdout)                                     # says it found it as before
+        self.assertTrue(json.loads(self.journal("b1").read_text())["undone"])
+        self.assertEqual((self.record(lesson)[0], self.record(rid)[0]), ("active", "superseded"))
+        self.assertIn("already", self.mem("tidy-undo", "b1").stdout)
+        # The same stop, then a later write to the old record: the retry refuses and keeps it.
+        self.mem("add", "durable", "decision", "Tables always end with a totals row.", "--scope", "project")
+        other = self.id_of("Tables always end with a totals row.")
+        (rid2,) = self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="s2", new_ref="q"),
+                             {"kind": "supersede", "old_id": other, "new_ref": "q"}], "b2",
+                            convo(("user", SAID_LAST, T1)))["added"]
+        self.assertEqual(self.patched(after_activate, "tidy-undo", "b2").returncode, 75)
+        self.mem("reinforce", other)                                            # the same words said again
+        for _ in range(2):
+            self.assertEqual(self.mem("tidy-undo", "b2", ok=False).returncode, 1)
+        self.assertEqual(self.record(other)[:3], ("active", "Tables always end with a totals row.", 2))
+        self.assertFalse(json.loads(self.journal("b2").read_text())["undone"])
+        # A reinforce whose undo stopped right after restoring the strength finishes on a retry.
+        (kept,) = self.tidy([self.pref_action(body=OTHER_RULE, quote="beside the title", source_key="s3")], "b3",
+                            convo(("user", "beside the title", T1)))["added"]
+        self.assertEqual(self.tidy([{"kind": "reinforce", "target_id": kept}], "b4",
+                                   convo(("user", "음", T1)))["reinforced"], [kept])
+        stop = ("real = tidy_apply._restore_strength\n"
+                "def wrap(*a, **k):\n    real(*a, **k)\n    os._exit(75)\ntidy_apply._restore_strength = wrap\n")
+        self.assertEqual(self.patched(stop, "tidy-undo", "b4").returncode, 75)
+        self.assertEqual(self.record(kept)[2], 1)
+        self.assertEqual(self.mem("tidy-undo", "b4").returncode, 0)
+        self.assertTrue(json.loads(self.journal("b4").read_text())["undone"])
+
+    def test_a_history_restore_after_an_interrupted_write_is_reported_and_kept(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
+        before = self.active()[rid]
+        stop = ("real = mem.write_preference\n"
+                "def wrap(*a, **k):\n    real(*a, **k)\n    os._exit(73)\nmem.write_preference = wrap\n")
+        later = [self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1")]
+        self.assertEqual(self.patched(stop, *self.tidy_files(later, "b2", convo(("user", SAID_LAST, T2)))).returncode, 73)
+        self.mem("history", rid, "--restore", "1")                             # the person picks the earlier words
+        self.assertNotIn("tidy-batch:b2", self.active()[rid]["links"])
+        undo = self.mem("tidy-undo", "b2")
+        self.assertIn(rid, undo.stdout)                                         # reported as already back
+        self.assertEqual(self.active()[rid], before)
+        self.assertTrue(json.loads(self.journal("b2").read_text())["undone"])
+        # An older body picked instead: the batch's write is known from the store's log, so undo refuses
+        # rather than overwrite the person's choice, and the journal stays open.
+        self.tidy(later, "b3", convo(("user", SAID_LAST, T2)))
+        other = [self.pref_action(body=OTHER_RULE, quote="beside the title", source_key="s1")]
+        self.assertEqual(self.patched(stop, *self.tidy_files(other, "b4", convo(("user", "beside the title", T3))))
+                         .returncode, 73)
+        self.mem("history", rid, "--restore", "2")                             # older than what b4 read
+        chosen = self.active()[rid]
+        self.assertEqual(chosen["body"], RULE)
+        for _ in range(2):
+            refused = self.mem("tidy-undo", "b4", ok=False)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn(rid, refused.stdout)
+        self.assertEqual(self.active()[rid], chosen)
+        self.assertFalse(json.loads(self.journal("b4").read_text())["undone"])
+
     def test_an_interrupted_entry_that_cannot_be_settled_keeps_the_journal_open(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
         after_write = ("real = mem.write_preference\n"

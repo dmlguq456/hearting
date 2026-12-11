@@ -413,7 +413,12 @@ planned state, so a later edit is never taken for its own, and a journal that do
 it wrote leaves its record as it is. An entry whose write may sit among sync variants, or an earlier
 build's entry whose record is no longer what it read, keeps the journal open with its reason
 (`mem tidy-undo` again after `mem resolve`); a resumed undo never takes down a record the batch
-added that was written again since. A change to a kept rule does not use the batch's ten new
+added that was written again since. Whether an interrupted write committed is read from the store's
+operation log, written in the same transaction as the write (then from kept previous bodies; the
+journal stays open when neither can be read), never from the current row alone: a later `mem history
+--restore` to the batch's starting words is reported and kept, one to other words refuses. A step
+an interrupted undo already finished (the old record back exactly as before, its successor out of
+use; a reinforce's strength back) is closed by the retry without writing. A change to a kept rule does not use the batch's ten new
 records. Times compare as UTC: in one session the harness's own clock orders its rows; across
 sessions and servers the order is only as good as their clocks agree. One `route:<id>` link of this
 session's own route fills a missing `field:`/`unit:` even among several routes.

@@ -893,9 +893,15 @@ def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
         if conflicted or _in_v2_conflict(con, rid):
             op["unsettled"] = "conflict"  # the write may sit among sync variants: nothing here can tell
             return False
-        if now and "tidy-batch:" + batch_id in now["links"]:
-            op["id"], op["after"], op["written"] = rid, _digest(con, rid), op.get("planned")
+        link = "tidy-batch:" + batch_id
+        written = (now and link in now["links"] and rid) or _written_by(mem, con, op.get("source"), link)
+        if written:
+            # Committed: judged by the state it planned, so a later edit or restore is never taken for it.
+            op["id"], op["after"], op["written"] = written, _digest(con, written), op.get("planned")
             return True
+        if written is None and op.get("planned") is not None:
+            op["unsettled"] = "unknown"  # planned, and neither the store's log nor its history can say
+            return False
         if "planned" not in op and (now is not None if op["op"] == "add" else _rule(now) != _rule(op["before"])):
             # An earlier build's entry carries no link: a record that is no longer what the batch read
             # may hold its committed write. Keep the journal open rather than call it undone.
@@ -921,6 +927,40 @@ def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
             return True
         return False
     return False
+
+
+def _written_by(mem, con, source: Optional[str], link: str):
+    """The record a write carrying ``link`` (one batch's own) committed to, for a key ``source``: found
+    in the store's operation log, written in the same transaction as every record write and never
+    rewritten; a later write only keeps the link. ``False`` when the log has none, so nothing was
+    written. When the log cannot be read, the kept previous bodies (``mem history``, rotated files
+    included) can still show it; ``None`` when neither can say."""
+    try:
+        rows = con.execute("SELECT payload_bytes FROM sync_objects WHERE instr(CAST(payload_bytes AS TEXT), ?) > 0",
+                           (link,)).fetchall()
+    except Exception:  # noqa: BLE001 - no operation log in this store
+        rows = None
+    for (raw,) in rows or ():
+        try:
+            payload = json.loads(bytes(raw))
+        except ValueError:
+            continue
+        for mutation in payload.get("mutations") or ():
+            post = mutation.get("post_state") or {}
+            if link in (post.get("links") or ()) and post.get("source") == source:
+                return mutation.get("record_id")
+    if rows is not None:
+        return False
+    try:
+        for path in mem._source_history_files():
+            with path.open(encoding="utf-8") as handle:
+                for line in handle:
+                    entry = json.loads(line) if line.strip() else {}
+                    if entry.get("source") == source and link in (entry.get("prev_links") or ()):
+                        return entry.get("id")
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def _in_v2_conflict(con, rid: Optional[str]) -> bool:
@@ -975,6 +1015,8 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
                 after = op.get("after") or {}
                 if old is None or new is None:
                     return t("tidy.undo.either_gone", old=op["old_id"], new=op["new_id"])
+                if old == op.get("before") and new["status"] != "active":
+                    continue  # an interrupted undo already brought the old one back and took the new one out
                 if old != after.get("old") and last.get(op["old_id"]) == op["seq"]:
                     return t("tidy.undo.changed", record=op["old_id"])
                 if new != after.get("new") and last.get(op["new_id"]) == op["seq"] and not (
@@ -982,7 +1024,8 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
                     return t("tidy.undo.changed", record=op["new_id"])
             elif op["op"] == "reinforce":
                 now, after = _digest(con, op["id"]), op.get("after")
-                if now is None or now != after:
+                undone = dict(after or {}, strength=(op.get("before") or {}).get("strength"))
+                if now is None or now not in (after, undone):  # ``undone``: an interrupted undo's own result
                     return t("tidy.undo.changed", record=op["id"])
     finally:
         con.close()
@@ -1026,6 +1069,16 @@ def _restore_update(mem, op: dict, pkey: str, cwd: str) -> bool:
         upsert=lambda *_: (before["body"], before["tags"], before["links"]), dedup_body=False, quiet=True,
         journal_action="tidy-undo", journal_actor=ACTOR, journal_cwd=cwd)
     return rid == op["id"]
+
+
+def _back_as_before(mem, op: dict) -> bool:
+    """The record a supersede replaced is back exactly as it was before the batch (an earlier run of
+    this undo reactivated it and stopped before its journal said so)."""
+    con = mem.get_con()
+    try:
+        return op.get("before") is not None and _digest(con, op["old_id"]) == op["before"]
+    finally:
+        con.close()
 
 
 def _out_of_use(mem, rid: str) -> bool:
@@ -1090,7 +1143,7 @@ def undo_batch(mem, batch_id: str) -> tuple:
     marker = _marker(mem, batch_id, pkey, cwd) if needs_marker else None
     if needs_marker and not marker:
         return 1, _tidy_line(t, batch_id, t("tidy.undo.no_marker"))
-    restored, deferred = 0, []
+    restored, deferred, found_back = 0, [], []
     # Every record this batch added, its add already undone on an earlier run included.
     added_here = {op["id"] for op in journal.doc["ops"] if op["op"] == "add" and op.get("state") in ("done", "undone")}
     for op in reversed(ops):
@@ -1106,12 +1159,18 @@ def undo_batch(mem, batch_id: str) -> tuple:
             ok = _restore_strength(mem, op["id"], op["before"])
             fail = "" if ok else t("tidy.undo.reinforce_failed", record=op["id"])
         elif op["op"] == "update":
+            con = mem.get_con()
+            try:
+                if _rule(_state(con, op["id"])) == _rule(op["before"]):
+                    found_back.append(op["id"])  # a later change (a history restore) already put it back
+            finally:
+                con.close()
             ok = _restore_update(mem, op, pkey, cwd)
             fail = "" if ok else t("tidy.undo.changed", record=op["id"])
         elif op["op"] == "supersede":
             new_after = (op.get("after") or {}).get("new")
             ok, text = _takedown(mem, op["new_id"], marker, expect=new_after)
-            if ok:
+            if ok and not _back_as_before(mem, op):
                 ok, text = _quiet(mem.activate, op["old_id"])
             fail = "" if ok else t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
         elif _retired_into(mem, op["id"], added_here):
@@ -1129,7 +1188,9 @@ def undo_batch(mem, batch_id: str) -> tuple:
         # Its successor came from this batch and its own undo took it out of use: the old one comes back
         # only while that still holds (a record written again since is a later edit and stays).
         ok, text = _out_of_use(mem, op["new_id"]), ""
-        if ok:
+        if ok and _back_as_before(mem, op):  # an interrupted undo already brought it back
+            found_back.append(op["old_id"])
+        elif ok:
             ok, text = _quiet(mem.activate, op["old_id"])
         if not ok:
             journal.flush()
@@ -1141,7 +1202,8 @@ def undo_batch(mem, batch_id: str) -> tuple:
         journal.flush()
     journal.doc["undone"] = _now_iso()
     journal.flush()
-    return 0, _tidy_line(t, batch_id, t("tidy.undo.done", count=restored))
+    note = (" · " + t("tidy.undo.already_back", records=", ".join(dict.fromkeys(found_back)))) if found_back else ""
+    return 0, _tidy_line(t, batch_id, t("tidy.undo.done", count=restored) + note)
 
 
 def undo_command(mem, args) -> int:
