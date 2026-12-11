@@ -535,6 +535,58 @@ class GitHubTransientRetry(unittest.TestCase):
             with self.assertRaisesRegex(M.MergeError, "not mergeable"):
                 client.merge(123, "head1")
 
+    def test_update_branch_accepts_a_landed_update_after_a_lost_response(self):
+        # The first PUT lands but its response is lost (502); the retry then
+        # reads the landed update back as a 422 expected_head_sha mismatch.
+        # The PR's current head already contains the base, so that counts
+        # as the update landing instead of a refusal.
+        client, sleeps = self.client()
+        responses = [self.failed("gh: Server Error (HTTP 502)"),
+                     self.failed("gh: Validation Failed (HTTP 422): expected_head_sha does not match"),
+                     self.reply(snapshot(head="head1-updated")),
+                     self.reply({"sha": "base1"}),
+                     self.reply({"merge_base_commit": {"sha": "base1"}})]
+        with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print"):
+            self.assertIsNone(client.update(123, "head1"))
+        self.assertEqual(run.call_count, 5)
+        self.assertEqual(sleeps, [1])
+        self.assertTrue(any("update-branch" in arg for arg in run.call_args_list[0].args[0]))
+        self.assertIn("view", run.call_args_list[2].args[0])
+
+    def test_update_branch_reraises_422_when_current_head_lacks_base(self):
+        client, _ = self.client()
+        responses = [self.failed("gh: Validation Failed (HTTP 422): expected_head_sha does not match"),
+                     self.reply(snapshot(head="head2")),
+                     self.reply({"sha": "base1"}),
+                     self.reply({"merge_base_commit": {"sha": "base0"}})]
+        with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print"):
+            with self.assertRaisesRegex(M.MergeError, "HTTP 422"):
+                client.update(123, "head1")
+        self.assertEqual(run.call_count, 4)
+        # A verification lookup that itself fails keeps the original error.
+        responses = [self.failed("gh: Validation Failed (HTTP 422): expected_head_sha does not match"),
+                     self.failed("gh: Not Found (HTTP 404)")]
+        with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print"):
+            with self.assertRaisesRegex(M.MergeError, "HTTP 422") as caught:
+                client.update(123, "head1")
+        self.assertNotIn("404", str(caught.exception))
+        self.assertEqual(run.call_count, 2)
+
+    def test_update_branch_other_refusals_are_not_verified(self):
+        client, sleeps = self.client()
+        for refusal in ("gh: Validation Failed (HTTP 422): base is not a valid branch",
+                        "gh: HTTP 403: Resource not accessible by integration"):
+            with self.subTest(refusal=refusal), \
+                    mock.patch.object(subprocess, "run",
+                                      side_effect=[self.failed(refusal)]) as run:
+                with self.assertRaises(M.MergeError):
+                    client.update(123, "head1")
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual(sleeps, [])
+
     def test_constructor_retries_transient_repo_view(self):
         repo = {"nameWithOwner": "owner/project", "url": "https://github.com/owner/project",
                 "defaultBranchRef": {"name": "main"}}
@@ -546,6 +598,130 @@ class GitHubTransientRetry(unittest.TestCase):
             client = M.GitHub()
         self.assertEqual(client.repo, "owner/project")
         self.assertEqual(sleeps, [1])
+
+
+class GitNetworkRetry(unittest.TestCase):
+    """Integration fetch/push re-ask transients; local commands and refusals do not."""
+
+    outage = (b"fatal: unable to access 'https://github.com/owner/project.git/': "
+              b"Connection timed out after 300000 milliseconds\n")
+
+    @staticmethod
+    def raw(returncode=0, stdout=b"", stderr=b""):
+        return subprocess.CompletedProcess(["git"], returncode, stdout, stderr)
+
+    def plan(self):
+        plan = M.Integration.__new__(M.Integration)
+        plan.temp = type("Temp", (), {"name": "/tmp/fixture"})()
+        sleeps = []
+        plan.retry_sleep = sleeps.append
+        return plan, sleeps
+
+    def test_fetch_retries_transients_then_succeeds(self):
+        plan, sleeps = self.plan()
+        responses = [self.raw(128, stderr=self.outage), self.raw(128, stderr=self.outage), self.raw(0)]
+        with mock.patch.object(M.subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print") as printed:
+            result = plan.git("fetch", "--no-tags", "origin", "main", "head1")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(sleeps, [1, 2])
+        self.assertTrue(all("fetch" in call.args[0] for call in run.call_args_list))
+        notices = [call.args[0] for call in printed.call_args_list]
+        self.assertEqual(len(notices), 2)
+        self.assertTrue(all("retrying in" in notice for notice in notices))
+
+    def test_fetch_timeout_is_retried(self):
+        plan, sleeps = self.plan()
+        responses = [subprocess.TimeoutExpired(["git", "fetch"], 300), self.raw(0)]
+        with mock.patch.object(M.subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print"):
+            self.assertEqual(plan.git("fetch", "origin", "main").returncode, 0)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(sleeps, [1])
+
+    def test_push_persistent_transient_raises_original_after_attempts(self):
+        plan, sleeps = self.plan()
+        reset = b"fatal: unable to access 'https://github.com/owner/project.git/': Connection reset by peer\n"
+        responses = [self.raw(128, stderr=reset) for _ in range(M.GITHUB_RETRY_ATTEMPTS)]
+        with mock.patch.object(M.subprocess, "run", side_effect=responses) as run, \
+                mock.patch.object(M.git_index_lock, "diagnose_failure", return_value=None), \
+                mock.patch("builtins.print"):
+            with self.assertRaises(M.GitCommandFailure) as caught:
+                plan.git("push", "origin", "HEAD:refs/heads/merge-line/abc123")
+        self.assertIn("Connection reset by peer", str(caught.exception))
+        self.assertEqual(run.call_count, M.GITHUB_RETRY_ATTEMPTS)
+        self.assertEqual(sleeps, list(M.GITHUB_RETRY_DELAYS))
+
+    def test_push_genuine_refusal_is_not_retried(self):
+        plan, sleeps = self.plan()
+        refused = (b"! [remote rejected] HEAD -> main (non-fast-forward)\n"
+                   b"error: failed to push some refs to 'https://github.com/owner/project.git/'\n")
+        with mock.patch.object(M.subprocess, "run", side_effect=[self.raw(1, stderr=refused)]) as run, \
+                mock.patch.object(M.git_index_lock, "diagnose_failure", return_value=None):
+            with self.assertRaises(M.GitCommandFailure):
+                plan.git("push", "origin", "HEAD:refs/heads/main")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_local_command_failure_is_not_retried(self):
+        plan, sleeps = self.plan()
+        with mock.patch.object(M.subprocess, "run", side_effect=[self.raw(128, stderr=self.outage)]) as run, \
+                mock.patch.object(M.git_index_lock, "diagnose_failure", return_value=None):
+            with self.assertRaises(M.GitCommandFailure):
+                plan.git("merge", "--no-ff", "head1")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+
+class IntegrationPrCreation(unittest.TestCase):
+    """A lost create response adopts the open PR it left on the same head."""
+
+    already = "gh: A pull request already exists for owner:merge-line/abc123 (HTTP 422)"
+
+    def plan(self, effects):
+        plan = M.Integration.__new__(M.Integration)
+        plan.branch = "merge-line/abc123"
+        plan.data = {"head": "head1"}
+        plan.entries = [{"pr": 11}, {"pr": 33}]
+        client = mock.Mock()
+        client.repo, client.base = "owner/project", "main"
+        client.api = mock.Mock(side_effect=effects)
+        plan.client = client
+        return plan, client
+
+    def test_already_exists_422_adopts_open_pr_on_same_head(self):
+        plan, client = self.plan([M.MergeError(self.already),
+                                  [{"number": 77, "head": {"ref": "merge-line/abc123", "sha": "head1"}}]])
+        self.assertEqual(plan._create_pr(), 77)
+        self.assertEqual(client.api.call_count, 2)
+        endpoint, args = client.api.call_args_list[1].args[0], client.api.call_args_list[1].args[1:]
+        self.assertTrue(endpoint.startswith("pulls?state=open&head="))
+        self.assertIn("owner%3Amerge-line%2Fabc123", endpoint)
+        self.assertEqual(args, ())
+        post = client.api.call_args_list[0].args
+        self.assertIn("head=merge-line/abc123", post)
+        self.assertTrue(any("묶음 병합 검증: #11, #33" in str(arg) for arg in post))
+
+    def test_already_exists_422_reraises_when_no_matching_pr_is_found(self):
+        lookups = ([], [{"number": 88, "head": {"ref": "merge-line/abc123", "sha": "other-head"}}],
+                   [{"number": 89, "head": {"ref": "merge-line/other", "sha": "head1"}}],
+                   M.MergeError("lookup unavailable"))
+        for lookup in lookups:
+            with self.subTest(lookup=lookup):
+                plan, client = self.plan([M.MergeError(self.already), lookup])
+                with self.assertRaisesRegex(M.MergeError, "already exists"):
+                    plan._create_pr()
+                self.assertEqual(client.api.call_count, 2)
+
+    def test_other_create_refusals_are_not_adopted(self):
+        for refusal in ("gh: Validation Failed (HTTP 422): No commits between main and merge-line/abc123",
+                        "gh: HTTP 403: Resource not accessible by integration"):
+            with self.subTest(refusal=refusal):
+                plan, client = self.plan([M.MergeError(refusal)])
+                with self.assertRaisesRegex(M.MergeError, "HTTP"):
+                    plan._create_pr()
+                self.assertEqual(client.api.call_count, 1)
 
 
 class FakeIntegration:
