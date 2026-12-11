@@ -3730,6 +3730,15 @@ class ParentCloseTest(unittest.TestCase):
         self.assertFalse(json.loads(self.path.with_suffix(".outcome.json").read_text())
                          ["terminal_gate_proven"])
 
+    def assert_host_dependent_tag_walk(self, tagged):
+        # Without a pid identity the walk scans every process of this UID, so its
+        # result is a fact about the host: a same-UID process whose environment is
+        # denied (a sandbox in its own user namespace) makes it unverifiable, a clean
+        # CI runner makes it empty. The close stays pending either way (asserted above).
+        self.assertIn(tagged.state, ("empty", "unverifiable"))
+        if tagged.state == "unverifiable":
+            self.assertTrue(str(tagged.reason).startswith("procfs-environ:"), tagged.reason)
+
     def test_owner_pending_matrix_classification(self):
         # Phase 1.2 matrix, measured through _classify_agent_processes plus the
         # dispatch_contract probes it combines. Full meta per variant is in row().
@@ -3769,9 +3778,7 @@ class ParentCloseTest(unittest.TestCase):
         quiescence6 = DC.attempt_process_quiescence(meta6)
         self.assertEqual((quiescence6.state, quiescence6.reason),
                          ("unverifiable", "process-identity-missing"))
-        tagged6 = DC.attempt_tagged_descendants(meta6)
-        self.assertEqual(tagged6.state, "unverifiable")
-        self.assertTrue(str(tagged6.reason).startswith("procfs-environ:"), tagged6.reason)
+        self.assert_host_dependent_tag_walk(DC.attempt_tagged_descendants(meta6))
 
         no_start = self._dead_identity("att-m6b")
         no_start.pop("pid_start", None)
@@ -3779,9 +3786,7 @@ class ParentCloseTest(unittest.TestCase):
         _agents, observed, _preserved = CLOSE._classify_agent_processes(meta6b, [])
         self.assertFalse(observed)
         self.assertEqual(DC.attempt_process_quiescence(meta6b).reason, "process-identity-invalid")
-        tagged6b = DC.attempt_tagged_descendants(meta6b)
-        self.assertEqual(tagged6b.state, "unverifiable")
-        self.assertTrue(str(tagged6b.reason).startswith("procfs-environ:"), tagged6b.reason)
+        self.assert_host_dependent_tag_walk(DC.attempt_tagged_descendants(meta6b))
 
         tagged_proc = self.process("att-m7")
         meta7 = self.row("att-m7", **self._dead_identity("att-m7"),
