@@ -6493,6 +6493,45 @@ class FrameTopCapacityTest(unittest.TestCase):
         self.assertEqual((meta['note'],meta.get('failure_class')),('dead-launch-exit-2',None))
         self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),'runtime')
 
+    def _first_call_end_harness(self,harness,rows):
+        """A launched top frame of `harness` whose first model call is refused, in its
+        recorded raw/direct log shape; the row starts open as the wrapper registers it."""
+        import dispatch_wrapper_common as C
+        from route_authority import scan_anchored_death
+        log=self.root/f'frame.att-source.{harness}.jsonl'
+        meta={**self.meta,'harness':harness,'launch_started':'1','log_file':str(log)}
+        for key in ('note','failure_class'):meta.pop(key)
+        self.write(meta,status='open')
+        lines=[json.dumps(row) for row in rows]
+        self.assertIsNone(scan_anchored_death('\n'.join(lines)))  # the short-line watch cannot see these
+        proc=subprocess.Popen([sys.executable,'-c','import sys;open(sys.argv[1],"a").write(sys.argv[2]);sys.exit(1)',
+                               str(log),'\n'.join(lines)+'\n'])
+        death=C.watch_early_death(proc,log,5,jobs=self.jobs,attempt_id='att-source')
+        self.assertTrue(C.close_job_row(self.jobs,'task',str(self.root),*death,'att-source',materialize=mock.Mock()))
+        return death
+
+    def test_a_codex_raw_exec_first_call_limit_is_a_capacity_death(self):
+        message=("You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit "
+                 "https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 3:05 PM.")
+        death=self._first_call_end_harness('codex',[
+            {'type':'thread.started','thread_id':'t'},{'type':'turn.started'},
+            {'type':'error','message':message},{'type':'turn.failed','error':{'message':message}}])
+        self.assertEqual(death[0],'capacity')
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((fields[1],meta['note'],meta['failure_class']),('done','dead-capacity','capacity'))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),R.FRAME_CAPACITY)
+
+    def test_an_opencode_direct_first_call_limit_is_a_capacity_death(self):
+        death=self._first_call_end_harness('opencode',[
+            {'type':'error','timestamp':1,'sessionID':'ses_x','error':{'name':'APIError','data':{
+                'message':'Rate limit exceeded: you have reached the usage limit for this model, try again later.',
+                'statusCode':429,'isRetryable':True,
+                'responseBody':'{"error":{"code":"rate_limit_exceeded"}} '+'x'*120}}}])
+        self.assertEqual(death[0],'capacity')
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((fields[1],meta['note'],meta['failure_class']),('done','dead-capacity','capacity'))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),R.FRAME_CAPACITY)
+
     def test_a_waiting_hold_is_not_a_death_and_writes_nothing(self):
         hold={'until_epoch':4102444800,'label':'2100-01-01T00:00:00Z'}
         with mock.patch.object(R,'_authorized'),mock.patch('dispatch_capacity_evidence.harness_hold',return_value=hold),\

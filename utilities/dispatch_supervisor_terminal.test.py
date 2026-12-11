@@ -670,6 +670,41 @@ class RuntimeFailureClassifierTest(unittest.TestCase):
             live = SUPERVISOR.codex_turn_failure_terminal(rows[0])
             self.assertEqual(result, live)
 
+    def test_raw_codex_and_direct_opencode_first_call_limits_are_capacity(self):
+        # The recorded raw shapes that never pass an App Server/session supervisor:
+        # Codex `exec` ends on `turn.failed` carrying only the usage-limit message,
+        # and a direct OpenCode run ends on its native `error` row (statusCode 429).
+        message = ("You've hit your usage limit. Upgrade to Pro, visit "
+                   "https://chatgpt.com/codex/settings/usage or try again at 3:05 PM.")
+        raw = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"},
+               {"type": "error", "message": message},
+               {"type": "turn.failed", "error": {"message": message}}]
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "att.codex.jsonl"
+            log.write_text("".join(json.dumps(row) + "\n" for row in raw), encoding="utf-8")
+            result = SUPERVISOR.classify_supervisor_log(str(log), "codex")
+            self.assertEqual((result.note, result.failure_class), ("dead-capacity", "capacity"))
+            self.assertEqual(result, SUPERVISOR.codex_turn_failure_terminal(raw[-1]))
+            refusal = SUPERVISOR.codex_turn_failure_terminal(
+                {"type": "turn.failed", "error": {"message": "Internal server error"}})
+            self.assertEqual(refusal.failure_class, "runtime")
+        direct = [{"type": "error", "timestamp": 1, "sessionID": "ses_x",
+                   "error": {"name": "APIError", "data": {
+                       "message": "Rate limit exceeded: you have reached the usage limit for this model, try again later.",
+                       "statusCode": 429, "isRetryable": True,
+                       "responseBody": "{\"error\":{\"code\":\"rate_limit_exceeded\"}} " + "x" * 120}}}]
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "att.opencode.jsonl"
+            log.write_text("".join(json.dumps(row) + "\n" for row in direct), encoding="utf-8")
+            result = SUPERVISOR.classify_supervisor_log(str(log), "opencode")
+            self.assertEqual((result.note, result.failure_class, result.api_status),
+                             ("dead-capacity", "capacity", "429"))
+            upstream = SUPERVISOR.classify_session_result(
+                {"type": "error", "sessionID": "ses_x",
+                 "error": {"name": "APIError", "data": {"message": "Upstream", "statusCode": 504}}},
+                70, runtime="opencode")
+            self.assertEqual(upstream.failure_class, "runtime")
+
     def test_missing_result_opencode_capacity(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
