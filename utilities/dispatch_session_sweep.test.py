@@ -2846,11 +2846,25 @@ try {
     def test_v2_service_rearm_arms_only_this_directory_root_sessions_that_are_owed(self):
         self.v2_service_rearm_case("mixed")
 
+    def test_v2_service_rearm_finds_an_owed_record_behind_many_settled_ones(self):
+        # A scope keeps its settled records for days (66 in one scope on 2026-12-11), and the owed
+        # one may come after any number of them in directory order: none of them may hide it.
+        self.v2_service_rearm_case("crowded")
+
+    def test_v2_service_rearm_leaves_everything_as_it_was_when_the_list_fails(self):
+        self.v2_service_rearm_case("unavailable")
+
     def v2_service_rearm_case(self, scenario):
         owed = {"ses-oc-parent": "delivery-" + "a" * 32}
         if scenario == "mixed":
             owed.update({"ses-oc-child": "delivery-" + "c" * 32, "ses-oc-worker": "delivery-" + "d" * 32,
                          "ses-oc-foreign": "delivery-" + "e" * 32, "ses-oc-hidden-child": "delivery-" + "f" * 32})
+        if scenario == "crowded":
+            for number in range(1, 121):
+                settled = f"delivery-{number:032x}"
+                self._seed(self.SID, recipient_kind="opencode-turn", delivery_id=settled)
+                PD.claim(self.root, self.SID, settled, claim_owner="fixture", lease_seconds=30)
+                PD.ack(self.root, self.SID, settled, acked_by="fixture")
         for sid, delivery_id in owed.items():
             self._seed(sid, recipient_kind="opencode-turn", delivery_id=delivery_id)
         plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
@@ -2881,7 +2895,8 @@ const ctx = {
   session: {
     list: async (query) => {
       assert.equal(query.directory, here);
-      const listed = SCENARIO === "root" ? ["ses-oc-parent", "ses-oc-sleeper"] : Object.keys(table);
+      if (SCENARIO === "unavailable") throw new Error("list refused");
+      const listed = SCENARIO === "mixed" ? Object.keys(table) : ["ses-oc-parent", "ses-oc-sleeper"];
       return { data: listed.map((sid) => { const r = row(sid);
         if (sid === "ses-oc-hidden-child") delete r.parentID; return r; }), cursor: {} };
     },
@@ -2907,10 +2922,11 @@ const carrierLog = (stage, reason) => logs.some((r) =>
   r?.service === "hearting-completion-carrier" && r.extra?.stage === stage && r.extra?.reason === reason);
 try {
   // No tool run and no session event: only the carrier's own look can arm the resting session.
-  for (let i = 0; i < 300 && !carrierLog("settle", "native-receipt"); i++) {
+  const awaited = SCENARIO === "unavailable" ? ["skip", "rearm-list-unavailable"] : ["settle", "native-receipt"];
+  for (let i = 0; i < 300 && !carrierLog(...awaited); i++) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  assert.ok(carrierLog("settle", "native-receipt"), JSON.stringify(logs));
+  assert.ok(carrierLog(...awaited), JSON.stringify(logs));
   // Give any wrongly armed session a further tick to show itself.
   await new Promise((resolve) => setTimeout(resolve, 6500));
   const armed = logs.filter((r) => r?.extra?.stage === "env").map((r) => r.extra.sessionID);
@@ -2922,6 +2938,11 @@ try {
                              env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
         result = json.loads(run.stdout.strip().splitlines()[-1])
+        if scenario == "unavailable":
+            # A failed list arms nothing and costs nothing else: the record waits as before.
+            self.assertEqual((result["prompts"], result["armed"]), ([], []))
+            self.assertEqual(PD.read(self.root, self.SID, owed[self.SID])["state"], "pending")
+            return
         self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
         self.assertEqual(result["armed"], [self.SID])
         self.assertEqual(PD.read(self.root, self.SID, owed[self.SID])["state"], "acked")

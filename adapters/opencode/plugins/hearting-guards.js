@@ -2,7 +2,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawnSync, spawn } from "node:child_process"
-import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync, statSync } from "node:fs"
 import { createHash } from "node:crypto"
 
 if (!process.env.PYTHONPYCACHEPREFIX && !process.env.PYTHONDONTWRITEBYTECODE) {
@@ -2123,25 +2123,33 @@ function watchReceiptWaiting(roots, sid) {
   return false
 }
 
-// Does an undelivered completion record address this session itself? A bounded look at its own
+// Does an undelivered completion record address this session itself? A look at its own
 // pending-delivery scope under the known state roots (the scope name is the recipient digest), the
-// same cheap file look an idle tick makes before any helper runs. Records stored for a seat
+// same file look an idle tick makes before any helper runs. Every name is looked at: a scope keeps
+// its settled records for days, so a cap on names would leave a new record behind them unseen. A
+// record read as not owed is read again only once its file changes (mtime), so a pass over
+// unchanged scopes costs a directory read and a stat per name. Records stored for a seat
 // handover live in other scopes: an armed session finds those through the helper's recipients.
-const REARM_MAX_NAMES = 32
+const REARM_SETTLED_MAX = 16384
+const rearmSettled = new Map()   // record path -> mtimeMs when it was last read as not owed
 function ownedRecordWaiting(roots, sid) {
   if (!sid) return false
+  if (rearmSettled.size > REARM_SETTLED_MAX) rearmSettled.clear()
   const digest = createHash("sha256").update(sid).digest("hex")
   for (const base of roots || []) {
     const dir = path.join(base, "pending-delivery", digest)
     let names = []
     try { names = readdirSync(dir) } catch { continue }
-    let looked = 0
     for (const name of names) {
       if (!name.startsWith("delivery-") || !name.endsWith(".json")) continue
-      if (++looked > REARM_MAX_NAMES) break
+      const file = path.join(dir, name)
+      let mtime
+      try { mtime = statSync(file).mtimeMs } catch { continue }
+      if (rearmSettled.get(file) === mtime) continue
       try {
-        const record = JSON.parse(readFileSync(path.join(dir, name), "utf8"))
+        const record = JSON.parse(readFileSync(file, "utf8"))
         if (record?.recipient_kind === CARRIER_KIND && OWED_STATES.has(record.state)) return true
+        rearmSettled.set(file, mtime)
       } catch {}
     }
   }
@@ -2687,11 +2695,12 @@ function createCompletionCarrier(ctx) {
           const sid = row?.id
           if (typeof sid !== "string" || !sid || sessions.has(sid) || busy.has(sid)
               || row.parentID || knownChildSession(sid) || v2ForeignSession(ctx, sid)
-              || v2WorkerSessions.has(sid) || !ownedRecordWaiting(roots, sid)) continue
+              || v2WorkerSessions.has(sid) || workerSessionInfo(row) || !ownedRecordWaiting(roots, sid)) continue
           let info = null
           try { info = pendingPeerSdkData(await bounded(client.get({
             path: { id: sid }, query: { directory: origin.directory } }))) } catch {}
-          if (!live() || !pendingPeerIsNativeRoot(info, sid, origin) || workerSessionInfo(info)) continue
+          if (!live() || !pendingPeerIsNativeRoot(info, sid, origin) || workerSessionInfo(info)
+              || info?.time?.archived) continue
           log("rearm", sid, "idle-owed-record")
           this.env(sid)
         }
