@@ -958,6 +958,13 @@ def attempt_route_file(value, jobs=None):
         for key in ("owner_route_file", "route_file"):
             if meta.get(key) and Path(meta[key]).is_file():
                 return Path(meta[key])
+        # A row whose recorded path went stale still names its route: find that route by its id.
+        for key in ("owner_route_id", "route_id"):
+            if meta.get(key) and ROUTE_ID_FORM.fullmatch(meta[key]):
+                try:
+                    return resolve_route_argument(meta[key], jobs)
+                except ValueError:
+                    continue
     return None
 
 

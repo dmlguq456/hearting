@@ -289,7 +289,7 @@ output differs only by the matched-condition tail on each record line.
 A labelled record may state three kinds of condition: `unit:`, `field:`, and
 `repo:<project key>` (the same key a project record's origin uses, for a rule that
 holds in one repository only; no `repo:` label means every repository, as before).
-All kinds a record states must hold, for a record found by a declared query as well as by a label; several values of one kind are alternatives. The `repo:` value is compared as the storage kept it (case kept, 160 characters at most), not casefolded.
+All kinds a record states must hold, for a record found by a declared query as well as by a label; several values of one kind are alternatives. The `repo:` value is stored whole (case kept, up to 1,024 characters, where other topics stop at 160) and compared exactly, so two keys that differ only by case, or only after a long shared prefix, are two repositories; a value an older install clipped never equals the longer key and holds for none.
 The worker answers only the kinds it knows: a single owner carries a field and no
 unit, a frame carries a unit and (today) no field, the project is always known. A
 kind the worker cannot answer never drops the record, so a record that names both
@@ -298,17 +298,31 @@ direct instruction (`preference-origin:direct` in the record's tags), then a rec
 with no stated origin, then an observation (`preference-origin:observed`); inside a
 rank, `unit:` before `field:`, then strength and update order. A record that does
 not fit the four bodies or 6 KB is kept as one `- [tier/type] <id> <title> · <why>`
-line (at most eight, then a count) that always keeps its room inside the byte cap, so a short
-instruction behind long ones is not lost. Body lines are indented two spaces. A record line reads `## [tier/type] <id> (scope) · matched: <labels> [· direct|observed]`;
+line (at most eight, then an exact count of the qualifying records not listed) that always keeps its
+room inside the byte cap and is never cut mid-line, so a short instruction behind long ones is not
+lost. A declared query's hits are judged in rank order without a fixed window, so rejected hits
+never push out an eligible one. Body lines are indented two spaces. A record line reads `## [tier/type] <id> (scope) · matched: <labels> [· direct|observed]`;
 the stored worker prompt therefore shows why each record arrived.
 `python3 utilities/workflow-supervisor.py status --route <id> --memory [--attempt <id>]`
 reads those stored prompts back (read-only) and lists, per attempt, the records it
 carried, whether each came as a body or a title, why, whether the attempt launched
-(a prompt is written before launch), and the state now from the current row (`active`,
-`expired`, `superseded by <id>`, `withheld`) with `changed`/`unchanged since delivery`
-(compared with the delivered body; a title-only record falls back to its date). A prompt past
-its retention reads `prompt-not-kept`, an unreadable one `prompt-unreadable`, each for that
-attempt only. `--attempt <id>` alone finds the attempt's route. The runtime calls it with the node's `unit:` label and the route's `field:` label
+(a prompt is written before launch), and one state line per record:
+`<record>; <text>; <recipient>`. `<record>` is the current row against the lookup's
+fences (`active`, `expired`, `superseded by <id>`, `withheld (flagged)`, `not found`).
+`<text>` compares what the prompt carried: a whole body `unchanged`/`changed since
+delivery`, a body the renderer cut only as `delivered excerpt unchanged; full text not
+compared`, a title or older prompt by the record's date. `<recipient>` says whether the
+record's conditions still hold for that attempt's labels and worktree project (`still`
+/ `no longer qualifies for this recipient`, or `unknown` once the worktree is gone).
+Only the bootstrap section the assembly wrote is read (its heading up to the empty line
+before the assignment or a frame's goal); a quoted copy elsewhere is not, two such
+sections claim nothing (`evidence ambiguous`), and a block from before the indented
+format lists its ids as unconfirmed (`evidence older-format`). No record text or label
+leaves the status. A pruned or unreadable prompt or log is that attempt's own
+`prompt-not-kept`/`prompt-unreadable`. `--attempt <id>` alone resolves the attempt's
+route through the same lookup `--route` accepts (a stale recorded path falls back to
+the route id; a settled row in the registry archive is read there, not restored).
+The runtime calls it with the node's `unit:` label and the route's `field:` label
 when it assembles a worker prompt (a route's one-shot owner: the field label only; an owner that runs stages: none); records tagged with those labels, attached read-only, are not automatic
 memory injection (2026-11-17 user direction).
 

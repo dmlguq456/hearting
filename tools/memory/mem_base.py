@@ -389,8 +389,17 @@ def _cjk_query_expr(q):
     return " OR ".join(terms)
 
 
+# A ``repo:<project key>`` topic names one repository exactly: the key keeps its case and its
+# length (project keys built from long paths pass 160 characters), and two keys that differ only
+# by case are two repositories.
+REPO_TOPIC_CHARS = 1024
+
+
 def _normalize_capsule_list(value, *, limit=24, item_chars=160):
-    """Return a bounded, order-preserving list of non-empty strings."""
+    """Return a bounded, order-preserving list of non-empty strings.
+
+    Items deduplicate case-insensitively and stop at ``item_chars``, except a ``repo:`` item, which
+    keeps its key exactly (case-sensitive, up to ``REPO_TOPIC_CHARS``)."""
     if value is None:
         return []
     if isinstance(value, str):
@@ -405,8 +414,14 @@ def _normalize_capsule_list(value, *, limit=24, item_chars=160):
     for raw in value:
         if not isinstance(raw, str):
             continue
-        item = re.sub(r"[\x00-\x1f\x7f]", " ", raw).strip()[:item_chars]
-        key = item.casefold()
+        item = re.sub(r"[\x00-\x1f\x7f]", " ", raw).strip()
+        kind, sep, rest = item.partition(":")
+        if sep and rest.strip() and kind.strip().casefold() == "repo":
+            item = ("repo:" + rest.strip())[:REPO_TOPIC_CHARS]
+            key = item
+        else:
+            item = item[:item_chars]
+            key = item.casefold()
         if item and key not in seen:
             seen.add(key)
             out.append(item)

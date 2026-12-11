@@ -3081,49 +3081,82 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
     return out
 
 
+BOOTSTRAP_SECTION_HEAD = "Unit bootstrap material (runtime-supplied, read-only reference):"
+# What the assembly puts right after the bootstrap section (`assignment_prompt`, a frame's goal, a unit leg).
+_BOOTSTRAP_NEXT_HEADS = ("Assignment:", "User goal to analyze (the later owner's task):")
+_MEMORY_HEAD = ("# Saved preferences (bodies, read-only reference; prior user preferences "
+                "and decisions, not overriding the assignment)")
+_MEMORY_TITLE_LEAD = "# Also matching, title and ID only"
+_MEMORY_COUNT = re.compile(r"^\(\+\d+ more matching records not listed\)$")
+_BOOTSTRAP_TAIL = "- If format guidance and your inputs disagree:"
 _DELIVERED_HEAD = re.compile(
     r"^## \[(?P<kind>[^\]]+)\] (?P<id>\S+) \((?P<scope>[^)]*)\)(?: · (?P<why>matched: .*))?$")
 _DELIVERED_TITLE = re.compile(r"^- \[(?P<kind>[^\]]+)\] (?P<id>\S+)(?: .*?)?(?: · (?P<why>matched: .*))?$")
 
 
-def parse_delivered_memory(text: str) -> list[dict]:
-    """The records one worker prompt's saved-preferences block carried: ``id``, ``form`` (body or title),
-    ``why`` and, for a body, ``body`` (the text as delivered).
+def parse_delivered_memory(text: str) -> dict:
+    """What one stored worker prompt's saved-preferences block carried.
 
-    The renderer indents every body line two spaces, so only a record's own header or title line starts
-    in column zero; the block ends at the first empty line. A prompt from before the indent (no body
-    text recoverable) still lists its headers with ``body`` ``None``. Anything unexpected is no record.
+    Returns ``{"evidence": ..., "records": [...]}``; each record has ``id``, ``form`` (body or title),
+    ``why`` and, for a body, ``body`` (the text as delivered). Only the bootstrap section the assembly
+    wrote counts: its exact heading, up to the empty line right before the assignment (or a frame's goal),
+    so a quoted example elsewhere in the prompt is never read. ``evidence`` is ``current`` (the indented
+    format, read exactly), ``older-format`` (record headers of an older renderer, whose bodies could hold
+    look-alike lines: the ids are unconfirmed), ``ambiguous`` (more than one such section: nothing is
+    claimed) or ``none``.
     """
     lines = text.split("\n")
-    try:
-        at = next(n for n, line in enumerate(lines) if line.startswith("Unit bootstrap material (runtime-supplied"))
-        at = next(n for n in range(at, len(lines)) if lines[n].startswith("# Saved preferences (bodies"))
-    except StopIteration:
-        return []
-    found, current = [], None
-    for line in lines[at + 1:]:
-        if line == "":
+    spans = []
+    for n, line in enumerate(lines):
+        if line == BOOTSTRAP_SECTION_HEAD:
+            end = next((e for e in range(n + 1, len(lines) - 1)
+                        if lines[e] == "" and lines[e + 1] in _BOOTSTRAP_NEXT_HEADS), None)
+            if end is not None:
+                spans.append((n + 1, end))
+    if len(spans) != 1:
+        return {"evidence": "ambiguous" if spans else "none", "records": []}
+    section = lines[spans[0][0]:spans[0][1]]
+    if _MEMORY_HEAD not in section:
+        return {"evidence": "none", "records": []}
+    block = section[section.index(_MEMORY_HEAD) + 1:]
+    records, current, exact = [], None, True
+    for line in block:
+        if line.startswith(_BOOTSTRAP_TAIL):
             break
         head, title = _DELIVERED_HEAD.match(line), _DELIVERED_TITLE.match(line)
-        if head:
+        if head and head.group("why"):
             current = {"id": head.group("id"), "form": "body", "why": head.group("why"), "body": None}
-            found.append(current)
-        elif title:
+            records.append(current)
+        elif title and title.group("why"):
             current = None
-            found.append({"id": title.group("id"), "form": "title", "why": title.group("why"), "body": None})
+            records.append({"id": title.group("id"), "form": "title", "why": title.group("why"), "body": None})
         elif line.startswith("  ") and current is not None:
             current["body"] = (current["body"] + "\n" if current["body"] is not None else "") + line[2:]
-        else:
+        elif line.startswith(_MEMORY_TITLE_LEAD) or _MEMORY_COUNT.match(line):
             current = None
-    return found
+        else:
+            exact = False
+            break
+    if exact and records:
+        return {"evidence": "current", "records": records}
+    older = [{"id": m.group("id"), "form": "body", "why": m.group("why"), "body": None}
+             for line in block if (m := _DELIVERED_HEAD.match(line))]
+    return {"evidence": "older-format" if older else "none", "records": older}
 
 
-def memory_record_states(items, since: str = "") -> dict[str, str]:
-    """Each delivered record's state now, read-only. Validity comes from the current row and the same
-    fences the lookup applies (``active``, ``expired``, ``superseded by <id>``, ``withheld``,
-    ``not found``); whether the delivered text changed is read from the body in the prompt (``changed`` /
-    ``unchanged since delivery``) and, when only a title or an older prompt remains, from the record's
-    date against ``since`` (an ISO time). Failure: ``unknown``."""
+def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
+                         evidence: str = "current") -> dict[str, str]:
+    """Each delivered record's state now, read-only, as ``<record>; <text>; <recipient>``.
+
+    ``<record>`` is the current row against the lookup's own fences: ``active``, ``expired``,
+    ``superseded by <id>``, ``withheld (flagged)``, ``not found``. ``<text>`` compares what the prompt
+    carried: a whole body ``unchanged``/``changed since delivery``; a body the renderer cut is only an
+    excerpt (``delivered excerpt unchanged; full text not compared``); a title or an older prompt falls back
+    to the record's date (``changed since delivery`` or ``delivered text not recoverable``). ``<recipient>``
+    asks whether the record's conditions still hold for that worker's ``labels`` in its ``worktree``'s project
+    (the same predicate the lookup uses); without those facts, or once the worktree is gone, it is
+    ``recipient qualification unknown``. Nothing of a
+    record's text or labels is returned. Failure: ``unknown``."""
     items = list(items)
     states = {item["id"]: "unknown" for item in items}
     if not items:
@@ -3139,17 +3172,18 @@ def memory_record_states(items, since: str = "") -> dict[str, str]:
         con = sqlite3.connect(_mem.DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
         try:
             found = {row[0]: row for row in con.execute(
-                "SELECT id,status,superseded_by,updated,expires,injection_flag,body FROM records WHERE id IN (%s)"
-                % ",".join("?" * len(ids)), ids)}
+                "SELECT id,status,superseded_by,updated,expires,injection_flag,body,topics,scope,cwd_origin "
+                "FROM records WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)}
         finally:
             con.close()
         today = datetime.now().date().isoformat()
+        project = (_mem.project_key(Path(worktree)) if worktree and Path(str(worktree)).is_dir() else None)
         for item in items:
             row = found.get(item["id"])
             if row is None:
                 states[item["id"]] = "not found"
                 continue
-            _id, status, successor, updated, expires, flagged, body = row
+            _id, status, successor, updated, expires, flagged, body, topics, scope, origin = row
             if status == "superseded" and successor:
                 state = f"superseded by {successor}"
             elif status != "active":
@@ -3160,14 +3194,27 @@ def memory_record_states(items, since: str = "") -> dict[str, str]:
                 state = "expired"
             else:
                 state = "active"
-            if item.get("form") == "body" and item.get("body") is not None:
-                same = _mem.bootstrap_clean_body(body) == item["body"]
-                state += "; " + ("unchanged since delivery" if same else "changed since delivery")
+            delivered = item.get("body")
+            if evidence == "current" and item.get("form") == "body" and delivered is not None:
+                same = _mem.bootstrap_clean_body(body) == delivered
+                if delivered.endswith(" … (truncated)"):
+                    text = ("delivered excerpt unchanged; full text not compared" if same
+                            else "changed since delivery")
+                else:
+                    text = "unchanged since delivery" if same else "changed since delivery"
             elif since and updated and str(updated)[:10] > since[:10]:
-                state += "; changed since delivery"
+                text = "changed since delivery"
             else:
-                state += "; delivered text not recoverable"
-            states[item["id"]] = state
+                text = "delivered text not recoverable"
+            if evidence == "older-format":
+                text += " (older prompt format: delivery unconfirmed)"
+            if labels is None or not project:
+                recipient = "recipient qualification unknown"
+            elif (scope == "global" or origin == project) and _mem.bootstrap_qualifies(topics, labels, project):
+                recipient = "still qualifies for this recipient"
+            else:
+                recipient = "no longer qualifies for this recipient"
+            states[item["id"]] = f"{state}; {text}; {recipient}"
     except Exception:
         pass
     return states
@@ -3264,7 +3311,7 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
             return ""
         tail = ("- If format guidance and your inputs disagree: content follows the inputs, "
                 "format follows these conventions.\n" if decl else "")
-        return "Unit bootstrap material (runtime-supplied, read-only reference):\n" + "".join(lines) + tail + "\n"
+        return BOOTSTRAP_SECTION_HEAD + "\n" + "".join(lines) + tail + "\n"
     except Exception:
         return ""
 

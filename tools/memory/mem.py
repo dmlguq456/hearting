@@ -2108,7 +2108,6 @@ _BOOTSTRAP_ORIGIN_RANK = {"direct": 0, "observed": 2}  # a record with no origin
 _BOOTSTRAP_TITLE_LINES = 8
 _BOOTSTRAP_TITLE_CHARS = 100
 _BOOTSTRAP_COLLECT = 32      # qualifying records read per lookup: bodies, titles and the count behind them
-_BOOTSTRAP_QUERY_WINDOW = 200  # full-text hits read per query group before the conditions are applied
 _BOOTSTRAP_COUNT_LINE_BYTES = len("(+999 more matching records not listed)\n")
 # The fence both bootstrap queries share; bind (project, today) in this order.
 _BOOTSTRAP_FENCE_SQL = (
@@ -2135,7 +2134,8 @@ def _bootstrap_stated(raw_topics):
     """``{kind: values}`` a record states, read from its own topics in the same row as its body.
 
     ``unit:``/``field:`` values casefold like the topic index; a ``repo:`` value keeps the project
-    key exactly as the storage normalization kept it (case and all, at most 160 characters).
+    key exactly as the storage normalization kept it (case and length). A value that storage had to
+    clip never equals a longer key, so an ambiguous clipped label holds for no repository.
     """
     stated = {}
     for item in _normalize_capsule_list(raw_topics):
@@ -2158,6 +2158,16 @@ def _bootstrap_matched(stated, known):
             return None
         matched += hit
     return matched
+
+
+def bootstrap_qualifies(raw_topics, labels, project):
+    """Whether a record's stated conditions hold for a worker with ``labels`` in ``project`` — the
+    same predicate the lookup applies — as ``True``/``False``."""
+    known = {}
+    for label in _normalize_capsule_list(list(labels or [])):
+        known.setdefault(label.casefold().split(":", 1)[0], set()).add(label.casefold())
+    known["repo"] = {"repo:" + project}
+    return _bootstrap_matched(_bootstrap_stated(raw_topics), known) is not None
 
 
 def bootstrap_clean_body(body, per_record_bytes=1600):
@@ -2183,9 +2193,11 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
     not rule it out (the project is always known). Labelled records come first, ranked
     direct instruction, then no stated origin, then observation; inside a rank unit
     labels before field labels, then strength and update order; query groups fill the
-    rest. Bodies stop at ``limit`` records or ``max_bytes``; a record past either is
-    kept as one title-and-ID line, with a count of those not listed, inside the same
-    byte cap. Bodies are indented two spaces so a body line is never a record line.
+    rest, every hit judged in rank order (no fixed window before the conditions). Bodies
+    stop at ``limit`` records or ``max_bytes``; a record past either is kept as one
+    whole title-and-ID line, with an exact count of the qualifying records not listed,
+    inside the same byte cap. Bodies are indented two spaces so a body line is never a
+    record line.
     Every record line says what it matched. Any failure, or a lookup past three
     seconds, returns an empty string.
     """
@@ -2207,9 +2219,8 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
     try:
         project = project_key(Path(cwd) if cwd else Path.cwd())
         con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-        if labels:
-            stop_at = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
-            con.set_progress_handler(lambda: int(time.monotonic() > stop_at), 10000)
+        stop_at = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS  # past it the lookup fails into ""
+        con.set_progress_handler(lambda: int(time.monotonic() > stop_at), 10000)
         if groups and not con.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' "
             "AND name='records_capsule_fts'"
@@ -2219,8 +2230,8 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         known = {}  # kind -> what the worker answers with; the project is always known
         for label in labels:
             known.setdefault(label.split(":", 1)[0], set()).add(label)
-        known["repo"] = {("repo:" + project)[:160]}
-        seen = set()
+        known["repo"] = {"repo:" + project}
+        seen, uncollected = set(), set()
         if labels:
             marks = ",".join("?" * len(labels))
             labelled = {}
@@ -2248,27 +2259,26 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
             for _o, _r, _i, row, matched in sorted(keep, key=lambda item: item[:3]):
                 seen.add(row[0])
                 rows.append((*row, matched))
+        # Every hit is judged by the conditions in rank order, so a rejected hit never takes the
+        # place of an eligible one; past the collected rows only the distinct ids are counted.
         for expression in groups:
-            if len(rows) >= _BOOTSTRAP_COLLECT:
-                break
-            found = con.execute(
+            for row in con.execute(
                 "SELECT r.id,r.tier,r.type,r.scope,r.body,r.headline,r.tags,r.topics "
                 "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                 f"WHERE records_capsule_fts MATCH ? {_BOOTSTRAP_FENCE_SQL}"
-                "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC "
-                "LIMIT ?",
-                (expression, project, today_s, _BOOTSTRAP_QUERY_WINDOW + len(seen)),
-            ).fetchall()
-            for row in found:
-                if row[0] in seen:
+                "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC",
+                (expression, project, today_s),
+            ):
+                if row[0] in seen or row[0] in uncollected:
                     continue
                 matched = _bootstrap_matched(_bootstrap_stated(row[7]), known)
                 if matched is None:
                     continue
-                seen.add(row[0])
-                rows.append((*row[:7], ["query", *matched]))
-                if len(rows) >= _BOOTSTRAP_COLLECT:
-                    break
+                if len(rows) < _BOOTSTRAP_COLLECT:
+                    seen.add(row[0])
+                    rows.append((*row[:7], ["query", *matched]))
+                else:
+                    uncollected.add(row[0])
     except (OSError, sqlite3.Error, ValueError):
         return ""
     finally:
@@ -2278,56 +2288,69 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         return ""
     header = ("# Saved preferences (bodies, read-only reference; prior user preferences "
               "and decisions, not overriding the assignment)\n")
+    lead = ("# Also matching, title and ID only (not shown in full; "
+            "read one with: mem show <id> --no-touch)\n")
     size = lambda text: len(text.encode("utf-8"))  # noqa: E731
+    extra = len(uncollected)
+    count_line = lambda n: f"(+{n} more matching records not listed)\n"  # noqa: E731
+
+    def why_of(row):
+        origin = _bootstrap_origin(row[6])
+        return "matched: " + ", ".join(row[7]) + (" · " + origin if origin else "")
+
+    def title_of(at):
+        rid, tier, rtype, _s, _b, headline, _t, _m = rows[at]
+        title = _utf8_prefix(re.sub(r"[\x00-\x1f\x7f]+", " ", headline or "").strip(),
+                             _BOOTSTRAP_TITLE_CHARS).rstrip()
+        return f"- [{tier}/{rtype}] {rid} {title} · {why_of(rows[at])}\n"
+
+    def titles(rest, room):
+        """Complete title lines that fit ``room`` with the heading, keeping the count line's room
+        whenever a record could still go unlisted; returns (lines, unlisted)."""
+        lines, left, spent = [], 0, size(lead)
+        widest = size(count_line(len(rest) + extra))
+        for n, at in enumerate(rest):
+            line = title_of(at)
+            reserve = widest if (len(rest) - n - 1) + left + extra else 0
+            if len(lines) < _BOOTSTRAP_TITLE_LINES and spent + size(line) + reserve <= room:
+                lines.append(line)
+                spent += size(line)
+            else:
+                left += 1
+        return lines, left + extra
+
     used = size(header)
     bodies, rest = [], []  # (row index, block) / row index
-    for at, (rid, tier, rtype, scope, body, headline, raw_tags, matched) in enumerate(rows):
-        why = "matched: " + ", ".join(matched)
-        origin = _bootstrap_origin(raw_tags)
-        if origin:
-            why += " · " + origin
+    for at, row in enumerate(rows):
         if len(bodies) < limit:
-            text = "\n".join("  " + line for line in bootstrap_clean_body(body, per_record_bytes).split("\n"))
-            block = f"## [{tier}/{rtype}] {rid} ({scope}) · {why}\n{text}\n"
+            text = "\n".join("  " + line for line in bootstrap_clean_body(row[4], per_record_bytes).split("\n"))
+            block = f"## [{row[1]}/{row[2]}] {row[0]} ({row[3]}) · {why_of(row)}\n{text}\n"
             if used + size(block) <= max_bytes:
                 bodies.append((at, block))
                 used += size(block)
                 continue
         rest.append(at)
-
-    def title_of(at):
-        rid, tier, rtype, _s, _b, headline, raw_tags, matched = rows[at]
-        why = "matched: " + ", ".join(matched) + (" · " + _bootstrap_origin(raw_tags) if _bootstrap_origin(raw_tags) else "")
-        title = _utf8_prefix(re.sub(r"[\x00-\x1f\x7f]+", " ", headline or "").strip(),
-                             _BOOTSTRAP_TITLE_CHARS).rstrip()
-        return f"- [{tier}/{rtype}] {rid} {title} · {why}\n"
-
-    lead = ("# Also matching, title and ID only (not shown in full; "
-            "read one with: mem show <id> --no-touch)\n")
-    # The title section is never starved by the bodies: keep room for its heading, one title and the count.
-    while rest and bodies and used + size(lead) + size(title_of(min(rest + [bodies[-1][0]]))) \
-            + _BOOTSTRAP_COUNT_LINE_BYTES > max_bytes:
+    # The title section is never starved: while a record would go unseen and no title fits,
+    # the last body steps down to a title.
+    while True:
+        rest.sort()
+        lines, unlisted = titles(rest, max_bytes - used)
+        if lines or not bodies or not (rest or extra) or (
+                not rest and used + size(count_line(unlisted)) <= max_bytes):
+            break
         at, block = bodies.pop()
         used -= size(block)
         rest.append(at)
-    rest.sort()
-    lines, left = [], 0
-    for n, at in enumerate(rest):
-        line = title_of(at)
-        room = max_bytes - used - (0 if lines else size(lead)) - sum(size(item) for item in lines)
-        reserve = _BOOTSTRAP_COUNT_LINE_BYTES if n + 1 < len(rest) else 0
-        if len(lines) < _BOOTSTRAP_TITLE_LINES and size(line) + reserve <= room:
-            lines.append(line)
-        else:
-            left += 1
     if not bodies and not lines:
         return ""
     output = header + "".join(block for _at, block in bodies)
     if lines:
         output += lead + "".join(lines)
-    if left and size(output) + _BOOTSTRAP_COUNT_LINE_BYTES <= max_bytes:
-        output += f"(+{left} more matching records not listed)\n"
-    return _utf8_prefix(output, max_bytes).rstrip()
+    if unlisted and size(output + count_line(unlisted)) <= max_bytes:
+        output += count_line(unlisted)
+    while size(output) > max_bytes and "\n" in output.rstrip("\n"):  # whole lines only, never a cut id
+        output = output[:output.rstrip("\n").rfind("\n") + 1]
+    return output.rstrip()
 
 
 def _append_write_event(action, rid, tier=None, scope=None, rtype=None, actor=None,

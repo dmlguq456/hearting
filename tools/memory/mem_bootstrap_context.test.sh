@@ -234,7 +234,9 @@ setdb "UPDATE records SET tags='[\"preference-origin:observed\"]' WHERE id IN (?
 boot --topic 'field:over' > "$TMP/over.out"
 [ "$(printf %s "$(cat "$TMP/over.out")" | wc -c)" -le 6144 ]
 [ "$(grep -c '^## \[' "$TMP/over.out")" -le 4 ]
-for id in "$s1" "$s2"; do grep -q "$id" "$TMP/over.out"; done
+grep -q "$s1" "$TMP/over.out"
+# the second short record is a title or, when the title lines are full, in the count line
+grep -q "$s2" "$TMP/over.out" || grep -Eq '^\(\+[0-9]+ more matching records not listed\)$' "$TMP/over.out"
 grep -q '^- \[durable/preference\] ' "$TMP/over.out"
 grep -q 'mem show <id> --no-touch' "$TMP/over.out"
 # a lookup that cannot run still starts the worker with an empty block
@@ -297,6 +299,95 @@ for n in 1 2 3 4 5 6; do add_a durable preference "overflowq$n an eligible short
 boot --query overflowq --limit 4 > "$TMP/qover.out"
 [ "$(grep -c '^## \[' "$TMP/qover.out")" -eq 4 ]
 [ "$(grep -c '^- \[durable/preference\] ' "$TMP/qover.out")" -eq 2 ]
+# 12) review round 2: no fixed window before the conditions; exact repo keys; whole title lines
+bulk() {  # bulk <count> <headline> <topic>...: many records through the real write path, one process
+  (cd "$TMP/project-a" && python3 - "$ROOT/tools/memory" "$@" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import mem
+count, headline, topics = int(sys.argv[2]), sys.argv[3], sys.argv[4:]
+for n in range(count):
+    mem.write_record("durable", "global", "preference", f"{headline} bulk record number {n}.",
+                     headline=headline, topics=topics, quiet=True)
+PY
+)
+}
+win_ok=$(add_a durable preference 'windowonly eligible record with one mention.' --headline 'windowquery')
+for crowd in 199 201; do
+  # rebuild the crowd ahead of the eligible record: hits for another project only
+  setdb "DELETE FROM records WHERE body LIKE 'windowquery windowquery windowquery%'"
+  bulk "$crowd" 'windowquery windowquery windowquery' 'repo:git:example.invalid/elsewhere/repo'
+  boot --query windowquery > "$TMP/window.out"
+  grep -q "$win_ok" "$TMP/window.out"
+  if grep -q 'bulk record number' "$TMP/window.out"; then echo "window: another project's record admitted" >&2; exit 1; fi
+done
+setdb "DELETE FROM records WHERE body LIKE 'windowquery windowquery windowquery%'"
+# the remainder counts every qualifying hit, not only the collected ones
+bulk 35 'countquery' 'field:code'
+boot --query countquery > "$TMP/count.out"
+bodies=$(grep -c '^## \[' "$TMP/count.out"); titles=$(grep -c '^- \[' "$TMP/count.out")
+more=$(sed -n 's/^(+\([0-9]*\) more matching records not listed)$/\1/p' "$TMP/count.out")
+[ "$((bodies + titles + more))" -eq 35 ]
+# two long keys sharing their first 160 characters, and two keys that differ only by case
+long_a="git:example.invalid/$(python3 -c "print('p' * 200)")/alpha"
+long_b="git:example.invalid/$(python3 -c "print('p' * 200)")/bravo"
+lk=$(add_a durable preference 'longprefixmarker holds for alpha only.' --topic 'field:lk' --topic "repo:$long_a")
+python3 - "$MEM_STORE/memory.db" "$lk" "repo:$long_a" <<'PY'
+import json, sqlite3, sys
+con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+assert sys.argv[3] in json.loads(con.execute("select topics from records where id=?", (sys.argv[2],)).fetchone()[0])
+PY
+python3 - "$ROOT/tools/memory" "$long_a" "$long_b" "$MEM_STORE" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+os.environ["MEM_STORE"] = sys.argv[4]
+import mem
+a, b = sys.argv[2], sys.argv[3]
+topics = __import__("json").dumps(["field:lk", "repo:" + a])
+assert mem.bootstrap_qualifies(topics, ["field:lk"], a) is True
+assert mem.bootstrap_qualifies(topics, ["field:lk"], b) is False
+both = __import__("json").dumps(["field:lk", "repo:git:x/CaseRepo", "repo:git:x/caserepo"])
+assert mem._normalize_capsule_list(both) == ["field:lk", "repo:git:x/CaseRepo", "repo:git:x/caserepo"]
+assert mem.bootstrap_qualifies(both, [], "git:x/caserepo") and mem.bootstrap_qualifies(both, [], "git:x/CaseRepo")
+assert not mem.bootstrap_qualifies(both, [], "git:x/CASEREPO")
+clipped = __import__("json").dumps(["repo:" + ("git:" + "q" * 300)[:155]])   # a label an older install clipped
+assert not mem.bootstrap_qualifies(clipped, [], "git:" + "q" * 300)
+PY
+cases=$(add_a durable preference 'casealternatives holds for two case-distinct projects.' --topic 'field:casealt' --topic "repo:$cmp_proj" --topic "repo:$swapped")
+python3 - "$MEM_STORE/memory.db" "$cases" "repo:$cmp_proj" "repo:$swapped" <<'PY'
+import json, sqlite3, sys
+con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+kept = json.loads(con.execute("select topics from records where id=?", (sys.argv[2],)).fetchone()[0])
+assert sys.argv[3] in kept and sys.argv[4] in kept, kept
+PY
+boot --topic 'field:casealt' | grep -q "$cases"
+# whole title lines and an honest count across the byte boundary, with a long title among short ones
+setdb "DELETE FROM records WHERE body LIKE 'budget%'"
+for n in 1 2 3; do add_a durable preference "edge$n $(python3 -c "print('y' * 2200)")" --topic 'field:edge' >/dev/null; done
+efourth=$(add_a durable preference "edge4 $(python3 -c "print('z' * 10)")" --topic 'field:edge')
+e1=$(add_a durable preference 'edgeshort1 short.' --headline 'e1' --topic 'field:edge')
+e2=$(add_a durable preference 'edgeshort2 short.' --headline "$(python3 -c "print('H' * 100)")" --topic 'field:edge')
+e3=$(add_a durable preference 'edgeshort3 short.' --headline 'e3' --topic 'field:edge')
+setdb "UPDATE records SET strength=9 WHERE body LIKE 'edge1 %' OR body LIKE 'edge2 %' OR body LIKE 'edge3 %'"
+setdb "UPDATE records SET strength=8 WHERE id=?" "$efourth"
+setdb "UPDATE records SET strength=1 WHERE id IN (?,?,?)" "$e1" "$e2" "$e3"
+for n in 150 200 250 300 350 400 475 600; do
+  setdb "UPDATE records SET body=? WHERE id=?" "edge4 $(python3 -c "print('z' * $n)")" "$efourth"
+  boot --topic 'field:edge' > "$TMP/edge.out"
+  [ "$(wc -c < "$TMP/edge.out")" -le 6144 ]
+  python3 - "$TMP/edge.out" "$e1" "$e2" "$e3" "$efourth" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+lines = text.splitlines()
+ids = sys.argv[2:]
+shown = [i for i in ids if any(re.match(r"^(## |- )\[[^\]]+\] " + re.escape(i) + r"( |$)", ln) for ln in lines)]
+for ln in lines:   # a record or title line always carries a whole id and its reason
+    if ln.startswith(("## [", "- [")):
+        assert " · matched: " in ln, ln
+more = [int(m.group(1)) for ln in lines if (m := re.match(r"^\(\+(\d+) more matching records not listed\)$", ln))]
+assert len(shown) + (more[0] if more else 0) >= len(ids), (shown, more)
+PY
+done
 # lookup time on the test store
 python3 - "$MEM" "$TMP/project-a" <<'PY'
 import subprocess, sys, time
