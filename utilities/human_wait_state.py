@@ -401,11 +401,12 @@ def _write_message(signal, fresh=None):
 
 def _question_key(record):
     """What makes two message questions the same: text up to line endings and edge spaces,
-    choice values in order, answer form and secrecy (not the recommendation or choice words)."""
+    choice values in order, answer form, secrecy and whether several may be chosen (`multi`; a
+    record without it, as every earlier one, takes one) — not the recommendation or choice words."""
     question = record["detail"]["questions"][0]
     text = str(question.get("question") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     return (text, tuple(question.get("choices") or ()), bool(question.get("is_other")),
-            bool(question.get("is_secret")))
+            bool(question.get("is_secret")), question.get("multi") is True)
 
 
 def _seat_signal_paths(seat_key, signal_id=None):
@@ -814,21 +815,35 @@ def _message_choice_descriptions(choices, descriptions):
 
 def _message_detail(item):
     """One question's record ``detail`` (``register_message``'s arguments in a dict), or ValueError
-    naming what does not fit: text, choices, recommendation, descriptions or size."""
+    naming what does not fit: text, choices, recommendation, descriptions or size.
+
+    12-11 (the person: "복수선택 옵션도 가능하게"): ``multi`` (several may be chosen) needs choices and
+    is kept as ``multi: true``; such a question may recommend several (a list of choice indexes, kept
+    as one index when it is one). A question that takes one is written exactly as before."""
     text, choices, recommended = item.get("text"), item.get("choices", ()), item.get("recommended")
+    multi = item.get("multi") is True
     if not isinstance(text, str) or not text.strip():
         raise ValueError("question-text-empty")
     if (not isinstance(choices, (list, tuple)) or len(choices) > 8
             or any(not isinstance(choice, str) or not choice.strip() for choice in choices)
             or len(set(choices)) != len(choices)):
         raise ValueError("question-choices-invalid")
-    if recommended is not None and (type(recommended) is not int
-                                    or not 0 <= recommended < len(choices)):
+    if multi and not choices:
+        raise ValueError("question-multi-needs-choices")
+    if multi and isinstance(recommended, (list, tuple)):
+        if (not recommended or len(set(recommended)) != len(recommended)
+                or any(type(at) is not int or not 0 <= at < len(choices) for at in recommended)):
+            raise ValueError("question-recommendation-invalid")
+        recommended = sorted(recommended) if len(recommended) > 1 else recommended[0]
+    elif recommended is not None and (type(recommended) is not int
+                                      or not 0 <= recommended < len(choices)):
         raise ValueError("question-recommendation-invalid")
     described = _message_choice_descriptions(list(choices), item.get("descriptions"))
     question = {"id": "message-response", "question": text, "choices": list(choices),
                 "recommended": recommended, "is_secret": bool(item.get("secret")), "is_other": True,
                 "required": True}
+    if multi:
+        question["multi"] = True
     if described:
         question["choice_descriptions"] = described
     detail = {"questions": [question]}
@@ -839,7 +854,7 @@ def _message_detail(item):
 
 def register_message(harness, session_id, seat, text, *, sequence, choices=(),
                      recommended=None, secret=False, cwd=None, incarnation=None, replace=None,
-                     descriptions=None):
+                     descriptions=None, multi=False):
     """Register one explicit question on the caller's current prompt, without waiting.
 
     A different question is added beside this session's other open ones under its own id; it
@@ -848,10 +863,12 @@ def register_message(harness, session_id, seat, text, *, sequence, choices=(),
     session's question file is the registration; an answer record is made when an answer or
     draft comes. ``replace`` is accepted and has no effect (an earlier release replaced).
     `descriptions` (`{choice value: words}`, optional) are the words the board draws under those
-    choices (`choice_descriptions`); they count toward the record's size and are never part of an answer."""
+    choices (`choice_descriptions`); they count toward the record's size and are never part of an answer.
+    `multi`: several of the choices may be chosen (``_message_detail``)."""
     return register_messages(harness, session_id, seat, [
         {"text": text, "choices": choices, "recommended": recommended, "secret": secret,
-         "descriptions": descriptions}], sequence=sequence, cwd=cwd, incarnation=incarnation)[0]
+         "descriptions": descriptions, "multi": bool(multi)}], sequence=sequence, cwd=cwd,
+        incarnation=incarnation)[0]
 
 
 def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, incarnation=None,
@@ -859,7 +876,7 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
     """Register several questions at once on the caller's current prompt: their records, in order.
 
     ``items`` hold ``register_message``'s question arguments (``text``, ``choices``,
-    ``recommended``, ``secret``, ``descriptions``) and may add ``same``: more ``_question_key``
+    ``recommended``, ``secret``, ``descriptions``, ``multi``) and may add ``same``: more ``_question_key``
     values that are that question (an earlier release's text of it). One item that does not fit
     fails them all before anything is written. Then each item is this very registration again
     (its record, ended or not; with ``open_only`` the oldest same one open comes first and an
@@ -1012,18 +1029,66 @@ def _message_answer_error(text):
     return None
 
 
+def _message_picked(portable):
+    """A several-choice answer's choice numbers (1-based, in choice order), or None for any other answer.
+
+    ``_message_several`` writes them, with the line the asking session reads, beside the values."""
+    picked = portable.get("picked") if isinstance(portable, dict) else None
+    numbers = picked.get("numbers") if isinstance(picked, dict) else None
+    if (isinstance(numbers, list) and numbers and numbers == sorted(set(numbers))
+            and all(type(number) is int and 1 <= number <= 8 for number in numbers)
+            and isinstance(picked.get("line"), str) and picked["line"].strip()):
+        return numbers
+    return None
+
+
 def _message_answer_values(portable):
+    """The answer's values: a choice or words, a choice and a note; a several-choice answer (12-11) its
+    choices and at most one note."""
     answers = portable.get("answers") if isinstance(portable, dict) else None
     values = answers.get("message-response") if isinstance(answers, dict) else None
-    if not isinstance(values, list) or not 1 <= len(values) <= 2 or any(not isinstance(v, str) for v in values):
+    picked = _message_picked(portable)
+    least, most = (len(picked), len(picked) + 1) if picked else (1, 2)
+    if not isinstance(values, list) or not least <= len(values) <= most or any(not isinstance(v, str) for v in values):
         return None
     return values
+
+
+def _message_several(question, portable):
+    """``(portable, None)`` as it is sent, or ``(None, reason)``.
+
+    A question that takes one is answered as before. One where several may be chosen (``multi``) takes
+    its choices in any order, each once, and at most one note (the words beside them): they are kept in
+    choice order with ``picked`` (their numbers and the line the session reads, ``고른 것: 1. … · 3. …``,
+    in the person's language at sending, kept so the answer's bytes never change after). Words alone
+    are an answer in words, as before."""
+    if not (isinstance(question, dict) and question.get("multi") is True and question.get("choices")):
+        return portable, None
+    choices = list(question["choices"])
+    values = ((portable.get("answers") or {}).get("message-response")
+              if isinstance(portable, dict) and isinstance(portable.get("answers"), dict) else None)
+    if not isinstance(values, list) or not values or any(not isinstance(value, str) for value in values):
+        return None, "message-answer-empty"
+    picked = sorted({choices.index(value) for value in values if value in choices})
+    words = [value for value in values if value not in choices]
+    if len(words) > 1:
+        return None, "message-answer-one-note"
+    if not picked:
+        return portable, None
+    word = ui_translator()("questions.picked")
+    line = word + ": " + " · ".join("%d. %s" % (at + 1, choices[at]) for at in picked)
+    return {"answers": {"message-response": [choices[at] for at in picked] + words},
+            "picked": {"numbers": [at + 1 for at in picked], "line": line}}, None
 
 
 def _message_body(portable, *, bound_bytes=None):
     values = _message_answer_values(portable)
     if values is None:
         return None
+    numbers = _message_picked(portable)
+    if numbers:
+        # The chosen ones on one line, then the note as it was written.
+        return "\n".join([portable["picked"]["line"], *values[len(numbers):]])
     if len(values) == 1:
         value = values[0]
         # Older claims may bind the unwrapped bytes. The caller still verifies their digest.
@@ -1189,8 +1254,13 @@ def _publish_registered(signals):
         pass
 
 
-def _complete_message_locked(signal, text, actor, *, sequence, action_id=None, verified=False, answer_values=()):
-    """Source seat lock held; completion is independent of the transport claim."""
+def _complete_message_locked(signal, text, actor, *, sequence, action_id=None, verified=False, answer_values=(),
+                             chosen=0):
+    """Source seat lock held; completion is independent of the transport claim.
+
+    ``chosen``: the first values are that many choices of a several-choice question (12-11); the
+    record then keeps them all (``answers``; ``answer`` reads them joined) and a value after them as
+    its ``note``."""
     if (not isinstance(text, str) or not text.strip() or signal.get("lifecycle") != "open"
             or sequence < signal["sequence"]
             or not verified and not _message_incarnation_current(signal)):
@@ -1204,9 +1274,15 @@ def _complete_message_locked(signal, text, actor, *, sequence, action_id=None, v
     completion = {"actor": actor, "action_id": action_id, "at": time.time(),
                   "answer_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
     if not signal["detail"]["questions"][0].get("is_secret"):
-        completion["answer"] = answer_values[0] if answer_values else text
-        if len(answer_values) == 2:
-            completion["note"] = answer_values[1]
+        if chosen and answer_values:
+            completion["answers"] = list(answer_values[:chosen])
+            completion["answer"] = " · ".join(completion["answers"])
+            if len(answer_values) > chosen:
+                completion["note"] = answer_values[chosen]
+        else:
+            completion["answer"] = answer_values[0] if answer_values else text
+            if len(answer_values) == 2:
+                completion["note"] = answer_values[1]
     signal.update(lifecycle="answered", completion=completion)
     _write_message(signal)
     _settle_published_wait(signal["id"])
@@ -1261,7 +1337,8 @@ def complete_message_answer(receipt, recipient):
             if verified:
                 _complete_message_locked(signal, text, "fleet", sequence=binding["sequence"],
                                          action_id=binding["action_id"], verified=True,
-                                         answer_values=_message_answer_values(entry["response"]))
+                                         answer_values=_message_answer_values(entry["response"]),
+                                         chosen=len(_message_picked(entry["response"]) or ()))
                 entry = _selected_entry(envelope) or entry
         won = bool(exact and (signal.get("completion") or {}).get("action_id") == binding["action_id"])
         status = "applied" if won else (
@@ -1285,7 +1362,7 @@ def _queue_message_decision(signal):
         import tidy_decisions as decisions
         question = signal["detail"]["questions"][0]
         saved = decisions.save_pending(decisions.make_payload(
-            question["question"], [completion["answer"]], options=question["choices"],
+            question["question"], completion.get("answers") or [completion["answer"]], options=question["choices"],
             note=completion.get("note", ""), cwd=signal.get("cwd"),
             origin={"kind": "message-question", "harness": signal["harness"],
                                          "session_id": signal["session_id"], "request_id": signal["id"]}))
@@ -1322,6 +1399,10 @@ def flush_message_decisions():
 def _submit_message(envelope, portable, action_id, *, answer_attachment=None):
     import session_tidy as tidy
     import session_notice as notice
+    questions = (envelope.get("detail") or {}).get("questions") if isinstance(envelope.get("detail"), dict) else None
+    portable, error = _message_several(questions[0] if isinstance(questions, list) and questions else None, portable)
+    if error:
+        return _selected_invalid_response(envelope, error)
     text = _message_body(portable)
     error = _message_answer_error(text)
     if error:
@@ -1432,6 +1513,9 @@ def open_signal(harness: str, session_id: str, seat_key: str, text: str, *,
 
 
 _PROMPT_CHOICE_NUMBER = re.compile(r"([0-9]{1,2})\s*번?")
+# Several choice numbers typed at once (12-11): `1,3`, `1 3`, `1, 3번`, `1번 3번`.
+_PROMPT_CHOICE_NUMBERS = re.compile(r"[0-9]{1,2}\s*번?(?:\s*[,，、]\s*|\s+)[0-9]{1,2}\s*번?"
+                                    r"(?:(?:\s*[,，、]\s*|\s+)[0-9]{1,2}\s*번?)*")
 
 
 def _prompt_choice_key(text):
@@ -1444,18 +1528,29 @@ def message_prompt_answer(signal, text):
     Deterministic and closed when unsure: a question without choices takes the
     whole input; one with choices takes only one in-range choice number ("2",
     "2번", "2.") or a choice's own wording (edge spaces, case, final period).
+    One where several may be chosen (12-11) also takes several in-range numbers
+    ("1,3", "1 3", "1, 3번") and gives the list of those choices (one alone too).
     Anything else is an ordinary prompt and leaves the question open."""
     if not isinstance(text, str) or not text.strip():
         return None
-    choices = signal["detail"]["questions"][0].get("choices") or []
+    question = signal["detail"]["questions"][0]
+    choices = question.get("choices") or []
     if not choices:
         return text
     key = _prompt_choice_key(text)
+    several = question.get("multi") is True
+    if several and _PROMPT_CHOICE_NUMBERS.fullmatch(key):
+        numbers = {int(number) for number in re.findall(r"[0-9]{1,2}", key)}
+        if all(1 <= number <= len(choices) for number in numbers):
+            return [choices[number - 1] for number in sorted(numbers)]
+        return None
     picked = {index for index, choice in enumerate(choices) if _prompt_choice_key(choice) == key}
     number = _PROMPT_CHOICE_NUMBER.fullmatch(key)
     if number and 1 <= int(number.group(1)) <= len(choices):
         picked.add(int(number.group(1)) - 1)
-    return choices[picked.pop()] if len(picked) == 1 else None
+    if len(picked) != 1:
+        return None
+    return [choices[picked.pop()]] if several else choices[picked.pop()]
 
 
 def message_answer_pending(signal):
@@ -1506,6 +1601,9 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
             return opened is not None
         unanswered = [row for row in opened if not message_answer_pending(row)]
         answer = message_prompt_answer(unanswered[0], answer) if len(unanswered) == 1 else None
+        if isinstance(answer, list):        # the choices of a several-choice question, typed by number
+            return _complete_message_locked(unanswered[0], " · ".join(answer), "direct", sequence=sequence,
+                                            answer_values=answer, chosen=len(answer))
         return answer is not None and _complete_message_locked(unanswered[0], answer, "direct",
                                                                sequence=sequence)
     except (OSError, ValueError, TypeError):

@@ -131,10 +131,10 @@ class SeveralQuestionsTest(Base):
                     cover = shown[0]
                     self.assertEqual((cover["choices"], cover["recommended"], cover["descriptions"], cover["secret"]),
                                      (["Dogwood", "Field Guide"], 0, ["The trail's name", "What the book is"], False))
+                    # 12-11: a multi-select question keeps its choices and their words, several to be chosen
                     maps = shown[1]
-                    self.assertEqual(maps["choices"], [])
-                    for part in ("[several may be chosen]", "1. Pond — North loop", "2. Ridge — South loop"):
-                        self.assertIn(part, maps["question"])
+                    self.assertEqual((maps["question"], maps["choices"], maps["descriptions"], maps.get("multi")),
+                                     ("Which maps go in?", ["Pond", "Ridge"], ["North loop", "South loop"], True))
                     if count >= 3:
                         self.assertEqual(shown[2]["choices"], [])
                         self.assertIn("+------+ | logo | +------+", shown[2]["question"])

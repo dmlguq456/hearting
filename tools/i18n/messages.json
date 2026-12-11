@@ -1714,6 +1714,22 @@
    "en": "more · focus and PgUp/PgDn to read",
    "ko": "더 있음 · 포커스 후 PgUp/PgDn 읽기"
   },
+  "fleet.session_block.multi": {
+   "en": "several",
+   "ko": "여러 개"
+  },
+  "fleet.session_block.multi_brief": {
+   "en": "several · of {count}",
+   "ko": "여러 개 · {count}개 중"
+  },
+  "fleet.session_block.multi_choose": {
+   "en": "Space/1-9 toggle · Enter send · ↑↓ move · type a note",
+   "ko": "Space·숫자 켜고 끄기 · Enter 보내기 · ↑↓ 옮기기 · 글자로 메모"
+  },
+  "fleet.session_block.multi_choose_on": {
+   "en": "Space/1-9 toggle · Enter send {count} · ↑↓ move · type a note",
+   "ko": "Space·숫자 켜고 끄기 · Enter {count}개 보내기 · ↑↓ 옮기기 · 글자로 메모"
+  },
   "fleet.session_block.narrow_navigate_write": {
    "en": "Tab next · Esc back",
    "ko": "Tab 다음 · Esc 뒤로"
@@ -3021,6 +3037,10 @@
   "questions.no_choices_hint": {
    "en": "Registered without choices. From the next question, when the answer can be picked, give two or more with --choice (mark the recommended one with --recommend).",
    "ko": "선지 없이 등록했습니다. 다음 질문부터, 고를 수 있는 답이면 --choice 둘 이상(권장은 --recommend)으로 등록하세요."
+  },
+  "questions.picked": {
+   "en": "Chosen",
+   "ko": "고른 것"
   },
   "questions.registered": {
    "en": "Waiting for your answer. Reply in Fleet or in this session.",
