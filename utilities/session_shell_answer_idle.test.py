@@ -295,7 +295,9 @@ class AnswerBehindAnUnconfirmedAnswerTest(AnswerReachesIdleShellTest):
         import peer_obligations as obligations
         from fixtures.session_shell_rig import _peer_module
         delivery = self.delivery_id(signal_)
-        for duty in obligations.ObligationStore(self.state).list(kinds={"run-notice"}):
+        # A set-aside answer's duty has ended (`handed-over`); its transfer stays as it was.
+        for duty in obligations.ObligationStore(self.state).list(
+                kinds={"run-notice"}, states={"pending", "unknown", "complete"}):
             if (duty.get("intent") or {}).get("delivery_id") == delivery:
                 ref = (duty.get("observation") or {}).get("transfer_ref")
                 return ref, (_peer_module()._read_pending(ref) or {}) if ref else {}

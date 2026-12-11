@@ -3287,8 +3287,10 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
                     state_root=self.tmp_root, lock_fd=lock.fileno())), 0)
 
         self.assertEqual(len(waits), 4, "the actual runner completed four bounded passes")
-        transfer_lookup.assert_called_once_with(
-            "transfer-z-live", roots=[self.tmp_root], state_root=self.tmp_root)
+        # z's waiting transfer is read once on each pass after the one that sent it (12-11: a
+        # group that sends nothing is tried, not skipped for a pass), and never sent again.
+        self.assertEqual(transfer_lookup.call_args_list, [mock.call(
+            "transfer-z-live", roots=[self.tmp_root], state_root=self.tmp_root)] * 3)
         self.assertEqual(len(deliveries), 1, "queued fixture delivery is never sent twice")
         self.assertEqual(deliveries[0]["recipient"], ("claude", "sid-z-live"))
         self.assertIn("later notice: deliver through fixture courier", deliveries[0]["body"])

@@ -65,7 +65,7 @@ WORDS = {
            "took": "This session now supervises {targets}.", "let_go": "This session no longer supervises {targets}.",
            "target_took": "[Supervision] The person, in the panel, made session %s the steward of this session. That session sends "
                           "this session its instructions now." % STEWARD_NAME,
-           "target_let_go": "[Supervision] The person, in the panel, took this session off the supervision of session %s. That "
+           "target_let_go": "[Supervision] The person, in the panel, removed session %s as the steward of this session. That "
                             "session no longer instructs this session." % STEWARD_NAME,
            "taken_over": "The person moved {targets} from this session's supervision to session %s in the panel. This session no "
                          "longer instructs the sessions moved." % STEWARD_NAME,
@@ -76,8 +76,8 @@ WORDS = {
            "took": "이제 이 세션이 감독합니다: {targets}.", "let_go": "이 세션은 이제 감독하지 않습니다: {targets}.",
            "target_took": "[감독 지정] 사람이 패널에서 이 세션의 감독을 %s 세션에게 맡겼습니다. 이제 그 세션이 이 세션에 지시를 "
                           "보냅니다." % STEWARD_NAME,
-           "target_let_go": "[감독 지정] 사람이 패널에서 이 세션을 %s 세션의 감독에서 뺐습니다. 이제 그 세션은 이 세션에 지시하지 "
-                            "않습니다." % STEWARD_NAME,
+           "target_let_go": "[감독 지정] 사람이 패널에서 %s 세션에게 맡겼던 이 세션의 감독을 거두었습니다. 이제 그 세션은 이 세션에 "
+                            "지시하지 않습니다." % STEWARD_NAME,
            "taken_over": "사람이 패널에서 이 세션이 감독하던 세션의 감독을 %s 세션으로 옮겼습니다: {targets}. 이 세션은 이제 "
                          "옮겨 간 세션에 지시하지 않습니다." % STEWARD_NAME,
            "held": "지금 이 세션이 감독하는 세션: {targets}.", "held_none": "지금 이 세션이 감독하는 세션은 없습니다."},
