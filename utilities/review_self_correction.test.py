@@ -55,11 +55,11 @@ class CorrectionTest(unittest.TestCase):
                         self.assertEqual(path.read_bytes(), raw)
                     self.assertTrue(R._marker_identity_row(f.route, f.node, f.node["id"],
                                     f.node["completion_gate"], jobs=f.jobs, exact_terminal=True)["passed"])
-                    metadata=R._find_attempt_row_metadata(f.jobs,"att-review-self")
-                    proof = D._marker_bound_prepare_marker_proof(metadata, "att-review-self")
+                    metadata=R._find_attempt_row_metadata(f.jobs,f.review_attempt_id)
+                    proof = D._marker_bound_prepare_marker_proof(metadata, f.review_attempt_id)
                     self.assertIsNotNone(proof)
                     f.report.write_text(f.report.read_text() + "changed after receipt\n")
-                    self.assertIsNone(D._marker_bound_current_marker(metadata, "att-review-self", proof)[0])
+                    self.assertIsNone(D._marker_bound_current_marker(metadata, f.review_attempt_id, proof)[0])
                     self.assert_refused(f)
 
     def test_provenance_blocked_refusals_before_publication(self):
@@ -164,8 +164,8 @@ class CorrectionTest(unittest.TestCase):
             with self.subTest(identical=identical):
                 f = self.fixture(ship=True, legacy=True, provenance_blocked=True)
                 marker = f.replay()
-                metadata = R._find_attempt_row_metadata(f.jobs, "att-review-self")
-                prepared = D._marker_bound_prepare_marker_proof(metadata, "att-review-self")
+                metadata = R._find_attempt_row_metadata(f.jobs, f.review_attempt_id)
+                prepared = D._marker_bound_prepare_marker_proof(metadata, f.review_attempt_id)
                 self.assertIsNotNone(prepared)
                 event = self.duplicate_report_hash_output(f, identical)
                 # Even a forged basis citing the changed receipt cannot hide
@@ -175,7 +175,7 @@ class CorrectionTest(unittest.TestCase):
                 )
                 self.corrupt_head(f, marker)
                 self.assert_refused(f)
-                self.assertIsNone(D._marker_bound_current_marker(metadata, "att-review-self", prepared)[0])
+                self.assertIsNone(D._marker_bound_current_marker(metadata, f.review_attempt_id, prepared)[0])
                 deploy = next(node for node in f.route["nodes"] if node["id"] == "deploy")
                 with self.assertRaisesRegex(ValueError, '"release-review": "completion-marker-not-current"'):
                     ship_parent_deploy.reviews(f.route, deploy, f.jobs, json.loads(Path(f.prepared["request"]).read_text()))
@@ -188,8 +188,8 @@ class CorrectionTest(unittest.TestCase):
         before = {p: p.read_bytes() for p in f.base.rglob("*") if p.is_file()}
         canonical = f.directory / (f.node["id"] + ".json")
         self.assertNotEqual(D.gate_currency(f.route, f.node, canonical, observe=True).state, "current")
-        metadata = R._find_attempt_row_metadata(f.jobs, "att-review-self")
-        self.assertIsNone(D._marker_bound_prepare_marker_proof(metadata or f.meta, "att-review-self"))
+        metadata = R._find_attempt_row_metadata(f.jobs, f.review_attempt_id)
+        self.assertIsNone(D._marker_bound_prepare_marker_proof(metadata or f.meta, f.review_attempt_id))
         self.assertEqual(before, {p: p.read_bytes() for p in f.base.rglob("*") if p.is_file()})
 
     def test_r1_forged_disposition_fields_and_registered_bindings(self):
@@ -282,12 +282,12 @@ class CorrectionTest(unittest.TestCase):
     def test_r1_prepared_observer_proof_cannot_outlive_bound_terminal_bytes(self):
         f = self.fixture()
         f.replay()
-        metadata = R._find_attempt_row_metadata(f.jobs, 'att-review-self')
-        proof = D._marker_bound_prepare_marker_proof(metadata, 'att-review-self')
+        metadata = R._find_attempt_row_metadata(f.jobs, f.review_attempt_id)
+        proof = D._marker_bound_prepare_marker_proof(metadata, f.review_attempt_id)
         self.assertIsNotNone(proof)
-        self.assertIsNotNone(D._marker_bound_current_marker(metadata, 'att-review-self', proof)[0])
+        self.assertIsNotNone(D._marker_bound_current_marker(metadata, f.review_attempt_id, proof)[0])
         f.log.write_text(f.log.read_text().replace('verdict: PASS', 'verdict: FAIL'))
-        self.assertIsNone(D._marker_bound_current_marker(metadata, 'att-review-self', proof)[0])
+        self.assertIsNone(D._marker_bound_current_marker(metadata, f.review_attempt_id, proof)[0])
 
     def setup_revision(self, f):
         node = next(n for n in f.route["nodes"] if n["id"] == "release-setup")
@@ -504,7 +504,7 @@ class CorrectionTest(unittest.TestCase):
         import ship_parent_deploy as ship
         deploy = next(n for n in f.f.route["nodes"] if n["id"] == "deploy")
         self.assertEqual({p["attempt_id"] for p in ship.reviews(f.f.route, deploy, f.jobs, f.request).values()},
-                         {"att-review-self", unique_attempt_id("att-security")})
+                         {f.f.review_attempt_id, unique_attempt_id("att-security")})
         self.assertEqual(len(list(f.f.directory.glob("release-review.[0-9]*.json"))), 2)
         forged = json.loads(json.dumps(marker))
         forged['reviewer_disposition']['recorded_at'] = f.cr.datetime.now(f.cr.timezone.utc).isoformat()
