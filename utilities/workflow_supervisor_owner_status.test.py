@@ -7,6 +7,8 @@ import contextlib
 import importlib.util
 import io
 import json
+import subprocess
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -95,6 +97,54 @@ class OwnerStatusTest(unittest.TestCase):
 
     def test_human_gate_state_survives_live_owner(self):
         self.assertEqual(self.render(journal='BLOCKED_HUMAN_GATE')['workflow_state'],'BLOCKED_HUMAN_GATE')
+
+
+class MemoryDeliveryStatusTest(unittest.TestCase):
+    """`status --memory`: what each attempt's stored prompt carried, why, and the record's state now."""
+
+    def test_the_stored_prompt_names_the_records_why_and_their_state_now(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            store = tmp / "store"
+            store.mkdir()
+            env = {**os.environ, "MEM_STORE": str(store)}
+            mem = str(Path(__file__).resolve().parents[1] / "tools" / "memory" / "mem.py")
+
+            def add(*args):
+                done = subprocess.run([sys.executable, mem, "add", *args], cwd=tmp, env=env, check=True,
+                                      capture_output=True, text=True)
+                return done.stdout.rsplit("→ ", 1)[1].strip()
+            old = add("durable", "preference", "STATUS-OLD say it the old way.", "--scope", "global")
+            new = add("durable", "preference", "STATUS-NEW say it the new way.", "--scope", "global")
+            subprocess.run([sys.executable, mem, "supersede", old, "--by", new], cwd=tmp, env=env, check=True,
+                           capture_output=True)
+            log = tmp / "logs" / "slug.att-1.claude.jsonl"
+            log.parent.mkdir()
+            log.with_name("slug.att-1.claude.prompt.txt").write_text(
+                "Intro\nUnit bootstrap material (runtime-supplied, read-only reference):\n"
+                "- Your user's working style (reference only):\n"
+                "# Saved preferences (bodies, read-only reference)\n"
+                f"## [durable/preference] {old} (global) · matched: unit:qa/code-review, field:code · direct\n"
+                "STATUS-OLD say it the old way.\n"
+                "# Also matching, title and ID only (not shown in full; read one with: mem show <id> --no-touch)\n"
+                f"- [durable/preference] {new} new way · matched: field:code\n\n"
+                "Assignment:\n## [durable/preference] not-a-delivery (global)\n", encoding="utf-8")
+            rows = [{"status": "done", "meta": {"attempt_id": "att-1", "route_id": "rt-fixture", "route_node": "execute",
+                                                "harness": "claude", "log_file": str(log)}},
+                    {"status": "done", "meta": {"attempt_id": "att-2", "route_id": "rt-fixture", "route_node": "test",
+                                                "harness": "codex", "log_file": str(tmp / "logs" / "gone.codex.jsonl")}},
+                    {"status": "done", "meta": {"attempt_id": "att-3", "route_id": "rt-other", "log_file": str(log)}}]
+            with mock.patch.dict(os.environ, {"MEM_STORE": str(store)}):
+                report = supervisor._memory_delivery({"route_id": "rt-fixture"}, rows)
+                one = supervisor._memory_delivery({"route_id": "rt-fixture"}, rows, attempt="att-2")
+        self.assertEqual([entry["attempt_id"] for entry in report], ["att-1", "att-2"])
+        first = report[0]["records"]
+        self.assertEqual([(item["id"], item["form"]) for item in first], [(old, "body"), (new, "title")])
+        self.assertEqual(first[0]["why"], "matched: unit:qa/code-review, field:code · direct")
+        self.assertEqual(first[0]["state"], f"superseded by {new}")
+        self.assertEqual(first[1]["state"], "active")
+        self.assertEqual((report[1]["prompt"], report[1]["records"]), ("prompt-not-kept", []))
+        self.assertEqual([entry["attempt_id"] for entry in one], ["att-2"])
 
 
 if __name__ == '__main__':

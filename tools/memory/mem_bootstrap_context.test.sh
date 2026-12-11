@@ -187,6 +187,62 @@ line() { grep -n "$1" "$TMP/rank.out" | head -1 | cut -d: -f1; }
 [ "$(line "$rhigh")" -lt "$(line "$rnew")" ]
 [ "$(line "$rnew")" -lt "$(line "$rold")" ]
 [ "$(line "$rold")" -lt "$(line "$rlow")" ]
+# 8) every condition a record states must hold; an axis the worker does not know never rules it out
+cmp_proj=$(python3 - "$MEM_STORE/memory.db" "$first" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+print(con.execute("select cwd_origin from records where id=?", (sys.argv[2],)).fetchone()[0])
+PY
+)
+both_ok=$(add_a durable preference 'bothaxismarker unit and field both hold.' --headline 'both hold' --topic 'unit:qa/code-review' --topic 'field:code')
+both_bad=$(add_a durable preference 'badaxismarker the field is another one.' --headline 'wrong field' --topic 'unit:qa/code-review' --topic 'field:docs')
+multi_ok=$(add_a durable preference 'multivaluemarker one of two fields holds.' --headline 'two fields' --topic 'field:docs' --topic 'field:code')
+frame_rule=$(add_a durable preference 'framerulemarker a frame knows only its unit.' --headline 'frame rule' --topic 'unit:plan/frame' --topic 'field:docs')
+repo_ok=$(add_a durable preference 'repookmarker this project only.' --headline 'this project' --topic 'field:code' --topic "repo:$cmp_proj")
+repo_bad=$(add_a durable preference 'repobadmarker another project only.' --headline 'other project' --topic 'field:code' --topic 'repo:git:example.invalid/other/repo')
+repo_free=$(add_a durable preference 'repofreemarker states no project.' --headline 'any project' --topic 'field:code')
+boot --topic 'unit:qa/code-review' --topic 'field:code' --limit 6 --max-bytes 8192 > "$TMP/axes.out"
+for id in "$both_ok" "$multi_ok" "$repo_ok" "$repo_free"; do grep -q "$id" "$TMP/axes.out"; done
+if grep -Eq "$both_bad|$repo_bad|$frame_rule" "$TMP/axes.out"; then echo "axis leak" >&2; exit 1; fi
+# a single owner knows only its field; a frame knows only its unit: neither loses a record for the missing axis
+boot --topic 'field:code' --limit 6 --max-bytes 8192 > "$TMP/owner.out"
+grep -q "$both_ok" "$TMP/owner.out"
+if grep -q "$both_bad" "$TMP/owner.out"; then echo "field condition ignored" >&2; exit 1; fi
+boot --topic 'unit:plan/frame' > "$TMP/frame.out"
+grep -q "$frame_rule" "$TMP/frame.out"
+# the line says what matched
+grep -E "^(## |- )\[.*\] $both_ok .*· matched: unit:qa/code-review, field:code" "$TMP/axes.out" >/dev/null
+grep -E "^(## |- )\[.*\] $repo_ok .*· matched: field:code, repo" "$TMP/axes.out" >/dev/null
+grep -E "^## \[.*\] $first \(.*\) · matched: query" "$TMP/order.out" >/dev/null
+# direct instructions before records with no stated origin before observations, whatever their update order
+od=$(add_a durable preference 'originmarker said directly.' --topic 'field:origin')
+on=$(add_a durable preference 'originmarker no stated origin.' --topic 'field:origin')
+oo=$(add_a durable preference 'originmarker only observed.' --topic 'field:origin')
+setdb "UPDATE records SET tags='[\"preference-origin:direct\"]',updated='2030-01-01' WHERE id=?" "$od"
+setdb "UPDATE records SET updated='2030-02-01' WHERE id=?" "$on"
+setdb "UPDATE records SET tags='[\"preference-origin:observed\"]',updated='2030-03-01' WHERE id=?" "$oo"
+boot --topic 'field:origin' > "$TMP/origin.out"
+[ "$(grep -n "$od" "$TMP/origin.out" | head -1 | cut -d: -f1)" -lt "$(grep -n "$on" "$TMP/origin.out" | head -1 | cut -d: -f1)" ]
+[ "$(grep -n "$on" "$TMP/origin.out" | head -1 | cut -d: -f1)" -lt "$(grep -n "$oo" "$TMP/origin.out" | head -1 | cut -d: -f1)" ]
+grep -E "^## .* $od .*· direct$" "$TMP/origin.out" >/dev/null
+grep -E "^## .* $oo .*· observed$" "$TMP/origin.out" >/dev/null
+# 9) a record past the byte or count limit stays as a title and ID line; the next candidate is still read
+for n in 1 2 3 4 5 6; do add_a durable preference "overlong$n $long_body" --topic 'field:over' >/dev/null; done
+s1=$(add_a durable preference 'overshortone a short instruction after the long ones.' --headline 'short one' --topic 'field:over')
+s2=$(add_a durable preference 'overshorttwo a second short instruction.' --headline 'short two' --topic 'field:over')
+setdb "UPDATE records SET tags='[\"preference-origin:observed\"]' WHERE id IN (?,?)" "$s1" "$s2"
+boot --topic 'field:over' > "$TMP/over.out"
+[ "$(printf %s "$(cat "$TMP/over.out")" | wc -c)" -le 6144 ]
+[ "$(grep -c '^## \[' "$TMP/over.out")" -le 4 ]
+for id in "$s1" "$s2"; do grep -q "$id" "$TMP/over.out"; done
+grep -q '^- \[durable/preference\] ' "$TMP/over.out"
+grep -q 'mem show <id> --no-touch' "$TMP/over.out"
+# a lookup that cannot run still starts the worker with an empty block
+out=$(MEM_STORE="$BROKEN" python3 "$MEM" bootstrap-context --cwd "$TMP/project-a" --topic field:over)
+[ -z "$out" ]
+snapshot_after=$(snapshot)
+boot --topic 'field:over' --topic 'field:origin' >/dev/null
+[ "$(snapshot)" = "$snapshot_after" ]
 # lookup time on the test store
 python3 - "$MEM" "$TMP/project-a" <<'PY'
 import subprocess, sys, time

@@ -2100,6 +2100,13 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
 
 _BOOTSTRAP_LABEL_RANK = {"unit": 0, "field": 1}
 _BOOTSTRAP_LOOKUP_SECONDS = 3.0
+# Conditions a record may state with its labels. A worker answers each kind it knows; a kind it
+# does not know (a single owner has no unit, a frame has no field) never rules a record out.
+_BOOTSTRAP_AXES = ("unit", "field", "repo")
+_BOOTSTRAP_ORIGIN_TAG = "preference-origin:"
+_BOOTSTRAP_ORIGIN_RANK = {"direct": 0, "observed": 2}  # a record with no origin ranks between
+_BOOTSTRAP_TITLE_LINES = 8
+_BOOTSTRAP_TITLE_CHARS = 100
 # The fence both bootstrap queries share; bind (project, today) in this order.
 _BOOTSTRAP_FENCE_SQL = (
     "AND r.status='active' "
@@ -2108,6 +2115,17 @@ _BOOTSTRAP_FENCE_SQL = (
     "AND (r.expires IS NULL OR r.expires='' OR r.expires>=?) "
     f"AND {BOOTSTRAP_TYPE_FENCE} "
 )
+
+
+def _bootstrap_origin(raw_tags):
+    """``direct`` / ``observed`` from a record's tags, else ``""`` (a record written before origins)."""
+    try:
+        tags = json.loads(raw_tags) if raw_tags else []
+    except (TypeError, ValueError):
+        return ""
+    found = {t[len(_BOOTSTRAP_ORIGIN_TAG):] for t in tags if isinstance(t, str)
+             and t.startswith(_BOOTSTRAP_ORIGIN_TAG)}
+    return found.pop() if len(found) == 1 and found <= set(_BOOTSTRAP_ORIGIN_RANK) else ""
 
 
 def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
@@ -2119,9 +2137,15 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
     ``_write_recall_receipt``. Query groups rank in the given order; the type
     fence selects instruction-bearing records by purpose, not by content
     relevance. ``topics`` are exact capsule labels (``unit:<family/name>``,
-    ``field:<name>``): records carrying one come first, unit labels before
-    field labels, then strength and update order; query groups fill what is
-    left. Any failure, or a lookup past three seconds, returns an empty string.
+    ``field:<name>``). A labelled record qualifies when every condition it states
+    (unit, field, ``repo:<project key>``) holds for the worker: one value of a
+    kind is enough, and a kind the worker has no label for does not rule it out.
+    Qualifying records rank the user's direct instructions, then records with no
+    stated origin, then observations; inside a rank unit labels come before field
+    labels, then strength and update order; query groups fill what is left. Bodies
+    stop at ``limit`` records or ``max_bytes``; a record past either is kept as one
+    title-and-ID line, never dropped silently. Every record line says what it
+    matched. Any failure, or a lookup past three seconds, returns an empty string.
     """
     limit = max(1, min(int(limit), BOOTSTRAP_MAX_RESULTS))
     labels = [t.casefold() for t in _normalize_capsule_list(list(topics or []))]
@@ -2136,7 +2160,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
     if not (groups or labels) or not DB.is_file():
         return ""
     con = None
-    rows = []
+    rows = []  # (id, tier, type, scope, body, headline, tags, matched)
     try:
         project = project_key(Path(cwd) if cwd else Path.cwd())
         con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
@@ -2152,26 +2176,54 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         seen = set()
         if labels:
             marks = ",".join("?" * len(labels))
+            known = {}  # kind -> the worker's labels of that kind; repo is always known
+            for label in labels:
+                known.setdefault(label.split(":", 1)[0], set()).add(label)
+            known["repo"] = {"repo:" + project.casefold()}
             labelled = {}
             for row in con.execute(
-                "SELECT r.id,r.tier,r.type,r.scope,r.body,t.topic "
+                "SELECT r.id,r.tier,r.type,r.scope,r.body,r.headline,r.tags,t.topic "
                 "FROM record_topics t JOIN records r ON r.id=t.record_id "
                 f"WHERE t.topic IN ({marks}) {_BOOTSTRAP_FENCE_SQL}"
                 "ORDER BY r.strength DESC,r.updated DESC,r.id",
                 (*labels, project, today_s),
             ).fetchall():
-                rank = _BOOTSTRAP_LABEL_RANK.get(row[5].split(":", 1)[0], 2)
-                if row[0] not in labelled or rank < labelled[row[0]][0]:
-                    labelled[row[0]] = (rank, row[:5])
+                rank = _BOOTSTRAP_LABEL_RANK.get(row[7].split(":", 1)[0], 2)
+                if row[0] not in labelled:
+                    labelled[row[0]] = [rank, row[:7], set()]
+                labelled[row[0]][0] = min(labelled[row[0]][0], rank)
+                labelled[row[0]][2].add(row[7])
+            stated = {}  # record id -> {kind: the values it states}
+            ids = list(labelled)
+            for at in range(0, len(ids), 400):
+                part = ids[at:at + 400]
+                for rid, topic in con.execute(
+                    "SELECT record_id,topic FROM record_topics WHERE record_id IN "
+                    f"({','.join('?' * len(part))})", part
+                ).fetchall():
+                    kind = topic.split(":", 1)[0]
+                    if kind in _BOOTSTRAP_AXES:
+                        stated.setdefault(rid, {}).setdefault(kind, set()).add(topic)
+            keep = []
+            for rid, (rank, row, hit) in labelled.items():
+                conditions = stated.get(rid, {})
+                if any(kind in known and not (values & known[kind])
+                       for kind, values in conditions.items()):
+                    continue  # a condition the worker can answer does not hold
+                origin = _bootstrap_origin(row[6])
+                matched = sorted(hit, key=lambda t: (_BOOTSTRAP_LABEL_RANK.get(t.split(":", 1)[0], 2), t))
+                if "repo" in conditions:
+                    matched.append("repo")
+                keep.append((_BOOTSTRAP_ORIGIN_RANK.get(origin, 1), rank, len(keep), row, matched))
             # dict order keeps the strength/updated order; the sort is stable.
-            for _rank, row in sorted(labelled.values(), key=lambda item: item[0])[:limit]:
+            for _o, _r, _i, row, matched in sorted(keep, key=lambda item: item[:3]):
                 seen.add(row[0])
-                rows.append(row)
+                rows.append((*row, matched))
         for expression in groups:
             if len(rows) >= limit:
                 break
             found = con.execute(
-                "SELECT r.id,r.tier,r.type,r.scope,r.body "
+                "SELECT r.id,r.tier,r.type,r.scope,r.body,r.headline,r.tags "
                 "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                 f"WHERE records_capsule_fts MATCH ? {_BOOTSTRAP_FENCE_SQL}"
                 "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC "
@@ -2182,7 +2234,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
                 if row[0] in seen:
                     continue
                 seen.add(row[0])
-                rows.append(row)
+                rows.append((*row, ["query"]))
                 if len(rows) >= limit:
                     break
     except (OSError, sqlite3.Error, ValueError):
@@ -2194,15 +2246,44 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         return ""
     output = ("# Saved preferences (bodies, read-only reference; prior user preferences "
               "and decisions, not overriding the assignment)\n")
-    for rid, tier, rtype, scope, body in rows:
-        clean = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]+", " ", body or "").strip()
-        if len(clean.encode("utf-8")) > per_record_bytes:
-            clean = _utf8_prefix(clean, per_record_bytes).rstrip() + " … (truncated)"
-        block = f"## [{tier}/{rtype}] {rid} ({scope})\n{clean}\n"
-        if len((output + block).encode("utf-8")) > max_bytes:
-            break
-        output += block
-    if output.count("## [") == 0:
+    shown = 0
+    titles = []
+    for rid, tier, rtype, scope, body, headline, raw_tags, matched in rows:
+        why = "matched: " + ", ".join(matched)
+        origin = _bootstrap_origin(raw_tags)
+        if origin:
+            why += " · " + origin
+        if shown < limit:
+            clean = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]+", " ", body or "").strip()
+            if len(clean.encode("utf-8")) > per_record_bytes:
+                clean = _utf8_prefix(clean, per_record_bytes).rstrip() + " … (truncated)"
+            block = f"## [{tier}/{rtype}] {rid} ({scope}) · {why}\n{clean}\n"
+            if len((output + block).encode("utf-8")) <= max_bytes:
+                output += block
+                shown += 1
+                continue
+        titles.append((rid, tier, rtype, headline, why))
+    if titles:
+        lead = ("# Also matching, title and ID only (not shown in full; "
+                "read one with: mem show <id> --no-touch)\n")
+        lines, left = [], 0
+        for rid, tier, rtype, headline, why in titles:
+            title = re.sub(r"[\x00-\x1f\x7f]+", " ", headline or "").strip()
+            title = _utf8_prefix(title, _BOOTSTRAP_TITLE_CHARS).rstrip()
+            line = f"- [{tier}/{rtype}] {rid} {title} · {why}\n"
+            fits = len(lines) < _BOOTSTRAP_TITLE_LINES and len(
+                (output + (lead if not lines else "") + "".join(lines) + line).encode("utf-8")) <= max_bytes
+            if fits:
+                lines.append(line)
+            else:
+                left += 1
+        if lines:
+            output += lead + "".join(lines)
+        if left:
+            more = f"(+{left} more matching records not listed)\n"
+            if len((output + more).encode("utf-8")) <= max_bytes:
+                output += more
+    if shown == 0 and "- [" not in output:
         return ""
     return _utf8_prefix(output, max_bytes).rstrip()
 

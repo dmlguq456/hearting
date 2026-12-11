@@ -1240,6 +1240,7 @@ class UnitBootstrapPromptTest(unittest.TestCase):
                 self.assertIn("eval-procedure.md", prompt)
                 self.assertIn(str(self.exemplar), section)
                 self.assertIn("Always ship the report as HTML", section)
+                self.assertRegex(section, r"## \[durable/feedback\] \S+ \(global\) · matched: query\n")
                 self.assertTrue(section.endswith("\n\n"))
                 self.assertLess(prompt.index("Unit bootstrap material"), prompt.index("Assignment:"))
         self.assertEqual(len(set(sections.values())), 1)

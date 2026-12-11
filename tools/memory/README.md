@@ -65,7 +65,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `add <tier> <type> "<body>" [--headline] [--alias] [--entity] [--topic] [--artifact-ref] …` | Add a record and bounded retrieval capsule after mechanical validation. Repeat capsule-list options as needed. |
 | `note "<body>" [--type] [--requires-consume]` | Shorthand for a working record. Use `--requires-consume` for delivery-bearing threads. |
 | `candidates "<prompt>" --session-id <id> [--turn-id <id>] [--hook]` | Main-prompt mechanical capsule lookup. By default exposes at most three active current-project/global headline-and-ID candidates within 600 UTF-8 bytes; the explicit `MEM_CANDIDATE_BODY=1` opt-in adds at most 600 characters for one clearly leading new candidate, paid for by half of the bytes the session already saved. A successful probe publishes a same-turn opportunity receipt. A session is shown each record once: the ranked top three is chosen as before and the ones already shown are dropped, so a repeat prompt can print nothing (the receipt is still written). The history is `<runtime-state>/candidate-seen/`, one 0600 file per session hash and project (512 ids, 24 hours), and every failure to read or write it lets the candidate through. `--session-id` empty or a bridge placeholder means no session and no de-duplication. Compact and `/clear` empty the history; resume and start keep it. |
-| `bootstrap-context --query <q>... [--topic <label>...] --cwd <dir> [--limit 4] [--max-bytes 6144]` | Runtime-only; read by the runtime while it assembles a worker prompt (the node's `unit:` and the route's `field:` labels, plus the query groups a unit declares in `bootstrap.memory`). Each `--topic` is an exact capsule label (see Work-style records): matching records print first, `unit:` before `field:`, then strength and update order; query groups fill the rest. Prints at most four active global/current-project feedback, decision, convention, preference, and user-correction bodies within 6,144 UTF-8 bytes (query groups rank in order). It opens the database read-only and writes no access date, recall event, or receipt, and leaves a pending sync-failure notice for the next foreground command; a missing or unreadable store prints nothing and exits 0. |
+| `bootstrap-context --query <q>... [--topic <label>...] --cwd <dir> [--limit 4] [--max-bytes 6144]` | Runtime-only; read by the runtime while it assembles a worker prompt (the node's `unit:` and the route's `field:` labels, plus the query groups a unit declares in `bootstrap.memory`). Each `--topic` is an exact capsule label (see Work-style records): matching records print first (every condition a record states must hold; see Work-style records), direct instruction before unmarked before observed, then `unit:` before `field:`, then strength and update order; query groups fill the rest. Prints at most four active global/current-project feedback, decision, convention, preference, and user-correction bodies within 6,144 UTF-8 bytes (query groups rank in order); a record past either limit stays as a title-and-ID line, and each line ends with what it matched. It opens the database read-only and writes no access date, recall event, or receipt, and leaves a pending sync-failure notice for the next foreground command; a missing or unreadable store prints nothing and exits 0. |
 | `recall-gate --decision recall\|skip --reason … [--query …]` | Record the work-start opportunity decision without raw prompts; recall executes immediately. Applied outcomes require `--gate-id` and at least one `--record-id`; miss has no record ID. |
 | `recall "<query>" [--topic] [--include-superseded] …` | Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. |
 | `topics [topic] [--include-superseded]` | List normalized topics or visible records for one exact topic. |
@@ -284,7 +284,28 @@ casefolded label). `bootstrap-context --topic` matches labels exactly, keeps the
 existing fences (active, global or current project, not flagged, type fence) and
 limits (four records, 1.6 KB each, 6 KB total, a three-second lookup), and
 prints nothing when no label matches or the lookup fails. Without `--topic` its
-output is unchanged. The runtime calls it with the node's `unit:` label and the route's `field:` label
+output differs only by the matched-condition tail on each record line.
+
+A labelled record may state three kinds of condition: `unit:`, `field:`, and
+`repo:<project key>` (the same key a project record's origin uses, for a rule that
+holds in one repository only; no `repo:` label means every repository, as before).
+All kinds a record states must hold; several values of one kind are alternatives.
+The worker answers only the kinds it knows: a single owner carries a field and no
+unit, a frame carries a unit and (today) no field, the project is always known. A
+kind the worker cannot answer never drops the record, so a record that names both
+a unit and a field still reaches a worker that knows only one of them. Ranking is
+direct instruction (`preference-origin:direct` in the record's tags), then a record
+with no stated origin, then an observation (`preference-origin:observed`); inside a
+rank, `unit:` before `field:`, then strength and update order. A record that does
+not fit the four bodies or 6 KB is kept as one `- [tier/type] <id> <title> · <why>`
+line (at most eight, then a count), so a short instruction behind long ones is not
+lost. A record line reads `## [tier/type] <id> (scope) · matched: <labels> [· direct|observed]`;
+the stored worker prompt therefore shows why each record arrived.
+`python3 utilities/workflow-supervisor.py status --route <id> --memory [--attempt <id>]`
+reads those stored prompts back (read-only) and lists, per attempt, the records it
+carried, whether each came as a body or a title, why, and its state now (`active`,
+`superseded by <id>`, `changed since delivery`); a prompt past its retention reads
+`prompt-not-kept`. The runtime calls it with the node's `unit:` label and the route's `field:` label
 when it assembles a worker prompt (a route's one-shot owner: the field label only; an owner that runs stages: none); records tagged with those labels, attached read-only, are not automatic
 memory injection (2026-11-17 user direction).
 

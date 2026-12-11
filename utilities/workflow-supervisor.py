@@ -4744,6 +4744,35 @@ def owner_completion_delivery(route, route_file, jobs_path, rows=None):
         return None
 
 
+def _memory_delivery(route, rows, attempt=None):
+    """Which saved preferences each attempt's stored prompt carried, why, and their state now (read-only).
+
+    The evidence is the prompt file the launcher already keeps; a pruned prompt reads as ``prompt-not-kept``.
+    """
+    import worker_bootstrap as WB
+    identity = route["route_id"]
+    seen, report = set(), []
+    for row in rows or ():
+        meta = row["meta"]
+        aid = meta.get("attempt_id")
+        if (not aid or aid in seen or identity not in (meta.get("route_id"), meta.get("owner_route_id"))
+                or (attempt and aid != attempt)):
+            continue
+        seen.add(aid)
+        log = Path(str(meta.get("log_file") or ""))
+        prompt = log.with_name(re.sub(r"\.jsonl$", ".prompt.txt", log.name)) if log.name else None
+        entry = {"attempt_id": aid, "node": meta.get("route_node"), "harness": meta.get("harness"),
+                 "unit": meta.get("unit"), "records": [], "prompt": "prompt-not-kept"}
+        if prompt is not None and prompt.is_file():
+            entry["prompt"] = "kept"
+            delivered = WB.delivered_memory(prompt)
+            since = datetime.fromtimestamp(prompt.stat().st_mtime).isoformat(timespec="seconds")
+            states = WB.memory_record_states([item["id"] for item in delivered], since)
+            entry["records"] = [{**item, "state": states[item["id"]]} for item in delivered]
+        report.append(entry)
+    return report
+
+
 def cmd_status(args):
     jobs = getattr(args, "jobs", None)
     try:
@@ -4860,6 +4889,8 @@ def cmd_status(args):
     except Exception:
         steps = {}
     payload["next_steps"] = {node: line for node, line in steps.items() if line}
+    if getattr(args, "memory", False) or getattr(args, "attempt", None):
+        payload["memory_delivery"] = _memory_delivery(route, registry_rows, getattr(args, "attempt", None))
     if args.json:
         print(json.dumps(payload, sort_keys=True, indent=2))
     else:
@@ -4885,6 +4916,11 @@ def cmd_status(args):
                 print(f"delivery   {item['attempt_id']} {item['state']} {item['reason']}")
         for item in tier_notes:
             print(f"tier       {item['node']} {item[TIER_NOTE_KEY]}")
+        for entry in payload.get("memory_delivery") or []:
+            print(f"memory     {entry['attempt_id']} {entry['node'] or '-'} {entry['harness'] or '-'}: "
+                  f"{len(entry['records'])} record(s), prompt {entry['prompt']}")
+            for item in entry["records"]:
+                print(f"           {item['id']} [{item['form']}] {item['why'] or 'matched: (not recorded)'} -> {item['state']}")
     return 0
 
 
@@ -5439,6 +5475,9 @@ def build_parser():
     status.add_argument("--route", required=True, help="route ID or route file")
     status.add_argument("--jobs")
     status.add_argument("--json", action="store_true")
+    status.add_argument("--memory", action="store_true",
+                        help="also list the saved preferences each attempt's prompt carried, why, and their state now")
+    status.add_argument("--attempt", help="with --memory: one attempt id only")
 
     complete = sub.add_parser("complete", help="verify terminal gates, then close the workflow")
     complete.add_argument("--route", required=True)

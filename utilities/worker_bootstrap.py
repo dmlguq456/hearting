@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import time
@@ -3078,6 +3079,72 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
         return ""
     out = done.stdout.encode("utf-8")[:_MEMORY_BLOCK_MAX_BYTES].decode("utf-8", "ignore").strip()
     return out
+
+
+_DELIVERED_LINE = re.compile(
+    r"^(?:## \[(?P<kind>[^\]]+)\] (?P<full>\S+) \((?P<scope>[^)]*)\)|- \[(?P<tkind>[^\]]+)\] (?P<title>\S+) .*?)"
+    r"(?: · (?P<why>matched: .*))?$")
+
+
+def delivered_memory(prompt_path) -> list[dict]:
+    """The records one stored worker prompt carried: ``id``, ``form`` (body or title), ``why``.
+
+    Reads only the saved prompt file's work-style section, so nothing new is recorded; a prompt from
+    before the matched-condition tail has ``why`` ``None``. Any failure is an empty list.
+    """
+    try:
+        text = Path(prompt_path).read_text(encoding="utf-8", errors="replace")
+        start = text.find("Unit bootstrap material (runtime-supplied")
+        if start < 0:
+            return []
+        end = text.find("Assignment:", start)
+        found = []
+        for line in text[start:end if end > 0 else len(text)].splitlines():
+            m = _DELIVERED_LINE.match(line)
+            if m and (m.group("full") or m.group("title")):
+                found.append({"id": m.group("full") or m.group("title"),
+                              "form": "body" if m.group("full") else "title",
+                              "why": m.group("why")})
+        return found
+    except (OSError, ValueError):
+        return []
+
+
+def memory_record_states(ids, since: str = "") -> dict[str, str]:
+    """Each record's state now, read-only: ``active``, ``superseded by <id>``, ``not found``…, plus
+    ``changed since delivery`` when it was updated after ``since`` (an ISO time). Failure: ``unknown``."""
+    ids = list(dict.fromkeys(ids))
+    states = {rid: "unknown" for rid in ids}
+    if not ids:
+        return states
+    try:
+        mem_dir = str(Path(_REPO_ROOT) / "tools" / "memory")
+        if mem_dir not in sys.path:
+            sys.path.insert(0, mem_dir)
+        import mem as _mem
+        if not _mem.DB.is_file():
+            return states
+        con = sqlite3.connect(_mem.DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+        try:
+            found = {row[0]: row for row in con.execute(
+                "SELECT id,status,superseded_by,updated FROM records WHERE id IN (%s)" % ",".join("?" * len(ids)),
+                ids)}
+        finally:
+            con.close()
+        for rid in ids:
+            row = found.get(rid)
+            if row is None:
+                states[rid] = "not found"
+                continue
+            state = ("active" if row[1] == "active" else
+                     f"superseded by {row[2]}" if row[1] == "superseded" and row[2] else str(row[1] or "unknown"))
+            updated = str(row[3] or "")
+            if since and updated and updated[:min(len(updated), len(since))] > since[:min(len(updated), len(since))]:
+                state += "; changed since delivery"
+            states[rid] = state
+    except Exception:
+        pass
+    return states
 
 
 _FIELD_LABEL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
