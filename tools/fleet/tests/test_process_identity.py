@@ -657,6 +657,82 @@ dispose();
                 self.assertFalse((waits / "opencode" / "ses_nativeBridge123.json").exists(), api)
                 self.assertTrue((waits / "opencode" / "ses_otherPane456.json").exists(), api)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the TUI identity bridge")
+    def test_tui_teardown_writes_the_steward_end_receipt_without_a_wait(self):
+        # Natural TUI exit is the session's end even when no Fleet wait is
+        # pending: teardown reuses the hook's SessionEnd clear, as
+        # session.deleted (hearting-guards.js) does, and a later second
+        # SessionEnd write keeps the same ended proof. Codex's TUI-exit
+        # watcher writes the same receipt (utilities/codex_tui_exit.py).
+        from peer_steward_base import peer_message
+        source = ROOT / "adapters/opencode/tui/hearting-tui-identity.ts"
+        script = r'''import { pathToFileURL } from "node:url";
+const plugin = await import(pathToFileURL(process.env.HEARTING_PLUGIN));
+const sid = "ses_nativeBridge123";
+let dispose;
+const events = { on: () => () => {} };
+const lifecycle = { onDispose: (fn) => { dispose = fn; } };
+const api = process.env.HEARTING_API === "v2"
+  ? { ui: { router: { current: () => ({type: "session", sessionID: sid}) } },
+      event: events, lifecycle }
+  : { route: { current: {name: "session", params: {sessionID: sid}} },
+      event: events, lifecycle, slots: {register: () => {}} };
+if (process.env.HEARTING_API === "v2") plugin.default.setup(api);
+else await plugin.default.tui(api);
+dispose();
+'''
+        quiet = ("AGENT_SESSION_ROLE", "AGENT_DISPATCH_CHILD", "AGENT_DISPATCH_DEPTH",
+                 "OPENCODE_DISPATCH_SLUG", "FLEET_TITLE_REFRESH", "MEM_DISTILL")
+        selected, other = "ses_nativeBridge123", "ses_otherPane456"
+        with tempfile.TemporaryDirectory(prefix="opencode-identity-end-") as temporary:
+            root = Path(temporary)
+            for api in ("v1", "v2"):
+                entry = root / (api + ".mjs")
+                shutil.copyfile(source, entry)
+                state = root / ("state-" + api)
+                waits = root / ("waits-" + api)
+                ledger = root / ("ledger-" + api)
+                state.mkdir()
+                marker_dir = ledger / "peer-steward" / "opencode"
+                marker_dir.mkdir(parents=True)
+                for sid in (selected, other):
+                    (marker_dir / (sid + ".json")).write_text(json.dumps(
+                        {"harness": "opencode", "session_id": sid, "targets": {}}))
+                env = {key: value for key, value in os.environ.items() if key not in quiet}
+                child_env = {**env, "XDG_STATE_HOME": str(state),
+                             "FLEET_INTERACTION_STATE_DIR": str(waits),
+                             "AGENT_HOME": str(ROOT),
+                             "AGENT_PEER_LEDGER_ROOT": str(ledger),
+                             "HEARTING_PLUGIN": str(entry), "HEARTING_API": api}
+                done = subprocess.run(
+                    [shutil.which("node"), "--input-type=module", "-e", script],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+                    env=child_env)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                # No Fleet wait was pending, and none is invented by the exit.
+                self.assertFalse((waits / "opencode" / (selected + ".json")).exists(), api)
+                marker_path = marker_dir / (selected + ".json")
+                marker = json.loads(marker_path.read_text())
+                self.assertEqual(marker.get("session_end", {}).get("reason"), "tui-exited", api)
+                with unittest.mock.patch.dict(os.environ, {"AGENT_PEER_LEDGER_ROOT": str(ledger)}):
+                    self.assertEqual(peer_message.steward_marker_path("opencode", selected), marker_path)
+                    self.assertEqual(peer_message.steward_session_end_proof("opencode", selected), "ended", api)
+                self.assertNotIn("session_end", json.loads((marker_dir / (other + ".json")).read_text()), api)
+                # A second SessionEnd write (the session.deleted path) overwrites
+                # the receipt and keeps the same ended proof.
+                second = subprocess.run(
+                    [sys.executable, str(ROOT / "hooks" / "fleet-interaction-state.py"),
+                     "clear", "--harness", "opencode"],
+                    input=json.dumps({"session_id": selected, "scope": "session",
+                                      "hook_event_name": "SessionEnd", "reason": "session.deleted"}),
+                    capture_output=True, text=True, timeout=30, env=child_env)
+                self.assertEqual(second.returncode, 0, second.stderr)
+                marker = json.loads(marker_path.read_text())
+                self.assertEqual(marker.get("session_end", {}).get("reason"), "session.deleted", api)
+                with unittest.mock.patch.dict(os.environ, {"AGENT_PEER_LEDGER_ROOT": str(ledger)}):
+                    self.assertEqual(peer_message.steward_session_end_proof("opencode", selected), "ended", api)
+                self.assertNotIn("session_end", json.loads((marker_dir / (other + ".json")).read_text()), api)
+
 
 class StartedOnIsNotProofTest(unittest.TestCase):
     def test_a_start_time_session_argument_is_reported_but_never_proof(self):

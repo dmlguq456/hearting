@@ -8,7 +8,8 @@
 // projector for this TUI's own header when the selection moves and on idle. Routes without
 // a selected session (home, custom, unknown) and teardown remove the record,
 // so a blank home never claims an identity. Teardown is also the TUI's exit:
-// it clears the selected session's Fleet wait, as Claude's SessionEnd and
+// it ends the selected session (Fleet wait clear plus the steward end
+// receipt through the hook's SessionEnd path), as Claude's SessionEnd and
 // Codex's TUI-exit watcher (utilities/codex_tui_exit.py) do.
 //
 // Plain JS (no type annotations) so the regression fixture can execute it
@@ -107,25 +108,23 @@ function heartingRoots() {
 }
 
 function clearExitWait(mem) {
-  // The TUI is leaving its selected session: clear that session's Fleet wait
-  // through the existing hook, which owns the record (fleet.interaction). It
-  // runs to completion here because the process exits right after teardown,
-  // and only when tools/fleet/interaction.py sidecar_path names a wait.
+  // The TUI is leaving its selected session: end it through the existing
+  // hook, which owns both records (the fleet.interaction wait clear and, for
+  // a SessionEnd payload, the steward end receipt in the marker). It runs to
+  // completion here because the process exits right after teardown. No wait
+  // file gates this: a session with no pending wait still leaves its receipt,
+  // and clearing an absent wait is a no-op in the hook. A second SessionEnd
+  // (session.deleted on the server side) overwrites the same receipt, and
+  // the hook itself refuses worker/fake sessions.
   const sid = cleanSid(String(mem.last || "").replace(/^S:/, ""))
   if (!sid || !/^[A-Za-z0-9_.-]+$/.test(sid)) return
-  const env = process.env
-  const home = env.HOME || ""
-  const base = env.FLEET_INTERACTION_STATE_DIR || path.join(env.XDG_STATE_HOME
-    || (home ? path.join(home, ".local", "state") : ""), "agent-fleet", "interactions")
-  try {
-    if (!path.isAbsolute(base) || !existsSync(path.join(base, "opencode", sid + ".json"))) return
-  } catch { return }
   for (const root of heartingRoots()) {
     const hook = path.join(root, "hooks", "fleet-interaction-state.py")
     if (!existsSync(hook)) continue
     try {
       spawnSync("python3", [hook, "clear", "--harness", "opencode"], {
-        input: JSON.stringify({ session_id: sid, scope: "session" }),
+        input: JSON.stringify({ session_id: sid, scope: "session",
+          hook_event_name: "SessionEnd", reason: "tui-exited" }),
         stdio: ["pipe", "ignore", "ignore"], timeout: 3000 })
     } catch {}
     return
