@@ -3139,8 +3139,8 @@
    "ko": "사람이 패널에서 이 세션이 감독하던 세션의 감독을 {steward} 세션으로 옮겼습니다: {targets}. 이 세션은 이제 옮겨 간 세션에 지시하지 않습니다."
   },
   "peer.steward_panel.target_let_go": {
-   "en": "[Supervision] The person, in the panel, took this session off the supervision of session {steward}. That session no longer instructs this session.",
-   "ko": "[감독 지정] 사람이 패널에서 이 세션을 {steward} 세션의 감독에서 뺐습니다. 이제 그 세션은 이 세션에 지시하지 않습니다."
+   "en": "[Supervision] The person, in the panel, removed session {steward} as the steward of this session. That session no longer instructs this session.",
+   "ko": "[감독 지정] 사람이 패널에서 {steward} 세션에게 맡겼던 이 세션의 감독을 거두었습니다. 이제 그 세션은 이 세션에 지시하지 않습니다."
   },
   "peer.steward_panel.target_took": {
    "en": "[Supervision] The person, in the panel, made session {steward} the steward of this session. That session sends this session its instructions now.",
