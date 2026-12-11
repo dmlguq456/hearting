@@ -3058,13 +3058,14 @@ generation. This check is not a completion watch (S3).
 
 Per-repository steward limit. `grant_steward` records explicit/watch/start role
 evidence under the existing seat and grant locks. `steward.max_supervisors_per_repo`
-(default 2, range 1..8) limits new holders. Unknown holders keep counting; proven-ended
-holders leave the count. Existing roles, resumed sessions and confirmed successors keep their
-roles even when that makes the count exceed the limit. A proven same-seat successor
-uses the non-live predecessor's place. `repo_supervision` owns this count for both
-Fleet and the shell. A limited grant shows each holder's liveness, reason, role
-marker activity, and `steward off` in that holder's session or the
-next normal check for proven-ended holders. Watch/start work still proceeds.
+(default 2, range 1..8) limits new holders. Only holders seen open (`live`) count:
+ended and unobserved holders, including those whose processes cannot be read, keep
+their roles and take no place, so a wrong reading lets a grant through rather than
+blocking it. Existing roles, resumed sessions and confirmed successors keep their
+roles even when that makes the count exceed the limit. `repo_supervision` owns this count for both
+Fleet and the shell. A limited grant names only the counted holders, all open, and shows
+each holder's liveness, reason and role marker activity; turning supervision off in one
+of their panels, or `steward off` in that session, frees a place. Watch/start work still proceeds.
 Repository identity uses the git common directory; foreign targets remain communication.
 
 Natural session exit preserves the marker and role generation for resume. Claude's

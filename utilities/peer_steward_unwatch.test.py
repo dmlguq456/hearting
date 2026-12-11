@@ -1241,6 +1241,7 @@ class _TargetClear:
     address are stand-ins; a new watch's observer is recorded, never started."""
     harness = None
     PANE = '%t'
+    SOCKETED = False  # the window ledger keyed by the default Herdr server's socket, as a pane's own hooks key it
 
     def setUp(self):
         self.world()
@@ -1254,7 +1255,8 @@ class _TargetClear:
         import session_tidy as tidy
         import session_tidy_clear as clear
         self.ho, self.tidy, self.booking, self.ps, self.h = handover, tidy, clear, f.peer_steward, self.harness
-        self.seat, self.window = tidy.Seat('pane', 'b1' * 8), tidy._pane_seat_of(self.PANE, endpoint='')
+        self.seat, self.window = tidy.Seat('pane', 'b1' * 8), tidy._pane_seat_of(self.PANE, endpoint=tidy._env_endpoint_scope(
+            {'HERDR_SOCKET_PATH': herdr_socket()}) if self.SOCKETED else '')
         for sid in ('a1', 'a2'):
             self.session(sid, self.primary)
         self.root, self.spawned, self.current, self.on_resolve = self.ps._watch_root(), [], 'x', None
@@ -1321,7 +1323,7 @@ class _TargetClear:
         self.rows[:] = [row for row in self.rows if row.session_id != before]
         live = {(row.harness, row.session_id) for row in self.rows}
         self.rows.append(SimpleNamespace(harness=self.h, session_id=sid, cwd=str(self.primary), session_aliases=[
-            old for old in self.tidy.pane_session_aliases(self.h, sid, self.PANE, str(self.primary), endpoint='')
+            old for old in self.tidy.pane_session_aliases(self.h, sid, self.PANE, str(self.primary), endpoint=self.window.endpoint)
             if (self.h, old) not in live]))
         self.current = sid
 
@@ -1529,8 +1531,9 @@ class _TargetClear:
     def test_6_a_second_clear_follows_again_with_no_new_supervisor_or_check(self):
         repository = f.fleet_steward.repository_for_session('claude', 'a1', sessions=list(self.rows))
 
-        def census():
-            seen = f.fleet_steward.repo_supervision(repository_key=repository, sessions=list(self.rows), agents=())
+        def census():  # a1 is open (the limit counts only sessions seen open)
+            with mock.patch.object(f.fleet_steward, 'session_liveness', return_value='live'):
+                seen = f.fleet_steward.repo_supervision(repository_key=repository, sessions=list(self.rows), agents=())
             return seen['counted'], [holder['session_id'] for holder in seen['holders']]
         before = census()
         self.clear('x', 'x2')
@@ -1897,7 +1900,7 @@ class _TargetClear:
     # -- closure round r2 (12-08): only a confirmed successor in a row's join keys folds that row ------------------
 
     def x_ran_in_another_window(self):
-        self.tidy.record_event(self.tidy._pane_seat_of('%o', endpoint=''), self.h, 'x', 'start', source='startup',
+        self.tidy.record_event(self.tidy._pane_seat_of('%o', endpoint=self.window.endpoint), self.h, 'x', 'start', source='startup',
                                cwd=str(self.primary), now=time.time() - 300)
 
     def x2_reopened_where_x_once_ran(self):
@@ -2301,6 +2304,13 @@ class _TargetClear:
         self.assert_followed_to(new)
 
 
+def herdr_socket(server='default'):
+    """Where a Herdr server listens under this environment's own configuration folder: what its panes' hooks find in
+    `HERDR_SOCKET_PATH` and key their window ledgers by (`session_tidy`)."""
+    base = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.environ['HOME'], '.config'), 'herdr')
+    return os.path.join(base, 'herdr.sock') if server == 'default' else os.path.join(base, 'sessions', server, 'herdr.sock')
+
+
 def later(seconds=60):
     """A time after now, in the one form every steward entry and watch carries."""
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + seconds))
@@ -2316,6 +2326,7 @@ class _Takeover:
     `peer-steward prompt` would seal is recorded (``told``): nothing reaches a window."""
     stewards = None  # ((A's harness, A's ID), (B's harness, B's ID))
     PANE = _TargetClear.PANE
+    SOCKETED = True  # X's window ledger keyed as its own hooks in a Herdr pane key it (12-10, rv-2240 🔴1)
     world, opened, resolve, arm, winners, receipt, clear, replaced = (
         _TargetClear.world, _TargetClear.opened, _TargetClear.resolve, _TargetClear.arm, _TargetClear.winners,
         _TargetClear.receipt, _TargetClear.clear, _TargetClear.replaced)
@@ -2456,7 +2467,10 @@ class _Takeover:
         self.session('sc', self.primary)   # a third steward fills the repository's two
         self.assertEqual(f.peer_message.grant_steward('claude', 'sc', f.EXPLICIT_TO, 'explicit', f.TS, source='explicit',
                                                       steward_seat=None)['status'], 'granted')
-        self.assertEqual(self.panel(self.B, ('x', True)), [('x', False, 'limited')])
+        real, seen_open = f.fleet_steward.session_liveness, {self.A[1], 'sc'}   # the limit counts only sessions seen open
+        with mock.patch.object(f.fleet_steward, 'session_liveness',
+                               side_effect=lambda h, sid, **kw: 'live' if sid in seen_open else real(h, sid, **kw)):
+            self.assertEqual(self.panel(self.B, ('x', True)), [('x', False, 'limited')])
         self.assertEqual((self.winners(), self.held(self.A), self.watching(), self.told_to(self.A)),
                          ({'x': self.A[1]}, {'x'}, [(self.A[1], 'x')], []))
 
@@ -2856,9 +2870,9 @@ class _Takeover:
 
     # -- S4 (12-09): the takeover wins; after it, only an act A makes since makes X A's -----------------------------------
 
-    def wait(self, who, begun, answered, meanwhile=lambda: None):
-        """``who`` runs `peer-steward wait <harness>:x --until idle` itself: it begins at ``begun``, ``meanwhile`` runs (at the
-        real time) while it waits, and X answers idle at ``answered``. The typed line it prints."""
+    def wait(self, who, begun, answered, meanwhile=lambda: None, target='x'):
+        """``who`` runs `peer-steward wait <harness>:<target> --until idle` itself: it begins at ``begun``, ``meanwhile`` runs
+        (at the real time) while it waits, and X answers idle at ``answered``. The typed line it prints."""
         real, clock = self.ps._utc_now, [begun]
 
         def native(harness, sid, until, timeout, pane=None, server=None):
@@ -2871,7 +2885,7 @@ class _Takeover:
                 mock.patch.object(self.ps, '_utc_now', side_effect=lambda: clock[0] or real()), \
                 mock.patch.object(self.ps.terminal_surface, 'wait_native', side_effect=native), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(self.ps.cmd_wait(self.ps.build_parser().parse_args(['wait', f'{self.h}:x', '--until', 'idle'])), 0)
+            self.assertEqual(self.ps.cmd_wait(self.ps.build_parser().parse_args(['wait', f'{self.h}:{target}', '--until', 'idle'])), 0)
         return out.getvalue()
 
     def test_26_a_wait_a_began_before_the_takeover_answers_after_it_and_x_stays_bs(self):
@@ -3004,6 +3018,269 @@ class _Takeover:
         with mock.patch.object(self.ps, '_watch_root', return_value=self.base / 'watches-missing'):
             self.assertEqual(self.wait(self.A, later(-30), later(90)).split()[0], 'state=idle')
         self.assertIn('x', self.held(self.A))
+
+    # -- a person's /clear with nothing open (12-09, the 4th and 5th live checks): A's entry stays on X's old ID. The
+    #    takeover, a wait, the grant, the panel list and the check read it as X2's by one rule (Fleet's `target_aim`) --
+
+    def cleared(self, booked=False, watch_open=False):
+        """A person's /clear in X's window starts X2 (``booked``: confirmed by the window's booking, a lineage edge; else
+        none). Unless ``watch_open``, A's first watch told X idle and ended first, and nothing armed another: no watch
+        follows X, and A's entry stays on X. The native registry has each session's ID now alone (no window join)."""
+        if not watch_open:
+            paths = self.ps._watch_paths(self.first, self.root)
+            arm = json.loads(paths.arm.read_text())
+            self.ps._write_json_atomic(paths.receipt, {'watch_id': self.first, 'state': 'idle', 'agent': arm['agent'],
+                                                       'steward': arm['steward'], 'armed_ts': arm['armed_ts'],
+                                                       'done_ts': later(-300), 'reason': None})
+        self.clear('x', 'x2') if booked else self.opened('x2', 'clear', before='x')
+        f.fleet_steward._registry_sessions.side_effect = lambda: [
+            SimpleNamespace(harness=row.harness, session_id=row.session_id, cwd=row.cwd) for row in self.rows]
+        self.assertEqual((self.ho.chain_end(self.h, 'x')[0], self.winners()), ('x2' if booked else 'x', {} if watch_open else {
+            'x2': self.A[1]}))
+
+    def marker_of(self, who):
+        return json.loads(f.peer_message.steward_marker_path(*who).read_text())
+
+    def panel_rows(self, who):
+        """``who``'s panel list rows for X: ``[(session id, checked)]``."""
+        from fleet import session_panel
+        return [(row['sid'], row['held']) for row in session_panel.steward_choices(*who)['rows'] if row['sid'] in ('x', 'x2')]
+
+    def taken_over_meanwhile(self, booked=False):
+        """A's `wait X2` begun after the /clear while B's SAVE takes X2 over: the answer reaches A and writes nothing, X2 is
+        B's, and once B lets it go it has no steward."""
+        line = self.wait(self.A, later(-30), later(90), lambda: self.panel(self.B, ('x2', True)), target='x2')
+        self.assertEqual(line.split()[:3], ['state=idle', f'agent={self.h}', 'session_id=x2'])
+        self.assertEqual((self.winners(), self.held(self.A), self.watching()), ({'x2': self.B[1]}, {'-'}, [(self.B[1], 'x2')]))
+        self.panel(self.B, ('x2', False))
+        self.assertEqual(self.winners(), {})
+
+    def test_39_a_wait_begun_after_a_plain_clear_takes_nothing_back_after_a_takeover(self):
+        """(4th live check, defect 1; rc T1) A's entry on X names X2 as the takeover reads it, so A's `wait X2` begins naming
+        X2 and B's SAVE meanwhile wins. On main the wait began naming nothing and its answer wrote X2 back to A: shown as
+        A's once B let it go."""
+        self.cleared()
+        self.taken_over_meanwhile()
+
+    def test_40_with_no_takeover_the_answer_renews_as_entry_under_x2_alone(self):
+        """(rc T2, T5; (2)) The answer renews A's entry under X2: one entry, keeping the server X's was recorded on (the
+        wait runs under another default, 'work') and taking the time the wait began, and one row in A's panel list. The
+        screen is read once, as the wait begins, never under the grant lock. On main X's entry stood beside X2's, both
+        rows checked, with the wait's own server."""
+        self.cleared()
+        marker = self.marker_of(self.A)
+        marker['targets']['x']['server'] = 'default'
+        f.peer_message.steward_marker_path(*self.A).write_text(json.dumps(marker))
+        del self.reads[:]
+        begun = later(-30)
+        with mock.patch.object(self.ps, '_HERDR_SESSION', 'work'):
+            self.assertEqual(self.wait(self.A, begun, later(90), target='x2').split()[0], 'state=idle')
+        self.assertEqual((self.held(self.A), self.winners(), self.ts(self.A, 'x2'), self.marker_of(self.A)['targets']['x2'].get(
+            'server')), ({'x2'}, {'x2': self.A[1]}, begun, 'default'))
+        self.assertEqual((self.reads.count('screen'), self.reads.count('screen-under-lock')), (1, 0))
+        self.assertEqual(self.panel_rows(self.A), [('x2', True)])
+
+    def test_41_a_booked_clear_with_no_watch_open_reads_the_same(self):
+        """(rc T3) The /clear booked (a lineage edge) with no watch open to follow it: as in 39."""
+        self.cleared(booked=True)
+        self.taken_over_meanwhile()
+
+    def test_42_an_old_id_live_on_a_row_of_its_own_stays_its_own_target(self):
+        """(rc T4; #2213) X runs on in another window, on a row of its own: A's entry on X names no X2, so A's `wait X2`
+        begins naming nothing, its answer is a new choice, and X keeps its own entry."""
+        self.cleared()
+        _TargetClear.x_ran_in_another_window(self)
+        self.rows[-1].session_aliases.remove('x')   # the screen leaves a live ID out of a window's join
+        self.rows.append(SimpleNamespace(harness=self.h, session_id='x', cwd=str(self.primary), session_aliases=[]))
+        names, real = [], self.ps._names_target
+        with mock.patch.object(self.ps, '_names_target', side_effect=lambda *a, **k: names.append(real(*a, **k)) or names[-1]):
+            self.wait(self.A, later(-30), later(90), target='x2')
+        self.assertEqual((names, self.held(self.A), self.winners()), ([False, False], {'x', 'x2'}, {'x': self.A[1], 'x2': self.A[1]}))
+
+    def test_43_checking_x2_again_in_the_panel_renews_as_entry_and_leaves_the_waiting_check_notice(self):
+        """((2)) A's panel lists X once, as X2 checked. Checking X2 again there renews A's entry under X2, no new choice: the
+        check notice waiting for A stays and goes once. On main X and X2 were two checked rows, and the check notice was
+        taken back as for a new target."""
+        self.cleared()
+        self.assertEqual(self.panel_rows(self.A), [('x2', True)])
+        check = UnwatchTest.real_check(self, state='done', holder=self.A)
+        check.register()
+        old = check.waiting_notice()
+        self.assertEqual(self.panel(self.A, ('x2', True)), [('x2', True, '')])
+        self.assertEqual((self.held(self.A), self.panel_rows(self.A)), ({'x2'}, [('x2', True)]))
+        self.assertEqual((check.real._notice_record(self.A[1], old)['state'], check.delivered()), ('pending', 1))
+
+    def observed(self, who, state):
+        """The real check over ``who``'s role (`_observe_role`: the native registry's rows, Fleet's liveness) with X's
+        session reading ``state``: its targets, its flag and how many targets its `waiting=` line names."""
+        import peer_steward_native
+        spec = importlib.util.spec_from_file_location('steward_check', Path(__file__).with_name('steward_check.py'))
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        native = lambda h, s, *a, **k: {'result': {'agent': {'agent_status': state, 'cwd': str(self.primary)}}} if (  # noqa: E731
+            h, s) == (self.h, self.current) else None
+        with mock.patch.object(real, '_session_liveness', side_effect=lambda h, s, *a, **k: self.ps.native_lifetime(h, s)), \
+                mock.patch.object(peer_steward_native, 'native_agent', side_effect=native):
+            seen = real._observe_role(*who)
+        return ([(t['name'], t['session_id'], t['state'], t['liveness']) for t in seen['targets']], seen['flagged'],
+                len(real.waiting_targets(seen)))
+
+    def test_44_the_check_reads_x2s_state_after_a_plain_clear(self):
+        """((3), the 5th live check) The check reads X by its ID now: resting, `state=idle` and on its `waiting=` line;
+        working, `state=working`. On main it read X's old ID: `state=unknown`, on no `waiting=` line."""
+        self.cleared()
+        self.assertEqual(self.observed(self.A, 'idle'), ([('x', 'x2', 'idle', 'live')], True, 1))
+        self.assertEqual(self.observed(self.A, 'working'), ([('x', 'x2', 'working', 'live')], True, 0))
+
+    def test_45_a_watch_left_on_x_counts_as_one_on_x2(self):
+        """((5), rc §3 `_target_watches`) A's watch on X stays open over the /clear, its entry lost (the entry limit), so A's
+        `wait X2` begins naming nothing. Meanwhile A lets X2 go itself, ending that watch released: a release since the
+        wait began, so the answer writes nothing. On main the watch on X was none on X2, and the answer wrote X2 back."""
+        marker = self.marker_of(self.A)
+        marker['targets'] = {'-': {'harness': 'unknown', 'session_id': None, 'name': '-', 'kind': 'explicit',
+                                   'ts': f.TS, 'source': 'explicit'}}
+        f.peer_message.steward_marker_path(*self.A).write_text(json.dumps(marker))
+        self.cleared(watch_open=True)
+
+        def meanwhile():
+            answer = self.ps.release_steward_target(*self.A, self.h, 'x2')
+            self.assertEqual((answer['status'], answer['watches']), ('released', 1))
+        self.assertEqual(self.wait(self.A, later(-30), later(90), meanwhile, target='x2').split()[0], 'state=idle')
+        self.assertEqual((self.receipt(self.first)['reason'], self.held(self.A), self.winners(), self.watching()),
+                         ('target-released', {'-'}, {}, []))
+
+
+    # -- fix 1 (12-10, rv-2240): the runner's periodic check, two Herdr servers, #2213 under the lock, one lineage read,
+    #    an old ID's window ------------------------------------------------------------------------------------------
+
+    def periodic(self, state):
+        """The runner's due pass (`advance` -> `_due`) over A's check duty in an environment with no Herdr variable (the
+        runner's own), X's session reading ``state``: the pass's reason, its phase and the targets it counts waiting."""
+        import peer_obligations
+        import peer_steward_native
+        spec = importlib.util.spec_from_file_location('steward_check', Path(__file__).with_name('steward_check.py'))
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        clock = [time.time()]
+        native = lambda h, s, *a, **k: {'result': {'agent': {'agent_status': state, 'cwd': str(self.primary)}}} if (  # noqa: E731
+            h, s) == (self.h, self.current) else None
+        bare = {key: value for key, value in os.environ.items() if not key.startswith(('HERDR_', 'AGENT_HERDR'))}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(sys.modules, {'steward_check': real}))
+            for name in ('ensure_normal_runner', 'request_dispatch_reconciliation'):  # no runner process
+                stack.enter_context(mock.patch.object(peer_obligations, name, return_value=False))
+            for name, value in (('_session_liveness', lambda h, s, *a, **k: self.ps.native_lifetime(h, s)),
+                                ('_human_wait_open', lambda *a, **k: False), ('_release_if_window_closed', lambda *a, **k: False),
+                                ('_now', lambda: clock[0])):
+                stack.enter_context(mock.patch.object(real, name, side_effect=value))
+            stack.enter_context(mock.patch.object(peer_steward_native, 'native_agent', side_effect=native))
+            stack.enter_context(mock.patch.dict(os.environ, bare, clear=True))
+            store, duty = real._store(), real.duty_id(*self.A)
+            store._record_path(duty).unlink(missing_ok=True)
+            self.assertIsNotNone(real.register(*self.A, now=clock[0], ensure_runner=False))
+            clock[0] += real.interval_seconds() + 1000
+            real.advance(store.get(duty), store, now=clock[0])
+            seen = store.get(duty)['observation']
+        return seen.get('reason'), seen.get('phase'), sorted(seen.get('waiting_since') or {})
+
+    def test_46_the_runners_periodic_check_counts_a_resting_x2_with_no_herdr_in_its_environment(self):
+        """(fix 1 (1), rv 🔴1) X's window ledger is keyed as its hooks in a Herdr pane key it; the runner's due pass runs with
+        no Herdr variable. With X A's only target, and with another entry beside it, the resting X2 is counted waiting and
+        the notice goes; working, it is not counted. Before, the pass read the window by its own environment: with X alone
+        no flag (`no-steward-flag`), with another entry nothing waiting."""
+        self.cleared()
+        self.assertEqual((self.periodic('idle')[1:], self.periodic('working')[2]), (('notified', ['x2']), []))
+        marker = self.marker_of(self.A)
+        marker['targets']['-'] = {'harness': 'unknown', 'session_id': None, 'name': '-', 'kind': 'explicit',
+                                  'ts': f.TS, 'source': 'explicit'}
+        f.peer_message.steward_marker_path(*self.A).write_text(json.dumps(marker))
+        self.assertEqual((self.periodic('idle')[1:], self.periodic('working')[2]), (('notified', ['x2']), []))
+
+    def test_47_a_wait_and_a_save_in_two_herdr_servers_read_one_window_for_x(self):
+        """(fix 1 (1), rv 🟡3) A waits from a pane of another Herdr server (its environment names that server's socket), B
+        saves from the default one. Both read A's entry on X by X's own window, so B's SAVE wins and A's answer takes
+        nothing back. Before, A's wait read the window by its own server and named nothing: its answer wrote X2 back."""
+        self.cleared()
+
+        def save():
+            with mock.patch.dict(os.environ, {'HERDR_SOCKET_PATH': herdr_socket()}):
+                self.panel(self.B, ('x2', True))
+        with mock.patch.dict(os.environ, {'HERDR_SOCKET_PATH': herdr_socket('work')}):
+            line = self.wait(self.A, later(-30), later(90), save, target='x2')
+        self.assertEqual(line.split()[:3], ['state=idle', f'agent={self.h}', 'session_id=x2'])
+        self.assertEqual((self.winners(), self.held(self.A)), ({'x2': self.B[1]}, {'-'}))
+        self.panel(self.B, ('x2', False))
+        self.assertEqual(self.winners(), {})
+
+    def wait_in(self, target, begun, answered, pane):
+        with mock.patch.object(type(self), 'PANE', pane):
+            return self.wait(self.A, begun, answered, target=target)
+
+    def test_48_an_old_id_resumed_on_a_row_of_its_own_keeps_its_entry_under_the_grant_lock(self):
+        """(fix 1 (2), rv 🔴2, #2213) Product steps alone: A's entry on X and no watch file; a booked /clear X -> X2; A waits X2;
+        X is resumed in another window, on a row of its own; A waits X; A waits X2 again, naming X2 by its older entry
+        before any screen read. X keeps its own entry and stays A's. Before, the grant took X's entry into X2 under the
+        lock: the screen unread there counted as no row."""
+        paths = self.ps._watch_paths(self.first, self.root)
+        for name in ('arm', 'lock', 'log', 'receipt', 'ack', 'observation'):
+            Path(getattr(paths, name)).unlink(missing_ok=True)
+        self.clear('x', 'x2')
+        f.fleet_steward._registry_sessions.side_effect = lambda: [
+            SimpleNamespace(harness=row.harness, session_id=row.session_id, cwd=row.cwd) for row in self.rows]
+        self.wait_in('x2', later(-30), later(-20), self.PANE)
+        self.assertEqual(self.held(self.A), {'x2'})
+        _TargetClear.x_ran_in_another_window(self)
+        with contextlib.suppress(ValueError):
+            self.rows[-1].session_aliases.remove('x')   # the screen leaves a live ID out of a window's join
+        self.rows.append(SimpleNamespace(harness=self.h, session_id='x', cwd=str(self.primary), session_aliases=[]))
+        self.current = 'x'
+        self.wait_in('x', later(0), later(5), '%o')
+        self.current = 'x2'
+        self.wait_in('x2', later(20), later(30), self.PANE)
+        self.assertEqual((self.held(self.A), self.winners()), ({'x', 'x2'}, {'x': self.A[1], 'x2': self.A[1]}))
+
+    def test_49_a_check_a_panel_list_and_a_grant_read_the_lineage_at_most_once(self):
+        """(fix 1 (3), rv 🔴3) Beside X, A holds six dead IDs on six windows, a live session in three of them. The check, the
+        panel list and a wait's grant under its lock each build the /clear lineage graph once at most (before: once per row,
+        entry and candidate, every build reading every window ledger)."""
+        self.cleared()
+        marker, base = self.marker_of(self.A), time.time() - 600
+        for n in range(6):
+            seat = self.tidy._pane_seat_of(f'%w{n}', endpoint=self.window.endpoint)
+            self.tidy.record_event(seat, self.h, f'd{n}', 'start', source='startup', cwd=str(self.primary), now=base + n)
+            marker['targets'][f'd{n}'] = {'harness': self.h, 'session_id': f'd{n}', 'name': f'd{n}', 'kind': 'watch',
+                                          'ts': f.TS, 'source': 'watch', 'pane': f'%w{n}'}
+            if n < 3:
+                self.tidy.record_event(seat, self.h, f'live{n}', 'start', source='startup', cwd=str(self.primary), now=base + 60 + n)
+                self.rows.append(SimpleNamespace(harness=self.h, session_id=f'live{n}', cwd=str(self.primary), session_aliases=[]))
+        f.peer_message.steward_marker_path(*self.A).write_text(json.dumps(marker))
+        builds, real = [], self.ho.lineage_graph
+
+        def counted(*args, **kwargs):
+            builds.append('under-lock' if self.locks else 'free')
+            return real(*args, **kwargs)
+        with mock.patch.object(self.ho, 'lineage_graph', side_effect=counted):
+            self.observed(self.A, 'idle')
+            check = len(builds)
+            self.panel_rows(self.A)
+            panel = len(builds) - check
+            del builds[:]
+            self.wait(self.A, later(-30), later(90), target='x2')
+        self.assertLessEqual(max(check, panel, builds.count('under-lock')), 1, (check, panel, builds))
+
+    def test_50_an_old_ids_entry_passes_on_its_window_only_while_x_is_on_it(self):
+        """(fix 1 (5), rv 🟡2) X's entry recorded X's window on server 'work' and when X was first chosen. After a booked
+        /clear X2 runs in another window: A's `wait X2` renews the entry under X2 on X2's own window and the server the
+        wait saw it on, keeping when it was first chosen. (On the same window the recorded server stays: 40.) Before,
+        X's old window and server replaced X2's."""
+        self.cleared(booked=True)
+        marker = self.marker_of(self.A)
+        marker['targets']['x'].update(server='work', start_ts='2026-10-01T00:00:00Z')
+        f.peer_message.steward_marker_path(*self.A).write_text(json.dumps(marker))
+        self.wait_in('x2', later(-30), later(90), '%n')
+        entry = self.marker_of(self.A)['targets']['x2']
+        self.assertEqual((self.held(self.A), entry.get('pane'), entry.get('server'), entry.get('start_ts')),
+                         ({'x2'}, '%n', 'default', '2026-10-01T00:00:00Z'))
 
 
 class ClaudeToCodexTakeoverTest(_Takeover, f.GrantFixture):

@@ -784,7 +784,7 @@ def _draw_steward_editor(grid, steward, state, x, y, right):
     folds = state.fold_map()
     values = _dict(steward.get("values"))
     notes = {"check_interval_seconds": "a supervising session checks its targets this often without a notice",
-             "max_supervisors_per_repo": "new supervisors allowed per repo; ended holders free their seats"}
+             "max_supervisors_per_repo": "new supervisors allowed per repo; only open sessions count"}
     for name, choices in _STEWARD_CHOICES.items():
         current = values.get(name)
         if current is None:
