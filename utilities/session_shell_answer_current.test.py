@@ -164,7 +164,8 @@ class CurrentAnswerTests(unittest.TestCase):
     def test_unknown_or_changed_attachment_never_grants_current_root(self):
         self.assertTrue(shell.answer_attachment_current(self.binding))
         with mock.patch.object(codex,'session_id_of_process',side_effect=OSError('unavailable')):
-            self.assertFalse(shell.answer_attachment_current(self.binding))
+            # Could not read: unknown (None), never current -- and not a proved change.
+            self.assertIsNone(shell.answer_attachment_current(self.binding))
         self.assertTrue(shell.publish_binding(dict(self.binding,incarnation='b'*48)))
         self.assertFalse(shell.answer_attachment_current(self.binding))
 

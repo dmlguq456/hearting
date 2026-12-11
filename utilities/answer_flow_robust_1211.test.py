@@ -9,6 +9,12 @@
    "no question". Now a write that finds its own session's file unreadable moves it
    aside (timestamped name, kept, never deleted), says so in one line, and continues
    with a fresh empty store. Another session's file at this address is never moved.
+3. `session_shell.answer_attachment_current` collapsed every failure to one false, so a
+   window that had really changed and a window that merely could not be read once
+   looked alike: a changed-window panel answer stayed "answer sent" forever, holding
+   its bundle slot. It now answers True (current), False (proved changed) or None
+   (could not read). Changed refuses through the existing keep_claim (the question
+   stands again); unknown only defers.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -24,6 +30,7 @@ import dispatch_notice_state  # noqa: E402
 import dispatch_pending_delivery as pending  # noqa: E402
 import human_wait_state as waits  # noqa: E402
 import session_notice  # noqa: E402
+import session_shell  # noqa: E402
 from fixtures.message_questions import MessageQuestionFixture  # noqa: E402
 
 
@@ -146,6 +153,46 @@ class BrokenQuestionFileTest(unittest.TestCase):
             self.path.chmod(0o600)
         self.assertEqual(self.path.read_text(), "{broken")
         self.assertEqual(self.aside(), [])
+
+
+class ChangedWindowTest(unittest.TestCase):
+    """A panel (Codex) answer whose window proof is current / changed / unknown."""
+
+    def setUp(self):
+        self.f = MessageQuestionFixture().__enter__()
+        self.addCleanup(self.f.__exit__, None, None, None)
+        self.signal, self.envelope = self.f.ask(harness="codex", sid="00000000-0000-4000-8000-000000000052")
+        me = session_shell.process(__import__("os").getpid())
+        self.binding = dict(schema=session_shell.SCHEMA, harness="codex",
+                            sid="00000000-0000-4000-8000-000000000052", incarnation="a" * 48,
+                            host_pid=me["pid"], host_start=me["start"],
+                            native_pid=me["pid"], native_start=me["start"],
+                            socket=str(self.f.root / "control.sock"))
+        # native==host pid would fail shape-adjacent checks elsewhere; submission stores
+        # the attachment after its own shape check, which this binding passes.
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=True):
+            result = waits.submit_selected_response(
+                self.envelope, {"answers": {"message-response": ["Owned answer"]}},
+                action_id="window-action", answer_attachment=self.binding)
+        self.assertEqual(result["state"], "submitted", result)
+        self.record = self.f.record(self.signal)
+        self.assertIsNotNone(self.record)
+
+    def test_proved_changed_window_refuses_and_unknown_only_defers(self):
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=True):
+            self.assertTrue(session_notice.notice_is_current(self.record))
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=False):
+            self.assertFalse(session_notice.notice_is_current(self.record),
+                             "a proved-changed window ends the answer through keep_claim")
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=None):
+            self.assertTrue(session_notice.notice_is_current(self.record),
+                            "one unread window only defers; the pending record is preserved")
+
+    def test_submission_permission_is_false_for_both_changed_and_unknown(self):
+        binding = self.record["receipt"]["answer_binding"]
+        for state in (False, None):
+            with mock.patch.object(session_shell, "answer_attachment_current", return_value=state):
+                self.assertFalse(waits.message_answer_submission_current(binding))
 
 
 if __name__ == "__main__":

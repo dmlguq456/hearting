@@ -543,8 +543,18 @@ def notice_is_current(record: dict, *, jobs=None, notice_context=None) -> bool:
     if "answer_binding" in receipt:
         try:
             import human_wait_state as waits
-            waits.message_answer_body(receipt["answer_binding"], current=True)
-            return True
+            binding = receipt["answer_binding"]
+            waits.message_answer_body(binding, current=True)
+            # The window the answer was bound to: proved changed refuses (keep_claim
+            # ends it and the question stands again); could-not-read only defers.
+            envelope = {key: binding[key]
+                        for key in ("harness", "session_id", "request_id", "question_id")}
+            envelope["turn_id"] = None
+            entry, known = waits._selected_lookup(envelope)
+            if not known or entry is None:
+                return True
+            return waits._answer_attachment_current(
+                entry.get("answer_attachment"), envelope) is not False
         except OSError:
             # One failed read only defers: the pre-send record is still pending, so
             # retention cannot prune it, and the next pass reads it again. A proved

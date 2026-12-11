@@ -4,9 +4,10 @@ reach it together, in the order the person gave them, and one refused answer doe
 The courier already sends a recipient's ready notices as one body. A person's answers in it now stand in the order
 they were given (each answer's delivery record is created as it is submitted: its ``created_at_ns``), both where the
 courier picks its batch and where the text is written, on the window path and the hook path. Every other notice keeps
-its place. An answer the transport may not write now (its Codex window changed, or one read of its window or answer
-record failed) sits out that pass: it is not claimed, refused or changed, and the others go. It goes as it is on a
-later pass once it may be written; an obsolete answer is still refused as before. A bundle larger than one transfer
+its place. An answer whose Codex window provably changed is refused by the existing keep_claim and its question
+stands again; an answer the transport may not write now for one failed read of its window or answer record sits
+out that pass: it is not claimed, refused or changed, and the others go. It goes as it is on a later pass once it
+may be written; an obsolete answer is still refused as before. A bundle larger than one transfer
 sends its front and keeps the rest, in order, for the next pass. An answer that was handed over (queued, its receipt
 pending) is never sent again; the next answers wait for it as before.
 
@@ -299,8 +300,10 @@ class AnswerBundleTest(unittest.TestCase):
                 mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=self.f.root / "fixture.sock"):
             yield retry
 
-    def test_an_answer_whose_window_changed_sits_out_and_every_other_notice_goes(self):
+    def test_an_answer_whose_window_changed_is_refused_and_every_other_notice_goes(self):
         # The review's scene (Codex): A was answered at a shell panel whose window really changed, B at Fleet.
+        # The attachment check now proves the change (False, not merely unread): A is refused by keep_claim,
+        # its question stands again, and nothing else is held behind it.
         with self.fresh(harness="codex"):
             self.ask("codex", "A")
             attachment = self.attachment()
@@ -309,31 +312,35 @@ class AnswerBundleTest(unittest.TestCase):
                                    lambda value: window["up"] and value == attachment):
                 self.answer("A", answer_attachment=attachment)
                 window["up"] = False
-                before = self.kept("A")
-                self.assertEqual(self.carry()[1], [], "A alone: nothing goes")
-                self.assertEqual(self.kept("A"), before, "and nothing changes")
+                bodies, calls, _row = self.carry()
+                self.assertEqual(calls, [], "A alone: nothing goes")
+                record = self.f.record(self.signals["A"])
+                self.assertEqual((record["state"], record["expiry_reason"]),
+                                 ("rejected", "notice-obligation-resolved"))
+                self.assertEqual((waits._read(waits._signal_path(self.signals["A"])) or {})["lifecycle"], "open",
+                                 "the refused answer's question stands again")
                 self.signals = self.ask_more("B")
                 self.answer("B")
                 bodies, calls, row = self.carry()
                 self.assertEqual((len(calls), self.order(bodies[0])), (1, "B"), "one send, B alone")
-                self.assertEqual(self.kept("A"), before, "A is not claimed, refused or changed")
                 self.consume(calls, row)
                 for seconds in (40, 80):
                     with self.later(seconds):
                         self.assertEqual(self.carry()[1], [])
-                self.assertEqual(self.kept("A"), before)
                 # A later notice is not held behind A.
+                self.signals = self.ask_more("C")
+                self.answer("C")
                 note = session_notice.notify("codex", SID, key="work-done:fixture-1", subject="Work finished",
                                              text="fixture work finished", required_action="report-to-user")
                 bodies, calls, _row = self.carry()
                 self.assertEqual(len(calls), 1)
                 self.assertIn("Work finished", bodies[0])
-                self.assertEqual(self.order(bodies[0]), "")
+                self.assertEqual(self.order(bodies[0]), "C")
                 self.assertEqual(pending.read(self.f.root, SID, note["delivery_id"])["state"], "sent-ambiguous")
-                self.assertEqual(self.kept("A"), before)
-            # A stays an answer on its way, as on main: no signal tells a changed window from one failed read.
-            self.assertEqual(self.states(), {"A": "pending/submitted/open", "B": "acked/applied/answered"})
-            self.assertEqual(self.refused(), [])
+            self.assertEqual(self.refused(), ["A"])
+            self.assertEqual(self.states()["B"], "acked/applied/answered")
+            self.assertEqual(self.states()["A"].split("/")[0], "rejected")
+            self.assertTrue(self.states()["A"].endswith("/open"))
 
     def ask_more(self, labels):
         more = {label: self.f.ask("codex", SID, text="Question %s?" % label, choices=["Dogwood", "Field Guide"])[0]
@@ -407,8 +414,9 @@ class AnswerBundleTest(unittest.TestCase):
                     return False
                 return real_check(message)
 
+            # Window down here is one failed read (None), not a proved change.
             with mock.patch.object(session_shell, "answer_attachment_current",
-                                   lambda value: window["up"] and value == attachment), \
+                                   lambda value: (value == attachment) if window["up"] else None), \
                     mock.patch.object(obligations, "message_answer_submission_current", at_the_queue), \
                     self.codex_hook() as hook:
                 self.answer("A", answer_attachment=attachment)
@@ -464,8 +472,9 @@ class AnswerBundleTest(unittest.TestCase):
                 window["up"] = False
                 return real_check(message)
 
+            # The window check failing at the queue is one failed read (None) here.
             with mock.patch.object(session_shell, "answer_attachment_current",
-                                   lambda value: window["up"] and value == attachment), \
+                                   lambda value: (value == attachment) if window["up"] else None), \
                     self.codex_hook() as hook:
                 self.answer("A", answer_attachment=attachment)
                 self.answer("B")

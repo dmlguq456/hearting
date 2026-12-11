@@ -701,7 +701,13 @@ def _codex_selected_root(binding):
 
 
 def _codex_current_root(pid, birth, sid):
-    """Current native proof, or the same attachment's stable native selection."""
+    """Current native proof, or the same attachment's stable native selection.
+
+    True is proved current, False proved a different (or no longer the same) root,
+    and None means no root could be observed this once: the native lookup saw
+    nothing and no stable selection proved one either. Callers that only need
+    permission treat None exactly as False; only a caller deciding refuse-or-defer
+    tells them apart."""
     from fleet.collectors import codex
     before = process(pid)
     if before is None or before["start"] != str(birth):
@@ -713,12 +719,18 @@ def _codex_current_root(pid, birth, sid):
                 if row["native_pid"] == pid and row["native_start"] == str(birth)]
     if len(attached) > 1:
         return False
+    proved = False
     if attached:
         selected = _codex_selected_root(attached[0])
         if selected is not None:
+            proved = True
             current = selected.get("selected_sid")
     after = process(pid)
-    return bool(current == sid and after and after["start"] == before["start"])
+    if not after or after["start"] != before["start"]:
+        return False
+    if current == sid:
+        return True
+    return False if proved or current is not None else None
 
 
 def answer_attachment_shape(value):
@@ -738,13 +750,24 @@ def answer_attachment_shape(value):
 
 
 def answer_attachment_current(value):
-    """The same attachment and current root immediately before an answer effect."""
+    """The same attachment and current root immediately before an answer effect.
+
+    Three values: True (proved current), False (proved changed or different), and
+    None (could not be read this once: a lookup raised, or the published attachment
+    itself could not be read). Permission callers treat None as not current, as
+    before; refusing a delivery is reserved for the proved False."""
     try:
-        return bool(answer_attachment_shape(value) and valid_binding(value)
-            and read_binding(binding_path("codex", value["host_pid"])) == value
-            and _codex_current_root(value["native_pid"], value["native_start"], value["sid"]))
+        if not answer_attachment_shape(value) or not valid_binding(value):
+            return False
+        try:
+            published = read_binding(binding_path("codex", value["host_pid"]), raise_unread=True)
+        except OSError:
+            return None
+        if published != value:
+            return False
+        return _codex_current_root(value["native_pid"], value["native_start"], value["sid"])
     except Exception:
-        return False
+        return None
 
 
 def _lifecycle_owner(harness: str, sid: str, env: dict):

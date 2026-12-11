@@ -139,7 +139,8 @@ class ResumedSelectionTests(unittest.TestCase):
         self.select_resumed()
         first = self.observe(self.fx.binding, 'native-selection')
         repaint = dict(ok=True, native_frame={**first['native_frame'], 'revision': 10})
-        for native, expected in ((None, False), (self.old, False), (self.resumed, True)):
+        # No native proof observed after a repaint is unknown (None), not a proved change.
+        for native, expected in ((None, None), (self.old, False), (self.resumed, True)):
             self.fx.selected = native
             with self.subTest(native=native), \
                     mock.patch.object(shell, 'control', side_effect=[first, repaint]):

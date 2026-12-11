@@ -1163,14 +1163,17 @@ def message_answer_body(binding, *, current=False):
 
 
 def _answer_attachment_current(attachment, envelope):
+    """True / False / None as ``session_shell.answer_attachment_current``: proved
+    current, proved changed, or could not be read this once."""
     if attachment is None:
         return True  # Ordinary full-SID questions/queue keep their own contract.
     if not isinstance(attachment, dict):
         return False
+    if attachment.get("harness") != envelope.get("harness") \
+            or attachment.get("sid") != envelope.get("session_id"):
+        return False
     from session_shell import answer_attachment_current
-    return bool(attachment.get("harness") == envelope.get("harness")
-                and attachment.get("sid") == envelope.get("session_id")
-                and answer_attachment_current(attachment))
+    return answer_attachment_current(attachment)
 
 
 def message_answer_submission_current(binding):
