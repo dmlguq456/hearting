@@ -11,6 +11,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -2257,6 +2258,15 @@ class SelectionPinInheritanceTest(PinnedStartBase):
 
 
 class CatalogueInputTest(F.FramedBase):
+    @staticmethod
+    def expand(catalogue):
+        return [{**recipe, "borrowable": [catalogue["borrowable_parts"][key] for key in recipe["borrowable"]]}
+                for recipe in catalogue["recipes"]]
+
+    @staticmethod
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
     def test_a_frame_leg_gets_the_request_the_hints_and_the_full_catalogue_from_the_same_source_as_stages(self):
         route = self.compose(capability="autopilot-spec", graph="plan,execute",
                              work_request={"text": "Make the thing", "owner_harness": None})
@@ -2269,13 +2279,68 @@ class CatalogueInputTest(F.FramedBase):
         registry = R.TOPO.load_registry()
         expected = [R.stages_block(registry, r) for r in registry["recipes"]
                     if r["capability"] not in R.TOPO.COMPILER_INTERNAL_CAPABILITIES]
-        self.assertEqual(json.loads(block), json.loads(json.dumps(expected)))
+        catalogue = json.loads(block)
+        expanded = self.expand(catalogue)
+        self.assertEqual(expanded, expected)
+        self.assertEqual(self.canonical(expanded), self.canonical(expected))
+        self.assertLess(len(block.encode("utf-8")), len(self.canonical(expected)))
+        self.assertIn("ordered borrowable keys are its allow-list", text)
+        code = next(b for b in expanded if b["capability"] == "autopilot-code")
+        borrowed = {row["part"]: row for row in code["borrowable"]}
+        self.assertEqual(borrowed["autopilot-lab:full-run"]["start_approval"], "full-run")
+        self.assertIsNone(borrowed["autopilot-lab:host-run"]["start_approval"])
+        self.assertTrue(all(row["part"] != "autopilot-code:execute"
+                            for recipe in expanded for row in recipe["borrowable"]))
+        draft = next(b for b in expanded if b["capability"] == "autopilot-draft")
+        own_review = next(row for row in draft["nodes"] if row["part"] == "autopilot-draft:quality-review")
+        self.assertNotEqual(own_review, borrowed["autopilot-draft:quality-review"])
         self.assertIn("autopilot-lab", block)
         self.assertIn('"start_approval":"full-run"', block)
         self.assertNotIn("route-frame", block)
         self.assertNotIn('"capability":"unit"', block)
         self.assertIn("do not read another leg's brief", text)
         self.assertEqual(text, W.frame_task_text(route))
+
+    def test_conflicting_definitions_reserve_real_ids_and_reuse_variants_in_order(self):
+        first = {"part": "가:x", "values": [1, 2], "start_approval": None}
+        variant = {"part": "가:x", "values": [2, 1], "start_approval": "승인"}
+        real_suffix = {"part": "가:x#2", "values": []}
+        blocks = [{"name": "one", "nodes": [first], "borrowable": [first, variant, real_suffix, variant]},
+                  {"name": "empty", "nodes": [], "borrowable": []},
+                  {"name": "two", "nodes": [], "borrowable": [variant, first]}]
+        before = copy.deepcopy(blocks)
+        catalogue = W._frame_catalogue(blocks)
+        self.assertEqual([r["borrowable"] for r in catalogue["recipes"]],
+                         [["가:x", "가:x#3", "가:x#2", "가:x#3"], [], ["가:x#3", "가:x"]])
+        self.assertEqual(self.canonical(self.expand(catalogue)), self.canonical(before))
+        self.assertEqual(blocks, before)
+
+    def test_old_and_new_first_prompt_bytes_survive_interrupted_launch_and_reentry(self):
+        for old in (True, False):
+            with self.subTest(old=old):
+                route, path = self.admitted(slug="prompt-old" if old else "prompt-new")
+                text = W.frame_task_text(route)
+                if old:
+                    catalogue = json.loads(text.split("```json\n", 1)[1].split("\n```", 1)[0])
+                    encoded = self.canonical(self.expand(catalogue)).decode("utf-8")
+                    text = text.replace(self.canonical(catalogue).decode("utf-8"), encoded)
+                    text = text.replace("Each recipe's ordered borrowable keys are its allow-list: resolve them in borrowable_parts and use each row's part in the graph.\n", "")
+                prompt_path = W._decision_home(route["artifact_root"]) / f"{route['route_id']}.frame-prompt.md"
+                if old:
+                    prompt_path.parent.mkdir(parents=True, exist_ok=True)
+                    prompt_path.write_bytes(text.encode("utf-8"))
+                else:
+                    self.assertEqual(W._frame_prompt_file(route), prompt_path)
+                before = prompt_path.read_bytes()
+                self.assertEqual(before, text.encode("utf-8"))
+                digest = hashlib.sha256(before).hexdigest()
+                commands = []
+                for node in (F.FRAME_IDS[0], F.FRAME_IDS[1], F.FRAME_IDS[0]):
+                    W._start(route, path, self.jobs, node, None,
+                             lambda command, **kw: commands.append(command) or subprocess.CompletedProcess(command, 1, "", "interrupted"))
+                self.assertEqual([Path(c[c.index("--prompt-file") + 1]) for c in commands], [prompt_path] * 3)
+                self.assertEqual(prompt_path.read_bytes(), before)
+                self.assertEqual(hashlib.sha256(prompt_path.read_bytes()).hexdigest(), digest)
 
     def test_recipe_internal_and_quick_frames_get_the_same_unit_prompt_and_catalogue(self):
         for shape, graph in (("staged", None), ("solo", None)):
