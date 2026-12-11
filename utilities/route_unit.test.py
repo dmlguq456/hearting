@@ -222,6 +222,24 @@ class UnitComposeTest(F.FramedBase):
             with self.subTest(unit=unit), self.assertRaisesRegex(ValueError, r"^compose-unit-unknown:.* \(units: .*qa/code-review"):
                 self.unit(unit)
 
+    def test_a_unit_route_refuses_an_owner_pin_and_points_at_the_worker_pin(self):
+        # `--owner H` seals as an owner pin, but a unit route has no owner: its one leg is a worker, so the
+        # pin would never reach the run. Refuse it by name and name the worker pin that means the same thing.
+        for pin, target in (({"harness": "codex", "model": None, "effort": None}, "codex"),
+                            ({"harness": "opencode", "model": "opencode/x", "effort": "max"},
+                             "opencode:opencode/x@max")):
+            with self.subTest(pin=pin), self.assertRaises(ValueError) as refused:
+                self.unit("qa/code-review", selection_pins={"owner": pin})
+            self.assertEqual(str(refused.exception),
+                             f"compose-unit-conflict:--owner {pin['harness']} (a unit route has no owner; "
+                             f"pin the worker instead: --pin worker={target})")
+        # The worker pin is the statement that reaches a unit leg: it composes and seals unchanged.
+        worker = {"harness": "codex", "model": None, "effort": None}
+        route = self.unit("qa/code-review", selection_pins={"worker": worker})
+        self.assertEqual(route["selection_pins"]["worker"], worker)
+        self.assertNotIn("owner", route["selection_pins"])
+        self.sealed(route)
+
     def test_arguments_that_contradict_the_kind_are_refused_by_name(self):
         for kwargs, needle in (({"capability": "autopilot-code"}, "--capability autopilot-code"),
                                ({"shape": "staged"}, "--shape staged"),
@@ -413,11 +431,21 @@ class UnitCliTest(F.FramedBase):
                               (["--capability", "autopilot-code", "--shape", "staged", "--intensity", "quick", "--explain"],
                                "capability-route: compose-shape-intensity-mismatch:staged (allowed:"),
                               (["--unit", "qa/code-review", "--capability", "autopilot-code", "--explain"],
-                               "capability-route: compose-unit-conflict:--capability autopilot-code")):
+                               "capability-route: compose-unit-conflict:--capability autopilot-code"),
+                               (["--unit", "qa/code-review", "--owner", "codex", "--explain"],
+                                "capability-route: compose-unit-conflict:--owner codex (a unit route has no owner; "
+                                "pin the worker instead: --pin worker=codex)")):
             with self.subTest(extra=extra):
                 refused = self.run_cli(*extra)
                 self.assertEqual(refused.returncode, 64, refused.stderr)
                 self.assertIn(needle, refused.stderr)
+        # The worker pin reaches a unit leg, and `--owner` keeps its meaning on a shape that has an owner
+        # (team's is sealed in route_selection_pins.test.py: a staged route keeps its --owner pin).
+        for extra in (["--unit", "qa/code-review", "--pin", "worker=codex", "--explain"],
+                      ["--capability", "autopilot-code", "--shape", "solo", "--owner", "codex", "--explain"]):
+            with self.subTest(extra=extra):
+                opened = self.run_cli(*extra)
+                self.assertEqual(opened.returncode, 0, opened.stderr)
         for extra, shown in ((["--unit", "general/explore", "--explain"], "\n  field other (preset)\n"),
                              (["--unit", "general/explore", "--field", "research", "--explain"], "\n  field research (explicit)\n"),
                              (["--unit", "general/explore", "--profile", "deep", "--explain"], "\n  field other (preset)\n")):
