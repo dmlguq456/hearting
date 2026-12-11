@@ -290,6 +290,28 @@ class FixtureFormatTest(unittest.TestCase):
         self.assertIn("[assistant] 파일 저장으로 진행합니다.", chunk.text)
         self.assertNotIn("Asked", chunk.text)
 
+    def test_opencode_user_words_are_timed_by_when_their_message_was_made(self):
+        # Native rows (V1 message/part, V2 session_message): a later edit moves time_updated only.
+        made, edited = 1790730000123, 1790730000623
+        v1 = self.iso.root / "v1.db"
+        with sqlite3.connect(v1) as con:
+            con.executescript((FIXTURES / "opencode-choice.sql").read_text(encoding="utf-8"))
+            con.execute("INSERT INTO message VALUES ('msg_t','ses_time0000000000000000001',?,?,?)",
+                        (made, edited, json.dumps({"role": "user", "time": {"created": made}})))
+            con.execute("INSERT INTO part VALUES ('prt_t','msg_t','ses_time0000000000000000001',?,?,?)",
+                        (made + 40, edited, json.dumps({"type": "text", "text": "표 끝 열에 날짜"})))
+        v2 = self.iso.root / "v2.db"
+        with sqlite3.connect(v2) as con:
+            con.executescript((FIXTURES / "opencode-v2-choice.sql").read_text(encoding="utf-8"))
+            con.execute("INSERT INTO session_message VALUES ('m_t','ses_time0000000000000000002','user',1,?,?,?)",
+                        (made, edited, json.dumps({"text": "표 끝 열에 날짜", "time": {"created": made}})))
+        with self.iso.patched_environ():
+            chunks = [tidy_transcripts.read_chunk("opencode", v1, 0, "ses_time0000000000000000001"),
+                      tidy_transcripts.read_chunk("opencode", v2, 0, "ses_time0000000000000000002")]
+        for chunk in chunks:
+            self.assertEqual((chunk.error, chunk.text), ("", "[user] 표 끝 열에 날짜"))
+            self.assertEqual(chunk.said, [[0, "2026-09-30T01:00:00.123Z"]])
+
     def test_all_three_harnesses_produce_the_same_record_shape(self):
         load_opencode_fixture(self.iso.opencode_db)
         chunks = [

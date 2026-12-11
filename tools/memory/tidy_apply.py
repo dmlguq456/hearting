@@ -183,22 +183,29 @@ def _digest(con, rid: str) -> Optional[dict]:
 
 def _state(con, rid: str) -> Optional[dict]:
     """A keyed preference's own words and grounds: what an undo of its update puts back."""
-    row = con.execute("SELECT body, tags, links, headline, entities, status, superseded_by FROM records "
-                      "WHERE id=?", (rid,)).fetchone() if rid else None
+    row = con.execute("SELECT body, tags, links, headline, entities, status, superseded_by, strength, "
+                      "delivery_state FROM records WHERE id=?", (rid,)).fetchone() if rid else None
     if row is None:
         return None
     return {"body": row[0], "tags": json.loads(row[1] or "[]"), "links": json.loads(row[2] or "[]"),
-            "headline": row[3], "entities": json.loads(row[4] or "[]"), "status": row[5], "superseded_by": row[6]}
+            "headline": row[3], "entities": json.loads(row[4] or "[]"), "status": row[5], "superseded_by": row[6],
+            "strength": row[7] or 1, "delivery_state": row[8] or "ordinary"}
 
 
 def _rule(state: Optional[dict]) -> Optional[dict]:
-    """The words and grounds a batch wrote, compared as sets (an exchange may reorder the lists)."""
-    return None if state is None else {"body": state["body"], "tags": sorted(set(state["tags"])),
-                                       "links": sorted(set(state["links"])), "status": state.get("status", "active")}
+    """The words, grounds, strength and delivery a batch wrote, lists compared as sets (an exchange may
+    reorder them)."""
+    if state is None:
+        return None
+    return {"body": state["body"], "tags": sorted(set(state["tags"])), "links": sorted(set(state["links"])),
+            "status": state.get("status", "active"), "strength": state.get("strength", 1),
+            "delivery_state": state.get("delivery_state", "ordinary")}
 
 
 def _holds(con, rid: str, written: dict) -> bool:
-    return _rule(_state(con, rid)) == written
+    """The record still holds what a batch wrote (an older journal kept fewer fields: those are compared)."""
+    now = _rule(_state(con, rid))
+    return now is not None and all(now.get(name) == value for name, value in written.items())
 
 
 def _source_of(mem, rid: str) -> Optional[str]:
@@ -208,14 +215,6 @@ def _source_of(mem, rid: str) -> Optional[str]:
     finally:
         con.close()
     return row[0] if row else None
-
-
-def _kept(mem, pref: dict, pkey: str) -> bool:
-    con = mem.get_con()
-    try:
-        return bool(mem.find_by_source("durable", "project", "preference", pref["source"], pkey, con))
-    finally:
-        con.close()
 
 
 # ---------------------------------------------------------------------------
@@ -442,11 +441,13 @@ class Batch:
                 "said": said.pop() if len(said) == 1 else None,
                 "source": self.mem.preference_source("project", self.pkey, topics, subject)}, ""
 
-    def _write_preference(self, action: dict, pref: dict, label: str, target: Optional[str] = None):
-        """The one keyed preference write: a new rule (journal ``add``) or the kept rule — found by its key,
-        or ``target`` named by a ``supersede`` — when these direct words were said after it (journal
-        ``update`` with what it replaces). The write itself checks the rule is still what was read here,
-        and links this batch (``tidy-batch:<id>``) so an interrupted run knows its own write →
+    def _write_preference(self, action: dict, pref: dict, label: str, target: Optional[str] = None,
+                          room: int = 1):
+        """The one keyed preference write: a new rule (journal ``add``; only with ``room`` left among the
+        batch's new records) or the kept rule — found by its key, or ``target`` named by a ``supersede`` —
+        when these direct words were said after it (journal ``update`` with what it replaces). The
+        journal holds the exact state the write will store before it runs; the write checks inside its
+        transaction that the rule is still what was read here, and links ``tidy-batch:<id>`` →
         ``((rid, op, "added"|"updated"), "")``, else ``(None, reason)``."""
         mem = self.mem
         con = mem.get_con()
@@ -457,18 +458,25 @@ class Batch:
                 if found else pref["source"]
         finally:
             con.close()
+        if not found and room <= 0:
+            return None, "over-budget"
         links = pref["links"] + ["tidy-batch:" + self.batch_id]
         if found:
             op = self.journal.intent(op="update", id=found, source=source, before=before,
                                      body_sha=_sha(mem.sanitize(action["body"])[0]))
         else:
             op = self.journal.intent(op="add", source=source, tier="durable", type="preference", via=label)
-        trace: dict = {}
+        keep = {"strength": before["strength"], "delivery_state": before["delivery_state"]} if found else {}
+
+        def plan(planned):
+            op["planned"] = _rule({**planned, "status": "active", **keep})
+            self.journal.flush()
+
         rid, outcome = mem.write_preference(
             "project", action["body"], cwd_origin=self.pkey, tags=pref["tags"], links=links,
             topics=None if found else pref["topics"], subject=pref["subject"], said=pref["said"], ordered=True,
             prior=[before["body"], before["tags"], before["links"]] if found else False,
-            key=(source, found) if found else None, trace=trace, quiet=True,
+            key=(source, found) if found else None, on_plan=plan, quiet=True,
             journal_action="tidy-" + label, journal_insert_only=not found, journal_actor=ACTOR, journal_cwd=self.cwd,
             headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
         if not rid or outcome not in (("updated", "refreshed") if found else ("written",)):
@@ -478,7 +486,7 @@ class Batch:
                 outcome, "preference-" + outcome)
         con = mem.get_con()
         try:
-            self.journal.done(op, id=rid, after=_digest(con, rid), written=_rule(trace["written"]))
+            self.journal.done(op, id=rid, after=_digest(con, rid), written=op["planned"])
         finally:
             con.close()
         return (rid, op, "updated" if found else "added"), ""
@@ -524,25 +532,28 @@ class Batch:
                 continue
             con = mem.get_con()
             try:
+                old_row = _row(con, action["old_id"]) if kind == "supersede" else None
+                # A supersede of a kept preference with its own body is that rule's ordered update in place,
+                # so the same rule may be named again later in the batch.
+                keyed = bool(old_row) and old_row[3] == "preference" and str((con.execute(
+                    "SELECT source FROM records WHERE id=?", (action["old_id"],)).fetchone() or [""])[0]
+                    ).startswith("pref:")
                 problem = ""
                 if kind == "supersede":
-                    problem = ("old-used-in-batch" if action["old_id"] in old_used
-                               else _target_problem(mem, con, action["old_id"], self.pkey))
+                    problem = ("old-used-in-batch" if action["old_id"] in old_used and not (
+                        keyed and not action.get("new_ref")) else _target_problem(mem, con, action["old_id"], self.pkey))
                 elif kind == "reinforce":
                     problem = ("target-used-in-batch" if action["target_id"] in old_used
                                else _target_problem(mem, con, action["target_id"], self.pkey))
                 if problem:
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": problem})
                     continue
-                old_row = _row(con, action["old_id"]) if kind == "supersede" else None
             finally:
                 con.close()
             if kind == "reinforce":
                 self._reinforce(index, action["target_id"])
                 old_used.add(action["target_id"])
                 continue
-            keyed = kind == "supersede" and old_row[3] == "preference" and str(_source_of(mem, action["old_id"])
-                                                                               ).startswith("pref:")
             if keyed and action.get("new_ref"):
                 # A kept rule changes only through its own id, by words said later (a supersede with a body).
                 self.result["rejected"].append({"index": index, "kind": kind, "reason": "preference-keyed"})
@@ -564,30 +575,35 @@ class Batch:
                 if rtype in FORBIDDEN_TYPES or (keyed and (tier, rtype) != ("durable", "preference")):
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": "type-invalid"})
                     continue
-            pref = None
+            pref, target = None, None
             if tier == "durable" and rtype == "preference":
                 pref, why = self._preference(action)
                 if pref is None:
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
                     continue
-            # add, or supersede carrying its own body: both create one new record (a kept rule's change does not).
-            if remaining <= 0 and not (keyed or (pref and kind == "add" and _kept(mem, pref, self.pkey))):
+                named = action.get("source_key") or action.get("topics")
+                if keyed and not (named and pref["source"] != _source_of(mem, action["old_id"])):
+                    target = action["old_id"]
+                # A kept rule named with another subject or audience is not this rule: that one is written
+                # (or updated) by its own key and the rule named by ``old_id`` stays as it is.
+            if pref is None and remaining <= 0:
                 self.result["discarded_over_budget"] += 1
                 continue
             source = action.get("source_key") or "tidy-add:" + _sha(" ".join(action["body"].split()).lower())[:24]
-            made, why = (self._write_preference(action, pref, kind, action["old_id"] if keyed else None) if pref
+            made, why = (self._write_preference(action, pref, kind, target, remaining) if pref
                          else self._new_record(action, tier, rtype, source, kind))
+            if made is None and why == "over-budget":
+                self.result["discarded_over_budget"] += 1  # a kept rule's change needs no new record
+                continue
             if made is None:
                 self.result["skipped"].append({"kind": kind, "reason": why, "index": index})
                 continue
             rid, _op = made[:2]
-            if keyed:
-                old_used.add(action["old_id"])
             if made[2:] == ("updated",):  # the same rule said later: no new record
                 self.result["preference_updated"].append(rid)
                 continue
             remaining -= 1
-            if kind == "add":
+            if kind == "add" or (pref and keyed and target is None):
                 self.result["added"].append(rid)
                 if action.get("new_ref"):
                     refs[str(action["new_ref"])] = rid
@@ -819,14 +835,21 @@ def _marker(mem, batch_id: str, pkey: str, cwd: str) -> Optional[str]:
 
 
 def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
-    """An op that only reached ``intent``: decide from the store whether it landed (a keyed preference
-    only by the ``tidy-batch:<id>`` link its own write carries; another writer's same words do not count)."""
+    """An op that only reached ``intent``: decide from the store whether it landed. A keyed preference
+    landed when its record carries this batch's ``tidy-batch:<id>`` link (only this batch's write adds
+    it; a later write keeps it); what it wrote is the ``planned`` state its journal held before the
+    write, so a later edit is never taken for this batch's (None: the journal cannot say)."""
     keyed = str(op.get("source") or "").startswith("pref:")
     if op["op"] in ("add", "update") and keyed:
-        rid = op.get("id") or mem.find_by_source("durable", "project", "preference", op.get("source"), pkey, con)
+        rid = op.get("id")
+        if not rid:
+            where = ("tier='durable' AND scope='project' AND type='preference' AND source=? AND cwd_origin=?")
+            row = con.execute(f"SELECT id FROM records WHERE {where} ORDER BY status!='active', id LIMIT 1",
+                              (op.get("source"), pkey)).fetchone()
+            rid = row[0] if row else None
         now = _state(con, rid)
-        if now and now["status"] == "active" and "tidy-batch:" + batch_id in now["links"]:
-            op["id"], op["after"], op["written"] = rid, _digest(con, rid), _rule(now)
+        if now and "tidy-batch:" + batch_id in now["links"]:
+            op["id"], op["after"], op["written"] = rid, _digest(con, rid), op.get("planned")
             return True
         return False
     if op["op"] == "add":
@@ -865,6 +888,9 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
         for op in done:
             if op["op"] in ("add", "update", "reinforce") and last.get(op.get("id")) != op["seq"]:
                 continue
+            if op["op"] in ("add", "update") and "written" in op and op["written"] is None or (
+                    op["op"] == "update" and "written" not in op):
+                return t("tidy.undo.unknown_state", record=op["id"])  # an interrupted or earlier-build entry
             if op["op"] == "add":
                 now, after = _digest(con, op["id"]), op.get("after")
                 if now is None:
@@ -879,7 +905,7 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
                 # Only the state this batch wrote is put back; a later edit (manual or another batch) stays.
                 if _state(con, op["id"]) is None:
                     return t("tidy.undo.gone", record=op["id"])
-                if not _holds(con, op["id"], op["written"]) and _rule(_state(con, op["id"])) != _rule(op["before"]):
+                if not _holds(con, op["id"], op["written"]) and not _holds(con, op["id"], _rule(op["before"])):
                     return t("tidy.undo.changed", record=op["id"])
             elif op["op"] == "supersede":
                 old, new = _digest(con, op["old_id"]), _digest(con, op["new_id"])
@@ -982,8 +1008,12 @@ def undo_batch(mem, batch_id: str) -> tuple:
     marker = _marker(mem, batch_id, pkey, cwd) if needs_marker else None
     if needs_marker and not marker:
         return 1, _tidy_line(t, batch_id, t("tidy.undo.no_marker"))
-    restored = 0
+    restored, deferred = 0, []
+    added_here = {op["id"] for op in ops if op["op"] == "add"}
     for op in reversed(ops):
+        if op["op"] == "supersede" and op["new_id"] in added_here:
+            deferred.append(op)  # its successor is taken down by its own add's undo; the old comes back after
+            continue
         if op["op"] == "reinforce":
             ok = _restore_strength(mem, op["id"], op["before"])
             fail = "" if ok else t("tidy.undo.reinforce_failed", record=op["id"])
@@ -1000,6 +1030,17 @@ def undo_batch(mem, batch_id: str) -> tuple:
             fail = "" if ok else t("tidy.undo.takedown_failed", record=op["id"], error=text[:100])
         if not ok:
             journal.flush()
+            return 1, _tidy_line(t, batch_id, t("tidy.undo.stopped", count=restored, failure=fail, batch=batch_id))
+        op["state"] = "undone"
+        restored += 1
+        journal.flush()
+    for op in deferred:
+        ok, text = _takedown(mem, op["new_id"], marker)
+        if ok:
+            ok, text = _quiet(mem.activate, op["old_id"])
+        if not ok:
+            journal.flush()
+            fail = t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
             return 1, _tidy_line(t, batch_id, t("tidy.undo.stopped", count=restored, failure=fail, batch=batch_id))
         op["state"] = "undone"
         restored += 1

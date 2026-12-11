@@ -30,6 +30,7 @@ SESSION = "sess-pref-1"
 RULE = "Put the date in the first column of every table."
 SAID = "앞으로 표의 첫 열에는 꼭 날짜를 써 줘"
 LAST = "Put the date in the last column of every table."
+OTHER_RULE = "Put the date beside the title of every table."
 SAID_LAST = "아니, 표의 마지막 열에 날짜를 둬"
 T0, T1, T2, T3 = ("2026-12-01T09:00:00.000Z", "2026-12-02T09:00:00.000Z",
                   "2026-12-03T09:00:00.000Z", "2026-12-04T09:00:00.000Z")
@@ -132,6 +133,21 @@ class PreferenceWriteTest(unittest.TestCase):
 
     def active(self):
         return {rid: row for rid, row in self.rows().items() if row["status"] == "active"}
+
+    def record(self, rid):
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            return con.execute("SELECT status, body, strength, delivery_state, superseded_by FROM records WHERE id=?",
+                               (rid,)).fetchone()
+
+    def id_of(self, body):
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            return con.execute("SELECT id FROM records WHERE body=? AND status='active'", (body,)).fetchone()[0]
+
+    def journal(self, batch):
+        return self.root / "state" / "hearting" / "session-tidy" / "runs" / batch / "undo.json"
+
+    def result(self, batch):
+        return json.loads((self.root / "state" / "hearting" / "session-tidy" / "runs" / batch / "result.json").read_text())
 
     def route(self, field, session=SESSION):
         self.n += 1
@@ -503,6 +519,147 @@ class PreferenceWriteTest(unittest.TestCase):
             fresh, "b6", convo(("user", "a new rule", T1))))
         result = json.loads((self.root / "state" / "hearting" / "session-tidy" / "runs" / "b6" / "result.json").read_text())
         self.assertEqual((result["added"], result["skipped"][0]["reason"]), ([], "preference-raced"))
+
+    def test_an_interrupted_run_never_takes_a_later_edit_for_its_own(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
+        stop_after_write = ("real = mem.write_preference\n"
+                            "def wrap(*a, **k):\n    real(*a, **k)\n    manual(EDIT, KEY)\n    os._exit(73)\n"
+                            "mem.write_preference = wrap\n")
+        later = [self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1")]
+        run = self.patched("EDIT, KEY = 'Edited after the run stopped.', 's1'\n" + stop_after_write,
+                           *self.tidy_files(later, "b2", convo(("user", SAID_LAST, T2))))
+        self.assertEqual(run.returncode, 73)
+        self.assertIn("tidy-batch:b2", self.active()[rid]["links"])       # the edit kept the run's link
+        undo = self.mem("tidy-undo", "b2", ok=False)
+        self.assertEqual(undo.returncode, 1)
+        self.assertIn(rid, undo.stdout)
+        self.assertEqual(self.active()[rid]["body"], "Edited after the run stopped.")
+        fresh = [self.pref_action(body="A rule about captions under every table.", quote="captions", source_key="s7")]
+        run = self.patched("EDIT, KEY = 'Captions edited after the run stopped.', 's7'\n" + stop_after_write,
+                           *self.tidy_files(fresh, "b3", convo(("user", "captions", T2))))
+        self.assertEqual(run.returncode, 73)
+        self.assertEqual(self.mem("tidy-undo", "b3", ok=False).returncode, 1)
+        self.assertIn("Captions edited after the run stopped.", [row["body"] for row in self.active().values()])
+
+    def test_undo_leaves_a_rule_reinforced_or_made_pending_after_its_batch(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
+        self.mem("reinforce", rid)
+        self.assertEqual(self.mem("tidy-undo", "b1", ok=False).returncode, 1)
+        self.assertEqual(self.record(rid)[:3], ("active", RULE, 2))
+        (other,) = self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="s2")], "b2",
+                             convo(("user", SAID_LAST, T1)))["added"]
+        self.mem("add", "durable", "decision", LAST, "--scope", "project", "--requires-consume")  # the same words
+        self.assertEqual(self.record(other)[3], "pending")
+        self.assertEqual(self.mem("tidy-undo", "b2", ok=False).returncode, 1)
+        self.assertEqual(self.record(other)[:2], ("active", LAST))
+
+    def test_an_earlier_builds_journal_is_refused_for_its_record(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
+        self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1")], "b2", convo(("user", SAID_LAST, T2)))
+        doc = json.loads(self.journal("b2").read_text())
+        for op in doc["ops"]:
+            op.pop("written", None)                                        # as an earlier build wrote it
+        self.journal("b2").write_text(json.dumps(doc))
+        undo = self.mem("tidy-undo", "b2", ok=False)
+        self.assertEqual(undo.returncode, 1)
+        self.assertIn(rid, undo.stdout)
+        self.assertEqual(self.active()[rid]["body"], LAST)
+        stop = ("real = mem.write_preference\n"
+                "def wrap(*a, **k):\n    real(*a, **k)\n    os._exit(73)\nmem.write_preference = wrap\n")
+        self.assertEqual(self.patched(stop, *self.tidy_files(
+            [self.pref_action(body="Dates go in a caption under the table.", quote="caption", source_key="s1")],
+            "b3", convo(("user", "caption", T3)))).returncode, 73)
+        doc = json.loads(self.journal("b3").read_text())
+        doc["ops"][0].pop("planned")                                       # an interrupted entry from before
+        self.journal("b3").write_text(json.dumps(doc))
+        self.assertEqual(self.mem("tidy-undo", "b3", ok=False).returncode, 1)
+        self.assertEqual(self.active()[rid]["body"], "Dates go in a caption under the table.")
+
+    def test_an_older_builds_id_stays_the_rules_address(self):
+        old = ("from pathlib import Path\n"
+               "key = mem.project_key(Path.cwd(), seed=True)\n"
+               "source = mem.preference_source('project', key, [], 'Straße')\n"
+               "rid = 'preference_' + mem.slugify('preference Straße') + '_' + source[5:11]\n"
+               "mem.write_record('durable', 'project', 'preference', RULE, cwd_origin=key, source=source,\n"
+               "    tags=['preference-origin:direct', 'preference-said:' + T1], links=['evidence:old'],\n"
+               "    record_id=rid, dedup_body=False, quiet=True)\n"
+               "raise SystemExit(0)\n")
+        self.assertEqual(self.patched(f"RULE, T1 = {RULE!r}, {T1!r}\n" + old, "stats").returncode, 0)
+        (rid,) = self.active()
+        self.assertIn("preference-stra-e", rid)
+        later = self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="STRASSE")], "b1",
+                          convo(("user", SAID_LAST, T2)))
+        self.assertEqual(later["preference_updated"], [rid])
+        self.add("--source", "strasse", "--tags", "preference-origin:direct", scope="project", body=OTHER_RULE)
+        self.assertEqual(list(self.rows()), [rid])
+        self.mem("add", "durable", "decision", "A table rule a person chose instead.", "--scope", "project")
+        self.mem("supersede", rid, "--by", self.id_of("A table rule a person chose instead."))
+        retired = self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="STRASSE")], "b2",
+                            convo(("user", SAID_LAST, FUTURE)))
+        self.assertEqual(retired["skipped"][0]["reason"], "preference-retired")  # a person took it out of use
+        self.assertEqual(self.record(rid)[0], "superseded")
+        self.add("--source", "Straße", "--tags", "preference-origin:direct", scope="project", body=LAST)
+        self.assertEqual((list(self.rows()), self.record(rid)[:2]), ([rid], ("active", LAST)))
+
+    def test_a_supersede_naming_another_audience_writes_that_audiences_rule(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1", topics=["field:code"])], "b1",
+                           convo(("user", SAID, T1)))["added"]
+        other = {"kind": "supersede", "old_id": rid, "body": LAST, "origin": "direct", "source_key": "s1",
+                 "topics": ["field:docs"], "evidence": {"session": "sess-tidy-1", "quote": SAID_LAST}}
+        result = self.tidy([other], "b2", convo(("user", SAID_LAST, T2)))
+        (new,) = result["added"]
+        self.assertNotEqual(new, rid)
+        self.assertEqual((result["superseded"], result["preference_updated"]), ([], []))
+        self.assertEqual((self.active()[rid]["body"], self.active()[rid]["topics"]), (RULE, ["field:code"]))
+        self.assertEqual((self.active()[new]["body"], self.active()[new]["topics"]), (LAST, ["field:docs"]))
+
+    def test_undo_of_linked_actions_in_one_batch_brings_everything_back(self):
+        self.mem("add", "durable", "decision", "Tables always start with a heading row.", "--scope", "project")
+        lesson = self.id_of("Tables always start with a heading row.")
+        chain = [self.pref_action(source_key="s1", new_ref="p"),
+                 self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1"),
+                 {"kind": "supersede", "old_id": lesson, "new_ref": "p"}]
+        result = self.tidy(chain, "b1", convo(("user", SAID, T1), ("user", SAID_LAST, T2)))
+        (rid,) = result["added"]
+        self.assertEqual((result["preference_updated"], result["superseded"]), ([rid], [{"old": lesson, "new": rid}]))
+        undo = self.mem("tidy-undo", "b1", ok=False)
+        self.assertEqual(undo.returncode, 0, undo.stdout + undo.stderr)
+        self.assertEqual(self.record(lesson)[0], "active")
+        self.assertEqual(self.record(rid)[:2], ("superseded", RULE))
+        (rid,) = self.tidy([self.pref_action(source_key="s2")], "b2", convo(("user", SAID, T1)))["added"]
+        twice = [{"kind": "supersede", "old_id": rid, "body": body, "origin": "direct",
+                  "evidence": {"session": "sess-tidy-1", "quote": quote}} for body, quote in
+                 ((LAST, SAID_LAST), ("Dates go in a caption under the table.", "caption"))]
+        result = self.tidy([{"kind": "reinforce", "target_id": rid}] + twice, "b3",
+                           convo(("user", SAID_LAST, T2), ("user", "caption", T3)))
+        self.assertEqual((result["reinforced"], result["preference_updated"]), ([rid], [rid, rid]))
+        self.assertEqual(self.active()[rid]["body"], "Dates go in a caption under the table.")
+        self.assertEqual(self.mem("tidy-undo", "b3").returncode, 0)
+        self.assertEqual(self.record(rid)[:3], ("active", RULE, 1))
+
+    def test_a_full_batch_still_changes_a_kept_rule_and_respects_a_retirement(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
+        fill = [{"kind": "add", "type": "decision", "tier": "working", "body": f"Unrelated decision number {n} here."}
+                for n in range(10)]
+        result = self.tidy(fill + [self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1"),
+                                   self.pref_action(body="A rule about captions under every table.",
+                                                    quote="captions", source_key="s8")], "b2",
+                           convo(("user", SAID_LAST, T2), ("user", "captions", T2)))
+        self.assertEqual((len(result["added"]), result["preference_updated"], result["discarded_over_budget"]),
+                         (10, [rid], 1))
+        self.mem("add", "durable", "decision", "A table rule a person chose instead.", "--scope", "project")
+        retire = ("real = mem.write_preference\n"
+                  "def wrap(*a, **k):\n"
+                  "    subprocess.run([sys.executable, mem_path, 'supersede', RID, '--by', BY], check=True,\n"
+                  "                   stdout=subprocess.DEVNULL)\n"
+                  "    return real(*a, **k)\n"
+                  "mem.write_preference = wrap\n")
+        run = self.patched(f"RID, BY = {rid!r}, {self.id_of('A table rule a person chose instead.')!r}\n" + retire,
+                           *self.tidy_files(fill[:1] + [self.pref_action(body=RULE, quote=SAID, source_key="s1")],
+                                            "b3", convo(("user", SAID, T3))))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.result("b3")["skipped"][-1]["reason"], "preference-raced")
+        self.assertEqual(self.record(rid)[:2], ("superseded", LAST))
 
     def test_an_observation_the_user_approved_stays_observed(self):
         choice = {"session": "sess-tidy-1", "question": "Keep it?", "answers": ["기억해 둬"], "note": ""}

@@ -1057,7 +1057,10 @@ def journal_ids(run_dir: Path) -> list:
     out += [(op["new_id"], "갱신") for op in ops if op.get("op") == "supersede" and op.get("new_id")]
     out += [(op["id"], "갱신") for op in ops if op.get("op") == "update" and op.get("id")]
     out += [(op["id"], "강화") for op in ops if op.get("op") == "reinforce" and op.get("id")]
-    return out
+    first: dict = {}
+    for rid, kind in out:
+        first.setdefault(rid, kind)  # one line per record, its first kind
+    return list(first.items())
 
 
 def _current_headlines(ids: list) -> dict:

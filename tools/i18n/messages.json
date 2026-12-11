@@ -4186,6 +4186,10 @@
    "en": "could not restore {record}: {error}",
    "ko": "{record} 되살리기 실패: {error}"
   },
+  "tidy.undo.unknown_state": {
+   "en": "record {record}: this batch's journal does not say what it wrote, so undo left everything as it is",
+   "ko": "{record} 기록: 이 묶음의 기록에 무엇을 썼는지가 없어 되돌리지 않았습니다"
+  },
   "tidy.undo.stopped": {
    "en": "undo stopped ({count} undone) — {failure}; run mem tidy-undo {batch} again",
    "ko": "되돌리기 중 멈춤 ({count}건 되돌림) — {failure}; 다시 mem tidy-undo {batch}"

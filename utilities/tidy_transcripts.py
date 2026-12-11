@@ -946,14 +946,18 @@ def _join_lines(chunk: Chunk, texts: list) -> None:
 
 
 def _row_time(stamp) -> str:
-    """A row's ISO time with its zone as UTC ``YYYY-MM-DDTHH:MM:SS.mmmZ``, else ""."""
+    """A row's time (ISO with its zone, or OpenCode epoch milliseconds) as UTC
+    ``YYYY-MM-DDTHH:MM:SS.mmmZ``; anything else, or out of range, is ""."""
     try:
-        moment = datetime.datetime.fromisoformat(str(stamp).strip().replace("Z", "+00:00"))
-    except ValueError:
+        if isinstance(stamp, int) and not isinstance(stamp, bool) and stamp > 0:
+            moment = datetime.datetime.fromtimestamp(stamp / 1000, datetime.timezone.utc)
+        else:
+            moment = datetime.datetime.fromisoformat(str(stamp).strip().replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            return ""
+        return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    except (ValueError, OverflowError, OSError):
         return ""
-    if moment.tzinfo is None:
-        return ""
-    return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chunk, peer: bool = False) -> None:
@@ -1019,7 +1023,8 @@ def _opencode_session(db_path: Path, session_id: str, after: int = 0, limit: Opt
             parts = _opencode_v2_parts(role, data)
         else:
             parts = [data] if isinstance(data, dict) else []
-        rows.append((int(row["cursor"]), int(row.get("updated") or 0), size, role, parts, source))
+        rows.append((int(row["cursor"]), int(row.get("updated") or 0), size, role, parts, source,
+                     row.get("created")))
     return ("seq" if generation == "v2" else "rowid"), rows, ""
 
 
@@ -1075,8 +1080,8 @@ def _digest_opencode(rows, chunk: Chunk, peer: bool = False) -> None:
             if part.get("type") != "text" or part.get("synthetic") or part.get("ignored"):
                 continue
             text = _rt._opencode_text(part).strip()
-            if text:  # its row time is when the row last changed, not when it was said: no time
-                _add_line(chunk, texts, _dialogue_line(role, text, peer), None)
+            if text:  # when its message was made (``time_created``), never when the row last changed
+                _add_line(chunk, texts, _dialogue_line(role, text, peer), row[6] if len(row) > 6 else None)
     _join_lines(chunk, texts)
 
 

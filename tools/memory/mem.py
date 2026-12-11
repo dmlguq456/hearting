@@ -1652,7 +1652,7 @@ def _said_of(tags):
 
 def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_topics=None,
                      subject=None, cwd_origin=None, session_evidence=None, said=None, ordered=False,
-                     prior=None, key=None, trace=None, quiet=False, **kwargs):
+                     prior=None, key=None, trace=None, on_plan=None, quiet=False, **kwargs):
     """The one write of a durable ``preference`` for ``mem add`` and ``tidy-apply`` → ``(id, outcome)``.
 
     A ``preference-origin:direct|observed`` tag stays only with its ground in ``links``
@@ -1661,9 +1661,12 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
     it, kept as ``preference-said:``; a manual write is said now. An ``ordered`` write (tidy) never
     touches a rule with unresolved sync variants or a pending or flagged one, changes a kept rule only
     with a direct instruction said later, and checks inside the write that the rule is still the
-    ``prior`` ``[body, tags, links]`` its caller read (``False``: still absent). ``key`` is an existing
-    ``(source, id)`` to write; ``trace["written"]`` receives the ``body``/``tags``/``links`` written.
-    With no origin the write is the earlier one (README "Where a preference came from").
+    ``prior`` ``[body, tags, links]`` its caller read (``False``: still absent), and never brings back
+    a rule a person retired. ``on_plan(planned)`` hears the exact ``body``/``tags``/``links`` the
+    ordered write will store before it runs. A key keeps the id any store already gave it, so an
+    older build's id stays its address; ``key`` is an existing ``(source, id)``; ``trace["written"]``
+    receives what was written. With no origin the write is the earlier one (README "Where a
+    preference came from").
     """
     tags = [t for t in tags or [] if isinstance(t, str) and t]
     links = list(dict.fromkeys(item for item in links or [] if isinstance(item, str) and item))
@@ -1695,22 +1698,36 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
         subject = " ".join(str(subject or body).split()).casefold()
         source = preference_source(scope, cwd_origin, topics, subject)
         record_id = f"preference_{slugify('preference ' + subject)}_{source[5:11]}"
+    con = get_con()
+    try:
+        record_id = _preference_address(con, scope, cwd_origin, source, record_id)[0]
+    finally:
+        con.close()
     clean, outcome = sanitize(body)[0], ["written"]
-    written = {"body": clean, "tags": tags, "links": links}
+
+    def planned(prev):
+        """What this write stores over ``prev`` ``[body, tags, links]`` (None: a new rule)."""
+        if not prev:
+            return {"body": clean, "tags": list(tags), "links": list(links)}
+        rest = [t for t in prev[1] if not str(t).startswith((ORIGIN_TAG, SAID_TAG)) and t not in tags]
+        return {"body": clean, "tags": rest + tags, "links": list(dict.fromkeys(list(prev[2]) + links))}
+    written = planned(None)
 
     def guard(con):
-        if _in_conflict(con, record_id):
+        address, conflicted = _preference_address(con, scope, cwd_origin, source, record_id)
+        held = find_by_source("durable", scope, "preference", source, cwd_origin, con)
+        row = con.execute("SELECT r.status, r.delivery_state, r.injection_flag, s.type FROM records r "
+                          "LEFT JOIN records s ON s.id=r.superseded_by WHERE r.id=?", (record_id,)).fetchone()
+        if conflicted:
             outcome[0] = "conflict"  # D-63: only an explicit `mem resolve` settles concurrent variants
-        else:
-            held = find_by_source("durable", scope, "preference", source, cwd_origin, con)
-            row = held and con.execute("SELECT delivery_state, injection_flag FROM records WHERE id=?",
-                                       (held,)).fetchone()
-            if (prior is False) != (held is None):
-                outcome[0] = "raced"  # appeared or went since the caller read it
-            elif row and row[0] == "pending":
-                outcome[0] = "pending-protected"
-            elif row and row[1]:
-                outcome[0] = "flagged"
+        elif address != record_id or (prior is False) != (held is None) or (held and held != record_id):
+            outcome[0] = "raced"  # appeared, went or moved since the caller read it
+        elif held and row[1] == "pending":
+            outcome[0] = "pending-protected"
+        elif held and row[2]:
+            outcome[0] = "flagged"
+        elif not held and row and row[3] != "tidy-undo":
+            outcome[0] = "retired"  # a person took this rule out of use; only they bring it back
         return outcome[0] != "written"
 
     def decide(prev_body, prev_tags, prev_links):
@@ -1725,14 +1742,16 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
         if order is None or order <= 0:  # unknown, the same words again, or older words
             outcome[0] = "order-unknown" if order is None else ("unchanged" if order == 0 else "stale")
             return None
-        rest = [t for t in prev_tags if not str(t).startswith((ORIGIN_TAG, SAID_TAG)) and t not in tags]
-        if prev_body == clean and merged == list(prev_links) and rest + tags == list(prev_tags):
+        new = planned([prev_body, prev_tags, prev_links])
+        if prev_body == clean and new["links"] == list(prev_links) and new["tags"] == list(prev_tags):
             outcome[0] = "unchanged"
             return None
         outcome[0] = "updated" if prev_body != clean else "refreshed"
-        written.update(tags=rest + tags, links=merged)
-        return clean, rest + tags, merged
+        written.update(new)
+        return clean, new["tags"], new["links"]
 
+    if ordered and on_plan is not None:
+        on_plan(planned(prior or None))
     rid = write_record("durable", scope, "preference", body, cwd_origin=cwd_origin, tags=tags,
                        links=links, source=source, topics=topics, quiet=quiet, upsert=decide,
                        guard=guard if ordered else None, dedup_body=False, record_id=record_id, **kwargs)
@@ -1755,14 +1774,22 @@ def _said_order(new, old):
     return None if not new or not old else (new > old) - (new < old)
 
 
-def _in_conflict(con, record_id):
-    """True while ``record_id`` (or a later ``-N`` record of the same key) has unresolved sync variants."""
+def _preference_address(con, scope, cwd_origin, source, fallback):
+    """``(id, in_conflict)`` of one preference key: the id held by its unresolved sync variants, else
+    the id a record of the key already has (active first, then the lowest id: an older build's id
+    stays the key's address on every store), else ``fallback``."""
     try:
-        return con.execute("SELECT 1 FROM sync_conflicts WHERE resolved_by IS NULL AND "
-                           "(record_id=? OR substr(record_id, 1, ?)=?) LIMIT 1",
-                           (record_id, len(record_id) + 1, record_id + "-")).fetchone() is not None
-    except sqlite3.Error:
-        return False
+        for rid, raw in con.execute("SELECT record_id, variant_bytes FROM sync_conflicts WHERE resolved_by IS NULL"):
+            if protocol_v2.canonical_loads(bytes(raw)).get("source") == source:
+                return rid, True
+    except (sqlite3.Error, ValueError, TypeError):
+        pass
+    where, params = "tier='durable' AND type='preference' AND scope=? AND source=?", [scope, source]
+    if scope == "project":
+        where, params = where + " AND cwd_origin=?", params + [cwd_origin]
+    row = con.execute(f"SELECT id FROM records WHERE {where} ORDER BY status!='active', id LIMIT 1",
+                      params).fetchone()
+    return (row[0] if row else fallback), False
 
 
 # ---------- index ----------
@@ -5361,15 +5388,23 @@ def resolve_conflict(rid, body=None, *, parents=None, headline=None, aliases=Non
             print(f"[resolve] refused (complete-frontier-required): {rid}")
             return False
         row = next((item for item in rows if item[2]), rows[-1])
-        chosen = [item for item in rows if body is not None
-                  and protocol_v2.canonical_loads(bytes(item[3])).get("body") == body]
-        row = chosen[0] if chosen else row  # a variant's own words keep its own tags and links
-        state = dict(protocol_v2.canonical_loads(bytes(row[3])))
-        if body is not None and not chosen and any(
-                str(tag).startswith(SAID_TAG) for tag in state.get("tags") or ()):
-            # New words written now: their time is now, not the time of the variant they replace.
-            state["tags"] = [tag for tag in state["tags"] if not str(tag).startswith(SAID_TAG)] + [
-                SAID_TAG + said_time()]
+        variants = [dict(protocol_v2.canonical_loads(bytes(item[3]))) for item in rows]
+        chosen = [index for index, item in enumerate(variants) if body is not None and item.get("body") == body]
+        state = variants[chosen[0]] if chosen else dict(protocol_v2.canonical_loads(bytes(row[3])))
+        if any(str(tag).startswith((ORIGIN_TAG, SAID_TAG)) for tag in state.get("tags") or ()):
+            # A preference keeps only the time and grounds its chosen words really have: one variant's own,
+            # a time all same-worded variants share, none for words written here.
+            said = {_said_of(variants[index].get("tags")) for index in chosen}
+            if chosen:
+                state["links"] = sorted({link for index in chosen for link in variants[index].get("links") or ()})
+            if len(said) > 1 or (body is not None and not chosen):
+                state["tags"] = [tag for tag in state.get("tags") or () if not str(tag).startswith(
+                    (SAID_TAG,) if chosen else (SAID_TAG, ORIGIN_TAG))]
+            if body is not None and not chosen:
+                state["links"] = [link for link in state.get("links") or ()
+                                  if not str(link).startswith(("evidence:", "approval:"))]
+        if any(item.get("delivery_state") == "pending" for item in variants):
+            state["delivery_state"], state["expires"] = "pending", None  # D-63: pending holds across the frontier
         # Before the first successful rename, resolve in the preserved address;
         # the next ordinary sync can then rekey this now-settled record.
         project_addresses = sync_v2.project_aliases(con, pkey)

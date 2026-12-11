@@ -378,22 +378,28 @@ observed; it stays an observation). Without its ground the tag is dropped with o
 the write is the earlier one. With it, `source` and ID come from scope, project, audience labels
 (`field:`, `unit:`, `audience:`) and subject (`--source`, else the body): a retry finds the same
 record, another audience stays separate, and an observation never replaces a direct instruction.
-One key is one ID on every store (the subject is compared case-folded); writing a retired rule's key
-again brings that ID back. `preference-said:<UTC time>` records when the user said the kept words. A
+One key is one ID on every store (the subject is compared case-folded): a key keeps the ID any
+store already gave it, an older build's included, and writing a rule's key again after a tidy undo
+brings that ID back (session tidy never brings back a rule a person retired: `preference-retired`). `preference-said:<UTC time>` records when the user said the kept words. A
 manual write is said now and replaces the body (`mem history <id>` keeps the old body, tags and
 links in the store that replaced it). Session tidy writes only words quoted from its own input,
 timed by the transcript row that holds them (the input's `said` list; an answer's `answered_at`;
-OpenCode rows carry no time, since their row time is when the row last changed). It changes a kept
+an OpenCode message's own `time_created`, never its `time_updated`, which moves on later edits). It changes a kept
 rule, same ID, only with direct words said later, through `add` with the rule's key or `supersede`
 with its `old_id` and a body: older words, the same words again, an observation, a quote found in rows
 of different times or any unknown time leave it (`preference-stale`, `source-exists`,
 `preference-kept`, `preference-order-unknown`), and so do a pending or flagged rule and one with
 unresolved sync variants (`preference-conflict`: D-63 leaves them to `mem resolve`, which keeps the
-chosen variant's own tags and links; new words given there are said now). Each tidy write links
-`tidy-batch:<id>`, checks inside its transaction that the rule is still what the batch read, and
-`mem tidy-undo` puts back the words, grounds and time a batch replaced only while the rule, inside
-that restoring write, still holds what the batch wrote (lists compared as sets: an exchange may
-reorder them). Times compare as UTC: in one session the harness's own clock orders its rows; across
+chosen variant's own tags and links, keeps no time when same-worded variants differ in it, gives new
+words given there no time or ground, and keeps a pending variant pending). Each tidy write links
+`tidy-batch:<id>`, writes the exact state it will store into its journal before it runs, and checks
+inside its transaction that the rule is still what the batch read. `mem tidy-undo` puts back the
+words, grounds and time a batch replaced only while the rule, inside that restoring write, still
+holds what the batch wrote, strength and pending delivery included (lists compared as sets: an
+exchange may reorder them); a run that stopped before its journal said done is judged by that
+planned state, so a later edit is never taken for its own, and a journal that does not say what
+it wrote leaves its record as it is. A change to a kept rule does not use the batch's ten new
+records. Times compare as UTC: in one session the harness's own clock orders its rows; across
 sessions and servers the order is only as good as their clocks agree. One `route:<id>` link of this
 session's own route fills a missing `field:`/`unit:` even among several routes.
 

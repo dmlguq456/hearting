@@ -86,6 +86,18 @@ class PreferenceExchangeTest(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         return done
 
+    def driver(self, name, code):
+        """Run ``code`` with this store's ``mem`` module imported (the shape an older build left)."""
+        script = f"import sys\nsys.path.insert(0, {str(MEMORY_DIR)!r})\nimport mem\n" + code
+        done = subprocess.run([sys.executable, "-c", script], cwd=self.project, env=self.env(name),
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def delivery(self, name, rid):
+        with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
+            return con.execute("SELECT delivery_state FROM records WHERE id=?", (rid,)).fetchone()[0]
+
     def sync(self, *names):
         for name in names:
             done = self.mem(name, "sync", "--json", remote=True, ok=False)
@@ -206,6 +218,82 @@ class PreferenceExchangeTest(unittest.TestCase):
         for name in ("a", "b"):
             self.assertIn(rid, [c["record_id"] for c in self.conflicts(name)], name)
             self.assertEqual(set(self.rules(name)) - {rid}, set(), name)
+
+
+class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
+    """The second review's cases: an older build's id, same words in two variants, a pending variant."""
+
+    test_the_later_words_stay_after_both_stores_exchange = None
+    test_two_stores_that_change_one_rule_before_exchanging_keep_one_record = None
+    test_undo_still_finds_its_own_state_after_an_exchange_reorders_it = None
+    test_one_rule_stays_one_id_across_stores = None
+
+    def test_an_older_builds_id_is_the_rules_address_on_both_stores(self):
+        rid = self.driver("a", (
+            "from pathlib import Path\n"
+            "key = mem.project_key(Path.cwd(), seed=True)\n"
+            "source = mem.preference_source('project', key, [], 'Straße')\n"
+            "rid = 'preference_' + mem.slugify('preference Straße') + '_' + source[5:11]\n"
+            f"mem.write_record('durable', 'project', 'preference', {FIRST!r}, cwd_origin=key, source=source,\n"
+            f"    tags=['preference-origin:direct', 'preference-said:{T1}'], links=['evidence:old'],\n"
+            "    record_id=rid, dedup_body=False, quiet=True)\n"
+            "print(rid)\n"))
+        self.sync("a", "b")
+        self.assertEqual(self.tidy("a", "a1", OTHER, SAID_OTHER, T2, key="STRASSE")["preference_updated"], [rid])
+        self.assertEqual(self.tidy("b", "b1", LAST, SAID_LAST, T3, key="strasse")["preference_updated"], [rid])
+        self.sync("a", "b", "a")
+        for name in ("a", "b"):
+            self.assertEqual([c["record_id"] for c in self.conflicts(name)], [rid], name)
+            self.assertEqual(set(self.rules(name, "stra")) - {rid}, set(), name)
+
+    def test_same_words_in_two_variants_keep_no_single_time(self):
+        (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1)["added"]
+        self.sync("a", "b")
+        self.assertEqual(self.tidy("a", "a2", LAST, SAID_LAST, T2, sid="s-a")["preference_updated"], [rid])
+        self.assertEqual(self.tidy("b", "b2", LAST, SAID_LAST, T4, sid="s-b")["preference_updated"], [rid])
+        self.sync("a", "b", "a")
+        heads = sorted(v["op_id"] for v in json.loads(self.mem("a", "show-conflict", rid, "--json").stdout)["variants"])
+        self.mem("a", "resolve", rid, LAST, "--parents", *heads)
+        self.sync("a", "b")
+        for name in ("a", "b"):
+            tags, links = self.row(name, rid)
+            self.assertFalse([t for t in tags if t.startswith("preference-said:")], name)  # T2 or T4: not known
+            self.assertTrue({"tidy-batch:a2", "tidy-batch:b2"} <= set(links), name)
+        middle = self.tidy("b", "b3", OTHER, SAID_OTHER, T3)
+        self.assertEqual(middle["skipped"][0]["reason"], "preference-order-unknown")
+        self.assertEqual(self.rules("b"), {rid: ("active", LAST)})
+        # New words written at the resolve carry no variant's ground or time either.
+        (rule,) = self.tidy("a", "a4", FIRST, SAID_FIRST, T1, key="caption")["added"]
+        self.sync("a", "b")
+        self.tidy("a", "a5", OTHER, SAID_OTHER, T2, key="caption")
+        self.tidy("b", "b5", LAST, SAID_LAST, T4, key="caption")
+        self.sync("a", "b", "a")
+        heads = sorted(v["op_id"] for v in json.loads(self.mem("a", "show-conflict", rule, "--json").stdout)["variants"])
+        self.mem("a", "resolve", rule, "Put the date beside the table title.", "--parents", *heads)
+        tags, links = self.row("a", rule)
+        self.assertFalse([t for t in tags if t.startswith(("preference-said:", "preference-origin:"))])
+        self.assertFalse([link for link in links if link.startswith(("evidence:", "approval:"))])
+
+    def test_resolving_with_a_pending_variant_keeps_it_pending_and_both_stores_exchange(self):
+        (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1)["added"]
+        self.sync("a", "b")
+        for n in range(3):
+            self.mem("a", "add", "durable", "decision", f"Unrelated decision number {n} for the counter.",
+                     "--scope", "project")
+        self.mem("a", "add", "durable", "preference", OTHER, "--scope", "project", "--source", "table-date",
+                 "--tags", "preference-origin:direct", "--links", "evidence:manual", "--requires-consume")
+        self.assertEqual(self.delivery("a", rid), "pending")
+        self.assertEqual(self.tidy("b", "b2", LAST, SAID_LAST, "2099-01-01T09:00:00.000Z")["preference_updated"], [rid])
+        self.sync("a", "b", "a")
+        heads = sorted(v["op_id"] for v in json.loads(self.mem("a", "show-conflict", rid, "--json").stdout)["variants"])
+        self.mem("a", "resolve", rid, LAST, "--parents", *heads)
+        self.assertEqual(self.delivery("a", rid), "pending")
+        for name in ("a", "b", "a"):
+            done = self.mem(name, "sync", "--json", remote=True, ok=False)
+            self.assertIn(done.returncode, (0, 1), name + done.stdout + done.stderr)
+        for name in ("a", "b"):
+            self.assertEqual((self.rules(name), self.conflicts(name)), ({rid: ("active", LAST)}, []), name)
+            self.assertEqual(self.delivery(name, rid), "pending", name)
 
 
 if __name__ == "__main__":
