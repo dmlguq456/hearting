@@ -26,6 +26,7 @@ import sys
 import time
 from typing import Iterator, Mapping
 from route_authority import linked_worktree_slice as is_linked_worktree_slice
+from process_row import same_start
 
 from dispatch_contract_base import (
     _cancellation_quiescence_receipt_record, ARTIFACT_PROOF_RECEIPT,
@@ -519,7 +520,7 @@ def process_identity_disposition(pid: int, expected_start: str) -> str:
         return "dead"
     if visibility != "present":
         return "unresolved"
-    if actual_start != expected_start or state == "Z":
+    if not same_start(expected_start, actual_start) or state == "Z":
         return "dead"
     return "live"
 

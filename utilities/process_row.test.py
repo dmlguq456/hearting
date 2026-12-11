@@ -8,6 +8,7 @@ start token for one process, or no binding matches.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import contextlib
 import ctypes
 import json
 from pathlib import Path
@@ -64,9 +65,15 @@ class FakeDarwin:
         return len(raw)
 
     def proc_listchildpids(self, pid, buffer, _size):
+        if self.kids.get(pid) == "fail":  # the call itself failed: 0, with errno set
+            ctypes.set_errno(1)
+            return 0
         for index, child in enumerate(self.kids.get(pid, ())):
             buffer[index] = child
         return len(self.kids.get(pid, ()))
+
+    def exists(self, pid):
+        return pid == 1 or any(pid in known for known in (self.rows, self.arguments, self.kids))
 
     def sysctl(self, mib, _count, old, size, _new, _new_size):
         raw = self.arguments.get(mib[2])
@@ -83,21 +90,26 @@ class FakeDarwin:
         """Run as macOS with this fake behind libproc and libc."""
         stack = mock.patch.dict(process_row._native, {"proc": self, "c": self})
         platform = mock.patch.object(process_row.sys, "platform", "darwin")
-        return _Both(stack, platform)
+        exists = mock.patch.object(process_row, "_exists", self.exists)
+        return _Both(stack, platform, exists)
 
 
 class _Both:
+    """Several patches as one; any that entered are undone if a later one cannot enter."""
+
     def __init__(self, *patches):
         self.patches = patches
+        self.stack = None
 
     def __enter__(self):
-        for patch in self.patches:
-            patch.__enter__()
+        with contextlib.ExitStack() as stack:
+            for patch in self.patches:
+                stack.enter_context(patch)
+            self.stack = stack.pop_all()
         return self
 
     def __exit__(self, *exc):
-        for patch in reversed(self.patches):
-            patch.__exit__(*exc)
+        return self.stack.__exit__(*exc)
 
 
 def node(script, *args):
@@ -188,15 +200,14 @@ class NodeAgreementTest(unittest.TestCase):
 
     def test_node_macos_row_is_live_owned_and_not_a_zombie(self):
         rows = node(
-            "const read=t=>()=>{if(t===null)throw Error('ps: exit 1');return t;};"
-            "const at=(t,uid=501)=>m.processRow(82651,{platform:'darwin',read:read(t),uid});"
-            "console.log(JSON.stringify([at(process.argv[2]),at(process.argv[2],502),"
-            "at('  501 82650 Z      ?? Wed Dec  9 07:30:14 2026'),at('ps: etimes: keyword not found'),at(null),"
-            "m.processRow(1,{platform:'darwin',read:read(process.argv[2]),uid:501}),"
-            "m.controllingTerminal(82651,read('  501 82650 Ss+  16/0 Wed Dec  9 07:30:14 2026')),"
-            "m.controllingTerminal(82651,read(process.argv[2]))]))", PS_LINE)
+            "const ps=t=>()=>{if(t===null)throw Error('ps: exit 1');return t;};"
+            "const at=(t,uid=501)=>m.processRow(82651,{platform:'darwin',ps:ps(t),uid});"
+            "const line='82651 '+process.argv[2];"
+            "console.log(JSON.stringify([at(line),at(line,502),"
+            "at('82651   501 82650 Z      ?? Wed Dec  9 07:30:14 2026'),at('ps: etimes: keyword not found'),at(null),"
+            "at('82652 '+process.argv[2]),m.processRow(1,{platform:'darwin',ps:ps(line),uid:501})]))", PS_LINE)
         self.assertEqual(rows, [{"pid": 82651, "start": "1796801414", "parent": 82650},
-                                None, None, None, None, None, 268435456, 0])
+                                None, None, None, None, None, None])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux /proc")
     def test_on_linux_node_and_python_read_the_same_identity(self):
