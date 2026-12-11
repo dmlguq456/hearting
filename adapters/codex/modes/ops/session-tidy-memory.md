@@ -86,7 +86,9 @@ only — no Markdown fence, no prose:
    "duplicate_group": "g1"},
   {"kind": "supersede", "old_id": "<existing id>", "body": "..."},
   {"kind": "supersede", "old_id": "<duplicate id>", "new_ref": "r1"},
-  {"kind": "reinforce", "target_id": "<existing id>"}],
+  {"kind": "reinforce", "target_id": "<existing id>"},
+  {"kind": "add", "type": "preference", "tier": "durable", "body": "...", "origin": "direct",
+   "evidence": {"session": "<sid>", "quote": "<the user's words, verbatim>"}, "topics": ["field:docs"]}],
  "choice_duplicates": ["<user_choices question already covered by an existing record>"],
  "related_existing_ids": ["<existing id the conversation relates to>"],
  "card": "<the full handoff card, only when idle_card is present>"}
@@ -101,8 +103,8 @@ only — no Markdown fence, no prose:
   first, so propose fewer).
 - Write only what a later session cannot recover from the repository or its artifacts,
   and declare exactly one purpose per new record through `type`: `decision` (a choice
-  with its reason, including durable preferences and lessons that changed what to do),
-  `user-correction` (the user corrected the agent's understanding or behavior),
+  with its reason, including lessons that changed what to do), `preference` (below),
+  `user-correction` (the user corrected the agent's understanding or behavior once),
   `unresolved-obligation` (something promised or left open), or `artifact-pointer`
   (where the real content lives and why to look). Never copy a summary of a document,
   plan or report that already exists — point to it.
@@ -125,6 +127,13 @@ only — no Markdown fence, no prose:
   `new_ref`. Never delete, prune or merge; those kinds are rejected.
 - `user_choices` that an existing record already states: list the question in
   `choice_duplicates` instead of writing anything.
+- **A way the user wants work done from now on** is a `durable` `preference` and needs its
+  ground in the input: `"origin": "direct"` with `"evidence": {"session", "quote"}`, the
+  user's own words copied from a `[user]` row of that session, or `"origin": "observed"`
+  with `"approval"` of the same shape where the user agreed to keep what was observed.
+  Optional `topics` holds only what the user named: `field:<name>`, `unit:<family/name>`,
+  `audience:all|main`; `source_key` may name the rule's subject. Words not found there are
+  rejected, and a rule already kept is left as it is (a main session writes its change).
 
 ### Boundaries
 

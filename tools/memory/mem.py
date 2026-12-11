@@ -263,26 +263,36 @@ def _session_id_from_env():
             return ""
     return ""
 
-def _work_labels(tier, rtype):
+def _work_labels(tier, rtype, links=()):
     """The field/unit labels of the session's one current route, for a work-style record (D-82).
 
     Only a durable ``preference`` record (the work-style shape) gets them. No route, several
     routes, direct work, a worker session, or any failure gives ``[]``: the write itself never
-    depends on this. The labels are only ever *added* (see ``_merge_auto_topics``).
+    depends on this. The labels are only ever *added* (see ``_merge_auto_topics``). Links naming
+    one ``route:<id>`` of this session's own take that route's labels instead (several: none).
     """
     if tier != "durable" or rtype != "preference":
         return []
+    routes = [item[len("route:"):] for item in links if item.startswith("route:")]
+    try:
+        labels = _labels_module()
+        found = labels.labels_for_route(routes[0]) if routes else labels.labels_for_session()
+        return [label for label in found if isinstance(label, str)] if len(routes) < 2 else []
+    except Exception:
+        return []
+
+
+def _labels_module():
     for base in (MEM_MODULE_DIR.parents[1] / "utilities", AGENT_HOME / "utilities"):
-        if not (base / "memory_work_labels.py").is_file():
-            continue
-        if str(base) not in sys.path:
-            sys.path.append(str(base))
-        try:
-            from memory_work_labels import labels_for_session
-            return [label for label in labels_for_session() if isinstance(label, str)]
-        except Exception:
-            return []
-    return []
+        if (base / "memory_work_labels.py").is_file():
+            if str(base) not in sys.path:
+                sys.path.append(str(base))
+            try:
+                import memory_work_labels
+                return memory_work_labels
+            except Exception:
+                return None
+    return None
 
 
 def _merge_auto_topics(base, auto):
@@ -1349,11 +1359,16 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                  source=None, quiet=False, requires_consume=False, journal_action=None,
                  journal_insert_only=False, journal_actor=None,
                  journal_cwd=_WRITE_EVENT_CWD_UNSET, headline=None, aliases=None,
-                 entities=None, topics=None, artifact_refs=None, auto_topics=None):
+                 entities=None, topics=None, artifact_refs=None, auto_topics=None,
+                 record_id=None, dedup_body=True, upsert=None):
     """DB write primitive: one write, one connection, one transaction.
 
     ``auto_topics`` are labels the runtime offers (not the caller's ``topics``): they are
     merged into a record's topics, never replacing its existing or given ones.
+    ``record_id`` names a new record (a taken id gets ``-2``, ``-3``…); ``dedup_body=False``
+    never merges into another record with the same body; ``upsert(prev_body, prev_tags,
+    prev_links)`` decides, inside the transaction, what a matching ``source`` keeps:
+    ``(body, tags, links)``, or ``None`` to leave that record untouched.
     """
     assert tier in TIERS and scope in SCOPES
     ok, why = quality_ok(body)
@@ -1429,6 +1444,14 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
             prev = con.execute(
                 "SELECT body, headline, updated, tags, links FROM records WHERE id=?",
                 (existing,)).fetchone()
+            if upsert is not None and prev is not None:
+                decided = upsert(prev[0], json.loads(prev[3]) if prev[3] else [],
+                                 json.loads(prev[4]) if prev[4] else [])
+                if decided is None:
+                    con.rollback()
+                    return existing
+                body, tags, links = decided
+                new_inj_flag = 1 if "injection-pattern" in sanitize(body)[1] else 0
             if prev is not None and prev[0] != body:
                 replaced = {
                     "v": 1, "id": existing, "tier": tier, "scope": scope,
@@ -1456,7 +1479,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                 con.execute("DELETE FROM records_cjk WHERE id=?", (existing,))
                 con.execute("INSERT INTO records_cjk(id, body) VALUES(?,?)",
                             (existing, _cjk_shadow_text(body)))
-            refresh_capsule(existing, body_replaced=True)
+            if upsert is None or replaced:  # a kept body keeps its capsule as well
+                refresh_capsule(existing, body_replaced=True)
             _capture_v2_operation(
                 con, "put", post_ids=[existing], reason="source-upsert"
             )
@@ -1471,7 +1495,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                                      rtype=rtype, actor=journal_actor,
                                      cwd=journal_cwd, snippet=_first_line(body))
             return existing
-        dup = find_dup(tier, scope, body, cwd_origin, con=con)
+        dup = find_dup(tier, scope, body, cwd_origin, con=con) if dedup_body else None
         if dup:
             # Dedup reinforces recurrence and refreshes access and working expiry.
             if tier == "working":
@@ -1507,7 +1531,11 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
         base = slugify(f"{rtype} {body}")
         # Include tier, scope, and cwd_origin in the hash seed to avoid namespace collisions.
         seed = f"{tier}|{scope}|{cwd_origin}|{body}|{today()}"
-        sid = f"{rtype}_{base}_{hashlib.sha256(seed.encode()).hexdigest()[:6]}"
+        sid = record_id or f"{rtype}_{base}_{hashlib.sha256(seed.encode()).hexdigest()[:6]}"
+        taken = 1
+        while record_id and con.execute("SELECT 1 FROM records WHERE id=?", (sid,)).fetchone():
+            taken += 1  # an earlier, retired record of the same key keeps its id and history
+            sid = f"{record_id}-{taken}"
         meta = {
             "id": sid, "tier": tier, "scope": scope, "type": rtype,
             "cwd_origin": cwd_origin, "created": today(), "updated": today(),
@@ -1558,6 +1586,85 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
         raise
     finally:
         con.close()
+
+
+ORIGIN_TAG = "preference-origin:"
+_ORIGIN_RANK = {"observed": 1, "direct": 2}
+_AUDIENCE_KINDS = ("field", "unit", "audience")
+
+
+def preference_source(scope, cwd_origin, topics, subject):
+    """The stable key of one preference rule: its storage scope, project, audience labels
+    (``field:``/``unit:``/``audience:``) and subject; other audiences are other rules."""
+    audience = sorted({str(t).strip().casefold() for t in topics or () if isinstance(t, str)
+                       and str(t).strip().casefold().partition(":")[0] in _AUDIENCE_KINDS})
+    seed = "\x1f".join((scope, cwd_origin or "global", ",".join(audience),
+                        " ".join(str(subject).split()).casefold()))
+    return "pref:" + hashlib.sha256(seed.encode()).hexdigest()[:32]
+
+
+def _origin_of(tags):
+    found = {t[len(ORIGIN_TAG):] for t in tags or () if isinstance(t, str) and t.startswith(ORIGIN_TAG)}
+    return found.pop() if len(found) == 1 and found <= set(_ORIGIN_RANK) else None
+
+
+def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_topics=None,
+                     subject=None, cwd_origin=None, session_evidence=None, create_only=False,
+                     quiet=False, **kwargs):
+    """The one write of a durable ``preference`` for ``mem add`` and ``tidy-apply`` → ``(id, outcome)``.
+
+    A ``preference-origin:direct|observed`` tag stays only with its ground in ``links``
+    (``evidence:``, or ``approval:`` for observed); the record is then keyed: a retry finds it,
+    an observation never replaces a direct instruction, and ``create_only`` (tidy) never changes
+    it. With no origin the write is the earlier one (README "Where a preference came from").
+    """
+    tags = [t for t in tags or [] if isinstance(t, str) and t]
+    links = list(dict.fromkeys(item for item in links or [] if isinstance(item, str) and item))
+    origin = _origin_of(tags)
+    stated = len(tags)
+    tags = [t for t in tags if not t.startswith(ORIGIN_TAG)]
+    own = [] if not session_evidence or any(item.startswith("evidence:") for item in links) else [
+        "evidence:" + session_evidence]
+    if origin and not any(item.startswith("evidence:" if origin == "direct" else "approval:") for item in links + own):
+        origin = None
+    links += own if origin else []
+    if origin is None:
+        if stated != len(tags) and not quiet:
+            sys.stderr.write("[preference] origin not kept: give one preference-origin:direct|observed tag "
+                             "and its ground as a link (direct: evidence:<ref>, observed: approval:<ref>)\n")
+        rid = write_record("durable", scope, "preference", body, cwd_origin=cwd_origin, tags=tags,
+                           links=links, source=subject, topics=topics, auto_topics=auto_topics,
+                           quiet=quiet, **kwargs)
+        return rid, ("unkeyed" if rid else "quality")
+    if cwd_origin is None:
+        cwd_origin = project_key(Path.cwd(), seed=True) if scope == "project" else "global"
+    topics = _merge_auto_topics(topics, auto_topics)  # given labels stay; a route fills a missing kind
+    tags.append(ORIGIN_TAG + origin)
+    subject = subject or body
+    source = preference_source(scope, cwd_origin, topics, subject)
+    clean, outcome = sanitize(body)[0], ["written"]
+
+    def decide(prev_body, prev_tags, prev_links):
+        merged = list(dict.fromkeys(list(prev_links) + links))
+        if create_only:
+            outcome[0] = "exists"
+            return None
+        if _ORIGIN_RANK.get(_origin_of(prev_tags), 0) > _ORIGIN_RANK[origin]:
+            outcome[0] = "kept"  # a late observation never replaces what the user said
+            return (prev_body, prev_tags, merged) if merged != list(prev_links) else None
+        outcome[0] = "updated" if prev_body != clean else "unchanged"
+        rest = [t for t in prev_tags if not str(t).startswith(ORIGIN_TAG) and t not in tags]
+        same = prev_body == clean and merged == list(prev_links) and rest + tags == list(prev_tags)
+        return None if same else (clean, rest + tags, merged)  # a plain retry writes nothing
+
+    rid = write_record("durable", scope, "preference", body, cwd_origin=cwd_origin, tags=tags,
+                       links=links, source=source, topics=topics, quiet=quiet, upsert=decide,
+                       dedup_body=False, record_id=f"preference_{slugify('preference ' + subject)}_{source[5:11]}",
+                       **kwargs)
+    if rid and outcome[0] in ("kept", "unchanged") and not quiet:
+        print(f"[preference] {rid} " + ("keeps the user's direct instruction; this write only adds its evidence"
+                                        if outcome[0] == "kept" else "already holds this rule"))
+    return rid, (outcome[0] if rid else "quality")
 
 
 # ---------- index ----------
@@ -8948,18 +9055,19 @@ def _cli_main():
         _exchange_read_trigger()
 
     if args.cmd == "add":
-        write_record(
-            args.tier, args.scope, args.type, args.body,
-            cwd_origin=args.cwd_origin,
-            tags=[t for t in args.tags.split(",") if t],
-            links=[l for l in args.links.split(",") if l],
-            source=args.source,
-            requires_consume=args.requires_consume,
-            journal_action="add",
-            headline=args.headline, aliases=args.alias, entities=args.entity,
-            topics=args.topic, auto_topics=_work_labels(args.tier, args.type),
-            artifact_refs=args.artifact_ref,
-        )
+        tags = [t for t in args.tags.split(",") if t]
+        links = [l for l in args.links.split(",") if l]
+        common = dict(cwd_origin=args.cwd_origin, tags=tags, links=links, topics=args.topic,
+                      auto_topics=_work_labels(args.tier, args.type, links),
+                      requires_consume=args.requires_consume, journal_action="add",
+                      headline=args.headline, aliases=args.alias, entities=args.entity,
+                      artifact_refs=args.artifact_ref)
+        if args.tier == "durable" and args.type == "preference":
+            write_preference(args.scope, args.body, subject=args.source,
+                             session_evidence=getattr(_labels_module(), "main_session", lambda: None)(),
+                             **common)
+        else:
+            write_record(args.tier, args.scope, args.type, args.body, source=args.source, **common)
     elif args.cmd == "note":
         write_record("working", "project", args.type, args.body,
                      requires_consume=args.requires_consume, journal_action="note")
