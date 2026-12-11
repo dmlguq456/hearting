@@ -936,6 +936,38 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
     return agents, observed, preserved
 
 
+def identity_unobservable(meta):
+    """True once an open row's identity can never be had from this observer.
+
+    The row names a namespace-local PID recorded from another PID namespace,
+    that namespace is readable here and differs, no host mapping gives an
+    authoritative identity, and a complete tag walk found nothing it could
+    attribute (``observer-namespace-mismatch``). That is a fact about where
+    this observer stands, not a read that may succeed next time: a procfs read
+    failure, a visible tagged process, or any identity keeps the ordinary
+    answer. Nothing is signalled on the strength of this answer.
+    """
+    if DC.authoritative_process_identities(meta):
+        return False
+    current, recorded = DC.process_namespace_identity(), meta.get("pid_observer_ns", "")
+    if not current or not recorded or current == recorded or meta.get("pid_scope") != "namespace-local":
+        return False
+    probe = DC.attempt_tagged_descendants(meta)
+    return probe.state == "unverifiable" and probe.reason == "observer-namespace-mismatch"
+
+
+def unobservable_pending(result):
+    """True when every attempt a pending close waits for is confirmed unobservable.
+
+    Re-judging such a close only reproduces the same answer, so a watcher may
+    stop asking. A close that also waits on a workflow, a resource, or an
+    attempt whose identity can still be read is not covered.
+    """
+    pending = (result or {}).get("pending_attempts") or []
+    return bool(pending) and (result or {}).get("state") == "termination-pending" \
+        and set(pending) <= set(result.get("unobservable_attempts") or [])
+
+
 def _agent_processes(meta, resources, *, terminal=False):
     agents, observed, _ = _classify_agent_processes(meta, resources, terminal=terminal)
     return agents, observed
@@ -1369,6 +1401,7 @@ def continue_close(value, *, jobs=None, grace=0.3, kill_wait=0.5, attempt_id=Non
     protected_resources = list(protected.values())
     rows = _rows(jobs, set(value["attempts"]))
     pending = []
+    unobservable = []
     # Reconstruct annotations after a crash between durable intent and registry.
     for aid in value["attempts"]:
         if aid not in rows:
@@ -1433,6 +1466,9 @@ def continue_close(value, *, jobs=None, grace=0.3, kill_wait=0.5, attempt_id=Non
             time.sleep(0.02)
         if not settled:
             pending.append(aid)
+            # Nothing was signalled for this row and its identity cannot be had here.
+            if fields[1] in OPEN and not sent and identity_unobservable(meta):
+                unobservable.append(aid)
     if not _drain_workflow(value, ledger, protected_resources, grace, kill_wait):
         pending.append("workflow:" + route["route_id"])
     resource_pending = (_stop_resources(value, resources, protected_resources, ledger) if stop_resources else set())
@@ -1454,7 +1490,8 @@ def continue_close(value, *, jobs=None, grace=0.3, kill_wait=0.5, attempt_id=Non
             pending.append("resource:" + resource["run_id"])
     if pending:
         return {"state": "termination-pending", "reason": NOTE, "pending_attempts": pending,
-                "resources": resource_states}
+                "resources": resource_states,
+                **({"unobservable_attempts": unobservable} if unobservable else {})}
     with ledger.lock():
         prior = settled_result(route, ledger)
         if prior:

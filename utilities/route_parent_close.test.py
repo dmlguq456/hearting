@@ -370,6 +370,51 @@ class ParentCloseTest(unittest.TestCase):
         self.assertEqual(fields[1], "open")
         self.assertNotIn("parent_close_settled", current)
 
+    def test_open_child_with_unconfirmable_identity_is_marked_and_never_signalled(self):
+        self.row("att-owner")  # the owner is already gone; only the child can remain
+        child = self.terminal_fail_stage(status="open", name="att-open-unobservable")
+        self.assertFalse(DC.authoritative_process_identities(child))
+        with mock.patch.object(CLOSE, "_signal") as signalled:
+            result = self.close()
+        self.assertEqual(result["state"], "termination-pending")
+        self.assertEqual(result["pending_attempts"], [child["attempt_id"]])
+        self.assertEqual(result["unobservable_attempts"], [child["attempt_id"]])
+        self.assertTrue(CLOSE.unobservable_pending(result))
+        signalled.assert_not_called()
+        fields, current = CLOSE._rows(self.jobs)[child["attempt_id"]]
+        self.assertEqual(fields[1], "open")
+        self.assertNotIn("parent_close_settled", current)
+
+    def test_open_child_with_a_transient_read_failure_is_not_marked(self):
+        self.row("att-owner")  # the owner is already gone; only the child can remain
+        child = self.terminal_fail_stage(status="open", name="att-open-transient")
+        transient = DC.ProcessGroupObservation("unverifiable", (), "procfs-environ:1:5")
+        with patch_split(DC, "attempt_tagged_descendants", return_value=transient):
+            result = self.close()
+        self.assertEqual(result["state"], "termination-pending")
+        self.assertIn(child["attempt_id"], result["pending_attempts"])
+        self.assertNotIn("unobservable_attempts", result)
+        self.assertFalse(CLOSE.unobservable_pending(result))
+
+    def test_open_child_with_an_identity_is_not_marked_and_keeps_its_stop(self):
+        owner = self.process("att-owner")
+        self.row("att-owner", process=owner)
+        worker = self.process("att-live-child")
+        child = self.row("att-live-child", parent="att-owner", process=worker)
+        self.assertTrue(DC.authoritative_process_identities(child))
+        self.assertFalse(CLOSE.identity_unobservable(child))
+        result = self.close()
+        self.assertNotIn("unobservable_attempts", result)
+        self.assertEqual(result["state"], "cancelled", result)
+        self.assertIsNotNone(worker.wait(timeout=5))
+
+    def test_pending_beyond_unobservable_children_is_not_parked(self):
+        self.assertFalse(CLOSE.unobservable_pending(None))
+        self.assertFalse(CLOSE.unobservable_pending({"state": "termination-pending", "pending_attempts": ["a", "workflow:r"],
+                                                     "unobservable_attempts": ["a"]}))
+        self.assertTrue(CLOSE.unobservable_pending({"state": "termination-pending", "pending_attempts": ["a"],
+                                                    "unobservable_attempts": ["a"]}))
+
     def test_terminal_namespace_without_receipt_stays_pending(self):
         owner = self.process("att-owner")
         self.row("att-owner", process=owner)
