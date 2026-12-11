@@ -2982,7 +2982,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
 // (` · ` stands between them); a piece wider than a row breaks at its spaces, a word wider than a
 // row ends in `…`. Short of `rows`, the pieces before the last go first, from the end backward, so
 // the closing key (the last piece) stays. Every popup's key line is this one rule.
-function keyRows(pieces,inner,{rows=Infinity,cellWidth}={}){
+function keyRows(pieces,inner,{rows=Infinity,cellWidth,keep=null}={}){
   const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
   const room=Math.max(1,inner);
   const word=w=>{if(measure(w)<=room)return w;let t='',u=0;for(const c of w){const n=measure(c);if(u+n>room-1)break;t+=c;u+=n;}return t+'…';};
@@ -2999,7 +2999,8 @@ function keyRows(pieces,inner,{rows=Infinity,cellWidth}={}){
   }
   const list=pieces.map(x=>String(x).trim()).filter(Boolean);
   let out=pack(list);
-  while(out.length>rows&&list.length>1){list.splice(list.length-2,1);out=pack(list);}
+  // (12-10: a piece `keep` names goes after every other, the memo board's `a` `c` `x`)
+  while(out.length>rows&&list.length>1){let at=list.length-2;while(keep&&at>=0&&keep(list[at]))at--;list.splice(at>=0?at:list.length-2,1);out=pack(list);}
   return rows>0?out.slice(-rows):[];
 }
 // 11-15 (popup design, 공통): one frame for every popup (the questions now; the routes, LAB and
