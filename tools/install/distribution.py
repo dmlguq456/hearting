@@ -4574,7 +4574,16 @@ class _LibprocProcess:
         words = read(self.number)
         return None if words is None else b"\0".join(words).decode("utf-8", "replace")
 
-    def paths(self) -> list[tuple[str, int | None]]:
+    def paths(self) -> list[tuple[str, int | None]] | None:
+        """As `_ProcEntry.paths`; None when the reads have not answered in time.
+
+        libproc fills a stat of the cwd and of each open file (`vn_stat`), so a
+        process working on a network mount that stopped answering stalls here.
+        """
+        answered, found = _answered(("paths", self.number), self._paths)
+        return found if answered else None
+
+    def _paths(self) -> list[tuple[str, int | None]]:
         found = [(_darwin_path(value), None)
                  for value in (self.reader.cwd(self.number), self.reader.executable(self.number))
                  if value]
@@ -4613,44 +4622,54 @@ def _darwin_path(value: str) -> str:
 # update's distribution lock and the dispatch admission locks, and the
 # scheduled job has no time bound: one such path held every lock until it
 # answered, asked again for each release (measured: 8 s per ask, 24 s for three).
+# The same holds for libproc's cwd and open-file reads and for following a
+# projected argv path to its pointer (review 2026-12-11).
 _PATH_ANSWER_SECONDS = 5.0
-_UNANSWERED_PATHS: set[str] = set()
-_PATH_WORKER: list = []  # the requests queue of the thread resolving paths now
+_UNANSWERED_PATHS: set = set()  # what did not answer: ("path", p), ("paths", pid), ("pointer", ps)
+_PATH_WORKER: list = []  # the requests queue of the thread answering now
 
 
-def _resolved(value: str) -> str | None:
-    """`os.path.realpath(value)`; on macOS None when it has not answered in time.
+def _answered(key: tuple, call) -> tuple[bool, object]:
+    """`(True, call())`; on macOS `(False, None)` when it has not answered in time.
 
-    A path that did not answer is not asked again in this process, and the
-    thread left waiting on it is a daemon. Linux resolves directly, as before.
+    The call runs on one daemon thread. A key that did not answer is not asked
+    again in this process; the thread left waiting on it stays behind, and the
+    next call gets a thread of its own. Linux calls directly, as before.
     """
     if sys.platform != "darwin":
-        return os.path.realpath(value)
-    if value in _UNANSWERED_PATHS:
-        return None
+        return True, call()
+    if key in _UNANSWERED_PATHS:
+        return False, None
     if not _PATH_WORKER:
         requests = queue.SimpleQueue()
 
         def serve() -> None:
             while True:
-                path, answer, done = requests.get()
+                asked, answer, done = requests.get()
                 try:
-                    answer.append(os.path.realpath(path))
+                    answer.append((True, asked()))
                 except Exception as exc:  # noqa: BLE001 - raised again by the asker
-                    answer.append(exc)
+                    answer.append((False, exc))
                 done.set()
 
         threading.Thread(target=serve, name="release-path-resolver", daemon=True).start()
         _PATH_WORKER.append(requests)
     answer, done = [], threading.Event()
-    _PATH_WORKER[0].put((value, answer, done))
+    _PATH_WORKER[0].put((call, answer, done))
     if not done.wait(_PATH_ANSWER_SECONDS):
-        _UNANSWERED_PATHS.add(value)
-        _PATH_WORKER.clear()  # the next path gets a thread of its own
-        return None
-    if isinstance(answer[0], Exception):
-        raise answer[0]
-    return answer[0]
+        _UNANSWERED_PATHS.add(key)
+        _PATH_WORKER.clear()
+        return False, None
+    succeeded, value = answer[0]
+    if not succeeded:
+        raise value
+    return True, value
+
+
+def _resolved(value: str) -> str | None:
+    """`os.path.realpath(value)`; on macOS None when it has not answered in time."""
+    answered, resolved = _answered(("path", value), lambda: os.path.realpath(value))
+    return resolved if answered else None
 
 
 @functools.cache
@@ -4722,7 +4741,8 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
     `sleep`, `ssh`) show no environment, so a release named only in such a
     process's environment is not seen. On Linux (12-10) 1 of 55 holds came from
     the environment alone, an opencode process -- a kind macOS does read. Also
-    macOS only: an argv path that does not answer (`_resolved`) keeps the
+    macOS only: a path read that does not answer (`_answered`: an argv path, the
+    cwd and open files libproc stats, a projected path's pointer) keeps the
     release instead of holding the update and its locks until it does.
     """
 
@@ -4779,7 +4799,10 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
         if (script and script.startswith(family)
                 and _resolved(script) == script):
             release_reference = True
-        for value, descriptor in process.paths():
+        paths = process.paths()
+        if paths is None:
+            return True, f"live-process:{process.pid}:path-unanswered"
+        for value, descriptor in paths:
             readable = True
             if process.pid == str(os.getpid()) and descriptor is not None:
                 exact = owned_fds.get(descriptor)
@@ -4827,7 +4850,12 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
                 if resolved != value and resolved.startswith(family):
                     projections.append(value)
             if projections:
-                targets = _projection_targets(process.started_at(), projections, family)
+                started = process.started_at()
+                answered, targets = _answered(
+                    ("pointer", tuple(projections)),
+                    lambda: _projection_targets(started, projections, family))
+                if not answered:
+                    return True, f"live-process:{process.pid}:path-unanswered"
                 if targets is None or real in targets:
                     return True, f"live-process:{process.pid}:unsealed-projection"
             # Started through `current` after a known move: it holds only the

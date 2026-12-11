@@ -17,6 +17,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 
 import contextlib
 import ctypes
+import fcntl
 import io
 from pathlib import Path
 import shutil
@@ -67,13 +68,15 @@ class Process:
     "none" (nothing reads: another user's process, measured, or one already gone).
     `withheld`: macOS gives argv but not the environment, as for its platform
     binaries (`/bin/zsh`, `/bin/sleep`, `ssh`: 402 of 454 own processes, 12-10).
+    `stalled`: "cwd" or "files" -- that libproc read waits on a network mount
+    that stopped answering (`FakeLibproc.answered`).
     """
 
     def __init__(self, *, argv=(b"python3",), env=(), cwd=None, exe=None, files=(),
-                 uid=UID, start=START, read="all", withheld=False):
+                 uid=UID, start=START, read="all", withheld=False, stalled=None):
         self.argv, self.env, self.cwd, self.exe = list(argv), list(env), cwd, exe
         self.files, self.uid, self.start, self.read = list(files), uid, start, read
-        self.withheld = withheld
+        self.withheld, self.stalled = withheld, stalled
 
 
 class FakeLibproc:
@@ -81,6 +84,12 @@ class FakeLibproc:
 
     def __init__(self, processes: dict[int, Process], listed: bool = True, estimate=None):
         self.processes, self.listed, self.estimate = processes, listed, estimate
+        self.answered, self.stalls = threading.Event(), []
+
+    def _stall(self, pid, process, read):
+        if process.stalled == read:
+            self.stalls.append((pid, read))
+            self.answered.wait(10)
 
     def _process(self, pid, identity=False):
         process = self.processes.get(ctypes.c_int(pid).value)  # a pid_t, as ctypes passes it
@@ -113,6 +122,7 @@ class FakeLibproc:
         if flavor == 3:
             raw = bsdinfo(pid, process.uid, process.start)
         elif flavor == 9 and process.cwd:
+            self._stall(pid, process, "cwd")
             raw = at(2352, 152, process.cwd)
         elif flavor == 1:
             raw = b"".join(struct.pack("=iI", fd, kind) for fd, kind, _path, _mode in process.files)
@@ -131,6 +141,7 @@ class FakeLibproc:
         found = [entry for entry in (process.files if process else ()) if entry[0] == fd]
         if not found or flavor != 2 or found[0][1] != 1:
             return 0
+        self._stall(pid, process, "files")
         return self._copy(buffer, at(1200, 176, found[0][2], found[0][3]), size)
 
     def sysctl(self, mib, _count, old, size, _new, _new_size):
@@ -153,6 +164,19 @@ class FakeLibproc:
 def as_macos(processes: dict[int, Process], *, listed: bool = True, reader=process_row):
     """Scan as macOS: libproc answers from `processes`, and there is no `/proc`."""
     fake = FakeLibproc(processes, listed)
+    with _macos_patches(fake, reader):
+        try:
+            yield fake
+        finally:
+            # A stalled read answers when the scene ends. Its thread finishes the
+            # process's other reads against this scene, not the next one.
+            fake.answered.set()
+            if fake.stalls:
+                time.sleep(0.2)
+
+
+@contextlib.contextmanager
+def _macos_patches(fake, reader):
     real_iterdir = Path.iterdir
 
     def iterdir(path):
@@ -378,27 +402,87 @@ class ReleaseLivenessTest(unittest.TestCase):
             self.assertEqual(self.held({self.pid: local, self.pid + 1: named}),
                              (True, f"live-process:{self.pid + 1}"))
 
-    def test_pruning_does_not_hold_its_locks_on_an_unanswered_path(self):
-        # Failed before the fix: about the stall times the releases, every lock held.
+    def _older_releases(self) -> list[Path]:
+        """Two releases older than `old`: the prune candidates (the two newest always stay)."""
         older = []
         for order, name in enumerate(("v0.8.0", "v0.9.0")):
             release = self.releases / name
-            (release / "utilities").mkdir(parents=True)
+            (release / "utilities").mkdir(parents=True, exist_ok=True)
             os.utime(release, (1_700_000_000 + order,) * 2)
             older.append(release)
         os.utime(self.old, (1_700_000_010,) * 2)
-        stalled = Process(argv=[b"/bin/zsh", b"/stalled/nas/project/run.sh"])
-        with unanswered("/stalled/") as asked, as_macos({self.pid: stalled}), \
-                contextlib.redirect_stderr(io.StringIO()) as stderr:
+        return older
+
+    def _prune_as_an_update(self, processes) -> tuple[float, str, list]:
+        """Prune inside the distribution lock, as an update does: (seconds, stderr, stalls)."""
+        with as_macos(processes) as fake, contextlib.redirect_stderr(io.StringIO()) as stderr:
             began = time.monotonic()
             with distribution._distribution_lock():
                 distribution._cleanup_releases({self.new})
             took = time.monotonic() - began
+            # Still inside the scene, so a stalled read still has not answered.
+            for lock in (distribution.state_root() / "distribution.lock",
+                         distribution.stable_state_root(os.environ) / "jobs.log.lock"):
+                with open(lock, "a+b") as handle:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises if held
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            return took, stderr.getvalue(), list(fake.stalls)
+
+    def test_pruning_does_not_hold_its_locks_on_an_unanswered_path(self):
+        # Failed before the fix: about the stall times the releases, every lock held.
+        older = self._older_releases()
+        stalled = Process(argv=[b"/bin/zsh", b"/stalled/nas/project/run.sh"])
+        with unanswered("/stalled/") as asked:
+            took, stderr, _stalls = self._prune_as_an_update({self.pid: stalled})
         self.assertLess(took, 3)
         self.assertEqual(len(asked), 1)
         self.assertTrue(all(release.is_dir() for release in (*older, self.old, self.new)))
         # The two newest stay as always; each older one is kept for the unanswered path.
-        self.assertEqual(stderr.getvalue().count(f"(live-process:{self.pid}:path-unanswered)"), 2)
+        self.assertEqual(stderr.count(f"(live-process:{self.pid}:path-unanswered)"), 2)
+
+    def test_a_libproc_path_read_that_does_not_answer_keeps_the_release(self):
+        # Failed before the fix (review 2026-12-11, 🟡1): libproc stats the cwd and each
+        # open file, so a process working on a stalled mount held the update and its locks.
+        older = self._older_releases()
+        work = str(self.base / "nas" / "project")
+        cases = {
+            "cwd": Process(argv=[b"/bin/zsh"], cwd=work, stalled="cwd"),
+            "open file": Process(argv=[b"/bin/sleep", b"600"], stalled="files",
+                                 files=[(5, 1, work + "/notes", stat.S_IFREG)]),
+        }
+        for read, process in cases.items():
+            with self.subTest(read), \
+                    mock.patch.object(distribution, "_PATH_ANSWER_SECONDS", 0.3, create=True):
+                took, stderr, stalls = self._prune_as_an_update({self.pid: process})
+                self.assertLess(took, 3)
+                self.assertEqual(len(stalls), 1)  # that pid is not asked again in the update
+                self.assertTrue(all(release.is_dir() for release in (*older, self.old, self.new)))
+                self.assertEqual(stderr.count(f"(live-process:{self.pid}:path-unanswered)"), 2)
+
+    def test_following_a_projected_path_that_does_not_answer_keeps_the_release(self):
+        # Failed before the fix (review 2026-12-11, 🟡4): the argv path answered, then
+        # following it to `current` stalled.
+        older = self._older_releases()
+        argv = [b"python3", str(self.data / "current" / "utilities" / "runner.py").encode()]
+        answered, asked = threading.Event(), []
+        real_moved_at = distribution._pointer_moved_at
+
+        def moved_at(pointer):
+            asked.append(str(pointer))
+            answered.wait(10)
+            return real_moved_at(pointer)
+
+        try:
+            with mock.patch.object(distribution, "_pointer_moved_at", moved_at), \
+                    mock.patch.object(distribution, "_PATH_ANSWER_SECONDS", 0.3, create=True):
+                took, stderr, _stalls = self._prune_as_an_update(
+                    {self.pid: Process(argv=argv, start=1)})
+        finally:
+            answered.set()
+        self.assertLess(took, 3)
+        self.assertEqual(len(asked), 1)
+        self.assertTrue(all(release.is_dir() for release in (*older, self.old, self.new)))
+        self.assertEqual(stderr.count(f"(live-process:{self.pid}:path-unanswered)"), 2)
 
     # -- the same table, on Linux ---------------------------------------------
     def _started(self, argv, **options):
