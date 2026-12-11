@@ -332,7 +332,8 @@ class HostList(Folder):
         self.assertEqual(out["refused"], [labels["popup_unread"]])
         self.assertEqual(out["again"], "list")
         self.assertEqual(out["unread"], ["평가 B 결과 표", "reports/table.md", "", "읽지 못함 · reports/table.md"])
-        self.assertEqual(out["noted"], ["저장함 · 감독 1에게 알림", "", "하는 중     [e9] 색인"])
+        # (12-10: what the last edit came to stands on the popup's top row, not among the rows that scroll: `popupNow`)
+        self.assertEqual(out["noted"], ["하는 중     [e9] 색인", "할 것       —", "기다리는 것 질문 0 · 요청 0 · q 질문판"])
 
 
 RECORDS_SCRIPT = r"""

@@ -603,24 +603,29 @@ Short of cells `작업`'s count goes first (12-02), then the dot; the count to a
   12-10 (part 3, the line keys; the person: "그리고 편집도 여전히 좀 번거롭고 말이야"): on the board's list `a` stands an input line right
   under the chosen item (after its detail lines; on a part's head or its `+N more ▸`, at that part's end; with nothing chosen or no board,
   at the first part's end, the board made from its template), `c` turns the chosen item's row into one filled with its words as written
-  (its indent, list mark and the end a change keeps left out, that end drawn dim after the words: the backend gives the words' place in the
-  line and the end's cells, the host reads no Markdown), `x` takes the item out with what the reading rule gives it (its indented lines and
+  (its indent, list mark and the end a change keeps left out, that end drawn dim after the words; asked of the backend when it opens, the
+  list carrying no line, only an item's key and, where it has detail lines, their digest; the host reads no Markdown; a tab is filled as one
+  blank; a line holding bytes that are not UTF-8 does not open, `e` edits it whole), `x` takes the item out with what the reading rule gives it (its indented lines and
   fenced block and the blank lines among them; a comment, a `#` title, a rule or a Setext underline between them stays, and `done` is the
   same) and `u` undoes the last `a`, `c` or `x` while the popup stands (on a board unchanged since, byte for byte, a line taken out back
   among the lines it left; else the line put in is taken out and the line changed set back, each only where it still reads as that edit
-  left it, and the line taken out goes back under the item before it, at its part's end, or as an add puts it). A part's head can be chosen
+  left it, and the line taken out goes back under the item before it, at its part's end, or as an add puts it; a line of the same words
+  put in its part meanwhile makes it `changed`). The undo is kept by the backend the popup holds while it stands (`heldRead`), never sent to
+  the host: `u` carries nothing, and a backend started anew has nothing to undo (`되돌릴 것이 없음`). A part's head can be chosen
   (the mark stands in front of it); `c` and `x` write only on an item. Each Enter (and `x`, `u`) is one write of the `board` operation's
   `line` step (`{op: add|change|drop|undo, part, anchor, text}`, `session_board.line_edit`), the command's own line edits: one lock, read
   again right before the write, one copy, 60 cells, the characters refused (a surrogate with no pair among them), the rule line put on top.
-  A line changed meanwhile is written nothing over (`그 줄이 그 사이 바뀜 · 다시 읽음`, the input line keeps its words), another line changed
-  is no conflict, and an add meets none (an anchor gone: its part's end). The list is read again, the line written chosen (its part opened
-  where it stands past five), and one line over the list says what came of it (`넣음 · 사용자 차례 · 감독 1에게 알림`, `고침 · …`, `끝냄:
+  A line changed meanwhile is written nothing over (`그 줄이 그 사이 바뀜 · 다시 읽음`, the input line keeps its words; a `c` then stands as
+  `+` at its part's end, `… · Enter는 새 줄로 넣음 · Esc 그만`, Enter putting its words in as a new line), another line changed is no
+  conflict, and an add meets none (an anchor gone: its part's end). The list is read again, the line written chosen (its part opened
+  where it stands past five), and the popup's top row, fixed over the rows that scroll, says what came of it (`넣음 · 사용자 차례 · 감독 1에게 알림`, `고침 · …`, `끝냄:
   <words> · u 되돌림`, `되돌림 · …`; the command's words where a part goes past five or the line is refused or cannot be written). Each write
   tells each steward once, that one line (what was done, its part and words); with none, nothing is told. The input line
   (`board-line.cjs`) is `  + words▏` with `32/60칸` at its right end (the caution yellow past 60: a long old line opened with `c` takes
   deletions only): letters, ←→ Home End Backspace Delete, Enter puts it in (nothing with no words or with `c`'s words unchanged), Esc
-  closes it alone; a paste's line break is one blank, a control and ESC are dropped, and it stops at 60 cells; the bytes are read as a
-  UTF-8 stream. What it counts and drops by is the backend's own (`session_board.measure`, asked with the board's first list), so its
+  closes it alone; a paste's line break is one blank, a control and ESC are dropped, and it stops at 60 cells (the paste mode is on while
+  it stands, whatever the native set); the bytes are read as a UTF-8 stream. What it counts and drops by is the backend's own
+  (`session_board.measure`, riding on the board's first list answer past its weighing), so its
   count is the backend's; the backend still judges the line it is sent (60 cells of the words as drawn, which Markdown marks may make
   fewer). While it stands every key is its own (`q` `e` `a` `c` `x` `u` `p` `f` are letters; ↑↓, PgUp/PgDn, the sections and a press
   elsewhere do nothing; only Esc and `✕` leave it), a board read again behind it keeps it with its words and caret (an anchor gone: at its

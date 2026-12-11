@@ -1865,8 +1865,8 @@ def _panel_board(binding, request):
         return session_board.open_board(root)
     if step == "line":
         done = session_board.line_edit(root, named[0], request.get("line"))
-        if not done.get("ok"):
-            return {**done, "note": session_board.line_note(done)}
+        if not done.get("ok") or done["what"] == "open":
+            return {**done, **({} if done.get("ok") else {"note": session_board.line_note(done)})}
         # (written: each steward is told this one line, once; a refusal or a line changed meanwhile tells no one)
         stewards, lost = session_panel.board_stewards(named[0]), False
         if stewards:
@@ -2206,10 +2206,6 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
     def lay(rows_of):
         return [[[text, style(key), cell_width(text)] for text, key in row if text] for row in rows_of]
     result = {"ok": True, "kind": kind, "rows": [], "styles": styles, "hits": [], "page": False}
-    if board and part == "list" and request.get("measure") is True:
-        # (12-10: what the board's input line counts and drops by, the backend's own; the host asks once and keeps it)
-        from fleet import session_board
-        result["measure"] = session_board.measure()
     if part != "fleet":
         result.update(title=view.get("title") or view.get("word") or "", has_doc=view.get("has_doc") is True)
     if part:
@@ -2398,7 +2394,13 @@ def _panel_popup(binding, request):
     colors, no_color = _paint_mode()
     harness, sid = binding["harness"], binding["sid"]
     if kind in ("status", "backlog", "board"):
-        return _status_popup(binding, request, columns, colors, no_color, kind)
+        answer = _status_popup(binding, request, columns, colors, no_color, kind)
+        if kind == "board" and request.get("part") == "list" and request.get("measure") is True and answer.get("ok"):
+            # (12-10: what the board's input line counts and drops by, the backend's own, asked once and kept by the host; it rides on
+            # the list's answer past its weighing, so a list that fits stands whatever it adds: the review of #2242 🔴2)
+            from fleet import session_board
+            answer = {**answer, "measure": session_board.measure()}
+        return answer
     if kind == "now":
         return _now_popup(binding, request, columns, colors, no_color)
     opened = request.get("open") if isinstance(request.get("open"), str) and len(request["open"]) <= 64 else ""

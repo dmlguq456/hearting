@@ -8,8 +8,8 @@
 // row was not cut has none, so there is nothing to open) and `more` (rows that stand under the item's row while the person has it
 // open: the backlog's indented lines; an item that has them can be opened as one whose row was cut can) or `lazy` (the same, the lines being asked for
 // when it is opened), or `link` (12-09: the memo board's item that ends in a link: Enter opens that file, the host asking for it by the key).
-// 12-10 (the memo board's line keys): `head` marks a part's head that can be chosen (the chosen mark stands in front of it, its row
-// having no slot), `name` its part's name, and `edit` what a line edit points at an item with (the host's, carried as it came).
+// 12-10 (the memo board's line keys): a part's head can be chosen (`h:<id>`: the chosen mark stands in front of it, its row having no
+// slot), and `check` is what, with its key, points a line edit at an item (carried as it came).
 // Keys and ids are short names, never the words themselves. This file
 // lays those out by the host's state and moves it. It reads
 // nothing, asks nothing and starts nothing: a state is `{sel, fold: Set of group ids, items: Set of item keys}`.
@@ -34,15 +34,15 @@ function layout(entries, state, { width = 0, measure = defaultMeasure } = {}) {
     const later = opened && entry.lazy ? (state.more && state.more[entry.key]) || [[{ text: '    ⠏', dim: true }]] : null;
     const below = entry.more || later;
     const own = opened && below ? [...shown, ...below] : shown;
-    if (entry.key) marks.push({ key: entry.key, at: rows.length, rows: own.length, group: entry.group || '', text: openable, open: opened, lazy: !!entry.lazy, link: !!entry.link,
-      ...(entry.head ? { head: true } : {}) });
+    if (entry.key) marks.push({ key: entry.key, at: rows.length, rows: own.length, group: entry.group || '', text: openable, open: opened, lazy: !!entry.lazy, link: !!entry.link });
     for (const row of own) rows.push(row);
   }
   const found = marks.find(m => m.key === state.sel), chosen = found || marks[0] || null;
   if (chosen) {
+    const head = chosen.key.startsWith('h:');
     for (let i = 0; i < chosen.rows; i++) {
-      const row = rows[chosen.at + i].map((part, j) => ({ ...part, tint: true, ...(i === 0 && j === 0 && !chosen.head ? { text: '▶ ', cells: 2 } : {}) }));
-      rows[chosen.at + i] = i === 0 && chosen.head ? [{ text: '▶ ', cells: 2, tint: true }, ...row] : row;
+      const row = rows[chosen.at + i].map((part, j) => ({ ...part, tint: true, ...(i === 0 && j === 0 && !head ? { text: '▶ ', cells: 2 } : {}) }));
+      rows[chosen.at + i] = i === 0 && head ? [{ text: '▶ ', cells: 2, tint: true }, ...row] : row;
     }
   }
   return { rows, marks, sel: chosen ? chosen.key : '', at: chosen ? chosen.at : 0, span: chosen ? chosen.rows : 0, fellBack: !found };
@@ -139,8 +139,7 @@ function entriesOf(result) {
     ...(typeof e.key === 'string' && e.key ? { key: e.key } : {}), ...(typeof e.group === 'string' ? { group: e.group } : {}),
     ...(e.when === 'open' ? { when: 'open' } : {}), ...(Array.isArray(e.alt) ? { alt: rowsIn(e.alt) } : {}),
     ...(typeof e.text === 'string' && e.text ? { text: e.text } : {}), ...(Array.isArray(e.more) && e.more.length ? { more: rowsIn(e.more) } : {}),
-    ...(e.lazy ? { lazy: true } : {}), ...(e.link === true ? { link: true } : {}), ...(e.head === true ? { head: true } : {}),
-    ...(typeof e.name === 'string' ? { name: e.name } : {}), ...(e.edit && typeof e.edit === 'object' ? { edit: e.edit } : {}) }));
+    ...(e.lazy ? { lazy: true } : {}), ...(e.link === true ? { link: true } : {}), ...(typeof e.check === 'string' ? { check: e.check } : {}) }));
 }
 
 module.exports = { layout, neighbour, jump, press, hits, runParts, rowsOf, entriesOf, wrap };

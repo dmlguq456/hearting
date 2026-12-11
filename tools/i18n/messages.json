@@ -990,6 +990,10 @@
    "en": "added",
    "ko": "넣음"
   },
+  "fleet.board.line.bytes": {
+   "en": "this line holds bytes that are not UTF-8, so c does not write it · edit the board whole with e",
+   "ko": "이 줄에는 UTF-8이 아닌 바이트가 있어 c로 고치지 않음 · e로 통째로 고치세요"
+  },
   "fleet.board.line.changed": {
    "en": "changed",
    "ko": "고침"
@@ -998,6 +1002,10 @@
    "en": "that line changed meanwhile · read again",
    "ko": "그 줄이 그 사이 바뀜 · 다시 읽음"
   },
+  "fleet.board.line.conflict_change": {
+   "en": "that line changed meanwhile · read again · Enter puts these words in as a new line · Esc stop",
+   "ko": "그 줄이 그 사이 바뀜 · 다시 읽음 · Enter는 새 줄로 넣음 · Esc 그만"
+  },
   "fleet.board.line.dropped": {
    "en": "done: {text}",
    "ko": "끝냄: {text}"
@@ -1005,6 +1013,10 @@
   "fleet.board.line.lost": {
    "en": "a notice was not queued",
    "ko": "알림을 등록하지 못함"
+  },
+  "fleet.board.line.no_undo": {
+   "en": "nothing to undo",
+   "ko": "되돌릴 것이 없음"
   },
   "fleet.board.line.told": {
    "en": "told {n} steward(s)",

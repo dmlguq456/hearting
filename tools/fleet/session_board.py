@@ -269,8 +269,10 @@ def board_entries(parts, width, line=None):
     one row per item, cut with ``…`` (its whole words come with it, to open in place) and ``›`` at the right end of an item with a
     link (Enter opens it); a part's items past ``PART_ITEMS`` stand only while its ``+N more ▸`` is open. With ``line``, an item's
     words are cut at ``line`` cells whether it has a link or not (``hearting run board`` draws the board as 60-cell lines).
-    12-10 (part 3, the popup's line keys): a part's head can be chosen (``h:<id>``, its ``name``, ``head``: the host puts the choice's
-    mark in front of it), and an item carries what a line edit points at it with and what `c` fills its input line with (``edit``)."""
+    12-10 (part 3, the popup's line keys): a part's head can be chosen (``h:<id>``: the host puts the choice's mark in front of it), and
+    an item with detail lines carries ``check``, their digest: its key (its part, its line as written, its order among the same lines
+    there) and that are what a line edit points at it with. Nothing else is added: the list answer weighs what it weighed (12-10, the
+    review of #2242 🔴2), and what `c` fills its input line with is asked when it opens (``line_edit``'s ``open``)."""
     from . import session_status as status
     width = max(8, int(width))
     out, over = [], over_row(counts(parts), width)
@@ -279,8 +281,7 @@ def board_entries(parts, width, line=None):
     for part in parts:
         items, gid = part["items"], part["id"]
         if part["name"]:
-            out.append({**status._entry([status._cut_row([(part["name"], "sect"), (" %d" % len(items), "dim")], width - 2)], key="h:" + gid),
-                        "name": part["name"], "head": True})
+            out.append(status._entry([status._cut_row([(part["name"], "sect"), (" %d" % len(items), "dim")], width - 2)], key="h:" + gid))
         for index, item in enumerate(items):
             later = index >= PART_ITEMS
             lead, room = [status._SLOT, ("· ", "dim")], width - (2 if item["link"] else 0)
@@ -292,9 +293,9 @@ def board_entries(parts, width, line=None):
             if item["link"]:
                 row = row + [(" " * (room - cells("".join(text for text, _key in row))), None), (" ›", "dim")]
             more = None if item["link"] else _detail_rows(item["more"], width)
-            out.append({**status._entry([row], key=item["key"], group=gid if later else None, when="open" if later else None,
-                                        text=item["text"] if cut and not item["link"] else None, more=more, link=bool(item["link"])),
-                        "edit": edit_of(item)})
+            entry = status._entry([row], key=item["key"], group=gid if later else None, when="open" if later else None,
+                                  text=item["text"] if cut and not item["link"] else None, more=more, link=bool(item["link"]))
+            out.append({**entry, "check": _check(item["more"])} if item["more"] else entry)
         if len(items) > PART_ITEMS:
             more = ui_text("fleet.board.more", n=len(items) - PART_ITEMS)
             out.append(status._entry([status._cut_row([status._SLOT, (more + " ▸", "soft")], width)], key="a:" + gid, group=gid,
@@ -822,17 +823,23 @@ def _parts_of(written):
     return (indent, mark) + _split_end(written[len(indent) + len(mark):])
 
 
-def edit_of(item):
-    """What the popup points at ``item`` with and fills `c`'s input line with (12-10, the review of #2239 🟡3): ``{raw, more, words,
-    end}``. ``raw`` and ``more`` are the item's line as written and its detail lines (a line edit checks both again right before it
-    writes); ``words`` ``[start, end)`` is where, in ``raw``, its words stand as written (its indent, list mark and the end a change
-    keeps left out), so the host fills its input line with the line's own words, never the words as drawn, and reads no Markdown;
-    ``end`` (where the line keeps one) is that end as the list draws it after the words (``text``, its ``cells``)."""
-    indent, mark, words, blank, end, _trail = _parts_of(item["raw"])
-    start = len(indent) + len(mark)
-    out = {"raw": item["raw"], "words": [start, start + len(words)]}
-    if item["more"]:
-        out["more"] = list(item["more"])
+def _check(more):
+    """The digest of an item's detail lines (``""`` for none): with its key, which is made of its line as written, what the popup's list
+    points at an item with (``board_entries``' ``check``; 12-10, the review of #2242 🔴2: no line itself is carried in the list)."""
+    from .session_status import _digest
+    return _digest(*more) if more else ""
+
+
+def _fill(text, item):
+    """What `c` fills its input line with (12-10, the review of #2239 🟡3), asked when it opens: ``{words, end}``, the item's words as
+    written (its indent, list mark and the end a change keeps left out; a tab one blank, so the words filled can be written) and that
+    end as the list draws it after the words (``text``, ``cells``). None where the item's line on the board ``text`` holds bytes that
+    are not UTF-8: writing it anew would change bytes nobody touched (the review of #2242 🟡4; `e` edits it whole)."""
+    line = text.splitlines()[item["line"]]
+    if re.search("[\udc80-\udcff]", line):
+        return None
+    _indent, _mark, words, blank, end, _trail = _parts_of(item["raw"])
+    out = {"words": words.replace("\t", " ")}
     if end:
         whole, alone = _item(words + blank + end, 0, "")["text"], _item(words, 0, "")["text"] if words else ""
         drawn = {"text": whole[len(alone):] if whole.startswith(alone) else "", "cells": max(0, cells(whole) - cells(alone))}
@@ -970,11 +977,30 @@ def _sign(text):
     return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
 
 
-def _match(parts, key, raw, more):
-    """The item ``key`` names in ``parts``, its line still ``raw`` as written and its detail lines still ``more``; else None (sian
-    §3.6: the line is checked on the board read right before the write, not trusted to the key)."""
-    item = find(parts, key) if isinstance(key, str) else None
-    return item if item is not None and item["raw"] == raw and isinstance(more, (list, tuple)) and item["more"] == list(more) else None
+def _same(parts, item):
+    """How many items of ``item``'s part are written as its line is."""
+    return next(sum(found["raw"] == item["raw"] for found in part["items"]) for part in parts if any(found is item for found in part["items"]))
+
+
+def _match(parts, point):
+    """The item ``point`` names in ``parts``, else None (sian §3.6: the line is checked on the board read right before the write, never
+    trusted to the key, which is made of its part, its line as written and its order among the same lines there). ``point`` is ``{key,
+    check}`` as the popup's list gives it (``_check``), ``{key, raw, more}`` as the command reads an item, and an undo's own adds
+    ``same``: as many lines of those words in its part as it left, so a line of the same words put in meanwhile is never taken for it
+    (12-10, the review of #2242 🟡2: where it cannot be told, ``changed``)."""
+    item = find(parts, point["key"]) if isinstance(point, dict) and isinstance(point.get("key"), str) else None
+    if item is None or not ("check" in point or "raw" in point):
+        return None
+    if "check" in point and point["check"] != _check(item["more"]):
+        return None
+    if "raw" in point and (item["raw"] != point["raw"] or not isinstance(point.get("more"), (list, tuple)) or item["more"] != list(point["more"])):
+        return None
+    return None if "same" in point and point["same"] != _same(parts, item) else item
+
+
+def _point(parts, item):
+    """An undo's pointer at ``item`` (``_match``)."""
+    return {"key": item["key"], "raw": item["raw"], "more": list(item["more"]), "same": _same(parts, item)}
 
 
 def _where(after, at):
@@ -983,35 +1009,24 @@ def _where(after, at):
     return {"key": found[1]["key"], "group": found[0]["id"], "index": found[2]} if found else {}
 
 
-def _undo(op, old, new, **record):
-    """What undoes a line edit (12-10, sian §3.6 `u`), as words the popup holds while it stands and hands back (``undo_line``):
-    ``sign`` the board it wrote, ``patch`` the lines that turn it back into the board it read (the line put in taken out, the
-    one taken out put back where it stood, among the lines it left, a rule line it put on top taken off), and how to undo it on a
-    board changed since (``record``). Kept in ASCII escapes where the board holds bytes that are not UTF-8."""
-    before, after = (template() if old is None else old).splitlines(keepends=True), new.splitlines(keepends=True)
-    patch = [[i1, i2, before[j1:j2]] for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, after, before).get_opcodes() if tag != "equal"]
-    record = {"op": op, "sign": _sign(new), "patch": patch, **record}
-    words = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-    try:
-        words.encode("utf-8")
-    except UnicodeEncodeError:
-        words = json.dumps(record, separators=(",", ":"))
-    return words
+def _part_of(parts, item):
+    return next(p for p in parts if any(found is item for found in p["items"]))
 
 
-def _add(text, block, named=None, group=None, after=None, first=False, more=()):
+def _add(text, block, named=None, group=None, after=None, first=False, more=(), patched=None):
     """``(new text, answer)``: the lines ``block`` (an item's line, then any detail lines of its, as written) put in ``text`` (None: no
-    board, made from the template first), else ``(None, refusal)``. They go right under the item ``after`` names (``(key, raw,
-    more)``: after its detail lines) where it still reads so; else, with ``first``, before the first item of the part ``group`` (an id)
-    or ``named``; else after the last line that part holds (never above a code block or words it would take for its own detail); the
-    first part with a name where neither is given; a part ``named`` that is not there is made at the board's end. Written only where
-    the board then reads as before with that one item more (``_only``)."""
+    board, made from the template first), else ``(None, refusal)``. They go right under the item ``after`` names (``_match``: after its
+    detail lines) where it still reads so; else, with ``first``, before the first item of the part ``group`` (an id) or ``named``; else
+    after the last line that part holds (never above a code block or words it would take for its own detail); the first part with a
+    name where neither is given; a part ``named`` that is not there is made at the board's end. Written only where the board then reads
+    as before with that one item more (``_only``). ``patched`` (an undo's, on a board unchanged since) is the board to write instead,
+    checked the same way."""
     made = text is None
     text = template() if made else text
     lines, parts = text.splitlines(keepends=True), parse(_readable(text))
     eol = _eol(lines)
-    anchor = _match(parts, *after) if after else None
-    found = [next(p for p in parts if any(i is anchor for i in p["items"]))] if anchor is not None else []
+    anchor = _match(parts, after) if after else None
+    found = [_part_of(parts, anchor)] if anchor is not None else []
     found = found or ([p for p in parts if p.get("id") == group] if group else []) or (
         named_parts(parts, named) if named is not None else [p for p in parts if p["name"]][:1] or parts[:1])
     if found:
@@ -1039,25 +1054,33 @@ def _add(text, block, named=None, group=None, after=None, first=False, more=()):
         for written in block:
             _put(lines, len(lines), written, eol)
     lines, headed = (lines, False) if made else _headed(text, lines, eol)
-    new = "".join(lines)
+    new = "".join(lines) if patched is None else patched
     later = parse(_readable(new))
     if not _only(parts, later, at, "add", line=_readable(block[0]), new_part=named if not found else None, more=more):
         return None, {"ok": False, "reason": "not-read"}
     count = len(((named_parts(later, name) if name else [p for p in later if not p["name"]]) or [{"items": []}])[0]["items"])
-    return new, {"part": name, "count": count, "made": made, "headed": headed, "new_part": bool(named is not None and not found),
-                 **_where(later, at)}
+    return new, {"part": name, "count": count, "made": made and patched is None, "headed": headed and patched is None,
+                 "new_part": bool(named is not None and not found), **_where(later, at)}
 
 
-def add_line(root, words, part=None, link=None, cwd=None, after=None, group=None):
+def _kept(root, answer, remember):
+    """``answer`` without the undo it carries, kept as this backend's memory of the board's last edit where ``remember`` (the popup's)."""
+    undo = answer.pop("_undo", None)
+    if remember and undo and answer.get("ok"):
+        _UNDO[board_path(root)] = undo
+    return answer
+
+
+def add_line(root, words, part=None, link=None, cwd=None, after=None, group=None, remember=False):
     """Put one item in: after the last line of the part named ``part`` (the first part with a name without one; a part that is not
     there is made at the board's end), its words ``words`` and ``[›](link)`` after them. A board that is not there is made from the
-    template first. 12-10 (the popup's `a`): with ``after`` (``(key, raw, more)`` of an item), right under that item and its detail
-    lines while it still reads so, else at its part's end; ``group`` (a part's id) names the part before ``part`` does. An added line
-    meets no conflict: a board changed meanwhile is read again and the line put in that one. It is written only where the board then
-    reads as before with this one item more (``_only``). ``{ok, path, part, count, made, headed, new_part, changed, text, key, group,
-    index, undo}`` (``count`` the items of the part now; ``key``, ``group`` and ``index`` the new item's), else ``{ok: False, reason,
-    …}`` (``_body``'s, the part's name as words are, ``not-read`` where the line would not be read as that one item where it goes, or
-    ``_write``'s)."""
+    template first. 12-10 (the popup's `a`): with ``after`` (``_match``'s pointer at an item), right under that item and its detail lines
+    while it still reads so, else at its part's end; ``group`` (a part's id) names the part before ``part`` does; ``remember`` keeps its
+    undo (``undo_line``). An added line meets no conflict: a board changed meanwhile is read again and the line put in that one. It is
+    written only where the board then reads as before with this one item more (``_only``). ``{ok, path, part, count, made, headed,
+    new_part, changed, text, key, group, index}`` (``count`` the items of the part now; ``key``, ``group`` and ``index`` the new item's),
+    else ``{ok: False, reason, …}`` (``_body``'s, the part's name as words are, ``not-read`` where the line would not be read as that one
+    item where it goes, or ``_write``'s)."""
     named = " ".join(str(part).split()) if isinstance(part, str) and part.strip() else None
     if named is not None:
         # (12-10, the review of #2239 🟡4: a line break in the part's name is one as in the words, before any other character)
@@ -1067,67 +1090,68 @@ def add_line(root, words, part=None, link=None, cwd=None, after=None, group=None
     body, refused = _body(root, cwd, words, link)
     if refused:
         return {"ok": False, "path": board_path(root), **refused}
-    line = "- " + body
 
     def change(text):
-        new, answer = _add(text, [line], named=named, group=group if isinstance(group, str) else None, after=after)
+        new, answer = _add(text, ["- " + body], named=named, group=group if isinstance(group, str) else None, after=after)
         if new is None:
             return None, answer
-        record = {"item": [answer.get("key"), _readable(line), []], "part": answer["part"], "text": _item(body, 0, "")["text"]}
-        return new, {**answer, "text": record["text"], "undo": _undo("add", text, new, **record)}
-    return _write(root, change)
+        later = parse(_readable(new))
+        item = find(later, answer["key"])
+        return new, {**answer, "text": item["text"],
+                     "_undo": {"op": "add", "before": template() if text is None else text, "sign": _sign(new), "item": _point(later, item)}}
+    return _kept(root, _write(root, change), remember)
 
 
-def _drop(text, key, raw, more):
-    """``(new text, answer)``: the item ``key`` names taken out of ``text`` with what the reading rule gives it (its line, its
-    indented lines and its fenced block, and the blank lines among them); a comment, a ``#`` title, a rule or a Setext underline
-    between them stays (12-10, the review of #2239 🟡2: every other byte kept). ``(None, changed)`` where the item is gone or written
-    otherwise."""
+def _drop(text, point, patched=None):
+    """``(new text, answer)``: the item ``point`` names taken out of ``text`` with what the reading rule gives it (its line, its indented
+    lines and its fenced block, and the blank lines among them); a comment, a ``#`` title, a rule or a Setext underline between them
+    stays (12-10, the review of #2239 🟡2: every other byte kept). ``(None, changed)`` where the item is gone or written otherwise.
+    ``patched`` (an undo's) is the board to write instead, checked the same way."""
     parts = parse(_readable(text)) if text is not None else []
-    item = _match(parts, key, raw, more)
+    item = _match(parts, point)
     if item is None:
         return None, {"ok": False, "reason": "changed"}
     lines = text.splitlines(keepends=True)
     eol = _eol(lines)
-    gone = sorted(set(item["own"]) | {n for n in item["blank"] if n < item["end"]})
+    gone = _gone(item)
     bom = 0 in gone and lines[0].startswith("﻿")
-    taken = [lines[n][len("﻿") if bom and n == 0 else 0:].rstrip("\r\n") for n in gone]
     for n in reversed(gone):
         del lines[n]
     lines[:0] = ["﻿"] if bom else []              # (a byte order mark stays the board's first character)
     lines, headed = _headed(text, lines, eol)
-    new = "".join(lines)
+    new = "".join(lines) if patched is None else patched
     at = _order(parts, item)
     if not _only(parts, parse(_readable(new)), at, "drop"):
         return None, {"ok": False, "reason": "not-read"}
-    part = next(p for p in parts if any(found is item for found in p["items"]))
-    place = part["items"].index(item)
-    prev = part["items"][place - 1] if place else None
-    record = {"lines": taken, "raw": item["raw"], "more": list(item["more"]), "line": item["line"], "part": {"id": part["id"], "name": part["name"]},
-              "prev": [prev["key"], prev["raw"], list(prev["more"])] if prev else None, "text": item["text"]}
-    return new, {"part": part["name"], "text": item["text"], "removed": len(gone), "headed": headed, "record": record}
+    return new, {"part": _part_of(parts, item)["name"], "text": item["text"], "removed": len(gone), "headed": headed and patched is None,
+                 "_undo": {"op": "drop", "before": text, "sign": _sign(new), "line": item["line"]}}
 
 
-def drop_line(root, key, raw, more):
+def _gone(item):
+    """The lines ``x`` takes out with ``item``: the ones the reading rule gives it and the blank lines among them."""
+    return sorted(set(item["own"]) | {n for n in item["blank"] if n < item["end"]})
+
+
+def drop_line(root, key, raw, more, remember=False):
     """Take the item ``key`` names (``parse``'s: its part, its line as written and its order among the same lines there) out, with
     its detail lines (an older board's indented ones and fenced block; 12-10: only what the reading rule gives it, a comment or a
     title among them stays), where its line still reads ``raw`` and its detail lines ``more`` (the item's as it was read). ``changed``
     where it is gone or written otherwise now: nothing is written (another line changed meanwhile is no conflict). ``{ok, path,
-    part, text, removed, headed, changed, undo}``: ``removed`` the lines taken out, its own and the detail's."""
-    def change(text):
-        new, answer = _drop(text, key, raw, more)
-        if new is None:
-            return None, answer
-        record = answer.pop("record")
-        return new, {**answer, "undo": _undo("drop", text, new, **record)}
-    return _write(root, change)
+    part, text, removed, headed, changed}``: ``removed`` the lines taken out, its own and the detail's."""
+    return _drop_line(root, {"key": key, "raw": raw, "more": more}, remember)
 
 
-def _change(root, cwd, text, key, raw, more, words, link=None, written=None):
-    """``(new text, answer)``: the item ``key`` names written anew in ``text`` (``change_line``), or with ``written`` its line set to
-    that line as written (a change undone); ``(None, refusal)`` else."""
+def _drop_line(root, point, remember):
+    return _kept(root, _write(root, lambda text: _drop(text, point)), remember)
+
+
+def _change(root, cwd, text, point, words, link=None, written=None, patched=None):
+    """``(new text, answer)``: the item ``point`` names written anew in ``text`` (``change_line``), or with ``written`` its line set to
+    that line as written (a change undone); ``(None, refusal)`` else: ``changed``, ``bytes`` where the line holds bytes that are not
+    UTF-8 (12-10, the review of #2242 🟡4: none is written anew), ``_body``'s, ``not-read``. ``patched`` (an undo's) is the board to
+    write instead, checked the same way."""
     parts = parse(_readable(text)) if text is not None else []
-    item = _match(parts, key, raw, more)
+    item = _match(parts, point)
     if item is None:
         return None, {"ok": False, "reason": "changed"}
     lines = text.splitlines(keepends=True)
@@ -1135,8 +1159,10 @@ def _change(root, cwd, text, key, raw, more, words, link=None, written=None):
     lead = "﻿" if item["line"] == 0 and old.startswith("﻿") else ""
     was = old[len(lead):len(old.rstrip("\r\n"))]                 # (the line as its bytes are, not as it reads)
     if written is None:
+        if re.search("[\udc80-\udcff]", was):
+            return None, {"ok": False, "reason": "bytes"}
         indent, mark, _words, blank, end, trail = _parts_of(was)
-        # (the blanks before the end as written; none written, one only where the words would end it as a picture's `!` or a `\`)
+        # (the blanks before the end as written; none written, one only where the words would end it as a picture's `!` or a `\\`)
         blank = blank or (" " if isinstance(words, str) and words.strip().endswith(("!", "\\")) else "")
         body, refused = _body(root, cwd, words, link, end=end if link is None else None, blank=blank)
         if refused:
@@ -1146,149 +1172,118 @@ def _change(root, cwd, text, key, raw, more, words, link=None, written=None):
         written = indent + mark + body + (trail if link is None else "")
     lines[item["line"]] = lead + written + old[len(old.rstrip("\r\n")):]
     lines, headed = _headed(text, lines, _eol(lines))
-    new = "".join(lines)
+    new = "".join(lines) if patched is None else patched
     later, at = parse(_readable(new)), _order(parts, item)
     if not _only(parts, later, at, "change", line=_readable(written)):
         return None, {"ok": False, "reason": "not-read"}
-    part = next(p for p in parts if any(found is item for found in p["items"]))
-    where = _where(later, at)
-    return new, {"part": part["name"], "headed": headed, "text": _at(later, at)[1]["text"], **where,
-                 "record": {"item": [where.get("key"), _readable(written), list(item["more"])], "line": was, "part": part["name"],
-                            "text": item["text"]}}
+    now = _at(later, at)[1]
+    return new, {"part": _part_of(parts, item)["name"], "headed": headed and patched is None, "text": now["text"], **_where(later, at),
+                 "_undo": {"op": "change", "before": text, "sign": _sign(new), "item": _point(later, now), "line": item["line"]}}
 
 
 def change_line(root, key, raw, more, words, link=None, cwd=None):
     """Write the item ``key`` names, where its line still reads ``raw`` and its detail lines ``more``, anew: ``words`` in place of its
     words, its indent, list mark (none for a line of plain words), detail lines and line break kept. With ``link`` None the line's
     end stays as written (a link, a web address or a picture, not checked again, and the blanks before it and after it; 12-10: the
-    popup's `c` fills its input line with the words as written, ``edit_of``); ``""`` takes it off, a path puts that link there
-    (checked as an add's). ``changed`` where the item is gone or written otherwise now: nothing is written (another line changed
-    meanwhile is no conflict). ``{ok, path, part, headed, changed, text, key, group, index, undo}``, else ``_body``'s reasons and
-    ``not-read``."""
-    def change(text):
-        new, answer = _change(root, cwd, text, key, raw, more, words, link)
-        if new is None:
-            return None, answer
-        record = answer.pop("record")
-        return new, {**answer, "undo": _undo("change", text, new, **record)}
-    return _write(root, change)
+    popup's `c` fills its input line with the words as written, ``_fill``); ``""`` takes it off, a path puts that link there (checked
+    as an add's). ``changed`` where the item is gone or written otherwise now: nothing is written (another line changed meanwhile is no
+    conflict). ``{ok, path, part, headed, changed, text, key, group, index}``, else ``_body``'s reasons, ``bytes`` and ``not-read``."""
+    return _change_line(root, {"key": key, "raw": raw, "more": more}, words, link, cwd, False)
 
 
-def _record(words):
-    """The undo ``_undo`` wrote, checked as words handed back: a dict of the shape a line edit gives, else None."""
-    try:
-        record = json.loads(words) if isinstance(words, str) and len(words) <= 4 * TEXT_LIMIT else None
-    except ValueError:
-        return None
-    strings = lambda value: isinstance(value, list) and all(isinstance(v, str) for v in value)  # noqa: E731
-    pointer = lambda value: (isinstance(value, list) and len(value) == 3 and isinstance(value[0], str)  # noqa: E731
-                             and isinstance(value[1], str) and strings(value[2]))
-    if (not isinstance(record, dict) or record.get("op") not in ("add", "change", "drop") or not isinstance(record.get("sign"), str)
-            or not isinstance(record.get("patch"), list) or not isinstance(record.get("text"), str)
-            or not all(isinstance(p, list) and len(p) == 3 and type(p[0]) is int and type(p[1]) is int and strings(p[2]) for p in record["patch"])):
-        return None
-    if record["op"] in ("add", "change") and not (pointer(record.get("item")) and isinstance(record.get("part"), str)):
-        return None
-    if record["op"] == "change" and not isinstance(record.get("line"), str):
-        return None
-    part = record.get("part")
-    if record["op"] == "drop" and not (strings(record.get("lines")) and record["lines"] and isinstance(record.get("raw"), str)
-                                       and strings(record.get("more")) and type(record.get("line")) is int and isinstance(part, dict)
-                                       and isinstance(part.get("id"), str) and isinstance(part.get("name"), str)
-                                       and (record.get("prev") is None or pointer(record.get("prev")))):
-        return None
-    return record
+def _change_line(root, point, words, link, cwd, remember):
+    return _kept(root, _write(root, lambda text: _change(root, cwd, text, point, words, link)), remember)
 
 
-def _patched(lines, patch):
-    """``lines`` with each ``[from, to, lines]`` of ``patch`` (in order) put in place of ``lines[from:to]``; None where it does not fit."""
-    out, at = [], 0
-    for begin, end, put in patch:
-        if not at <= begin <= end <= len(lines):
-            return None
-        out += lines[at:begin] + put
-        at = end
-    return "".join(out + lines[at:])
+# 12-10 (sian §3.6 `u`; the review of #2242 🔴1 · 🟡1): what undoes the last line edit the popup wrote on each board, kept by this
+# backend, the one the popup holds while it stands (``host.cjs`` ``heldRead``): never sent to the host, so nothing the host sends is
+# written back, whatever its size. A backend started anew has none. No file holds it.
+_UNDO = {}
 
 
-def undo_line(root, undo):
-    """Undo one line edit (12-10, sian §3.6 `u`: the popup's last `a`, `c` or `x` while it stands) from ``undo``, the words that edit
-    answered. It is a line edit as the others are (the same lock, read again right before the write, one copy, ``_only``). On the board
-    that edit wrote, unchanged since, the board is put back as it read, byte for byte (a line taken out stands again where it
-    stood, among the lines it left). On a board changed since: the line put in is taken out and the line changed is set back as it
-    was written, each only where it still reads as that edit left it (else ``changed``: nothing is written); the line taken out is
-    put back with its detail lines right under the item before it where that still reads so (before its part's first item where it
-    was the first), else at its part's end, else as an add puts it (its part made at the board's end). ``{ok, path, part, text,
-    changed, key, group, index}`` (the item that stands again or anew), else ``{ok: False, reason}``."""
-    record, path = _record(undo), board_path(root)
+def undo_line(root):
+    """Undo the last line edit the popup wrote on this board through this backend (`u`), a line edit as the others are (the same lock,
+    read again right before the write, one copy). On the board that edit wrote, unchanged since, the board is put back as it read,
+    byte for byte; on a board changed since, the line put in is taken out and the line changed set back, each only where it still reads
+    as that edit left it (as many lines of its words in its part as it left: else ``changed``), and the line taken out goes back with
+    its detail lines right under the item before it where that still reads so (before its part's first item where it was the first),
+    else at its part's end, else as an add puts it. Both ways are checked by the one check of the edit that undoes it (``_drop``,
+    ``_change``, ``_add``): only the lines that edit touched are written. ``no-undo`` where there is nothing to undo. ``{ok, path, part,
+    text, changed, key, group, index}`` (the item that stands again or anew), else ``{ok: False, reason}``."""
+    path = board_path(root)
+    record = _UNDO.get(path)
     if record is None:
-        return {"ok": False, "reason": "invalid", "path": path}
-    op = record["op"]
+        return {"ok": False, "reason": "no-undo", "path": path}
 
     def change(text):
-        said = {"part": record["part"]["name"] if op == "drop" else record["part"], "text": record["text"]}
-        if text is not None and _sign(text) == record["sign"]:
-            new = _patched(text.splitlines(keepends=True), record["patch"])
-            now = parse(_readable(text))
-            if new is None:
-                return None, {"ok": False, "reason": "not-read"}
-            later = parse(_readable(new))
-            if op == "drop":
-                item = next((i for p in later for i in p["items"] if i["line"] == record["line"]), None)
-                at = _order(later, item) if item is not None else -1
-                fits = item is not None and _only(now, later, at, "add", line=record["raw"], more=record["more"])
-                return (new, {**said, **_where(later, at)}) if fits else (None, {"ok": False, "reason": "not-read"})
-            item = _match(now, *record["item"])
-            at = _order(now, item) if item is not None else -1
-            if op == "add":
-                fits = item is not None and _only(now, later, at, "drop")
-                return (new, said) if fits else (None, {"ok": False, "reason": "not-read"})
-            fits = item is not None and _only(now, later, at, "change", line=_readable(record["line"]))
-            return (new, {**said, **_where(later, at)}) if fits else (None, {"ok": False, "reason": "not-read"})
-        if text is None and op != "drop":
+        before = record["before"]
+        patched = before if text is not None and _sign(text) == record["sign"] else None
+        then = parse(_readable(before))
+        item = next((i for p in then for i in p["items"] if i["line"] == record.get("line")), None)
+        if text is None and record["op"] != "drop" or item is None and record["op"] != "add":
             return None, {"ok": False, "reason": "changed"}
-        if op == "add":
-            new, answer = _drop(text, *record["item"])
-        elif op == "change":
-            new, answer = _change(root, None, text, *record["item"], None, written=record["line"])
-        else:
-            part = record["part"]
-            new, answer = _add(text, record["lines"], named=part["name"] or None, group=part["id"], after=record["prev"],
-                               first=record["prev"] is None, more=record["more"])
-        if new is None:
-            return None, answer
-        return new, {**said, **{k: answer[k] for k in ("key", "group", "index", "headed", "made") if k in answer}}
-    return _write(root, change)
+        if record["op"] == "add":
+            return _drop(text, record["item"], patched=patched)
+        if record["op"] == "change":
+            old = before.splitlines()[record["line"]]
+            return _change(None, None, text, record["item"], None, written=old[1:] if old.startswith("﻿") else old, patched=patched)
+        lines, part = before.splitlines(), _part_of(then, item)
+        place = part["items"].index(item)
+        new, answer = _add(text, [lines[n][1 if n == 0 and lines[n].startswith("﻿") else 0:] for n in _gone(item)],
+                           named=part["name"] or None, group=part["id"], after=_point(then, part["items"][place - 1]) if place else None,
+                           first=not place, more=item["more"], patched=patched)
+        return new, {**answer, "text": item["text"]}
+    answer = _write(root, change)
+    answer.pop("_undo", None)
+    if answer.get("ok") or answer.get("reason") in ("changed", "not-read"):
+        _UNDO.pop(path, None)                          # (one undo, the last edit's; a busy board keeps it for another `u`)
+    return answer
+
+
+def _open(root, point):
+    """`c` opening on the item ``point`` names: ``{ok, words, end, link}`` (``_fill``), else ``changed`` (gone or written otherwise
+    since the list was read) or ``bytes``. Nothing is written."""
+    path = board_path(root)
+    try:
+        raw, _sign_ = _read(root)
+    except OSError:
+        return {"ok": False, "reason": "board-unreadable", "path": path}
+    if raw is not None and len(raw) > TEXT_LIMIT:
+        return {"ok": False, "reason": "board-big", "path": path}
+    text = None if raw is None else raw.decode("utf-8", "surrogateescape")
+    item = _match(parse(_readable(text)), point) if text is not None else None
+    fill = None if item is None else _fill(text, item)
+    if fill is None:
+        return {"ok": False, "reason": "changed" if item is None else "bytes", "path": path}
+    return {"ok": True, "path": path, "link": bool(item["link"]), **fill}
 
 
 def line_edit(root, cwd, line):
-    """The `board` operation's ``line`` step (12-10, sian §3.6): the popup's `a`, `c`, `x` and `u`, through the line edits above (the
-    command's own: one lock, read again right before the write, one copy, the 60 cells and the characters refused). ``line`` is
-    ``{op: add|change|drop|undo, part: {id, name}, anchor: {key, raw, more}, text, undo}`` as JSON brought it: whatever it holds is
-    answered, ``{ok: False, reason}`` where it is no such step or the words are refused, and nothing is written then. The answer's
-    ``what`` is the step."""
+    """The `board` operation's ``line`` step (12-10, sian §3.6): the popup's `c` opening (``open``) and its `a`, `c`, `x` and `u`, through
+    the line edits above (the command's own: one lock, read again right before the write, one copy, the 60 cells and the characters
+    refused). ``line`` is ``{op: open|add|change|drop|undo, part: {id}, anchor: {key, check}, text}`` as JSON brought it: whatever it
+    holds is answered, ``{ok: False, reason}`` where it is no such step or the words are refused, and nothing is written then. ``u``
+    carries nothing: the undo is this backend's own (``undo_line``). The answer's ``what`` is the step."""
     path = board_path(root)
-    if not isinstance(line, dict) or line.get("op") not in ("add", "change", "drop", "undo"):
+    if not isinstance(line, dict) or line.get("op") not in ("open", "add", "change", "drop", "undo"):
         return {"ok": False, "reason": "invalid", "path": path}
     op, anchor = line["op"], line.get("anchor")
-    pointer = None
-    if isinstance(anchor, dict) and isinstance(anchor.get("key"), str) and isinstance(anchor.get("raw"), str):
-        more = anchor.get("more", [])
-        if isinstance(more, list) and all(isinstance(m, str) for m in more):
-            pointer = (anchor["key"], anchor["raw"], more)
+    point = ({"key": anchor["key"], "check": anchor["check"]} if isinstance(anchor, dict) and isinstance(anchor.get("key"), str)
+             and isinstance(anchor.get("check"), str) else None)
+    part = line.get("part") if isinstance(line.get("part"), dict) else {}
     if op == "undo":
-        answer = undo_line(root, line.get("undo"))
+        answer = undo_line(root)
     elif op == "add":
-        part = line.get("part") if isinstance(line.get("part"), dict) else {}
-        name = part.get("name") if isinstance(part.get("name"), str) and part.get("name").strip() else None
-        group = part.get("id") if isinstance(part.get("id"), str) else None
-        answer = add_line(root, line.get("text"), part=name, cwd=cwd, after=pointer, group=group)
-    elif pointer is None:
+        answer = add_line(root, line.get("text"), cwd=cwd, after=point, group=part.get("id") if isinstance(part.get("id"), str) else None,
+                          remember=True)
+    elif point is None:
         answer = {"ok": False, "reason": "changed", "path": path}
+    elif op == "open":
+        answer = _open(root, point)
     elif op == "change":
-        answer = change_line(root, *pointer, line.get("text"), cwd=cwd)
+        answer = _change_line(root, point, line.get("text"), None, cwd, True)
     else:
-        answer = drop_line(root, *pointer)
+        answer = _drop_line(root, point, True)
     return {**answer, "what": op}
 
 
@@ -1305,15 +1300,19 @@ def refusal(answer):
 
 REFUSALS = {"one-line": "board.run.one_line", "link": "board.run.link", "not-read": "board.run.not_read", "busy": "board.run.busy",
             "board-big": "board.run.big", "changed": "board.run.changed", "control": "board.run.control",
-            "board-unwritten": "board.run.unwritten", "invalid": "board.run.nothing"}
+            "board-unwritten": "board.run.unwritten", "invalid": "board.run.nothing", "bytes": "fleet.board.line.bytes",
+            "no-undo": "fleet.board.line.no_undo"}
 
 
 def line_note(answer, stewards=0, lost=False):
     """The one line over the popup's list after a line step (12-10, sian §4.3): ``넣음 · 사용자 차례 · 감독 1에게 알림``, ``고침 · …``,
     ``끝냄: <words> · u 되돌림``, ``되돌림 · …``, with the command's word where a part goes past five; ``그 줄이 그 사이 바뀜 · 다시
-    읽음`` where the line changed meanwhile, and the command's words for any other refusal."""
+    읽음`` where the line changed meanwhile (for `c`, that its words go in as a new line on Enter), and the command's words for any other
+    refusal."""
     if not answer.get("ok"):
-        return ui_text("fleet.board.line.conflict") if answer.get("reason") == "changed" else refusal(answer)
+        if answer.get("reason") == "changed":
+            return ui_text("fleet.board.line.conflict_change" if answer.get("what") == "change" else "fleet.board.line.conflict")
+        return refusal(answer)
     what, part = answer.get("what"), answer.get("part") or ui_text("board.run.no_part")
     if what == "drop":
         said = [ui_text("fleet.board.line.dropped", text=answer.get("text", ""))]

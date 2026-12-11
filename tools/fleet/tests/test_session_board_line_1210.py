@@ -86,7 +86,7 @@ class Folder(unittest.TestCase):
         for name in ("options", "rerank", "eval-a", "eval-b", "index-v3"):
             (self.root / "reports" / (name + ".md")).write_text("# %s\n" % name, encoding="utf-8")
         self.board = self.root / "board.md"
-        for patch in (mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}),
+        for patch in (mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}), mock.patch.dict(session_board._UNDO, clear=True),
                       mock.patch.object(session_status, "_root", lambda cwd, now: str(self.root) if Path(cwd) == self.cwd else None)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -97,11 +97,15 @@ class Folder(unittest.TestCase):
     def read(self):
         return self.board.read_bytes().decode("utf-8")
 
-    def item(self, part, words, nth=1):
-        """The popup's pointer at an item as it reads now: ``{key, raw, more}`` (its list entry's ``edit``)."""
+    def found(self, part, words, nth=1):
         parts = session_board.read_parts(str(self.root))
-        found = [item for p in parts if p["name"] == part for item in p["items"] if item["text"] == words][nth - 1]
-        return {"key": found["key"], "raw": found["raw"], "more": found["more"]}
+        return [item for p in parts if p["name"] == part for item in p["items"] if item["text"] == words][nth - 1]
+
+    def item(self, part, words, nth=1):
+        """The popup's pointer at an item as it reads now: ``{key, check}`` (its list entry's key and ``check``)."""
+        found = self.found(part, words, nth)
+        entry = next(e for e in session_board.board_entries(session_board.read_parts(str(self.root)), 92) if e.get("key") == found["key"])
+        return {"key": found["key"], "check": entry.get("check", "")}
 
     def part(self, name):
         found = next(p for p in session_board.read_parts(str(self.root)) if p["name"] == name)
@@ -112,9 +116,9 @@ class Folder(unittest.TestCase):
         with mock.patch.object(session_panel, "board_stewards", lambda cwd: list(stewards)):
             return session_shell._panel_board({"harness": "claude", "sid": ME}, {"cwd": str(self.cwd), "step": "line", "line": line})
 
-    def entry(self, key):
-        """The board's list entry ``key`` as the popup gets it (its ``edit``: what `c` fills its input line with)."""
-        return next(e for e in session_board.board_entries(session_board.read_parts(str(self.root)), 92) if e.get("key") == key)
+    def fill(self, anchor):
+        """What `c` fills its input line with, asked as it opens (``open``)."""
+        return self.line({"op": "open", "anchor": anchor})
 
     def run_board(self, *args):
         env = {**os.environ, "AGENT_ARTIFACT_ROOT": str(self.root), "FLEET_NOW_LANG": "ko"}
@@ -144,11 +148,10 @@ class LineStep(Folder):
         answer = self.line({"op": "add", "anchor": stale, "part": self.part("마감"), "text": "그래도 넣음"})
         self.assertEqual((answer["ok"], answer["part"]), (True, "마감"))
         self.assertEqual(self.read(), OLD.replace("- A\n", "- A 고침\n").replace("- B\n", "- B\n- 그래도 넣음\n"))
-        # A part gone: as the command's add, a new part of that name at the board's end.
-        answer = self.line({"op": "add", "part": {"id": "gone", "name": "사라진 칸"}, "text": "새 칸의 줄"})
-        self.assertEqual((answer["ok"], answer["new_part"]), (True, True))
-        self.assertTrue(self.read().endswith("- C\n\n## 사라진 칸\n- 새 칸의 줄\n"))
-        self.assertIn("새 칸을 판 끝에 만듦", answer["note"])
+        # A part gone (an id the board no longer has): as the command's add with no part, the first part's end.
+        answer = self.line({"op": "add", "part": {"id": "gone"}, "text": "칸 없는 줄"})
+        self.assertEqual((answer["ok"], answer["part"], answer["new_part"]), (True, "마감", False))
+        self.assertIn("- 그래도 넣음\n- 칸 없는 줄\n", self.read())
         # No board: made from the template first, the line in its first part.
         self.board.unlink()
         made = self.line({"op": "add", "text": "12-12 중간 발표"})
@@ -162,8 +165,7 @@ class LineStep(Folder):
         for words, new in (("링크 줄", "링크 줄 고침"), ("별 항목", "별 항목 고침"), ("번호 항목", "번호 항목 고침"), ("맨 줄 글도 항목", "맨 줄 글 고침"),
                            ("라벨 줄 표", "라벨 고침")):
             item = self.item("칸", words)
-            fill = self.entry(item["key"])["edit"]
-            self.assertEqual(item["raw"][fill["words"][0]:fill["words"][1]], words.replace(" 표", ""))
+            self.assertEqual(self.fill(item)["words"], words.replace(" 표", ""))
             answer = self.line({"op": "change", "anchor": item, "text": new})
             self.assertEqual((answer["ok"], answer["note"]), (True, "고침 · 칸"), words)
         self.assertEqual(self.read(), HEAD + ("## 칸\n- 링크 줄 고침 [›](reports/options.md)\n  자세한 줄\n  ```\n  code\n  ```\n* 별 항목 고침\n"
@@ -186,13 +188,13 @@ class LineStep(Folder):
                     "change": {"op": "change", "anchor": item, "text": "A 고침"}, "drop": {"op": "drop", "anchor": item}}[op]
             done = self.line(line)
             self.assertNotEqual(self.read(), OLD, op)
-            undone = self.line({"op": "undo", "undo": done["undo"]})
+            undone = self.line({"op": "undo"})
             self.assertEqual((undone["ok"], undone["what"], undone["note"]), (True, "undo", "되돌림 · 마감"), op)
             self.assertEqual(self.read(), OLD, op)
         # `x` then `u`: the item stands again where it stood, chosen again (its key, its index in its part).
         self.write(OLD)
         done = self.line({"op": "drop", "anchor": self.item("마감", "A")})
-        undone = self.line({"op": "undo", "undo": done["undo"]})
+        undone = self.line({"op": "undo"})
         self.assertEqual((undone["index"], session_board.find(session_board.read_parts(str(self.root)), undone["key"])["text"]), (0, "A"))
         # A board with no rule line: the first edit puts it on top, its undo takes it off again (the first bytes).
         bare = OLD[len(HEAD):]
@@ -200,7 +202,7 @@ class LineStep(Folder):
             self.write(bare)
             done = self.line({"op": "drop", "anchor": self.item("마감", "B")} if op == "drop" else {"op": "add", "text": "더함"})
             self.assertTrue(done["headed"] and self.read().startswith(HEAD), op)
-            self.line({"op": "undo", "undo": done["undo"]})
+            self.line({"op": "undo"})
             self.assertEqual(self.read(), bare, op)
 
     def test_5_a_conflict_is_only_that_line_changed(self):
@@ -209,9 +211,10 @@ class LineStep(Folder):
         # That line changed meanwhile: nothing written, the popup says so.
         self.write(OLD.replace("- A\n", "- A 다른 세션\n"))
         before = self.board.read_bytes()
-        for line in ({"op": "change", "anchor": a, "text": "A 고침"}, {"op": "drop", "anchor": a}):
+        for line, note in (({"op": "change", "anchor": a, "text": "A 고침"}, "그 줄이 그 사이 바뀜 · 다시 읽음 · Enter는 새 줄로 넣음 · Esc 그만"),
+                           ({"op": "drop", "anchor": a}, "그 줄이 그 사이 바뀜 · 다시 읽음")):
             answer = self.line(line)
-            self.assertEqual((answer["ok"], answer["reason"], answer["note"]), (False, "changed", "그 줄이 그 사이 바뀜 · 다시 읽음"))
+            self.assertEqual((answer["ok"], answer["reason"], answer["note"]), (False, "changed", note))
             self.assertEqual(self.board.read_bytes(), before)
         # Another line changed meanwhile: no conflict.
         answer = self.line({"op": "change", "anchor": b, "text": "B 고침"})
@@ -220,30 +223,30 @@ class LineStep(Folder):
         # An undo of a line changed since: nothing written.
         self.write(self.read().replace("- B 고침\n", "- B 또 고침\n"))
         before = self.board.read_bytes()
-        self.assertEqual(self.line({"op": "undo", "undo": answer["undo"]})["reason"], "changed")
+        self.assertEqual(self.line({"op": "undo"})["reason"], "changed")
         self.assertEqual(self.board.read_bytes(), before)
         # An undo of `x` on a board changed since (another line): back right under the item before it, with its detail lines.
         self.write(OLD)
         done = self.line({"op": "drop", "anchor": self.item("마감", "B")})
         self.write(self.read().replace("- C\n", "- C 다른 세션\n"))
-        self.assertTrue(self.line({"op": "undo", "undo": done["undo"]})["ok"])
+        self.assertTrue(self.line({"op": "undo"})["ok"])
         self.assertEqual(self.read(), OLD.replace("- C\n", "- C 다른 세션\n"))
         # The item before it gone: at its part's end; its part gone: a new part of its name at the board's end.
         self.write(OLD)
         done = self.line({"op": "drop", "anchor": self.item("마감", "A")})
         self.write(self.read().replace("- B\n", ""))
-        self.line({"op": "undo", "undo": done["undo"]})
+        self.line({"op": "undo"})
         self.assertEqual(self.read(), OLD.replace("- A\n  a 자세한 줄\n- B\n", "- A\n  a 자세한 줄\n"))
         self.write(OLD)
         done = self.line({"op": "drop", "anchor": self.item("차례", "C")})
         self.write(self.read().replace("\n## 차례\n", "\n"))
-        self.assertTrue(self.line({"op": "undo", "undo": done["undo"]})["ok"])
+        self.assertTrue(self.line({"op": "undo"})["ok"])
         self.assertEqual(self.read(), OLD)
         # The first item of its part, its part still there: before the part's first item.
         self.write(OLD)
         done = self.line({"op": "drop", "anchor": self.item("마감", "A")})
         self.write(self.read().replace("- C\n", "- C 다른 세션\n"))
-        self.line({"op": "undo", "undo": done["undo"]})
+        self.line({"op": "undo"})
         self.assertEqual(self.read(), OLD.replace("- C\n", "- C 다른 세션\n"))
 
     def test_6_two_lines_of_the_same_words_in_a_part(self):
@@ -279,7 +282,7 @@ class LineStep(Folder):
             after = self.board.read_bytes()
             self.assertTrue(after.startswith(b"\xef\xbb\xbf<!--") and after.endswith(b"\r\n- \xc3\r\n- \xec\x9c\xbc \xe2\x80"), line)
             self.assertIn(b"- \xeb\x91\x98 \xff\xfe\r\n", after)
-            self.line({"op": "undo", "undo": done["undo"]})
+            self.line({"op": "undo"})
             self.assertEqual(self.board.read_bytes(), board, line)
             json.dumps(done, ensure_ascii=False).encode("utf-8")        # (an answer the host reads: no byte that is not UTF-8 in it)
 
@@ -313,7 +316,7 @@ class ReviewOf2239(Folder):
         self.write(OLD)
         before = self.board.read_bytes()
         a = self.item("마감", "A")
-        for raw in ('{"op":"add","text":"\\ud800"}', '{"op":"add","text":"ok","part":{"id":"x","name":"\\udfff 칸"}}',
+        for raw in ('{"op":"add","text":"\\ud800"}', '{"op":"add","text":"ok \\udfff","part":{"id":"\\udfff"}}',
                     '{"op":"change","anchor":%s,"text":"new\\udcff"}' % json.dumps(a), '{"op":"add","text":"a\\ud83d"}'):
             answer = session_shell._panel_board({"harness": "claude", "sid": ME},
                                                 {"cwd": str(self.cwd), "step": "line", "line": json.loads(raw)})
@@ -323,7 +326,14 @@ class ReviewOf2239(Folder):
             self.assertEqual(self.board.read_bytes(), before, raw)
         self.assertEqual((session_board.refused_char("\ud800"), session_board.refused_char("a\udcffb")), ("U+D800", "U+DCFF"))
         self.assertEqual(session_board.add_line(str(self.root), "\ud800")["reason"], "control")
-        self.assertEqual(session_board.change_line(str(self.root), a["key"], a["raw"], a["more"], "new\udcff")["reason"], "control")
+        self.assertEqual(session_board.add_line(str(self.root), "ok", part="\udfff 칸")["reason"], "control")   # (the command's part name)
+        # A pointer holding one answers as an item that is not there: nothing written, no error.
+        for anchor in ({"key": "i:\ud800", "check": ""}, {"key": a["key"], "check": "\udcff"}):
+            answer = self.line({"op": "change", "anchor": anchor, "text": "x"})
+            self.assertEqual((answer["ok"], answer["reason"]), (False, "changed"))
+            json.dumps(answer, ensure_ascii=False).encode("utf-8")
+        raw = self.found("마감", "A")
+        self.assertEqual(session_board.change_line(str(self.root), raw["key"], raw["raw"], raw["more"], "new\udcff")["reason"], "control")
         self.assertEqual(self.board.read_bytes(), before)
         # An emoji (a pair), ZWJ and ZWNJ stay taken.
         self.assertIsNone(session_board.refused_char("가족 \U0001F468‍\U0001F469‍\U0001F467 ‌"))
@@ -339,7 +349,7 @@ class ReviewOf2239(Folder):
         answer = self.line({"op": "drop", "anchor": self.item("칸", "A")})
         self.assertEqual((answer["ok"], answer["removed"], answer["note"]), (True, 8, "끝냄: A · 딸린 7줄도 · u 되돌림"))
         self.assertEqual(self.read(), kept)
-        self.line({"op": "undo", "undo": answer["undo"]})
+        self.line({"op": "undo"})
         self.assertEqual(self.read(), board)
         done = self.run_board("done", "A")
         self.assertEqual((done.returncode, done.stdout), (0, "지움 · 칸 · A · 딸린 7줄도\n"))
@@ -358,10 +368,11 @@ class ReviewOf2239(Folder):
         expected = board
         for n, (line, fill, end) in enumerate(zip(lines, fills, ends)):
             item = next(i for i in session_board.read_parts(str(self.root))[0]["items"] if i["line"] == n + 2)
-            edit = self.entry(item["key"])["edit"]
-            self.assertEqual((item["raw"][edit["words"][0]:edit["words"][1]], edit.get("end")), (fill, end), line)
+            anchor = {"key": item["key"], "check": ""}
+            opened = self.fill(anchor)
+            self.assertEqual((opened["words"], opened.get("end")), (fill, end), line)
             new = fill.replace("글", "말", 1) if "글" in fill else fill.replace("칸", "줄")
-            answer = self.line({"op": "change", "anchor": {"key": item["key"], "raw": item["raw"], "more": item["more"]}, "text": new})
+            answer = self.line({"op": "change", "anchor": anchor, "text": new})
             self.assertTrue(answer["ok"], line)
             expected = expected.replace(line, line.replace(fill, new))
             self.assertEqual(self.read(), expected, line)       # (that one character the only byte changed, every other as it was)
@@ -386,6 +397,125 @@ class ReviewOf2239(Folder):
         refused = self.run_board("add", "칸 이름", "--part", "새\n칸")
         self.assertEqual((refused.returncode, refused.stdout), (1, "글 한 줄만 받습니다(비었거나 줄바꿈이 있음). 쓰지 않음\n"))
         self.assertEqual(self.board.read_bytes(), before)
+
+
+class Fix1(Folder):
+    """The review of #2242 (12-10, RV-PR2242-1119): the undo is the backend's own; the list carries no line; the same words; bytes that
+    are not UTF-8; a tab."""
+
+    def test_26_no_undo_comes_from_the_host_and_a_big_one_is_undone(self):
+        """(1) The review's forged records (a line outside the item, a control, 0xFF, a surrogate; sign right or wrong) change nothing:
+        `u` carries no record and undoes only this backend's own last edit. A backend started anew has none. An item with 40 KiB of detail
+        lines comes back whole."""
+        base = HEAD + "## A\n- a1\n<!-- keep me -->\n- a2\n\n## B\n- b1\n"
+        sign = session_board._sign(base)
+        lines = base.splitlines(keepends=True)
+        cmt = lines.index("<!-- keep me -->\n")
+        a1, a2 = (session_board.find(session_board.parse(base), self.item_key(base, words)) for words in ("a1", "a2"))
+        forged = [{"op": "add", "sign": sign, "text": "", "part": "A", "item": [a2["key"], a2["raw"], []], "patch": [[cmt, cmt + 2, ["<!-- \x1b]0;pwn\x07 -->\n"]]]},
+                  {"op": "add", "sign": sign, "text": "", "part": "A", "item": [a2["key"], a2["raw"], []], "patch": [[0, 1, []], [cmt, cmt + 2, []]]},
+                  {"op": "change", "sign": "0", "text": "", "part": "A", "item": [a1["key"], a1["raw"], []], "patch": [], "line": "- a1\x1b[2J\x07"},
+                  {"op": "change", "sign": "0", "text": "", "part": "A", "item": [a1["key"], a1["raw"], []], "patch": [], "line": "- a1\udcff"},
+                  {"op": "change", "sign": "0", "text": "", "part": "A", "item": [a1["key"], a1["raw"], []], "patch": [], "line": "- a1\ud800"}]
+        for record in forged:
+            self.write(base)
+            answer = self.line({"op": "undo", "undo": json.dumps(record)})
+            self.assertEqual((answer["ok"], answer["reason"], answer["note"]), (False, "no-undo", "되돌릴 것이 없음"))
+            self.assertEqual(self.read(), base)
+            # After a real edit, a record sent along changes nothing of what `u` does: the edit alone is undone, to the first bytes.
+            done = self.line({"op": "add", "text": "더한 줄"})
+            self.assertNotIn("undo", done)                                    # (no undo leaves the backend)
+            self.assertTrue(self.line({"op": "undo", "undo": json.dumps(record)})["ok"])
+            self.assertEqual(self.read(), base)
+        # A backend started anew (this one's memory gone): nothing to undo, nothing written.
+        self.line({"op": "drop", "anchor": self.item("A", "a1")})
+        after = self.board.read_bytes()
+        session_board._UNDO.clear()
+        self.assertEqual(self.line({"op": "undo"})["reason"], "no-undo")
+        self.assertEqual(self.board.read_bytes(), after)
+        # 40 KiB of detail lines: `x` then `u` (nothing of it travels: the request is the step's name).
+        big = HEAD + "## A\n- 큰 항목\n```\n" + "".join("자세한 줄 %05d %s\n" % (n, "x" * 40) for n in range(760)) + "```\n- 뒤\n"
+        self.assertGreater(len(big.encode()), 40 * 1024)
+        self.write(big)
+        done = self.line({"op": "drop", "anchor": self.item("A", "큰 항목")})
+        self.assertEqual((done["ok"], done["removed"]), (True, 763))
+        self.assertTrue(self.line({"op": "undo"})["ok"])
+        self.assertEqual(self.read(), big)
+
+    def item_key(self, board, words):
+        return next(i["key"] for p in session_board.parse(board) for i in p["items"] if i["text"] == words)
+
+    def test_27_the_four_heavy_boards_list_as_on_main(self):
+        """(2) The list carries no line of the board (a part's head key, an item's key, its detail lines' digest where it has them): the
+        review's four boards near 48 KiB still list at 92, 100 and 196 cells, and `measure` rides past the weighing."""
+        def fill(unit, limit=session_board.TEXT_LIMIT - 200):
+            out, n = HEAD, 0
+            while True:
+                piece = ("\n## 칸 %d\n" % n if n % 5 == 0 else "") + unit(n)
+                if len((out + piece).encode()) > limit:
+                    return out
+                out, n = out + piece, n + 1
+        shapes = {"ko13": lambda n: "- 가나다라마바사아자차가나다 %d\n" % n, "ko20-link": lambda n: "- " + "가나다라마바사아자차" * 2 + " %d [›](reports/options.md)\n" % n,
+                  "ko20": lambda n: "- " + "가나다라마바사아자차" * 2 + " %d\n" % n, "ascii60": lambda n: "- " + "abcdefghij" * 6 + " %d\n" % n}
+        for tag, unit in shapes.items():
+            self.write(fill(unit))
+            for columns in (92, 100, 196):
+                with mock.patch.object(session_shell, "_popup_view_model", side_effect=AssertionError("no Fleet collection")):
+                    answer = session_shell._panel_popup({"harness": "claude", "sid": ME}, {"kind": "board", "columns": columns, "cwd": str(self.cwd),
+                                                                                         "routes": [], "part": "list", "measure": True})
+                self.assertIn("list", answer, (tag, columns))
+                self.assertEqual(sorted(answer["measure"]), ["cells", "refuse", "wide", "zero"])
+                weight = len(json.dumps({"id": 0, **{k: v for k, v in answer.items() if k != "measure"}}, ensure_ascii=False).encode())
+                self.assertLessEqual(weight, session_shell.BACKLOG_ANSWER_BYTES, (tag, columns))
+                self.assertTrue(all(set(e) <= {"rows", "key", "group", "when", "text", "more", "link", "check", "alt"} for e in answer["list"]))
+        # An item with detail lines carries their digest, one without carries nothing more.
+        self.write(OLD)
+        entries = session_board.board_entries(session_board.read_parts(str(self.root)), 92)
+        self.assertEqual([e.get("check") for e in entries if str(e.get("key", "")).startswith("i:")],
+                         [session_board._check(["  a 자세한 줄"]), None, None])
+
+    def test_28_a_line_of_the_same_words_put_in_meanwhile(self):
+        """(3) Another session puts a line of the same words in the same part meanwhile: `u` of `a` or `c` cannot tell which is its own
+        and writes nothing (`changed`); `c` and `x` on a line whose same words grew in number are refused as well."""
+        for op in ("add", "change"):
+            self.write(OLD)
+            done = self.line({"op": "add", "anchor": self.item("마감", "A"), "text": "같은 줄"} if op == "add" else
+                             {"op": "change", "anchor": self.item("마감", "B"), "text": "같은 줄"})
+            self.assertTrue(done["ok"])
+            self.write(self.read().replace("## 마감\n", "## 마감\n- 같은 줄\n"))     # (above it, the same words)
+            before = self.board.read_bytes()
+            answer = self.line({"op": "undo"})
+            self.assertEqual((answer["ok"], answer["reason"], answer["note"]), (False, "changed", "그 줄이 그 사이 바뀜 · 다시 읽음"), op)
+            self.assertEqual(self.board.read_bytes(), before, op)
+        # Undone where nothing came between: the line is its own.
+        self.write(OLD)
+        self.line({"op": "change", "anchor": self.item("마감", "B"), "text": "같은 줄"})
+        self.assertTrue(self.line({"op": "undo"})["ok"])
+        self.assertEqual(self.read(), OLD)
+
+    def test_29_a_line_with_bytes_that_are_not_utf8(self):
+        """(5) `c` does not open on such a line (`e` edits it whole), nor writes it; `x` and its `u` keep every byte."""
+        board = HEAD.encode() + "## 칸\n- 좋은 줄\n- 깨진 \xff 줄\n- 끝\n".encode("utf-8", "surrogateescape").replace(b"\xc3\xbf", b"\xff")
+        self.write(board)
+        bad = self.item("칸", "깨진 � 줄")
+        answer = self.line({"op": "open", "anchor": bad})
+        self.assertEqual((answer["ok"], answer["reason"], answer["note"]), (False, "bytes", "이 줄에는 UTF-8이 아닌 바이트가 있어 c로 고치지 않음 · e로 통째로 고치세요"))
+        answer = self.line({"op": "change", "anchor": bad, "text": "깨진 ? 줄"})
+        self.assertEqual((answer["ok"], answer["reason"]), (False, "bytes"))
+        self.assertEqual(self.board.read_bytes(), board)
+        self.assertEqual(self.fill(self.item("칸", "좋은 줄"))["words"], "좋은 줄")
+        self.assertTrue(self.line({"op": "drop", "anchor": bad})["ok"])
+        self.assertEqual(self.board.read_bytes(), board.replace(b"- \xea\xb9\xa8\xec\xa7\x84 \xff \xec\xa4\x84\n", b""))
+        self.assertTrue(self.line({"op": "undo"})["ok"])
+        self.assertEqual(self.board.read_bytes(), board)
+
+    def test_30_a_line_with_a_tab_in_it(self):
+        """(8) `c` fills a tab as one blank, so the words it fills can be written."""
+        self.write(HEAD + "## 칸\n- 탭이\t든 줄\n")
+        anchor = self.item("칸", "탭이 든 줄")
+        self.assertEqual(self.fill(anchor)["words"], "탭이 든 줄")
+        self.assertTrue(self.line({"op": "change", "anchor": anchor, "text": "탭이 든 줄 고침"})["ok"])
+        self.assertEqual(self.read(), HEAD + "## 칸\n- 탭이 든 줄 고침\n")
 
 
 class Notices(RealPrompt, Folder):
@@ -427,7 +557,7 @@ class Notices(RealPrompt, Folder):
         # A change, a line taken out and an undo: one notice each to each steward, what was done and the line's words in it.
         changed, _ends = self.step({"op": "change", "anchor": self.item("마감", "B"), "text": "B 고침"})
         dropped, _ends = self.step({"op": "drop", "anchor": self.item("차례", "C")})
-        undone, _ends = self.step({"op": "undo", "undo": dropped["undo"]})
+        undone, _ends = self.step({"op": "undo"})
         self.assertEqual([a["note"] for a in (changed, dropped, undone)],
                          ["고침 · 마감 · 감독 3에게 알림", "끝냄: C · u 되돌림 · 감독 3에게 알림", "되돌림 · 차례 · 감독 3에게 알림"])
         said = [text[len(body):] for _h, _s, text in self.told()]
@@ -456,8 +586,6 @@ checkout, root, cwd, stewards, page = sys.argv[1], sys.argv[2], sys.argv[3], jso
 sys.path[:0] = [checkout + "/tools", checkout + "/utilities"]
 from fleet import session_board, session_panel, session_status
 import session_shell
-request = json.loads(sys.stdin.read())
-op = request.pop("op")
 facts = {"sessions": [("e9", "색인 v3 전환", "실패 문서 재시도"), ("d2", "재순위 비교", "지연 표 정리")], "steps": [("e9", "실패 312건 처리 방침 받기")],
          "questions": 1, "requests": 0, "routes": 2, "prs": [41]}
 view = {"word": "STATUS", "has_doc": True, "campaign": "alpha", "age": "", "title": "STATUS alpha", "path": page, "slot": "", "watch": []}
@@ -468,14 +596,20 @@ with mock.patch.object(session_status, "_root", lambda c, now: root if os.path.r
         mock.patch.object(session_shell, "_peer_message", lambda *a: type("Steward", (), {})()), \
         mock.patch.object(session_shell, "_popup_view_model", lambda *a: None), \
         mock.patch.object(session_board, "gather", lambda *a: facts):
-    answer = session_shell._panel_board({"harness": "claude", "sid": "%s"}, request) if op == "board" else \
-        session_shell._panel_popup({"harness": "claude", "sid": "%s"}, request)
-sys.stdout.write(json.dumps(answer, ensure_ascii=False))
+    for line in sys.stdin:                      # (a request a line, as the backend reads them: one held backend answers many)
+        request = json.loads(line)
+        op, rid = request.pop("op"), request.pop("id", None)
+        request.pop("binding", None)
+        answer = session_shell._panel_board({"harness": "claude", "sid": "%s"}, request) if op == "board" else \
+            session_shell._panel_popup({"harness": "claude", "sid": "%s"}, request)
+        sys.stdout.write(json.dumps({"id": rid, **answer}, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
 """ % (ME, ME)
 
 # The host's own code: its popup, list and key functions cut from ``host.cjs`` and run in a ``vm`` with the real ``panel-view.cjs``,
-# ``status-list.cjs`` and ``board-line.cjs``; ``readAction`` is the backend's real answer (``DRIVER``). ``frame()`` is the popup as the
-# terminal shows it (rows of text, the frame round them), ``cell(row, col)`` the character at a screen place.
+# ``status-list.cjs`` and ``board-line.cjs``; ``readAction`` is the backend's real answer (``DRIVER``), and ``heldRead`` is the host's own,
+# its backend the same driver held for the popup (a request a line). ``frame()`` is the popup as the terminal shows it (rows of text, the
+# frame round them), ``cell(row, col)`` the character at a screen place; ``settle()`` waits for every answer asked for.
 HARNESS = r"""
 const fs=require('node:fs'),vm=require('node:vm'),cp=require('node:child_process'),assert=require('node:assert/strict');
 const input=JSON.parse(fs.readFileSync(0,'utf8')),dir=input.dir,src=fs.readFileSync(dir+'/host.cjs','utf8');
@@ -483,30 +617,37 @@ const cut=(from,to)=>{const a=src.indexOf(from),b=src.indexOf(to,a+1);assert(a>=
 const body=[cut('function tableGuide(kind){','// `as read at'),cut('function tableRows(inner){',"// The NOW popup's rows"),
   cut('function popupNow(){',"// The table's rows as painted parts"),cut('function tableParts(result)',"// The NOW popup's answer"),
   cut('function openPopup(name,open','// What a routes popup shows before'),cut('function closePopup(){','// Enter in the NOW popup'),
-  cut('let popupPressed=false;','// 11-20: a native that does not read the mouse'),cut('let tableTail=','function exact(')].join('\n');
+  cut('let popupPressed=false;','// 11-20: a native that does not read the mouse'),cut('let tableTail=','function exact('),
+  cut('let heldWorker=null',"process.on('exit',heldStop);")].join('\n');
 const panelView=require(dir+'/panel-view.cjs'),statusList=require(dir+'/status-list.cjs'),boardLine=require(dir+'/board-line.cjs');
 const backlogBoard=require(dir+'/backlog-board.cjs'),{cellAttr}=require(dir+'/succession.cjs');
 const cellWidth=t=>[...String(t)].reduce((n,ch)=>n+(ch.codePointAt(0)>0x2e7f?2:1),0);
-const labels=input.labels,calls=[],asked=[];
+const labels=input.labels,calls=[],asked=[],held=[];let waiting=0;
+const driver=['-c',input.driver,input.checkout,input.root,input.cwd,JSON.stringify(input.stewards||[]),input.page],env={...process.env,FLEET_NOW_LANG:'ko'};
+// (the held backend: the driver kept running; every line written to it is a request that is waited for, `settle`)
+const spawn=()=>{const child=cp.spawn(input.python,driver,{stdio:['pipe','pipe','inherit'],env}),write=child.stdin.write.bind(child.stdin);
+  child.stdin.write=(text,...rest)=>{waiting++;held.push(JSON.parse(text));return write(text,...rest);};
+  child.stdout.on('data',data=>{waiting-=String(data).split('\n').length-1;});child.on('close',()=>{waiting=0;});return child;};
 const c={panelView,statusList,boardLine,backlogBoard,cellAttr,cellWidth,Buffer,TextDecoder,setTimeout,clearTimeout,setImmediate,console,
   cols:input.cols,rows:input.rows,expanded:false,height:()=>0,selection:1,epoch:0,empty:false,actionLines:[],relay:false,fleetView:undefined,
   panelModel:{labels,styles:{dim:{dim:true},loc_repo:{foreground:6},lvl_y:{foreground:3}},colors:256},displayConfiguration:{},terminalBackground:'dark',
   POPUP_KIND:{ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now'},listed:k=>k==='STATUS'||k==='BACKLOG'||k==='BOARD',
   headed:k=>k==='STATUS'||k==='BOARD',tableKind:n=>n==='ROUTE'?'route':'table',sections:()=>['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','MEM'],
   popupShown:()=>true,label:(n,f)=>labels[n]||f,statusGeneration:1,popupKeys:{},routePopup:null,statusPopup:null,statusValue:null,sid:'s',
-  statusRoutes:()=>[],statusHeld:()=>null,ownFolder:()=>'',queueDisplay(){},heldStop(){},stewardInput(){},
-  block:{focused:false,leave(){},enter(){},escaped(){calls.push('escaped');}},process:{cwd:()=>input.cwd},
+  statusRoutes:()=>[],statusHeld:()=>null,ownFolder:()=>'',queueDisplay(){},stewardInput(){},binding:()=>({}),
+  cp:{spawn},path:require('node:path'),__dirname:dir,
+  block:{focused:false,leave(){},enter(){},escaped(){calls.push('escaped');}},process:{cwd:()=>input.cwd,env:{HEARTING_SHELL_PYTHON:input.python}},
   boardEdit(){calls.push('e');},blockAction(k){calls.push('action:'+k);},
   readAction(extra,op){asked.push({op,...extra});
-    const done=cp.spawnSync(input.python,['-c',input.driver,input.checkout,input.root,input.cwd,JSON.stringify(input.stewards||[]),input.page],
-      {input:JSON.stringify({op,...extra}),encoding:'utf8',env:{...process.env,FLEET_NOW_LANG:'ko'},maxBuffer:1<<24});
+    const done=cp.spawnSync(input.python,driver,{input:JSON.stringify({op,...extra})+'\n',encoding:'utf8',env,maxBuffer:1<<24});
     if(done.status!==0)throw new Error(done.stderr);
-    return Promise.resolve(JSON.parse(done.stdout));}};
+    return Promise.resolve(JSON.parse(done.stdout.split('\n')[0]));}};
 vm.createContext(c);
 vm.runInContext('let table=null,tableAsking=false,tableAgain=false,boardNote="",popupLayer=null;'+body+
   ';this.api={get table(){return table},get note(){return boardNote},set note(v){boardNote=v},set layer(v){popupLayer=v},get measure(){return boardMeasure},'+
-  'openPopup,closePopup,tableInput,popupNow,popupMouse,tableGuide,wrapGuide,boardMeasurer,askTable};',c);
-const api=c.api,settle=()=>new Promise(done=>setTimeout(done,30));
+  'openPopup,closePopup,tableInput,popupNow,popupMouse,tableGuide,wrapGuide,boardMeasurer,askTable,heldStop,boardTyping};',c);
+const api=c.api,sleep=ms=>new Promise(done=>setTimeout(done,ms));
+const settle=async()=>{await sleep(30);for(let n=0;waiting>0&&n<1500;n++)await sleep(20);await sleep(20);};
 const keys=async text=>{api.tableInput(Buffer.from(text,'utf8'));await settle();};
 const bytes=async list=>{api.tableInput(Buffer.from(list));await settle();};
 const plain=row=>row.map(p=>String(p.text)).join('');
@@ -515,9 +656,12 @@ function frame(){const v=api.popupNow(),above=v.frame.top-v.top,left=v.frame.lef
 function cell(row,col){const v=api.popupNow(),cells=[];for(const p of v.rows[row-1-v.top]){for(const ch of String(p.text)){cells.push(ch);if(cellWidth(ch)===2)cells.push('');}}
   return cells[col-1-v.left];}
 const line=()=>api.table.line,words=()=>boardLine.words(line());
+// (the key of the item whose row reads `· words`)
+const pick=text=>{const e=api.table.listing.find(e=>e.key&&e.key.startsWith('i:')&&plain(e.rows[0]).replace(/ +›$/,'').trim()==='· '+text);assert(e,text);return e.key;};
 const out={};
 (async()=>{
   SCENARIO
+  api.closePopup();await settle();
   process.stdout.write(JSON.stringify(out));
 })().catch(e=>{console.error(e&&e.stack||e);process.exit(1);});
 """
@@ -543,10 +687,10 @@ class Host(Folder):
         self.write(RULE)
         out = self.host(r"""
           api.openPopup('BOARD');await settle();
-          out.first=frame();out.chosen=api.table.sel===api.table.listing.find(e=>e.edit&&e.edit.raw==='- 12-12 중간 발표').key;
+          out.first=frame();out.chosen=api.table.sel===pick('12-12 중간 발표');
           const guide=['1/26',...api.tableGuide('BOARD')];out.narrow=[api.wrapGuide(guide,56,1,p=>/^[acx] /.test(p)),api.wrapGuide(guide,56,1)];
-          api.table.sel=api.table.listing.find(e=>e.edit&&e.edit.raw==='- 평가셋 B 공개 여부').key;
-          await keys('a');out.anchor=line().anchor.raw;out.part=line().part.name;out.empty=frame();
+          api.table.sel=pick('평가셋 B 공개 여부');
+          await keys('a');out.anchor=[line().anchor.key===pick('평가셋 B 공개 여부'),line().anchor.check,line().part.id===line().anchor.key.split(':')[1]];out.empty=frame();
           await keys('평가셋 B 공개는 발표 뒤로 미루기');out.typing=frame();out.words=words();
           out.count=boardLine.count(line(),api.boardMeasurer());
           await keys('\x1b[D\x1b[D');out.left=line().caret;await keys('\x1b[C');out.right=line().caret;
@@ -558,7 +702,7 @@ class Host(Folder):
         first = out["first"]
         self.assertTrue(out["chosen"])                                              # (a board read first stands on its first item)
         self.assertIn("│ ▶ · 12-12 중간 발표", "\n".join(first))
-        self.assertEqual((out["anchor"], out["part"]), ("- 평가셋 B 공개 여부", "사용자 차례"))
+        self.assertEqual(out["anchor"], [True, "", True])                     # (its key and detail digest; its part's id)
         # The input line stands right under the chosen line, the count at its right end; the keys are its own.
         at = next(n for n, row in enumerate(out["empty"]) if "평가셋 B 공개 여부" in row)
         self.assertEqual(out["empty"][at + 1], "│   + ▏" + " " * 81 + "0/60칸 │")
@@ -623,9 +767,9 @@ class Host(Folder):
         self.write(RULE)
         out = self.host(r"""
           api.openPopup('BOARD');await settle();
-          api.table.sel=api.table.listing.find(e=>e.edit&&e.edit.raw==='- 평가셋 B 공개 여부').key;await keys('a');await keys('뒤에서 읽혀도\x1b[D');
+          api.table.sel=pick('평가셋 B 공개 여부');await keys('a');await keys('뒤에서 읽혀도\x1b[D');
           fs.appendFileSync(input.root+'/board.md','- 다른 세션의 줄\n');api.askTable();await settle();
-          out.kept=[words(),line().caret,api.table.listing.some(e=>e.edit&&e.edit.raw==='- 다른 세션의 줄')];
+          out.kept=[words(),line().caret,api.table.listing.some(e=>e.key&&plain(e.rows[0]).includes('다른 세션의 줄'))];
           out.under=frame().findIndex(r=>r.includes('+ 뒤에서 읽혀▏도'))-frame().findIndex(r=>r.includes('평가셋 B 공개 여부'));
           fs.writeFileSync(input.root+'/board.md',fs.readFileSync(input.root+'/board.md','utf8').replace('- 평가셋 B 공개 여부\n',''));
           api.askTable();await settle();const rows=frame();
@@ -665,35 +809,38 @@ class Host(Folder):
         self.write(board)
         out = self.host(r"""
           api.openPopup('BOARD');await settle();
-          api.table.sel=api.table.listing.find(e=>e.edit&&e.edit.raw==='- 다섯째').key;
-          await keys('a\r');out.empty=[!!line(),asked.filter(a=>a.op==='board').length];
+          api.table.sel=pick('다섯째');
+          const writes=()=>held.filter(h=>h.op==='board'&&h.line.op!=='open');
+          await keys('a\r');out.empty=[!!line(),writes().length];const fifth=pick('다섯째');
           await keys('a여섯째 줄\r');await settle();
-          out.sent=asked.filter(a=>a.op==='board').map(a=>a.line);out.note=api.note;out.frame=frame();
+          out.sent=writes().map(h=>h.line);out.fifth=out.sent[0].anchor.key===fifth;out.note=api.note;out.frame=frame();
           out.chosen=frame().find(r=>r.includes('▶ '));
-          await keys('c\r');out.same=[!!line(),asked.filter(a=>a.op==='board').length];
-          await keys('c\x7f다시 고침\r');await settle();out.changed=[api.note,frame().find(r=>r.includes('▶ '))];
+          await keys('c');await keys('\r');out.same=[!!line(),writes().length,held.filter(h=>h.line.op==='open').length];
+          await keys('c');await keys('\x7f다시 고침\r');await settle();out.changed=[api.note,frame().find(r=>r.includes('▶ '))];
           await keys('u');await settle();out.undone=[api.note,frame().find(r=>r.includes('▶ '))];
-          api.table.sel=api.table.listing.find(e=>e.edit&&e.edit.raw==='- 넷째').key;await keys('c 고침');
+          api.table.sel=pick('넷째');await keys('c 고침');
           fs.writeFileSync(input.root+'/board.md',fs.readFileSync(input.root+'/board.md','utf8').replace('- 넷째\n','- 넷째 다른 세션\n'));
-          await keys('\r');await settle();out.conflict=[api.note,!!line(),line()&&words()];
-          await keys('\x1b');await settle();await settle();
-          api.table.sel=api.table.listing.find(e=>e.edit&&e.edit.raw==='- 다섯째').key;await keys('x');await settle();
+          await keys('\r');await settle();out.conflict=[api.note,!!line(),line()&&words(),line()&&line().op,frame().find(r=>r.includes('+ 넷째 고침▏'))];
+          await keys('\r');await settle();out.added=[api.note,!!line()];
+          api.table.sel=pick('다섯째');await keys('x');await settle();
           out.dropped=[api.note,frame().find(r=>r.includes('▶ '))];await keys('u');await settle();out.back=api.note;""")
         self.assertEqual(out["empty"], [False, 0])                              # (an empty Enter writes nothing and closes)
-        self.assertEqual(out["sent"][0]["op"], "add")
-        self.assertEqual((out["sent"][0]["anchor"]["raw"], out["sent"][0]["part"]["name"], out["sent"][0]["text"]), ("- 다섯째", "사용자 차례", "여섯째 줄"))
+        self.assertEqual((out["sent"][0]["op"], out["fifth"], out["sent"][0]["text"]), ("add", True, "여섯째 줄"))
         self.assertEqual(out["note"], "넣음 · 사용자 차례 · 칸 '사용자 차례' 6/5 · 1개는 판에서 숨음")
         self.assertIn("│ 넣음 · 사용자 차례 · 칸 '사용자 차례' 6/5 · 1개는 판에서 숨음", out["frame"][1])
         self.assertTrue(out["chosen"].startswith("│ ▶ · 여섯째 줄"), out["chosen"])  # (the sixth: its part opened, it chosen)
-        self.assertEqual(out["same"], [False, 1])                               # (`c` with its words as they were: nothing written)
+        self.assertEqual(out["same"], [False, 1, 1])                            # (`c` asks its words once; unchanged: nothing written)
         self.assertEqual(out["changed"][0], "고침 · 사용자 차례")
         self.assertTrue(out["changed"][1].startswith("│ ▶ · 여섯째 다시 고침 "), out["changed"])
         self.assertEqual(out["undone"][0], "되돌림 · 사용자 차례")
         self.assertTrue(out["undone"][1].startswith("│ ▶ · 여섯째 줄"), out["undone"])
-        self.assertEqual(out["conflict"], ["그 줄이 그 사이 바뀜 · 다시 읽음", True, "넷째 고침"])
+        # (7) That line changed meanwhile: nothing written over, the words stay as a new line `+` at its part's end, and Enter puts it in.
+        self.assertEqual(out["conflict"][:4], ["그 줄이 그 사이 바뀜 · 다시 읽음 · Enter는 새 줄로 넣음 · Esc 그만", True, "넷째 고침", "add"])
+        self.assertTrue(out["conflict"][4], out["conflict"])
+        self.assertEqual(out["added"], ["넣음 · 사용자 차례 · 칸 '사용자 차례' 7/5 · 2개는 판에서 숨음", False])
         self.assertEqual(out["dropped"][0], "끝냄: 다섯째 · u 되돌림")
         self.assertEqual(out["back"], "되돌림 · 사용자 차례")
-        self.assertEqual(self.read(), board.replace("- 넷째\n", "- 넷째 다른 세션\n").replace("- 다섯째\n", "- 다섯째\n- 여섯째 줄\n"))
+        self.assertEqual(self.read(), board.replace("- 넷째\n", "- 넷째 다른 세션\n").replace("- 다섯째\n", "- 다섯째\n- 여섯째 줄\n- 넷째 고침\n"))
 
     def test_24_status_and_backlog_take_none_of_the_line_keys(self):
         import importlib.util
@@ -729,6 +876,54 @@ class Host(Folder):
         self.assertTrue(out["after"][0].startswith("넣음 · 마감 · 판을 틀로 만듦: "), out["after"])
         self.assertTrue(out["after"][1].startswith("│ ▶ · 첫 줄 "), out["after"])
         self.assertEqual(self.read(), session_board.template().replace("## 마감\n", "## 마감\n- 첫 줄\n"))
+
+    def test_31_u_carries_nothing_and_a_backend_started_anew_has_nothing_to_undo(self):
+        self.write(RULE)
+        out = self.host(r"""
+          api.openPopup('BOARD');await settle();await keys('a한 줄\r');await settle();
+          await keys('u');await settle();out.undone=[api.note,held.filter(h=>h.op==='board').map(h=>JSON.stringify(h.line))];
+          await keys('a또 한 줄\r');await settle();api.heldStop();await settle();
+          await keys('u');await settle();out.anew=api.note;""")
+        self.assertEqual(out["undone"][0], "되돌림 · 마감")
+        self.assertEqual(out["undone"][1][-1], '{"op":"undo"}')
+        self.assertEqual(out["anew"], "되돌릴 것이 없음")
+        self.assertEqual(self.read(), RULE.replace("- 12-19 색인 v3 서비스 전환\n", "- 12-19 색인 v3 서비스 전환\n- 또 한 줄\n"))
+
+    def test_32_a_paste_comes_marked_while_the_input_line_stands(self):
+        """(4) The paste mode is the popup's while its input line stands, whatever the native set; the native's own when it closes."""
+        self.write(RULE)
+        out = self.host(r"""
+          api.openPopup('BOARD');await settle();out.before=api.boardTyping();await keys('a');out.typing=api.boardTyping();
+          await keys('\x1b');await settle();await settle();out.after=api.boardTyping();""")
+        self.assertEqual((out["before"], out["typing"], out["after"]), (False, True, False))
+        host = (ROOT / "utilities" / "session-shell" / "host.cjs").read_text(encoding="utf-8")
+        self.assertIn("[2004,m.bracketedPasteMode||owning&&(block.focused||boardTyping())]", host)
+
+    def test_33_what_came_of_a_write_stands_on_the_top_row(self):
+        """(6) A line written far down a long board: what came of it stands on the popup's top row, over the rows that scroll."""
+        self.write(RULE + "\n## 더 볼 것\n" + "".join("- 더 볼 줄 %d\n" % n for n in range(5)))
+        out = self.host(r"""
+          api.openPopup('BOARD');await settle();api.table.sel=pick('더 볼 줄 4');api.table.reveal=true;frame();
+          await keys('a맨 아래에 넣음\r');await settle();out.rows=frame();out.scroll=api.table.scroll;""")
+        self.assertEqual(out["rows"][1], "│ 넣음 · 더 볼 것 · 칸 '더 볼 것' 6/5 · 1개는 판에서 숨음" + " " * 38 + "│")
+        self.assertEqual(out["rows"][2].strip("│ "), "")
+        self.assertGreater(out["scroll"], 0)
+        self.assertTrue(any(row.startswith("│ ▶ · 맨 아래에 넣음") for row in out["rows"]), out["rows"])
+
+    def test_34_c_on_a_line_with_a_tab_or_with_bytes_that_are_not_utf8(self):
+        """(8) A tab is filled as one blank, and `c` with its words as filled writes nothing; (5) a line with bytes that are not UTF-8 says
+        so and opens no input line."""
+        self.write(HEAD.encode() + "## 칸\n- 탭이\t든 줄\n- 깨진 \xff 줄\n".encode("utf-8", "surrogateescape").replace(b"\xc3\xbf", b"\xff"))
+        before = self.board.read_bytes()
+        out = self.host(r"""
+          api.openPopup('BOARD');await settle();await keys('c');await settle();out.words=words();await keys('\r');await settle();
+          out.closed=[!!line(),held.filter(h=>h.op==='board'&&h.line.op!=='open').length];
+          api.table.sel=api.table.listing.filter(e=>e.key&&e.key.startsWith('i:'))[1].key;await keys('c');await settle();
+          out.bad=[!!line(),api.note];""")
+        self.assertEqual(out["words"], "탭이 든 줄")
+        self.assertEqual(out["closed"], [False, 0])
+        self.assertEqual(out["bad"], [False, "이 줄에는 UTF-8이 아닌 바이트가 있어 c로 고치지 않음 · e로 통째로 고치세요"])
+        self.assertEqual(self.board.read_bytes(), before)
 
 
 if __name__ == "__main__":
