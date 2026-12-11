@@ -143,6 +143,22 @@ class UnwatchTest(f.GrantFixture):
         self.assertTrue(f.peer_message.is_steward_marker(after))
         self.assertEqual(self.settle_calls(), [])
 
+    def test_a_write_temp_in_the_watch_root_is_never_read_as_an_arm(self):
+        import dispatch_seat_handover as handover
+        # An atomic-write temp in flight (an observation being replaced) sorts before the arm's
+        # name; read as an arm it seeded the watch's reference with no target/steward/seat, so the
+        # real arm then mismatched its own reference and the watch vanished from `resolved_*`
+        # (a release missed it: `not-released why=rewatched`, or its end request never went).
+        arm = json.loads(self.paths('child-a').arm.read_text())
+        (self.root / '.tmp-probe0.json').write_text(json.dumps({
+            'schema_version': 1, 'watch_id': WATCH_IDS['child-a'], 'state': 'waiting',
+            'reason': 'native-watch-runner-owned', 'server': 'default', 'agent': arm['agent']}))
+        refs = [ref for ref in handover.resolved_watch_references('claude', 'owner')
+                if ref['watch_id'] == WATCH_IDS['child-a']]
+        self.assertEqual(len(refs), 1)
+        self.assertEqual((refs[0]['target'], refs[0]['origin'], refs[0]['seat_key']),
+                         (arm['target'], {'harness': 'claude', 'sid': 'owner'}, None))
+
     def test_rearm_and_steward_on_do_not_restore_a_released_target(self):
         # child-a: no observer, so the release writes its receipt at once.
         self.assertEqual(self.ps.release_steward_target('claude', 'owner', 'codex', 'child-a')['status'],
@@ -457,7 +473,9 @@ class UnwatchTest(f.GrantFixture):
 
     def child(self):
         import subprocess
-        child = subprocess.Popen(['sleep', '60'], cwd=str(self.primary))
+        # Long-lived: the loop below outlasts a short sleep under load, and an expired
+        # child reads as no native agent at all (`native_agent` -> None), not as a slow one.
+        child = subprocess.Popen(['sleep', '3600'], cwd=str(self.primary))
         self.addCleanup(lambda: (child.kill(), child.wait()))
         return child
 

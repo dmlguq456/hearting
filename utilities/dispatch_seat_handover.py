@@ -1398,7 +1398,10 @@ def resolved_watch_references(harness: Optional[str] = None, sid: Optional[str] 
         except OSError:
             continue
         for path in paths:
-            if path.name.endswith((".receipt.json", ".ack.json", ".observation.json")) or path.is_symlink():
+            # A dotfile here is an atomic-write temp (`.tmp-*.json`, an observation or receipt in
+            # flight): its partial identity must never seed this watch's reference ahead of its arm
+            # (`_watch_entries` skips dotfiles the same way, or the two listings disagree).
+            if path.name.startswith(".") or path.name.endswith((".receipt.json", ".ack.json", ".observation.json")) or path.is_symlink():
                 continue
             arm = _st().read_json(path)
             if not isinstance(arm, dict) or not arm.get("watch_id"):
