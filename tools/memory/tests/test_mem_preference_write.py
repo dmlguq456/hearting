@@ -965,7 +965,7 @@ class PreferenceWriteTest(unittest.TestCase):
             "created": "2026-12-04T00:00:00Z", "undone": None,
             "ops": [{"op": "reinforce", "id": rid, "before": before, "seq": 0, "state": "intent"}]}))
 
-    def test_an_earlier_builds_reinforce_intent_counts_only_the_tidy_writers_reinforce(self):
+    def test_an_earlier_builds_reinforce_intent_preserves_later_writes_from_either_writer(self):
         bodies = ("Keep the chart legend below each figure in drafts.", "Keep the chart legend left of each figure.")
         self.tidy([{"kind": "add", "type": "lesson", "tier": "durable", "body": b, "source_key": f"legacy-{n}"}
                    for n, b in enumerate(bodies)], "l-legacy", convo(("user", "음", T1)))
@@ -973,18 +973,19 @@ class PreferenceWriteTest(unittest.TestCase):
         for rid, batch in ((person, "old-person"), (writer, "old-writer")):
             row = self.full_row(rid)[0]
             self.legacy_reinforce_journal(batch, rid, {"strength": row[5], "last_accessed": row[8]})
-        self.mem("reinforce", person)                                           # only a person reinforced it
-        ready = self.full_row(person)
-        for _ in range(2):
-            refused = self.mem("tidy-undo", "old-person", ok=False)
-            self.assertEqual(refused.returncode, 1)
-            self.assertIn(person, refused.stdout)
-        self.assertEqual(self.full_row(person), ready)
-        self.assertFalse(json.loads(self.journal("old-person").read_text())["undone"])
-        self.mem("reinforce", writer, MEM_ACTOR="tidy-applier")                # the earlier build's own write
-        self.assertEqual(self.mem("tidy-undo", "old-writer").returncode, 0)
+        self.mem("reinforce", person)
+        self.tidy([{"kind": "reinforce", "target_id": writer}], "later-batch", convo(("user", "음", T2)))
+        for rid, batch in ((person, "old-person"), (writer, "old-writer")):
+            ready = self.full_row(rid)
+            self.assertEqual(ready[0][5], 2)
+            for _ in range(2):
+                refused = self.mem("tidy-undo", batch, ok=False)
+                self.assertEqual(refused.returncode, 1)
+                self.assertIn(rid, refused.stdout)
+                self.assertEqual(self.full_row(rid), ready)
+            self.assertFalse(json.loads(self.journal(batch).read_text())["undone"])
+        self.mem("tidy-undo", "later-batch")
         self.assertEqual(self.full_row(writer)[0][5], 1)
-        self.assertTrue(json.loads(self.journal("old-writer").read_text())["undone"])
 
     def test_a_history_restore_after_an_interrupted_write_is_reported_and_kept(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]

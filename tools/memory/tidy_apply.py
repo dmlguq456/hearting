@@ -926,13 +926,10 @@ def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
         return False
     if op["op"] == "reinforce":
         now = _digest(con, op["id"])
-        landed = _tidy_reinforce_landed(mem, con, op["id"], op["before"]["strength"] + 1)
-        if landed:
-            op["after"] = now
-            return True
-        if landed is None or (now and now["strength"] == op["before"]["strength"] + 1):
-            # The strength moved, but not by the tidy writer's logged reinforce (a person's own
-            # `mem reinforce`, say), or the log cannot say: keep the journal open, the strength as it is.
+        before = op["before"]["strength"]
+        # All batches share an actor. A matching ledger entry can rule out a clean skip,
+        # but an intent without its operation ID cannot claim another batch's write.
+        if not now or now["strength"] != before or _possible_legacy_reinforcement(mem, con, op["id"], before + 1):
             op["unsettled"] = "unknown"
         return False
     return False
@@ -1135,20 +1132,18 @@ def _journal_restore(journal, op: dict):
     return hook
 
 
-def _tidy_reinforce_landed(mem, con, rid: str, strength: int):
-    """For an older journal's unfinished reinforce: True when the store's log holds a reinforce of
-    ``rid`` to ``strength`` by the tidy writer, False when the readable log has none, None when it
-    cannot be read."""
+def _possible_legacy_reinforcement(mem, con, rid: str, strength: int) -> bool:
+    """False only if the readable ledger excludes a matching tidy reinforcement."""
     try:
         rows = con.execute("SELECT payload_bytes FROM sync_objects WHERE instr(CAST(payload_bytes AS TEXT), ?) > 0",
                            (rid,)).fetchall()
     except sqlite3.Error:
-        return None
+        return True
     for (raw,) in rows:
         try:
             payload = mem.protocol_v2.canonical_loads(bytes(raw))
         except (ValueError, TypeError):
-            continue
+            return True
         provenance = payload.get("provenance") or {}
         if provenance.get("actor") != ACTOR or provenance.get("reason") != "reinforce":
             continue

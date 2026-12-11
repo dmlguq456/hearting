@@ -432,9 +432,9 @@ state and the record's current head together: still to undo only while the head 
 operation (or this undo's restore of a later step on the same record), already undone only while
 it is this undo's restore — a later write that recreates the same state, such as a same-day `mem
 reinforce`, is a person's and leaves the journal open. A later read that advances the access date
-is protected even if it occurs before the restoring commit. An earlier build's journal counts an
-operation as the batch's only when the log shows it written by the tidy writer (`tidy-applier`);
-otherwise its reinforce or write stays open as `unknown`. A change to a kept rule does not use the batch's ten new
+is protected even if it occurs before the restoring commit. An older journal that stopped at
+reinforcement intent without an operation ID stays open if the strength changed or the ledger
+cannot rule out a matching write. All tidy batches use the same writer. A change to a kept rule does not use the batch's ten new
 records. Times compare as UTC: in one session the harness's own clock orders its rows; across
 sessions and servers the order is only as good as their clocks agree. One `route:<id>` link of this
 session's own route fills a missing `field:`/`unit:` even among several routes.
