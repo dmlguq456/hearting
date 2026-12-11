@@ -250,11 +250,12 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     const row=current();
     return focused&&!!row&&!busy&&!stale&&['submitted','received','applied'].includes(state(row.item).state);
   }
-  function formValues(row){
+  // `instead` (12-11): a question's value sent in place of none picked, never kept as picked (`{id: value}`).
+  function formValues(row,instead={}){
     const local=state(row.item),result={};
     for(const question of row.item.questions||[]){
       const id=question.id;
-      const selected=local.answers[id]||[],draft=local.drafts[id]||'';
+      const selected=(local.answers[id]||[]).length||!(id in instead)?local.answers[id]||[]:[instead[id]],draft=local.drafts[id]||'';
       const values=[...selected,...(writable({item:row.item,question})&&draft.trim()?[draft]:[])];
       if(values.length)result[id]=values;
     }
@@ -518,13 +519,13 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   }
   // The panel's sent lines, each carrying its question (`open`: a press on it opens that question to read).
   function sentLines(){return items.filter(item=>phase(item)==='sent').map(item=>Object.assign(sentLine(item),{open:key(item)}));}
-  async function submit(){
+  async function submit(instead={}){
     const row=current();if(!row)return;
     const local=state(row.item),id=row.question.id;
     if(busy){local.notice=text('busy','action pending · wait for receipt');changed();return;}
     if(!active(row)){const word=terminalState(row)==='open'?unanswerable(row):terminalState(row);
       local.notice=stale?text('changed','question changed · Tab next'):text(word,word);changed();return;}
-    const values=formValues(row);
+    const values=formValues(row,instead);
     if(writable(row)&&!values[id]){local.notice=text('empty','empty answer');changed();return;}
     if(!complete(row,values)){local.notice=text('complete','answer every field · Tab next');changed();return;}
     busy=true;local.sending=true;local.notice='';changed();
@@ -551,8 +552,9 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     const local=state(row.item),id=row.question.id,choice=choices(row)[at];
     if(!active(row)||choice===undefined)return;
     // 12-11: several may be chosen: this one turns on or off (a press, its number, Space on it), the others stay.
+    // The last one turned off leaves no choice marked, as a number repeated in a question of one does (cursor -1).
     if(several(row)){const on=new Set(local.answers[id]||[]),v=value(choice);if(on.has(v))on.delete(v);else on.add(v);
-      local.answers[id]=choices(row).map(value).filter(x=>on.has(x));local.cursor[id]=at;}
+      local.answers[id]=choices(row).map(value).filter(x=>on.has(x));local.cursor[id]=local.answers[id].length?at:-1;}
     else if(toggle&&writable(row)&&local.cursor[id]===at&&local.answers[id]?.length){local.answers[id]=[];local.cursor[id]=-1;}
     else{local.answers[id]=[value(choice)];local.cursor[id]=at;delete local.carried[id];}
     local.typing[id]=false;delete local.caret[id];local.notice='';follow=true;
@@ -615,11 +617,13 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const chars=[...(local.drafts[id]||'')],at=caretAt(local,id);
       if(at>0&&chars[at-1]==='\\'){chars[at-1]='\n';local.drafts[id]=chars.join('');local.caret[id]=at;return;}
     }
-    // 12-11: several may be chosen: Enter sends those turned on; with none on, the cursor's one as below.
+    // 12-11: several may be chosen: Enter sends those turned on; with none on, the cursor's one as below, sent only
+    // (a refused answer leaves what is on as it was; with no choice marked nothing is sent, as below).
     if(active(row)&&several(row)){
-      if(!(local.answers[id]||[]).length&&cursorOf(row)>=0)local.answers[id]=[value(choices(row)[cursorOf(row)])];
+      const instead=!(local.answers[id]||[]).length&&cursorOf(row)>=0?{[id]:value(choices(row)[cursorOf(row)])}:{};
       local.notice='';
-      if(!complete(row,formValues(row))&&(row.item.questions||[]).length>1){move(1);return;}
+      if(!complete(row,formValues(row,instead))&&(row.item.questions||[]).length>1){move(1);return;}
+      submit(instead);return;
     }
     // Enter sends the highlighted choice, the same value its number key picks.
     else if(active(row)&&cursorOf(row)>=0){

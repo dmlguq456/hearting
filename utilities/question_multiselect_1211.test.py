@@ -44,7 +44,7 @@ OPTIONS = (("데이터 목록 링크 (권장)", "새 폴더의 데이터 목록�
            ("기존 가중치 링크 (권장)", "앞 실험의 가중치를 링크로 겁니다."),
            ("지시 기억 복사", ""), ("참고 문서 복사", "참고 문서를 복사합니다."))
 LABELS = ["데이터 목록 링크", "기존 가중치 링크", "지시 기억 복사", "참고 문서 복사"]
-DOWN, ENTER = "\x1b[B", "\r"
+DOWN, UP, ENTER = "\x1b[B", "\x1b[A", "\r"
 NODE = shutil.which("node") or "node"      # found before a fixture narrows PATH
 GIT = shutil.which("git") or "git"
 BASE = "a45d73704"                         # main before this change: a question of one is drawn and keyed as there
@@ -68,11 +68,13 @@ const dir=process.argv[1],a=JSON.parse(process.argv[2]),Module=require('node:mod
 let create=require(dir+'/block-input.cjs');
 if(a.source){const m=new Module(dir+'/block-input.cjs');m.filename=dir+'/block-input.cjs';m.paths=module.paths;m._compile(a.source,m.filename);create=m.exports;}
 const view=require(dir+'/panel-view.cjs');
-let sent=null;
-const b=create({changed(){},action(){},answer:async x=>(sent=x,{state:'submitted'})});
+// `refuse`: that many answers come back refused (nothing sent), as the questions API refuses one; `asked` counts them all.
+let sent=null,asked=0;
+const b=create({changed(){},action(){},answer:async x=>asked++<(a.refuse||0)?{state:'open',reason:'refused here'}:(sent=x,{state:'submitted'})});
 b.update(a.items,'',{labels:a.labels});b.enter();
-for(const key of a.keys){if(typeof key==='object'&&key.choose!==undefined)b.choose(key.choose);else b.input(Buffer.from(key,'utf8'));}
 (async()=>{
+// One key at a time, each after what the one before started has settled (a refused answer, as a person's next key comes).
+for(const key of a.keys){if(typeof key==='object'&&key.choose!==undefined)b.choose(key.choose);else b.input(Buffer.from(key,'utf8'));await new Promise(r=>setImmediate(r));}
 const kind='question',width=view.popupWidth(a.cols,kind),inner=Math.max(0,width-4),room=view.popupRoom(a.rows,a.band);
 const all=b.detail({budget:room+1,columns:inner}),title=all[0],body=all.slice(1);
 const v=view.popup({cols:a.cols,rows:a.rows,band:a.band,kind,title,body,sections:a.sections,current:a.sections.indexOf('QUESTIONS'),model:{}});
@@ -83,7 +85,7 @@ lines=lines.map(t=>{let out='',used=0;for(const c of t){if(used>=v.frame.width)b
 const hits=v.hits.filter(h=>h.action.startsWith('answer-')).map(h=>({row:h.row-v.frame.top,action:h.action}));
 for(const key of a.after||[])b.input(Buffer.from(key,'utf8'));
 await new Promise(r=>setImmediate(r));
-process.stdout.write(JSON.stringify({lines,hits,sent,typing:b.typing,summary:b.summary()}));
+process.stdout.write(JSON.stringify({lines,hits,sent,asked,typing:b.typing,summary:b.summary()}));
 })().catch(e=>{console.error(e);process.exit(1)});
 """
 
@@ -104,7 +106,7 @@ def styled(display):
                   else styled_parts(value, colors=256)) for key, value in display.items()}
 
 
-def popup(envelope, *, cols, rows=46, keys=(), after=(), lang="en", source=None):
+def popup(envelope, *, cols, rows=46, keys=(), after=(), lang="en", source=None, refuse=0):
     """The question popup's frame rows, its presses, what Enter sent and the panel's summary."""
     from session_shell import block_labels
     from fleet.session_block import question_presentations
@@ -118,7 +120,7 @@ def popup(envelope, *, cols, rows=46, keys=(), after=(), lang="en", source=None)
     for item in items:
         for question in item["questions"]:
             question["display"] = styled(question["display"])
-    args = {"items": items, "labels": labels, "cols": cols, "rows": rows, "band": 1, "keys": list(keys),
+    args = {"items": items, "labels": labels, "cols": cols, "rows": rows, "band": 1, "keys": list(keys), "refuse": refuse,
             "after": list(after), "sections": ["NOW", "QUESTIONS"], **({"source": source} if source else {})}
     done = subprocess.run([NODE, "-e", POPUP, str(SHELL), json.dumps(args, ensure_ascii=False)],
                           capture_output=True, text=True, timeout=60)
@@ -259,6 +261,36 @@ class Popup(Base):
         self.assertEqual(popup(envelope, cols=80, keys=[ENTER])["sent"]["answers"],
                          {"message-response": [LABELS[0]]})     # the cursor starts on the first recommended
 
+    def test_turning_the_last_one_off_marks_none_and_enter_sends_nothing(self):
+        """Review of #2296 (🟡1): the last one turned off leaves no choice marked, as a number repeated in a question of
+        one does; Enter then sends nothing. An arrow after marks one again and Enter sends it, as before."""
+        envelope = self.native()
+        for keys in (["2", "2", ENTER], [" ", " ", ENTER], [{"choose": 1}, {"choose": 1}, ENTER]):
+            with self.subTest(keys=keys):
+                drawn = popup(envelope, cols=80, keys=keys)
+                self.assertEqual((drawn["sent"], drawn["asked"]), (None, 0))
+                self.assertNotIn("▶ [", text(drawn))                    # no choice marked
+                self.assertNotIn("[x]", text(drawn))
+                self.assertIn("empty answer", text(drawn))
+        self.assertEqual(popup(envelope, cols=80, keys=["2", "2", UP, ENTER])["sent"]["answers"],
+                         {"message-response": [LABELS[3]]})
+        self.assertEqual(popup(envelope, cols=80, keys=["1", "2", "2", ENTER])["sent"]["answers"],
+                         {"message-response": [LABELS[0]]})              # one still on is the answer
+
+    def test_a_refused_enter_leaves_what_is_on_as_it_was(self):
+        """Review of #2296 (🟡2): with none on, Enter sends the cursor's one without turning it on; refused, the
+        popup is as before Enter but for the refusal's word, and the next Enter sends only what is then on."""
+        envelope = self.native()
+        before = popup(envelope, cols=80)
+        refused = popup(envelope, cols=80, keys=[ENTER], refuse=1)
+        self.assertEqual((refused["sent"], refused["asked"]), (None, 1))
+        self.assertEqual([line for line in refused["lines"] if "refused here" not in line], before["lines"])
+        self.assertTrue(any("refused here" in line for line in refused["lines"]))
+        after = popup(envelope, cols=80, keys=[ENTER, "3", ENTER], refuse=1)
+        self.assertEqual((after["sent"]["answers"], after["asked"]), ({"message-response": [LABELS[2]]}, 2))
+        once = popup(envelope, cols=80, keys=[" ", ENTER], refuse=1)               # one turned on stays on
+        self.assertIn("[x] 1", text(once))
+
     def test_a_note_alone_sends_no_choice(self):
         drawn = popup(self.native(), cols=80, keys=["x", ENTER])
         self.assertEqual(drawn["sent"]["answers"], {"message-response": ["x"]})
@@ -294,7 +326,8 @@ class Popup(Base):
 
 class Typed(Base):
     def ask(self, multi=True, text_=QUESTION):
-        signal, _ = self.f.ask("claude", SID, text=text_, choices=LABELS, multi=multi)
+        # A question of one is asked as before this change (no `multi` argument), so its test runs on main too.
+        signal, _ = self.f.ask("claude", SID, text=text_, choices=LABELS, **({"multi": True} if multi else {}))
         return signal
 
     def typed(self, signal, text_):
@@ -324,8 +357,11 @@ class Typed(Base):
         self.assertEqual(HWS.message_prompt_answer(signal, "2"), LABELS[1])
         self.assertFalse(self.typed(signal, "1,3"))
         self.assertEqual(HWS._find_message(signal["id"])["lifecycle"], "open")
-        several = self.ask(text_="다른 질문")
+
+    def test_one_number_or_its_words_answer_a_several_choice_question_with_that_one(self):
+        several = self.ask()
         self.assertEqual(HWS.message_prompt_answer(several, "2"), [LABELS[1]])
+        self.assertEqual(HWS.message_prompt_answer(several, LABELS[3] + "."), [LABELS[3]])
 
 
 class Cli(Base):
