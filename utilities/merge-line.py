@@ -10,6 +10,7 @@ import json
 import locale
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -36,6 +37,33 @@ class Changed(MergeError):
 
 class Withdrawn(MergeError):
     """No live caller still requests this PR."""
+
+
+# A GitHub outage or rate-limit window must not discard a PR (or its whole
+# batch) on the first failed request: back off and re-ask a few times, and
+# only then record the failure. Verdicts that arrive as successful responses
+# (CI conclusions, merge refusals) never pass through this retry.
+GITHUB_RETRY_ATTEMPTS = 4
+GITHUB_RETRY_DELAYS = (1, 2, 4)
+
+_TRANSIENT_GITHUB_FAILURE = re.compile(
+    r"error connecting"
+    r"|connection (?:refused|reset|timed out|aborted|closed)"
+    r"|timed?\s*out|timeout|deadline exceeded"
+    r"|tls handshake"
+    r"|dial tcp|no such host|temporary failure in name resolution|server misbehaving"
+    r"|network is unreachable|no route to host"
+    r"|broken pipe|unexpected eof"
+    r"|rate limit|abuse detection|please wait a few minutes"
+    r"|(?:http|status(?: code)?)[^\d]{0,15}(?:408|425|429|5\d\d)\b"
+    r"|\b(?:408|425|429|5\d\d)\s+(?:Request Timeout|Too Many Requests|"
+    r"Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)\b",
+    re.IGNORECASE)
+
+
+def transient_github_failure(text):
+    """True when a failed `gh` request may succeed if asked again shortly."""
+    return bool(_TRANSIENT_GITHUB_FAILURE.search(str(text)))
 
 
 def one_line(value):
@@ -205,6 +233,7 @@ class MergeTurn:
 
 class GitHub:
     def __init__(self):
+        self.retry_sleep = time.sleep
         repo = self.json("repo", "view", "--json", "nameWithOwner,url,defaultBranchRef")
         self.repo = repo["nameWithOwner"]
         self.host = urlparse(repo["url"]).hostname
@@ -213,10 +242,25 @@ class GitHub:
         self.url = repo["url"] + ".git"
 
     def json(self, *args):
-        result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
-        if result.returncode:
-            raise MergeError(one_line(result.stderr or result.stdout or "GitHub request failed"))
-        return json.loads(result.stdout) if result.stdout.strip() else None
+        sleep = getattr(self, "retry_sleep", time.sleep)
+        for attempt in range(GITHUB_RETRY_ATTEMPTS):
+            last = attempt + 1 >= GITHUB_RETRY_ATTEMPTS
+            try:
+                result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                if last:
+                    raise MergeError("GitHub request timed out")
+                detail = "GitHub request timed out"
+            else:
+                if not result.returncode:
+                    return json.loads(result.stdout) if result.stdout.strip() else None
+                detail = one_line(result.stderr or result.stdout or "GitHub request failed")
+                if last or not transient_github_failure(detail):
+                    raise MergeError(detail)
+            delay = GITHUB_RETRY_DELAYS[min(attempt, len(GITHUB_RETRY_DELAYS) - 1)]
+            print(f"merge-line: GitHub request failed temporarily; retrying in {delay}s: {detail}",
+                  flush=True)
+            sleep(delay)
 
     def api(self, endpoint, *args):
         return self.json("api", f"repos/{self.repo}/{endpoint}", "--hostname", self.host, *args)
@@ -235,8 +279,21 @@ class GitHub:
         self.api(f"pulls/{pr}/update-branch", "--method", "PUT", "-f", f"expected_head_sha={head}")
 
     def merge(self, pr, head):
-        result = self.api(f"pulls/{pr}/merge", "--method", "PUT", "-f", f"sha={head}",
-                          "-f", "merge_method=merge")
+        try:
+            result = self.api(f"pulls/{pr}/merge", "--method", "PUT", "-f", f"sha={head}",
+                              "-f", "merge_method=merge")
+        except MergeError:
+            # A lost response may already have merged the PR; a retry of the
+            # merge then reads as a refusal. Verify the outcome once (the
+            # read itself retries transients) before reporting failure.
+            pull = None
+            try:
+                pull = self.api(f"pulls/{pr}")
+            except (MergeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+                pull = None
+            if isinstance(pull, dict) and pull.get("merged") and pull.get("merge_commit_sha"):
+                return pull["merge_commit_sha"]
+            raise
         if not result.get("merged"):
             raise MergeError(result.get("message", "GitHub did not merge the PR"))
         return result["sha"]

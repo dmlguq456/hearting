@@ -312,6 +312,151 @@ class GitHubRequests(unittest.TestCase):
             self.assertNotEqual(M.state_directory("github.com/owner/repo"), M.state_directory("other.host/owner/repo"))
 
 
+class GitHubTransientRetry(unittest.TestCase):
+    """Connection/TLS/timeout/5xx/rate-limit failures re-ask; verdicts do not."""
+
+    @staticmethod
+    def reply(payload=None, stderr="", returncode=0):
+        return SimpleNamespace(returncode=returncode,
+                               stdout=json.dumps(payload) if payload is not None else "",
+                               stderr=stderr)
+
+    @classmethod
+    def failed(cls, stderr):
+        return cls.reply(stderr=stderr, returncode=1)
+
+    def client(self):
+        client = M.GitHub.__new__(M.GitHub)
+        client.repo, client.host = "owner/project", "github.com"
+        client.base, client.identity = "main", "github.com/owner/project"
+        client.url = "https://github.com/owner/project.git"
+        sleeps = []
+        client.retry_sleep = sleeps.append
+        return client, sleeps
+
+    def test_classifier_separates_outages_and_rate_limits_from_verdicts(self):
+        for text in ("error connecting to api.github.com check your internet connection "
+                     "or https://githubstatus.com",
+                     "dial tcp 140.82.121.6:443: i/o timeout",
+                     "TLS handshake timeout",
+                     "read tcp 10.0.0.1:443: connection reset by peer",
+                     "connect: connection refused",
+                     "unexpected EOF",
+                     "lookup api.github.com on 8.8.8.8:53: no such host",
+                     "gh: Server Error (HTTP 502)",
+                     "HTTP 503 Service Unavailable",
+                     "502 Bad Gateway",
+                     "HTTP 429 Too Many Requests",
+                     "API rate limit exceeded for user ID 123",
+                     "You have exceeded a secondary rate limit. "
+                     "Please wait a few minutes before you try again."):
+            with self.subTest(text=text):
+                self.assertTrue(M.transient_github_failure(text))
+        for text in ("CI failed: Checks",
+                     "gh: Pull Request is not mergeable (HTTP 405)",
+                     "gh: Not Found (HTTP 404)",
+                     "gh: HTTP 401: Bad credentials",
+                     "gh: Validation Failed (HTTP 422): expected_head_sha does not match",
+                     "HTTP 403: Resource not accessible by integration"):
+            with self.subTest(text=text):
+                self.assertFalse(M.transient_github_failure(text))
+
+    def test_two_connection_failures_then_success_merges(self):
+        client, sleeps = self.client()
+        outage = "error connecting to api.github.com check your internet connection"
+        responses = [self.failed(outage), self.failed(outage), self.reply(snapshot()),
+                     self.reply({"sha": "base1"}),
+                     self.reply({"merge_base_commit": {"sha": "base1"}}),
+                     self.reply(snapshot()), self.reply({"sha": "base1"}),
+                     self.reply({"merged": True, "sha": "merge1"})]
+        with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print") as printed:
+            result = M.merge_pr(client, 123, emit=lambda _: None, sleep=lambda _: None, interval=0)
+        self.assertEqual(result, "merge1")
+        self.assertEqual(run.call_count, 8)
+        self.assertEqual(sleeps, [1, 2])
+        notices = [call.args[0] for call in printed.call_args_list]
+        self.assertEqual(len(notices), 2)
+        self.assertTrue(all("retrying in" in notice for notice in notices))
+
+    def test_persistent_connection_failure_records_one_failure_line(self):
+        client, sleeps = self.client()
+        outage = "error connecting to api.github.com check your internet connection"
+        responses = [self.failed(outage) for _ in range(M.GITHUB_RETRY_ATTEMPTS)]
+        with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print"):
+            with self.assertRaises(M.MergeError) as caught:
+                client.snapshot(123)
+        self.assertEqual(run.call_count, M.GITHUB_RETRY_ATTEMPTS)
+        self.assertEqual(sleeps, list(M.GITHUB_RETRY_DELAYS))
+        outcome = M.outcome(123, False, caught.exception)
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["message"], f"merge-line: failed PR=#123: {outage}")
+
+    def test_non_transient_failure_is_not_retried(self):
+        client, sleeps = self.client()
+        with mock.patch.object(subprocess, "run",
+                               side_effect=[self.failed("gh: Not Found (HTTP 404)")]) as run:
+            with self.assertRaisesRegex(M.MergeError, "HTTP 404"):
+                client.snapshot(123)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_timeout_is_retried_and_persistent_timeout_fails(self):
+        client, sleeps = self.client()
+        timed_out = subprocess.TimeoutExpired(["gh"], 60)
+        with mock.patch.object(subprocess, "run",
+                               side_effect=[timed_out, self.reply(snapshot())]) as run, \
+                mock.patch("builtins.print"):
+            self.assertEqual(client.snapshot(123)["headRefOid"], "head1")
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(sleeps, [1])
+        responses = [subprocess.TimeoutExpired(["gh"], 60)
+                     for _ in range(M.GITHUB_RETRY_ATTEMPTS)]
+        with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print"):
+            with self.assertRaisesRegex(M.MergeError, "timed out"):
+                client.snapshot(123)
+        self.assertEqual(run.call_count, M.GITHUB_RETRY_ATTEMPTS)
+        self.assertEqual(sleeps, [1] + list(M.GITHUB_RETRY_DELAYS))
+
+    def test_merge_verifies_a_lost_response_instead_of_reporting_refusal(self):
+        client, sleeps = self.client()
+        responses = [self.failed("gh: Server Error (HTTP 502)"),
+                     self.failed("gh: Pull Request is not mergeable (HTTP 405)"),
+                     self.reply({"state": "closed", "merged": True,
+                                 "merge_commit_sha": "merge1"})]
+        with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print"):
+            self.assertEqual(client.merge(123, "head1"), "merge1")
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(sleeps, [1])
+        self.assertIn("repos/owner/project/pulls/123", run.call_args_list[2].args[0])
+        self.assertNotIn("repos/owner/project/pulls/123/merge", run.call_args_list[2].args[0])
+
+    def test_merge_reraises_refusal_when_pr_is_not_merged(self):
+        client, _ = self.client()
+        responses = [self.failed("gh: Server Error (HTTP 502)"),
+                     self.failed("gh: Pull Request is not mergeable (HTTP 405)"),
+                     self.reply({"state": "open", "merged": False})]
+        with mock.patch.object(subprocess, "run", side_effect=responses), \
+                mock.patch("builtins.print"):
+            with self.assertRaisesRegex(M.MergeError, "not mergeable"):
+                client.merge(123, "head1")
+
+    def test_constructor_retries_transient_repo_view(self):
+        repo = {"nameWithOwner": "owner/project", "url": "https://github.com/owner/project",
+                "defaultBranchRef": {"name": "main"}}
+        responses = [self.failed("error connecting to api.github.com"), self.reply(repo)]
+        sleeps = []
+        with mock.patch.object(subprocess, "run", side_effect=responses), \
+                mock.patch.object(M.time, "sleep", sleeps.append), \
+                mock.patch("builtins.print"):
+            client = M.GitHub()
+        self.assertEqual(client.repo, "owner/project")
+        self.assertEqual(sleeps, [1])
+
+
 class FakeIntegration:
     def __init__(self, client, base, entries):
         self.client, self.base = client, base
