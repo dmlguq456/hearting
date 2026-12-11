@@ -3583,8 +3583,16 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
     if reason == _TARGET_RELEASED:  # the steward's own act: its `unwatch` or panel already said so
         import dispatch_seat_handover as handover
         steward = receipt["steward"]
+        # A watch inherited through the steward's own /clear is held by its confirmed successor, not
+        # the ID that armed it: acknowledge as that holder when `_confirmed_watch_successor` (the same
+        # judgment `_follow_successor` uses) uniquely resolves it, else as the arming steward as before.
+        # `acknowledge_watch` still revalidates the recipient itself; insufficient evidence keeps the
+        # not-recipient/unknown path and the notice below.
+        holder = ((_confirmed_watch_successor(watch_id, arm, include_acked=True) or {}).get("holder") or {})
+        ack_harness = holder.get("harness") or steward.get("harness")
+        ack_sid = holder.get("sid") or steward.get("session_id")
         # Bounded like the release's own seat lock; not acknowledged in time, the notice goes out as before.
-        if handover.acknowledge_watch(watch_id, steward.get("harness"), steward.get("session_id"),
+        if handover.acknowledge_watch(watch_id, ack_harness, ack_sid,
                                       "steward-release", wait=1.0) in ("created", "already"):
             return receipt
     _prepare_watch_notice(watch_id, arm, receipt)
