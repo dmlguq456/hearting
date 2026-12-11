@@ -2123,15 +2123,18 @@ function watchReceiptWaiting(roots, sid) {
   return false
 }
 
-// Does an undelivered completion record address this session itself? A look at its own
-// pending-delivery scope under the known state roots (the scope name is the recipient digest), the
-// same file look an idle tick makes before any helper runs. Every name is looked at: a scope keeps
-// its settled records for days, so a cap on names would leave a new record behind them unseen. A
-// record read as not owed is read again only once its file changes (mtime), so a pass over
-// unchanged scopes costs a directory read and a stat per name. Records stored for a seat
-// handover live in other scopes: an armed session finds those through the helper's recipients.
+// Does an undelivered record address this session itself? Two stores, the same file look an idle
+// tick makes before any helper runs. (1) Its own pending-delivery scope under the known state roots
+// (the scope name is the recipient digest): a completion record for the carrier. (2) A pending
+// peer-message row bound to this session: a supervisor's peer text reaches a resting session only
+// through the plugin callback now that the screen inject is off for OpenCode, so a row there must
+// arm the session too. Every name is looked at in both stores: scopes keep their settled records
+// for days, so a cap on names would leave a new record behind them unseen. A record read as not
+// owed is read again only once its file changes (mtime), so a pass over unchanged scopes costs a
+// directory read and a stat per name. Records stored for a seat handover live in other scopes: an
+// armed session finds those through the helper's recipients.
 const REARM_SETTLED_MAX = 16384
-const rearmSettled = new Map()   // record path -> mtimeMs when it was last read as not owed
+const rearmSettled = new Map()   // completion record path -> mtimeMs when it was last read as not owed
 function ownedRecordWaiting(roots, sid) {
   if (!sid) return false
   if (rearmSettled.size > REARM_SETTLED_MAX) rearmSettled.clear()
@@ -2151,6 +2154,71 @@ function ownedRecordWaiting(roots, sid) {
         if (record?.recipient_kind === CARRIER_KIND && OWED_STATES.has(record.state)) return true
         rearmSettled.set(file, mtime)
       } catch {}
+    }
+  }
+  return pendingPeerRowWaiting(roots, sid)
+}
+
+// The session a pending peer row is bound to, by the same binding the helper applies
+// (`peer-message.pending_delivery_recipient`): a valid `bound_to` replaces an unresolved or
+// pane-bound original only when the pane agrees; a valid original stands otherwise. Rows the
+// helper rebinds through a watch/request lineage are confirmed by the helper on an armed pass,
+// never guessed here. "" when the row names no OpenCode session.
+const PEER_OWED_STATES = new Set(["pending", "queued", "unverified"])
+const rearmPeerSeen = new Map()   // peer row path -> {mtime, recipient, state} as last read
+function peerRowRecipient(row) {
+  const valid = (ep) => !!ep && typeof ep === "object" && !Array.isArray(ep)
+    && (ep.harness === "claude" || ep.harness === "codex" || ep.harness === "opencode")
+    && typeof ep.session_id === "string" && !!ep.session_id
+    && (ep.name === undefined || ep.name === null || typeof ep.name === "string")
+  const bound = row?.bound_to
+  const original = row?.to
+  if (valid(bound)) {
+    const unresolved = !!original && typeof original === "object"
+      && (original.harness === null || original.harness === undefined || original.harness === "unknown")
+      && original.session_id === null && typeof original.name === "string" && !!original.name
+    const paneBound = !!original && typeof original === "object"
+      && (original.harness === "claude" || original.harness === "codex" || original.harness === "opencode")
+      && original.session_id === null && typeof original.pane_id === "string"
+      && original.pane_id.length > 0 && original.pane_id.length <= 512
+      && !/[\u0000-\u001f\u007f-\u009f]/.test(original.pane_id)
+    const usable = unresolved || (paneBound && bound.harness === original.harness
+      && bound.pane_id === original.pane_id)
+    return usable && bound.harness === "opencode" ? bound.session_id : ""
+  }
+  return valid(original) && original.harness === "opencode" ? original.session_id : ""
+}
+
+// Is a pending peer row addressed to this session? Peer rows live at
+// `<peer ledger root>/peer-messages/pending/<ref>.json` — the stable state root is already one of
+// `roots`; the ledger override the helper honors (`AGENT_PEER_LEDGER_ROOT`) is the one other base.
+// The parsed binding is cached per file by mtime, so a row is re-read only once it changes and the
+// parse serves every session this pass asks about.
+function pendingPeerRowWaiting(roots, sid) {
+  if (!sid) return false
+  if (rearmPeerSeen.size > REARM_SETTLED_MAX) rearmPeerSeen.clear()
+  const bases = [...new Set([...(roots || []),
+    ...(process.env.AGENT_PEER_LEDGER_ROOT ? [process.env.AGENT_PEER_LEDGER_ROOT] : [])])]
+  for (const base of bases) {
+    const dir = path.join(base, "peer-messages", "pending")
+    let names = []
+    try { names = readdirSync(dir) } catch { continue }
+    for (const name of names) {
+      if (!/^[0-9a-f]{32}\.json$/.test(name)) continue
+      const file = path.join(dir, name)
+      let mtime
+      try { mtime = statSync(file).mtimeMs } catch { continue }
+      let seen = rearmPeerSeen.get(file)
+      if (!seen || seen.mtime !== mtime) {
+        seen = { mtime, recipient: "", state: "" }
+        try {
+          const row = JSON.parse(readFileSync(file, "utf8"))
+          seen.recipient = peerRowRecipient(row)
+          seen.state = typeof row?.state === "string" ? row.state : ""
+        } catch { continue }
+        rearmPeerSeen.set(file, seen)
+      }
+      if (seen.recipient === sid && PEER_OWED_STATES.has(seen.state)) return true
     }
   }
   return false
@@ -2648,7 +2716,9 @@ function createCompletionCarrier(ctx) {
             deliver(id).catch(() => {}).finally(() => {
               if (status.get(id) === "idle" && !opened.has(id)) watchWake(id).catch(() => {})
             })
-            if (status.get(id) === "idle") idlePeers.push(id)
+            // A just-armed resting session has no local status yet (no event ever recorded one):
+            // it is still a peer candidate, and the V2 pass's own native wait is the idle proof.
+            if (status.get(id) === "idle" || (v2 && status.get(id) === undefined)) idlePeers.push(id)
           }
           if (!v2) {
             for (const id of idlePeers) pendingPeerDelivery(ctx, id).catch(() => {})
@@ -2659,7 +2729,9 @@ function createCompletionCarrier(ctx) {
           if (peerSweep) return
           peerSweep = (async () => {
             for (const id of idlePeers) {
-              if (sessions.has(id) && status.get(id) === "idle") await pendingPeerDelivery(ctx, id).catch(() => {})
+              if (sessions.has(id) && (status.get(id) === "idle" || status.get(id) === undefined)) {
+                await pendingPeerDelivery(ctx, id).catch(() => {})
+              }
             }
           })().finally(() => { peerSweep = null })
         }, CARRIER_INTERVAL_MS)

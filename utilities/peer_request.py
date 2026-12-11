@@ -1277,7 +1277,8 @@ def render_line(record, role, *, revision=None, label="", report=None, body_line
 
 # What a held row waits for, in the person's words: the receiving host's `hold` (session_shell._hold)
 # and a window outside the shell. The last two are the words a sent answer uses (session_block).
-_HOLD_WORDS = {"busy": ("peer.delivery.hold_busy",), "form": ("peer.delivery.hold_form",),
+_HOLD_WORDS = {"awaiting-native-callback": ("peer.delivery.hold_awaiting_native_callback",),
+               "busy": ("peer.delivery.hold_busy",), "form": ("peer.delivery.hold_form",),
                "draft": ("peer.delivery.hold_draft",), "paste": ("peer.delivery.hold_paste",),
                "unsettled": ("peer.delivery.hold_unsettled",), "screen-large": ("peer.delivery.hold_screen_large",),
                "old-shell-large": ("peer.delivery.hold_old_shell_large",),
