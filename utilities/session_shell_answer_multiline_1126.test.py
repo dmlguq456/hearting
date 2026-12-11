@@ -232,9 +232,10 @@ class AnswerMultilineTest(unittest.TestCase):
 
     def test_the_popup_takes_pastes_marked_while_it_has_the_keys(self):
         # host.cjs: bracketed paste stays on in the outer terminal while the question popup takes the keys, even if
-        # the native turned it off, so a pasted line break never reaches the popup as Enter.
+        # the native turned it off, so a pasted line break never reaches the popup as Enter (12-10: and while the memo board's input
+        # line stands).
         source = (SHELL / "host.cjs").read_text(encoding="utf-8")
-        self.assertIn("[2004,m.bracketedPasteMode||owning&&block.focused]", source)
+        self.assertIn("[2004,m.bracketedPasteMode||owning&&(block.focused||boardTyping())]", source)
 
 
 class PrivateTmuxScenesTest(unittest.TestCase):

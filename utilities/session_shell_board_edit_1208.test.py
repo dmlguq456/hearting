@@ -61,7 +61,8 @@ function host(lang,editor,wait=0){
 // The backend's `open`: the person's copy of the board beside it (here a scratch folder).
 const opened=text=>{const copy=path.join(input.copies,'board-'+(copies++)+'.md');fs.writeFileSync(copy,text,{mode:0o600});
   return {ok:true,text,sign:'s1',path:'/p/.agent_reports/board.md',copy};};
-const rows=c=>c.tableRows(40).map(r=>r.map(p=>p.text).join(''));
+// (12-10: what the edit came to stands on the popup's top row, over its rows, as `popupNow` puts it)
+const rows=c=>[...(c.note()?[c.note(),'']:[]),...c.tableRows(40).map(r=>r.map(p=>p.text).join(''))];
 const plain=v=>JSON.parse(JSON.stringify(v));
 (async()=>{
   const out={};

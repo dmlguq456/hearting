@@ -1194,7 +1194,12 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
                                          # 12-09 (part 2): a save another write held off, and one that could not be written.
                                          "busy", "unwritten",
                                          # 12-09: the records tab's word on a board that runs over.
-                                         "over")))}
+                                         "over",
+                                         # 12-10 (part 3): the count by the popup's input line (`32/60칸`).
+                                         "cells")))}
+    # 12-10 (the memo board's line keys, part 3): the keys while its input line stands (`Enter 넣기 · Esc 그만 · … · 60칸까지`).
+    from .session_board import LINE_CELLS
+    labels["popup_board_line"] = ui_text("fleet.session_panel.popup_board_line", cells=LINE_CELLS)
     # Fixed words are English in every language (spec rule 3).
     labels.update(settings="Settings", routes="route", context="context", route_line="route line", worker_box="worker box",
                   rule_motion="rule motion")
