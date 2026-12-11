@@ -233,11 +233,19 @@ def jsonl_delta(path, cache_key, *, max_bytes=MAX_READ_PER_TICK):
     checked after each chunk) expires; the entry snapshot stops at the size
     seen on entry, so growth during the read lands in the next tick. All
     chunks read from one pinned fd (entry ``fstat`` stamp/size fixed), so a
-    rename/rewrite mid-loop cannot splice two generations into one stream;
-    the next tick sees the stamp change and resets. Lines are always
-    delivered in file order, exactly once: a failed chunk keeps the cursor
-    at the last good chunk end, and already-processed lines are returned
-    with that chunk's ``unavailable`` state.
+    rename mid-loop cannot splice two generations into one stream; the next
+    tick sees the stamp change and resets. An in-place rewrite (same inode,
+    e.g. copytruncate) is caught after the loop by comparing the head 256
+    bytes against the entry snapshot: on mismatch the whole tick is
+    discarded (``lines=[]``, ``reset=True``, cursor rewound) and the next
+    tick re-reads the new generation from byte zero; append-only growth
+    never changes the head, so this cannot false-trigger. Lines are always
+    delivered in file order, exactly once: a failed chunk or boundary read
+    keeps the cursor at the last good end with the stored boundary
+    refreshed to that end (from bytes already read), so the next tick does
+    not mistake the failure for a generation change, and
+    already-processed lines are returned with that chunk's
+    ``unavailable`` state.
     """
     identity = (str(cache_key), os.path.abspath(path))
     try:
@@ -271,6 +279,18 @@ def jsonl_delta(path, cache_key, *, max_bytes=MAX_READ_PER_TICK):
             state = {"stamp": stamp, "offset": 0, "carry": b"", "read_error": None,
                      "revision": revision, "boundary": b""}
         start = state["offset"]
+        try:
+            entry_head = os.pread(fd, min(256, size), 0) if size > 0 else b""
+        except OSError as exc:
+            state["read_error"] = type(exc).__name__
+            _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+            return {"lines": [], "state": "unavailable", "reason": state["read_error"],
+                    "reset": reset, "covered": False, "source": identity,
+                    "generation": (stamp[0], stamp[1], state["revision"])}
+        # Last <=256 bytes ending at the cursor, carried across chunks so a
+        # failed chunk/boundary read can refresh the stored boundary from
+        # bytes already read instead of leaving it stale.
+        stream_tail = state.get("boundary", b"") if start > 0 else b""
         budget = max(1, int(max_bytes))
         catchup = size - start > budget
         chunk_bytes = CATCHUP_CHUNK_BYTES if catchup else budget
@@ -292,6 +312,7 @@ def jsonl_delta(path, cache_key, *, max_bytes=MAX_READ_PER_TICK):
                     raise OSError("short-read")
             except OSError as exc:
                 state["read_error"] = type(exc).__name__
+                state["boundary"] = stream_tail
                 _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
                 return {"lines": lines, "state": "unavailable", "reason": state["read_error"],
                         "reset": reset, "covered": False, "source": identity,
@@ -314,16 +335,42 @@ def jsonl_delta(path, cache_key, *, max_bytes=MAX_READ_PER_TICK):
                 state["gap"] = state.get("gap") or "partial-json-line-exceeds-limit"
             offset = chunk_end
             state["offset"] = offset
+            stream_tail = (stream_tail + data)[-256:]
             if not catchup or offset >= size:
                 break
             if time.monotonic() >= deadline:
                 break
+        if entry_head:
+            head_error = None
+            try:
+                current_head = os.pread(fd, len(entry_head), 0)
+            except OSError as exc:
+                current_head = None
+                head_error = type(exc).__name__
+            if current_head != entry_head:
+                # Same-inode rewrite mid-loop spliced two generations into
+                # this tick's stream (or the head could not be re-read).
+                # Discard the tick whole and rewind; the next tick re-reads
+                # the current generation from byte zero.
+                state["offset"] = 0
+                state["carry"] = b""
+                state["boundary"] = b""
+                state["revision"] = state.get("revision", 0) + 1
+                state["read_error"] = head_error
+                state.pop("gap", None)
+                _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+                return {"lines": [], "state": "unavailable" if head_error else "partial",
+                        "reason": head_error or "source-rewritten-during-read",
+                        "reset": True, "covered": False, "offset": 0, "size": size,
+                        "source": identity,
+                        "generation": (stamp[0], stamp[1], state["revision"])}
         end = offset
         try:
             boundary_start = max(0, end - 256)
             state["boundary"] = os.pread(fd, end - boundary_start, boundary_start) if end > boundary_start else b""
         except OSError as exc:
             state["read_error"] = type(exc).__name__
+            state["boundary"] = stream_tail
             _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
             return {"lines": lines, "state": "unavailable", "reason": state["read_error"],
                     "reset": reset, "covered": False, "source": identity,

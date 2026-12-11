@@ -1268,6 +1268,139 @@ class BackgroundShellJobsTests(unittest.TestCase):
         self.assertTrue(delta["covered"])
         self.assertEqual(delta["offset"], size)
 
+    @staticmethod
+    def _numbered_jsonl(path, marker, count, line_bytes=64):
+        rows = []
+        for index in range(count):
+            line = json.dumps({"n": index, "m": marker},
+                              separators=(",", ":")).encode()
+            line = line + b" " * (line_bytes - 1 - len(line)) + b"\n"
+            assert len(line) == line_bytes
+            rows.append(line)
+        blob = b"".join(rows)
+        path.write_bytes(blob)
+        return blob
+
+    def test_catchup_inplace_rewrite_midloop_discards_tick_and_rereads(self):
+        # Y1 (12-11 review 🟡1): an in-place rewrite (same inode) during the
+        # catch-up loop splices two generations into one stream on a pinned
+        # fd. The post-loop head-256 comparison must discard the whole tick
+        # (lines=[], reset=True) instead of delivering the splice; the next
+        # tick re-reads the new generation alone. A rename mid-loop stays
+        # safe the old way: the pinned fd finishes the old generation and
+        # the next tick resets on the stamp change.
+        path = self.root / "splice.jsonl"
+        old_blob = self._numbered_jsonl(path, "old", 2048)
+        new_blob = self._numbered_jsonl(self.root / "splice-new.jsonl", "new", 2048)
+        self.assertEqual(len(old_blob), len(new_blob))
+        real_pread = os.pread
+        rewritten = []
+
+        def rewrite_once(fd, count, offset):
+            if offset == 4096 and not rewritten:
+                rewritten.append(True)
+                with open(path, "wb") as stream:
+                    stream.write(new_blob)
+            return real_pread(fd, count, offset)
+
+        with mock.patch.object(shell_jobs, "CATCHUP_CHUNK_BYTES", 4096), \
+                mock.patch.object(shell_jobs, "CATCHUP_BUDGET_S", 30), \
+                mock.patch.object(shell_jobs.os, "pread", side_effect=rewrite_once):
+            spliced = shell_jobs.jsonl_delta(path, "splice-source")
+        self.assertTrue(rewritten)
+        self.assertEqual(spliced["lines"], [])
+        self.assertTrue(spliced["reset"])
+        self.assertEqual(spliced["reason"], "source-rewritten-during-read")
+        follow = shell_jobs.jsonl_delta(path, "splice-source")
+        self.assertFalse(follow["reset"])
+        self.assertEqual({row["m"] for row in follow["lines"]}, {"new"})
+        self.assertEqual([row["n"] for row in follow["lines"]], list(range(2048)))
+
+        path = self.root / "rename.jsonl"
+        self._numbered_jsonl(path, "old", 2048)
+        replacement = self.root / "rename-new.jsonl"
+        new_blob = self._numbered_jsonl(replacement, "new", 2048)
+        renamed = []
+
+        def rename_once(fd, count, offset):
+            if offset == 4096 and not renamed:
+                renamed.append(True)
+                os.replace(replacement, path)
+            return real_pread(fd, count, offset)
+
+        with mock.patch.object(shell_jobs, "CATCHUP_CHUNK_BYTES", 4096), \
+                mock.patch.object(shell_jobs, "CATCHUP_BUDGET_S", 30), \
+                mock.patch.object(shell_jobs.os, "pread", side_effect=rename_once):
+            pinned = shell_jobs.jsonl_delta(path, "rename-source")
+        self.assertTrue(renamed)
+        # Cold start resets once; the pinned fd still delivers the old
+        # generation whole, with no splice.
+        self.assertEqual({row["m"] for row in pinned["lines"]}, {"old"})
+        self.assertEqual([row["n"] for row in pinned["lines"]], list(range(2048)))
+        follow = shell_jobs.jsonl_delta(path, "rename-source")
+        self.assertTrue(follow["reset"])
+        self.assertEqual({row["m"] for row in follow["lines"]}, {"new"})
+
+    def test_catchup_chunk_failure_boundary_gives_exactly_once(self):
+        # Y2 (12-11 review 🟡2): when a chunk read fails, the stored boundary
+        # must advance to the last good chunk end; otherwise the next tick
+        # mistakes the failure for a generation change, resets, and
+        # re-delivers lines the failed tick already returned.
+        path = self.root / "chunkfail.jsonl"
+        self._numbered_jsonl(path, "old", 2048)
+        real_pread = os.pread
+        failed = []
+
+        def fail_second_chunk(fd, count, offset):
+            if offset == 4096 and not failed:
+                failed.append(True)
+                raise OSError("injected-chunk-failure")
+            return real_pread(fd, count, offset)
+
+        with mock.patch.object(shell_jobs, "CATCHUP_CHUNK_BYTES", 4096), \
+                mock.patch.object(shell_jobs, "CATCHUP_BUDGET_S", 30), \
+                mock.patch.object(shell_jobs.os, "pread", side_effect=fail_second_chunk):
+            first = shell_jobs.jsonl_delta(path, "chunkfail-source")
+        self.assertTrue(failed)
+        self.assertEqual(first["state"], "unavailable")
+        self.assertEqual([row["n"] for row in first["lines"]], list(range(64)))
+        with mock.patch.object(shell_jobs, "CATCHUP_CHUNK_BYTES", 4096), \
+                mock.patch.object(shell_jobs, "CATCHUP_BUDGET_S", 30):
+            second = shell_jobs.jsonl_delta(path, "chunkfail-source")
+        self.assertFalse(second["reset"])
+        self.assertEqual([row["n"] for row in first["lines"] + second["lines"]],
+                         list(range(2048)))
+
+    def test_boundary_read_failure_keeps_cursor_without_spurious_reset(self):
+        # Y2 second path: the boundary pread at loop end fails. The stored
+        # boundary is refreshed from bytes already read, so the next tick
+        # (with appended lines) neither resets nor re-delivers old lines.
+        path = self.root / "boundfail.jsonl"
+        self._numbered_jsonl(path, "old", 2048)
+        size = path.stat().st_size
+        real_pread = os.pread
+        failed = []
+
+        def fail_boundary(fd, count, offset):
+            if offset == size - 256 and count == 256 and not failed:
+                failed.append(True)
+                raise OSError("injected-boundary-failure")
+            return real_pread(fd, count, offset)
+
+        with mock.patch.object(shell_jobs.os, "pread", side_effect=fail_boundary):
+            first = shell_jobs.jsonl_delta(path, "boundfail-source")
+        self.assertTrue(failed)
+        self.assertEqual(first["state"], "unavailable")
+        self.assertEqual([row["n"] for row in first["lines"]], list(range(2048)))
+        with open(path, "ab") as stream:
+            for index in range(2048, 2112):
+                line = json.dumps({"n": index, "m": "old"},
+                                  separators=(",", ":")).encode()
+                stream.write(line + b" " * (64 - 1 - len(line)) + b"\n")
+        second = shell_jobs.jsonl_delta(path, "boundfail-source")
+        self.assertFalse(second["reset"])
+        self.assertEqual([row["n"] for row in second["lines"]], list(range(2048, 2112)))
+
     def test_catchup_seam_straddling_update_line_completes_next_tick(self):
         # F3/2.4 seam: a task_updated line straddling a chunk boundary stays in
         # carry (no gap, not running yet) and completes on the next tick.
