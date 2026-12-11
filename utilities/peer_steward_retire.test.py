@@ -8984,6 +8984,49 @@ class DelayNoticeSettlementTest(_TmpRootMixin, unittest.TestCase):
         stored = peer_steward.peer_obligations.ObligationStore().get("delay-" + ref)
         self.assertTrue(stored["observation"]["transfer_ref"])
 
+    def test_self_watch_notice_gets_no_sender_delay_notice(self):
+        # A peer-watch receipt queued to the steward itself: sender == recipient.
+        # An overdue notice would be a second message about the same event to the
+        # same window, so it is skipped; the watch row itself stays pending for
+        # its own delivery and retry, unstamped.
+        pm = peer_steward.peer_message
+        steward_ep = {"harness": "claude", "session_id": "watch-steward", "name": None}
+        watch_id = "a" * 16
+        _text, ref = pm.prepare_peer_message(
+            "[peer-steward] watch_id=%s state=done target=x; exact watch receipt is available"
+            % watch_id,
+            steward_ep, steward_ep, defer=True, refs=["peer-watch:" + watch_id],
+            receipt="peer-steward-watch:" + watch_id)
+        pm._save_pending(dict(pm._read_pending(ref), created=time.time() - 7200))
+        with mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"):
+            self.assertIsNone(peer_steward._ensure_sender_delay_notice_if_due(
+                pm._read_pending(ref)))
+            self.assertIsNone(peer_steward._ensure_sender_delay_notice(pm._read_pending(ref)))
+        store = peer_steward.peer_obligations.ObligationStore()
+        self.assertEqual([d["id"] for d in store.list() if d["id"].startswith("delay-")], [])
+        after = pm._read_pending(ref)
+        self.assertEqual(after["state"], "pending")
+        self.assertNotIn("sender_notice_at", after)
+
+    def test_non_watch_self_message_and_watch_to_other_still_get_delay_notice(self):
+        # The skip is only the self watch receipt: a plain self-addressed message
+        # and a watch-referenced row addressed elsewhere keep the sender notice.
+        pm = peer_steward.peer_message
+        steward_ep = {"harness": "claude", "session_id": "watch-steward-2", "name": None}
+        other = {"harness": "codex", "session_id": "watch-other", "name": None}
+        cases = (
+            pm.prepare_peer_message("self note", steward_ep, steward_ep, defer=True)[1],
+            pm.prepare_peer_message(
+                "watch elsewhere", steward_ep, other, defer=True,
+                refs=["peer-watch:" + "b" * 16],
+                receipt="peer-steward-watch:" + "b" * 16)[1],
+        )
+        with mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"):
+            for ref in cases:
+                with self.subTest(ref=ref):
+                    duty = peer_steward._ensure_sender_delay_notice(pm._read_pending(ref))
+                    self.assertEqual(duty["id"], "delay-" + ref)
+
     def test_open_original_keeps_delay_notice_open(self):
         for state in ("pending", "unknown"):
             with self.subTest(original=state):
