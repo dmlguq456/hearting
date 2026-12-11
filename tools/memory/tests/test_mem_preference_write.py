@@ -794,6 +794,69 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual(self.mem("tidy-undo", "b4").returncode, 0)
         self.assertTrue(json.loads(self.journal("b4").read_text())["undone"])
 
+    def full_row(self, rid):
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            row = con.execute("SELECT status, body, headline, tags, links, strength, delivery_state, superseded_by, "
+                              "last_accessed FROM records WHERE id=?", (rid,)).fetchone()
+            ops = con.execute("SELECT COUNT(*) FROM sync_objects").fetchone()[0]
+        return row, ops
+
+    def test_a_retry_tells_its_own_finished_step_from_a_later_change(self):
+        day = lambda d: f"mem.today = lambda: '2026-12-{d:02d}'\n"
+        stop_strength = ("real = tidy_apply._restore_strength\n"
+                         "def wrap(*a, **k):\n    assert real(*a, **k)\n    os._exit(75)\n"
+                         "tidy_apply._restore_strength = wrap\n")
+        stop_activate = "real = mem.activate\ndef wrap(rid):\n    assert real(rid)\n    os._exit(75)\nmem.activate = wrap\n"
+        for later in ("none", "touch", "links"):
+            body = f"Keep the {later} dataset revision beside every chart."
+            self.patched(day(1), *self.tidy_files([{"kind": "add", "type": "lesson", "tier": "durable", "body": body,
+                                                    "source_key": "strength-" + later}], "l-" + later,
+                                                  convo(("user", "음", T1))))
+            rid = self.id_of(body)
+            self.patched(day(3), *self.tidy_files([{"kind": "reinforce", "target_id": rid}], "r-" + later,
+                                                  convo(("user", "음", T1))))
+            self.assertEqual(self.patched(stop_strength, "tidy-undo", "r-" + later).returncode, 75)
+            self.assertEqual(self.full_row(rid)[0][5:], (1, "ordinary", None, "2026-12-01"))  # already back
+            if later == "touch":   # a read moves the access date and writes no operation
+                self.patched(day(9), "recall", f"{later} dataset", "--json")
+            elif later == "links":
+                self.patched(day(9), "add", "durable", "lesson", body, "--scope", "project",
+                             "--source", "strength-" + later, "--links", "evidence:later-note")
+            ready = self.full_row(rid)
+            codes = [self.mem("tidy-undo", "r-" + later, ok=False).returncode for _ in range(2)]
+            self.assertEqual(self.full_row(rid), ready, later)                  # no field, no operation added
+            closed = json.loads(self.journal("r-" + later).read_text())["undone"]
+            self.assertEqual((codes, bool(closed)), ([0, 0], True) if later == "none" else ([1, 1], False), later)
+        for later in ("none", "pending", "headline"):
+            body = f"Record the {later} chart revision note beside every chart."
+            self.patched(day(1), *self.tidy_files([{"kind": "add", "type": "lesson", "tier": "durable", "body": body,
+                                                    "source_key": "old-" + later}], "o-" + later,
+                                                  convo(("user", "음", T1))))
+            old = self.id_of(body)
+            original = self.full_row(old)[0]
+            (rid,) = self.tidy([self.pref_action(body=f"Rule for {later}: date in the first column of every table.",
+                                                 source_key="new-" + later, new_ref="p"),
+                                {"kind": "supersede", "old_id": old, "new_ref": "p"}], "s-" + later,
+                               convo(("user", SAID, T1)))["added"]
+            self.assertEqual(self.patched(stop_activate, "tidy-undo", "s-" + later).returncode, 75)
+            self.assertEqual(self.full_row(old)[0], original)                   # already back as before
+            if later == "pending":
+                self.mem("add", "durable", "lesson", body, "--scope", "project", "--source", "old-" + later,
+                         "--requires-consume")
+            elif later == "headline":
+                self.mem("add", "durable", "lesson", body, "--scope", "project", "--source", "old-" + later,
+                         "--headline", "A later title")
+            ready = (self.full_row(old), self.full_row(rid))
+            runs = [self.mem("tidy-undo", "s-" + later, ok=False) for _ in range(2)]
+            self.assertEqual((self.full_row(old), self.full_row(rid)), ready, later)
+            closed = json.loads(self.journal("s-" + later).read_text())["undone"]
+            if later == "none":
+                self.assertEqual(([r.returncode for r in runs], bool(closed)), ([0, 0], True))
+                self.assertIn(old, runs[0].stdout)                              # reported as already back
+            else:
+                self.assertEqual(([r.returncode for r in runs], bool(closed)), ([1, 1], False), later)
+                self.assertNotIn("already", runs[0].stdout)
+
     def test_a_history_restore_after_an_interrupted_write_is_reported_and_kept(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
         before = self.active()[rid]

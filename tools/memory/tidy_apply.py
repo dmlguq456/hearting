@@ -990,6 +990,8 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
         # Only a record's last op in this batch must still hold; undoing that one brings the earlier back.
         last = {rid: op["seq"] for op in done for rid in (op.get("id"), op.get("old_id"), op.get("new_id")) if rid}
         for op in done:
+            if _undone_here(con, op):
+                continue  # an earlier run of this undo finished it and stopped before its journal said so
             if op["op"] in ("add", "update", "reinforce") and last.get(op.get("id")) != op["seq"]:
                 continue
             if op["op"] in ("add", "update") and "written" in op and op["written"] is None or (
@@ -1008,15 +1010,13 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
                 current = _state(con, op["id"])
                 if current is None:
                     return t("tidy.undo.gone", record=op["id"])
-                if _rule(current) != _rule(op["before"]) and not _matches_journal_write(con, op):
+                if not _as_before(current, op["before"]) and not _matches_journal_write(con, op):
                     return t("tidy.undo.changed", record=op["id"])
             elif op["op"] == "supersede":
                 old, new = _digest(con, op["old_id"]), _digest(con, op["new_id"])
                 after = op.get("after") or {}
                 if old is None or new is None:
                     return t("tidy.undo.either_gone", old=op["old_id"], new=op["new_id"])
-                if old == op.get("before") and new["status"] != "active":
-                    continue  # an interrupted undo already brought the old one back and took the new one out
                 if old != after.get("old") and last.get(op["old_id"]) == op["seq"]:
                     return t("tidy.undo.changed", record=op["old_id"])
                 if new != after.get("new") and last.get(op["new_id"]) == op["seq"] and not (
@@ -1024,20 +1024,21 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
                     return t("tidy.undo.changed", record=op["new_id"])
             elif op["op"] == "reinforce":
                 now, after = _digest(con, op["id"]), op.get("after")
-                undone = dict(after or {}, strength=(op.get("before") or {}).get("strength"))
-                if now is None or now not in (after, undone):  # ``undone``: an interrupted undo's own result
+                if now is None or now != after:  # its own finished result was recognized above
                     return t("tidy.undo.changed", record=op["id"])
     finally:
         con.close()
     return None
 
 
-def _restore_strength(mem, rid: str, before: dict) -> bool:
+def _restore_strength(mem, rid: str, before: dict, expect: Optional[dict] = None) -> bool:
+    """Put back a reinforce's strength and access date while the record still holds the reinforced
+    state ``expect`` (checked inside the write)."""
     con = mem.get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
         row = con.execute("SELECT tier, scope, type FROM records WHERE id=?", (rid,)).fetchone()
-        if row is None:
+        if row is None or (expect is not None and _digest(con, rid) != expect):
             con.rollback()
             return False
         con.execute("UPDATE records SET strength=?, last_accessed=? WHERE id=?",
@@ -1057,7 +1058,7 @@ def _restore_update(mem, op: dict, pkey: str, cwd: str) -> bool:
     before = op["before"]
     con = mem.get_con()
     try:
-        if _rule(_state(con, op["id"])) == _rule(before):
+        if _as_before(_state(con, op["id"]), before):
             return True
     finally:
         con.close()
@@ -1071,14 +1072,69 @@ def _restore_update(mem, op: dict, pkey: str, cwd: str) -> bool:
     return rid == op["id"]
 
 
-def _back_as_before(mem, op: dict) -> bool:
-    """The record a supersede replaced is back exactly as it was before the batch (an earlier run of
-    this undo reactivated it and stopped before its journal said so)."""
+def _full(con, rid: str) -> Optional[dict]:
+    """Everything an undo step may write or a later write may change on one record, lists as sets."""
+    row = con.execute("SELECT body, headline, tags, links, status, superseded_by, strength, delivery_state, "
+                      "last_accessed FROM records WHERE id=?", (rid,)).fetchone() if rid else None
+    if row is None:
+        return None
+    return {"body": row[0], "headline": row[1], "tags": sorted(set(json.loads(row[2] or "[]"))),
+            "links": sorted(set(json.loads(row[3] or "[]"))), "status": row[4], "superseded_by": row[5],
+            "strength": row[6] or 1, "delivery_state": row[7] or "ordinary", "last_accessed": row[8]}
+
+
+def _undone_here(con, op: dict) -> bool:
+    """This undo already finished the step: every record holds exactly the ``undo_to`` state the step
+    recorded just before it wrote (a supersede's successor also out of use). Anything else — the
+    batch's own state still there, or a later write, title, ground, pending state or read since — is
+    not done by it."""
+    target = op.get("undo_to") or {}
+    if not target:
+        return False
+    if op["op"] == "supersede":
+        new = _digest(con, op["new_id"])
+        if new is None or new["status"] == "active":
+            return False
+    return all(_full(con, rid) == state for rid, state in target.items())
+
+
+def _settled(mem, op: dict) -> bool:
     con = mem.get_con()
     try:
-        return op.get("before") is not None and _digest(con, op["old_id"]) == op["before"]
+        return _undone_here(con, op)
     finally:
         con.close()
+
+
+def _record_undo_to(mem, journal, op: dict, changes: dict) -> None:
+    """Write into the journal, before the step writes, the full state each record will hold after it."""
+    con = mem.get_con()
+    try:
+        op["undo_to"] = {rid: {**(_full(con, rid) or {}), **fields} for rid, fields in changes.items()}
+    finally:
+        con.close()
+    journal.flush()
+
+
+def _reactivate(mem, op: dict) -> tuple:
+    """Bring back the record a supersede replaced, only while everything but its status still is what
+    this step recorded in ``undo_to`` (a retired record takes no ordinary write; ``activate`` itself
+    checks its successor is out of use inside its transaction)."""
+    keep = {name: value for name, value in op["undo_to"][op["old_id"]].items() if name not in ("status", "superseded_by")}
+    con = mem.get_con()
+    try:
+        now = {name: value for name, value in (_full(con, op["old_id"]) or {}).items()
+               if name not in ("status", "superseded_by")}
+    finally:
+        con.close()
+    if now != keep:
+        return False, "changed"
+    return _quiet(mem.activate, op["old_id"])
+
+
+def _as_before(state: Optional[dict], before: dict) -> bool:
+    """An updated rule is back as it was before the batch: words, grounds, strength, delivery and title."""
+    return state is not None and _rule(state) == _rule(before) and state.get("headline") == before.get("headline")
 
 
 def _out_of_use(mem, rid: str) -> bool:
@@ -1147,6 +1203,12 @@ def undo_batch(mem, batch_id: str) -> tuple:
     # Every record this batch added, its add already undone on an earlier run included.
     added_here = {op["id"] for op in journal.doc["ops"] if op["op"] == "add" and op.get("state") in ("done", "undone")}
     for op in reversed(ops):
+        if op["op"] in ("reinforce", "update", "supersede") and _settled(mem, op):
+            found_back.append(op.get("old_id") or op["id"])  # finished by an earlier run: nothing written now
+            op["state"] = "undone"
+            restored += 1
+            journal.flush()
+            continue
         if op["op"] == "supersede" and op["new_id"] in added_here:
             if op["old_id"] in added_here:  # both made here: each leaves with its own add's undo
                 op["state"] = "undone"
@@ -1156,22 +1218,29 @@ def undo_batch(mem, batch_id: str) -> tuple:
                 deferred.append(op)  # its successor leaves with its own add's undo; the old comes back after
             continue
         if op["op"] == "reinforce":
-            ok = _restore_strength(mem, op["id"], op["before"])
-            fail = "" if ok else t("tidy.undo.reinforce_failed", record=op["id"])
+            _record_undo_to(mem, journal, op, {op["id"]: {"strength": op["before"]["strength"],
+                                                          "last_accessed": op["before"]["last_accessed"]}})
+            ok = _restore_strength(mem, op["id"], op["before"], op.get("after"))
+            fail = "" if ok else t("tidy.undo.changed", record=op["id"])
         elif op["op"] == "update":
             con = mem.get_con()
             try:
-                if _rule(_state(con, op["id"])) == _rule(op["before"]):
+                if _as_before(_state(con, op["id"]), op["before"]):
                     found_back.append(op["id"])  # a later change (a history restore) already put it back
             finally:
                 con.close()
+            before = op["before"]
+            _record_undo_to(mem, journal, op, {op["id"]: {
+                "body": before["body"], "tags": sorted(set(before["tags"])), "links": sorted(set(before["links"])),
+                "headline": before["headline"]}})
             ok = _restore_update(mem, op, pkey, cwd)
             fail = "" if ok else t("tidy.undo.changed", record=op["id"])
         elif op["op"] == "supersede":
             new_after = (op.get("after") or {}).get("new")
+            _record_undo_to(mem, journal, op, {op["old_id"]: {"status": "active", "superseded_by": None}})
             ok, text = _takedown(mem, op["new_id"], marker, expect=new_after)
-            if ok and not _back_as_before(mem, op):
-                ok, text = _quiet(mem.activate, op["old_id"])
+            if ok:
+                ok, text = _reactivate(mem, op)
             fail = "" if ok else t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
         elif _retired_into(mem, op["id"], added_here):
             ok, fail = True, ""  # this batch's own chain already took it out of use (one it added replaced it)
@@ -1188,10 +1257,11 @@ def undo_batch(mem, batch_id: str) -> tuple:
         # Its successor came from this batch and its own undo took it out of use: the old one comes back
         # only while that still holds (a record written again since is a later edit and stays).
         ok, text = _out_of_use(mem, op["new_id"]), ""
-        if ok and _back_as_before(mem, op):  # an interrupted undo already brought it back
+        if ok and _settled(mem, op):  # an interrupted run of this undo already brought it back
             found_back.append(op["old_id"])
         elif ok:
-            ok, text = _quiet(mem.activate, op["old_id"])
+            _record_undo_to(mem, journal, op, {op["old_id"]: {"status": "active", "superseded_by": None}})
+            ok, text = _reactivate(mem, op)
         if not ok:
             journal.flush()
             fail = (t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100]) if text

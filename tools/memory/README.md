@@ -417,9 +417,12 @@ build's entry whose record is no longer what it read, keeps the journal open wit
 added that was written again since. Whether an interrupted write committed is read from the store's
 operation log, written in the same transaction as the write (then from kept previous bodies; the
 journal stays open when neither can be read), never from the current row alone: a later `mem history
---restore` to the batch's starting words is reported and kept, one to other words refuses. A step
-an interrupted undo already finished (the old record back exactly as before, its successor out of
-use; a reinforce's strength back) is closed by the retry without writing. A change to a kept rule does not use the batch's ten new
+--restore` to the batch's starting words is reported and kept, one to other words refuses. Each undo
+step writes into its journal, before it writes the record, the full state it will leave (words,
+title, tags, links, status, successor, strength, delivery, access date); a retry closes a step
+without writing only when the record holds exactly that state, and after any later change — a
+same-words write, a pending mark, a new title or ground, a read that moved the access date —
+refuses with the journal open and the record as it is. A change to a kept rule does not use the batch's ten new
 records. Times compare as UTC: in one session the harness's own clock orders its rows; across
 sessions and servers the order is only as good as their clocks agree. One `route:<id>` link of this
 session's own route fills a missing `field:`/`unit:` even among several routes.
