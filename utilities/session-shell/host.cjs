@@ -318,8 +318,10 @@ function armOwed(){
     owedTimer=undefined;
     if(!owed||relay||ended||succeeding||!running||!sid||currentDelivery)return;
     await refreshReadiness();
-    // Still held (a draft, a form, a turn): the next event arms the reading again.
-    if(!owed||status().hold!=='')return;
+    // Still held (a draft, a form, a turn), or still refused the way `inject` refuses it (its
+    // `safe()`: bracketed paste off, a delivery or hand-over under way): the next event arms the
+    // reading again. A wake now would only meet the same refusal and owe the same wake.
+    if(!owed||status().hold!==''||!terminal.modes.bracketedPasteMode||succeeding||currentDelivery)return;
     owed=false;
     // The backend wakes the existing runner only when this session still has a message waiting.
     source('courier-wake');

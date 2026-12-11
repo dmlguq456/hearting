@@ -2421,7 +2421,31 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
     return result
 
 
+# The states a row takes once its native write began (``begin_pending_write``, a native queue add,
+# a hook's context) until its receipt: the moment it first took one is kept as ``handed_over_at``.
+_HANDED_OVER_STATES = frozenset(("unverified", "queued"))
+
+
+def _stamp_handover(row):
+    """Keep when this row was first handed to its native I/O (``handed_over_at``, ``time.time()``).
+
+    Every writer of a row goes through ``_save_pending``, so one rule serves them all: the first
+    save in ``unverified``/``queued`` stamps it, later saves keep it, and a row returned to
+    ``pending`` before any write (a reservation released, a refused add) drops it. A courier reads
+    it to tell whether the recipient took a prompt after the hand-over (peer-steward notice pass)."""
+    state = row.get("state")
+    stamped = row.get("handed_over_at")
+    if state in _HANDED_OVER_STATES:
+        if type(stamped) in (int, float) and math.isfinite(stamped):
+            return row
+        return dict(row, handed_over_at=time.time())
+    if state == "pending" and "handed_over_at" in row:
+        return {key: value for key, value in row.items() if key != "handed_over_at"}
+    return row
+
+
 def _save_pending(row):
+    row = _stamp_handover(row)
     path = _pending_path(row["ref"])
     if len(json.dumps(row, ensure_ascii=False).encode("utf-8")) > 65536:
         raise ValueError("peer-pending-oversized")

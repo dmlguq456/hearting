@@ -499,6 +499,135 @@ class AnswerBundleTest(unittest.TestCase):
                 self.consume(calls, row)
                 self.assertEqual(set(self.states().values()), {"acked/applied/answered"})
 
+    def prompt_taken(self, harness):
+        """The session takes a prompt of its own (the prompt hook's boundary, ``prompt-seq``)."""
+        import session_tidy as tidy
+        seat = self.f.seat(harness, SID)
+        time.sleep(0.05)
+        with tidy.seat_lock(seat.key):
+            tidy.bump_prompt_seq(seat, harness, SID, time.time())
+        time.sleep(0.05)
+
+    def test_a_handed_over_answer_stops_holding_the_next_once_the_session_took_a_prompt(self):
+        # 12-11: the next answers waited a day behind a pasted answer whose receipt never came. A
+        # prompt the session took after the hand-over ends that wait; the moment is kept, so an
+        # earlier transfer that cannot be read any more is still judged by it on every later pass.
+        for harness in ("claude", "opencode"):
+            with self.fresh(harness=harness):
+                self.ask(harness, "ABCD")
+                self.answer("A")
+                _bodies, calls_a, row_a = self.carry()
+                self.assertEqual((len(calls_a), row_a["state"]), (1, "queued"))
+                self.answer("B")
+                self.assertEqual(self.carry()[1], [], "B waits for A right after the hand-over")
+                self.prompt_taken(harness)
+                bodies, calls, _row = self.carry()
+                self.assertEqual((len(calls), self.order(bodies[0])), (1, "B"))
+                self.f.consume(self.signals["B"], calls[-1])   # what reached the window: B, not A
+                # A's transfer is gone from the store now; the moment kept on its duty still holds.
+                self.f.peer._pending_path(row_a["ref"]).unlink()
+                for label in "CD":
+                    self.answer(label)
+                    bodies, calls, _row = self.carry()
+                    self.assertTrue(bodies, label + " waits again behind the unreadable A")
+                    self.assertEqual((len(calls), self.order(bodies[0])), (1, label))
+                    self.f.consume(self.signals[label], calls[-1])
+                states = self.states()
+                self.assertEqual({states[label] for label in "BCD"}, {"acked/applied/answered"})
+                self.assertTrue(states["A"].startswith("sent-ambiguous/submitted"), states)
+
+    def test_codex_a_queued_answer_is_never_passed_by_a_later_one(self):
+        # Review A of #2297: an answer held in the Codex queue behind an interrupted turn stays
+        # queued while the person's own turns come and go. A later answer must not start ahead of it.
+        from split_module_fixture import patch_split  # noqa: F401
+        import codex_queue_delivery as queue_delivery
+        import codex_queue_dispatch
+        import importlib.util
+        import io
+        import json
+        import peer_address
+        import session_tidy as tidy
+        from types import SimpleNamespace
+        queue, started = [], []
+        native = {"latest": "interrupted",
+                  "screen": {"ok": True, "state": "idle", "empty": False, "focused": False, "epoch": 1}}
+
+        def tag(text):
+            return "A" if "ANSWER-A" in text else "B" if "ANSWER-B" in text else "?"
+
+        def rpc(endpoint, method, params, **kwargs):
+            if method == "thread/queue/list":
+                return {"data": [dict(item) for item in queue]}
+            if method == "thread/turns/list":
+                return {"data": [{"id": "turn-latest", "status": native["latest"]}]}
+            if method == "thread/queue/add":
+                item = {"id": "q%d" % (len(queue) + len(started) + 1),
+                        "clientUserMessageId": params["clientUserMessageId"], "input": params["input"]}
+                queue.append(item)
+                return {"queuedSubmission": {"id": item["id"]}}
+            if method == "thread/queue/start":
+                item = next(entry for entry in queue if entry["id"] == params["queuedSubmissionId"])
+                queue.remove(item)
+                started.append(tag(item["input"][0]["text"]))
+                native["latest"] = "inProgress"
+                return {"turn": {"id": "turn-" + item["id"]}}
+            raise AssertionError("unexpected native RPC " + method)
+
+        def carry():
+            path = Path(tidy.__file__).with_name("peer-steward.py")
+            spec = importlib.util.spec_from_file_location("bundle_codex_courier", path)
+            runner = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = runner
+            try:
+                spec.loader.exec_module(runner)
+                binding = {"harness": "codex", "sid": SID, "native_pid": os.getpid(), "host_pid": os.getpid(),
+                           "incarnation": "bundle"}
+                inventory = {"result": {"agents": [{"agent": "codex", "agent_session": {"value": SID},
+                                                    "pane_id": "fixture:p1"}]}}
+                with contextlib.ExitStack() as patches:
+                    for patch in (
+                        mock.patch.object(runner.subprocess, "run", return_value=SimpleNamespace(
+                            returncode=0, stdout=json.dumps(inventory))),
+                        mock.patch.object(session_shell, "exact_binding", side_effect=lambda h, s: (
+                            (binding, "") if (h, s) == ("codex", SID) else (None, "attachment-unavailable"))),
+                        mock.patch.object(session_shell, "control", side_effect=lambda current, operation, **fields: (
+                            dict(native["screen"]) if operation == "status"
+                            else {"ok": False, "reason": "unsupported-operation", "not_started": True})),
+                        mock.patch.object(runner, "_prompt_codex_native_owner", return_value=None),
+                        mock.patch.object(runner, "_codex_turn_in_progress", return_value=False),
+                        mock.patch.object(peer_address, "presence", return_value="present"),
+                        mock.patch.object(queue_delivery, "_rpc", side_effect=rpc),
+                        mock.patch.object(queue_delivery, "_known_consumed", return_value=None),
+                        mock.patch.object(codex_queue_dispatch, "resolve_queue_socket",
+                                          return_value=self.f.root / "fixture.sock"),
+                    ):
+                        patches.enter_context(patch)
+                    store = obligations.ObligationStore(self.f.root)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        runner._resume_session_notice_obligations(store.list(kinds={"run-notice"}), store)
+            finally:
+                sys.modules.pop(spec.name, None)
+
+        with self.fresh(harness="codex"):
+            self.ask("codex", "AB")
+            self.answer("A", ["ANSWER-A"])
+            carry()   # the latest turn was interrupted with a draft in the composer: A is held in the queue
+            self.assertEqual(([tag(item["input"][0]["text"]) for item in queue], started), (["A"], []))
+            # The person sends their draft and stops that turn too; B is answered; the composer is empty.
+            self.prompt_taken("codex")
+            native["latest"] = "interrupted"
+            self.answer("B", ["ANSWER-B"])
+            native["screen"] = {"ok": True, "state": "idle", "empty": True, "focused": False, "epoch": 2}
+            for _ in range(2):
+                carry()
+                self.assertEqual(started, [], "B was started ahead of the queued A")
+                self.assertEqual([tag(item["input"][0]["text"]) for item in queue], ["A"])
+            # A leaves the queue (a turn takes it): B goes after it.
+            started.append(tag(queue.pop(0)["input"][0]["text"]))
+            native["latest"] = "interrupted"
+            carry()
+            self.assertEqual(started, ["A", "B"])
+
     def test_each_receipt_closes_only_its_own_answer(self):
         for harness in HARNESSES:
             with self.fresh(harness=harness):

@@ -396,6 +396,44 @@ class AnswerBehindAnUnconfirmedAnswerTest(AnswerReachesIdleShellTest):
         self.assert_later_only(prompts, first, ref, second, "context")
 
 
+class OwedWakeKeepsInjectRulesTest(unittest.TestCase):
+    """Review A of #2297: the host's owed-wake reading frees the courier only when ``inject`` would
+    take the message too. With bracketed paste off the window reads idle and empty, but ``inject``
+    refuses it (``paste-mode``); a wake then met the same refusal and owed the same wake every 2 s."""
+
+    SCRIPT = r"""
+const fs=require('fs'),vm=require('vm');
+const text=fs.readFileSync(process.argv[1],'utf8');
+const code=text.slice(text.indexOf('let owed=false'),text.indexOf('function injectRefusal('));
+const calls=[];
+const c={relay:false,ended:false,succeeding:false,running:true,sid:'sid-a',currentDelivery:null,KEY_QUIET_MS:20,
+  terminal:{modes:{bracketedPasteMode:false}},status:()=>({hold:''}),refreshReadiness:async()=>{},
+  source:op=>{calls.push(op);return Promise.resolve({ok:true});},setTimeout,clearTimeout};
+vm.createContext(c);vm.runInContext(code+';this.owe=owe;this.armOwed=armOwed;',c);
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+(async()=>{
+  c.owe();await wait(80);c.armOwed();await wait(80);
+  const off=calls.length;
+  c.terminal.modes.bracketedPasteMode=true;c.armOwed();await wait(80);
+  const on=calls.length;c.armOwed();await wait(80);
+  process.stdout.write(JSON.stringify({off,on,after:calls.length,ops:calls}));
+})();
+"""
+
+    def test_no_wake_while_inject_would_still_refuse_and_one_once_it_would_not(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not available")
+        import subprocess
+        done = subprocess.run([node, "-e", self.SCRIPT, str(ROOT / "utilities/session-shell/host.cjs")],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(done.stdout)
+        # Paste mode off: two readings, no wake. On: one wake, and the debt is paid (no second).
+        self.assertEqual((result["off"], result["on"], result["after"]), (0, 1, 1), result)
+        self.assertEqual(result["ops"], ["courier-wake"])
+
+
 class SentAnswerLineTest(unittest.TestCase):
     """The same line in Fleet and the panel; in no count; nothing to send again (rule 5)."""
 

@@ -7427,6 +7427,47 @@ def _resume_session_notice_obligations(duties, store, *, read_context=None,
         human_wait_state.flush_message_decisions()
 
 
+# A shell window's own hand-over receipts: an older row that predates ``handed_over_at`` was
+# written to that window right after it was made, so its ``created`` stands for the hand-over.
+_SHELL_HANDOVER_RECEIPTS = frozenset(("claude-pty-prompt-submitted", "session-shell-inflight"))
+
+
+def _handed_over_at(harness, message, observation):
+    """When this transfer was handed to the recipient's native I/O (``time.time()``), else None.
+
+    The row's own ``handed_over_at``; for an older row, its ``created`` only for a Claude or
+    OpenCode shell receipt; for a transfer that cannot be read, the moment kept on its duty when
+    it was first set aside. Unknown is None: nothing is set aside on a guess."""
+    if message:
+        stamped = message.get("handed_over_at")
+        if type(stamped) in (int, float):
+            return stamped
+        if harness in {"claude", "opencode"} and message.get("receipt") in _SHELL_HANDOVER_RECEIPTS:
+            return message.get("created")
+        return None
+    kept = (observation or {}).get("transfer_handed_over_at")
+    return kept if type(kept) in (int, float) else None
+
+
+def _codex_queue_holds(harness, sid, ref, message):
+    """Whether a Codex transfer still sits in that thread's native queue (unknown: it does).
+
+    An item added behind an interrupted turn stays queued while the person's own turns come and
+    go; a later answer started before it would run first. Started or steered input is no longer
+    queued; any other ``native-queue-*`` receipt is checked against ``thread/queue/list``."""
+    receipt = (message or {}).get("receipt")
+    if (harness != "codex" or not isinstance(receipt, str) or not receipt.startswith("native-queue-")
+            or receipt == "native-queue-started"):
+        return False
+    try:
+        import codex_queue_delivery as queue
+        from codex_queue_dispatch import resolve_queue_socket
+        items = queue.list_queue(resolve_queue_socket(), sid, timeout=1.0)
+        return bool(queue._pending_item(items, "delivery-peer-" + ref)[0])
+    except Exception:  # noqa: BLE001 - an unreadable queue keeps the wait
+        return True
+
+
 def _prompted_since(harness, sid, since):
     """Whether this native session took a prompt after ``since`` (a ``time.time()`` value).
 
@@ -7641,11 +7682,12 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
     # A notice whose prepared transfer was handed over but not yet confirmed (``queued`` or
     # ``unverified``), or cannot be read, is never redirected or resent, and the recipient's next
     # notices wait for its receipt (one transfer at a time, a person's answers in their order).
-    # Once that session has taken a prompt since the transfer was made, its receipt is no longer
-    # on its way (the handed-over prompt itself, or anything after it, already ran): the transfer
-    # is set aside, still never resent, and the rest go on (12-11: two Fleet answers waited a day
-    # unclaimed behind an earlier answer whose pasted transfer never confirmed).
-    group, transfers, awaiting = groups[group_key], {}, set()
+    # Once that session has taken a prompt after the hand-over (the handed-over prompt itself, or
+    # anything after it, already ran), its receipt is no longer on its way: the transfer is set
+    # aside, still never resent, and the rest go on (12-11: two Fleet answers waited a day unclaimed
+    # behind an earlier answer whose pasted transfer never confirmed). A Codex item still in its
+    # native queue (held behind an interrupted turn) is still on its way, whatever ran since.
+    group, transfers, awaiting = groups[group_key], {}, {}
     for item in group:
         obs = item[0].get("observation") or {}
         ref = obs.get("transfer_ref")
@@ -7658,18 +7700,21 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
             break   # the loop below settles it first
         if message and state not in {"queued", "unverified"}:
             continue
-        if not _prompted_since(harness, recipient_sid,
-                               message.get("created") if message else item[0].get("updated_at")):
-            awaiting = set()
+        since = _handed_over_at(harness, message, obs)
+        if (not _prompted_since(harness, recipient_sid, since)
+                or _codex_queue_holds(harness, recipient_sid, ref, message)):
+            awaiting = {}
             break
-        awaiting.add(item[0]["id"])
-    for duty_id in awaiting:
+        awaiting[item[0]["id"]] = since
+    for duty_id, since in awaiting.items():
         try:
-            # Said on the duty, so a notice that waits is told from one never tried.
+            # Said on the duty, so a notice that waits is told from one never tried. The hand-over
+            # moment is kept with it: a transfer that later cannot be read is still judged by it.
             current = next(item[0] for item in group if item[0]["id"] == duty_id)
             obs = current.get("observation") or {}
             store.update(duty_id, state="pending", observation={
-                **obs, "reason": "transfer-awaiting-receipt" if transfers.get(duty_id) else "transfer-unavailable"},
+                **obs, "reason": "transfer-awaiting-receipt" if transfers.get(duty_id) else "transfer-unavailable",
+                "transfer_handed_over_at": since},
                 expected_phases={obs.get("phase", "waiting")}, skip_unchanged=True)
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
             pass
@@ -7707,7 +7752,10 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
         obs = item[0].get("observation") or {}
         ref = obs.get("transfer_ref")
         if ref:
-            message = transfers.get(item[0]["id"])
+            # The scan above stops early (a receipt, a transfer that still holds); one it never
+            # reached is read here, as before.
+            message = (transfers[item[0]["id"]] if item[0]["id"] in transfers
+                       else peer_message._read_pending(ref, roots=[root], state_root=root))
             if message and message.get("state") == "received":
                 matched = peer_obligations.acknowledge_session_notice_delivery(message, roots=[root])
                 if not matched:

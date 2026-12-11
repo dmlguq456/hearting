@@ -2064,6 +2064,29 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(json.loads(stream.getvalue())["hookSpecificOutput"]["additionalContext"], text)
         self.assertEqual(peer_message._read_pending(ref)["state"], "received")
 
+    def test_a_row_keeps_the_moment_it_was_handed_over(self):
+        # Review A of #2297: "a prompt since the hand-over" is judged from the hand-over itself, not
+        # from when the row was made; every writer goes through `_save_pending`.
+        recipient = dict(self.recipient, harness="claude")
+        _text, ref = peer_message.prepare_peer_message("hand-over moment", self.sender, recipient, defer=True)
+        self.assertEqual(peer_message._read_pending(ref)["state"], "pending")
+        self.assertNotIn("handed_over_at", peer_message._read_pending(ref))
+        reserved = peer_message.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
+        self.assertNotIn("handed_over_at", peer_message._read_pending(ref))   # a reservation is no hand-over
+        before = time.time()
+        writing = peer_message.begin_pending_write(reserved, recipient=recipient, receipt="session-shell-inflight")
+        stamped = peer_message._read_pending(ref)["handed_over_at"]
+        self.assertTrue(writing and before <= stamped <= time.time())
+        self.assertTrue(peer_message.release_unstarted_pending_write(writing, receipt="session-shell-not-started"))
+        self.assertNotIn("handed_over_at", peer_message._read_pending(ref))   # nothing was written after all
+        again = peer_message.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
+        writing = peer_message.begin_pending_write(again, recipient=recipient, receipt="session-shell-inflight")
+        first = peer_message._read_pending(ref)["handed_over_at"]
+        time.sleep(0.01)
+        self.assertTrue(peer_message.mark_pending_prompt_queued(ref, writing["rpc_claim"]))
+        row = peer_message._read_pending(ref)
+        self.assertEqual((row["state"], row["handed_over_at"]), ("queued", first))   # later writes keep it
+
     def test_pending_hold_keeps_what_the_refusal_read(self):
         recipient = dict(self.recipient, harness="claude")
         _text, ref = self.legacy_shell_pending(recipient)
@@ -2715,7 +2738,9 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
                                 defer=True, original_target="[3e]", server="selected"), (text, ref))
                         publish.assert_not_called()
                 latest = peer_message._read_pending(ref)
-                self.assertEqual({k: v for k, v in latest.items() if k != "verified_addresses"}, current)
+                # (`handed_over_at`: the store keeps when a row first left `pending`.)
+                self.assertEqual({k: v for k, v in latest.items()
+                                  if k not in ("verified_addresses", "handed_over_at")}, current)
 
     def test_concurrent_alias_recording_and_outage_preparation_keep_every_association(self):
         exact = dict(self.recipient, name="child", pane_id="w1:pX")
