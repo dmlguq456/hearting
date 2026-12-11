@@ -2727,6 +2727,25 @@ def _same_transfer_session(left, right):
             and all(left.get(key) == right.get(key) for key in ("harness", "session_id")))
 
 
+def _is_self_watch_notice(row):
+    """A peer-watch receipt queued to the steward itself: sender == recipient.
+
+    Such a row's overdue sender notice would be a second message about the
+    same event to the same window, so both sender-notice paths skip it; its
+    own delivery and retry are untouched. A watch ref addressed elsewhere, or
+    a self message without a watch ref, keeps the ordinary sender notice.
+    """
+    if not isinstance(row, dict) or not _same_transfer_session(row.get("from"), row.get("to")):
+        return False
+    if not usable_session_id((row.get("from") or {}).get("session_id")):
+        return False
+    refs = row.get("refs")
+    if not isinstance(refs, (list, tuple)):
+        return False
+    return any(isinstance(ref, str) and ref.startswith("peer-watch:")
+               and ref[len("peer-watch:")] for ref in refs)
+
+
 def _raw_pending_row(path):
     """``(row, raw bytes)`` of one pending file without validation; ``(None, b"")``
     when it cannot be read or parsed (the caller's full read then owns it)."""
@@ -5360,6 +5379,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
         except (TypeError, ValueError):
             continue
         if (row["state"] not in {"pending", "queued", "unverified"} or row.get("sender_notice_at")
+                or _is_self_watch_notice(row)
                 or any(row["from"].get(k) != recipient[k] for k in ("harness", "session_id"))
                 or not math.isfinite(age) or age < 3600):
             continue
@@ -5371,6 +5391,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
             with pending_lock(row["ref"]):
                 current = _read_pending(row["ref"])
                 if (not current or current["state"] == "received" or current.get("sender_notice_at")
+                        or _is_self_watch_notice(current)
                         or any(current["from"].get(k) != recipient[k] for k in ("harness", "session_id"))):
                     continue
                 # The courier takes this same lock when it claims the notice.
@@ -5821,7 +5842,8 @@ def format_steward_limited(result):
     return (f"steward=limited repo={result.get('repository') or '-'} "
             f"holders={','.join(names) or '-'} limit={result.get('limit')}\n"
             + format_steward_census(result)
-            + "\nRelease in the holder session with `steward off`; the next normal check releases proven-ended sessions.")
+            + "\nOnly sessions seen open count; to free a place, turn supervision off in one of those"
+            " sessions' panels or run `steward off` there.")
 
 
 def mark_steward(harness, session_id, to, kind, ts, source=None):
@@ -5833,7 +5855,7 @@ _SEAT_UNRESOLVED = object()
 
 
 def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=None,
-                  steward_seat=_SEAT_UNRESOLVED, admit=None, chosen=None):
+                  steward_seat=_SEAT_UNRESOLVED, admit=None, chosen=None, same=None):
     """Raise (or extend) the session's steward marker with one evidence entry.
 
     ``source`` is required and says why the entry counts (`explicit` | `watch` |
@@ -5841,7 +5863,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     nothing, so no send path can raise the flag by accident again. Every entry carries
     its ``source`` so the reader can show the grounds.
 
-    New holders are limited by the repository census; unknown holders count.
+    New holders are limited by the repository census, which counts only sessions seen open.
     The existing grant lock serializes the census and marker write. ``steward_seat`` is the caller's already-proven seat (a dict with
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
@@ -5850,6 +5872,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     (it inherits their `start_ts` and `ts`): a target re-armed or continued after a /clear, not a new choice.
     ``chosen``: the time such a target was chosen when no entry is left to carry it (a re-arm: its watch's `armed_ts`);
     without such a list, the time a choice was made before now (a `wait`: as it began), never older than an entry it renews.
+    ``same`` (optional, asked under the grant lock): whether an entry under another ID is this target's (an old ID a
+    person's /clear left: `peer-steward`'s Fleet rule); such an entry is renewed under this ID as a launch entry is.
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
@@ -5858,6 +5882,12 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         return result
     seat, absorbed, chose = None, [], []  # `chose`: the take-back of a new target's waiting notice, joined after the locks
     path = steward_marker_path(harness, session_id)
+
+    def renews(entry):
+        try:
+            return same is not None and bool(same(entry))
+        except Exception:  # noqa: BLE001 - unread, it stays an entry of its own
+            return False
 
     def write_locked(repository=None):
         # The check goes on first, so a marker never shows a steward without one.
@@ -5887,12 +5917,13 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
         if to.get("session_id"):
             # A later SID completes the name-only entry `start` wrote under its name (as before) or for the same window
             # (`_window`: as recorded, as seen in the session's environment), keeping its record; a dead launch: a reused pane.
+            # An entry under an old ID of the same target (``same``) is renewed so too: its record, no new choice (12-09).
             for previous_key, entry in list(targets.items()):
-                if (previous_key != key and isinstance(entry, dict) and not entry.get("session_id")
-                        and entry.get("harness") == to.get("harness")
+                if (previous_key != key and isinstance(entry, dict) and entry.get("harness") == to.get("harness") and (
+                        entry.get("session_id") and renews(entry) or not entry.get("session_id")
                         and (to.get("name") and entry.get("name") == to["name"] and entry.get("pane") in (None, to.get("pane"))
                              or (seen := _window(entry.get("pane"), entry.get("server"))) and seen == _window(to.get("pane"), to.get("server")))
-                        and not (entry.get("start_process") and process_identity_disposition(*entry["start_process"]) == "dead")):
+                        and not (entry.get("start_process") and process_identity_disposition(*entry["start_process"]) == "dead"))):
                     previous_entries.append(entry)
                     targets.pop(previous_key)
         missing = object()
@@ -5923,7 +5954,11 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             if isinstance(to.get("server"), str) and to["server"]:
                 targets[key]["server"] = to["server"]
             targets[key].update({field: to[field] for field in ("namespace", "start_process") if field in to})
-        targets[key].update({field: entry[field] for entry in previous_entries[1:] for field in ("pane", "server", "namespace") if entry.get(field)})
+        # An old ID's entry (``same``) passes on the window and server recorded for it only while the target is on that
+        # window now (a pane id is exact on its server); in another window now, the target's own stand (12-09).
+        targets[key].update({field: entry[field] for entry in previous_entries[1:] for field in ("pane", "server", "namespace")
+                             if entry.get(field) and not (entry.get("session_id") and to.get("pane")
+                                                          and entry.get("pane") != to["pane"])})
         if len(targets) > _STEWARD_TARGETS_MAX:
             oldest = sorted(targets, key=lambda k: targets[k].get("ts") or "")
             for k in oldest[: len(targets) - _STEWARD_TARGETS_MAX]:
@@ -5993,14 +6028,9 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                 result["counted"] = supervision["counted"]
                 held = [h for h in supervision["holders"]
                         if (h["harness"], h["session_id"]) == (str(harness).lower(), session_id)]
-                # A proven same-seat successor replaces its non-live predecessor.
-                key = seat.get("key") if isinstance(seat, dict) else getattr(seat, "key", None)
-                counted = supervision["counted"] - sum(
-                    1 for h in supervision["holders"] if h.get("counted")
-                    and key and h.get("seat_key") == key and h.get("liveness") != "live")
                 if held:
                     result["status"] = "extended"
-                elif counted >= supervision["limit"]:
+                elif supervision["counted"] >= supervision["limit"]:
                     result["status"] = "limited"
                     return
                 else:
@@ -6436,7 +6466,8 @@ def _steward_process_evidence(harness, session_id):
             if not pane_ownership._native_user_tui(pid, harness):
                 return None
         before = pane_ownership._process(pid)
-        if not before or str(before[5]) != birth:
+        from process_row import same_start
+        if not before or not same_start(birth, str(before[5])):
             return None
         context = _steward_process_context()
         if os.readlink(f"/proc/{pid}/ns/pid") != context["pid_namespace"]:

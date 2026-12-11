@@ -2126,14 +2126,24 @@ function userTextShown(messages, sid, text) {
 
 function watchReceiptLine(row) {
   const agent = row?.agent && typeof row.agent === "object" ? row.agent : {}
-  return `state=${row?.receipt_state || row?.state || "unknown"} agent=${agent.harness || "-"} `
+  // What the notice adds (a panel watch's "one more" / last-notice line) comes made from the status row
+  // (`watch_notice_lines`), the same text the other harnesses' notices carry.
+  const added = Array.isArray(row?.notice_lines) ? row.notice_lines.filter(line => typeof line === "string" && line) : []
+  return [`state=${row?.receipt_state || row?.state || "unknown"} agent=${agent.harness || "-"} `
     + `session_id=${agent.session_id || "-"} name=${agent.name || row?.target || "-"} `
-    + `pane=${agent.pane || "-"} watch_id=${row?.watch_id || "-"} receipt=${row?.receipt || "-"}`
+    + `pane=${agent.pane || "-"} watch_id=${row?.watch_id || "-"} receipt=${row?.receipt || "-"}`, ...added].join("\n")
 }
 
 // One bounded sweep step; any failure is null. Ordinary steps are asynchronous;
 // the last effect check uses the same operation synchronously before the write.
 function carrierCommand(action, sid, handed, observe = () => {}, synchronous = false) {
+  // deliver runs the whole sweep entry (expectations plus the budgeted claim
+  // pass), measured past the old flat bound under load; only it gets 30 s and
+  // every other action keeps 10 s. A longer deliver cannot stack calls for one
+  // session: deliver() holds `busy` from its synchronous check until its
+  // finally, so interval ticks in between log delivery-in-flight and spawn
+  // nothing.
+  const timeoutMs = action === "deliver" ? 30000 : 10000
   if (synchronous) {
     // At the effect boundary, a Promise response would leave another event-loop
     // turn in which the returned authority could become stale. Reuse the same
@@ -2143,7 +2153,7 @@ function carrierCommand(action, sid, handed, observe = () => {}, synchronous = f
       const result = spawnSync("python3", [target.helper, action, "--recipient-kind", CARRIER_KIND,
         "--session", sid || ""], { cwd: target.root,
         env: { ...process.env, AGENT_HOME: target.root }, input: JSON.stringify(handed || {}),
-        encoding: "utf8", timeout: 10000, killSignal: "SIGKILL", maxBuffer: Infinity })
+        encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: Infinity })
       return !result.error && result.status === 0 ? JSON.parse(result.stdout || "null") : null
     } catch { return null }
   }
@@ -2163,7 +2173,7 @@ function carrierCommand(action, sid, handed, observe = () => {}, synchronous = f
     const timer = setTimeout(() => {
       try { child?.kill("SIGKILL") } catch {}
       finish(null, "helper-timeout")
-    }, 10000)
+    }, timeoutMs)
     if (!existsSync(target.root)) { finish(null, "directory-missing"); return }
     if (!existsSync(target.helper)) { finish(null, "helper-missing"); return }
     if (target.root !== root) observe("root-fallback", detail)

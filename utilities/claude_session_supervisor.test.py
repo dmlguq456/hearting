@@ -2196,6 +2196,22 @@ class TypedReceiptStageAdvanceNegotiationTest(unittest.TestCase):
             ],
         }
 
+    def test_timeout_deferred_child_is_accepted_as_pending(self):
+        value = self._join_value()
+        value["state"] = "timeout"
+        value["children"] = [
+            {
+                "attempt_id": "att-child",
+                "status": "done",
+                "readiness": "pending",
+                "reason": "completion-deferred",
+                "required_action": "complete-deferred",
+            }
+        ]
+        receipt = supervisor.typed_receipt(value, PARENT, {"att-child"})
+        self.assertEqual(receipt["state"], "timeout")
+        self.assertEqual(receipt["children"], value["children"])
+
     def test_default_call_is_byte_identical_to_pre_sd110(self):
         value = self._join_value()
         receipt = supervisor.typed_receipt(value, PARENT, {"att-child"})

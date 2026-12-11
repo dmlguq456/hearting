@@ -25,6 +25,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -71,6 +72,9 @@ _MAX_HEADLINE = 70
 # Headline or tag words that mark an open record as the user's decision, not a worker's.
 _USER_DECISION_WORDS = ("사용자 결정", "user decision")
 _USER_DECISION_TAGS = frozenset({"user-decision", "needs-user", "awaiting-user"})
+# The sender delay notice's body (peer-steward ``_ensure_sender_delay_notice``):
+# "[notice] Your peer message ref <ref> is still pending delivery; it was sent at …".
+_SENDER_DELAY_NOTICE_RE = re.compile(r"\[notice\] Your peer message ref \S+ is still pending delivery")
 
 
 # ---------------------------------------------------------------- seams / lazy modules
@@ -220,6 +224,24 @@ def _role_held(harness: str, session_id: str) -> dict:
     return {"held": False, "reason": "role-released", "successor": None}
 
 
+_ROLE_ROWS = contextvars.ContextVar("steward_check_role_rows", default=None)
+
+
+def _role_rows(collector):
+    """The native registry's rows (no Herdr read), each joined to the old IDs a person's /clear left in steward entries
+    that name its row now (`join_old_ids`, 12-09): what the flag, its cause and the check read, made once per due
+    pass. Unjoined, such an entry stays unresolved, as before."""
+    memo = _ROLE_ROWS.get()
+    if memo is not None and "rows" in memo:
+        return memo["rows"]
+    rows = collector._registry_sessions()
+    with contextlib.suppress(Exception):
+        rows = collector.join_old_ids(rows)
+    if memo is not None:
+        memo["rows"] = rows
+    return rows
+
+
 def _role_flagged(harness: str, session_id: str) -> bool:
     """The Fleet steward flag (`role_flag`): explicit self role or a same-repository
     target. Marker evidence alone (a foreign-repository watch) is communication."""
@@ -229,7 +251,7 @@ def _role_flagged(harness: str, session_id: str) -> bool:
         return True  # no collector: keep the existing check rather than go silent
     try:
         # Native registry rows, as in `_observe_role`: the flag never asks Herdr.
-        rows = collector._registry_sessions()
+        rows = _role_rows(collector)
         targets = collector.role_targets(harness, session_id, sessions=rows, include_native=True)
         return bool(function(harness, session_id, sessions=rows, _targets=targets))
     except Exception:  # noqa: BLE001
@@ -241,7 +263,7 @@ def _role_flag_cause(harness: str, session_id: str) -> str:
     read the native records, the role has no targets, or only foreign-repository evidence."""
     collector = _collector()
     try:
-        rows = collector._registry_sessions()
+        rows = _role_rows(collector)
         targets = collector.role_targets(harness, session_id, sessions=rows, include_native=True)
     except Exception:  # noqa: BLE001
         return "native-records-unreadable"
@@ -557,13 +579,32 @@ def _running_routes(route_ids, session_ids) -> set:
         session_notice._registry(None), route_ids, set(session_ids))
 
 
+def _is_sender_delay_notice(row: dict) -> bool:
+    """Whether ``row`` is the automatic sender delay notice for an overdue message.
+
+    That notice is prepared for the overdue message's sender with the recipient
+    recorded as its ``from``, so the runtime filter alone misses it: it is the
+    ``delay-notice:<ref>`` ref (and ``sender-delay-notice`` receipt) of a row whose
+    body says the sender's own message is still pending delivery. The ref survives
+    a delivery attempt that rewrites the receipt, so it decides first."""
+    if any(isinstance(ref, str) and ref.startswith("delay-notice:")
+           for ref in row.get("refs") or ()):
+        return True
+    if row.get("receipt") == "sender-delay-notice":
+        return True
+    text = row.get("text") or row.get("body") or ""
+    return isinstance(text, str) and bool(_SENDER_DELAY_NOTICE_RE.search(text))
+
+
 def _pending_count(module, harness: str, session_id) -> int:
     """Peer requests another session sent to ``session_id`` that it has not received yet.
 
     A runtime notice (``from.harness == "runtime"``: route completions, experiment
     finals and this check's own notice) is not a peer request: its non-delivery is the
     duty's own ``undelivered_notices``, and counting it would let the check's notice
-    become the next check's work."""
+    become the next check's work. A sender delay notice is not one either: it tells
+    this session that a message it sent is still awaiting delivery, so counting it
+    would nag the holder about its own undelivered notices forever."""
     if module is None or not session_id:
         return 0
     from peer_request import codex_queue_hold
@@ -573,7 +614,8 @@ def _pending_count(module, harness: str, session_id) -> int:
         return 0
     return len([row for row in rows or ()
                 if (row.get("state") == "pending" or codex_queue_hold(row))
-                and (row.get("from") or {}).get("harness") != "runtime"])
+                and (row.get("from") or {}).get("harness") != "runtime"
+                and not _is_sender_delay_notice(row)])
 
 
 def _observe_lab(cwds) -> dict:
@@ -691,8 +733,9 @@ def _observe_role(harness: str, session_id: str) -> dict:
     flagged = False
     observation = _end_observation()
     if collector is not None:
-        # Native registry rows only (as `_holder_cwd` and `grant_steward`): no Herdr agent list.
-        rows = collector._registry_sessions()
+        # Native registry rows only (as `_holder_cwd` and `grant_steward`): no Herdr agent list. An entry a person's
+        # /clear left on the target's old ID is that target's row, its state read by the ID it has now (12-09).
+        rows = _role_rows(collector)
         resolved = collector.role_targets(harness, session_id, sessions=rows, include_native=True) or []
         unresolved_reader = getattr(collector, "unresolved_role_targets", None)
         unresolved = unresolved_reader(harness, session_id, sessions=rows) if callable(unresolved_reader) else []
@@ -1278,6 +1321,14 @@ def _advance_notified(duty, store, observation, harness, session_id, now) -> Non
 
 
 def _due(duty, store, observation, harness, session_id, now) -> None:
+    token = _ROLE_ROWS.set({})  # the flag, its cause and the check read one set of rows
+    try:
+        _due_pass(duty, store, observation, harness, session_id, now)
+    finally:
+        _ROLE_ROWS.reset(token)
+
+
+def _due_pass(duty, store, observation, harness, session_id, now) -> None:
     role = _role_held(harness, session_id)
     if not role["held"]:
         _retire_for_role(duty, store, role, now)

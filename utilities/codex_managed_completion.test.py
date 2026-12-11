@@ -1183,6 +1183,27 @@ class NormalizeReceiptStageAdvanceNegotiationTest(unittest.TestCase):
             **extra,
         )
 
+    def test_forged_ready_deferred_child_is_rejected(self):
+        receipt = self._raw_receipt()
+        receipt["children"][0].update(
+            {
+                "readiness": "ready",
+                "reason": "completion-deferred",
+                "required_action": "complete-deferred",
+            }
+        )
+        with self.assertRaisesRegex(
+            self.module.CompletionError, "join-receipt-child-contract-invalid"
+        ):
+            self.module.normalize_receipt(
+                receipt,
+                jobs=self.jobs,
+                parent_attempt_id=PARENT,
+                parent_session_id=None,
+                delivery_parent_id=PARENT,
+                attempts={"att-child"},
+            )
+
     def test_normalize_preserves_deferred_and_rejects_ordinary_projection_errors(self):
         with mock.patch.object(self.module, "wait_for_delivery_projection", side_effect=self.module.CompletionDeferred("termination-pending")):
             with self.assertRaises(self.module.CompletionDeferred):

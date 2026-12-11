@@ -2149,6 +2149,35 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual([p["clientUserMessageId"] for p in fixture.adds], ["delivery-peer-" + ref])
                 self.assertNotIn("thread/queue/start", [method for method, _params in fixture.calls])
 
+    def test_empty_codex_first_input_by_name_or_sid_adds_once(self):
+        import peer_request as pr
+        cases = (("name", "child", "prompt"), ("sid", None, "prompt"),
+                 ("tag", "[3e]", "prompt"), ("name-request", "child", "request"))
+        for index, (label, target, command) in enumerate(cases):
+            sid = f"01000013-0000-7000-8000-00000000003{index}"
+            body = f"first input through the {label} address (case {index})"
+            with self.subTest(address=label), self._empty_codex_window(sid) as fixture:
+                fixture.history_visible = False
+                if label == "tag":
+                    self._tags["3e"] = ("codex", sid)
+                address = f"codex:{sid}" if label == "sid" else target
+                _code, line = fixture.run(command, address, body)
+                if command == "prompt":
+                    self.assertIn("prompted=queued", line)
+                    ref = re.search(r"ref=([0-9a-f]{32})", line)[1]
+                else:
+                    self.assertIn("delivery=queued-not-delivered", line)
+                    request = re.search(r"request=(rq-[a-f0-9]+)", line)[1]
+                    ref = pr.load(request)["revisions"][0]["transfer_ref"]
+                self.assertEqual([p["clientUserMessageId"] for p in fixture.adds],
+                                   ["delivery-peer-" + ref], line)
+                methods = [method for method, _params in fixture.calls]
+                self.assertLess(methods.index("thread/turns/list"), methods.index("thread/read"))
+                self.assertLess(methods.index("thread/read"), methods.index("screen"))
+                self.assertLess(methods.index("screen"), methods.index("thread/queue/add"))
+                self.assertEqual(methods.count("screen"), 1)
+                self.assertNotIn("thread/queue/start", methods)
+
     def test_sidless_start_and_missing_request_show_the_same_window_address(self):
         pane = "w1:pX"
         payload = _agent_json("codex", None, "new-window")
@@ -4915,15 +4944,20 @@ class PromptDraftGuardTest(_TmpRootMixin, unittest.TestCase):
         self.harness, self.sid = "codex", "thread-exact"
         accepted = []
         gates = []
-        def queue(ref, *, start_interrupted=False):
+        first_gates = []
+        def queue(ref, *, start_interrupted=False, **options):
             accepted.append(peer_steward.peer_message._read_pending(ref))
             gates.append(start_interrupted)
+            first_gates.append("before_first_add" in options)
             return {"status": "queued", "reason": "native-queue-accepted"}
         # The queue path never reads or types into the composer (setUp fails any
         # screen read). Without a shell host's input status there is no start evidence.
+        # The name address proves the seat's pane, so the first-input gate is armed;
+        # it only runs inside real delivery on a materialized refusal (never here).
         with mock.patch.object(peer_steward.peer_message, "deliver_pending_codex", side_effect=queue):
             self.assertEqual(self.prompt("[steer] exact queue"), 0)
         self.assertEqual(gates, [False])
+        self.assertEqual(first_gates, [True])
         self.assertEqual(len(accepted), 1)
         self.assertEqual(accepted[0]["to"]["session_id"], "thread-exact")
         self.assertEqual(accepted[0]["state"], "pending")
@@ -4965,6 +4999,28 @@ class F100cStewardModeTest(_TmpRootMixin, unittest.TestCase):
         with mock.patch("builtins.print") as print_mock:
             self.assertEqual(peer_steward.main(["steward", "off"]), 0)
         self.assertIn("steward=off", print_mock.call_args[0][0])
+        self.assertEqual(peer_steward.peer_message.read_steward_markers(), {})
+
+    def test_steward_off_failure_is_not_reported_as_off(self):
+        """A release that fails (`steward-release-relation-unresolved`) keeps the role and
+        must not print `steward=off`; the same off without the failure clears it."""
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sid-steward"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(peer_steward.main(["steward", "on"]), 0)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(peer_steward.peer_message, "_release_role_relations",
+                               side_effect=RuntimeError("steward-release-relation-unresolved")), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = peer_steward.main(["steward", "off"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("steward=off", out.getvalue())
+        self.assertIn("steward=unchanged", out.getvalue())
+        self.assertIn("steward-release-relation-unresolved", err.getvalue())
+        self.assertIn(("claude", "sid-steward"), peer_steward.peer_message.read_steward_markers())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(peer_steward.main(["steward", "off"]), 0)
+        self.assertIn("steward=off", out.getvalue())
         self.assertEqual(peer_steward.peer_message.read_steward_markers(), {})
 
     def test_steward_on_without_identity_is_a_typed_failure(self):

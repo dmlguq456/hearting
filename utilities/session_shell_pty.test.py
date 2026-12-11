@@ -20,6 +20,10 @@ FAKE_NATIVE=r"""
 import json,os,select,socket,subprocess,sys,time,tty
 from pathlib import Path
 sid=sys.argv[1]
+def claude_start(start):
+    # Claude Code on macOS writes procStart as `ps -o lstart=` text in UTC (12-10): this token in that form.
+    if os.environ.get('LOOP_PROCSTART_FORM')!='lstart':return start
+    return time.strftime('%a %b %e %H:%M:%S %Y',time.gmtime(int(start)))
 def event(kind,identity=sid):
     raw=open('/proc/self/stat').read(); start=raw.rsplit(') ',1)[1].split()[19]
     request={'op':'event','event':kind,'harness':'claude','sid':identity,
@@ -28,7 +32,7 @@ def event(kind,identity=sid):
         'seq':time.monotonic_ns()//1000}
     registry=Path(os.environ['CLAUDE_CONFIG_DIR'])/'sessions'/str(os.getpid())
     registry=registry.with_suffix('.json');registry.parent.mkdir(parents=True,exist_ok=True)
-    registry.write_text(json.dumps({'pid':os.getpid(),'procStart':start,'sessionId':identity,
+    registry.write_text(json.dumps({'pid':os.getpid(),'procStart':claude_start(start),'sessionId':identity,
         'status':'busy' if kind=='prompt' else 'waiting' if kind=='blocked' else 'idle',
         **({'waitingFor':'permission prompt'} if kind=='blocked' else {})}))
     with socket.socket(socket.AF_UNIX) as channel:
@@ -96,7 +100,7 @@ def hook(kind):
 def record(status,waiting=None,**identity):
     raw=open('/proc/self/stat').read(); start=raw.rsplit(') ',1)[1].split()[19]
     path=Path(os.environ['CLAUDE_CONFIG_DIR'])/'sessions'/(str(os.getpid())+'.json');path.parent.mkdir(parents=True,exist_ok=True)
-    path.write_text(json.dumps({'pid':os.getpid(),'procStart':start,'sessionId':sid,'status':status,
+    path.write_text(json.dumps({'pid':os.getpid(),'procStart':claude_start(start),'sessionId':sid,'status':status,
         **({'waitingFor':waiting} if waiting else {}),**identity,'statusUpdatedAt':int(time.time()*1000)}))
 later=[]
 def after(seconds,action):later.append((time.monotonic()+seconds,action))
@@ -160,6 +164,44 @@ HOST_LAUNCHER=r"""
 const fs=require('node:fs'),net=require('node:net');
 const cfg=JSON.parse(fs.readFileSync(process.env.LOOP_CONFIG,'utf8'));
 if(process.argv.includes(cfg.host)){
+ if(cfg.darwin){
+  // The host's process questions take the macOS path (`ps` and `lsof` once per request), answered
+  // from this /proc in the forms those tools print there; every call is logged with its reading.
+  const rows=require(require('node:path').join(require('node:path').dirname(cfg.host),'process-row.cjs'));
+  const DAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const two=n=>String(n).padStart(2,'0');
+  // This start token as `ps -o lstart=` prints it in UTC: the macOS token reads back as the same digits.
+  const lstart=seconds=>{const d=new Date(seconds*1000);return DAYS[d.getUTCDay()]+' '+MONTHS[d.getUTCMonth()]+' '+String(d.getUTCDate()).padStart(2,' ')
+    +' '+two(d.getUTCHours())+':'+two(d.getUTCMinutes())+':'+two(d.getUTCSeconds())+' '+d.getUTCFullYear();};
+  const ps=pids=>pids.map(pid=>{try{
+    const uid=fs.statSync('/proc/'+pid).uid,text=fs.readFileSync('/proc/'+pid+'/stat','utf8'),f=text.slice(text.lastIndexOf(') ')+2).trim().split(/\s+/);
+    const tty=Number(f[4]);
+    return pid+' '+uid+' '+f[1]+' '+f[0]+'s '+(tty?(tty>>8&0xfff)+'/'+(tty&0xff):'??')+' '+lstart(Number(f[19]));
+  }catch{return '';}}).join('\n');
+  const lsof=pids=>pids.map(pid=>{try{
+    const st=fs.statSync('/proc/'+pid+'/fd/0');
+    return 'p'+pid+'\nf0\nt'+(st.isCharacterDevice()?'CHR':st.isFIFO()?'PIPE':'REG')+'\nn'+fs.readlinkSync('/proc/'+pid+'/fd/0');
+  }catch{return '';}}).join('\n');
+  // `cfg.hangFile` says `dead`: the tool does not answer, and the module's own runners give up on it as
+  // on a real one; `slow`: it answers after 1.5 s.
+  const mode=()=>{try{return fs.readFileSync(cfg.hangFile,'utf8');}catch{return '';}};
+  const hung=()=>!!cfg.hangFile&&mode()!=='';
+  const hang=answer=>mode()==='slow'?(rows.toolOutput('/bin/sleep',['1.5']),answer()):rows.toolOutput('/bin/sleep',['30']);
+  const hangLater=answer=>mode()==='slow'?rows.toolOutputLater('/bin/sleep',['1.5']).then(answer):rows.toolOutputLater('/bin/sleep',['30']);
+  const frames=stack=>String(stack).split('\n').slice(1).map(line=>line.trim().replace(/^at (?:async )?/,'').split(' ')[0]);
+  let next=0;const reading=rows.reading;
+  rows.reading=(options={})=>{
+   const id=++next,created=frames(new Error().stack);
+   const log=(tool,pids)=>fs.appendFileSync(cfg.rowsLog,JSON.stringify({reading:id,tool,pids,created,at:frames(new Error().stack)})+'\n');
+   const answers=reading({...options,platform:'darwin',ps:pids=>{log('ps',pids);return hung()?hang(()=>ps(pids)):ps(pids);},
+     lsof:pids=>{log('lsof',pids);return hung()?hang(()=>lsof(pids)):lsof(pids);},
+     psLater:pids=>{log('ps',pids);return hung()?hangLater(()=>ps(pids)):Promise.resolve(ps(pids));},
+     lsofLater:pids=>{log('lsof',pids);return hung()?hangLater(()=>lsof(pids)):Promise.resolve(lsof(pids));}});
+   const row=answers.row;answers.row=pid=>{log('row',[pid]);return row(pid);};
+   return answers;
+  };
+  const sameStart=rows.sameStart;rows.sameStart=(recorded,start)=>sameStart(recorded,start,'darwin');
+ }
  const report=error=>fs.appendFileSync(cfg.diagnostic,String(error?.stack||error)+'\n');
  process.on('uncaughtException',report);process.on('unhandledRejection',report);
  const cp=require('node:child_process'),spawn=cp.spawn;
@@ -284,6 +326,7 @@ function existing(file){return new Promise((resolve,reject)=>{
     {cols:cfg.columns||130,rows:cfg.rows||30,cwd:cfg.project,env:{...process.env,TERM:'xterm-256color',HEARTING_SHELL_DIRECTORY:cfg.directory,
         HEARTING_SHELL_PYTHON:cfg.backend,NODE_PATH:process.env.NODE_PATH,LOOP_NATIVE_EXIT:cfg.exit_fifo,LOOP_UTILITIES:cfg.utilities,LOOP_HOOK_LOG:path.join(cfg.directory,'hooks.log'),NODE_OPTIONS:'--require '+cfg.launcher,
         ...(cfg.inputLatency?{LOOP_INPUT_LATENCY:'1'}:{}),
+        ...(cfg.procStartForm?{LOOP_PROCSTART_FORM:cfg.procStartForm}:{}),
         ...(cfg.scenario==='herdr'||cfg.peer?{HERDR_ENV:'1',HERDR_PANE_ID:'private:p1',HERDR_BIN_PATH:'/private/herdr',HERDR_SOCKET_PATH:path.join(process.env.XDG_CONFIG_HOME||path.join(process.env.HOME,'.config'),'herdr','herdr.sock')}:{})}});
  child.onData(text=>{if(paints)paints.write(text);else if(sideTerm)sideTerm.write(text);raw+=text;if(raw.length>1024*1024)raw=raw.slice(-512*1024);
     for(let n=listeners.length-1;n>=0;n--)if(listeners[n].pattern.test(raw))listeners.splice(n,1)[0].resolve();});
@@ -383,7 +426,7 @@ function existing(file){return new Promise((resolve,reject)=>{
    while(Date.now()-began<8000&&!startup.word){await new Promise(resolve=>sideTerm.write('',resolve));startup.word=word();if(!startup.word)await new Promise(resolve=>setTimeout(resolve,20));}
    startup.ms=Date.now()-began;
  }
- const liveState={};
+ const liveState={};let stall=null;
  if(cfg.scenario==='live-state'){
    // Spec 11-12 rule 6: how soon the panel's own state follows the native screen.
    // Times are taken where they happen: a native marker when its bytes reach this
@@ -460,6 +503,26 @@ function existing(file){return new Promise((resolve,reject)=>{
    await rpc(cfg.inlet,{batch:Buffer.from('second\rdraft').toString('base64')});await waitFor(/DONE_second/);
  }else if(cfg.scenario==='child'){
    await rpc(cfg.inlet,{batch:Buffer.from('spawn-child\r').toString('base64')});await waitFor(/DONE_spawn-child/);
+ }else if(cfg.scenario==='stall'){
+   // Process tools that do not answer (`dead`) or answer after 1.5 s (`slow`): how long the host stops
+   // passing typed input on (a line that sends no hook) and answering a second status request while a
+   // first one waits on its tool. (A connection idle for 2 s is closed by the host, as before.)
+   const pin=JSON.parse(fs.readFileSync(file,'utf8'));
+   const phase=async mode=>{
+     fs.writeFileSync(cfg.hangFile,mode);
+     const began=performance.now(),at=()=>Math.round(performance.now()-began);
+     const answered=call=>call.then(()=>({ms:at(),ok:true}),()=>({ms:at(),ok:false}));
+     const first=answered(rpc(pin.socket,{...pin,op:'status'}));
+     await sleep(50);
+     const typed=at();
+     rpc(cfg.inlet,{batch:Buffer.from('PEER_NO_CALLBACK '+mode+'\r').toString('base64')}).catch(()=>{});
+     const second=answered(rpc(pin.socket,{...pin,op:'status'}));
+     await waitFor(new RegExp('DONE_PEER_NO_CALLBACK '+mode));
+     const input=at()-typed,[a,b]=await Promise.all([first,second]);
+     fs.rmSync(cfg.hangFile);
+     return {input_ms:input,first_ms:a.ms,first_answered:a.ok,second_ms:b.ms-typed,second_answered:b.ok};
+   };
+   stall={dead:await phase('dead'),slow:await phase('slow')};
  }else if(cfg.scenario==='form'){
    await rpc(cfg.inlet,{batch:Buffer.from('form\r').toString('base64')});await waitFor(/Do you want to proceed/);
  }else if(cfg.scenario==='unpainted-draft'){
@@ -801,7 +864,7 @@ function existing(file){return new Promise((resolve,reject)=>{
    const held=fs.readFileSync('/proc/'+hostPID+'/environ','latin1').split('\0').find(e=>e.startsWith('HEARTING_SHELL_HELD_FD='));
    heldInput=held?fs.readlinkSync('/proc/'+hostPID+'/fd/'+held.split('=')[1]):'';
  }
- console.log(JSON.stringify({native_bg:nativeBg,border_motion:borderMotion,rule_motion:ruleMotion,ack_ms:ack,status,display_lag_ms:displayLag,state_lag_ms:stateLag,state_colors:stateColors,late_route:lateRoute,startup,live_state:liveState,peer,held_input:heldInput}));
+ console.log(JSON.stringify({native_bg:nativeBg,border_motion:borderMotion,rule_motion:ruleMotion,ack_ms:ack,status,display_lag_ms:displayLag,state_lag_ms:stateLag,state_colors:stateColors,late_route:lateRoute,startup,live_state:liveState,peer,held_input:heldInput,stall}));
  }catch(error){console.error(error.stack);process.exitCode=1;}
  finally{
    if(fs.existsSync(cfg.diagnostic)){console.error(fs.readFileSync(cfg.diagnostic,'utf8'));process.exitCode=1;}
@@ -849,7 +912,8 @@ class SessionShellPTYTest(unittest.TestCase):
         cls.driver=cls.root/'driver.cjs';cls.driver.write_text(DRIVER)
         cls.project=cls.root/'project';cls.project.mkdir()
 
-    def run_loop(self,scenario,*,blocked_backend=False,peer=None,case=None,input_latency=None,hide_memfd=False):
+    def run_loop(self,scenario,*,blocked_backend=False,peer=None,case=None,input_latency=None,hide_memfd=False,
+                 darwin=False,lstart=False):
         directory=self.root/('case-'+(case or scenario));directory.mkdir(mode=0o700)
         exit_fifo=directory/'native-exit';os.mkfifo(exit_fifo,0o600)
         sid='00000000-0000-4000-8000-000000000052'
@@ -909,6 +973,10 @@ class SessionShellPTYTest(unittest.TestCase):
         if input_latency:
             config.update(inputLatency=input_latency,columns=180,rows=40)
         if hide_memfd:config.update(hideMemfd=True)
+        # `darwin`: the host reads processes as on macOS (HOST_LAUNCHER); `lstart`: Claude's records carry its macOS procStart.
+        if darwin:config.update(darwin=True,rowsLog=str(directory/'rows.log'))
+        if scenario=='stall':config.update(hangFile=str(directory/'hang'))
+        if lstart:config.update(procStartForm='lstart')
         if scenario in {'action-display','answer-display'}:config.update(actionGate=str(gate),actionReady=str(ready))
         if scenario=='state-border':config.update(hold=str(hold),holdGate=str(hold_gate))
         if scenario=='late-route':config.update(hold=str(hold),held=str(held),holdGate=str(hold_gate))
@@ -1321,6 +1389,65 @@ class SessionShellPTYTest(unittest.TestCase):
         self.assertTrue(result['status']['empty'],result['status'])
         self.assertEqual(result['status']['held_bytes'],0)
         self.assertRegex(result['held_input'],r'^/tmp/hearting-shell-[^/]+/held-input \(deleted\)$')
+
+    def macos_readings(self,case):
+        """The host's process readings in a `darwin` run: by reading, what asked and what each `ps`/`lsof` read."""
+        readings={}
+        for line in (self.root/('case-'+case)/'rows.log').read_text().splitlines():
+            entry=json.loads(line)
+            reading=readings.setdefault(entry['reading'],{'created':entry['created'],'ps':0,'lsof':0,'row':0,'at':set()})
+            reading[entry['tool']]+=1;reading['at'].update(entry['at'])
+        # A request's reading is the one its questions (`request` on their stack) read through.
+        requests=[r for r in readings.values() if 'request' in r['at']]
+        kind=lambda r:'event' if 'lifecycle' in r['at'] else 'inject' if 'safe' in r['at'] else 'exact' if 'exact' in r['at'] else 'other'
+        return requests,kind
+
+    def test_on_macos_one_ps_answers_each_hook_status_and_inject_request(self):
+        # 12-10, review 🟡2: one `ps` costs 24 ms on the Mac. A hook event, a status and an inject
+        # request each read their processes with one `ps` (a hook also one `lsof` for both inputs).
+        result=self.run_loop('missing-callback-enter',case='macos-requests',darwin=True)
+        self.assertTrue(result['status']['ok'],result['status'])
+        self.assertTrue(result['status']['empty'],result['status'])
+        requests,kind=self.macos_readings('macos-requests')
+        self.assertTrue(requests)
+        for reading in requests:
+            # Every question of a request goes through the one reading `serve` holds for it (none
+            # made afresh by `processReading`), and that reading runs `ps` at most once.
+            self.assertNotIn('processReading',reading['created'],reading)
+            self.assertLessEqual(reading['ps'],1,reading)
+        seen={kind(r) for r in requests if r['ps']==1}
+        self.assertLessEqual({'event','inject','exact'},seen,[(kind(r),r['ps'],r['lsof']) for r in requests])
+        for reading in requests:
+            if kind(reading)=='event':self.assertEqual(reading['lsof'],1,reading)
+
+    def test_on_macos_a_descendant_reading_other_input_cannot_take_the_session(self):
+        # 12-10, review 🟡1: the native's child shares its controlling terminal but reads
+        # /dev/null; as on Linux, only the same input device binds a session.
+        result=self.run_loop('child',case='macos-child',darwin=True)
+        self.assertTrue(result['status']['ok'])
+        self.assertEqual(result['status']['sid'],'00000000-0000-4000-8000-000000000052')
+        requests,kind=self.macos_readings('macos-child')
+        self.assertTrue(any(kind(r)=='event' and r['lsof']==1 for r in requests))
+
+    def test_on_macos_a_process_tool_that_does_not_answer_stops_neither_input_nor_other_requests(self):
+        # 12-10: `ps`/`lsof` that do not answer (the real call gives up after 2 s) must not stop the
+        # host: typed input still reaches the native, and another request waits only on its own tool.
+        result=self.run_loop('stall',case='macos-stall',darwin=True)['stall']
+        print(json.dumps({'event':'session-shell-tool-stall',**result}),flush=True)
+        for mode in ('dead','slow'):
+            self.assertLess(result[mode]['input_ms'],500,result)
+        # A slow tool: each request waits on its own 1.5 s, the second not behind the first.
+        self.assertTrue(result['slow']['first_answered'] and result['slow']['second_answered'],result)
+        self.assertLess(result['slow']['second_ms'],2500,result)
+
+    def test_on_macos_the_panel_reads_claudes_own_lstart_start(self):
+        # 12-10: Claude Code on macOS writes procStart as `ps -o lstart=` text in UTC. The panel's
+        # state still follows its record before the hooks, as test_the_panel_state_follows… asserts.
+        result=self.run_loop('live-state',case='macos-live-state',darwin=True,lstart=True)['live_state']
+        for key in ('busy','idle','waiting'):
+            self.assertEqual(len(result[key]),10,key);self.assertNotIn(None,result[key],key)
+            self.assertLess(max(result[key]),400,key)
+        self.assertEqual(result['foreign_changed'],0)
 
 
 if __name__=='__main__':unittest.main()

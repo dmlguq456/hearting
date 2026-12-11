@@ -511,6 +511,70 @@ class DispatchReapWatchTest(unittest.TestCase):
             self.assertEqual(self._row_metadata(jobs)['failure_class'], 'pass')
             self.assertEqual(self._row_metadata(jobs)['note'], 'completed-supervisor')
 
+    def test_pidless_never_launched_cleanup_reaps_tagged_residue_preserves_running_worker(self):
+        # SHELL rt-03e90752 / att-3a69: the pre-launch OpenCode inspection
+        # timed out, so the launcher closed the row never-launched with no
+        # pid recorded, while the probe's setsid `opencode serve --stdio`
+        # child (tagged with the attempt id, TERM-ignoring) survived. The
+        # terminal cleanup must drain that exact residue boundedly, and must
+        # not touch a different attempt's still-running worker.
+        with tempfile.TemporaryDirectory() as td:
+            jobs = Path(td) / 'jobs.log'
+            attempt = unique_attempt_id('att-pidless-probe-residue')
+            self._tagged_residue_worker(attempt, ignore_term=True)
+            running_attempt = unique_attempt_id('att-still-running')
+            running = subprocess.Popen(
+                ['sleep', '30'], start_new_session=True,
+                env=dict(os.environ, AGENT_DISPATCH_ATTEMPT_ID=running_attempt))
+            self.addCleanup(
+                lambda: (running.kill(), running.wait()) if running.poll() is None else None)
+            metadata = ','.join(f'{key}={value}' for key, value in {
+                'attempt_id': attempt, 'launch_claimed': '0',
+                'launch_outcome': 'never-launched',
+                'note': 'dead-opencode-runtime-inspection-failed',
+            }.items())
+            jobs.write_text(
+                f'2026-12-10T00:00:00Z\tdone\t/repo\t/wt\tworker\t{CURRENT},{metadata}\n')
+            before = jobs.read_bytes()
+            self.assertEqual(
+                D.resolve_attempt_cleanup(jobs, attempt)['reason'],
+                'attempt-descendant-live')
+            self.assertEqual(jobs.read_bytes(), before)
+            started = time.monotonic()
+            result = D.resolve_attempt_cleanup(jobs, attempt, apply=True)
+            self.assertLess(time.monotonic() - started, 8.0)
+            self.assertTrue(result['settled'], result)
+            self.assertEqual(
+                D.attempt_tagged_descendants(self._row_metadata(jobs)).state, 'empty')
+            self.assertIsNone(running.poll(), 'running worker was signalled')
+            self.assertEqual(
+                D.attempt_tagged_descendants({'attempt_id': running_attempt}).state,
+                'populated')
+            meta = self._row_metadata(jobs)
+            self.assertEqual(meta['note'], 'dead-opencode-runtime-inspection-failed')
+            self.assertEqual(meta['launch_claimed'], '0')
+            self.assertNotIn('pid', meta)
+
+    def test_pidless_cleanup_preserves_resource_tagged_residue_unsettled(self):
+        # The pid-less branch keeps the resource policy: a survivor carrying
+        # a resource-run tag is not agent residue, so cleanup stays unsettled
+        # and nothing is signalled.
+        with tempfile.TemporaryDirectory() as td:
+            jobs = Path(td) / 'jobs.log'
+            attempt = unique_attempt_id('att-pidless-resource-residue')
+            self._tagged_residue_worker(attempt, resource=True)
+            metadata = ','.join(f'{key}={value}' for key, value in {
+                'attempt_id': attempt, 'launch_claimed': '0',
+                'launch_outcome': 'never-launched',
+                'note': 'dead-opencode-runtime-inspection-failed',
+            }.items())
+            jobs.write_text(
+                f'2026-12-10T00:00:00Z\tdone\t/repo\t/wt\tworker\t{CURRENT},{metadata}\n')
+            result = D.resolve_attempt_cleanup(jobs, attempt, apply=True)
+            self.assertFalse(result['settled'], result)
+            self.assertEqual(
+                D.attempt_tagged_descendants({'attempt_id': attempt}).state, 'populated')
+
     def test_terminal_cleanup_never_signals_live_leader_or_foreign_namespace(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as td:

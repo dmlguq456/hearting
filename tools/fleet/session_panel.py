@@ -1273,9 +1273,9 @@ def steward_choices(harness, sid, sessions=None):
     agents, seen = herdr.list_agents(), steward.end_observation()
     evidence = getattr(steward._peer_message_module(), "steward_evidence_targets", None)
     targets = steward.role_targets(harness, sid, sessions=rows, include_native=True)
-    held = {(str(target.get("harness") or "").lower(), target.get("session_id"))
-            for target in [*(evidence(steward.read_markers().get(me)) if evidence else ()), *targets]
-            if target.get("session_id")}
+    held = {(str(target.get("harness") or "").lower(), target.get("session_id")) for target in targets if target.get("session_id")}
+    # An entry a person's /clear left on an old ID is the row it names now (`named_rows`): one checked row, never two.
+    held |= steward.named_rows(evidence(steward.read_markers().get(me)) if evidence else (), rows, held)
     live = {(row.harness, row.session_id) for row in rows if row.session_id and repository
             and steward._repository_key(row.cwd) == repository
             and steward.session_liveness(row.harness, row.session_id, agents=agents, observation=seen) != "ended"}

@@ -1084,9 +1084,13 @@ def _signal(pid, start, signum):
 
 
 def _non_resource_targets(meta, identity, candidates):
+    # ``identity`` is None only for a pid-less row with no recorded leader
+    # to anchor birth order to; the exact tagged census (and the exact
+    # pid+start revalidation in ``_signal``) is the anchor then.
+    expected_start = int(identity.expected_start) if identity is not None else 0
     targets = []
     for pid, start in candidates:
-        if not start.isdigit() or int(start) < int(identity.expected_start):
+        if not start.isdigit() or int(start) < expected_start:
             continue
         try:
             env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
@@ -1107,6 +1111,10 @@ def reap_terminal_descendants(jobs, fields, *, grace=0.3, kill_wait=0.5):
 
     This is shared by the post-exit watcher and terminal reconcile. A result
     alone cannot stop a live leader, and a tag never grants group-wide signals.
+    A pid-less never-launched row (no leader was ever claimed, e.g. a
+    pre-launch probe timed out) has no identity to anchor to, but its probe
+    can still leave a tagged setsid survivor; that exact tagged census is
+    then the target set, still bounded and still resource-preserving.
     """
     from codex_dispatch_terminal import terminal_envelope_observed
 
@@ -1114,16 +1122,24 @@ def reap_terminal_descendants(jobs, fields, *, grace=0.3, kill_wait=0.5):
     if not DC.attempt_scan_namespace_authority(meta):
         return
     identities = DC.authoritative_process_identities(meta)
-    if not identities:
+    identity = identities[0] if identities else None
+    if identity is None and (meta.get("pid") or meta.get("pid_host")):
+        # A leader was recorded but is not authoritative from here: keep
+        # failing closed instead of guessing from the tag census alone.
         return
-    identity = identities[0]
-    visible, birth, state = DC.process_observation(identity.pid)
-    if visible == "inaccessible" or (visible == "present" and birth == identity.expected_start and state != "Z"):
-        return
+    if identity is not None:
+        visible, birth, state = DC.process_observation(identity.pid)
+        if visible == "inaccessible" or (visible == "present" and birth == identity.expected_start and state != "Z"):
+            return
     route = {"route_id": meta.get("owner_route_id") or meta.get("route_id") or meta["attempt_id"],
              "route_hash": meta.get("owner_route_hash") or meta.get("route_hash", "")}
     path = Path(meta.get("owner_route_file") or meta.get("route_file") or fields[3])
     resources = known_resources(route, path, jobs, {meta["attempt_id"]})
+    # The pid-less branch classifies against this one snapshot (the same
+    # snapshot known_resources already took); recomputing it per pass only
+    # re-walks every resource branch without new evidence.
+    preserved_identities = (
+        set(_protected_records(resources)) if identity is None else set())
     deadline, sent = time.monotonic() + grace + kill_wait, set()
     while True:
         current = _rows(jobs, {meta["attempt_id"]}).get(meta["attempt_id"])
@@ -1131,21 +1147,33 @@ def reap_terminal_descendants(jobs, fields, *, grace=0.3, kill_wait=0.5):
             return  # A successor/result writer changed the selected row.
         if fields[1] not in {"done", "killed", "cancelled"} and not terminal_envelope_observed(meta.get("log_file")):
             return
-        visible, birth, state = DC.process_observation(identity.pid)
-        if visible == "inaccessible" or (visible == "present" and birth == identity.expected_start and state != "Z"):
-            return
+        if identity is not None:
+            visible, birth, state = DC.process_observation(identity.pid)
+            if visible == "inaccessible" or (visible == "present" and birth == identity.expected_start and state != "Z"):
+                return
         tagged = DC.attempt_tagged_descendants(meta)
         if tagged.state != "populated":
             return
-        # Reuse the complete parent-close decision, including uncertain
-        # resource namespaces and branches born during this drain pass.
-        agents, observed = _agent_processes(meta, resources)
+        if identity is None:
+            # No leader anchor exists, and _classify_agent_processes would
+            # assume a never-launched row ran nothing -- the populated
+            # tagged census just disproved that. Take the tagged members
+            # minus the classified preserved resource identities; the env
+            # resource filter in _non_resource_targets still applies.
+            agents = [(pid, start) for pid, start, state in tagged.members
+                      if state != "Z" and (pid, start) not in preserved_identities]
+            observed = True
+        else:
+            # Reuse the complete parent-close decision, including uncertain
+            # resource namespaces and branches born during this drain pass.
+            agents, observed = _agent_processes(meta, resources)
         if not observed:
             return
         owned = set(agents)
         targets = _non_resource_targets(meta, identity, [
             (pid, start) for pid, start, state in tagged.members
-            if state != "Z" and pid != identity.pid and (pid, start) in owned])
+            if state != "Z" and (identity is None or pid != identity.pid)
+            and (pid, start) in owned])
         if not targets:
             return
         escalated = time.monotonic() >= deadline - kill_wait

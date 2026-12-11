@@ -203,6 +203,13 @@ def _proc_start(pid):
     return tail[19].decode("ascii", "replace")
 
 
+def _same_start(recorded, start):
+    """``process_row.same_start`` (the one start judgment, in utilities/), read through the
+    collector that already carries it; imported on first use, as this module needs only tools/."""
+    from .collectors.procscan import same_start
+    return same_start(recorded, start)
+
+
 def _live_claude_records(home, undecided=None):
     """Every live Claude process record, or raise ``OSError`` when the folder was not read.
 
@@ -223,7 +230,7 @@ def _live_claude_records(home, undecided=None):
             continue
         pid = int(match.group(1))
         record = read("claude", pid, home=home, raise_unread=True, extra=("jobId",))
-        if (record and str(record.get("procStart") or "") and _proc_start(pid) == str(record["procStart"])
+        if (record and str(record.get("procStart") or "") and _same_start(str(record["procStart"]), _proc_start(pid))
                 and record.get("pid") in (None, pid, str(pid))):
             record["pid"] = pid
             found.append(record)
@@ -254,7 +261,7 @@ def _parked_from_viewer(records, viewer_sid, viewer_pid, viewer_start):
     job = viewer.get("parkedJobId")
     if (viewer.get("kind") == "bg" or not isinstance(job, str) or not job
             or viewer_pid is not None and viewer["pid"] != int(viewer_pid)
-            or viewer_start is not None and str(viewer["procStart"]) != str(viewer_start)):
+            or viewer_start is not None and not _same_start(str(viewer["procStart"]), str(viewer_start))):
         return None
     # No other live process points at the same job, and exactly one background process is it.
     if any(item is not viewer and item.get("parkedJobId") == job for item in records):
@@ -365,7 +372,7 @@ def _record_allows(pid, sid, start, *, home, bg, job):
     record = read("claude", pid, home=home, extra=("jobId",))
     if record is None:
         return True
-    return (_usable_sid(record.get("sessionId")) == sid and str(record.get("procStart") or "") == start
+    return (_usable_sid(record.get("sessionId")) == sid and _same_start(str(record.get("procStart") or ""), start)
             and (record.get("kind") == "bg") == bg
             and record.get("jobId" if bg else "parkedJobId") == job)
 
