@@ -216,6 +216,118 @@ class SameInputTest(unittest.TestCase):
         self.assertEqual(out, [[old(a, b) for b in pids] for a in pids])
 
 
+# The macOS tools as measured on the Mac (12-10), standing in for `child_process` in a Node script:
+# `ps -p` prints nothing at all when one pid is 100000 or more; `lsof` without `-b` stats every mount
+# first, so with a network mount stalled it gets nothing in its time. Each call is recorded.
+MAC_TOOLS = r"""
+const cp=require('node:child_process'),calls=[],stalled=process.argv[2]==='stalled';
+const rows={82651:'82651   501 82650 S+   16/0 Wed Dec  9 18:32:23 2026',82650:'82650   501 82649 Ss   16/0 Wed Dec  9 18:32:20 2026'};
+function answer(file,args){
+  calls.push([file,...args]);
+  if(file==='/bin/ps'){
+    const pids=args[args.indexOf('-p')+1].split(',').map(Number);
+    if(pids.some(pid=>pid>=100000))throw Object.assign(Error('ps: process id too large: 100000'),{stdout:'',status:1});
+    return pids.map(pid=>rows[pid]).filter(Boolean).join('\n')+'\n';
+  }
+  if(file==='/usr/sbin/lsof'){
+    if(stalled&&!args.includes('-b'))throw Object.assign(Error('spawnSync /usr/sbin/lsof ETIMEDOUT'),{stdout:'',code:'ETIMEDOUT'});
+    const pids=args[args.indexOf('-p')+1].split(',');
+    return pids.map(pid=>'p'+pid+'\nf0\ntCHR\nn/dev/ttys000').join('\n')+'\n';
+  }
+  throw Error('unexpected tool '+file);
+}
+cp.execFileSync=(file,args)=>answer(file,args);
+cp.execFile=(file,args,options,callback)=>{let out='',error=null;try{out=answer(file,args);}catch(e){error=e;out=e.stdout||'';}
+  setTimeout(()=>callback(error,out,''),5);return {kill(){}};};
+"""
+
+
+@unittest.skipUnless(samples.NODE, "the session shell host's Node")
+class MacToolsTest(unittest.TestCase):
+    """12-10 on the Mac: a stalled network mount must not stop `lsof`; a pid past macOS's must not cost the others."""
+
+    def run_mac(self, body, mode="normal"):
+        return samples.node(MAC_TOOLS + body, mode)
+
+    def test_lsof_reads_fd_0_without_statting_mounts(self):
+        # Without `-b` the stalled mount takes the whole time and the same terminal reads as "no".
+        out = self.run_mac("const r=m.reading({platform:'darwin',uid:501});"
+                           "console.log(JSON.stringify({same:r.sameTerminal(82651,82650),"
+                           "lsof:calls.filter(c=>c[0]==='/usr/sbin/lsof')}))", "stalled")
+        self.assertIs(out["same"], True)
+        self.assertEqual(out["lsof"], [["/usr/sbin/lsof", "-b", "-w", "-a", "-p", "82651,82650", "-d", "0", "-F", "ptn"]])
+
+    def test_a_pid_past_macos_pids_does_not_cost_the_others(self):
+        out = self.run_mac("const r=m.reading({platform:'darwin',uid:501});r.prefetch([82651,100000,82650]);"
+                           "console.log(JSON.stringify({rows:[r.row(82651),r.row(100000),r.row(82650)],"
+                           "ps:calls.filter(c=>c[0]==='/bin/ps').map(c=>c[c.indexOf('-p')+1])}))")
+        self.assertEqual(out["rows"], [{"pid": 82651, "start": "1796841143", "parent": 82650}, None,
+                                       {"pid": 82650, "start": "1796841140", "parent": 82649}])
+        self.assertEqual(out["ps"], ["82651,82650"])
+
+    def test_reading_ahead_asks_the_same_tools_the_same_way(self):
+        # `ready` (a request's read ahead) runs the same `ps` and `lsof -b -w` without holding the loop.
+        out = self.run_mac("const r=m.reading({platform:'darwin',uid:501});"
+                           "(async()=>{await r.ready([82651,2147483647,82650],[82651,82650]);const before=calls.length;"
+                           "console.log(JSON.stringify({rows:[r.row(82651),r.row(2147483647)],same:r.sameTerminal(82651,82650),"
+                           "calls,after:calls.length-before}));})()", "stalled")
+        self.assertEqual(out["rows"], [{"pid": 82651, "start": "1796841143", "parent": 82650}, None])
+        self.assertIs(out["same"], True)
+        self.assertEqual(sorted(out["calls"]), [
+            ["/bin/ps", "-o", "pid=,uid=,ppid=,stat=,tdev=,lstart=", "-p", "82651,82650"],
+            ["/usr/sbin/lsof", "-b", "-w", "-a", "-p", "82651,82650", "-d", "0", "-F", "ptn"]])
+        self.assertEqual(out["after"], 0)
+
+    def test_reading_ahead_leaves_the_event_loop_free_and_asks_nothing_again(self):
+        # A tool that takes 300 ms: timers keep running meanwhile, and the request's own questions
+        # afterwards are answered from what was read ahead.
+        out = samples.node(
+            "let ticks=0,sync=0;const timer=setInterval(()=>ticks++,10);"
+            "const slow=text=>new Promise(r=>setTimeout(()=>r(text),300));"
+            "const r=m.reading({platform:'darwin',uid:501,ps:()=>{sync++;return '';},lsof:()=>{sync++;return '';},"
+            "psLater:p=>slow(p.map(pid=>pid+'   501 82650 S+   16/0 Wed Dec  9 18:32:23 2026').join('\\n')),"
+            "lsofLater:p=>slow(p.map(pid=>'p'+pid+'\\nf0\\ntCHR\\nn/dev/ttys000').join('\\n'))});"
+            "(async()=>{await r.ready([82651,82652],[82651,82652]);clearInterval(timer);"
+            "console.log(JSON.stringify({ticks,rows:[r.row(82651)&&r.row(82651).start,r.row(82652)&&r.row(82652).start],"
+            "same:r.sameTerminal(82651,82652),sync}));})()")
+        self.assertGreaterEqual(out["ticks"], 15)
+        self.assertEqual(out["rows"], ["1796841143", "1796841143"])
+        self.assertEqual((out["same"], out["sync"]), (True, 0))
+
+    def test_a_tool_that_ignores_sigterm_frees_its_request_and_is_killed(self):
+        # A wait the kernel does not interrupt (a stalled mount) can outlast SIGTERM: half a second past
+        # the 2 s the request goes on without it, and the tool is sent SIGKILL.
+        with tempfile.TemporaryDirectory(prefix="tool-", dir="/tmp") as directory:
+            pidfile = os.path.join(directory, "pid")
+            code = ("import os,signal,sys,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+                    "open(sys.argv[1],'w').write(str(os.getpid()));time.sleep(20)")
+            out = samples.node("const t=Date.now();m.toolOutputLater(process.argv[2],['-c',process.argv[3],process.argv[4]])"
+                               ".then(text=>console.log(JSON.stringify({text,ms:Date.now()-t})))",
+                               sys.executable, code, pidfile)
+            self.assertEqual(out["text"], "")
+            self.assertGreaterEqual(out["ms"], 2000)
+            self.assertLess(out["ms"], 3500)
+            pid = int(Path(pidfile).read_text())
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                os.kill(pid, 9)
+                self.fail("the tool was left running past its time")
+
+    def test_linux_reads_nothing_ahead(self):
+        out = samples.node("const cp=require('node:child_process');let calls=0;const run=cp.execFile;"
+                           "cp.execFile=(...a)=>{calls++;return run(...a);};const r=m.reading({platform:'linux'});"
+                           "(async()=>{await r.ready([process.pid],[process.pid,process.ppid]);"
+                           "console.log(JSON.stringify({calls,row:r.row(process.pid)}));})()")
+        self.assertEqual(out["calls"], 0)
+        self.assertEqual(out["row"]["pid"] > 1, True)
+
+
 def procargs_raw(path: bytes, words, env=(b"HOME=/Users/u",)):
     """KERN_PROCARGS2 with the executable path padded to the 8-byte boundary, as XNU lays it out."""
     padding = -(len(path) + 1) % 8

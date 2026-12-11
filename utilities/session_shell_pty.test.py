@@ -182,12 +182,21 @@ if(process.argv.includes(cfg.host)){
     const st=fs.statSync('/proc/'+pid+'/fd/0');
     return 'p'+pid+'\nf0\nt'+(st.isCharacterDevice()?'CHR':st.isFIFO()?'PIPE':'REG')+'\nn'+fs.readlinkSync('/proc/'+pid+'/fd/0');
   }catch{return '';}}).join('\n');
+  // `cfg.hangFile` says `dead`: the tool does not answer, and the module's own runners give up on it as
+  // on a real one; `slow`: it answers after 1.5 s.
+  const mode=()=>{try{return fs.readFileSync(cfg.hangFile,'utf8');}catch{return '';}};
+  const hung=()=>!!cfg.hangFile&&mode()!=='';
+  const hang=answer=>mode()==='slow'?(rows.toolOutput('/bin/sleep',['1.5']),answer()):rows.toolOutput('/bin/sleep',['30']);
+  const hangLater=answer=>mode()==='slow'?rows.toolOutputLater('/bin/sleep',['1.5']).then(answer):rows.toolOutputLater('/bin/sleep',['30']);
   const frames=stack=>String(stack).split('\n').slice(1).map(line=>line.trim().replace(/^at (?:async )?/,'').split(' ')[0]);
   let next=0;const reading=rows.reading;
   rows.reading=(options={})=>{
    const id=++next,created=frames(new Error().stack);
    const log=(tool,pids)=>fs.appendFileSync(cfg.rowsLog,JSON.stringify({reading:id,tool,pids,created,at:frames(new Error().stack)})+'\n');
-   const answers=reading({...options,platform:'darwin',ps:pids=>{log('ps',pids);return ps(pids);},lsof:pids=>{log('lsof',pids);return lsof(pids);}});
+   const answers=reading({...options,platform:'darwin',ps:pids=>{log('ps',pids);return hung()?hang(()=>ps(pids)):ps(pids);},
+     lsof:pids=>{log('lsof',pids);return hung()?hang(()=>lsof(pids)):lsof(pids);},
+     psLater:pids=>{log('ps',pids);return hung()?hangLater(()=>ps(pids)):Promise.resolve(ps(pids));},
+     lsofLater:pids=>{log('lsof',pids);return hung()?hangLater(()=>lsof(pids)):Promise.resolve(lsof(pids));}});
    const row=answers.row;answers.row=pid=>{log('row',[pid]);return row(pid);};
    return answers;
   };
@@ -417,7 +426,7 @@ function existing(file){return new Promise((resolve,reject)=>{
    while(Date.now()-began<8000&&!startup.word){await new Promise(resolve=>sideTerm.write('',resolve));startup.word=word();if(!startup.word)await new Promise(resolve=>setTimeout(resolve,20));}
    startup.ms=Date.now()-began;
  }
- const liveState={};
+ const liveState={};let stall=null;
  if(cfg.scenario==='live-state'){
    // Spec 11-12 rule 6: how soon the panel's own state follows the native screen.
    // Times are taken where they happen: a native marker when its bytes reach this
@@ -494,6 +503,26 @@ function existing(file){return new Promise((resolve,reject)=>{
    await rpc(cfg.inlet,{batch:Buffer.from('second\rdraft').toString('base64')});await waitFor(/DONE_second/);
  }else if(cfg.scenario==='child'){
    await rpc(cfg.inlet,{batch:Buffer.from('spawn-child\r').toString('base64')});await waitFor(/DONE_spawn-child/);
+ }else if(cfg.scenario==='stall'){
+   // Process tools that do not answer (`dead`) or answer after 1.5 s (`slow`): how long the host stops
+   // passing typed input on (a line that sends no hook) and answering a second status request while a
+   // first one waits on its tool. (A connection idle for 2 s is closed by the host, as before.)
+   const pin=JSON.parse(fs.readFileSync(file,'utf8'));
+   const phase=async mode=>{
+     fs.writeFileSync(cfg.hangFile,mode);
+     const began=performance.now(),at=()=>Math.round(performance.now()-began);
+     const answered=call=>call.then(()=>({ms:at(),ok:true}),()=>({ms:at(),ok:false}));
+     const first=answered(rpc(pin.socket,{...pin,op:'status'}));
+     await sleep(50);
+     const typed=at();
+     rpc(cfg.inlet,{batch:Buffer.from('PEER_NO_CALLBACK '+mode+'\r').toString('base64')}).catch(()=>{});
+     const second=answered(rpc(pin.socket,{...pin,op:'status'}));
+     await waitFor(new RegExp('DONE_PEER_NO_CALLBACK '+mode));
+     const input=at()-typed,[a,b]=await Promise.all([first,second]);
+     fs.rmSync(cfg.hangFile);
+     return {input_ms:input,first_ms:a.ms,first_answered:a.ok,second_ms:b.ms-typed,second_answered:b.ok};
+   };
+   stall={dead:await phase('dead'),slow:await phase('slow')};
  }else if(cfg.scenario==='form'){
    await rpc(cfg.inlet,{batch:Buffer.from('form\r').toString('base64')});await waitFor(/Do you want to proceed/);
  }else if(cfg.scenario==='unpainted-draft'){
@@ -835,7 +864,7 @@ function existing(file){return new Promise((resolve,reject)=>{
    const held=fs.readFileSync('/proc/'+hostPID+'/environ','latin1').split('\0').find(e=>e.startsWith('HEARTING_SHELL_HELD_FD='));
    heldInput=held?fs.readlinkSync('/proc/'+hostPID+'/fd/'+held.split('=')[1]):'';
  }
- console.log(JSON.stringify({native_bg:nativeBg,border_motion:borderMotion,rule_motion:ruleMotion,ack_ms:ack,status,display_lag_ms:displayLag,state_lag_ms:stateLag,state_colors:stateColors,late_route:lateRoute,startup,live_state:liveState,peer,held_input:heldInput}));
+ console.log(JSON.stringify({native_bg:nativeBg,border_motion:borderMotion,rule_motion:ruleMotion,ack_ms:ack,status,display_lag_ms:displayLag,state_lag_ms:stateLag,state_colors:stateColors,late_route:lateRoute,startup,live_state:liveState,peer,held_input:heldInput,stall}));
  }catch(error){console.error(error.stack);process.exitCode=1;}
  finally{
    if(fs.existsSync(cfg.diagnostic)){console.error(fs.readFileSync(cfg.diagnostic,'utf8'));process.exitCode=1;}
@@ -946,6 +975,7 @@ class SessionShellPTYTest(unittest.TestCase):
         if hide_memfd:config.update(hideMemfd=True)
         # `darwin`: the host reads processes as on macOS (HOST_LAUNCHER); `lstart`: Claude's records carry its macOS procStart.
         if darwin:config.update(darwin=True,rowsLog=str(directory/'rows.log'))
+        if scenario=='stall':config.update(hangFile=str(directory/'hang'))
         if lstart:config.update(procStartForm='lstart')
         if scenario in {'action-display','answer-display'}:config.update(actionGate=str(gate),actionReady=str(ready))
         if scenario=='state-border':config.update(hold=str(hold),holdGate=str(hold_gate))
@@ -1398,6 +1428,17 @@ class SessionShellPTYTest(unittest.TestCase):
         self.assertEqual(result['status']['sid'],'00000000-0000-4000-8000-000000000052')
         requests,kind=self.macos_readings('macos-child')
         self.assertTrue(any(kind(r)=='event' and r['lsof']==1 for r in requests))
+
+    def test_on_macos_a_process_tool_that_does_not_answer_stops_neither_input_nor_other_requests(self):
+        # 12-10: `ps`/`lsof` that do not answer (the real call gives up after 2 s) must not stop the
+        # host: typed input still reaches the native, and another request waits only on its own tool.
+        result=self.run_loop('stall',case='macos-stall',darwin=True)['stall']
+        print(json.dumps({'event':'session-shell-tool-stall',**result}),flush=True)
+        for mode in ('dead','slow'):
+            self.assertLess(result[mode]['input_ms'],500,result)
+        # A slow tool: each request waits on its own 1.5 s, the second not behind the first.
+        self.assertTrue(result['slow']['first_answered'] and result['slow']['second_answered'],result)
+        self.assertLess(result['slow']['second_ms'],2500,result)
 
     def test_on_macos_the_panel_reads_claudes_own_lstart_start(self):
         # 12-10: Claude Code on macOS writes procStart as `ps -o lstart=` text in UTC. The panel's

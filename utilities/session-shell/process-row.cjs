@@ -10,6 +10,10 @@ const DAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
 const MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 const TOOL_ENV={LC_ALL:'C',TZ:'UTC'};
 const PS_FIELDS='pid=,uid=,ppid=,stat=,tdev=,lstart=';
+// macOS pids stay below 100000 (XNU PID_MAX); its `ps -p` refuses a larger one and then prints
+// nothing for the whole list (measured 12-10: `ps: process id too large: 100000`).
+const DARWIN_PID_MAX=99999;
+const TOOL_LIMIT=2000;
 
 // `ps -o lstart=` under LC_ALL=C TZ=UTC (`Wed Dec  9 07:30:14 2026`) as whole epoch seconds; null
 // for any other form or a date that does not exist. Claude Code writes its `procStart` on macOS
@@ -73,13 +77,40 @@ function lsofInputs(text){
   }
   return inputs;
 }
-// A tool that exits non-zero for one absent pid still prints the others.
+// A tool that exits non-zero for one absent pid still prints the others. This one holds the event
+// loop while it runs (up to its 2 s): only what a request did not read ahead comes here.
 function toolOutput(file,args){
-  try{return cp.execFileSync(file,args,{env:TOOL_ENV,encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:2000});}
+  try{return cp.execFileSync(file,args,{env:TOOL_ENV,encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:TOOL_LIMIT});}
   catch(error){return typeof error?.stdout==='string'?error.stdout:'';}
 }
-const psRead=pids=>toolOutput('/bin/ps',['-o',PS_FIELDS,'-p',pids.join(',')]);
-const lsofRead=pids=>toolOutput('/usr/sbin/lsof',['-a','-p',pids.join(','),'-d','0','-F','ptn']);
+// The same without holding the event loop: input and other requests go on while it runs. A tool
+// past its time that does not end on SIGTERM (a wait the kernel does not interrupt) still frees
+// its request half a second later: it is sent SIGKILL and left to end.
+function toolOutputLater(file,args){
+  return new Promise(resolve=>{
+    let child,done=false;
+    const finish=text=>{if(done)return;done=true;clearTimeout(guard);resolve(text);};
+    const guard=setTimeout(()=>{try{child?.kill('SIGKILL');}catch{}finish('');},TOOL_LIMIT+500);
+    guard.unref?.();
+    try{child=cp.execFile(file,args,{env:TOOL_ENV,encoding:'utf8',timeout:TOOL_LIMIT},(_error,stdout)=>finish(typeof stdout==='string'?stdout:''));}
+    catch{finish('');}
+  });
+}
+// A larger pid names no process there, so it is never handed to `ps` with the others.
+const psAsked=pids=>pids.filter(pid=>pid<=DARWIN_PID_MAX);
+function psRead(pids){
+  const asked=psAsked(pids);
+  return asked.length?toolOutput('/bin/ps',['-o',PS_FIELDS,'-p',asked.join(',')]):'';
+}
+function psLaterRead(pids){
+  const asked=psAsked(pids);
+  return asked.length?toolOutputLater('/bin/ps',['-o',PS_FIELDS,'-p',asked.join(',')]):Promise.resolve('');
+}
+// `-b`: no stat of every mount at start, which waits as long as a network mount is stalled
+// (measured 12-10: the same lines, 2.7 ms against 7.4); `-w`: no warning for each mount it skips.
+const LSOF_ARGS=pids=>['-b','-w','-a','-p',pids.join(','),'-d','0','-F','ptn'];
+const lsofRead=pids=>toolOutput('/usr/sbin/lsof',LSOF_ARGS(pids));
+const lsofLaterRead=pids=>toolOutputLater('/usr/sbin/lsof',LSOF_ARGS(pids));
 function linuxRow(pid,uid){
   try{
     const st=fs.statSync(`/proc/${pid}`),text=fs.readFileSync(`/proc/${pid}/stat`,'utf8');
@@ -89,19 +120,41 @@ function linuxRow(pid,uid){
   }catch{return null;}
 }
 // One request's view of processes. Linux reads /proc at every question, as before. macOS reads
-// each pid at most once while the reading lasts: one `ps` for all the pids asked for together
-// (`prefetch`), so a hook, a status or an inject request costs one `ps`. A reading never outlives
-// its request: a pid used again later would be another process.
-function reading({platform=process.platform,ps=psRead,lsof=lsofRead,uid=process.getuid()}={}){
-  const seen=new Map();
-  function load(pids){
-    const missing=[...new Set(pids)].filter(pid=>Number.isSafeInteger(pid)&&pid>1&&!seen.has(pid));
-    if(!missing.length)return;
+// each pid at most once while the reading lasts: one `ps` for all the pids asked for together, so
+// a hook, a status or an inject request costs one `ps`. `ready` reads them (and an event's two
+// inputs) before the request runs, without holding the event loop; `prefetch` and an unread pid
+// read in place. A reading never outlives its request: a pid used again later would be another process.
+function reading({platform=process.platform,ps=psRead,lsof=lsofRead,uid=process.getuid(),
+  psLater=ps===psRead?psLaterRead:async pids=>ps(pids),lsofLater=lsof===lsofRead?lsofLaterRead:async pids=>lsof(pids)}={}){
+  const seen=new Map(),inputs=new Map(),inputAsked=new Set();
+  const unread=pids=>[...new Set(pids)].filter(pid=>Number.isSafeInteger(pid)&&pid>1&&!seen.has(pid));
+  function store(pids,text){
     let table=new Map();
-    try{table=psTable(ps(missing));}catch{}
-    for(const pid of missing)seen.set(pid,table.get(pid)||null);
+    try{table=psTable(text);}catch{}
+    for(const pid of pids)if(!seen.has(pid))seen.set(pid,table.get(pid)||null);
+  }
+  function storeInputs(pids,text){
+    let found=new Map();
+    try{found=lsofInputs(text);}catch{}
+    for(const pid of pids){inputAsked.add(pid);if(found.has(pid))inputs.set(pid,found.get(pid));}
+  }
+  function load(pids){
+    const missing=unread(pids);
+    if(!missing.length)return;
+    let text='';
+    try{text=ps(missing);}catch{}
+    store(missing,text);
   }
   return {
+    async ready(pids,pair){
+      if(platform!=='darwin')return;
+      const missing=unread(pids||[]);
+      const both=Array.isArray(pair)&&pair.every(pid=>Number.isSafeInteger(pid)&&pid>1)?[...new Set(pair)].filter(pid=>!inputAsked.has(pid)):[];
+      const [table,listing]=await Promise.all([missing.length?Promise.resolve().then(()=>psLater(missing)).catch(()=>''):'',
+        both.length?Promise.resolve().then(()=>lsofLater(both)).catch(()=>''):'']);
+      store(missing,table);
+      if(both.length)storeInputs(both,listing);
+    },
     prefetch(pids){if(platform==='darwin')load(pids);},
     // Live, owned by this user and not a zombie: {pid,start,parent}; null otherwise.
     row(pid){
@@ -121,13 +174,17 @@ function reading({platform=process.platform,ps=psRead,lsof=lsofRead,uid=process.
         }catch{return false;}
       }
       if(!Number.isSafeInteger(pid)||pid<=1||!Number.isSafeInteger(root)||root<=1)return false;
-      try{
-        const inputs=lsofInputs(lsof([...new Set([pid,root])])),a=inputs.get(pid),b=inputs.get(root);
-        return !!a&&!!b&&a.type==='CHR'&&b.type==='CHR'&&a.name!==''&&a.name===b.name;
-      }catch{return false;}
+      const missing=[...new Set([pid,root])].filter(value=>!inputAsked.has(value));
+      if(missing.length){
+        let text='';
+        try{text=lsof(missing);}catch{}
+        storeInputs(missing,text);
+      }
+      const a=inputs.get(pid),b=inputs.get(root);
+      return !!a&&!!b&&a.type==='CHR'&&b.type==='CHR'&&a.name!==''&&a.name===b.name;
     },
   };
 }
 // One question, one reading: {pid,start,parent} or null.
 function processRow(pid,options){return reading(options).row(pid);}
-module.exports={reading,processRow,sameStart,lstartSeconds,terminalNumber,psRow,psTable,lsofInputs};
+module.exports={reading,processRow,sameStart,lstartSeconds,terminalNumber,psRow,psTable,lsofInputs,toolOutput,toolOutputLater};

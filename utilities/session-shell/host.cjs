@@ -67,6 +67,8 @@ const incarnation = crypto.randomBytes(24).toString('hex'), token = process.env.
 // request, or after it (a timer it started), reads afresh: a pid read once may be another process later.
 const processRows=require('./process-row.cjs');
 const requestRows=new (require('node:async_hooks').AsyncLocalStorage)();
+// Events read their processes one after another, so they still reach `request` in the order they came.
+let eventsRead=Promise.resolve();
 function processReading() { const held=requestRows.getStore(); return held&&held.open?held.reading:processRows.reading(); }
 function processRow(pid) { return processReading().row(pid); }
 function descends(pid, ancestor) {
@@ -2648,9 +2650,14 @@ function serve(conn,line) {
   setImmediate(async()=>{
     let result;try{
       const req=JSON.parse(line.toString());
-      // This request's one reading: an event names its reporter, the session's root and the native.
+      // This request's one reading, read before it runs without holding the event loop (macOS: one
+      // `ps`; an event also one `lsof` for its reporter's and the session root's input), so a tool
+      // that does not answer stops neither typed input nor other requests. An event names its
+      // reporter, the session's root and the native, read once the events before it have read theirs.
       const held={reading:processRows.reading(),open:true};
-      if(req?.op==='event'||req?.op==='display-observation')held.reading.prefetch([req.pid,rootNative?.pid,native?.pid]);
+      if(req?.op==='event'||req?.op==='display-observation'){
+        await (eventsRead=eventsRead.then(()=>held.reading.ready([req.pid,rootNative?.pid,native?.pid],[req.pid,rootNative?.pid])).catch(()=>{}));
+      }else await held.reading.ready([native?.pid]);
       try{result=await requestRows.run(held,()=>request(req));}finally{held.open=false;}}
     catch{result={ok:false,reason:'control-unavailable',not_started:false};}
     conn.end(JSON.stringify({...result,...identity()})+'\n');
