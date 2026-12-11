@@ -298,6 +298,7 @@ class WideWindowDeliveryTest(AnswerReachesIdleShellTest):
                             # shell never injects them, at any window size.
                             refused = session_shell.deliver_pending(ref, harness, SID)
                             self.assertEqual(refused, {"ok": False, "reason": "awaiting-native-callback",
+                                                       "hold": "awaiting-native-callback",
                                                        "not_started": True})
                             self.assertEqual(_peer_module()._read_pending(ref)["state"], "pending")
                             rig.wait(lambda: rig.prompts() == [], "the native took a shell-injected peer row")

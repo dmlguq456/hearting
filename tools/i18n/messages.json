@@ -3002,6 +3002,10 @@
    "en": "[Board] The person edited the project board in the panel ({path}). Changed lines:\n{lines}",
    "ko": "[메모판] 사용자가 패널에서 프로젝트 판을 고쳤습니다({path}). 바뀐 줄:\n{lines}"
   },
+  "peer.delivery.hold_awaiting_native_callback": {
+   "en": "OpenCode takes it through its plugin callback · not by typing into the screen",
+   "ko": "OpenCode는 플러그인 콜백으로 받음 · 화면 입력 아님"
+  },
   "peer.delivery.hold_busy": {
    "en": "a turn is running · it goes in when the turn ends",
    "ko": "작업 중 · 끝나면 받음"

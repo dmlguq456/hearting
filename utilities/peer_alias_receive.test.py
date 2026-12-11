@@ -2127,7 +2127,7 @@ console.log(JSON.stringify({saves, resumes, queued, messages, bindingBeforeIdle,
         _text, ref = pm.prepare_peer_message("guard-left OpenCode body", self.sender, recipient, defer=True)
         refused = shell_module.deliver_pending(ref, "opencode", "ses_A")
         self.assertEqual(refused, {"ok": False, "reason": "awaiting-native-callback",
-                                   "not_started": True})
+                                   "hold": "awaiting-native-callback", "not_started": True})
         held = pm._read_pending(ref)
         self.assertEqual(held["state"], "pending")
         self.assertFalse(held.get("rpc_claim"))

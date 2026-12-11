@@ -9021,7 +9021,8 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             result = session_shell.deliver_pending(ref, harness, sid)
         else:
             # No shell attachment: the session's own next callback receives it.
-            result = {"ok": False, "reason": "awaiting-native-callback"}
+            result = {"ok": False, "reason": "awaiting-native-callback",
+                      "hold": "awaiting-native-callback"}
         current = peer_message._read_pending(ref) or row
     except (OSError, ValueError) as exc:
         # The sealed row exists: it keeps its courier and ledger row like any other send.

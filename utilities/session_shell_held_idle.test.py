@@ -313,6 +313,10 @@ class HeldReasonTest(_Delivery, AnswerReachesIdleShellTest):
         row = {"state": "pending", "held": {"reason": "no-shell"}}
         self.assertEqual(peer_request.delivery_word(row),
                          "awaiting delivery · outside the shell · type once in that window to deliver it")
+        callback_row = {"state": "pending", "held": {"reason": "awaiting-native-callback"}}
+        self.assertEqual(peer_request.delivery_word(callback_row),
+                         "awaiting delivery · OpenCode takes it through its plugin callback · "
+                         "not by typing into the screen")
         self.assertEqual(peer_request.delivery_word({"state": "pending"}), "awaiting delivery")
         for state, word in (("unverified", "sent"), ("queued", "delivered"), ("received", "seen")):
             self.assertEqual(peer_request.delivery_word({"state": state, "held": {"reason": "draft"}}), word)

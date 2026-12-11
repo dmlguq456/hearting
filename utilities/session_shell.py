@@ -627,7 +627,8 @@ def deliver_pending(ref: str, harness: str, sid: str) -> dict:
         # callback changes, leaving only the text in the composer while the row
         # sits queued until the next submission. Leave the row pending for the
         # plugin path; Claude keeps the screen inject below.
-        return {"ok": False, "reason": "awaiting-native-callback", "not_started": True}
+        return {"ok": False, "reason": "awaiting-native-callback", "hold": "awaiting-native-callback",
+                "not_started": True}
     binding, reason = exact_binding(harness, sid)
     if binding is None:
         return {"ok": False, "reason": reason, "not_started": True}
