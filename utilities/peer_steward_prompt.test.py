@@ -2149,6 +2149,35 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual([p["clientUserMessageId"] for p in fixture.adds], ["delivery-peer-" + ref])
                 self.assertNotIn("thread/queue/start", [method for method, _params in fixture.calls])
 
+    def test_empty_codex_first_input_by_name_or_sid_adds_once(self):
+        import peer_request as pr
+        cases = (("name", "child", "prompt"), ("sid", None, "prompt"),
+                 ("tag", "[3e]", "prompt"), ("name-request", "child", "request"))
+        for index, (label, target, command) in enumerate(cases):
+            sid = f"01000013-0000-7000-8000-00000000003{index}"
+            body = f"first input through the {label} address (case {index})"
+            with self.subTest(address=label), self._empty_codex_window(sid) as fixture:
+                fixture.history_visible = False
+                if label == "tag":
+                    self._tags["3e"] = ("codex", sid)
+                address = f"codex:{sid}" if label == "sid" else target
+                _code, line = fixture.run(command, address, body)
+                if command == "prompt":
+                    self.assertIn("prompted=queued", line)
+                    ref = re.search(r"ref=([0-9a-f]{32})", line)[1]
+                else:
+                    self.assertIn("delivery=queued-not-delivered", line)
+                    request = re.search(r"request=(rq-[a-f0-9]+)", line)[1]
+                    ref = pr.load(request)["revisions"][0]["transfer_ref"]
+                self.assertEqual([p["clientUserMessageId"] for p in fixture.adds],
+                                   ["delivery-peer-" + ref], line)
+                methods = [method for method, _params in fixture.calls]
+                self.assertLess(methods.index("thread/turns/list"), methods.index("thread/read"))
+                self.assertLess(methods.index("thread/read"), methods.index("screen"))
+                self.assertLess(methods.index("screen"), methods.index("thread/queue/add"))
+                self.assertEqual(methods.count("screen"), 1)
+                self.assertNotIn("thread/queue/start", methods)
+
     def test_sidless_start_and_missing_request_show_the_same_window_address(self):
         pane = "w1:pX"
         payload = _agent_json("codex", None, "new-window")
@@ -4915,15 +4944,20 @@ class PromptDraftGuardTest(_TmpRootMixin, unittest.TestCase):
         self.harness, self.sid = "codex", "thread-exact"
         accepted = []
         gates = []
-        def queue(ref, *, start_interrupted=False):
+        first_gates = []
+        def queue(ref, *, start_interrupted=False, **options):
             accepted.append(peer_steward.peer_message._read_pending(ref))
             gates.append(start_interrupted)
+            first_gates.append("before_first_add" in options)
             return {"status": "queued", "reason": "native-queue-accepted"}
         # The queue path never reads or types into the composer (setUp fails any
         # screen read). Without a shell host's input status there is no start evidence.
+        # The name address proves the seat's pane, so the first-input gate is armed;
+        # it only runs inside real delivery on a materialized refusal (never here).
         with mock.patch.object(peer_steward.peer_message, "deliver_pending_codex", side_effect=queue):
             self.assertEqual(self.prompt("[steer] exact queue"), 0)
         self.assertEqual(gates, [False])
+        self.assertEqual(first_gates, [True])
         self.assertEqual(len(accepted), 1)
         self.assertEqual(accepted[0]["to"]["session_id"], "thread-exact")
         self.assertEqual(accepted[0]["state"], "pending")
@@ -4965,6 +4999,28 @@ class F100cStewardModeTest(_TmpRootMixin, unittest.TestCase):
         with mock.patch("builtins.print") as print_mock:
             self.assertEqual(peer_steward.main(["steward", "off"]), 0)
         self.assertIn("steward=off", print_mock.call_args[0][0])
+        self.assertEqual(peer_steward.peer_message.read_steward_markers(), {})
+
+    def test_steward_off_failure_is_not_reported_as_off(self):
+        """A release that fails (`steward-release-relation-unresolved`) keeps the role and
+        must not print `steward=off`; the same off without the failure clears it."""
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sid-steward"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(peer_steward.main(["steward", "on"]), 0)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(peer_steward.peer_message, "_release_role_relations",
+                               side_effect=RuntimeError("steward-release-relation-unresolved")), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = peer_steward.main(["steward", "off"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("steward=off", out.getvalue())
+        self.assertIn("steward=unchanged", out.getvalue())
+        self.assertIn("steward-release-relation-unresolved", err.getvalue())
+        self.assertIn(("claude", "sid-steward"), peer_steward.peer_message.read_steward_markers())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(peer_steward.main(["steward", "off"]), 0)
+        self.assertIn("steward=off", out.getvalue())
         self.assertEqual(peer_steward.peer_message.read_steward_markers(), {})
 
     def test_steward_on_without_identity_is_a_typed_failure(self):
@@ -5448,7 +5504,7 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
             path.write_text(json.dumps({"type": "user", "sessionId": sid}) + "\n", encoding="utf-8")
         return path
 
-    def book(self, harness="claude", sid="sid-A", pane="w1:pX", seq=0, deadline_in=600):
+    def book(self, harness="claude", sid="sid-A", pane="w1:pX", seq=0, deadline_in=600, *, no_continue=False):
         st, clear = self.st, self.clear
         if harness == "claude":
             self.claude_transcript(sid)
@@ -5460,7 +5516,7 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
                 "schema": 1, "nonce": "n0nce", "status": "reserved", "created": now, "deadline": now + deadline_in,
                 "seat": {"kind": "pane", "key": seat.key, "pane": pane, "harness": harness, "project_key": ""},
                 "harness": harness, "sid": sid, "cwd": str(self.tmp_root),
-                "card_generation": card["generation"], "prompt_seq": seq})
+                "card_generation": card["generation"], "prompt_seq": seq, "continue_off": no_continue})
         self.path = clear.reservation_path(seat.key)
         return seat
 
@@ -5472,6 +5528,20 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
              mock.patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))):
             rc = peer_steward.main(argv)
         return rc, (printed[-1] if printed else "")
+
+    def run_booked_clear(self, seat, world, sleep):
+        verdicts = []
+
+        def steward(_path, nonce, _pane):
+            _, line = self.clear_cmd(world, nonce)
+            verdict = dict(field.split("=", 1) for field in line.split())
+            verdicts.append(verdict)
+            return verdict
+
+        outcome = self.clear.run_helper(seat.key, "n0nce", wait=lambda *_: "idle", steward=steward,
+                                        continuer=mock.Mock(side_effect=AssertionError("unexpected continue")),
+                                        sleep=sleep)
+        return outcome, verdicts
 
     def rows(self):
         return [r for r in self._all_records() if r.get("kind") == "notice"]
@@ -5635,6 +5705,59 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual((held["status"], held["reason"]), ("cancelled", "explicit-cancelled"))
 
     # -- doubt is "not cleared": zero input ---------------------------------------------------
+
+    def test_manual_compact_retries_an_unreadable_screen_before_typing_once(self):
+        seat = self.book(no_continue=True)
+        world = self.compacts(_ClearWorld(screens=[None, CLAUDE_EMPTY], new_sid=None))
+        sleeps = []
+
+        def sleep(seconds):
+            self.assertEqual(world.typed(), [])
+            sleeps.append(seconds)
+
+        outcome, verdicts = self.run_booked_clear(seat, world, sleep)
+        self.assertEqual(outcome, "cleared", verdicts)
+        self.assertEqual([verdict.get("reason") for verdict in verdicts], ["screen-unknown", None])
+        self.assertEqual(sleeps, [self.clear.SCREEN_RETRY_SEC])
+        self.assertEqual(world.typed(), [["herdr", "agent", "prompt", world.pane, "/compact"]])
+
+    def test_manual_compact_stops_after_bounded_unreadable_screens_with_one_notice(self):
+        seat = self.book()
+        world = _ClearWorld(screens=[None])
+        sleeps = []
+        outcome, verdicts = self.run_booked_clear(seat, world, sleeps.append)
+        self.assertEqual(outcome, "skipped")
+        self.assertEqual([verdict["reason"] for verdict in verdicts],
+                         ["screen-unknown"] * self.clear.SCREEN_DOUBT_LOOKS)
+        self.assertEqual(sleeps, [self.clear.SCREEN_RETRY_SEC] * (self.clear.SCREEN_DOUBT_LOOKS - 1))
+        self.assertLessEqual(sum(sleeps), 60)
+        self.assertEqual(world.typed(), [])
+        held = self.clear.read_reservation(seat.key)
+        self.assertEqual((held["status"], held["reason"]), ("skipped", "screen-unknown"))
+        caller = self.st.session_seat(seat, "claude", "sid-A")
+        notices = self.st.read_json(self.st._notices_path(caller))
+        self.assertEqual([item["text"] for item in notices["items"]],
+                         [self.clear._notice_text("skipped", "screen-unknown", "claude")])
+
+    def test_manual_compact_stops_for_input_draft_or_form_during_screen_retry(self):
+        for reason, screen in (("draft", CLAUDE_DRAFT), ("form-open", CLAUDE_FORM), ("new-input", CLAUDE_EMPTY)):
+            with self.subTest(reason=reason):
+                seat = self.book()
+                world = _ClearWorld(screens=[None, None, screen])
+                sleeps = []
+
+                def sleep(seconds):
+                    sleeps.append(seconds)
+                    if reason == "new-input":
+                        with self.st.seat_lock(seat.key):
+                            self.st.bump_prompt_seq(seat, "claude", "sid-A", time.time())
+
+                outcome, verdicts = self.run_booked_clear(seat, world, sleep)
+                self.assertEqual(outcome, "skipped")
+                self.assertEqual([verdict["reason"] for verdict in verdicts], ["screen-unknown", reason])
+                self.assertEqual(sleeps, [self.clear.SCREEN_RETRY_SEC])
+                self.assertEqual(world.typed(), [])
+                self.assertEqual(self.clear.read_reservation(seat.key)["reason"], reason)
 
     def test_working_blocked_unreadable_and_form_screens_get_no_input(self):
         cases = (({"status": "working"}, "not-idle-working"), ({"status": "blocked"}, "form-open"),

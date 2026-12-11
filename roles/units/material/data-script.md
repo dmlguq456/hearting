@@ -39,12 +39,9 @@ preference for universal restoration. Never evaluate a result from only one grou
 
 ### Procedure
 
-1. Confirm input files (paths / logs / CSV / JSON) and the analytical objective; ask a
-   one-line clarification when the objective is ambiguous.
-2. Use pandas and NumPy where appropriate and state NaN or missing-value handling
-   explicitly.
-3. Write the script, then generate the requested CSV, Markdown, LaTeX, or JSON.
-4. Sanity-check the result and report it concisely.
+- Confirm input files (paths / logs / CSV / JSON) and the analytical objective; ask a
+  one-line clarification when the objective is ambiguous.
+- Whatever tools you use, state NaN or missing-value handling explicitly.
 
 Small numerical checks are in scope: Pearson or Spearman correlation, mean/std/
 median/IQR, and a justified t-test or Mann–Whitney comparison. Default to descriptive
@@ -77,6 +74,13 @@ is fine. Precedence: this turn's instruction > project conventions > the person'
 the defaults below.
 
 Invocation: `analyze <data path> <objective>` or an equivalent natural-language request.
+
+### Procedure — default order
+
+1. Confirm the inputs and objective as the must layer says.
+2. Use pandas and NumPy where appropriate.
+3. Write the script, then generate the requested CSV, Markdown, LaTeX, or JSON.
+4. Sanity-check the result and report it concisely.
 
 ### Paper Table Defaults for Speech and TF-DNN Work
 

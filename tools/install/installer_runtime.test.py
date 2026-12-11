@@ -264,6 +264,32 @@ class LauncherCommitBoundaryTest(unittest.TestCase):
         self.assertTrue(inventory.is_file())
         self.assertEqual(inventory.stat().st_mode & 0o777, 0o600)
 
+    def test_activation_holding_more_path_locks_than_the_soft_open_file_limit_succeeds(self):
+        # macOS starts every process, the launchd update job included, at a soft
+        # limit of 256 open files, and a full activation holds about 250 path locks.
+        import resource
+        soft_limit = 64
+        hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        if hard != resource.RLIM_INFINITY and hard < 1024:
+            self.skipTest("hard open-file limit too low to raise")
+        root = Path(__file__).resolve().parents[2]
+        needed = len(runtime_activation._activation_owned_paths("codex", str(root), "global"))
+        self.assertGreater(needed, soft_limit)
+        env = os.environ.copy()
+        env["HARNESS_SCHEDULER_NO_ACTIVATE"] = "1"
+        (Path(env["CODEX_HOME"]) / "config.toml").write_text("", encoding="utf-8")
+
+        def lower_soft_limit():
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft_limit, hard))
+
+        result = subprocess.run(
+            ["sh", str(root / "tools/install/harness.sh"), "runtime", "activate",
+             "--runtime", "codex", "--mode", "linked", "--source", str(root), "--json"],
+            env=env, text=True, capture_output=True, timeout=180, preexec_fn=lower_soft_limit,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(json.loads(result.stdout)["exit"], installer.EXIT_OK)
+
     def test_refresh_keeps_shared_history_key_in_common_ensure_path(self):
         target = self.home / ".local/bin/hearting"
         target.parent.mkdir(parents=True)
@@ -576,6 +602,83 @@ class StatusVersionSkewTest(unittest.TestCase):
              mock.patch.object(installer, "get_driver", side_effect=lambda rt: drivers[rt]):
             result = installer.cmd_status(args)
         self.assertEqual(result["version_skew"]["versions"], ["0.9.0", "1.0.0"])
+
+    def _managed_status_lines(self, failure):
+        args = Namespace(runtimes=["claude"], target=None, scope="global", plugin=False)
+        managed = {"channel": "managed-release", "version": "v1.0.0", "release_root": "/r/v1.0.0",
+                   "runtimes": ["claude"], "pinned_version": None, "auto_update_failure": failure}
+        with mock.patch.object(installer.distribution, "managed_status", return_value=managed), \
+             mock.patch.object(runtime_activation, "status",
+                               side_effect=lambda rt, scope: self._fake_activation("/r/v1.0.0")):
+            result = installer.cmd_status(args)
+        self.assertEqual(result["exit"], installer.EXIT_OK)
+        return [line for line in result["lines"] if line.startswith("auto-update:")]
+
+    def test_status_says_in_one_line_that_the_last_scheduled_update_failed(self):
+        failure = {"at": "2026-12-09T08:52:30.000001+00:00", "reason": "activation-timeout",
+                   "detail": "runtime activation timed out after 300s"}
+        self.assertEqual(self._managed_status_lines(failure), [
+            "auto-update: last scheduled update failed at 2026-12-09T08:52:30Z"
+            " (activation-timeout: runtime activation timed out after 300s)"
+        ])
+        self.assertEqual(self._managed_status_lines(None), [])
+
+    def test_a_mac_timeout_line_names_the_one_step_that_moves_its_job(self):
+        # Until an update run by hand moves an older plist, each scheduled run times out.
+        failure = {"at": "2026-12-09T08:52:30+00:00", "reason": "activation-timeout",
+                   "detail": "runtime activation timed out after 300s"}
+        with mock.patch.dict(os.environ, {"HARNESS_TEST_PLATFORM": "darwin"}):
+            darwin = self._managed_status_lines(failure)
+            other = self._managed_status_lines({**failure, "reason": "release-unavailable"})
+        self.assertEqual(darwin, [
+            "auto-update: last scheduled update failed at 2026-12-09T08:52:30Z"
+            " (activation-timeout: runtime activation timed out after 300s);"
+            " next: run hearting update once by hand"
+        ])
+        self.assertFalse(other[0].endswith("once by hand"), other)
+        with mock.patch.dict(os.environ, {"HARNESS_TEST_PLATFORM": "linux"}):
+            linux = self._managed_status_lines(failure)
+        self.assertEqual(linux, [
+            "auto-update: last scheduled update failed at 2026-12-09T08:52:30Z"
+            " (activation-timeout: runtime activation timed out after 300s)"
+        ])
+
+
+class ManagedUpdateSchedulerLineTest(unittest.TestCase):
+    """`hearting update` says when the daily LaunchAgent was left unregistered."""
+
+    def _lines(self, timer_refresh):
+        args = Namespace(runtimes=None, dry_run=False, scope="global", plugin=False, reapply=False,
+                         version=None, auto=False, force_prune_unproven=False)
+        release = {"status": "up-to-date", "version": "v1.0.0", "release_root": "/r/v1.0.0",
+                   "runtimes": [], "skipped": {}, "session_action": {}, "timer_refresh": timer_refresh}
+        with mock.patch.object(installer.distribution, "is_managed", return_value=True), \
+             mock.patch.object(installer.distribution, "update", return_value=release):
+            result = installer.cmd_update(args)
+        self.assertEqual(result["exit"], installer.EXIT_OK)
+        self.assertEqual([check["id"] for check in result["checks"]], ["update.release"])
+        return [line for line in result["lines"] if line.startswith("auto-update:")]
+
+    def test_a_launch_agent_left_unregistered_is_said_with_its_next_step(self):
+        self.assertEqual(self._lines({
+            "status": "configured-manual", "kind": "launch-agent",
+            "detail": "Bootstrap failed: 5: Input/output error\nmore",
+        }), [
+            "auto-update: the daily check could not be registered again"
+            " (Bootstrap failed: 5: Input/output error); next: run hearting auto-update enable"
+        ])
+
+    def test_a_foreign_plist_a_working_job_and_linux_say_nothing(self):
+        for refresh in (
+            {"status": "skipped", "kind": "launch-agent", "detail": "ownership-unproved: foreign"},
+            {"status": "registered", "kind": "launch-agent"},
+            {"status": "refreshed", "kind": "launch-agent"},
+            {"status": "current", "kind": "launch-agent"},
+            {"status": "deferred", "kind": "launch-agent"},
+            {"status": "configured-manual", "kind": "systemd-user", "detail": "no user bus"},
+            {"status": "skipped", "kind": "systemd-user", "detail": "x"},
+        ):
+            self.assertEqual(self._lines(refresh), [], refresh)
 
 
 class InstalledRuntimeTargetsTest(unittest.TestCase):

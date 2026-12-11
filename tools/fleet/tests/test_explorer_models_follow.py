@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tools.fleet.explorer import focus, follow
+from tools.fleet.explorer import models as models_view
 from tools.fleet.explorer.frame import draw
 from tools.fleet.explorer.grid import cell_width
 from tools.fleet.explorer.state import NavState, finish_follow_draft, reduce
@@ -454,6 +455,82 @@ class Box(unittest.TestCase):
         self.assertIn("▶ gpt-6-astra · high", shown[3])
         self.assertNotIn("! gpt-6-astra", shown[3])
         self.assertIn("held     2026-11-22", "\n".join(shown))
+
+
+ALLOCATION = {"values": {"depth_affinity_weight": 0.5}, "harnesses": ["claude", "codex"], "user_file": True}
+
+
+class OtherCommands(unittest.TestCase):
+    """The command of a value that is not a follow draft (the current value, the value a picker chose)."""
+
+    @staticmethod
+    def _screen(width, select, folds=None, allocation=None, name=None):
+        models = _models(name)
+        if allocation:
+            models["allocation"] = allocation
+        _vm, _state, frame = _frame(models, width, select, folds=folds)
+        rows = frame.text_rows()
+        command = next(i for i, row in enumerate(rows) if "$ hearting" in row)
+        pool = next(i for i, row in enumerate(rows) if "│  pool" in row)
+        return frame, rows, command, pool
+
+    @staticmethod
+    def _words(rows, command, pool):
+        return " ".join(row[picture.LEFT:].split("│")[1].strip().removeprefix("$ ") for row in rows[command:pool])
+
+    @staticmethod
+    def _covered(frame, hit):
+        return "".join(cell[0] for cell in frame.cells[hit.y][hit.x0:hit.x1])
+
+    def test_a_chosen_value_wraps_inside_its_box_at_width_80_and_its_buttons_sit_above_it(self):
+        frame, rows, command, pool = self._screen(80, "deep/codex", {"ui:model": "gpt-6-luna"})
+        self.assertEqual(self._words(rows, command, pool), "hearting model set codex profile/deep gpt-6-luna@high")
+        self.assertEqual(pool - command, 2)
+        for row in rows[command - 1:pool + 1]:
+            self.assertEqual(row[picture.LEFT:].count("│"), 2, row)
+        presses = {hit.action[-1]: hit for hit in frame.hits if hit.action[:1] == ("models.apply",)}
+        self.assertEqual(set(presses), {True, False})
+        for hit, label in ((presses[True], "[ dry-run ]"), (presses[False], "[ apply ]")):
+            self.assertEqual((hit.y, self._covered(frame, hit)), (command - 1, label))
+            self.assertEqual(hit.action[:6], ("models.apply", "codex", "profile", "deep", "gpt-6-luna", "high"))
+
+    def test_a_chosen_value_that_fits_keeps_one_line_and_the_buttons_follow_it(self):
+        for width in (100, 132):
+            with self.subTest(width=width):
+                frame, rows, command, pool = self._screen(width, "deep/codex", {"ui:model": "gpt-6-luna"})
+                self.assertIn("$ hearting model set codex profile/deep gpt-6-luna@high", rows[command])
+                self.assertEqual(pool, command + 1)
+                button_row = command - 1 if width == 100 else command
+                hits = [hit for hit in frame.hits if hit.action[:1] == ("models.apply",)]
+                self.assertEqual({(hit.y, self._covered(frame, hit)) for hit in hits},
+                                 {(button_row, "[ dry-run ]"), (button_row, "[ apply ]")})
+
+    def test_the_current_value_wraps_at_width_80_and_has_no_buttons(self):
+        frame, rows, command, pool = self._screen(80, "balanced/opencode")
+        self.assertEqual(self._words(rows, command, pool),
+                         "hearting model set opencode profile/balanced opencode-go/deepseek-v4.1-flash@max")
+        self.assertEqual(pool - command, 3)
+        self.assertFalse([hit for hit in frame.hits if hit.action[:1] == ("models.apply",)])
+        self.assertNotIn("[ dry-run ]", "\n".join(rows))
+
+    def test_what_is_pressed_below_the_box_is_on_the_row_it_is_drawn_on_at_width_80(self):
+        for select, folds, name in (("deep/codex", {"ui:model": "gpt-6-luna"}, None),
+                                    ("balanced/opencode", {}, None),
+                                    ("deep/codex", {"ui:fol": "undo"}, "followed")):
+            with self.subTest(select=select, folds=folds):
+                frame, _rows, command, pool = self._screen(80, select, folds, ALLOCATION, name)
+                self.assertGreaterEqual(pool - command, 2)
+                below = [hit for hit in frame.hits if hit.action[:2] == ("ui", "alloc:depth_affinity_weight")]
+                self.assertTrue(below)
+                self.assertGreater(below[0].y, pool)
+                for hit in frame.hits:
+                    if hit.action[:1] == ("ui",) and hit.action[1].startswith("alloc:"):
+                        self.assertIn(hit.action[2], self._covered(frame, hit), hit)
+
+    def test_a_command_that_ends_in_a_space_gets_no_empty_row(self):
+        self.assertEqual(models_view._command_lines("aaaa ", 4), ["aaaa"])
+        self.assertEqual(models_view._command_lines("aaaa bbbb ", 5), ["aaaa", "bbbb "])
+        self.assertEqual(models_view._command_lines("", 4), [""])
 
 
 class Drafts(unittest.TestCase):
@@ -1269,7 +1346,10 @@ class TheLinesDoNotRunIntoEachOther(unittest.TestCase):
                 pool = command + len(expected)
                 self.assertEqual(rows[command:pool], expected)
                 self.assertEqual(box[pool:], before[-2:])
-                self.assertEqual(len(box), len(before) + len(expected) - 1)
+                shown = [row.strip("│ ").rstrip(" │┐┘") for row in before]       # the current value wraps too
+                now_lines = next(i for i, row in enumerate(shown) if row.startswith("pool")) \
+                    - next(i for i, row in enumerate(shown) if row.startswith("$ hearting"))
+                self.assertEqual(len(box), len(before) + len(expected) - now_lines)
 
     def test_the_words_about_lines_that_moved_with_the_follow(self):
         for moved, said in (((), "then Keep"), (("CFG_TIER_DEEP_FAILOVER_CASCADE",), "then Keep · linked line stays"),

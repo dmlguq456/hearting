@@ -159,7 +159,8 @@ class ChoiceTest(StatusTest):
         view = self.read()
         self.assertFalse(view["has_doc"])
         self.assertEqual(view["slot"], "")
-        self.assertEqual([os.path.basename(w) for w in view["watch"]], ["backlog.md"])      # (11-21: only the backlog, which the panel's BACKLOG part reads)
+        # (11-21: only the backlog, which the panel's BACKLOG part reads; 12-08: and the memo board, the BOARD part's)
+        self.assertEqual([os.path.basename(w) for w in view["watch"]], ["backlog.md", "board.md"])
 
     def test_english_screen_word(self):
         self.campaign("alpha")

@@ -90,6 +90,9 @@ _LAUNCHABLE_WORKER_TYPES = {"owner", "review", "frame"}
 # A `support` unit (a lookup: `general/explore`) is launched only as the leg of a route that names it: the unit
 # route's one node. Route-free, it stays refused, as it was.
 _ROUTE_NODE_WORKER_TYPES = {"support"}
+# A `stage` unit (`analysis/analyze`, `editorial/report`) is launched at depth 1 only as a unit route's one leg,
+# its worker type read from that sealed node; anywhere else a stage stays a depth-2 node.
+_UNIT_LEG_WORKER_TYPES = {"stage"}
 # Legacy route-free frame calls must supply their own scope. Route-bound calls
 # derive it from the producer, so inherited/partial environment is not authority.
 _FRAME_ARTIFACT_ENV = (
@@ -138,7 +141,7 @@ _HINTS = {
                              "(see eligibility.* above and utilities/usage-check.sh --harness all). The usage gate reads "
                              "actual quota from capacity_raw_headroom.* when shown and capacity_headroom.* otherwise.",
     "exactly-one-action-required": "pass exactly one of --dry-run | --register | --start",
-    "owner-tuple-required": "the launchable tuple is --dispatch-depth 1 --worker-type owner|review|frame (support only as a route node)",
+    "owner-tuple-required": "the launchable tuple is --dispatch-depth 1 --worker-type owner|review|frame (support only as a route node, stage only as a unit route's leg)",
     "invalid-model-profile": "--model-profile deep|balanced-deep|balanced|light (top only from a route that seals it)",
     "profile-top-route-required": "drop --model-profile top: the top exception profile is sealed by a route "
                                   "(compose/compile --profile-demands '{\"__owner__\": …}' --explicit-profiles "
@@ -149,7 +152,7 @@ _HINTS = {
     "frame-artifact-scope-missing": "launch frames through their route: compose --start (or the receipt's resume_command) "
                                     "binds each leg's cycle itself (OPERATIONS §5.10b)",
     "route-node-unknown": "--route-node must name an id present in the sealed route's nodes list",
-    "route-node-worker-type-forbidden": "--route-node selects a route leg's own profile and role; only --worker-type frame, review or support may use it",
+    "route-node-worker-type-forbidden": "--route-node selects a route leg's own profile and role; only --worker-type frame, review, support or a unit route's stage may use it",
     "forbidden-flag": "model, reasoning, effort, variant and completion-delivery are sealed by the profile and route; remove the flag. "
                       "To choose a tool or model, seal it once at compose time: capability-route.py compose --pin <owner|frame|worker>=<harness>[:<model>[@<effort>]]",
     "explicit-jobs-outside-parent-registry": "drop --jobs: an interactive Claude parent's completion hook trusts only the inherited "
@@ -555,7 +558,9 @@ def _parse(argv):
     worker_type = values["--worker-type"]
     if values["--dispatch-depth"] != "1" or not (
             worker_type in _LAUNCHABLE_WORKER_TYPES
-            or (worker_type in _ROUTE_NODE_WORKER_TYPES and route_node and route_evidence)):
+            or (worker_type in _ROUTE_NODE_WORKER_TYPES and route_node and route_evidence)
+            or (worker_type in _UNIT_LEG_WORKER_TYPES and route_node and route_evidence
+                and "--worker-type" in derived and values.get("--capability") == "unit")):
         raise OwnerError("owner-tuple-required")
     if route_node and worker_type == "owner":
         raise OwnerError("route-node-worker-type-forbidden")
@@ -785,6 +790,9 @@ def _audit(
         lines.append("harness_weights=" + (",".join(f"{key}:{flat[key]}" for key in sorted(flat)) or "none"))
         lines.append(f"field={field or '-'}")
         lines.append("field_weights=" + (",".join(f"{key}:{row[key]}" for key in sorted(row)) or "none"))
+        lean = allocation.get("kind_lean") or {}
+        lines.append("kind_lean=" + (" ".join([lean["kind"], *(f"{c}:{lean[c]}" for c in ("owner", "worker") if c in lean)])
+                                     if lean else "none"))
     for harness in _allocation.HARNESSES:
         if counts is not None:
             lines.append(f"attempt_count.{harness}={counts.get(harness, 0)}")
@@ -1257,7 +1265,7 @@ def main(argv):
         child_env = {
             key: value for key, value in os.environ.items() if not _MODEL_ENV.fullmatch(key)
         }
-        if values["--worker-type"] in {"review", "frame"} | _ROUTE_NODE_WORKER_TYPES:
+        if values["--worker-type"] in {"review", "frame"} | _ROUTE_NODE_WORKER_TYPES | _UNIT_LEG_WORKER_TYPES:
             # A direct reviewer is deliberately route-free, and a route leg that is
             # not the owner (a frame, a unit's support leg) never carries its
             # caller's route binding.  The selector may itself run inside a

@@ -37,11 +37,10 @@ def _contract_error(reason, detail=""):
 
 def native_capacity_terminal(terminal, metadata):
     """The native inspector's exact quota result, bound to the launched attempt log."""
-    from unit_continue import recorded_leg
     if not isinstance(terminal, Mapping):
         return False
     harness = metadata.get("harness")
-    if harness != "claude" and not (harness in {"codex", "opencode"} and recorded_leg(metadata)):
+    if harness not in {"claude", "codex", "opencode"}:
         return False
     attempt = metadata.get("attempt_id")
     log_file = metadata.get("log_file")
@@ -54,8 +53,10 @@ def native_capacity_terminal(terminal, metadata):
             return False
     except OSError:
         return False
-    if harness == "codex" and terminal.get("state") == "absent":
-        # App Server ends on a typed turn.failed event, without a verdict envelope.
+    if harness in {"codex", "opencode"} and terminal.get("state") == "absent":
+        # Codex ends on a typed turn.failed event and a direct OpenCode run on a
+        # native error row, both without a verdict envelope; the inspector's
+        # absent evidence carries the capacity class only for those exact ends.
         return terminal.get("failure_class") == "capacity"
     return (
         terminal.get("state") == "invalid"
@@ -95,6 +96,18 @@ def _closed_native_capacity(status, metadata, *, jobs=None, lines=None):
         # Registry or classifier uncertainty is a refusal; this read-only
         # eligibility branch never turns it into replacement authority.
         return False
+
+
+def exited_native_capacity(jobs, attempt_id):
+    """The quota reset when an exited attempt's own log ends on the native usage-limit result, else None.
+    The early-death watch asks first: its short-line scan skips a Claude stream-json 429 result line."""
+    try:
+        import dispatch_replacement as DR
+        fields, meta = DR._rows(Path(jobs).read_text(encoding="utf-8").splitlines())[attempt_id]
+        terminal = DR.terminal_observation(fields, meta)
+        return str(terminal.get("quota_reset_epoch") or "") if native_capacity_terminal(terminal, meta) else None
+    except Exception:
+        return None  # an unreadable row or log keeps the watch's own reading
 
 
 class ContinuationDecision(NamedTuple):
@@ -170,15 +183,20 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
         # stopped alone (close or Fleet) is relaunched only by that person's next `start`.
         return (DR.STOPPED if meta.get('worker_type') == 'frame' and meta.get('launch_started') == '1'
                 and meta.get('note') == route_parent_close.STOP_NOTE else None)
+    if meta.get('batch_manifest_sha256') and meta.get('worker_type') not in {'owner', 'frame'}:
+        return None  # a sealed group member: its group's next `start` continues the gap (batch_gap_death)
     if meta.get('capability') == 'unit':
-        # A recorded unit can resume a launched turn at a usage limit. Its other ends keep
-        # their ordinary unit result, including a finished review with blocking findings.
+        # A recorded unit can resume a launched turn at a usage limit, or after its provider refused
+        # the content (`runtime`: the selector leaves the refused pair out, a second refusal stops).
+        # Its other ends keep their ordinary unit result, including a finished review with blocking findings.
         from unit_continue import recorded_leg
         if (status == 'done' and meta.get('launch_started') == '1' and recorded_leg(meta)
-                and not verdict_pass(meta) and not readable_result(meta)
-                and (meta.get('note') == 'dead-capacity' or meta.get('failure_class') == 'capacity'
-                     or _closed_native_capacity(status, meta, jobs=jobs, lines=lines))):
-            return 'capacity'
+                and not verdict_pass(meta) and not readable_result(meta)):
+            if (meta.get('note') == 'dead-capacity' or meta.get('failure_class') == 'capacity'
+                    or _closed_native_capacity(status, meta, jobs=jobs, lines=lines)):
+                return 'capacity'
+            if DR.refused_candidate(meta):
+                return 'runtime'
         return None
     if meta.get('worker_type') == 'owner' and DR.never_started(status, meta):
         # The launch fence is the execution boundary. A reservation may carry a
@@ -197,7 +215,7 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
     if (jobs is not None and runtime_owner_can_resume(status, meta)
             and DR._retained_corrections(jobs, meta.get('attempt_id'))):
         return DR.CORRECTED
-    if observed_stop(status, meta, jobs) == 'readable':
+    if observed_stop(status, meta, jobs, lines=lines) == 'readable':
         return DR.OBSERVED
     if unfinished_pass_owner(status, meta, jobs):
         return DR.OBSERVED  # a PASS that left declared stages undone is unfinished work, not a result
@@ -230,9 +248,9 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
             return 'capacity'
         if DR._frame_rule_top(jobs, meta):
             return DR.FRAME_CAPACITY
-        if DR._frame_pair_rotation_verified(jobs, meta):
-            # A verified rotated alternative uses ordinary capacity recovery; it
-            # does not claim the frame rule's top-to-deep transition.
+        if DR._frame_pair_rotation_verified(jobs, meta) or DR._frame_model_pinned(meta):
+            # A verified rotated alternative, or a leg whose parent pinned a model (the route's selector
+            # runs it), uses ordinary capacity recovery; it does not claim the frame rule's top-to-deep transition.
             return 'capacity'
     if (meta.get('worker_type') == 'frame' and status == 'done' and meta.get('launch_started') == '1'
             and not capacity_row and not readable_result(meta) and not verdict_pass(meta)):
@@ -244,11 +262,11 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
     return None
 
 
-def observed_stop(status, meta, jobs) -> str:
+def observed_stop(status, meta, jobs, *, lines=None) -> str:
     """Whether a BLOCKED (or handoff-format) owner end continues once as observations.
 
-    "": it does not apply (not an owner stop, a kept answer exists, or this owner was itself
-    created by an `observed` continuation, so a second stop goes to a person). "readable": the
+    "": it does not apply (not an owner stop, a kept answer exists, or the lineage has no
+    proven observation allowance left, so the stop goes to a person). "readable": the
     original result's report or log can be read and handed on. "unreadable": neither can be read,
     so the end is neither continued blindly nor treated as waiting for an answer.
     """
@@ -256,7 +274,7 @@ def observed_stop(status, meta, jobs) -> str:
     if (jobs is None or status != "done" or meta.get("worker_type") != "owner"
             or answerable_owner_end(status, meta) != "BLOCKED"
             or DR._retained_corrections(jobs, meta.get("attempt_id"))
-            or DR.created_as(jobs, meta) == DR.OBSERVED):
+            or DR.observed_retry_spent(jobs, meta, lines=lines)):
         return ""
     log = meta.get("log_file")
     try:
@@ -349,6 +367,44 @@ def _attempt_decision(status: str, metadata: Mapping[str, str], *, process_state
 
 def _attempt_action(status: str, metadata: Mapping[str, str]) -> str:
     return _attempt_decision(status, metadata, process_state=None, record_only=True)
+
+
+# Deaths a stopped or lost parent caused. The leg's own harness did not fail, so
+# its group start launches it once more on the same harness, as an interrupted
+# chain retries its same tuple (ADAPTATION).
+PARENT_DEATH_NOTES = frozenset({"dead-interrupted", "dead-parent-terminated",
+                                "dead-parent-exited", "dead-parent-orphaned"})
+
+
+def batch_gap_death(fields, *, observe=True) -> str:
+    """How a group `start` continues one member's terminal registry row (the single
+    chain's `terminal_attempt_state` order: process first, then `decide_attempt`).
+
+    "unstarted": strict no-start proof; "parent": a parent-caused death; "harness": any
+    other resultless death the chain moves past; "live"/"unverifiable": the row is closed
+    but its process has not ended; "": a result, a stop, a usage limit, an open row.
+    `observe=False` skips the process scan for a caller that already observed it."""
+    from dispatch_contract import attempt_row_terminal_never_started, parse_registry_metadata
+    if attempt_row_terminal_never_started(fields):
+        return "unstarted"
+    if len(fields) != 6 or fields[1] != "done":
+        return ""
+    meta = parse_registry_metadata(fields[5])
+    decision = _attempt_decision("done", meta, process_state="quiescent")
+    if (not decision.retry_allowed or decision.retry_kind == "capacity"  # a usage limit waits
+            or any(meta.get(key) for key in ("terminal_conflict", "terminal_conflicts_b64",
+                                             "conflicting_terminal_note", "conflicting_failure_class"))):
+        return ""  # a retained contradictory result is not a resultless death (as the strict no-start proof)
+    if observe:
+        import dispatch_contract
+        from dispatch_attempt_policy import decide_attempt
+        process = dispatch_contract.attempt_process_quiescence(meta, terminal_receipt=True)
+        decision = decide_attempt("done", meta, process_state=process.state, process_reason=process.reason)
+        if decision.action in {"wait", "recover"}:
+            return "live" if decision.action == "wait" else "unverifiable"
+        if not decision.retry_allowed:
+            return ""
+    return "parent" if meta.get("note") in PARENT_DEATH_NOTES else "harness"
 
 
 def _round_action(state, node_kind):
@@ -451,6 +507,8 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                 if facts.get("gate_only"):
                     return ContinuationDecision(not missing, "proved" if not missing else state, reason,
                         "continue" if not missing else "needs-owner", census=missing)
+            elif facts.get("claimed_close_conflict"):
+                state, reason = "blocked", "route-close-outcome-conflict"
             elif (facts.get("checkpoint") == "route-closed"
                     and facts.get("finalize_refusal_held")):
                 # The last finalize was refused for a reason more settling
@@ -764,7 +822,8 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
             return ContinuationDecision(False, "wait", ("owner-process-" if action == "owner" else
                 "replacement-process-") + process.state,
                 "same-command", "Once the exact owner and its unregistered children are seen to have exited "
-                "(registered resource runs may keep running).", process.reason)
+                "(registered resource runs may keep running).", process.reason
+                + (f":{process.blocker}" if getattr(process, "blocker", "") else ""))
     if action in {"replacement", "replacement-budget"}:
         if facts.get("competing_successor"):
             return ContinuationDecision(False, "protected", "automatic-replacement-exhausted", "report")
@@ -1004,7 +1063,9 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         # envelope) never establishes a prior judgment.
         lineage_closure = bool(source_aware and (review_cell or not verdicts) and node.get("kind") == "review-worker"
                                and _ROUND.open_blocking_verdict(rows, worker_type) is not None)
-        round_kind = "closure-check" if closure or lineage_closure else "correction" if verdicts else "first"
+        # A correction answers an open 🔴 list; a PASS (or a disposed list) leaves none to close.
+        round_kind = ("closure-check" if closure or lineage_closure else "correction"
+                      if verdicts and _ROUND.open_blocking_verdict(budget_rows, worker_type) is not None else "first")
         budget = _ROUND.RoundBudget(len(verdicts), counted, budget_kinds_for_streak.count("verdict-less"), cap, state,
             len(rows) + 1, len(rows) + 1 if rows else 0,
             round_kind,

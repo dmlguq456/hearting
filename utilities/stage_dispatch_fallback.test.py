@@ -1380,7 +1380,7 @@ class FallbackTest(unittest.TestCase):
     code=exc.code
   return code,printed,spawned
 
- def seed_bound_review_rounds(self,route,node_id,count,reviewed_evidence):
+ def seed_bound_review_rounds(self,route,node_id,count,reviewed_evidence,harness=None):
   """Write valid completed verdict rows and their exact review-input bindings."""
   from review_input import _file,seal_binding
   candidate=_file(reviewed_evidence)
@@ -1392,7 +1392,8 @@ class FallbackTest(unittest.TestCase):
     input_digest=seal_binding(self.jobs,metadata,candidate)
     fields={**metadata,"attempt_schema_version":"2","dispatch_depth":"2",
      "registered_worker":"1","worker_type":"review",
-     "note":"completed-review-blocking","review_input_digest":input_digest}
+     "note":"completed-review-blocking","review_input_digest":input_digest,
+     **({"harness":harness} if harness else {})}
     encoded=",".join(f"{key}={value}" for key,value in fields.items())
     handle.write("\t".join([
      f"2026-09-01T00:00:{index:02d}Z","done",str(self.repo),str(self.repo),
@@ -1496,6 +1497,54 @@ class FallbackTest(unittest.TestCase):
    brief=os.environ.get("AGENT_DISPATCH_RETRY_BRIEF", "")
    self.assertIn("is every prior 🔴 closed",brief)
    self.assertIn("did the delta since that review introduce a correctness defect",brief)
+ def closure_start(self,prior,leader,usage=None):
+  """A team route's plan-check blocked on `prior`; the owner corrected the plan and runs the same start.
+
+  The allocation would lead with `leader` (every harness healthy, the capacity bias on it). Fake
+  harnesses stand in for the three adapters: the harnesses asked to launch, the exit and the output.
+  """
+  self.tearDown();self.setUp()
+  with self.dispatch_env():
+   path=self.route(same_status="supported",intensity="standard",
+                   tuples=[self.tuple(harness,"supported") for harness in ("codex","claude","opencode")])
+   route=json.loads(path.read_text());self.seed_parent();evidence=self.seed_plan_marker(route)
+   self.seed_bound_review_rounds(route,"plan-check",1,evidence,harness=prior)
+   evidence.write_text("corrected reviewed plan\n")
+   launched=[]
+   def fake_harness(_args,command,**_policy):
+    launched.append(Path(command[1]).parts[-3])
+    return SimpleNamespace(returncode=0,stdout="check=ok\nregistered=1\nstarted=1\nchild_spawned=1\n",stderr="")
+   argv=["stage-dispatch-fallback.py","--route",str(path),"--node","plan-check","--start",
+         "--jobs",str(self.jobs),"--reviewed-evidence",str(evidence)]
+   healthy={"claude":"ok","codex":"ok","opencode":"ok"}
+   with mock.patch.object(sys,"argv",argv), \
+        mock.patch.dict(os.environ,{"HARNESS_CAPACITY_BIAS":leader}), \
+        mock.patch.object(F,"_usage_states",return_value={**healthy,**(usage or {})}), \
+        mock.patch.object(F.CAPACITY,"capacity_report",return_value={"scores":{h:80 for h in healthy},"sources":{}}), \
+        mock.patch("dispatch_capacity_evidence.active_limits",return_value={}), \
+        mock.patch("dispatch_capacity_evidence.model_hold",return_value=None), \
+        mock.patch.object(F,"run_wrapper",side_effect=fake_harness), \
+        mock.patch.object(F,"watch_launched_attempt",return_value=("observed",{})), \
+        contextlib.redirect_stdout(io.StringIO()) as output:
+    code=F._dispatch(F.LAUNCH_TUPLE.ReportOnlyObservation())
+  return code,launched,output.getvalue()
+ def test_the_closure_check_starts_on_the_harness_whose_review_blocked(self):
+  # CONVENTIONS §1.1: the closure check goes first to the harness of the review it closes, a new
+  # session there, although the allocation leads with another harness. One scene per harness.
+  for prior,leader in (("claude","codex"),("codex","opencode"),("opencode","claude")):
+   with self.subTest(prior=prior):
+    code,launched,output=self.closure_start(prior,leader)
+    self.assertEqual(code,0,output)
+    self.assertEqual(launched,[prior],output)
+    self.assertIn("child_spawned=1",output)
+    self.assertIn("allocation_rank="+prior+",",output)
+ def test_a_limited_closure_harness_leaves_todays_order_and_still_starts(self):
+  # The harness that blocked is at its limit: the closure check runs where the allocation puts it
+  # (never a refusal), exactly as before the rule.
+  code,launched,output=self.closure_start("opencode","claude",usage={"opencode":"limited"})
+  self.assertEqual(code,0,output)
+  self.assertEqual(launched,["claude"],output)
+  self.assertIn("child_spawned=1",output)
  def test_review_round_cap_allows_a_round_within_budget(self):
   with self.dispatch_env():
    path=self.route(same_status="supported")
@@ -3522,6 +3571,105 @@ class FallbackTest(unittest.TestCase):
   self.assertTrue(F.unsandboxed_harness(moved["rank"][0]),moved["rank"])
   self.assertEqual(moved["affinity_source"],"repeat-environment-failure")
   self.assertEqual(both["affinity_source"],"handed-over-checks")
+ def _closure_node(self,primary=("claude","codex","opencode"),last_resort=(),parent=None):
+  parent=parent or {}
+  return {"kind":"review-worker","harness_affinity":"diverse","model_profile":"light",
+          "harness_policy":{"primary":list(primary),"relief":[],"last_resort":list(last_resort),
+                            "promote_relief_below":0},
+          "fallback_hops":[
+           {"ordinal":1,"fallback_hop":"same-harness-headless","candidates":[
+            {**parent,"child_harness":"codex","status":"supported"}]},
+           {"ordinal":2,"fallback_hop":"cross-harness-headless","candidates":[
+            {**parent,"child_harness":"claude","status":"supported"},
+            {**parent,"child_harness":"opencode","status":"supported"}]},
+           {"ordinal":3,"fallback_hop":"native-subagent","candidates":[]},
+           {"ordinal":4,"fallback_hop":"inline","candidates":[]}]}
+ def _closure_rank(self,closure=None,**kwargs):
+  """(allocation rank, harnesses the launch loop would try in order) with the capacity bias on `leader`."""
+  context,tried=self._closure_context(closure,**kwargs)
+  return context["rank"],tried
+ def _closure_context(self,closure=None,*,leader,route=None,node=None,usage=None,scores=None,enabled=None,
+                      parent=None):
+  with contextlib.ExitStack() as stack:
+   stack.enter_context(mock.patch.dict(os.environ,{"HARNESS_CAPACITY_BIAS":leader}))
+   stack.enter_context(mock.patch.object(F,"_usage_states",return_value={
+    "claude":"ok","codex":"ok","opencode":"ok",**(usage or {})}))
+   stack.enter_context(mock.patch.object(F.CAPACITY,"capacity_report",return_value={
+    "scores":scores or {"claude":80,"codex":80,"opencode":80},"sources":{}}))
+   if enabled is not None:
+    stack.enter_context(mock.patch.object(F.DISPATCH_NODE.ROUTE.DEFAULTS,"current_enabled_harnesses",
+                                          return_value=list(enabled)))
+   hops,context=F.ordered_fallback_hops(route or self._pinned_balanced_route(pin=None),
+                                        node or self._closure_node(),self.jobs,parent_identity=parent,
+                                        **({"closure_harness":closure} if closure else {}))
+  tried=[row["child_harness"] for hop in hops if hop.get("fallback_hop") in F.HEADLESS_HOPS
+         for row in hop["candidates"] if not (row.get("_allocation_skip") or row.get("_worker_pin_skip"))]
+  return context,tried
+ def test_a_closure_check_leads_with_the_harness_whose_review_blocked(self):
+  # CONVENTIONS §1.1: the closure check goes first to the harness of the review it closes; every
+  # other candidate keeps its place. On each harness, against an allocation that leads with another.
+  for prior,leader in (("claude","codex"),("codex","opencode"),("opencode","claude")):
+   with self.subTest(prior=prior):
+    today,_tried=self._closure_rank(leader=leader)
+    self.assertEqual(today[0],leader)
+    rank,tried=self._closure_rank(prior,leader=leader)
+    self.assertEqual(rank,[prior]+[harness for harness in today if harness!=prior])
+    self.assertEqual(tried[0],prior)
+ def test_a_closure_check_keeps_todays_order_when_that_harness_cannot_take_it(self):
+  # Limited, disabled, outside the node's policy, past the usage gate or an unknown name: today's
+  # order, never a refusal. A sealed `--pin worker=` still leads.
+  prior,leader="opencode","claude"
+  for case,kwargs in (("limited",{"usage":{"opencode":"limited"}}),
+                      ("disabled",{"enabled":["claude","codex"]}),
+                      ("outside-policy",{"node":self._closure_node(primary=("claude","codex"))}),
+                      ("usage-gated",{"scores":{"claude":80,"codex":80,"opencode":5}})):
+   with self.subTest(case=case):
+    today=self._closure_rank(leader=leader,**kwargs)
+    self.assertEqual(self._closure_rank(prior,leader=leader,**kwargs),today)
+    self.assertNotEqual(today[1][0],prior)
+  self.assertEqual(self._closure_rank("no-such-harness",leader=leader),self._closure_rank(leader=leader))
+  rank,tried=self._closure_rank(prior,leader=leader,route=self._pinned_balanced_route(pin="codex"))
+  self.assertEqual((rank[0],tried),("codex",["codex"]))
+ def test_a_closure_check_under_a_known_owner_stays_with_a_quality_peer(self):
+  # SD-100 precedes the closure harness: a review node under a known owner whose blocking review ran
+  # outside the quality peers (claude, codex) starts on a peer with sole_gate=ok, whether that harness
+  # sits in a lower band (the review's scene) or in the peers' own band. Without an owner it still leads.
+  owner={"parent_harness":"claude","parent_transport":"headless","parent_sandbox":"workspace-write"}
+  peers={"primary":["claude","codex"],"relief":[],"last_resort":["opencode"],"promote_relief_below":0}
+  route={**self._pinned_balanced_route(pin=None),"owner_harness_policy":dict(peers),
+         "nodes":[{"id":"plan","model_profile":"balanced-deep","harness_policy":dict(peers)}]}
+  for band,node in (("last_resort",self._closure_node(primary=("claude","codex"),last_resort=("opencode",),
+                                                      parent=owner)),
+                    ("primary",self._closure_node(parent=owner))):
+   with self.subTest(band=band):
+    context,tried=self._closure_context("opencode",leader="claude",route=route,node=node,parent=owner)
+    self.assertEqual((tried[0] in {"claude","codex"},context["sole_gate"],context["quality_peer_families"]),
+                     (True,"ok",["claude","codex"]),context["rank"])
+  context,tried=self._closure_context("opencode",leader="claude",route=route,node=self._closure_node())
+  self.assertEqual((tried[0],context["sole_gate"]),("opencode","ok"))
+ def test_a_closure_check_does_not_skip_a_healthy_higher_band(self):
+  # The user's bands precede the closure harness: a last_resort reviewer that blocked does not jump a
+  # healthy primary. Once every primary is past the usage gate or at its limit, it leads as before.
+  node=self._closure_node(primary=("claude","codex"),last_resort=("opencode",))
+  for leader in ("claude","codex"):
+   with self.subTest(leader=leader):
+    today=self._closure_rank(leader=leader,node=node)
+    self.assertEqual(self._closure_rank("opencode",leader=leader,node=node),today)
+    self.assertEqual(today[1][0],leader)
+  for case,kwargs in (("usage-gated",{"scores":{"claude":5,"codex":5,"opencode":80}}),
+                      ("limited",{"usage":{"claude":"limited","codex":"limited"}})):
+   with self.subTest(case=case):
+    self.assertEqual(self._closure_rank("opencode",leader="claude",node=node,**kwargs)[1][0],"opencode")
+ def test_a_closure_check_does_not_lift_a_gated_harness_over_a_healthy_one_in_capacity_aware(self):
+  # capacity-aware has no cross-band usage gate, so the closure rule keeps it inside the band: a
+  # reviewer past the usage gate does not move ahead of a healthy peer; a healthy one still leads.
+  route={"dispatch_allocation":{**self._pinned_balanced_route(pin=None)["dispatch_allocation"],
+                                "strategy":"capacity-aware"}}
+  gated={"claude":80,"codex":80,"opencode":5}
+  today=self._closure_rank(leader="claude",route=route,scores=gated)
+  self.assertEqual(self._closure_rank("opencode",leader="claude",route=route,scores=gated),today)
+  self.assertEqual(today[1][0],"claude")
+  self.assertEqual(self._closure_rank("opencode",leader="claude",route=route)[1][0],"opencode")
 
  def _repeat_launch(self,escalation,wrapper,patches=()):
   out=io.StringIO()
@@ -4806,6 +4954,37 @@ class FallbackTest(unittest.TestCase):
     # a pin for another target is not a worker pin
     route["selection_pins"]={"contract_version":1,"owner":{"harness":"claude","model":None,"effort":None}}
     self.assertEqual(self.skipped(self.ordered(route,node)[0]),([],[]))
+ def test_a_later_plan_legs_worker_pin_filters_every_step(self):
+  # CONVENTIONS §2.1: a worker pin is every depth-2 worker of its route, on any leg of a plan.
+  for allocation in (False,True):
+   for kind in ("pipeline-stage","review-worker"):
+    with self.subTest(allocation=allocation,kind=kind):
+     route=self.pin_route("codex",allocation)
+     route["route_plan"]={"index":1}
+     hops,_context=self.ordered(route,{**self.pin_node("claude"),"kind":kind})
+     self.assertEqual(self.launchable(hops),["codex"])
+ def test_a_later_plan_legs_review_tries_its_pinned_harness_past_a_model_hold(self):
+  # A sealed worker pin is not moved by automatic provider/model eligibility, on any leg:
+  # the review step tries the pinned OpenCode instead of skipping it as held.
+  import dispatch_capacity_evidence as CE
+  hold="limited(provider-model-unverified:openai-provider-model-unverified)"
+  for index in (0,1):
+   with self.subTest(index=index):
+    self.tearDown();self.setUp()
+    with self.dispatch_env():
+     path=self.route(tuples=[self.tuple(harness,"supported") for harness in ("codex","claude","opencode")])
+     route=json.loads(path.read_text(encoding="utf-8"))
+     del route["dispatch_allocation"]
+     route["selection_pins"]={"contract_version":1,"worker":{"harness":"opencode","model":None,"effort":None}}
+     route["route_plan"]={"decision":"plans/decision.json","digest":"sha256:"+"0"*64,"index":index}
+     route["route_hash"]=R.route_hash(route)
+     route["route_id"]=R.ROUTE_IDENTITY.route_id_from_hash(route["route_hash"])
+     path.write_text(json.dumps(route),encoding="utf-8")
+     with mock.patch.object(CE,"model_hold",side_effect=lambda harness,profile,**_: hold if harness=="opencode" else None):
+      code,printed=self.run_review_inline(path)
+    trace=next(line for line in printed if line.startswith("attempt_trace="))
+    self.assertNotIn("skipped-usage-",trace)
+    self.assertIn("/opencode/conductor:direct:exit-65",trace)   # tried, the fixture wrapper's exit
  def test_a_failed_pinned_harness_stops_with_worker_pin_unavailable(self):
   with self.dispatch_env():
    path,route,_node=self.standard_route()

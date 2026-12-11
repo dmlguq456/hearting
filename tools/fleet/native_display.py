@@ -142,7 +142,12 @@ def quota_windows(payload):
         return []
     windows = payload.get("rl_windows") or payload.get("windows")
     if isinstance(windows, list):
-        return [(str(row[0]), row[1], row[2] if len(row) > 2 else None)
+        # 12-09 (the person: "usage opencode에서 패널이 비좁으면 잔여시간 말고 5시간을 없애. 그리고
+        # wk는 7d로 써"): the weekly window shows as `7d`. The stored record keeps `wk` —
+        # `harness-capacity._OPENCODE_WINDOW_DURATIONS` reads it and the explorer's aliases map it —
+        # so the rename happens here, where a payload becomes display values, and old records
+        # rename with the new ones.
+        return [("7d" if str(row[0]) == "wk" else str(row[0]), row[1], row[2] if len(row) > 2 else None)
                 for row in windows if isinstance(row, (list, tuple)) and len(row) >= 2]
     return [(label, payload.get("rl_" + label), payload.get("rs_" + label))
             for label in ("5h", "7d")]

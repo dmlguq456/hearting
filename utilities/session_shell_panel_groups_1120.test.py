@@ -50,7 +50,7 @@ function model(o={}){
 }
 // (11-28: each waiting question one row, `◑ 답 대기 · <its first line>`; no choices row.)
 const brief=()=>({count:1,answerable:true,label:'QUESTIONS',waits:[{word:'답 대기',answerable:true,open:'S4:t@r',line:[t('시험용 질문?','loc_repo')]}]});
-const draw=(o={})=>view.render({width:o.width??44,height:o.height??60,side:o.side??true,model:model(o),state:'working',harness:'claude',frame:1000,since:990,
+const draw=(o={})=>view.render({width:o.width??44,height:o.height??60,side:o.side??true,tab:o.tab,model:model(o),state:'working',harness:'claude',frame:1000,since:990,
   brief:o.question?brief:undefined,sent:()=>[],cellWidth:cells,configuration:{side_width:o.width??44,rule_motion:'off',theme:'terminal',position:'right'}});
 const lines=v=>v.rows.map(str);
 const inside=v=>lines(v).map(l=>l.slice(2,-2));
@@ -69,21 +69,21 @@ class PanelGroupsTest(unittest.TestCase):
     def test_the_panel_draws_no_box_and_no_preview_of_the_status_with_a_document_or_without_one(self):
         self.node(r"""
 const both=(status,backlog)=>({status,backlog});
-// No box, no old list, whatever the backend's value carries: a value with lists (`groups`, an older or a newer backend), a document with none, no document, no value at all.
+// 12-01 (the tabs): the STATUS head is the records tab's. No box, no old list, whatever the backend's value carries: a value with lists (`groups`, an older or a newer backend), a document with none, no document, no value at all.
 for(const status of [undefined,doc(),doc(GROUPS),doc([]),{word:'STATUS',has_doc:false},{word:'STATUS',has_doc:false,groups:GROUPS}]){
   for(const side of [true,false]){
-    const v=draw({status,side,width:side?44:100,height:side?60:14,peers:true}),ls=lines(v);
+    const v=draw({status,side,width:side?44:100,height:side?60:14,peers:true,tab:'records'}),ls=lines(v);
     assert(!ls.some(l=>/╭─ STATUS|하는 중|기다리는 것|⠋ 시험용 작업 가/.test(l)),JSON.stringify(status)+'\n'+ls.join('\n'));
     const presses=v.hits.filter(h=>h.action==='popup:STATUS');
-    if(status&&status.word){assert.equal(presses.length,1,JSON.stringify(status));assert(side?/^ STATUS +›$/.test(inside(v)[presses[0].row]):/STATUS › │$/.test(ls[1]),ls.join('\n'));}
+    if(status&&status.word){assert.equal(presses.length,1,JSON.stringify(status));assert(side?/^STATUS +›$/.test(inside(v)[presses[0].row]):/STATUS › │$/.test(ls[1]),ls.join('\n'));}
     else assert.equal(presses.length,0,JSON.stringify(status));
   }
 }
 // 11-26 (panel B): the REPO row is one row, `REPO   hearting (branch ✓)  wt 12`, with no button.
-{const ls=lines(draw({status:doc(GROUPS),height:60}));assert(/^│  REPO   hearting \(branch ✓\)  wt 12 +│$/.test(ls[1]),ls[1]);assert(!draw({status:doc(GROUPS),height:60}).hits.some(h=>h.row===1));}
+{const ls=lines(draw({status:doc(GROUPS),height:60,tab:'records'}));assert(/^│  REPO   hearting \(branch ✓\)  wt 12 +│$/.test(ls[1]),ls[1]);assert(!draw({status:doc(GROUPS),height:60,tab:'records'}).hits.some(h=>h.row===1));}
 // The head's word: the section head's title role with a document, plain dim without one; `›` dim in both.
-{const row=v=>{const at=inside(v).findIndex(l=>/^ STATUS/.test(l));return v.rows[at];};
- const a=draw({status:doc(GROUPS),height:60}),b=draw({status:{word:'STATUS',has_doc:false},height:60});
+{const row=v=>{const at=inside(v).findIndex(l=>/^STATUS/.test(l));return v.rows[at];};
+ const a=draw({status:doc(GROUPS),height:60,tab:'records'}),b=draw({status:{word:'STATUS',has_doc:false},height:60,tab:'records'});
  const wa=row(a).find(p=>p.text==='STATUS'),wb=row(b).find(p=>p.text==='STATUS');
  assert.equal(wa.role,'title');assert.equal(wb.role,undefined);assert.equal(wb.dim,true);assert.equal(row(a).findLast(p=>p.text==='›').dim,true);}
 // With a document and without one the drawing is the same letter for letter, rows and presses, and the cells differ in the head word's look only (side and bottom panels).
@@ -91,26 +91,30 @@ const strip=v=>JSON.stringify(v.rows.map(r=>r.map(p=>p.text==='STATUS'?{text:p.t
 let n=0;
 for(const [side,widths,heights] of [[true,[59,44,36,32],[60,34,24,16]],[false,[100,80,60],[14,8,6]]])
   for(const width of widths)for(const height of heights)for(const question of [false,true])for(const routes of [0,2])for(const peers of [false,true]){
-    const o={side,width,height,question,routes,peers,messages:5},a=draw({...o,status:doc(GROUPS)}),b=draw({...o,status:{word:'STATUS',has_doc:false}});
+    const o={side,width,height,question,routes,peers,messages:5,tab:'records'},a=draw({...o,status:doc(GROUPS)}),b=draw({...o,status:{word:'STATUS',has_doc:false}});
     assert.equal(lines(a).join('\n'),lines(b).join('\n'),JSON.stringify(o));assert.deepEqual(a.hits,b.hits,JSON.stringify(o)+' presses');
     assert.equal(strip(a),strip(b),JSON.stringify(o)+' cells');n++;}
 assert(n>=200,String(n));
 // The old lists the value carries change nothing at all: the drawing is the one of the value without them.
-for(const side of [true,false]){const o={side,width:side?44:100,height:side?40:14,peers:true},a=draw({...o,status:doc(GROUPS)}),b=draw({...o,status:doc()});
+for(const side of [true,false]){const o={side,width:side?44:100,height:side?40:14,peers:true,tab:'records'},a=draw({...o,status:doc(GROUPS)}),b=draw({...o,status:doc()});
   assert.equal(JSON.stringify(a.rows),JSON.stringify(b.rows));assert.deepEqual(a.hits,b.hits);}
 """)
 
     def test_the_repo_group_and_the_session_group_stand_in_their_order(self):
         self.node(r"""
-const v=draw({status:doc(),question:true,peers:true,height:70}),ls=inside(v),all=lines(v);
-// 11-26 (panel B): the REPO group: its one row (repo, git words in parentheses, wt), no GIT row, then PEERS, the STATUS head, then the SESSION rule (no word).
-const g=headAt(ls,/^ GIT /),pe=headAt(ls,/^ PEERS /),st=headAt(ls,/^ STATUS +›$/),se=headAt(ls,/^─+$/),mo=headAt(ls,/^ MODEL /);
+const v=draw({status:doc(),question:true,peers:true,height:70,tab:'records'}),ls=inside(v),all=lines(v);
+// 12-01 (the tabs): the STATUS head is the records tab's (no longer under REPO). 11-26 (panel B): the REPO group: its one row (repo, git words in parentheses, wt), no GIT row, then PEERS, then the SESSION rule (no word).
+const g=headAt(ls,/^ GIT /),pe=headAt(ls,/^ PEERS /),st=headAt(ls,/^STATUS +›$/),se=headAt(ls,/^─+$/),mo=headAt(ls,/^ MODEL /);
 assert(/^│  REPO   hearting \(branch ✓\)  wt 12 +│$/.test(all[1]),all[1]);
 assert(g<0&&!ls.some(l=>/SESSION/.test(l)),ls.join('\n'));
-assert(pe===2&&st===3&&se===4&&mo===se+1,ls.join('\n'));   // (index 0 is the frame's top line, 1 the REPO row)
-// The SESSION group: MODEL (11-27: the context reading at its right end, no CTX row), TITLE, NOW, then QUESTIONS, the route box, MESSAGES, MEM.
-const order=[/^ MODEL .* 41%$/,/^ TITLE /,/^ NOW /,/^╭─ 1 QUESTIONS/,/^╭─ 2 ROUTE/,/^MESSAGES/,/^MEM +›$/].map(re=>headAt(ls,re));
-assert(order.every((y,k)=>y>se&&(!k||y>order[k-1]))&&order[1]===mo+1&&headAt(ls,/^ CTX /)<0,order+'\n'+ls.join('\n'));
+assert(pe===2&&se===3&&mo===se+1,ls.join('\n'));   // (index 0 is the frame's top line, 1 the REPO row)
+// The SESSION group: MODEL (11-27: the context reading at its right end, no CTX row), TITLE, NOW, the tab row, QUESTIONS, then the tab's own: the route box (work), MESSAGES (requests), STATUS and MEM (records).
+const head=[/^ MODEL .* 41%$/,/^ TITLE /,/^ NOW /,/^ 작업( \d+)? │ 요청 │ 기록/,/^╭─ 1 QUESTIONS/];   // (12-02: `작업 2`, its routes)
+const ordered=(x,tail)=>{const o=[...head,...tail].map(re=>headAt(x,re));return o.every((y,k)=>y>se&&(!k||y>o[k-1]))?'':o+'\n'+x.join('\n');};
+assert.equal(ordered(ls,[/^STATUS +›$/,/^MEM +›$/]),'');
+assert.equal(ordered(inside(draw({status:doc(),question:true,peers:true,height:70,tab:'work'})),[/^╭─ 2 DISPATCH/]),'');   // (12-02, the work tab's boxes: the routes stand in a box per zone; the model gives no zone, so `dispatch`)
+assert.equal(ordered(inside(draw({status:doc(),question:true,peers:true,height:70,tab:'requests'})),[/^MESSAGES/]),'');
+assert(headAt(ls,/^ CTX /)<0&&headAt(ls,/^ TITLE /)===mo+1);
 // Only the STATUS head opens the status popup; GIT, PEERS and the SESSION head open nothing.
 assert.deepEqual(v.hits.filter(h=>h.action==='popup:STATUS').map(h=>h.row),[st]);
 assert(!v.hits.some(h=>[1,pe,se].includes(h.row)&&h.action!=='fold'),JSON.stringify(v.hits));
@@ -124,9 +128,9 @@ const repoLabel=v.rows[1].find(p=>p.text.trim()==='REPO');assert(repoLabel&&repo
  assert(r0===1&&gi===2&&pe2===3&&ti===4&&ro===5,ws.join('\n'));
  assert(!ws.some(l=>/^│ (REPO|SESSION)/.test(l)),ws.join('\n'));
  assert.deepEqual(w.hits.filter(h=>h.action==='popup:STATUS').map(h=>h.row),[1]);}
-// 11-26 (panel B): REPO (one row), PEERS, the STATUS head, the SESSION rule, then MODEL.
-{const ls=lines(draw({status:{word:'STATUS',has_doc:false},height:40,peers:true}));
- assert(/^│  REPO /.test(ls[1])&&/^│  PEERS /.test(ls[2])&&/^│  STATUS +› │$/.test(ls[3])&&/^│ ─+ │$/.test(ls[4])&&/^│  MODEL /.test(ls[5])&&!ls.some(l=>/ GIT /.test(l)),ls.join('\n'));}
+// 12-01 (the tabs): REPO (one row), PEERS, the SESSION rule, then MODEL; the STATUS head (no document: dim) is the records tab's, under QUESTIONS.
+{const ls=lines(draw({status:{word:'STATUS',has_doc:false},height:40,peers:true,tab:'records'}));
+ assert(/^│  REPO /.test(ls[1])&&/^│  PEERS /.test(ls[2])&&/^│ ─+ │$/.test(ls[3])&&/^│  MODEL /.test(ls[4])&&ls.some(l=>/^│ STATUS +› │$/.test(l))&&!ls.some(l=>/ GIT /.test(l)),ls.join('\n'));}
 """)
 
     def test_a_narrow_panel_and_the_session_head_that_folds(self):
@@ -147,33 +151,41 @@ const firstGone=seen.find(r=>!r[1])[0];assert(firstGone>=14&&firstGone<=20,Strin
 
     def test_messages_and_mem_go_down_first_before_the_route_box_or_the_question_give_a_row(self):
         self.node(r"""
-const full=draw({status:doc(),height:120});
-const routeBox=v=>{const ls=inside(v),a=headAt(ls,/^╭─ \d+ ROUTE/);return a<0?0:ls.findIndex((l,i)=>i>a&&/^╰/.test(l))-a;};
+// 12-01 (the tabs): MESSAGES (the requests tab) and MEM (the records tab) no longer share the rows under the route box (the work tab): they keep their rows to the
+// shortest windows, the route box is the first to fold (the frame gives way as though the middle took 8 rows), and the question box never loses a row to them.
+// 12-02 (the work tab's boxes): the routes stand in a box per zone (`N DIRECT`, `N DISPATCH`; one `N ROUTE` box at the tightest step): the rows from the first box's top to the last box's bottom line (that one not counted, as before).
+const routeBox=v=>{const ls=inside(v),a=headAt(ls,/^╭─ \d+ (ROUTE|DIRECT|DISPATCH)/);if(a<0)return 0;
+  let end=ls.findIndex((l,i)=>i>a&&/^╰/.test(l));while(/^╭─ \d+ (DIRECT|DISPATCH)/.test(ls[end+1]||''))end=ls.findIndex((l,i)=>i>end+1&&/^╰/.test(l));return end-a;};
 const msgRows=v=>count(v,/^ [←→] /),memRows=v=>count(v,/^ [◆◇·] /);
-const routeFull=routeBox(full);
-assert.deepEqual([msgRows(full),memRows(full)],[3,3]);   // three messages at most, three records (one row each)
+const wk=h=>draw({status:doc(),height:h,question:true,tab:'work'}),rq=h=>draw({status:doc(),height:h,question:true,tab:'requests'}),rc=h=>draw({status:doc(),height:h,question:true,tab:'records'});
+const full=[draw({status:doc(),height:120,tab:'work'}),draw({status:doc(),height:120,tab:'requests'}),draw({status:doc(),height:120,tab:'records'})];
+const routeFull=routeBox(full[0]);
+assert.deepEqual([routeFull,msgRows(full[1]),memRows(full[2])],[7,5,3]);   // the whole route box (12-02, the work tab's boxes: 8 → 7, the zone rule row is the box's own top line now), every message (five at most since 12-02), three records (one row each)
+assert([msgRows(full[0]),memRows(full[0]),msgRows(full[2]),memRows(full[1]),routeBox(full[1]),routeBox(full[2])].every(n=>n===0),'each tab holds its own parts only');
 const table=[];
-for(let h=60;h>=14;h--){const v=draw({status:doc(),height:h,question:true});
-  const row={h,msg:msgRows(v),mem:memRows(v),route:routeBox(v),q:count(v,/QUESTIONS|시험용 질문\?/)};table.push(row);
-  // Once STATUS is a REPO button, folding the main sections frees the same rows as in a panel without STATUS.
-  if(v.hits.some(hit=>hit.row===1&&hit.action==='popup:STATUS')){
-    const bare=draw({height:h,question:true});
-    assert.deepEqual(lines(v).slice(2),lines(bare).slice(2),JSON.stringify(row));
-  }
+for(let h=60;h>=12;h--){const w=wk(h),q=rq(h),r=rc(h);
+  const row={h,route:routeBox(w),msg:msgRows(q),mem:memRows(r),q:Math.min(count(w,/QUESTIONS|시험용 질문\?/),count(q,/QUESTIONS|시험용 질문\?/),count(r,/QUESTIONS|시험용 질문\?/))};table.push(row);
+  // The REPO row carries no press in any tab (the STATUS and BACKLOG buttons are gone).
+  assert(![w,q,r].some(v=>v.hits.some(hit=>hit.row===1)),JSON.stringify(row));
   assert(row.q>=2,JSON.stringify(row));
 }
-// MESSAGES and MEM surrender rows before the first ROUTE fold. The space released by the fold can show a message again.
+// The route box is the first to fold (to its compact form at 18 rows; 12-02: the frame's three rows without a word give way to it first, so it stands
+// whole down to 19, where it folded at 22 before; 12-02, the work tab's boxes: the box has no zone rule row, so it stands whole down to 18); MESSAGES and MEM hold their rows (five messages since 12-02, three records) well below that and
+// give up rows only in the shortest windows.
 const folded=table.findIndex(r=>r.route<routeFull);
 assert(folded>0,JSON.stringify(table));
-assert.deepEqual([table[folded-1].msg,table[folded-1].mem],[1,1],JSON.stringify(table));
-const compact=table.find(r=>r.h===22);
-assert.deepEqual([compact.route,compact.msg,compact.mem],[4,2,1],JSON.stringify(compact));
-// MESSAGES and MEM stand at one or two rows before that: some height has them at two rows, and the shortest at one.
-assert(table.some(r=>r.msg===2||r.mem===2)&&table.some(r=>r.msg===1&&r.mem===1),JSON.stringify(table));
+assert(table[folded-1].msg===5&&table[folded-1].mem===3,JSON.stringify(table));
+// (12-02, the work tab's boxes: the compact form is at 17 rows, was 18, and its box is 3 rows, was 4: the rule row is gone)
+const compact=table.find(r=>r.h===17);
+assert.deepEqual([compact.route,compact.msg,compact.mem],[3,5,3],JSON.stringify(compact));
+// MESSAGES and MEM stand at three rows, then two, then one in the shortest windows.
+assert(table.some(r=>r.msg===2)&&table.some(r=>r.mem===2)&&table.some(r=>r.msg===1)&&table.some(r=>r.mem===1),JSON.stringify(table));
+assert(table.every((r,i)=>!i||(r.msg<=table[i-1].msg&&r.mem<=table[i-1].mem)),'a shorter window never gives a section more rows');
 // Their one-row forms: a message is its arrow, number and text; a record its mark, age, kind and headline (`…` where it goes on); `+N` counts the rest.
-const small=inside(draw({status:doc(),height:26,width:40}));
-assert(small.some(l=>/^ [←→] \[7\d\] 시험용 메시지/.test(l))&&small.some(l=>/^ ◆ \dm (decision )?시험용 기억/.test(l)),small.join('\n'));
-assert(small.some(l=>/^MESSAGES \+\d+ +›$/.test(l)),small.join('\n'));
+const sm=inside(draw({status:doc(),height:26,width:40,tab:'requests'})),sr=inside(draw({status:doc(),height:26,width:40,tab:'records'}));
+assert(sm.some(l=>/^ [←→] \[7\d\] 시험용 메시지/.test(l))&&sr.some(l=>/^ ◆ \dm (decision )?시험용 기억/.test(l)),sm.join('\n')+'\n'+sr.join('\n'));
+const few=inside(draw({status:doc(),height:13,width:40,question:true,tab:'requests'}));
+assert(sm.some(l=>/^MESSAGES +›$/.test(l))&&few.some(l=>/^MESSAGES \+\d+ +›$/.test(l)),sm.join('\n')+'\n'+few.join('\n'));
 """)
 
     def test_the_mem_popup_reads_each_record_whole_from_what_the_panel_holds(self):

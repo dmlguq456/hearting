@@ -194,14 +194,16 @@ class DoerActivityPublicBoundaryTest(unittest.TestCase):
         painted = self._painted
         # 11-15 (popup design E): the panel's ROUTE section is one row per route (its doer's tool reads
         # in the routes popup, Fleet's own band, the `fleet` surface below): the row was really drawn.
-        # (Beside the native area the count leads, `1 ROUTE`; under it, at 80 columns, `route 1`.)
-        for width, head in (("40", "1 ROUTE"), ("80", "route 1")):
+        # (Beside the native area the count leads, `1 DISPATCH`, the zone's own box since 12-02 (before: `1 ROUTE`); under it, at 80
+        # columns, `route 1`.)
+        for width, head in (("40", "1 DISPATCH"), ("80", "route 1")):
             self.assertIn(head, painted["claude:edit_body"][width])
             self.assertIn("Synthetic task", painted["claude:pipe_tail"][width])
         # The folded places were really drawn too.
         _public, fleet, _feed, _route = self._surfaces(jobs["claude:edit_body"])
         self.assertIn("● Edit src/app.py", fleet)
-        self.assertIn("1 ROUTE", painted["claude:pipe_tail"]["52-folded"])
+        # (its `52-folded` picture is drawn beside the native area, so its head is `1 DISPATCH` too since 12-02, before: `1 ROUTE`)
+        self.assertIn("1 DISPATCH", painted["claude:pipe_tail"]["52-folded"])
 
     def test_short_lowercase_marker_reaches_no_public_surface(self):
         lower_b64 = base64.b64encode(LOWER_MARK.encode()).decode()

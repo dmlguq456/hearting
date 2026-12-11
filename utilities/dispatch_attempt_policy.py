@@ -241,6 +241,18 @@ class RegisteredWorkObservation:
     provenance: tuple[tuple[str, str], ...] = ()
     pane_relation: str = "executor"
     delivery_state: str = "unknown"
+    route_id: str = ""
+    cancellation_settled: bool = False
+
+
+@dataclass(frozen=True)
+class RetireWorkBlocker:
+    """Work still held by the parent seat when it asks to retire."""
+
+    attempt_id: str
+    route_id: str
+    state: str
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -256,7 +268,7 @@ class PaneObservation:
     native_turn: str
     form_state: str = "unknown"
     draft_state: str = "unknown"
-    bound_work: tuple[RegisteredWorkObservation, ...] = ()
+    bound_work: tuple[RegisteredWorkObservation | RetireWorkBlocker, ...] = ()
     bindings_state: str = "observed"
     provenance: tuple[tuple[str, str], ...] = ()
 
@@ -274,6 +286,7 @@ class CompletionReadiness:
     identity: tuple[tuple[str, str], ...] = ()
     form_state: str = "unknown"
     draft_state: str = "unknown"
+    blockers: tuple[tuple[str, str, str], ...] = ()
 
 
 _SETTLED_WORK_OUTCOMES = frozenset({
@@ -301,6 +314,12 @@ def _registered_readiness(observation: RegisteredWorkObservation) -> CompletionR
         return CompletionReadiness("unknown", "registered-work", decision.outcome,
                                    decision.action, "registered-observation-invalid",
                                    provenance)
+    if (decision.action == "settle-cancellation" and observation.cancellation_settled
+            and observation.process_state == "quiescent" and observation.cleanup_state == "settled"
+            and (observation.pane_relation == "parent" or observation.owner_completion_state == "settled")
+            and observation.delivery_state in {"not-required", "acked", "rejected", "expired"}):
+        return CompletionReadiness("ready", "registered-work", decision.outcome,
+                                   "advance", decision.reason, provenance)
     if observation.pane_relation == "parent":
         if observation.delivery_state not in {
                 "unknown", "pending", "claimed", "queued", "unverified",
@@ -361,20 +380,22 @@ def _registered_readiness(observation: RegisteredWorkObservation) -> CompletionR
 
 
 def completion_readiness(
-    observation: RegisteredWorkObservation | PaneObservation,
+    observation: RegisteredWorkObservation | RetireWorkBlocker | PaneObservation,
     *, purpose: str = "completion",
 ) -> CompletionReadiness:
     """Project registered work or a native pane into one provenance-preserving result.
 
     Native idle/done means only that the interactive turn is ready. A bound
-    registered attempt is evaluated through its already computed policy decision
-    and can keep the pane pending or unknown. Input considers only executor
-    bindings; completion and retirement also consider registered children.
+    registered attempt can keep the pane pending or unknown. Input considers
+    executor bindings. Completion and retirement also consider registered children.
     """
-    if purpose not in {"completion", "input"}:
+    if purpose not in {"completion", "input", "retire"}:
         raise ValueError("readiness-purpose-invalid")
     if isinstance(observation, RegisteredWorkObservation):
         return _registered_readiness(observation)
+    if isinstance(observation, RetireWorkBlocker):
+        return CompletionReadiness(observation.state, "registered-work", None,
+                                   "wait-live-work", observation.reason)
     if not isinstance(observation, PaneObservation):
         raise TypeError("completion-readiness-observation-invalid")
     identity = (("server", observation.server), ("pane", observation.pane),
@@ -406,25 +427,26 @@ def completion_readiness(
         return CompletionReadiness(state, "native-turn", None, "wait-native-turn",
                                    "native-turn-" + turn, provenance,
                                    identity, observation.form_state, observation.draft_state)
-    work_results = [completion_readiness(item) for item in observation.bound_work
-                    if purpose == "completion" or item.pane_relation != "parent"]
+    work = [item for item in observation.bound_work if purpose != "input" or (
+        isinstance(item, RegisteredWorkObservation) and item.pane_relation != "parent")]
+    work_results = [completion_readiness(item) for item in work]
+    provenance += tuple(pair for result in work_results for pair in result.provenance)
+    blockers = tuple((item.attempt_id, item.route_id, result.reason)
+                     for item, result in zip(work, work_results) if result.state != "ready")
     if any(result.state == "unknown" for result in work_results):
         return CompletionReadiness("unknown", "native-turn", None, "resolve-bound-work",
-                                   "bound-registered-work-unknown", provenance + tuple(
-                                       pair for result in work_results for pair in result.provenance),
-                                   identity, observation.form_state, observation.draft_state)
-    if any(result.state != "ready" for result in work_results):
+                                   "bound-registered-work-unknown", provenance,
+                                   identity, observation.form_state, observation.draft_state, blockers)
+    if blockers:
         return CompletionReadiness("pending", "native-turn", None, "finish-bound-work",
-                                   "bound-registered-work-pending", provenance + tuple(
-                                       pair for result in work_results for pair in result.provenance),
-                                   identity, observation.form_state, observation.draft_state)
+                                   "bound-registered-work-pending", provenance,
+                                   identity, observation.form_state, observation.draft_state, blockers)
     outcomes = {result.outcome for result in work_results}
     outcome = next(iter(outcomes)) if len(outcomes) == 1 and len(work_results) == 1 else None
     next_owed = (work_results[0].next_owed if len(work_results) == 1
                  else "native-turn")
     return CompletionReadiness("ready", "native-turn", outcome, next_owed,
-                               "native-turn-ready", provenance + tuple(
-                                   pair for result in work_results for pair in result.provenance),
+                               "native-turn-ready", provenance,
                                identity, observation.form_state, observation.draft_state)
 
 

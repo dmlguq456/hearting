@@ -34,7 +34,7 @@ const str=r=>r.map(x=>x.text).join('');
 const styles={dim:{foreground:-1,dim:true},loc_repo:{foreground:253},g_blocked:{foreground:217},lvl_g:{foreground:150},g_spin:{foreground:230},
  g_work_off:{foreground:150,dim:true},g_dead:{foreground:210},lvl_r:{foreground:210},lvl_y:{foreground:186}};
 const base={tag:'[e9]',worktrees:[p('wt 12',{dim:true})],selected:[p('Opus 5.5')],context_side:[p('━━─── '),p('46%')],styles};
-const render=o=>pv.render({width:o.width||44,height:o.height||20,side:o.side!==false,fill:o.side!==false&&!o.folded,folded:!!o.folded,
+const render=o=>pv.render({width:o.width||44,height:o.height||20,side:o.side!==false,tab:o.tab,fill:o.side!==false&&!o.folded,folded:!!o.folded,
  model:{...base,...(o.model||{})},state:o.state||'idle',sid:'s',harness:'claude',frame:o.frame??0,since:o.since,
  brief:()=>o.q||null,sent:o.sent||(()=>[]),configuration:o.cfg||{},cellWidth:cells,background:o.background||''});
 // Cell columns of a row of parts: each part's first cell.
@@ -73,15 +73,15 @@ assert.equal(at40('speech-separation-bench'),'│  REPO   speech-separation-benc
 
     def test_no_document_dims_the_head_and_no_root_shows_none(self):
         self.node(r"""
-// No document: the word dim (not in the title role), `›` dim, and a press on the head still opens the popup.
-{const v=render({width:54,height:30,model:{repo_side:[p('hearting')],status_doc:{word:'STATUS',has_doc:false,items:[],total:0}}});
- const at=v.rows.findIndex(r=>str(r).includes('│  STATUS'));assert(at>0,v.rows.map(str).join('\n'));
+// No document: the word dim (not in the title role), `›` dim, and a press on the head still opens the popup. (12-01: the head stands in the records tab, at the row's start.)
+{const v=render({width:54,height:30,tab:'records',model:{repo_side:[p('hearting')],status_doc:{word:'STATUS',has_doc:false,items:[],total:0}}});
+ const at=v.rows.findIndex(r=>str(r).includes('│ STATUS'));assert(at>0,v.rows.map(str).join('\n'));
  const w=v.rows[at].find(x=>x.text==='STATUS'),a=v.rows[at].findLast(x=>x.text==='›');
  assert(w.dim===true&&a.dim===true&&w.role!=='title',JSON.stringify(v.rows[at]));
  assert(v.hits.some(h=>h.row===at&&h.action==='popup:STATUS'));}
 // No artifact root (no value): nothing under the REPO row, no press, no word anywhere.
 for(const status_doc of [undefined,null,{word:'',has_doc:true}]){
- const v=render({width:54,height:30,model:{repo_side:[p('hearting')],status_doc}});
+ const v=render({width:54,height:30,tab:'records',model:{repo_side:[p('hearting')],status_doc}});
  assert.match(str(v.rows[1]),/^│  REPO   hearting  wt 12 +│$/,JSON.stringify(status_doc));
  assert(!v.hits.some(h=>/STATUS|BACKLOG/.test(h.action)));
  assert(!v.rows.flat().some(x=>x.text==='STATUS'));}

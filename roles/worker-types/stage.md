@@ -16,9 +16,7 @@ changes to the stage owner for the post-gate commit.
 An owner-level scope decision recorded in your assignment is a boundary you
 work inside, not a blocker you report. If your assigned slice completed and was
 verified, the verdict is `PASS` even when the owner deferred something you would
-otherwise have done. Report `BLOCKED` only when you reached no judgment:
-missing authority, input or runtime state stopped you, or assigned items stayed
-unfinished; name what remains on the blocker line.
+otherwise have done.
 
 A stage that produces the work is verified by the checks its environment can
 run; a check that ran and failed is a `FAIL`, not a handed-over check. A check
@@ -35,10 +33,3 @@ command as a required check along with any additional checks named in the brief;
 one your environment cannot run is handed over the same way, not left unfinished.
 Report a bounded handoff with completed and unfinished items. You have no
 stage-gate authority: do not publish a completion marker even when the slice passes.
-
-If the assigned leg is `leg_class: auxiliary`, you run one closed narrow check
-under `roles/units/qa/<check>` semantics. Your verdict is structurally
-non-blocking — your unit's `io.verdict` enum carries no blocking token — so you
-emit `findings`/`none` and feed the arbiter's `auxiliary_findings_considered`
-merge. You never hold the stage's completion gate alone; a peer leg carries that
-gate authority and must land on a quality-peer harness (SD-100 ①).

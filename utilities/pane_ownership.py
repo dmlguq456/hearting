@@ -16,6 +16,8 @@ import subprocess
 import sys
 import time
 
+import process_row
+
 
 # Every entry (hook, CLI script, import) resolves `fleet.collectors` here, not
 # only after `_native_session` has run. Appended so `tools/` never shadows a
@@ -218,11 +220,13 @@ def _read_codex_footer_threads(pane, *, executable=None, socket_path=None, tmux=
 def _registered_worker(pid):
     """Whether this candidate frontend carries the existing registered-worker markers."""
     try:
-        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
-    except (OSError, ValueError, TypeError):
+        raw = process_row.environ(int(pid))
+    except (ValueError, TypeError):
+        return True
+    if raw is None:
         return True
     env = {}
-    for item in raw.split(b"\0"):
+    for item in raw:
         key, sep, value = item.partition(b"=")
         if sep:
             env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
@@ -231,16 +235,14 @@ def _registered_worker(pid):
 
 
 def _process(pid):
+    """(pid, parent, pgid, tty, tpgid, start) of a live process of this user (Linux /proc, macOS libproc)."""
     try:
-        pid = int(pid)
-        path = Path(f"/proc/{pid}")
-        fields = (path / "stat").read_text().rsplit(")", 1)[1].split()
-        if fields[0] in {"Z", "X"} or path.stat().st_uid != os.getuid():
-            return None
-        return (pid, int(fields[1]), int(fields[2]), int(fields[4]),
-                int(fields[5]), fields[19])  # pid, parent, pgid, tty, tpgid, start
-    except (OSError, ValueError, IndexError, TypeError):
+        row = process_row.row(int(pid))
+    except (ValueError, TypeError):
         return None
+    if row is None or row["state"] in {"Z", "X"} or row["uid"] != os.getuid():
+        return None
+    return (row["pid"], row["parent"], row["pgid"], row["tty"], row["tpgid"], row["start"])
 
 
 def _native_claude_executable(command):
@@ -301,7 +303,7 @@ def _native_user_tui(pid, harness):
 
 def _runtime(pid):
     try:
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        argv = process_row.argv(int(pid)) or []
         words = [part.decode("utf-8", "replace") for part in argv if part]
         name = Path(words[0]).name
         # Native daemon children rewrite argv[0] to a process title. They
@@ -340,7 +342,7 @@ def _runtime(pid):
             return "codex", command == "app-server"
         if name == "opencode":
             return "opencode", any(w in {"serve", "web"} for w in words[1:3])
-    except (OSError, IndexError):
+    except (OSError, IndexError, ValueError, TypeError):
         pass
     return "", False
 
@@ -404,7 +406,7 @@ def _native_session(pid, harness, *, codex_observation=None):
             from fleet import session_registry
             record = claude.read_registry(pid) or {}
             live = _process(pid)
-            if live and str(record.get("procStart") or "") == live[5]:
+            if live and process_row.same_start(str(record.get("procStart") or ""), live[5]):
                 # A parked frontend still names its original conversation.
                 if session_registry.holds_parked_job(record):
                     return ""

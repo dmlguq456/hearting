@@ -66,6 +66,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -257,6 +258,13 @@ NO_PARENT_ATTEMPT = "-"
 PENDING_DELIVERY_LOG = "dispatch-pending-delivery.log"
 
 
+def route_free_delivery(metadata: dict) -> bool:
+    """A standalone review or verification stage addresses its own attempt."""
+    return (metadata.get("worker_type") in {"review", "stage"}
+            and metadata.get("dispatch_depth") == "1"
+            and not any(metadata.get(key) for key in ROUTE_IDENTITY_METADATA_KEYS))
+
+
 def pending_record_identity(
     metadata: dict[str, str], jobs: Path | None = None
 ) -> tuple[str, str, str]:
@@ -290,9 +298,7 @@ def pending_record_identity(
     # 2026-10-08: the first-NOW stage completed but no pending record could
     # be materialized, leaving the native courier retrying an absent ledger.
     worker_type = metadata.get("worker_type")
-    if (worker_type in {"review", "stage"}
-            and metadata.get("dispatch_depth") == "1"
-            and not any(metadata.get(key) for key in ROUTE_IDENTITY_METADATA_KEYS)):
+    if route_free_delivery(metadata):
         attempt_id = metadata.get("attempt_id", "")
         return (f"{worker_type}:{attempt_id}" if attempt_id else "", f"_{worker_type}",
                 parent_attempt_id or NO_PARENT_ATTEMPT)
@@ -379,6 +385,16 @@ def log_delivery_refusal(jobs: Path, attempt_id: str, reason: str) -> None:
     _log_pending_delivery_refusal(jobs, attempt_id, reason)
 
 
+def owner_delivery_admission(jobs: Path, status: str, metadata: dict) -> str:
+    """Observe whether the owner result can publish now, wait, or is held."""
+    if metadata.get("workflow_completion") == "runtime-v1":
+        from dispatch_terminal_commit import owner_completion_state
+        state = owner_completion_state(jobs, status, metadata).state
+        if state in {"pending", "unknown", "blocked"}:
+            return state
+    return "ready"
+
+
 def materialize_pending_delivery(jobs: Path, row_fields: list[str]) -> Path | None:
     """Carrier-independent idempotent materializer (SD-111 P2 round 2 C-1).
 
@@ -400,11 +416,8 @@ def materialize_pending_delivery(jobs: Path, row_fields: list[str]) -> Path | No
     if len(row_fields) != 6:
         raise JoinContractError("delivery-receipt-invalid")
     metadata = parse_registry_metadata(row_fields[5])
-    if metadata.get("workflow_completion") == "runtime-v1":
-        from dispatch_terminal_commit import owner_completion_pending
-        if owner_completion_pending(jobs, row_fields[1], metadata):
-            return None
-    if metadata.get("delivery_intent") != "1":
+    if (metadata.get("delivery_intent") != "1"
+            or owner_delivery_admission(jobs, row_fields[1], metadata) != "ready"):
         return None
     required = (
         "delivery_id", "delivery_recipient_kind", "delivery_receipt_digest",
@@ -483,11 +496,8 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str) -> Path | None
             from dispatch_owner_input import materialize_unresolved
             materialize_unresolved(jobs, attempt_id)
         if row.metadata.get("workflow_completion") == "runtime-v1":
-            from dispatch_terminal_commit import owner_completion_state, settle_owner_completion
-            # A held deterministic finalize refusal means this settle would
-            # re-drive the same refusal; only a lineage or runtime change
-            # clears the hold (the next finish/join judges again).
-            if owner_completion_state(jobs, row.status, row.metadata).reason == "producer-finalize-refused":
+            from dispatch_terminal_commit import settle_owner_completion
+            if owner_delivery_admission(jobs, row.status, row.metadata) == "blocked":
                 return None
             settlement = settle_owner_completion(jobs, row.status, row.metadata)
             if settlement is not None and settlement.result != "completed":
@@ -1381,7 +1391,7 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
                                          "Act on its verdict as your task describes, then return your final handoff.")
                     elif worker_bootstrap._dispatchable_stage(node):
                         lines.append("Next ready: " + worker_bootstrap.route_start_command(route_file, node["id"]))
-                    elif step := worker_bootstrap.human_run_step(route, route_file, node):
+                    elif step := worker_bootstrap.human_run_step(route, route_file, node, jobs, owner=True):
                         lines.append(f"Next ready: {step}")
                     else:
                         lines.append(f"Next ready: run {node['id']} yourself (per your Route steps).")
@@ -1391,6 +1401,51 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
     except ImportError:
         return []
     return list(dict.fromkeys(lines))
+
+
+def _group_gap_starts(receipt: dict, jobs: str) -> dict[str, str]:
+    """A `Next ready` start for each child whose sealed parallel group can continue now: the group
+    start's own discovery finds one member that ended without a result (process ended), the others
+    passed, and no successor is sealed yet. A dead leg's line replaces its inspection, so the owner
+    sees one step; a still-running peer keeps the ordinary lines. {} when unsure (advisory only)."""
+    starts: dict[str, str] = {}
+    found: dict[tuple[str, str], str] = {}
+    if not jobs:
+        return starts
+    for child in receipt.get("children") or ():
+        try:
+            meta = exact_attempt_row(Path(jobs), child["attempt_id"]).metadata
+            group = meta.get("batch_group")
+            if (meta.get("dispatch_depth") != "2" or meta.get("worker_type") in {"frame", "owner"}
+                    or not group or not meta.get("batch_manifest_sha256")):
+                continue
+            from route_identity import route_hash
+            import worker_bootstrap
+            route_file = Path(meta["route_file"])
+            route = json.loads(route_file.read_text())
+            if route.get("route_hash") != route_hash(route) or route["route_hash"] != meta.get("route_hash"):
+                continue
+            if "_join_dispatch_batch" not in sys.modules:
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("_join_dispatch_batch",
+                                                              ROOT / "utilities/dispatch-batch.py")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                sys.modules["_join_dispatch_batch"] = module
+            batch = sys.modules["_join_dispatch_batch"]
+            key = (str(route_file), group)
+            if key not in found:
+                found[key] = ""
+                _record, partial = batch.discover_unstarted_partial_group(
+                    Path(jobs), route, batch.parallel_nodes(route, group), group)
+                if partial is not None and batch.partial_gap_lineage(Path(jobs), partial)["seal"] is None:
+                    found[key] = ("Next ready (continues only the leg that ended without a result; passed peers "
+                                  "are kept): " + worker_bootstrap.route_start_command(route_file, partial["gap_leg_id"]))
+            if found[key]:
+                starts[child["attempt_id"]] = found[key]
+        except Exception:  # advisory text only: a wait, an unreadable route or row keeps the receipt as it was
+            continue
+    return starts
 
 
 def _owner_handed_over_lines(route: dict, route_file: Path, node_id) -> list[str]:
@@ -1464,18 +1519,56 @@ def unit_leg_report_line(metadata, *, jobs=None) -> str:
 
 
 def unit_leg_reason_line(metadata) -> str:
-    """`Reason: <why>` for a continued unit turn (one that wakes an earlier session) that ended as an error,
-    from the reason the row already records (`app-server-request-failed:thread/resume` when Codex refused to
-    wake the thread). "" for a first turn, any other row, or an end that recorded none."""
+    """`Reason: <why>` from what the row already records: a leg its launcher closed before the worker
+    spawned (its note), or a continued unit turn (one that wakes an earlier session) that ended as an error
+    (`app-server-request-failed:thread/resume` when Codex refused to wake the thread). "" for a first turn
+    that ran, any other row, or an end that recorded none."""
+    if (metadata.get("launch_outcome") == "never-launched" and metadata.get("launch_started") != "1"
+            and metadata.get("failure_class") != "cancelled"):
+        note = str(metadata.get("note") or "").removeprefix("dead-").strip()
+        return f"Reason: the worker did not start ({note or 'no reason recorded'}); nothing ran."
     reason = str(metadata.get("reconcile_reason") or "").strip()
     if not metadata.get("continues_attempt_id") or not reason:
         return ""
     return f"Reason: {reason}"
 
 
-def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failure: bool = True) -> str:
+def blocked_owner_followup(row: ChildRow | None, *, jobs, agent_home=ROOT, ignore_answer=False) -> str:
+    """Give an unanswered BLOCKED owner outside a parked gate its existing answer handle."""
+    from dispatch_replacement import _blocked_handoff, _retained_corrections
+    from parent_next_directive import correction_command
+    if (row is None or row.status != "done" or row.metadata.get("worker_type") != "owner"
+            or row.metadata.get("note") != "dead-worker-blocked"
+            or (not ignore_answer and _retained_corrections(jobs, row.attempt_id))):
+        return ""
+    log = row.metadata.get("log_file")
+    path = _blocked_handoff(row.raw.split("\t"), row.metadata)
+    if not path and log and log != "-" and os.path.isfile(log):
+        path = log
+    where = (f"Read the owner's result at {path}." if path else
+             "Inspect the owner's result with this command.\n"
+             + completion_harvest_command(row.attempt_id, "inspect-done-failure", jobs=str(jobs)))
+    return (f"Owner {row.attempt_id} ended BLOCKED. {where}\n"
+            "Get the person's answer, put it in a file, and run correction_command.\n"
+            f"{correction_command(row.attempt_id, jobs, agent_home=agent_home)} --message-file <answer file>")
+
+
+# Current body first. The remaining variants are only for exact delivery matching.
+COMPLETION_MATCH_VARIANTS = ({}, {"include_provider_failure": False}, {"ignore_answer": True})
+
+
+def completion_match_followups(receipt: dict, *, jobs: str, current: str | None = None) -> tuple[str, ...]:
+    """Keep the current send body first and render the other match variants."""
+    if current is None:
+        current = completion_followup_text(receipt, jobs=jobs)
+    return (current, *(completion_followup_text(receipt, jobs=jobs, **options)
+                       for options in COMPLETION_MATCH_VARIANTS[1:]))
+
+
+def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failure: bool = True,
+                             ignore_answer: bool = False) -> str:
     if not include_provider_failure:
-        return _completion_work_followup(receipt, jobs=jobs)
+        return _completion_work_followup(receipt, jobs=jobs, legacy=True)  # exact shipped body for replay matching
     lines = []
     refused = False
     for child in receipt.get("children") or ():
@@ -1486,11 +1579,11 @@ def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failu
                 refused = refused or content_refusal(kind)
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)
-    lines.append(_completion_work_followup(receipt, jobs=jobs))
+    lines.append(_completion_work_followup(receipt, jobs=jobs, ignore_answer=ignore_answer))
     return "\n".join(lines)
 
 
-def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
+def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False, ignore_answer: bool = False) -> str:
     if settled_parent_close(receipt.get("children")):
         return ("Parent-requested close has settled. No harvest, next-stage launch, "
                 "route restart, or manual finalization is required.")
@@ -1502,6 +1595,7 @@ def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
     summaries = []
     kept_notes = []
     parked_notes = []
+    blocked_notes = {}
     unit_reports, other_work = [], False
     if jobs:
         from route_identity import route_hash
@@ -1554,11 +1648,19 @@ def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
                             f"Owner {child['attempt_id']} paused at human gate {parked['gate']} "
                             f"({parked['status']}); this is not a failure. The start handle below returns "
                             "the exact release command, or starts the continuation once the gate is released.")
+                    elif not legacy and (blocked := blocked_owner_followup(row, jobs=jobs, ignore_answer=ignore_answer)):
+                        blocked_notes[work_commands[child["attempt_id"]]] = blocked
             except (OSError, ValueError, KeyError, JoinContractError):
                 continue  # Legacy/corrupt context retains the exact inspection surface below.
-    commands = [work_commands.get(child["attempt_id"]) or
+    if blocked_notes:
+        remaining = [child for child in receipt["children"]
+                     if work_commands.get(child["attempt_id"]) not in blocked_notes]
+        return "\n".join(blocked_notes.values()) + ("\n" + _completion_work_followup(
+            {**receipt, "children": remaining}, jobs=jobs, ignore_answer=ignore_answer) if remaining else "")
+    gap_starts = _group_gap_starts(receipt, jobs)
+    commands = list(dict.fromkeys(work_commands.get(child["attempt_id"]) or gap_starts.get(child["attempt_id"]) or
                 completion_harvest_command(child["attempt_id"], child["required_action"],
-                    jobs=jobs) for child in receipt["children"]]
+                    jobs=jobs) for child in receipt["children"]))
     if completed_work and all(child["attempt_id"] in completed_work for child in receipt["children"]):
         notes = [f"The approved route plan names a next leg (index {child['next_leg']['index']}): "
                  f"{child['next_leg']['compose_command']}" for child in receipt["children"] if child.get("next_leg")]
@@ -5722,7 +5824,8 @@ def close_reaped_child(
 
     reason = close_finished_child(row, jobs=jobs)
     if (reason.startswith("completion-") and row.status in OPEN_STATES
-            and (refused_before is True or (refused_before and refused_before == reason))):
+            and (refused_before is True or (refused_before and completion_reason_base(refused_before)
+                                            == completion_reason_base(reason)))):
         return _close_refused_completion(row, jobs=jobs, reason=reason)
     return reason
 
@@ -5843,6 +5946,35 @@ def _close_invalid_envelope_child(
     return closed
 
 
+COMPLETION_REJECTED = "completion-rejected"
+# `capability-route: <typed-reason>[:detail]` -- the hyphenated word only; never the detail, a path
+# or an id, and not the first word of a plain sentence.
+_REFUSAL_LINE = re.compile(r"capability-route: (?P<word>[a-z0-9]+(?:-[a-z0-9]+)+)(?=$|[\s:])")
+
+
+def _refusal_word(stderr: object) -> str:
+    """``:<typed reason>`` when the refusal's last ``capability-route:`` line is typed, else ``""``.
+
+    A diagnostic for the row's ``reconcile_reason`` and nothing else: every
+    decision reads ``completion_reason_base``. Only the last such line counts
+    (the ``next_action=`` line that can follow a typed wait is skipped): a
+    plain last line leaves no reason rather than an earlier warning's word.
+    """
+
+    for line in reversed(stderr.splitlines() if isinstance(stderr, str) else []):
+        line = line.strip()
+        if line.startswith("capability-route: ") and not line.startswith("capability-route: next_action="):
+            match = _REFUSAL_LINE.match(line)
+            return ":" + match["word"][:80] if match else ""
+    return ""
+
+
+def completion_reason_base(reason: str) -> str:
+    """``completion-rejected`` for a refusal that names its typed reason; any other reason as is."""
+
+    return COMPLETION_REJECTED if reason.startswith(COMPLETION_REJECTED + ":") else reason
+
+
 def run_route_completion(command: list[str], *, timeout: float = 60.0) -> str:
     """Named seam for the completion invocation — tests replace only this.
 
@@ -5858,7 +5990,7 @@ def run_route_completion(command: list[str], *, timeout: float = 60.0) -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return "completion-transient:%s" % type(exc).__name__
-    return "" if result.returncode == 0 else "completion-rejected"
+    return "" if result.returncode == 0 else COMPLETION_REJECTED + _refusal_word(result.stderr)
 
 
 COMPLETION_BUDGET_S = 600.0
@@ -5873,7 +6005,7 @@ def complete_route_with_budget(
 ) -> str:
     """Retry a completion command until it settles or the budget runs out.
 
-    ``""`` is success. ``"completion-rejected"`` is a genuine typed contract
+    ``""`` is success. ``"completion-rejected[:<typed reason>]"`` is a genuine typed contract
     refusal and gets exactly one immediate retry (recovers the ordinary
     marker-already-published race) before being returned as-is -- this is
     the pre-existing "one bounded retry" both former call sites did.
@@ -5895,7 +6027,7 @@ def complete_route_with_budget(
     reason = run(command)
     if not reason:
         return ""
-    if reason == "completion-rejected":
+    if completion_reason_base(reason) == COMPLETION_REJECTED:
         return run(command)
     if not reason.startswith("completion-transient:"):
         return reason
@@ -5910,7 +6042,7 @@ def complete_route_with_budget(
         reason = run(command, timeout=min(120.0, remaining))
         if not reason:
             return ""
-        if reason == "completion-rejected":
+        if completion_reason_base(reason) == COMPLETION_REJECTED:
             return run(command)
         if not reason.startswith("completion-transient:"):
             return reason

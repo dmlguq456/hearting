@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -12,6 +13,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import frame_repository
@@ -844,7 +846,6 @@ def _validate_partial_replacement(
     if not isinstance(continuation, dict) or not isinstance(replacement_seal, dict):
         raise ValueError("partial continuation replacement evidence incomplete")
     partial = continuation.get("partial_group_continuation")
-    automatic = continuation.get("schema") == "automatic-parallel-replacement-v1"
     if (
         continuation.get("continuation_contract_version") != 1
         or not isinstance(partial, dict)
@@ -879,8 +880,8 @@ def _validate_partial_replacement(
     })
     if (
         partial.get("replacement_leg_identity") != replacement_identity
-        or (not automatic and partial.get("replacement_attempt_id")
-            != "att-" + replacement_identity.split(":", 1)[1][:48])
+        or partial.get("replacement_attempt_id")
+        != "att-" + replacement_identity.split(":", 1)[1][:48]
     ):
         raise ValueError("partial continuation replacement identity invalid")
 
@@ -894,15 +895,17 @@ def _validate_partial_replacement(
     gap = str(partial.get("gap_leg_id", ""))
     if set(source_by_node) != set(replacement_by_node) or gap not in source_by_node:
         raise ValueError("partial continuation replacement member census invalid")
-    # A later successor (step >= 2) follows a successor that never started; it
-    # may move the gap alone to another harness, sealed with the excluded ones.
+    # A placed-again successor (a launched original's step 1, or any step >= 2
+    # after a successor that ended without a result) may move the gap alone to
+    # another harness, sealed with the excluded ones.
     step = replacement_seal.get("step", 1) if isinstance(replacement_seal, dict) else 1
     if not isinstance(step, int) or isinstance(step, bool) or step < 1:
         raise ValueError("partial continuation replacement step invalid")
+    reassigned = step > 1 or "excluded_harnesses" in replacement_seal
     placement_keys = {"harness", "fallback_hop", "fallback_ordinal"}
     for node_id, source_member in source_by_node.items():
         replacement_member = replacement_by_node[node_id]
-        ignored = {"attempt_id"} | (placement_keys if step > 1 and node_id == gap else set())
+        ignored = {"attempt_id"} | (placement_keys if reassigned and node_id == gap else set())
         source_shape = {key: value for key, value in source_member.items() if key not in ignored}
         replacement_shape = {
             key: value for key, value in replacement_member.items() if key not in ignored
@@ -911,7 +914,7 @@ def _validate_partial_replacement(
             raise ValueError("partial continuation replacement member drift")
         if node_id != gap and replacement_member["attempt_id"] != source_member["attempt_id"]:
             raise ValueError("partial continuation successful peer replacement forbidden")
-    if step > 1:
+    if reassigned:
         excluded = replacement_seal.get("excluded_harnesses")
         gap_member = replacement_by_node[gap]
         if (
@@ -949,7 +952,7 @@ def _validate_partial_replacement(
         "replacement_attempt_id": replacement_attempt,
         "retry_claim_reused": replacement_seal.get("retry_claim_reused"),
     }
-    if step > 1:
+    if reassigned:
         predecessor = str(replacement_seal.get("predecessor_attempt_id", ""))
         expected_seal.update({
             key: replacement_seal.get(key) for key in (
@@ -962,8 +965,8 @@ def _validate_partial_replacement(
                 "replacement_leg_identity": replacement_identity,
                 "predecessor_attempt_id": predecessor,
                 "step": step,
-            }).split(":", 1)[1][:48]
-        ):
+            }).split(":", 1)[1][:48] if step > 1 else partial.get("replacement_attempt_id")
+        ) or (step == 1 and predecessor != source_attempt):
             raise ValueError("partial continuation successor attempt invalid")
     if replacement_seal != expected_seal or not isinstance(
         replacement_seal.get("retry_claim_reused"), bool
@@ -987,11 +990,6 @@ def _validate_partial_replacement(
         with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
-            if automatic:
-                from dispatch_replacement_batch import validate_evidence
-                record, _input = validate_evidence(jobs, lines, continuation)
-                if replacement_attempt != record["replacement_attempt_id"]:
-                    raise ValueError("automatic replacement family attempt mismatch")
     except OSError as exc:
         raise ValueError(f"partial continuation gap registry unreadable: {exc}") from exc
     rows = []
@@ -1007,7 +1005,7 @@ def _validate_partial_replacement(
     fields, metadata = rows[0]
     validate_attempt_metadata(metadata)
     if (
-        (fields[1] not in {"done", "cancelled", "killed"} if automatic else fields[1] != "done")
+        fields[1] != "done"
         or metadata.get("note") == "completed-marker"
         or metadata.get("route_id") != source_manifest["route_id"]
         or metadata.get("route_node") != gap
@@ -1015,10 +1013,7 @@ def _validate_partial_replacement(
         or metadata.get("batch_leg_sha256") != source_leg_digests[source_attempt]
     ):
         raise ValueError("partial continuation gap source row invalid")
-    if automatic:
-        if replacement_seal["retry_claim_reused"] or metadata.get("retry_attempt_id"):
-            raise ValueError("automatic replacement must not borrow legacy retry claim")
-    elif replacement_seal["retry_claim_reused"]:
+    if replacement_seal["retry_claim_reused"]:
         if (
             metadata.get("retry_ordinal") != "1"
             or not metadata.get("recovery_id")
@@ -1027,10 +1022,13 @@ def _validate_partial_replacement(
             raise ValueError("partial continuation recovery claim mismatch")
     elif metadata.get("retry_attempt_id"):
         raise ValueError("partial continuation recovery claim ignored")
+    from route_authority import batch_gap_death
+    if step == 1 and reassigned and batch_gap_death(fields) != "harness":
+        # Only a launched original that died on its harness, process ended, is placed again at step 1.
+        raise ValueError("partial continuation predecessor not proven resultless")
     if step > 1:
-        # The predecessor is exactly the previous sealed successor, and it
-        # carries the strict never-started proof.
-        from dispatch_contract import attempt_row_terminal_never_started
+        # The predecessor is exactly the previous sealed successor, and it ended
+        # without a result (never started, or died and its process ended).
         identity = replacement_identity.split(":", 1)[1]
         previous = jobs.parent / "recovery" / "partial-group" / (
             f"{identity}.json" if step == 2 else f"{identity}.step-{step - 1}.json")
@@ -1046,9 +1044,9 @@ def _validate_partial_replacement(
         if (
             previous_seal.get("replacement_attempt_id") != replacement_seal["predecessor_attempt_id"]
             or len(predecessor_rows) != 1
-            or not attempt_row_terminal_never_started(predecessor_rows[0])
+            or batch_gap_death(predecessor_rows[0]) not in {"unstarted", "harness", "parent"}
         ):
-            raise ValueError("partial continuation predecessor not proven unstarted")
+            raise ValueError("partial continuation predecessor not proven resultless")
     if replacement_manifest_digest == source_digest:
         raise ValueError("partial continuation manifest was not superseded")
     return source_manifest, source_digest, source_leg_digests, source_attempt
@@ -1930,6 +1928,41 @@ def reclaimable_reservations(root: str | Path, data: dict[str, Any], now: float)
                for reservation in data.get("reservations", {}).values())
 
 
+def _become_subreaper() -> bool:
+    """Adopt the worker's orphans: `setsid` or a double fork cannot leave this lineage."""
+    try:
+        import ctypes
+        return ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    except (OSError, AttributeError):
+        return False
+
+
+def _reap_adopted(runtime: int) -> None:
+    """Collect exited adopted orphans, never awaiting a live one; the runtime's status stays for its wait."""
+    with contextlib.suppress(ChildProcessError):
+        while (found := os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)) and found.si_pid != runtime:
+            os.waitpid(found.si_pid, os.WNOHANG)
+
+
+def _record_lineage_empty(jobs: Path, attempt_id: str) -> None:
+    """Last act: with every zombie collected, only ECHILD says no child is left; a live one
+    answers `(0, 0)` and nothing waits for it (no import, no registry lock). The fact only
+    speeds a close, so a busy lock is tried briefly and then left: any failure, that one
+    included, keeps today's verdict path."""
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    with contextlib.suppress(Exception):
+        with contextlib.suppress(ChildProcessError):
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+            return
+        from dispatch_contract import annotate_attempt_row_if, parse_registry_metadata
+        own = f"{os.getpid()}:{process_starttime(os.getpid())}"
+        # Only this governor's exact row leader; a supervisor closes the row before it ends.
+        annotate_attempt_row_if(jobs, attempt_id, {"lineage_empty": own}, lambda fields: own == ":".join(
+            parse_registry_metadata(fields[5]).get(key, "") for key in ("pid", "pid_start")),
+            statuses=frozenset({"open", "running", "done", "killed", "cancelled"}), lock_tries=11)
+
+
 @frame_repository.process_entry
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -2131,8 +2164,12 @@ def main() -> int:
         child_env = dict(os.environ)
         child_env.pop(RESERVATION_ENV, None)
         returned = None
+        jobs, attempt = os.environ.get("AGENT_DISPATCH_JOBS"), os.environ.get("AGENT_DISPATCH_ATTEMPT_ID")
+        lineage = args.worker_class == "dispatch" and bool(jobs and attempt) and _become_subreaper()
         try:
             child = subprocess.Popen(command, **frame_repository.child_options(env=child_env))
+            if lineage:
+                signal.signal(signal.SIGCHLD, lambda *_: _reap_adopted(child.pid))
             return_code = child.wait()
             # Keep the existing group-drain wait, but make the single scan
             # inside release's state lock authoritative. A second scan after
@@ -2140,6 +2177,8 @@ def main() -> int:
             while True:
                 returned = release(args.root, token)
                 if returned["status"] == "released":
+                    if lineage:
+                        _record_lineage_empty(Path(jobs), attempt)
                     return return_code
                 if os.getpgrp() == os.getpid() and returned.get("reason") in {
                     "group-descendants-live", "group-observation-incomplete"

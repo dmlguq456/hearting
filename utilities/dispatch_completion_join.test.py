@@ -46,6 +46,7 @@ import dispatch_supervision  # noqa: E402
 from split_module_fixture import patch_split, split_patch  # noqa: E402
 
 MISSING_WATCHER_ATTEMPT = unique_attempt_id("att-missing-watcher")
+PARENT_ATTEMPT = unique_attempt_id("att-parent")
 
 # D-42 hermeticity: `classify_supervised_shell_command` and the supervisor
 # state readers consult the LIVE session's dispatch environment on purpose, so
@@ -219,7 +220,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
 
     def test_exact_attempt_row_reads_inside_a_passive_registry_scope(self):
         import dispatch_registry_cache
-        self.jobs.write_text(row("open", "att-scope", "att-parent", "scope"), encoding="utf-8")
+        self.jobs.write_text(row("open", "att-scope", PARENT_ATTEMPT, "scope"), encoding="utf-8")
         original = JOIN.registry_view
         observed = []
 
@@ -233,10 +234,10 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         self.assertEqual(observed, [True])
 
     def test_cli_still_waits_for_a_live_parent_and_returns_its_receipt(self):
-        self.jobs.write_text(row("open", "att-a", "att-parent", "a"), encoding="utf-8")
+        self.jobs.write_text(row("open", "att-a", PARENT_ATTEMPT, "a"), encoding="utf-8")
         result = subprocess.run(
             [sys.executable, str(HERE / "dispatch_completion_join.py"),
-             "--jobs", str(self.jobs), "--parent-attempt-id", "att-parent",
+             "--jobs", str(self.jobs), "--parent-attempt-id", PARENT_ATTEMPT,
              "--interval", "0.02", "--timeout", "0.08"],
             text=True, capture_output=True, check=False, timeout=3,
         )
@@ -285,13 +286,13 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         self.assertIn("parent-death guard failed", stderr.getvalue())
 
     def test_non_linux_cli_keeps_timeout_receipt_behavior_and_discloses_limit(self):
-        self.jobs.write_text(row("open", "att-a", "att-parent", "a"), encoding="utf-8")
+        self.jobs.write_text(row("open", "att-a", PARENT_ATTEMPT, "a"), encoding="utf-8")
         runner = (
             "import runpy,sys; sys.platform='darwin'; "
-            "sys.argv=[%r,'--jobs',%r,'--parent-attempt-id','att-parent',"
+            "sys.argv=[%r,'--jobs',%r,'--parent-attempt-id',%r,"
             "'--interval','0.02','--timeout','0.08']; "
             "runpy.run_path(%r,run_name='__main__')"
-        ) % (str(HERE / "dispatch_completion_join.py"), str(self.jobs),
+        ) % (str(HERE / "dispatch_completion_join.py"), str(self.jobs), PARENT_ATTEMPT,
              str(HERE / "dispatch_completion_join.py"))
         env = os.environ.copy()
         env["HEARTING_JOIN_CONSUMER_PID"] = str(os.getpid())
@@ -334,7 +335,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
                     spec.loader.exec_module(module)
                     args = SimpleNamespace(
                         join_command="custom-join --keep-this", jobs=str(self.jobs),
-                        parent_attempt_id="att-parent", **timing,
+                        parent_attempt_id=PARENT_ATTEMPT, **timing,
                     )
                     captured = {}
 
@@ -373,7 +374,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux process guard evidence")
     def test_parent_loss_before_interpreter_start_is_rejected_before_registry_access(self):
-        original_jobs = row("open", "att-a", "att-parent", "a").encode()
+        original_jobs = row("open", "att-a", PARENT_ATTEMPT, "a").encode()
         self.jobs.write_bytes(original_jobs)
         wrapper = self.root / "late-python"
         wrapper.write_text(
@@ -384,7 +385,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         )
         wrapper.chmod(0o755)
         command = [str(wrapper), "--jobs", str(self.jobs), "--parent-attempt-id",
-                   "att-parent", "--interval", "0.02", "--timeout", "60"]
+                   PARENT_ATTEMPT, "--interval", "0.02", "--timeout", "60"]
         parent_script = (
             "import os,subprocess,sys\n"
             "env=os.environ.copy(); env['HEARTING_JOIN_CONSUMER_PID']=str(os.getpid())\n"
@@ -402,7 +403,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux process guard evidence")
     def test_parent_loss_after_guard_install_and_during_project_import_exits_join(self):
-        original_jobs = row("open", "att-a", "att-parent", "a").encode()
+        original_jobs = row("open", "att-a", PARENT_ATTEMPT, "a").encode()
         self.jobs.write_bytes(original_jobs)
         cases = ("after-install", "slow-import")
         for case in cases:
@@ -434,7 +435,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
                 (fixture / "sitecustomize.py").write_text(sitecustomize, encoding="utf-8")
                 join_command = [
                     sys.executable, str(HERE / "dispatch_completion_join.py"),
-                    "--jobs", str(self.jobs), "--parent-attempt-id", "att-parent",
+                    "--jobs", str(self.jobs), "--parent-attempt-id", PARENT_ATTEMPT,
                     "--interval", "0.02", "--timeout", "60",
                 ]
                 parent_script = (
@@ -471,7 +472,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux child-subreaper evidence")
     def test_expected_parent_fence_survives_subreaper_reparenting(self):
-        self.jobs.write_text(row("open", "att-a", "att-parent", "a"), encoding="utf-8")
+        self.jobs.write_text(row("open", "att-a", PARENT_ATTEMPT, "a"), encoding="utf-8")
         fixture = self.root / "subreaper"
         fixture.mkdir()
         marker = fixture / "installed"
@@ -487,7 +488,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         )
         join_command = [
             sys.executable, str(HERE / "dispatch_completion_join.py"),
-            "--jobs", str(self.jobs), "--parent-attempt-id", "att-parent",
+            "--jobs", str(self.jobs), "--parent-attempt-id", PARENT_ATTEMPT,
             "--interval", "0.02", "--timeout", "60",
         ]
         parent_script = (
@@ -525,14 +526,14 @@ class DispatchCompletionJoinTest(unittest.TestCase):
             self.skipTest("PR_SET_CHILD_SUBREAPER is unavailable")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), str(-signal.SIGTERM))
-        self.assertEqual(self.jobs.read_bytes(), row("open", "att-a", "att-parent", "a").encode())
+        self.assertEqual(self.jobs.read_bytes(), row("open", "att-a", PARENT_ATTEMPT, "a").encode())
 
     @unittest.skipUnless(sys.platform == "linux", "PR_SET_PDEATHSIG is Linux-specific")
     def test_cli_exits_when_its_direct_result_consumer_dies(self):
-        self.jobs.write_text(row("open", "att-a", "att-parent", "a"), encoding="utf-8")
+        self.jobs.write_text(row("open", "att-a", PARENT_ATTEMPT, "a"), encoding="utf-8")
         join_command = [
             sys.executable, str(HERE / "dispatch_completion_join.py"),
-            "--jobs", str(self.jobs), "--parent-attempt-id", "att-parent",
+            "--jobs", str(self.jobs), "--parent-attempt-id", PARENT_ATTEMPT,
             "--interval", "0.02", "--timeout", "60",
         ]
         parent_script = (
@@ -585,21 +586,21 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         # successors registered up front were then demanded to start, twice, until the owner died.
         chain = ",session_chain_id=ssc-fixture,subsession_mode=serial,launch_claimed=0"
         self.jobs.write_text(
-            row("open", "att-s2", "att-parent", "s2", process_metadata={"subsession_index": "2"}).replace("\n", chain + "\n")
-            + row("open", "att-s3", "att-parent", "s3", process_metadata={"subsession_index": "3"}).replace("\n", chain + "\n")
-            + row("open", "att-seen", "att-parent", "seen").replace("\n", chain + "\n")
-            + row("open", "att-plain", "att-parent", "plain").replace("\n", ",launch_claimed=0\n")
-            + row("open", "att-running", "att-parent", "running", process_metadata={
+            row("open", "att-s2", PARENT_ATTEMPT, "s2", process_metadata={"subsession_index": "2"}).replace("\n", chain + "\n")
+            + row("open", "att-s3", PARENT_ATTEMPT, "s3", process_metadata={"subsession_index": "3"}).replace("\n", chain + "\n")
+            + row("open", "att-seen", PARENT_ATTEMPT, "seen").replace("\n", chain + "\n")
+            + row("open", "att-plain", PARENT_ATTEMPT, "plain").replace("\n", ",launch_claimed=0\n")
+            + row("open", "att-running", PARENT_ATTEMPT, "running", process_metadata={
                 "launch_claimed": "1", "launch_started": "1"}).replace("\n", chain + "\n").replace(
                     ",launch_claimed=0\n", "\n"),
             encoding="utf-8")
-        rows = JOIN.current_children(self.jobs, "att-parent")
+        rows = JOIN.current_children(self.jobs, PARENT_ATTEMPT)
         handoff = "artifact: -\nverdict: BLOCKED\nblocker: the user reduced verification"
         for text in ("runtime_wait: registered-children", "Stopping the chain.", None):
             self.assertEqual(JOIN.cancel_unstarted_chain_successors(self.jobs, set(), rows, text), frozenset())
         self.assertEqual(JOIN.cancel_unstarted_chain_successors(self.jobs, {"att-seen"}, rows, handoff),
                          frozenset({"att-s2", "att-s3"}))
-        after = {child.attempt_id: child for child in JOIN.current_children(self.jobs, "att-parent")}
+        after = {child.attempt_id: child for child in JOIN.current_children(self.jobs, PARENT_ATTEMPT)}
         for attempt in ("att-s2", "att-s3"):
             self.assertEqual(after[attempt].status, "done")
             self.assertEqual(after[attempt].metadata["launch_outcome"], "never-launched")
@@ -1671,7 +1672,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
     def test_unexpected_join_failure_exits_typed_as_a_subprocess(self):
         # The supervisor consumes this over a pipe: stdout must be exactly one
         # JSON receipt and the exit code must stay inside the join protocol.
-        self.jobs.write_text(row("open", "att-a", "att-parent", "a"), encoding="utf-8")
+        self.jobs.write_text(row("open", "att-a", PARENT_ATTEMPT, "a"), encoding="utf-8")
         harness = (
             "import importlib.util,sys\n"
             "spec=importlib.util.spec_from_file_location('j',%r)\n"
@@ -1686,7 +1687,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         )
         result = subprocess.run(
             [sys.executable, "-c", harness,
-             "--jobs", str(self.jobs), "--parent-attempt-id", "att-parent"],
+             "--jobs", str(self.jobs), "--parent-attempt-id", PARENT_ATTEMPT],
             text=True, capture_output=True, check=False,
         )
         self.assertEqual(result.returncode, 69, result.stderr)
@@ -4352,6 +4353,70 @@ class RefusedCompletionHandOverTest(FinishedChildClosure):
         self.assertEqual((current.status, current.metadata.get("note")), ("done", "completed"))
         self.assertEqual(len(calls), 3, calls)
 
+    def test_a_refusal_keeps_its_typed_reason_and_closes_exactly_as_a_bare_one_does(self):
+        # The typed word is a diagnostic: it may differ pass by pass, and the row still closes
+        # on the pass that repeats a refusal, after the same four calls a bare refusal takes.
+        child = self.harness_child("codex")
+        late = "completion-rejected:review-source-subject-changed-before-completion"
+        calls, stub = self.completion_sequence(
+            child, "completion-rejected:route-busy", "completion-rejected:route-busy", late)
+        with stub:
+            first = JOIN.settle_finished_attempt(self.jobs, child)
+            self.assertEqual((first["closed"], first["reason"]), (False, "completion-rejected:route-busy"))
+            self.assertEqual(JOIN.exact_attempt_row(self.jobs, child.attempt_id).status, "open")
+            self.assertEqual(len(calls), 2, calls)
+            second = JOIN.settle_finished_attempt(self.jobs, child, (first["closed"], first["reason"]))
+        current = JOIN.exact_attempt_row(self.jobs, child.attempt_id)
+        self.assertEqual((second["closed"], second["reason"]), (True, late))
+        self.assertEqual((current.status, current.metadata.get("note"), current.metadata.get("failure_class")),
+                         ("done", "dead-route-completion-rejected", "contract"))
+        self.assertEqual(current.metadata.get("reconcile_reason"), late)
+        self.assertEqual(len(calls), 4, calls)
+        # A typed refusal after a different earlier outcome stays open, as a bare one does.
+        for previous in (None, (False, "completion-transient:TimeoutExpired"), (True, late)):
+            with self.subTest(previous=previous):
+                child = self.harness_child("codex")
+                _calls, stub = self.completion_sequence(child, late)
+                with stub:
+                    outcome = JOIN.settle_finished_attempt(self.jobs, child, previous)
+                self.assertFalse(outcome["closed"], outcome)
+
+    def test_the_typed_reason_is_the_refusals_last_typed_line_or_nothing(self):
+        def refused(stderr, code=64):
+            return JOIN.subprocess.CompletedProcess(["complete"], code, "", stderr)
+
+        for stderr, expected in (
+                ("capability-route: review-source-subject-changed-before-completion:att-1\n",
+                 "completion-rejected:review-source-subject-changed-before-completion"),
+                ("capability-route: route-state-busy\ncapability-route: next_action=same-command retry_when=idle\n",
+                 "completion-rejected:route-state-busy"),
+                ("warning: slow read\ncapability-route: terminal-gate-unproven route_id=rt-1 reasons={}\n",
+                 "completion-rejected:terminal-gate-unproven"),
+                ("capability-route: " + "a-" * 60 + "z\n", "completion-rejected:" + ("a-" * 60 + "z")[:80]),
+                # No typed line: a sentence, a traceback, nothing at all.
+                ("capability-route: complete requires --route and --evidence\n", "completion-rejected"),
+                ("capability-route: route already closed\n", "completion-rejected"),
+                # A path or a dotted id is not a typed word, even where it starts like one.
+                ("capability-route: att-1a2b.json unreadable\n", "completion-rejected"),
+                ("capability-route: some-dir/x missing\n", "completion-rejected"),
+                # Only the last line counts: a later typed line wins, and a plain last line is
+                # no reason at all -- never the word of a warning printed before it.
+                ("capability-route: first-word\ncapability-route: second-word\n",
+                 "completion-rejected:second-word"),
+                ("capability-route: review-self-disposition-original-claim-unverified\n"
+                 "capability-route: [Errno 2] No such file or directory: '/x'\n", "completion-rejected"),
+                ("Traceback (most recent call last):\n  File x\nValueError: boom\n", "completion-rejected"),
+                ("", "completion-rejected"), (None, "completion-rejected")):
+            with self.subTest(stderr=stderr), \
+                 mock.patch.object(JOIN.subprocess, "run", return_value=refused(stderr)):
+                reason = JOIN.run_route_completion(["complete"])
+                self.assertEqual(reason, expected)
+                self.assertEqual(JOIN.completion_reason_base(reason), "completion-rejected")
+        with mock.patch.object(JOIN.subprocess, "run", return_value=refused("capability-route: late-note\n", 0)):
+            self.assertEqual(JOIN.run_route_completion(["complete"]), "")
+        for other in ("", "completion-transient:OSError", "completion-subsession-close-refused", "evidence-absent"):
+            self.assertEqual(JOIN.completion_reason_base(other), other)
+
     def test_a_different_earlier_outcome_does_not_close_the_refusal(self):
         child = self.harness_child("codex")
         for previous in (None, (False, "completion-transient:TimeoutExpired"),
@@ -6456,7 +6521,90 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         with mock.patch("dispatch_replacement.owner_parked_gate",return_value=None):
             text = self.render([("owner","inspect-done-failure")])
         self.assertNotIn("paused at human gate",text)
-        self.assertEqual(text.count("capability-route.py start"),1,text)
+
+    def owner_completion(self, note, **metadata):
+        aid = unique_attempt_id("att-owner")
+        worktree = self.path.parent / "worktree"
+        worktree.mkdir(exist_ok=True)
+        self.jobs.write_text(row("done", aid, "parent", "task", note, process_metadata={
+            "dispatch_depth": "1", "worker_type": "owner", "route_file": str(self.path),
+            "route_id": self.route["route_id"], "route_hash": self.route["route_hash"],
+            "launch_started": "1", **metadata,
+        }).replace("\t/wt\t", f"\t{worktree}\t"))
+        return {"job_registry": str(self.jobs), "children": [{
+            "attempt_id": aid, "required_action": "inspect-done-failure",
+        }]}
+
+    def test_unanswered_blocked_owner_notice_offers_the_same_correction_across_adapters(self):
+        from dispatch_session_sweep import delivery_context
+        from parent_next_directive import correction_command
+
+        root = self.path.parent
+        reports = root / "reports"
+        reports.mkdir()
+        report = reports / "owner-report.md"
+        report.write_text("The person must choose the policy.\n")
+        log = root / "owner.jsonl"
+        log.write_text(json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+            "text": f"artifact: {report}\nverdict: BLOCKED\nblocker: Choose the policy."}}) + "\n"
+            + json.dumps({"type": "turn.completed"}) + "\n")
+        receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked",
+                                        artifact_root=str(reports), log_file=str(log))
+        codex = load_supervisor("codex-managed-gateway")
+        claude = load_supervisor("claude-session-supervisor")
+        followup = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+        command = correction_command(receipt["children"][0]["attempt_id"], self.jobs, agent_home=HERE.parent)
+        surfaces = {
+            "codex": codex.ManagedGateway._context_params("parent", receipt, "delivery-test")[
+                "additionalContext"]["hearting-completion"]["value"],
+            "claude": claude.completion_prompt(receipt, jobs=str(self.jobs)),
+            "opencode": delivery_context([(root, [{"receipt": receipt}])]),
+        }
+        for harness, notice in surfaces.items():
+            with self.subTest(harness=harness):
+                self.assertIn(followup, notice)
+                self.assertIn(str(report), notice)
+                self.assertIn("correction_command", notice)
+                self.assertIn(command + " --message-file <answer file>", notice)
+                self.assertLess(notice.index(str(report)), notice.index("correction_command"))
+                self.assertNotIn("Continue the existing work with its exact handle:", notice)
+                self.assertNotIn("capability-route.py start", notice)
+
+    def test_runtime_exit_and_capacity_notices_keep_the_original_start_text(self):
+        from parent_next_directive import resume_command
+        expected = (
+            "Continue the existing work with its exact handle:\n"
+            + resume_command(self.path, self.jobs, agent_home=HERE.parent)
+            + "\nThis reuses registered attempts and the shared outcome/cleanup controller. "
+              "It returns the current frame results and whether a native user question is ready. "
+              "Use those exact results; another cycle's artifact cannot replace a failed frame. "
+              "No replacement launch or manual workflow/cycle finalization is implied."
+        )
+        for note, failure_class in (("dead-runtime-exit", "runtime"), ("dead-capacity", "capacity")):
+            with self.subTest(note=note):
+                receipt = self.owner_completion(note, failure_class=failure_class)
+                self.assertEqual(JOIN.completion_followup_text(receipt, jobs=str(self.jobs)), expected)
+
+        # The same old body may still be present in an already delivered BLOCKED notice.
+        receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked")
+        self.assertEqual(JOIN.completion_followup_text(
+            receipt, jobs=str(self.jobs), include_provider_failure=False), expected)
+
+    def test_answered_blocked_owner_notice_does_not_ask_again(self):
+        receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked")
+        with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
+            text = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+        self.assertIn("capability-route.py start", text)
+        self.assertNotIn("correction_command", text)
+
+    def test_blocked_owner_with_missing_log_uses_exact_inspection(self):
+        log = self.path.parent / "missing.jsonl"
+        receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked", log_file=str(log))
+        text = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+        aid = receipt["children"][0]["attempt_id"]
+        self.assertNotIn(str(log), text)
+        self.assertIn(JOIN.completion_harvest_command(aid, "inspect-done-failure", jobs=str(self.jobs)), text)
+        self.assertIn("correction_command", text)
 
     def test_depth_two_and_corrupt_context_keep_exact_inspection_fallback(self):
         self.jobs.write_text(self.record("stage",kind="stage",depth="2"))
@@ -6513,6 +6661,57 @@ class NextReadyReceiptTest(unittest.TestCase):
         self.jobs.write_text(self.stage_row("stage-1", "plan"))
         self.marker_dir.mkdir(parents=True, exist_ok=True)
         (self.marker_dir / "plan.json").write_text("{}")
+
+    def test_a_continuable_group_gap_shows_one_start_line_instead_of_its_inspection(self):
+        # The three supervisors render this one text. The group start's own discovery
+        # (`discover_unstarted_partial_group`) decides; the notice only names its start.
+        from route_identity import route_hash, route_id_from_hash
+        group = [{"id": leg, "kind": "review-worker", "depends_on": ["plan"], "outputs": [leg + ".md"],
+                  "dispatch_depth": 2, "parallel_group": "review", "parallel_leg_index": index,
+                  "parallel_leg_count": 2, "perspective": leg} for index, leg in enumerate(("review-a", "review-b"))]
+        route = {"nodes": [*self.route["nodes"], *group], "human_gates": []}
+        route["route_hash"] = route_hash(route)
+        route["route_id"] = route_id_from_hash(route["route_hash"])
+        self.path.write_text(json.dumps(route))
+        self.route = route
+        member = {"batch_group": "review", "batch_manifest_sha256": "sha256:" + "1" * 64}
+        self.jobs.write_text(self.stage_row("peer", "review-a", note="completed-marker", **member)
+                             + self.stage_row("gap", "review-b", note="dead-launch-exit-70", **member))
+        receipt = {"children": [{"attempt_id": "peer", "required_action": "advance-completed"},
+                                {"attempt_id": "gap", "required_action": "inspect-done-failure"}]}
+        if "_join_dispatch_batch" not in sys.modules:
+            spec = importlib.util.spec_from_file_location(
+                "_join_dispatch_batch", HERE / "dispatch-batch.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            sys.modules["_join_dispatch_batch"] = module
+            self.addCleanup(sys.modules.pop, "_join_dispatch_batch", None)
+        batch = sys.modules["_join_dispatch_batch"]
+
+        def render(discovered, *, sealed=None, refusal=None):
+            with mock.patch.object(batch, "discover_unstarted_partial_group",
+                                   side_effect=refusal, return_value=discovered) as discover, \
+                    mock.patch.object(batch, "partial_gap_lineage", return_value={"seal": sealed}):
+                text = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+            return text, discover
+
+        text, discover = render((None, {"gap_leg_id": "review-b"}))
+        discover.assert_called_once()  # once for the group, not once per child
+        starts = [line for line in text.splitlines() if line.startswith("Next ready")]
+        self.assertEqual(len(starts), 1, text)
+        prefix = "Next ready (continues only the leg that ended without a result; passed peers are kept): "
+        self.assertTrue(starts[0].startswith(prefix), text)
+        argv = shlex.split(starts[0][len(prefix):])
+        self.assertEqual(argv[2:], ["--route", str(self.path), "--node", "review-b", "--start"])
+        self.assertNotIn("observed-status", text)
+        # A peer still settling, or a successor already sealed: the ordinary lines stay.
+        for kwargs in ({"refusal": batch.BatchError("partial-continuation-peer-unsettled")},
+                       {"sealed": {"replacement_attempt_id": "att-next"}}):
+            with self.subTest(**{key: str(value) for key, value in kwargs.items()}):
+                text, _discover = render((None, {"gap_leg_id": "review-b"}), **kwargs)
+                self.assertNotIn("--node review-b --start", text)
+                self.assertIn("observed-status", text)
+                self.assertIn("--attempt gap", text)
 
     def test_the_finished_plan_row_names_the_exact_plan_check_start(self):
         self.finish_plan()
@@ -7629,6 +7828,18 @@ class RegisteredDeliveryExpiryHelperTest(unittest.TestCase):
             retained = JOIN.pending_delivery.read(
                 jobs.parent, metadata["parent_sid"], record["delivery_id"])
             self.assertEqual(retained["state"], "pending")
+
+
+# These subclasses reuse the parent's fixture for their own tests and override none of its
+# setUp, tearDown, class attributes or helpers: the inherited tests would only run again.
+for _klass, _parent in (
+    (DeferredCompletionClosureTest, FinishedChildClosure),
+    (RefusedCompletionHandOverTest, FinishedChildClosure),
+):
+    for _name in dir(_parent):
+        if _name.startswith("test") and callable(getattr(_parent, _name)) and _name not in _klass.__dict__:
+            setattr(_klass, _name, None)
+del _klass, _parent, _name  # a module-level class alias would be collected again
 
 
 if __name__ == "__main__":

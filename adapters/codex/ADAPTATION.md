@@ -746,14 +746,14 @@ the release the launch resolved, and the owner tree gets that same release as
 its `AGENT_HOME` (not the moving pointer), so a release activated while the
 owner runs changes neither; a projection check failure names
 `reason=codex-runtime-projection-mismatch`. Dispatch-depth-2 workers
-do not inherit the network widening. The outer Codex sandbox admits the
-existing harness `.core-grounding` directory and Claude `session-env` directory
-as downstream runtime scratch roots. For a child-spawning owner it also admits
-OpenCode's exact `opencode` subdirectories under the user's XDG data, state, and
-cache roots, where V2 keeps its native database and service state. No broader
-runtime home is opened. This keeps adapter write guards functional and lets a
-checked Codex→Claude worker initialize Bash without making the rest of either
-runtime home writable.
+do not inherit the network widening. The outer Codex sandbox admits Claude's
+`session-env` directory as a downstream runtime scratch root. For a
+child-spawning owner it also admits OpenCode's exact `opencode` subdirectories
+under the user's XDG data, state, and cache roots, where V2 keeps its native
+database and service state. No broader runtime home is opened, and nothing under
+the release tree is created or made writable, so a release installed while the
+route runs cannot refuse its next child launch. This lets a checked Codex→Claude
+worker initialize Bash without making the rest of either runtime home writable.
 The resident launch broker and its `preflight.sh broker` surface are gone.
 
 Foreground-scoped dispatch-depth-2 Codex workers reuse the already checked outer

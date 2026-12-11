@@ -504,7 +504,7 @@ def resume_recovered_resource_owner(route, ledger):
                 submitted = INPUT.submit(armed["jobs"], owner,
                     f"The recovered resource watch proved {node} completed successfully for run {row['run_id']}. "
                     "Continue the same sealed route from its resource completion marker and pending successors. "
-                    "Preserve this run; do not launch its payload again.", request_id=request)
+                    "Preserve this run; do not launch its payload again.", request_id=request, runtime_notice=True)
                 if submitted.get("retained"):
                     # No parent SID injection or second resume scheduler here.
                     # The existing carrier claims this notice and owns continuation.
@@ -4855,7 +4855,7 @@ def cmd_status(args):
         payload["tier_notes"] = tier_notes
     try:  # what the owner types for a next step it runs itself, or what that command still lacks
         import worker_bootstrap as WB
-        steps = {node["id"]: WB.human_run_step(route, route_file, node)
+        steps = {node["id"]: WB.human_run_step(route, route_file, node, jobs)
                  for node in route.get("nodes") or () if node.get("id") in next_stage}
     except Exception:
         steps = {}

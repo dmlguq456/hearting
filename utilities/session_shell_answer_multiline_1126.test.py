@@ -232,9 +232,10 @@ class AnswerMultilineTest(unittest.TestCase):
 
     def test_the_popup_takes_pastes_marked_while_it_has_the_keys(self):
         # host.cjs: bracketed paste stays on in the outer terminal while the question popup takes the keys, even if
-        # the native turned it off, so a pasted line break never reaches the popup as Enter.
+        # the native turned it off, so a pasted line break never reaches the popup as Enter (12-10: and while the memo board's input
+        # line stands).
         source = (SHELL / "host.cjs").read_text(encoding="utf-8")
-        self.assertIn("[2004,m.bracketedPasteMode||owning&&block.focused]", source)
+        self.assertIn("[2004,m.bracketedPasteMode||owning&&(block.focused||boardTyping())]", source)
 
 
 class PrivateTmuxScenesTest(unittest.TestCase):
@@ -280,12 +281,20 @@ class PrivateTmuxScenesTest(unittest.TestCase):
             backend = case / "backend"
             code = fixture.BACKEND.format(python=sys.executable, utilities=str(ROOT / "utilities"),
                                           tools=str(ROOT / "tools"), sid=sid, questions=str(qp))
+            # questions.json stands in for the question store, whose writes wake the cache producer; name it among the
+            # files the host watches, so a question written is read at once, not at the producer's next 30 s pass.
             code = code.replace("raise SystemExit(m._backend())",
                 "def answer(binding, request):\n    with open(" + repr(str(case / "answers")) +
                 ", 'a') as log: log.write(json.dumps(request, ensure_ascii=False)+'\\n')\n" +
                 "    if 'submitted' in str(request.get('question_id')): return {'ok': True, 'state': 'submitted'}\n" +
                 "    return {'ok': True, 'state': 'unknown', 'reason': 'synthetic recorded'}\n" +
-                "m._block_answer=answer\nraise SystemExit(m._backend())")
+                "m._block_answer=answer\n" +
+                "projection=m.panel_projection\n" +
+                "def watched(*args, **kwargs):\n" +
+                "    value = projection(*args, **kwargs)\n" +
+                "    value['watch'] = [" + repr(str(qp)) + ", *value.get('watch', [])]\n" +
+                "    return value\n" +
+                "m.panel_projection=watched\nraise SystemExit(m._backend())")
             backend.write_text(code)
             backend.chmod(0o700)
             cfg = dict(sid=sid, backend=str(backend), socket=str(case / "tmux.sock"), frames=str(case / "frames"),

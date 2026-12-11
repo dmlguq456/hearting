@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """A common unit's reference follows the route's field (R31, routing fragment 9 follow-up).
 
-The worker text of a unit whose `## 참고` keys sections by field (`### 참고 — <field>`) carries the
-field's fundamentals from `roles/fields/<field>.md`, the common reference and that field's sections
-only. An unknown field (None) renders the body as written, as before; `other` carries the common
-reference. Every other unit renders as written. The three
-harnesses share the one render, in a stage's bootstrap and in a unit route's first instruction.
+Every unit's worker text carries the route field's fundamentals from `roles/fields/<field>.md`;
+a unit whose `## 참고` keys sections by field (`### 참고 — <field>`) keeps the common reference and
+that field's sections only. An unknown field (None) renders the body as written, as before; `other`
+carries no fundamentals. The three harnesses share the one render, in a stage's bootstrap and in a
+unit route's first instruction.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -39,21 +39,52 @@ def _must_layer(unit):
     return body[body.index("## 지킬 것"):body.index("\n## 참고")].strip()
 
 
+HEAD = ("From `roles/fields/{field}.md`, which gives the reasons and sources. Hold these in view; they set no "
+        "order, tool or depth. They widen no scope and grant no permission; the unit's lines above win any "
+        "conflict. A decision only a person can make goes on your blocker line; any other open question goes in "
+        "your report.")
+
+
+def _block(field):
+    """The fundamentals block as carried, through the blank line before ``## 참고``."""
+    items = "".join(f"- {line}\n" for line in W.field_fundamentals(ROOT, field))
+    return f"## 갈래의 기본 — {field}\n\n{HEAD.format(field=field)}\n\n{items}\n"
+
+
 def _catalog():
     return sorted(f"{p.parent.name}/{p.stem}" for p in (ROOT / "roles" / "units").glob("*/*.md")
                   if not p.name.startswith("_") and not p.parent.name.startswith("_"))
 
 
 class FieldReferenceSelectionTest(unittest.TestCase):
-    def test_only_units_with_field_sections_change(self):
-        keyed = []
-        for unit in _catalog():
-            if re.search(r"^### 참고 — ", _raw(unit), re.MULTILINE):
-                keyed.append(unit)
-                continue
-            for field in FIELDS:
-                self.assertEqual(W.unit_persona_body(ROOT, unit, field), _raw(unit), (unit, field))
+    def test_every_unit_carries_the_fields_fundamentals(self):
+        keyed = [unit for unit in _catalog() if re.search(r"^### 참고 — ", _raw(unit), re.MULTILINE)]
         self.assertEqual(sorted(keyed), sorted(FIELD_UNITS))
+        for unit in _catalog():
+            raw = _raw(unit)
+            self.assertEqual(W.unit_persona_body(ROOT, unit, None), raw, unit)   # unknown: as written
+            if unit in FIELD_UNITS:
+                continue                                    # their sections follow the field (below)
+            self.assertEqual(W.unit_persona_body(ROOT, unit, "other"), raw, unit)
+            for field in FIELDS[1:-1]:
+                text, block = W.unit_persona_body(ROOT, unit, field), _block(field)
+                if re.search(r"^## 참고$", raw, re.MULTILINE):     # just before the reference layer
+                    self.assertEqual(text.count(block + "## 참고\n"), 1, (unit, field))
+                    self.assertEqual(text.replace(block, "", 1), raw, (unit, field))
+                else:                                       # no reference layer: the end, one blank line before
+                    self.assertEqual(text, raw + "\n\n" + block.rstrip("\n"), (unit, field))
+
+    def test_a_body_without_a_reference_layer_ends_with_the_block(self):
+        text = W.unit_persona_body(ROOT, "qa/edge-case-check", "code")
+        self.assertTrue(text.startswith(_raw("qa/edge-case-check") + "\n\n## 갈래의 기본 — code\n\nFrom "))
+        self.assertTrue(text.endswith("they can never block\n  the stage by themselves.\n\n" + _block("code").strip()))
+
+    def test_the_block_head_grants_nothing_and_the_field_units_keep_their_place(self):
+        for unit in FIELD_UNITS:
+            for field in FIELDS[1:-1]:
+                text = W.unit_persona_body(ROOT, unit, field)
+                self.assertEqual(text.count(_block(field) + "## 참고\n"), 1, (unit, field))
+                self.assertEqual(text.count("## 갈래의 기본"), 1, (unit, field))
 
     def test_the_field_gets_its_fundamentals_and_its_sections_only(self):
         text = W.unit_persona_body(ROOT, "qa/code-review", "code")
@@ -180,7 +211,9 @@ class FieldReferenceSelectionTest(unittest.TestCase):
         self.assertIn("fenced", W.unit_field_reference(ROOT, body, "lab"))
         self.assertNotIn("docs only", W.unit_field_reference(ROOT, body, "lab"))
         fenced_only = "## 지킬 것\n\nmust\n\n## 참고\n\n```\n### 참고 — code\n```\n"
-        self.assertEqual(W.unit_field_reference(ROOT, fenced_only, "lab"), fenced_only)
+        self.assertEqual(W.unit_field_reference(ROOT, fenced_only, None), fenced_only)
+        lab = W.unit_field_reference(ROOT, fenced_only, "lab")   # the fenced heading stays, as text
+        self.assertEqual(lab, fenced_only.replace("\n## 참고\n", "\n" + _block("lab") + "## 참고\n").strip())
 
 
 class AnalysisUnitTest(unittest.TestCase):
@@ -401,12 +434,15 @@ class ThreeHarnessRenderTest(unittest.TestCase):
             self.assertEqual(text, W.render_worker_bootstrap(ROOT, "review", unit="qa/code-review"))
             self.assertIn("Portable Worker Kernel", text)
 
-    def test_a_unit_without_field_sections_renders_as_before(self):
-        path = self.route({"field": "lab"})
-        for unit, worker_type in (("qa/test", "review"), ("editorial/report", "stage"), ("dev/backend", "stage")):
-            text = self.stage_text("claude", self.stage_args(path, unit=unit, worker_type=worker_type))
-            self.assertEqual(text, W.render_worker_bootstrap(ROOT, worker_type, unit=unit))
-            self.assertNotIn("갈래의 기본", text)
+    def test_a_unit_without_field_sections_gets_the_routes_fundamentals(self):
+        path, block = self.route({"field": "code"}), _block("code")
+        for unit, worker_type in (("dev/backend", "stage"), ("qa/test", "review"), ("editorial/report", "stage")):
+            args = self.stage_args(path, unit=unit, worker_type=worker_type)
+            texts = {harness: self.stage_text(harness, args) for harness in self.HARNESSES}
+            self.assertEqual(len(set(texts.values())), 1, unit)
+            self.assertEqual(texts["claude"].count(block + "## 참고\n"), 1, unit)   # just before the reference
+            self.assertEqual(texts["claude"].replace(block, "", 1),
+                             W.render_worker_bootstrap(ROOT, worker_type, unit=unit), unit)
 
     def unit_leg(self, harness, field_route, unit="plan/plan-author", worker_type="stage"):
         adapter = self.adapters[harness]

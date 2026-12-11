@@ -14,15 +14,20 @@ state and then no further model turn while its state is unchanged, and a role wi
 nothing left gets one short release reminder. Only
 ``peer-steward steward check`` records ``last_checked``. A released role, a
 changed holder or a proven-ended session retires the duty and its undelivered
-notice, so nothing keeps retrying toward the old holder.
+notice, so nothing keeps retrying toward the old holder; choosing again retires a pending one.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import copy
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,6 +72,9 @@ _MAX_HEADLINE = 70
 # Headline or tag words that mark an open record as the user's decision, not a worker's.
 _USER_DECISION_WORDS = ("사용자 결정", "user decision")
 _USER_DECISION_TAGS = frozenset({"user-decision", "needs-user", "awaiting-user"})
+# The sender delay notice's body (peer-steward ``_ensure_sender_delay_notice``):
+# "[notice] Your peer message ref <ref> is still pending delivery; it was sent at …".
+_SENDER_DELAY_NOTICE_RE = re.compile(r"\[notice\] Your peer message ref \S+ is still pending delivery")
 
 
 # ---------------------------------------------------------------- seams / lazy modules
@@ -159,9 +167,39 @@ def policy_warnings() -> list[str]:
 
 # ---------------------------------------------------------------- observation seams
 
+# One runner pass's resolved relations, keyed by the ledger generation they were read at.
+_PASS_RELATIONS = contextvars.ContextVar("steward_check_pass_relations", default=None)
+
+
+@contextlib.contextmanager
+def relation_pass():
+    """One runner pass: `_relations()` resolves once per ledger generation, again when it
+    changes (the Fleet reader's stat key over markers, handover snapshots and seat ledgers)."""
+    token = _PASS_RELATIONS.set({})
+    try:
+        yield
+    finally:
+        _PASS_RELATIONS.reset(token)
+
+
 def _relations() -> list[dict]:
     import dispatch_seat_handover
-    return dispatch_seat_handover.resolved_steward_relations(include_released=False)
+    held = _PASS_RELATIONS.get()
+    generation = None if held is None else getattr(_collector(), "_relations_generation", None)
+    if generation is None:
+        return dispatch_seat_handover.resolved_steward_relations(include_released=False)
+    try:
+        before = generation()
+    except Exception:  # noqa: BLE001 - an unobservable generation is read fresh
+        return dispatch_seat_handover.resolved_steward_relations(include_released=False)
+    if "relations" in held and held["generation"] == before:
+        return copy.deepcopy(held["relations"])
+    relations = dispatch_seat_handover.resolved_steward_relations(include_released=False)
+    with contextlib.suppress(Exception):
+        # An empty answer can be an unreadable authority: never keep it for the pass.
+        if relations and before == generation():
+            held.update(generation=before, relations=copy.deepcopy(relations))
+    return relations
 
 
 def _role_held(harness: str, session_id: str) -> dict:
@@ -186,6 +224,24 @@ def _role_held(harness: str, session_id: str) -> dict:
     return {"held": False, "reason": "role-released", "successor": None}
 
 
+_ROLE_ROWS = contextvars.ContextVar("steward_check_role_rows", default=None)
+
+
+def _role_rows(collector):
+    """The native registry's rows (no Herdr read), each joined to the old IDs a person's /clear left in steward entries
+    that name its row now (`join_old_ids`, 12-09): what the flag, its cause and the check read, made once per due
+    pass. Unjoined, such an entry stays unresolved, as before."""
+    memo = _ROLE_ROWS.get()
+    if memo is not None and "rows" in memo:
+        return memo["rows"]
+    rows = collector._registry_sessions()
+    with contextlib.suppress(Exception):
+        rows = collector.join_old_ids(rows)
+    if memo is not None:
+        memo["rows"] = rows
+    return rows
+
+
 def _role_flagged(harness: str, session_id: str) -> bool:
     """The Fleet steward flag (`role_flag`): explicit self role or a same-repository
     target. Marker evidence alone (a foreign-repository watch) is communication."""
@@ -195,7 +251,7 @@ def _role_flagged(harness: str, session_id: str) -> bool:
         return True  # no collector: keep the existing check rather than go silent
     try:
         # Native registry rows, as in `_observe_role`: the flag never asks Herdr.
-        rows = collector._registry_sessions()
+        rows = _role_rows(collector)
         targets = collector.role_targets(harness, session_id, sessions=rows, include_native=True)
         return bool(function(harness, session_id, sessions=rows, _targets=targets))
     except Exception:  # noqa: BLE001
@@ -207,7 +263,7 @@ def _role_flag_cause(harness: str, session_id: str) -> str:
     read the native records, the role has no targets, or only foreign-repository evidence."""
     collector = _collector()
     try:
-        rows = collector._registry_sessions()
+        rows = _role_rows(collector)
         targets = collector.role_targets(harness, session_id, sessions=rows, include_native=True)
     except Exception:  # noqa: BLE001
         return "native-records-unreadable"
@@ -442,9 +498,136 @@ def _is_user_decision(row: dict, headline: str) -> bool:
     return bool(tags & _USER_DECISION_TAGS) or any(word in text for word in _USER_DECISION_WORDS)
 
 
-def _open_work(harness: str, session_id: str) -> tuple[list[str], list[str]]:
+def _repo_key(cwd):
+    """The existing repository identity of a cwd (its git common dir), or None."""
+    try:
+        key_of = getattr(_collector(), "_repository_key", None)
+        if callable(key_of):
+            return key_of(cwd) or None
+        tools = _UTILITIES.parent / "tools"
+        if str(tools) not in sys.path:
+            sys.path.insert(0, str(tools))
+        from fleet.collectors.steward import _repository_key
+        return _repository_key(cwd) or None
+    except Exception:  # noqa: BLE001 - an unknown repository never hides work
+        return None
+
+
+def _holder_label(cwd):
+    try:
+        tools = _UTILITIES.parent / "tools"
+        if str(tools) not in sys.path:
+            sys.path.insert(0, str(tools))
+        from fleet.model import project_of
+        return project_of(cwd)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _holder_git_origin(cwd, holder_key):
+    """The holder repository's normalized ``git:<host/org/repo>`` origin, or None.
+
+    The remote URL comes from the holder common dir's config; normalization
+    reuses ``mem_base._norm_remote``, the same rule that stamps stored
+    ``git:`` origins. No remote, unreadable config, or an unimportable
+    normalizer reads as unknown (None) — never as another repository."""
+    try:
+        if not holder_key:
+            return None
+        url = None
+        section = False
+        for raw in (Path(holder_key) / "config").read_text(
+                encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if line.startswith("["):
+                section = line.rstrip("]").strip().casefold() == '[remote "origin"'
+                continue
+            if section:
+                matched = re.match(r"url\s*=\s*(.+)$", line, re.I)
+                if matched:
+                    url = matched.group(1).strip().strip('"')
+                    break
+        if not url:
+            return None
+        tools_memory = _UTILITIES.parent / "tools" / "memory"
+        if str(tools_memory) not in sys.path:
+            sys.path.insert(0, str(tools_memory))
+        from mem_base import _norm_remote
+        normalized = _norm_remote(url)
+        return f"git:{normalized}" if normalized else None
+    except Exception:  # noqa: BLE001 - an unknown remote never hides work
+        return None
+
+
+def _same_repository(value, holder_key, holder_label, memory, holder_git=None):
+    """Whether ``value`` (a cwd, path origin, ``git:`` origin or repository key) is
+    positively the holder's repository (True), positively another one (False), or
+    cannot be told (None). Reuses the collector's git-common-dir identity and the
+    memory collector's origin label; unknown never excludes."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if value.startswith("git:"):
+        # Compare the whole normalized remote, never the basename alone:
+        # candidates arrive pre-filtered by basename, so a basename compare
+        # is always True and same-name/other-remote records would pass.
+        if not holder_git:
+            return None
+        return value == holder_git
+    if value.startswith(("id:", "root:", "-")):
+        return None
+    key = _repo_key(value)
+    if key and holder_key:
+        return key == holder_key
+    # A missing key on either side is unknown, not a name mismatch: only a
+    # positively different git-common-dir identity excludes (fail-open).
+    return None
+
+
+def _foreign_named_session(row: dict, holder_key, holder_label, memory, holder_git=None) -> bool:
+    """Whether the record names (in its entities) a known session of another
+    repository: a tidy record written from this repository about a foreign
+    session's promise is that session's repository's work, not this steward's
+    (12-11: an SR_CorrNet session's unresolved record paired with a hearting
+    steward's idle target). Unknown or ambiguous names never exclude."""
+    collector = _collector()
+    rows_of = getattr(collector, "_registry_sessions", None)
+    keys_of = getattr(collector, "_session_keys", None)
+    if rows_of is None or keys_of is None:
+        return False
+    entities = [text.strip() for text in row.get("entities") or ()
+                if isinstance(text, str) and len(text.strip()) >= 6]
+    if not entities:
+        return False
+    try:
+        sessions = rows_of() or ()
+    except Exception:  # noqa: BLE001
+        return False
+    for entity in entities:
+        cwds = set()
+        for session_row in sessions:
+            try:
+                keys = keys_of(session_row) or ()
+            except Exception:  # noqa: BLE001
+                continue
+            for key in keys:
+                sid = str(key[1] or "") if isinstance(key, (tuple, list)) and len(key) > 1 else ""
+                if sid and (sid == entity or sid.startswith(entity)):
+                    if getattr(session_row, "cwd", None):
+                        cwds.add(session_row.cwd)
+                    break
+        if len(cwds) == 1 and _same_repository(cwds.pop(), holder_key, holder_label, memory, holder_git) is False:
+            return True
+    return False
+
+
+def _open_work(harness: str, session_id: str, observation=None,
+               launchers=()) -> tuple[list[str], list[str]]:
     """``(open work, awaiting the user)`` headlines for the holder's repository from the
-    existing Fleet work source (``fleet.session_work.observe``); ([], []) when unknown."""
+    existing Fleet work source (``fleet.session_work.observe``); ([], []) when unknown.
+    ``observation`` is the pass's shared liveness reading, reused for request recipients.
+    ``launchers`` are the holder's own targets: a route one of them launched is the
+    holder's hand-off too (steward → target → route)."""
     cwd = _holder_cwd(harness, session_id)
     if not cwd:
         return [], []
@@ -457,6 +640,12 @@ def _open_work(harness: str, session_id: str) -> tuple[list[str], list[str]]:
         rows, _watched = observe(cwd)
     except Exception:  # noqa: BLE001 - backlog is optional evidence
         return [], []
+    # Only this repository's records are this steward's to assign: the work
+    # source groups by project name, so a record whose origin/repository (or
+    # the session it names) positively belongs to another repository is not
+    # offered here (12-11). An origin that cannot be told never hides work.
+    holder_key, holder_label = _repo_key(cwd), _holder_label(cwd)
+    holder_git = _holder_git_origin(cwd, holder_key)
     open_rows = []
     for row in rows or ():
         row = row if isinstance(row, dict) else {}
@@ -468,15 +657,24 @@ def _open_work(harness: str, session_id: str) -> tuple[list[str], list[str]]:
                 continue
         except Exception:  # noqa: BLE001
             continue
+        origin = row.get("cwd_origin") or row.get("repository") or ""
+        if _same_repository(origin, holder_key, holder_label, memory, holder_git) is False:
+            continue
+        if _foreign_named_session(row, holder_key, holder_label, memory, holder_git):
+            continue
         open_rows.append((row, headline))
     # Work handed to a route whose worker runs now is the route's, not this session's to do:
     # it comes back as the route's own completion. A finished route's unreceived result and
-    # a record with no running route, or one that also names another session's or a finished
-    # route, stay open work.
+    # a record with no running route, or one that also names a finished route or a route
+    # neither this session nor one of its targets launched, stay open work. Work named by a
+    # peer request this session sent and still open is the recipient's until its final
+    # report, unless that recipient has ended.
+    parents = {session_id, *launchers} - {None, ""}
     try:
         from fleet.session_work import delegated
         handed = {id(row) for row in delegated(
-            [row for row, _ in open_rows], lambda ids: _running_routes(ids, session_id))}
+            [row for row, _ in open_rows], lambda ids: _running_routes(ids, parents),
+            lambda ids: _sent_open_requests(ids, harness, session_id, observation))}
     except Exception:  # noqa: BLE001
         handed = set()
     work, decisions = [], []
@@ -488,13 +686,48 @@ def _open_work(harness: str, session_id: str) -> tuple[list[str], list[str]]:
     return work, decisions
 
 
-def _running_routes(route_ids, session_id) -> set:
-    """Which of these route ids this session launched and still have a live worker, from the
-    existing dispatch observer."""
+def _sent_open_requests(request_ids, harness, session_id, observation=None) -> set:
+    """Which of these peer request ids this session sent (or its confirmed predecessor) and
+    are still open to a recipient that has not ended, from the request records and the
+    existing liveness reading; an unreadable record is not one, an unknown recipient is."""
+    import peer_request
+    me = {"harness": harness, "session_id": session_id}
+    sent = set()
+    for request_id in request_ids:
+        record = peer_request.load(request_id)
+        if (record is not None and record["state"] in peer_request._OPEN_STATES
+                and peer_request._same(peer_request.current_requester(record), me)):
+            recipient = peer_request.current_recipient(record)
+            if _session_liveness(recipient["harness"], recipient["session_id"],
+                                 observation=observation) != "ended":
+                sent.add(request_id)
+    return sent
+
+
+def _running_routes(route_ids, session_ids) -> set:
+    """Which of these route ids one of ``session_ids`` launched and still have a live worker,
+    from the existing dispatch observer."""
     import dispatch_supervision
     import session_notice
     return dispatch_supervision.running_route_ids(
-        session_notice._registry(None), route_ids, session_id or "")
+        session_notice._registry(None), route_ids, set(session_ids))
+
+
+def _is_sender_delay_notice(row: dict) -> bool:
+    """Whether ``row`` is the automatic sender delay notice for an overdue message.
+
+    That notice is prepared for the overdue message's sender with the recipient
+    recorded as its ``from``, so the runtime filter alone misses it: it is the
+    ``delay-notice:<ref>`` ref (and ``sender-delay-notice`` receipt) of a row whose
+    body says the sender's own message is still pending delivery. The ref survives
+    a delivery attempt that rewrites the receipt, so it decides first."""
+    if any(isinstance(ref, str) and ref.startswith("delay-notice:")
+           for ref in row.get("refs") or ()):
+        return True
+    if row.get("receipt") == "sender-delay-notice":
+        return True
+    text = row.get("text") or row.get("body") or ""
+    return isinstance(text, str) and bool(_SENDER_DELAY_NOTICE_RE.search(text))
 
 
 def _pending_count(module, harness: str, session_id) -> int:
@@ -503,16 +736,20 @@ def _pending_count(module, harness: str, session_id) -> int:
     A runtime notice (``from.harness == "runtime"``: route completions, experiment
     finals and this check's own notice) is not a peer request: its non-delivery is the
     duty's own ``undelivered_notices``, and counting it would let the check's notice
-    become the next check's work."""
+    become the next check's work. A sender delay notice is not one either: it tells
+    this session that a message it sent is still awaiting delivery, so counting it
+    would nag the holder about its own undelivered notices forever."""
     if module is None or not session_id:
         return 0
+    from peer_request import codex_queue_hold
     try:
         rows = module.pending_messages({"harness": harness, "session_id": session_id})
     except Exception:  # noqa: BLE001
         return 0
     return len([row for row in rows or ()
-                if row.get("state") == "pending"
-                and (row.get("from") or {}).get("harness") != "runtime"])
+                if (row.get("state") == "pending" or codex_queue_hold(row))
+                and (row.get("from") or {}).get("harness") != "runtime"
+                and not _is_sender_delay_notice(row)])
 
 
 def _observe_lab(cwds) -> dict:
@@ -630,8 +867,9 @@ def _observe_role(harness: str, session_id: str) -> dict:
     flagged = False
     observation = _end_observation()
     if collector is not None:
-        # Native registry rows only (as `_holder_cwd` and `grant_steward`): no Herdr agent list.
-        rows = collector._registry_sessions()
+        # Native registry rows only (as `_holder_cwd` and `grant_steward`): no Herdr agent list. An entry a person's
+        # /clear left on the target's old ID is that target's row, its state read by the ID it has now (12-09).
+        rows = _role_rows(collector)
         resolved = collector.role_targets(harness, session_id, sessions=rows, include_native=True) or []
         unresolved_reader = getattr(collector, "unresolved_role_targets", None)
         unresolved = unresolved_reader(harness, session_id, sessions=rows) if callable(unresolved_reader) else []
@@ -679,7 +917,8 @@ def _observe_role(harness: str, session_id: str) -> dict:
         if view is not None and _waiting(target) and target.get("session_id"):
             target["open_routes"] = count(view, target["session_id"])
     pending = _pending_count(module, harness, session_id)
-    work, decisions = _open_work(harness, session_id)
+    work, decisions = _open_work(harness, session_id, observation, [
+        t["session_id"] for t in targets if t.get("session_id") and not t.get("unresolved")])
     lab = _observe_lab(cwds)
     return {"targets": targets, "pending_messages": pending,
             "open_work": work, "user_decisions": decisions, "lab": lab,
@@ -958,23 +1197,25 @@ def _notice_record(session_id: str, delivery_id: str):
         return None
 
 
-def _retire_notice(session_id: str, delivery_id: str, owner: str) -> None:
-    """Close an undelivered notice; a claimed one is closed by the carrier through
-    ``session_notice.notice_is_current`` once the duty no longer vouches for it."""
+def _retire_notice(session_id: str, delivery_id: str, owner: str, deadline=None) -> bool:
+    """Close an undelivered notice (True when it did; one claimed past ``deadline`` goes as it would have);
+    a claimed one is closed by the carrier through ``session_notice.notice_is_current``."""
     import dispatch_pending_delivery as pending
     try:
-        root = _notice_root()
+        root, claimant = _notice_root(), "steward-check-retire:" + owner
         record = pending.read(root, session_id, delivery_id)
         if record is None or record.get("state") != "pending":
-            return
-        pending.claim(root, session_id, delivery_id,
-                      claim_owner="steward-check-retire:" + owner, lease_seconds=30,
+            return False
+        pending.claim(root, session_id, delivery_id, claim_owner=claimant, lease_seconds=30,
                       require_generation_proof=False)
-        pending.reject_claimed(root, session_id, delivery_id,
-                               claim_owner="steward-check-retire:" + owner,
+        if deadline is not None and time.monotonic() > deadline:
+            pending.release_claim(root, session_id, delivery_id, claim_owner=claimant)
+            return False
+        pending.reject_claimed(root, session_id, delivery_id, claim_owner=claimant,
                                reason="notice-obligation-resolved")
+        return True
     except Exception:  # noqa: BLE001 - the carrier-side currency check covers the rest
-        pass
+        return False
 
 
 def _parse_key(key: str):
@@ -1006,6 +1247,30 @@ def notice_is_current(record: dict) -> bool:
         return True
 
 
+def _unsent(observation: dict) -> dict:
+    """An undelivered notice takes back its quiet mark and the LAB runs it alone announced (its tail)."""
+    quiet, count = observation.get("unsent") or (observation.get("quiet_signature"), 0)
+    lab = observation.get("lab_notified") or []
+    return {**observation, "quiet_signature": quiet, "lab_notified": lab[:max(0, len(lab) - count)]}
+
+
+def chose_again(harness: str, session_id: str, *, target=None, target_cwd=None, repository=None):
+    """The steward took a new target or let one go. Under that choice's locks this decides what to take back: the
+    notice waiting now, unless the target's cwd (else session row) is in another repository (communication). The
+    returned thread rejects it if still pending (the runner unsends it), joined after the locks for a second."""
+    duty = duty_id(harness, session_id)
+    waiting = ((_store().get(duty) or {}).get("observation") or {}).get("notice_delivery_id")
+    if waiting and repository:
+        collector = _collector()
+        there = (collector._repository_key(target_cwd) if target_cwd else target and collector.repository_for_session(
+            *target, sessions=collector._registry_sessions()))
+        waiting = waiting if there in (None, repository) else None
+    if waiting:
+        worker = threading.Thread(target=_retire_notice, args=(session_id, waiting, duty, time.monotonic() + 1.0), daemon=True)
+        worker.start()
+        return worker
+
+
 # ---------------------------------------------------------------- duty lifecycle
 
 def _new_observation(now: float, *, anchor=None, last_checked=None, reason="registered") -> dict:
@@ -1024,6 +1289,34 @@ def _ensure_runner(store) -> None:
         pass
 
 
+def duty_intent(harness: str):
+    """The check record's intent (`register`, `_check_on`); None: the harness has no carrier, no check."""
+    from harness_capabilities import parent_completion
+    carrier = parent_completion(harness).get("carrier")
+    return {"carrier": carrier, "schema": 1} if carrier else None
+
+
+def _take_over_record(st, duty: str, identity: dict, intent: dict) -> dict:
+    """This holder's record with another intent (a renamed carrier) is rewritten in place under the duty
+    lock, schedule kept; one this code cannot read gives way (broken, oversized, another schema); I/O fails."""
+    immutable = {"kind": DUTY_KIND, "identity": identity, **intent}
+    fd = st._lock(duty)
+    try:
+        path = st._record_path(duty)
+        try:
+            current = st.get(duty)
+        except ValueError:  # ObligationError
+            path.read_bytes()  # an I/O error raises here
+            path.unlink(missing_ok=True)
+            current = None
+        if current is not None and current.get("intent") != immutable:
+            st._write_record(path, {**current, "intent": immutable,
+                                    "revision": int(current.get("revision") or 0) + 1})
+    finally:
+        os.close(fd)
+    return st.create(duty, DUTY_KIND, identity, intent)
+
+
 def register(harness: str, session_id: str, *, now: float | None = None,
              anchor: float | None = None, store=None, ensure_runner: bool = True):
     """Idempotent: a pending duty is untouched; a complete one is reactivated."""
@@ -1031,15 +1324,16 @@ def register(harness: str, session_id: str, *, now: float | None = None,
         return None
     try:
         import peer_obligations
-        from harness_capabilities import parent_completion
-        carrier = parent_completion(harness).get("carrier")
-        if not carrier:
+        intent = duty_intent(harness)
+        if intent is None:
             return None
         st = _store(store)
         now = _now() if now is None else now
-        record = st.create(duty_id(harness, session_id), DUTY_KIND,
-                           {"harness": harness, "session_id": session_id},
-                           {"carrier": carrier, "schema": 1})
+        duty, identity = duty_id(harness, session_id), {"harness": harness, "session_id": session_id}
+        try:
+            record = st.create(duty, DUTY_KIND, identity, intent)
+        except peer_obligations.ObligationError:
+            record = _take_over_record(st, duty, identity, intent)
         changed = False
         if record.get("state") in _TERMINAL:
             prior = record.get("observation") or {}
@@ -1154,11 +1448,21 @@ def _advance_notified(duty, store, observation, harness, session_id, now) -> Non
         elif _session_liveness(harness, session_id) == "ended":
             _retire(duty, store, "session-ended", now=now)
     else:  # rejected, expired or gone: schedule from now
+        if state == "rejected" and record.get("expiry_reason") == "notice-obligation-resolved":
+            observation = _unsent(observation)  # taken back (`chose_again`) or turned down: never received
         store.update(duty["id"], observation={**observation, "phase": "scheduled",
                                               "anchor": now, "reason": f"notice-{state or 'missing'}"})
 
 
 def _due(duty, store, observation, harness, session_id, now) -> None:
+    token = _ROLE_ROWS.set({})  # the flag, its cause and the check read one set of rows
+    try:
+        _due_pass(duty, store, observation, harness, session_id, now)
+    finally:
+        _ROLE_ROWS.reset(token)
+
+
+def _due_pass(duty, store, observation, harness, session_id, now) -> None:
     role = _role_held(harness, session_id)
     if not role["held"]:
         _retire_for_role(duty, store, role, now)
@@ -1188,7 +1492,7 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
     action = _classify(seen)
     retained = dict(observation.get("lab_notified") or [])
     line, names, current = _lab_summary(seen, retained)
-    new_lab = any(count > retained.get(rid, 0) for rid, count in current.items())
+    raised = {rid for rid, count in current.items() if count > retained.get(rid, 0)}
     quiet = _quiet(seen)
     signature = _quiet_signature(seen) if quiet and _none_live(seen) else _signature(action, seen)
     if action == "release-if-idle":
@@ -1202,21 +1506,22 @@ def _due(duty, store, observation, harness, session_id, now) -> None:
     cycle = int(observation.get("cycle") or 0)
     key = _notice_key(harness, session_id, observation["epoch"], cycle)
     text = _notice_text(text, seen, action, key, waiting_since, now, line, names)
-    if quiet and signature == observation.get("quiet_signature") and not new_lab:
+    if quiet and signature == observation.get("quiet_signature") and not raised:
         store.update(duty["id"], observation={
             **observation, "anchor": now, "skipped": int(observation.get("skipped") or 0) + 1,
             "reason": "quiet-no-change"})
         return
     # List order survives the store's sorted JSON keys. Evict the oldest announcements first.
-    # The nameplates seen now go last, so the cut below never drops one that is still visible.
-    retained.update({rid: max(count, retained.pop(rid, 0)) for rid, count in current.items()})
+    # The nameplates seen now go last (the cut never drops a visible one), this notice's new ones last.
+    retained.update({rid: max(count, retained.pop(rid, 0)) for rid, count in sorted(current.items(), key=lambda i: i[0] in raised)})
     lab_notified = list(retained.items())[-_MAX_LAB_MEMORY:]
     delivery_id = _delivery_id(key)
     # Record the intent first so a carrier claiming right away already finds the
     # duty vouching for this exact notice.
     sent = {**observation, "phase": "notified", "cycle": cycle + 1, "notified_at": now,
             "notice_delivery_id": delivery_id, "reason": action,
-            "quiet_signature": signature if quiet else None, "lab_notified": lab_notified}
+            "quiet_signature": signature if quiet else None, "lab_notified": lab_notified,
+            "unsent": [observation.get("quiet_signature"), len(raised)]}
     store.update(duty["id"], observation=sent)
     _THROTTLE[(duty["id"], "notified")] = now
     try:

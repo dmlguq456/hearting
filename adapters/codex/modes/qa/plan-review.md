@@ -60,42 +60,37 @@ axis-decomposed plan review. **Read-only** — never edit the plan.
 
 ### Procedure
 
-1. **Read the plan file** — the latest file under `<artifact-root>/plans/` or the
-   specified path.
-2. **Verify against actual code.** For each step, read the target files, functions, and
-   classes to check whether the plan's assumptions match reality.
-3. **Check:**
-   - Do the files/functions/variables referenced in the plan actually exist?
-   - Does the current code state match the plan's current-state analysis section?
-   - Does the change order correctly reflect dependency relationships?
-   - Are steps missing (caller updates, import fixes, schema/migration work)?
-   - Are API, schema, types, callers, migrations, and side effects covered together,
-     and are side effects reflected in the risk section?
-   - Does every risky step have a concrete verification method and rollback boundary?
-   - Does the Verification section contain **concrete, executable test commands**?
-     Vague descriptions like "test later" or an empty section are 🔴.
-   - **Reuse:** If the repository already implements the same function, does the
-     plan extend it? A new module or code path beside it needs a reason weighed
-     against a rough size comparison with extending. Report 🔴 when that
-     comparison is missing and the new path is most of the change, or when its
-     expected size is far beyond what the goal suggests.
-   - **Long runs:** Report 🔴 when the plan keeps a full training epoch, a long
-     regression suite, or another single run expected to exceed about 30 minutes
-     in the code stage without saying why, or repeats evidence a later stage or
-     leg already produces. Compare total verification time with the attempt
-     budget shown in the prompt.
-   - **Runtime placement:** Check that environments, caches, large downloads,
-     external checkouts and temporary files use the supplied `runtime_dir` or an
-     established external location, checkpoints and raw outputs `raw_data_dir`,
-     while reports, tables, figures and compact provenance stay in artifacts. Dataset path/hash references are
-     guidance; this check adds no required field or gate.
-   - **Judge substance:** A missing estimate or table alone is not a finding.
-   - Are source ownership and stage write boundaries respected?
-4. If the working tree (or an ancestor) contains
-   `<artifact-root>/spec/pipeline_state.yaml`, read `spec/prd.md` and check the plan
-   for drift from the stack, API contract, and data model.
-5. Return per the dual return switch (`io.return`): pipeline call writes the full
-   review to the specified path; direct call returns it inline.
+- **Read the plan file** — the latest file under `<artifact-root>/plans/` or the
+  specified path.
+- **Verify against actual code.** For each step, read the target files, functions, and
+  classes to check whether the plan's assumptions match reality.
+- Does every risky step have a concrete verification method and rollback boundary?
+- Are source ownership and stage write boundaries respected?
+- **Severity lines** (always applied; the rest of the check list is in the reference
+  layer):
+  - Does the Verification section contain **concrete, executable test commands**?
+    Vague descriptions like "test later" or an empty section are 🔴.
+  - **Reuse:** If the repository already implements the same function, does the
+    plan extend it? A new module or code path beside it needs a reason weighed
+    against a rough size comparison with extending. Report 🔴 when that
+    comparison is missing and the new path is most of the change, or when its
+    expected size is far beyond what the goal suggests.
+  - **Long runs:** Report 🔴 when the plan keeps a full training epoch, a long
+    regression suite, or another single run expected to exceed about 30 minutes
+    in the code stage without saying why, or repeats evidence a later stage or
+    leg already produces. Compare total verification time with the attempt
+    budget shown in the prompt.
+  - **Runtime placement:** Check that environments, caches, large downloads,
+    external checkouts and temporary files use the supplied `runtime_dir` or an
+    established external location, checkpoints and raw outputs `raw_data_dir`,
+    while reports, tables, figures and compact provenance stay in artifacts. Dataset path/hash references are
+    guidance; this check adds no required field or gate.
+  - **Judge substance:** A missing estimate or table alone is not a finding.
+- If the working tree (or an ancestor) contains
+  `<artifact-root>/spec/pipeline_state.yaml`, read `spec/prd.md` and check the plan
+  for drift from the stack, API contract, and data model.
+- Return per the dual return switch (`io.return`): pipeline call writes the full
+  review to the specified path; direct call returns it inline.
 
 ### Round Protocol
 
@@ -152,6 +147,18 @@ the defaults below.
 Entry: a durable `code-plan` plan check or a selected independent plan review. Quick
 work uses inline `plan-check-lite` instead, which keeps the same stance inside its
 smaller budget.
+
+### Check — what to look at
+
+Default criteria while verifying each step. The severity lines in the must layer name
+the fixed 🔴 cases; anything that must be fixed before execution is 🔴 per Output.
+
+- Do the files/functions/variables referenced in the plan actually exist?
+- Does the current code state match the plan's current-state analysis section?
+- Does the change order correctly reflect dependency relationships?
+- Are steps missing (caller updates, import fixes, schema/migration work)?
+- Are API, schema, types, callers, migrations, and side effects covered together,
+  and are side effects reflected in the risk section?
 
 ### Round Protocol
 

@@ -41,6 +41,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import session_board
 from .config import ui_text
 from .collectors import project_status
 from .explorer import pages, transcript
@@ -311,7 +312,9 @@ def read(cwd, routes=(), now=None):
             campaign = _campaign_name(folders[0])
             slot = os.path.relpath(os.path.join(folders[0], project_status.STATUS_NAMES[0]), root)
         # (11-21: the backlog document is on the same watch, so the panel's BACKLOG part is read again when it changes)
+        # (12-08: and the project's memo board, so an agent's edit is on the panel at once)
         watch = ([path] if path else []) + [folder.rstrip(os.sep) + os.sep for folder in folders] + [os.path.join(root, BACKLOG_NAME)]
+        watch.append(session_board.board_path(root))
         return {"word": word, "has_doc": path is not None, "campaign": campaign, "age": age,
                 "title": _title(word, campaign if path else "", age), "path": path or "",
                 "slot": slot, "watch": list(dict.fromkeys(watch))}
@@ -576,14 +579,15 @@ def _cut_row(segments, width):
     return transcript._cut([(transcript.clean(text), key) for text, key in segments], width)
 
 
-def _entry(rows, key=None, group=None, when=None, alt=None, text=None, more=None):
+def _entry(rows, key=None, group=None, when=None, alt=None, text=None, more=None, link=None):
     """One part of the screen.  ``key`` makes it a row the person can choose; ``group`` the heading it belongs to
     (the id of the group the host's open state is kept by); ``when="open"`` shows it only while that group is open;
     ``alt`` the rows shown instead while the group is open; ``text`` (the whole words of an item whose row was cut)
     is what the host sets in place of the cut row, wrapped, while the person has the item open; ``more`` (the backlog's
-    indented lines under an item) is the rows that stand under the item's row while the person has it open."""
+    indented lines under an item) is the rows that stand under the item's row while the person has it open; ``link``
+    (12-09, the memo board's item that ends in a link) makes Enter on it open that file (the host asks for it by the key)."""
     entry = {"rows": rows}
-    for name, value in (("key", key), ("group", group), ("when", when), ("alt", alt), ("text", text), ("more", more)):
+    for name, value in (("key", key), ("group", group), ("when", when), ("alt", alt), ("text", text), ("more", more), ("link", link)):
         if value:
             entry[name] = value
     return entry
@@ -696,6 +700,7 @@ BACKLOG_WORD = "BACKLOG"
 BACKLOG_READ_LIMIT = 1 << 20     # bytes of backlog.md read, at most: a longer file is read to here and says there is more (`+`)
 BACKLOG_DOC_LIMIT = 65536        # bytes of it the document read whole draws (as the status document's)
 PANEL_ITEMS = 3        # items each short list shows (the panel gives them up in its own order)
+BACKLOG_ITEMS = 5      # 12-02: the records tab's BACKLOG shows five
 PANEL_TEXT = 200       # characters of an item's title the panel keeps
 TITLE_TEXT = 600       # characters of a title the board's answer carries (to open a cut one in place)
 DETAIL_LINES = 12      # indented lines shown under one opened item
@@ -711,7 +716,7 @@ BACKLOG_WORDS = {"updated": "updated", "old": "old document", "none": "No backlo
 # is `task`; none, another value or two different values is no kind, drawn `TBD`), its state (`discuss`, `ready`, `waiting`; else none, `—`),
 # its one area (case and runs of blanks folded; the first name written is the group's name; none or two different is `No area`) and its date
 # (`YYYY-MM-DD`, a real one; else none, `—`); the optional `priority:` line (11-26, panel B) is the order the person gave (a positive whole number,
-# 1 first; else none: the panel does not choose the item).  A wrong value leaves that cell undecided and the document opens.
+# 1 first; else none: the panel puts the item after the ranked ones, the newest first).  A wrong value leaves that cell undecided and the document opens.
 KIND_MARKS = {"fix": "FIX", "task": "TASK", "note": "NOTE", None: "TBD"}
 KIND_STYLES = {"fix": "lvl_y", "task": "lvl_g", "note": "dim", None: "dim"}
 STATE_MARKS = {"discuss": "Discuss", "ready": "Ready", "waiting": "Waiting", None: "—"}
@@ -998,34 +1003,39 @@ def panel_items(parsed, first=PANEL_ITEMS):
     return items, total
 
 
-def panel_backlog_items(parsed, own, first=PANEL_ITEMS):
+def _panel_order(item):
+    """A job's place on the panel (12-03): its ``priority:`` (the smaller first; none after every ranked job), then its ``date:`` (the newest
+    first; none last), then the document's order."""
+    rank, day = item.get("priority"), item.get("date")
+    return (rank is None, rank or 0, day is None, -int(day.replace("-", "")) if day else 0, item["at"])
+
+
+def panel_backlog_items(parsed, own, first=BACKLOG_ITEMS):
     """``(items, total)`` of the backlog for the panel's rows (11-26, panel B; the person: "백로그는 사용자가 말한 우선순위로 최대 3개 정도만
-    띄우고"): only the items with a ``priority:`` line (a positive whole number: the order the person gave), the smallest first, the same
-    number in the document's order, ``first`` of them at most.  An item with no priority is never chosen (no date or Discuss fills a place):
-    with none the panel shows the part's head alone.
+    띄우고"; 12-03: "애초에 백로그에 최근것 + 중요도가 모두 고려되어야할것 같은데"): every item in ``_panel_order`` (the ranked ones, the
+    smallest ``priority:`` first, then the unranked ones; the newest first within each), ``first`` of them at most.
 
     Each item is ``{mark, kind, state, area, date, text, key}``: ``kind`` is ``fix``, ``task``, ``note`` or ``tbd``; ``state`` ``discuss``,
     ``ready``, ``waiting`` or ``""``; ``area`` the area's name or ``""``; ``date`` ``YYYY-MM-DD`` or ``""`` (the panel's drawing takes the
     four values as they are; the priority itself is not drawn, so it is not sent); ``key`` is the item's key on the board.  ``own`` is not
-    used: the order is the person's, the same for every folder."""
-    ranked = [row for row in _backlog_rows(parsed) if row[1].get("priority")]
-    chosen = sorted(ranked, key=lambda row: (row[1]["priority"], row[1]["at"]))[:first]
+    used: the order is the document's, the same for every folder."""
+    chosen = sorted(_backlog_rows(parsed), key=lambda row: _panel_order(row[1]))[:first]
     items = [{"mark": "", "kind": item["kind"] or "tbd", "state": item["state"] or "", "area": item["area"] or "", "date": item["date"] or "",
               "text": transcript.clean(item["text"])[:PANEL_TEXT], "key": key} for _campaign, item, key in chosen]
     return items, backlog_total(parsed)
 
 
 def panel_ranked_topics(parsed):
-    """One preview per named topic with a ranked item. Use its best rank and the first item at that rank."""
+    """One preview per named topic, placed by its first job in ``_panel_order`` (12-03: a topic with no ranked job follows, newest first)."""
     ranks = {}
     for group in parsed["groups"]:
         for item in group["items"]:
-            if item.get("topic") and item.get("priority"):
+            if item.get("topic"):
                 key = (group["name"], item["topic"])
-                order = (item["priority"], item["at"])
+                order = _panel_order(item)
                 if key not in ranks or order < ranks[key]:
                     ranks[key] = order
-    chosen = sorted(ranks, key=ranks.get)[:PANEL_ITEMS]
+    chosen = sorted(ranks, key=ranks.get)[:BACKLOG_ITEMS]
     rows = []
     for campaign, topic in chosen:
         title = topic
@@ -1047,7 +1057,7 @@ def _sign(path):
 
 
 def panel_lists(cwd, view, have=None, now=None):
-    """The panel's two short lists, ``{"status": …, "backlog": …}`` (``None`` where the folder has no artifact root).
+    """The panel's two short lists, ``{"status": …, "backlog": …}`` (12-08: and the BOARD head, ``board``) (``None`` where the folder has no artifact root).
 
     Each is ``{"same": True}`` where the document is the one ``have`` (the signs the host holds, ``{"status": s, "backlog": s}``)
     names, else ``{"sign", "items", "total"}`` read from it (``has_doc`` for the backlog: it is read and readable).  A
@@ -1071,7 +1081,7 @@ def panel_lists(cwd, view, have=None, now=None):
             out["status"] = {"sign": sign, "items": items, "total": total}
         own = own_folder(view)
         sign = _sign(backlog_path(root))
-        # (the sign names this window's folder too, as the read is asked for it; since 11-26 the order is the person's, the same for every folder)
+        # (the sign names this window's folder too, as the read is asked for it; since 12-03 the order is priority, then the newest, the same for every folder)
         sign = sign and f"{sign}|{own}"
         if sign is not None and have.get("backlog") == sign:
             out["backlog"] = {"same": True}
@@ -1086,10 +1096,15 @@ def panel_lists(cwd, view, have=None, now=None):
                 counts = backlog_counts(parsed)
                 topics = backlog_topics(parsed)
                 counts["topics"] = len(topics)
-                topic_rows = panel_ranked_topics(parsed) if topics else []
+                counts["items"] = total     # 12-02: the records tab's BACKLOG head, `topics · items`
+                topic_rows = panel_ranked_topics(parsed) if topics else None    # (12-03: a document with no topic shows its jobs)
             out["backlog"] = {"sign": sign, "has_doc": has, "items": items, "total": total, "more": more is True, "counts": counts}
             if topic_rows is not None:
                 out["backlog"]["topic_rows"] = topic_rows
+        # 12-08: the records tab's BOARD head (the memo board), read again only when the board changed (no board: nothing, unless one was held).
+        sign = _sign(session_board.board_path(root))
+        if sign is not None or "board" in have:
+            out["board"] = {"same": True} if sign is not None and have.get("board") == sign else {"sign": sign, **session_board.panel_value(root)}
         return out
     except Exception:  # noqa: BLE001 -- the panel draws on without its lists
         return None

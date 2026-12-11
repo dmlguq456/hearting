@@ -103,7 +103,8 @@ class ScopeTest(GitRepoCase):
         event.write_text(json.dumps({}))
         result = subprocess.run(
             ["python3", str(SCOPE.ROOT / "tools/release/ci_scope.py")], capture_output=True, text=True,
-            env=dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_EVENT_PATH=str(event)),
+            env=dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_EVENT_PATH=str(event),
+                     GITHUB_WORKFLOW_REF=""),  # not the Release request this run may itself be part of
         )
         self.assertEqual(result.returncode, 0)
         self.assertIn("full_tests=true\n", result.stdout)
@@ -211,6 +212,53 @@ class ValidatedTreeTest(GitRepoCase):
             with self.subTest(context):
                 self.calls.clear()
                 self.assertTrue(self.chosen(**context)[0])
+                self.assertEqual(self.calls, [])
+
+    RELEASE = "owner/repo/.github/workflows/release.yml@refs/heads/main"
+
+    def release_request(self, api=None, **context):
+        return self.chosen(api, **dict({"GITHUB_EVENT_NAME": "workflow_dispatch",
+                                        "GITHUB_WORKFLOW_REF": self.RELEASE}, **context))
+
+    def test_release_validation_of_main_reuses_the_tree_a_pr_run_proved(self):
+        self.assertEqual(self.release_request(), (False, f"validated-pr-tree:{self.tree}"))
+        self.assertIn(f"name=validated-tree-{self.tree}", self.calls[0])
+        # The called workflow's context is its caller's; the decision does not
+        # rest on which event name the call reports.
+        self.assertFalse(self.release_request(GITHUB_EVENT_NAME="workflow_call")[0])
+
+    def test_release_validation_without_a_proven_tree_stays_full(self):
+        def broken(path):
+            raise subprocess.CalledProcessError(1, "gh")
+        self.assertEqual(self.release_request(broken), (True, "explicit-full-validation"))
+        self.runs[11] = self.run_record(conclusion="failure")
+        self.assertEqual(self.release_request(), (True, "explicit-full-validation"))
+        self.artifacts = [self.artifact(11, tree="0" * 40)]
+        self.assertEqual(self.release_request(), (True, "explicit-full-validation"))
+        self.artifacts = []
+        self.assertEqual(self.release_request(), (True, "explicit-full-validation"))
+
+    def test_only_release_called_for_main_may_reuse_a_proven_tree(self):
+        workflows = "owner/repo/.github/workflows"
+        others = {
+            "manual Checks run": {"GITHUB_WORKFLOW_REF": f"{workflows}/checks.yml@refs/heads/main"},
+            "tag push": {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/tags/v1.0.1",
+                         "GITHUB_WORKFLOW_REF": f"{workflows}/release.yml@refs/tags/v1.0.1"},
+            "manual tag request": {"GITHUB_REF": "refs/tags/v1.0.1",
+                                   "GITHUB_WORKFLOW_REF": f"{workflows}/release.yml@refs/tags/v1.0.1"},
+            "tag ref with main's workflow": {"GITHUB_REF": "refs/tags/v1.0.1"},
+            "another branch": {"GITHUB_REF": "refs/heads/topic",
+                               "GITHUB_WORKFLOW_REF": f"{workflows}/release.yml@refs/heads/topic"},
+            "workflow file of another ref": {"GITHUB_WORKFLOW_REF": f"{workflows}/release.yml@refs/heads/topic"},
+            "another repository's release": {
+                "GITHUB_WORKFLOW_REF": "fork/repo/.github/workflows/release.yml@refs/heads/main"},
+            "no workflow ref": {"GITHUB_WORKFLOW_REF": ""},
+            "no repository": {"GITHUB_REPOSITORY": ""},
+        }
+        for name, context in others.items():
+            with self.subTest(name):
+                self.calls.clear()
+                self.assertEqual(self.release_request(**context), (True, "explicit-full-validation"))
                 self.assertEqual(self.calls, [])
 
     def test_pr_rebase_reuses_the_same_authenticated_tree_without_new_full_ci(self):

@@ -378,6 +378,9 @@ class RoundAdmission:
  # The observed manifest behind that digest, so a closure check can name the
  # exact paths that changed since the blocking verdict it closes.
  source_subject_manifest: tuple = ()
+ # The harness of the blocking review a closure check answers (its own row's
+ # `harness`); launch surfaces put it first while it can take the launch.
+ closure_harness: str | None = None
 
 
 def admit_round(route, node, jobs, *, owner_attempt_id=None, exclude_slug=None, exclude_attempt=None,
@@ -487,6 +490,10 @@ def admit_round(route, node, jobs, *, owner_attempt_id=None, exclude_slug=None, 
                 for status, meta in reversed(classified_rows) if meta.get("attempt_id") == last_verdict_id), None)
  moved = bool(source_subject_digest and judged and judged != source_subject_digest and not unmet
               and node.get("id") in one_shot_review_node_ids(route))
+ # A closure check goes back to the harness whose review blocked (CONVENTIONS §1.1).
+ blocking = (REVIEW_ROUND_CAP.open_blocking_verdict(classified_rows, node.get("worker_type")
+             or ("review" if node.get("kind")=="review-worker" else "test"))
+             if budget.round_kind == "closure-check" else None)
  return RoundAdmission(
   budget=budget,
   auto_revisions=auto_revisions if record_auto_revisions else (),
@@ -501,6 +508,7 @@ def admit_round(route, node, jobs, *, owner_attempt_id=None, exclude_slug=None, 
                        and (unmet or superseded or budget.closure_check_used or moved)),
   source_subject_digest=source_subject_digest,
   source_subject_manifest=source_subject_manifest,
+  closure_harness=(blocking or {}).get("harness") or None,
  )
 
 

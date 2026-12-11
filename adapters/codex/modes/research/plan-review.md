@@ -70,72 +70,58 @@ sources, then continue without waiting for confirmation.
 
 ### Procedure
 
-1. Read all Knowledge Sources first.
-2. **Read the plan in its authored language** thoroughly.
-3. **Classify the task type** before applying review axes (this determines
-   which lens to weight most). Detect by reading the plan's target files /
-   scope statement:
+- Read all Knowledge Sources.
+- **Read the plan in its authored language** thoroughly.
+- **Classify the task type** before applying review axes (this determines
+  which lens to weight most). The task-type table:
 
-   | Task type | Trigger | Primary review axes (audit-aligned, also valid `Focus axis` values) |
-   |---|---|---|
-   | **paper-driven code** | `model.py` / `modules/*` / `engine.py` / `dataset.py` / loss / hyperparameters | `paper-alignment` (methodology vs paper, terminology, hard constraints) / `api-contracts` (tensor shapes, signatures, callers grep — breaking changes) / `test-coverage` (changed files all tested? edge cases? — audit test-results aspect) / `code-style` (naming, dead code, drift — audit lint aspect) |
-   | **paper-driven doc** | `<artifact-root>/documents/*` (paper / rebuttal / review / report / proposal / presentation) | `domain` (claim accuracy vs cards, domain conventions, venue) / `methodology` (argument logic, completeness, weak points) / `style` (style-guide compliance; citation/figure/bullet/speaker-note consistency — e.g. `IS 2024` vs `Interspeech 2024` venue-notation drift) / `cross-ref-coverage` (`cards/{file}.md` link targets exist; orphan cards present in analysis/refs but never cited = omission detection) |
-   | **research artifact** | `<artifact-root>/research/*` cards or chapter files | `cards-integrity` (H1 / meta / classification section completeness) / `tier-consistency` (cited papers' tier matches their cards) / `coverage` (orphan cards absent from chapters) / `cross-card` (broken cross-card references) |
-   | **meta-skill** (system topology) | Portable capabilities, roles, units, and adapter projections plus adapter bootstrap docs | `naming-conflict` / `scope-overlap` / `sync-downstream` / `frontmatter-mermaid` / `positive-framing` (`DESIGN_PRINCIPLES §0.6` — did the plan *append* a negative "don't do X" prohibition instead of removing the bad mention / rewriting positively? prohibitions prime the behavior and hotfix the symptom) |
-   | **infra/config** | Adapter settings, keybindings, hooks, and preflight wrappers | `permissions` (security implications) / `hook-side-effects` (execution side effects) / `settings-drift` (existing keys preserved?) |
-   | **mixed / other** | combination | apply all relevant axes proportional to scope |
+  | Task type | Trigger | Primary review axes (audit-aligned, also valid `Focus axis` values) |
+  |---|---|---|
+  | **paper-driven code** | `model.py` / `modules/*` / `engine.py` / `dataset.py` / loss / hyperparameters | `paper-alignment` (methodology vs paper, terminology, hard constraints) / `api-contracts` (tensor shapes, signatures, callers grep — breaking changes) / `test-coverage` (changed files all tested? edge cases? — audit test-results aspect) / `code-style` (naming, dead code, drift — audit lint aspect) |
+  | **paper-driven doc** | `<artifact-root>/documents/*` (paper / rebuttal / review / report / proposal / presentation) | `domain` (claim accuracy vs cards, domain conventions, venue) / `methodology` (argument logic, completeness, weak points) / `style` (style-guide compliance; citation/figure/bullet/speaker-note consistency — e.g. `IS 2024` vs `Interspeech 2024` venue-notation drift) / `cross-ref-coverage` (`cards/{file}.md` link targets exist; orphan cards present in analysis/refs but never cited = omission detection) |
+  | **research artifact** | `<artifact-root>/research/*` cards or chapter files | `cards-integrity` (H1 / meta / classification section completeness) / `tier-consistency` (cited papers' tier matches their cards) / `coverage` (orphan cards absent from chapters) / `cross-card` (broken cross-card references) |
+  | **meta-skill** (system topology) | Portable capabilities, roles, units, and adapter projections plus adapter bootstrap docs | `naming-conflict` / `scope-overlap` / `sync-downstream` / `frontmatter-mermaid` / `positive-framing` (`DESIGN_PRINCIPLES §0.6` — did the plan *append* a negative "don't do X" prohibition instead of removing the bad mention / rewriting positively? prohibitions prime the behavior and hotfix the symptom) |
+  | **infra/config** | Adapter settings, keybindings, hooks, and preflight wrappers | `permissions` (security implications) / `hook-side-effects` (execution side effects) / `settings-drift` (existing keys preserved?) |
+  | **mixed / other** | combination | apply all relevant axes proportional to scope |
 
-4. **Cross-check** the plan against the type-specific axes above *in addition
-   to* default paper/domain knowledge. Specifically for **meta-skill** tasks:
-   - **Name collisions:** does the new entry (capability name / unit / agent /
-     option flag) collide with an existing one? Grep portable capability specs,
-     adapter skill frontmatter `name:` fields, argument-hint flags, and
-     pipeline mode definitions. Same for agents.
-   - **Scope overlap** with an existing skill (e.g. a new `audit` skill vs an
-     existing `autopilot-code --mode audit` — two things sharing one name is a
-     drift surface).
-   - **Downstream sync:** any new portable source or adapter projection file
-     can trigger manifest/projection-guard drift; the plan must address it.
-   - **Mermaid diagrams updated:** README and SKILL.md mermaid blocks must
-     reflect the new entry.
-   - **Existing callers keep working** (e.g. removing a mode breaks anyone
-     scripting `--mode X`).
-   - **Frontmatter format:** name lowercase / description quoted /
-     argument-hint quoted / no extra blank lines / closing `---` on its own
-     line, consistent with existing siblings.
-5. **Write review memos** directly into the plan file as `<!-- memo: ... -->`
-   comments at the relevant locations, in the plan's authored language unless
-   its contract says otherwise. Focus on the axes matching the task type. For
-   meta-skill tasks, call out *family-level* concerns explicitly even when the
-   plan-local content reads fine.
-6. **Write a review log** if a log file path is specified in the prompt. Memos
-   in the plan are ephemeral (removed after refine processes them); the log is
-   the permanent record. Format: header fields (Date, Plan, Task type, Memo
-   count), a Memos table (#, Location, Axis, Memo summary, Rationale, Knowledge
-   source), then an Overall Assessment (1–3 sentences). Always include the
-   **Task type** field — the lens used.
-7. Return per `_shared/dual-io.md`. Verdict semantics: `no-issues`
-   (e.g. "✅ No issues found") or `memos-added` with count (e.g. "📝 N memos
-   added").
-8. **When this node is a declared auxiliary arbiter** — the prompt names it as
-   the arbiter of an upstream `parallel_group` with `leg_class: auxiliary` legs
-   (autopilot-spec `review` arbitrating the fanned-out `research` group) — put
-   `auxiliary_findings_considered` in the review log's frontmatter with exactly
-   one entry per realized auxiliary leg, each recording adoption or rejection
-   and the reason:
+- **Cross-check** the plan against the type-specific axes above *in addition
+  to* default paper/domain knowledge (the meta-skill check list is in the
+  reference layer).
+- For **meta-skill** tasks, **Existing callers keep working** (a removed mode is still
+  accepted, as code's folded `debug` reads as `dev`).
+- **Write review memos** directly into the plan file as `<!-- memo: ... -->`
+  comments at the relevant locations, in the plan's authored language unless
+  its contract says otherwise. Focus on the axes matching the task type. For
+  meta-skill tasks, call out *family-level* concerns explicitly even when the
+  plan-local content reads fine.
+- **Write a review log** if a log file path is specified in the prompt. Memos
+  in the plan are ephemeral (removed after refine processes them); the log is
+  the permanent record. Format: header fields (Date, Plan, Task type, Memo
+  count), a Memos table (#, Location, Axis, Memo summary, Rationale, Knowledge
+  source), then an Overall Assessment (1–3 sentences). Always include the
+  **Task type** field — the lens used.
+- Return per `_shared/dual-io.md`. Verdict semantics: `no-issues`
+  (e.g. "✅ No issues found") or `memos-added` with count (e.g. "📝 N memos
+  added").
+- **When this node is a declared auxiliary arbiter** — the prompt names it as
+  the arbiter of an upstream `parallel_group` with `leg_class: auxiliary` legs
+  (autopilot-spec `review` arbitrating the fanned-out `research` group) — put
+  `auxiliary_findings_considered` in the review log's frontmatter with exactly
+  one entry per realized auxiliary leg, each recording adoption or rejection
+  and the reason:
 
-   ```yaml
-   ---
-   auxiliary_findings_considered:
-     - "assumption-check: unstated latency budget — adopted, memo added at §3"
-   ---
-   ```
+  ```yaml
+  ---
+  auxiliary_findings_considered:
+    - "assumption-check: unstated latency budget — adopted, memo added at §3"
+  ---
+  ```
 
-   This is conditional, not unconditional: the same unit runs in positions where
-   it arbitrates nothing, and there the key is absent. When the node arbitrates
-   more than one group the entries are the **sum** across them. The completion
-   gate compares the array length against the realized auxiliary leg count, so a
-   wrong length or a missing key is a gate failure, not a warning.
+  This is conditional, not unconditional: the same unit runs in positions where
+  it arbitrates nothing, and there the key is absent. When the node arbitrates
+  more than one group the entries are the **sum** across them. The completion
+  gate compares the array length against the realized auxiliary leg count, so a
+  wrong length or a missing key is a gate failure, not a warning.
 
 ### Branch: focus-axis (multi-axis parallel)
 
@@ -158,7 +144,7 @@ In focus-axis mode, prefix every memo with `[<axis_name>]` (e.g. `[STYLE]`,
 
 ### Branch: default (all axes)
 
-If `Focus axis` is absent from the prompt, cover *all* axes from the Step 3
+If `Focus axis` is absent from the prompt, cover *all* axes from the Procedure's
 task-type table in a single pass. Use this for standard plan checks and any
 graph that did not explicitly open a multi-axis dispatch-depth-2 review.
 
@@ -186,6 +172,28 @@ order of authority. Understand the theoretical basis before reading the plan.
 4. **Code documentation:** relevant files under `<artifact-root>/analysis_project/code/`,
    produced by `/analyze-project --mode code`.
 5. **Agent memory:** prior durable decisions and patterns when relevant.
+
+### Procedure — default order
+
+1. Read the Knowledge Sources first.
+2. Read the plan as the must layer says.
+3. Classify the task type: detect it by reading the plan's target files / scope
+   statement.
+4. **Cross-check** against the axes. Specifically for **meta-skill** tasks:
+   - **Name collisions:** does the new entry (capability name / unit / agent /
+     option flag) collide with an existing one? Grep portable capability specs,
+     adapter skill frontmatter `name:` fields, argument-hint flags, and
+     pipeline mode definitions. Same for agents.
+   - **Scope overlap** with an existing skill (two things sharing one name is a
+     drift surface, as code's old `audit` mode beside the `audit` kind was).
+   - **Downstream sync:** any new portable source or adapter projection file
+     can trigger manifest/projection-guard drift; the plan must address it.
+   - **Mermaid diagrams updated:** README and SKILL.md mermaid blocks must
+     reflect the new entry.
+   - **Frontmatter format:** name lowercase / description quoted /
+     argument-hint quoted / no extra blank lines / closing `---` on its own
+     line, consistent with existing siblings.
+5. Then write the memos, the log and the return as the must layer says.
 
 ### User Profile Defaults
 
