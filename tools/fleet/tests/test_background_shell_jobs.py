@@ -5,8 +5,10 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -1532,6 +1534,106 @@ class BackgroundShellJobsTests(unittest.TestCase):
         static_file = shell_jobs.correlate_output_writers(
             exact, [], namespace=namespace, root_pid=pid)
         self.assertEqual(static_file["process_state"], "unknown")
+
+    def test_wrapper_shell_only_writer_is_exact_evidence(self):
+        # 12-11 second cause: `sh -c 'sleep 30 > inner.out'` with the shell's
+        # own stdout on the session output file. exec_children descends past
+        # the wrapper to the leaf (sleep), which never holds the output file;
+        # the verified wrapper ancestor does, and that is exact evidence.
+        # Once the wrapper ends the job is down again, and a chain rooted at
+        # another session never binds.
+        if not os.path.isdir("/proc"):
+            self.skipTest("requires /proc")
+        output = self.root / "wrapper-held.output"
+        inner_out = self.root / "inner.out"
+        output_handle = open(output, "wb")
+        wrapper = None
+        leaf_pid = None
+        try:
+            wrapper = subprocess.Popen(
+                ["sh", "-c", "sleep 30 > '%s'" % inner_out],
+                stdout=output_handle, stderr=subprocess.DEVNULL)
+            root_pid = os.getpid()
+            root_start = shell_jobs._proc_start(root_pid)
+            namespace = shell_jobs._pid_namespace(root_pid)
+            leaf = None
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                tree = procscan.proc_tree()
+                kids = procscan.children_index(tree)
+                candidates = procscan.exec_children(
+                    root_pid, tree=tree, kids=kids, min_age=0,
+                    expected_start=root_start)
+                leaf = next(
+                    (item for item in candidates
+                     if wrapper.pid in [step["pid"] for step in item.get("ancestry", [])]
+                     and item["pid"] != wrapper.pid),
+                    None)
+                if leaf is not None:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(leaf, "exec_children never descended past the wrapper shell")
+            leaf_pid = leaf["pid"]
+            self.assertFalse(shell_jobs._fd_is_writer(leaf_pid, str(output)))
+            self.assertTrue(shell_jobs._fd_is_writer(wrapper.pid, str(output)))
+
+            now = time.time()
+            job = {
+                "harness": "claude", "session_id": "sid-wrapper", "attempt_id": None,
+                "source_generation": "gen-wrapper", "source_locator": "/tmp/wrapper.jsonl",
+                "native_id": "task-wrapper", "native_status": "acknowledged",
+                "background_state": "confirmed", "background_source": "native-task-id",
+                "current_generation_valid": True, "current_execution_state": "unknown",
+                "current_execution_reason": "background-acknowledgement-is-not-execution-proof",
+                "started_at": now - 120, "output_path": str(output),
+                "process_state": "unknown", "output_coverage": "sampled",
+            }
+            tree = procscan.proc_tree()
+            kids = procscan.children_index(tree)
+            seen = shell_jobs.observe_jobs(
+                [job], now=now, parent_pid=root_pid, parent_start=root_start,
+                tree=tree, kids=kids)
+            self.assertEqual(seen[0]["process_state"], "alive")
+            self.assertEqual(seen[0]["current_execution_state"], "running")
+            self.assertEqual(seen[0]["process_identity"]["pid"], wrapper.pid)
+
+            foreign_root = root_pid + 424242
+            foreign = {
+                "pid": leaf_pid, "root_pid": foreign_root,
+                "proc_start": leaf["proc_start"], "ownership_verified": True,
+                "ancestry": [{"pid": foreign_root, "ppid": 0, "start": "1"},
+                             {"pid": wrapper.pid, "ppid": foreign_root,
+                              "start": shell_jobs._proc_start(wrapper.pid)},
+                             {"pid": leaf_pid, "ppid": wrapper.pid,
+                              "start": leaf["proc_start"]}],
+            }
+            bound = shell_jobs.correlate_output_writers(
+                job, [foreign], namespace=namespace, root_pid=root_pid)
+            self.assertEqual(bound["process_state"], "unknown")
+            self.assertEqual(bound["process_reason"], "exact-writer-not-observed")
+
+            wrapper.kill()
+            wrapper.wait(timeout=10)
+            os.kill(leaf_pid, signal.SIGKILL)
+            tree = procscan.proc_tree()
+            kids = procscan.children_index(tree)
+            gone = shell_jobs.observe_jobs(
+                [job], now=now + 1, parent_pid=root_pid, parent_start=root_start,
+                tree=tree, kids=kids)
+            self.assertEqual(gone[0]["process_state"], "dead")
+            self.assertNotEqual(gone[0]["current_execution_state"], "running")
+        except OSError as exc:
+            self.skipTest("cannot spawn the wrapper-shell fixture: %s" % exc)
+        finally:
+            output_handle.close()
+            if wrapper is not None and wrapper.poll() is None:
+                wrapper.kill()
+                wrapper.wait(timeout=10)
+            if leaf_pid is not None:
+                try:
+                    os.kill(leaf_pid, signal.SIGKILL)
+                except OSError:
+                    pass
 
     def test_previous_writer_death_requires_same_observer_positive_evidence(self):
         path = self.root / "previous-writer.log"

@@ -1782,7 +1782,15 @@ def _fd_is_writer(pid, output_path):
 
 
 def correlate_output_writers(job, candidates, *, namespace=None, root_pid=None):
-    """Bind a job only to a writable FD on an exact, identity-checked descendant."""
+    """Bind a job only to a writable FD on an exact, identity-checked descendant.
+
+    The candidate itself is preferred, but a verified ancestor in its chain
+    (root excluded) that holds the writable FD also counts: a wrapping shell
+    (``zsh -c 'cmd > out'``) keeps the session's output file on its own stdout
+    while the inner command's stdout is redirected elsewhere, so the leaf
+    candidate never holds it. Every ancestor tested here passed the same
+    start-time and namespace checks as the candidate above.
+    """
     path = job.get("output_path") if isinstance(job, dict) else None
     if not isinstance(path, str) or not path:
         return {"process_state": "unknown", "process_reason": "no-exact-output-writer-locator"}
@@ -1835,11 +1843,32 @@ def correlate_output_writers(job, candidates, *, namespace=None, root_pid=None):
                 value.value != namespace for value in ancestry_namespaces):
             observation_gaps.append("candidate-namespace-mismatch")
             continue
-        if _fd_is_writer(pid, path):
-            matched.append({"pid": pid, "start": str(start),
-                            "namespace": current_namespace.value,
-                            "observer_context": _observer_context().value,
-                            "ancestry": candidate.get("ancestry")})
+        # Chain deepest-first: the candidate, then its verified ancestors
+        # (excluding the session root at ancestry[0]). A wrapping shell can
+        # be the only process holding the output file writable.
+        chain = [(pid, str(start))]
+        for item in reversed(ancestry[1:-1]):
+            anc_pid = item.get("pid") if isinstance(item, dict) else None
+            anc_start = item.get("start") if isinstance(item, dict) else None
+            if not anc_pid or not anc_start:
+                observation_gaps.append("ancestry-start-unavailable")
+                continue
+            anc_observation = _observe_proc_value(anc_pid, "start")
+            if anc_observation.state != "observed":
+                observation_gaps.append("ancestry-start-" + anc_observation.state + ":" +
+                                        str(anc_observation.reason))
+                continue
+            if anc_observation.value != str(anc_start):
+                observation_gaps.append("ancestry-generation-mismatch")
+                continue
+            chain.append((anc_pid, anc_observation.value))
+        for chain_pid, chain_start in chain:
+            if _fd_is_writer(chain_pid, path):
+                matched.append({"pid": chain_pid, "start": chain_start,
+                                "namespace": current_namespace.value,
+                                "observer_context": _observer_context().value,
+                                "ancestry": candidate.get("ancestry")})
+                break
     if len(matched) == 1:
         identity = matched[0]
         _bounded(_VERIFIED_PROCESSES, _job_key(job), identity, _JSONL_LIMIT * 8)
