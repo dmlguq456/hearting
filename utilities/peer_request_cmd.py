@@ -478,11 +478,26 @@ def _abort_handed_request(request_id, entry):
         pr.cancel(request_id)
 
 
+def _recipient_ended(recipient):
+    """True only on the runtime's own proof the recipient session has ended
+    (`peer_steward_native.native_lifetime`: the steward end receipt / process
+    proof, herdr rows and the native census). Live and unknown both queue the
+    notice as before; an unreadable proof is unknown, never ended."""
+    try:
+        from peer_steward_native import native_lifetime
+        return native_lifetime(recipient.get("harness"), recipient.get("session_id")) == "ended"
+    except Exception:  # noqa: BLE001 -- unknown queues the notice (the safe side)
+        return False
+
+
 def _notify_handed_cancel(steward, me, record):
     request_id, cancel = record["id"], record["cancel"]
     if cancel["notice_ref"] or _handed_over(steward, record):
         return
     recipient = pr.current_recipient(record)
+    if _recipient_ended(recipient):
+        pr.set_cancel_notice(request_id, "", skipped="no-receiver")
+        return
     revision = record["revisions"][-1]["n"] if record["revisions"] else 1
     body = "요청 %s 취소: %s" % (request_id, cancel["reason"] or record["title"])
     _send(steward, _label(steward, recipient), body, recipient, pr.request_seal(request_id, revision, "cancel"),
@@ -733,6 +748,14 @@ def _cancel(args, steward, me):
         print("%s state=cancelled notice=not-needed" % head)
         return 0
     recipient = pr.current_recipient(record)
+    if _recipient_ended(recipient):
+        # No receiver stands behind this address any more (a confirmed
+        # successor would already be `recipient`): queueing the notice would
+        # leave it waiting in front of a closed session. The cancel itself is
+        # recorded; the reply says why no notice follows.
+        pr.set_cancel_notice(request_id, "", skipped="no-receiver")
+        print("%s state=cancelled notice=no-receiver reason=recipient-session-ended" % head)
+        return 0
     revision = record["revisions"][-1]["n"] if record["revisions"] else 1
     body = "요청 %s 취소: %s" % (request_id, reason or record.get("title", ""))
     line = pr.render_line(record, "cancel")
