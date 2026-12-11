@@ -2512,7 +2512,7 @@ def pin_handoff_continuation(route, path, jobs, outcome):
 
 
 def _advance(route, path, jobs, result, *, wait=False, interview=None, answers=None,
-             decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time):
+             decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time, compose_argv=None):
     """Advance preparation once; repeating this call creates no duplicate job."""
     request = continuation_work_request(route, jobs)
     path, jobs = Path(path).resolve(), Path(jobs).resolve()
@@ -2544,7 +2544,8 @@ def _advance(route, path, jobs, result, *, wait=False, interview=None, answers=N
             UC.restore_closure(path, set_aside)
     try:
         receipt = _advance_open(route, path, jobs, result, request, resume, wait=wait, interview=interview,
-                                answers=answers, decision=decision, run=run, sleep=sleep, clock=clock)
+                                answers=answers, decision=decision, run=run, sleep=sleep, clock=clock,
+                                compose_argv=compose_argv)
     except BaseException:
         with contextlib.suppress(Exception):
             keep_closure()
@@ -2555,14 +2556,14 @@ def _advance(route, path, jobs, result, *, wait=False, interview=None, answers=N
 
 
 def _advance_open(route, path, jobs, result, request, resume, *, wait, interview, answers, decision, run, sleep,
-                  clock):
+                  clock, compose_argv=None):
     """`_advance` past a reopening: settle a closed route, or prepare and start what the route runs next."""
     from dispatch_notice_state import closed_outcome
     closed = closed_outcome(path, route)
     if closed and closed.get("autoclose"):
         # The runtime closed this route after it sat unused (route_autoclose.py).
         # Nothing to repair: the same work starts again as a new route.
-        command = _compose_again(route)
+        command = _compose_again(route, jobs=jobs)
         return {**result, "state": "autoclosed", "reason": "route-closed-automatically",
                 "required_action": "compose-again", "outcome": closed, "resume_command": command,
                 "parent_next": "compose", "parent_next_command": command,
@@ -2688,7 +2689,8 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                 "artifact_env": prepare_route_artifact_env(path, start=True, jobs=jobs, require_cycle=False)}
     leg = unit_leg(route)
     if leg is not None:
-        result = _advance_unit(route, path, jobs, result, leg, wait=wait, run=run, sleep=sleep, clock=clock)
+        result = _advance_unit(route, path, jobs, result, leg, wait=wait, run=run, sleep=sleep, clock=clock,
+                               compose_argv=compose_argv)
         return _with_next_leg(route, result)
     rows = _rows(jobs)
     existing_owner = _slot(route, "owner", rows, jobs)
@@ -3113,7 +3115,7 @@ def _unit_stop(row, capacity=False) -> str:
     return ""
 
 
-def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, resumed=False):
+def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, resumed=False, compose_argv=None):
     """Start the one leg of a unit route, or report where it is; repeating this launches nothing twice.
 
     There is no owner and no gate: the depth-0 session launches the worker with the brief, the shared
@@ -3143,9 +3145,11 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
         reason = _launch_failure_reason(launch) if launch else "-"
         if reason == "-":
             reason = str(rows[aid][1].get("note") or "-").removeprefix("dead-")
+        command = (_compose_as_given(route, compose_argv) if compose_argv is not None
+                   else _compose_again(route, jobs=jobs))
         return {**result, "state": "needs-attention", "reason": "unit-launch-not-started",
                 "launch_reason": reason, "unit_attempt_id": aid, "required_action": "compose-again",
-                "parent_next": "compose", "parent_next_command": _compose_again(route),
+                "parent_next": "compose", "parent_next_command": command,
                 "next_step": f"The unit worker did not start ({reason}); nothing ran and nothing failed. To run "
                     "the same unit, run parent_next_command (a new route; this one stays as it ended)."}
     attempts, caller = {aid}, rows[aid][1].get("caller_attempt_id")
@@ -3190,7 +3194,7 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
             if step.get("state") in {"running", "reused"}:
                 # Follow the admitted row with the remaining wait window, even if its result came back immediately.
                 return _advance_unit(route, path, jobs, result, leg, wait=wait, run=run, sleep=sleep,
-                                     clock=clock, resumed=True)
+                                     clock=clock, resumed=True, compose_argv=compose_argv)
             if step.get("reason") == "replacement-capacity-wait":
                 return _capacity_pause({**result, "result": outcome}, step, resume, unit=True)
             if step.get("state") == "needs-attention":
@@ -3207,7 +3211,8 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
                             f"{step['reason']}. " + (elsewhere or step.get("retry_when") or step.get("next_step")
                             or "Inspect the unit recovery receipt before continuing this route.")}
         # Ordinary failed or missing results keep the existing inspection and compose path.
-        command = _compose_again(route)
+        command = (_compose_as_given(route, compose_argv) if compose_argv is not None
+                   else _compose_again(route, jobs=jobs))
         return {**result, "state": "needs-attention", "reason": "unit-outcome-needs-inspection",
                 "result": outcome, "required_action": "compose-again", "parent_next": "compose",
                 "parent_next_command": command,
@@ -3604,10 +3609,16 @@ def _saved_task(route) -> Path:
     return task
 
 
-def _compose_again(route) -> str:
+def _compose_again(route, jobs=None) -> str:
     """The compose command that starts an automatically closed route's work again: the same shape,
-    stages, intensity, pins and plan reference the closed route was sealed with."""
+    stages, intensity, pins and plan reference the closed route was sealed with.
+
+    A record-free route's artifact root is its scratch root: naming it again with `--artifact-root` would
+    rebuild a recorded route there, so the scratch form (`--ephemeral`, the sealed profile and the jobs
+    the start resolved) is rebuilt instead."""
     task = _saved_task(route)
+    import unit_ephemeral
+    scratch = unit_ephemeral.is_scratch_root(Path(route.get("artifact_root", "")))
     selection = route.get("selection") if isinstance(route.get("selection"), dict) else {}
     shape = selection.get("shape") or ("direct" if route.get("effective_intensity") == "direct" else "staged")
     # The form is read from the nodes, not the recorded word: `compose --shape solo --signal ...` sealed a
@@ -3629,8 +3640,9 @@ def _compose_again(route) -> str:
         named += ["--field", route["field"]]  # a field the person named stays with the work
     argv = [sys.executable, entrypoint(ROOT, "utilities/capability-route.py"), "compose",
             "--slug", str(route.get("slug") or route["route_id"]), *named, "--shape", shape,
-            "--cwd", route["cwd"], "--artifact-root", route["artifact_root"],
-            "--prompt-file", str(task), "--start"]
+            "--cwd", route["cwd"]]
+    argv += ["--ephemeral"] if scratch else ["--artifact-root", route["artifact_root"]]
+    argv += ["--prompt-file", str(task), "--start"]
     if RESOURCE_RESUME.route_selected(route):
         argv += ["--graph", "resume-run,run-verify"]
     elif shape == "staged" and ((route.get("composed_recipe") or {}).get("compose") or {}).get("graph"):
@@ -3643,9 +3655,20 @@ def _compose_again(route) -> str:
         if intensity.get("source") == "explicit" and intensity.get("signal") in {
                 "direct", "quick", "standard", "strong", "thorough", "adversarial"}:
             argv += ["--intensity", intensity["signal"]]
+    if scratch:
+        # Only a profile the person named for this unit's own node is rebuilt (`--profile` seals that key);
+        # an exceptional profile is the given-argv path's to keep (`_compose_as_given`).
+        explicit = route.get("explicit_profiles")
+        leg = unit_leg(route)
+        if isinstance(explicit, dict) and leg is not None:
+            import model_profile
+            if explicit.get(leg["id"]) in model_profile.PORTABLE_PROFILES:
+                argv += ["--profile", explicit[leg["id"]]]
+        if jobs is not None:
+            argv += ["--jobs", str(jobs)]
     for token in RP.pin_tokens(route_authority.route_in_force(route).get("selection_pins")):
         argv += ["--pin", token]
-    if route.get("route_plan") is not None:
+    if route.get("route_plan") is not None and not scratch:
         sealed = route["route_plan"]
         argv += ["--route-plan", f"{Path(route['artifact_root']).resolve() / sealed['decision']}#{sealed['index']}"]
     if route.get("campaign_key"):
@@ -3734,7 +3757,8 @@ def start_work(route, path, jobs, *, wait=False, interview=None, answers=None,
               file=sys.stderr)
     try:
         result = _advance(route, path, jobs, result, wait=wait, interview=interview,
-                          answers=answers, decision=decision, run=run, sleep=sleep, clock=clock)
+                          answers=answers, decision=decision, run=run, sleep=sleep, clock=clock,
+                          compose_argv=compose_argv)
     except (OSError, ValueError) as exc:
         preparation_failed = str(exc).startswith("source-worktree-preparation-failed:")
         result = {**result, "state": "needs-attention",

@@ -306,6 +306,107 @@ class CalledResultTest(U.UnitLegBase):
         sealed.assert_not_called()
 
 
+class EphemeralComposeAgainTest(U.UnitLegBase):
+    """A record-free unit route that ended without a pass (or never started): the receipt's compose-again
+    command is the compose it was given -- `--ephemeral`, its profile, its `--jobs` and its pins kept, and
+    no `--artifact-root` naming the scratch root. With no given argv (a `start --wait` poll) the command is
+    rebuilt from the sealed route, which carries the same pieces except the jobs the start resolved."""
+
+    REASON = "opencode-runtime-inspection-failed"
+
+    def setUp(self):
+        super().setUp()
+        self.jobs = Path(self.root) / "jobs.log"
+        self.jobs_str = str(self.jobs.resolve())
+        self.argv = ["compose", "--start", "--unit", "qa/code-review", "--ephemeral", "--profile", "deep",
+                     "--jobs", self.jobs_str, "--pin", "worker=claude", "--prompt-file", "-"]
+
+    def scratch_route(self):
+        scratch = unit_ephemeral.scratch_root(self.root)
+        self.assertTrue(unit_ephemeral.is_scratch_root(scratch), scratch)
+        route = R.compose_route(capability=None, capability_mode=None, shape=None, graph=None, slug="unit-eph",
+                                cwd=R.ROOT, artifact_root=str(scratch), spec_read="fixture", unassigned=True,
+                                unit="qa/code-review", profile="deep",
+                                registered_headless_evidence=T.registered_headless(),
+                                work_request={"text": U.BRIEF, "owner_harness": None})
+        path = Path(L.admit_runtime_route(scratch, route).route_file)
+        return route, path
+
+    def follow_attention(self, route, path, compose_argv=None):
+        self.jobs.write_text(self.leg_row(route, path, status="done"))
+        outcome = {"attempt_id": W.attempt_id(route, "unit"), "classification": "attention"}
+        with mock.patch.object(W, "default_parent_session_id", return_value="parent"), \
+                mock.patch.object(W, "join_selected_attempts", return_value={"state": "ready", "children": []}), \
+                mock.patch.object(W, "_outcome", return_value=outcome):
+            return W.start_work(route, path, self.jobs, wait=True, run=lambda *a, **k: None,
+                                sleep=lambda _s: None, compose_argv=compose_argv)
+
+    def pairs(self, argv):
+        return [argv[i:i + 2] for i in range(len(argv) - 1)]
+
+    def test_the_given_ephemeral_compose_is_kept_when_the_worker_ended_without_a_pass(self):
+        route, path = self.unit_route(profile="deep")
+        result = self.follow_attention(route, path, compose_argv=self.argv)
+        self.assertEqual((result["state"], result["reason"]), ("needs-attention", "unit-outcome-needs-inspection"))
+        argv = shlex.split(result["parent_next_command"])
+        self.assertIn("--ephemeral", argv, result["parent_next_command"])
+        self.assertNotIn("--artifact-root", argv, result["parent_next_command"])
+        for pair in (["--profile", "deep"], ["--jobs", self.jobs_str], ["--pin", "worker=claude"],
+                     ["--unit", "qa/code-review"]):
+            self.assertIn(pair, self.pairs(argv), result["parent_next_command"])
+        brief = Path(argv[argv.index("--prompt-file") + 1])
+        self.assertEqual(brief, W._saved_task(route))
+        self.assertEqual(brief.read_text(), U.BRIEF)
+
+    def test_a_scratch_route_rebuilds_the_ephemeral_compose_without_the_given_argv(self):
+        route, path = self.scratch_route()
+        explicit = route.get("explicit_profiles") or {}
+        self.assertEqual(explicit.get(W.unit_leg(route)["id"]), "deep", explicit)
+        result = self.follow_attention(route, path)
+        self.assertEqual((result["state"], result["reason"]), ("needs-attention", "unit-outcome-needs-inspection"))
+        command = result["parent_next_command"]
+        argv = shlex.split(command)
+        self.assertIn("--ephemeral", argv, command)
+        self.assertNotIn("--artifact-root", argv, command)
+        for pair in (["--profile", "deep"], ["--jobs", self.jobs_str], ["--unit", "qa/code-review"]):
+            self.assertIn(pair, self.pairs(argv), command)
+        # The rebuilt command is one compose accepts as record-free (under test isolation only: the
+        # ephemeral branch makes the scratch root it runs in).
+        explain = argv[:argv.index("--start")] + argv[argv.index("--start") + 1:] + ["--explain"]
+        done = subprocess.run(explain, text=True, capture_output=True, check=False, cwd=str(R.ROOT),
+                              env={**F.clean_environment(), "AGENT_HOME": str(R.ROOT),
+                                   "AGENT_RUNTIME_DIR": str(Path(self._tmp.name) / "runtime")})
+        self.assertNotIn("compose-ephemeral-refused", done.stderr + done.stdout, command)
+
+    def closing_launch(self, route, path):
+        def launch(command, **kwargs):
+            aid = command[command.index("--attempt-id") + 1]
+            with self.jobs.open("a") as stream:
+                stream.write(self.leg_row(route, path, status="done", harness="opencode",
+                                          launch_claimed="0", launch_outcome="never-launched",
+                                          note="dead-" + self.REASON))
+            return subprocess.CompletedProcess(command, 69, f"check=failed\nreason={self.REASON}\n"
+                f"attempt_id={aid}\nchild_spawned=0\n", "")
+        return launch
+
+    def test_a_worker_that_never_started_keeps_the_ephemeral_compose_however_it_is_rebuilt(self):
+        for label, build, argv in (("given", lambda: self.unit_route(profile="deep", slug="unit-never"), self.argv),
+                                   ("scratch", self.scratch_route, None)):
+            with self.subTest(label):
+                route, path = build()
+                self.jobs.write_text("")
+                with mock.patch.object(W, "default_parent_session_id", return_value="parent"), \
+                        mock.patch.object(W, "prepare_task_request", return_value=None):
+                    result = W.start_work(route, path, self.jobs, run=self.closing_launch(route, path),
+                                          compose_argv=argv)
+                self.assertEqual((result["state"], result["reason"]),
+                                 ("needs-attention", "unit-launch-not-started"), result)
+                command = result["parent_next_command"]
+                tokens = shlex.split(command)
+                self.assertIn("--ephemeral", tokens, command)
+                self.assertNotIn("--artifact-root", tokens, command)
+
+
 class CallerDeliveryTest(unittest.TestCase):
     """A leg a worker started is delivered to its caller by the printed wait, even under a supervised owner."""
 
