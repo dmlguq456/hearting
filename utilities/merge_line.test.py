@@ -425,14 +425,105 @@ class GitHubTransientRetry(unittest.TestCase):
         responses = [self.failed("gh: Server Error (HTTP 502)"),
                      self.failed("gh: Pull Request is not mergeable (HTTP 405)"),
                      self.reply({"state": "closed", "merged": True,
-                                 "merge_commit_sha": "merge1"})]
+                                 "merge_commit_sha": "merge1"}),
+                     self.reply({"parents": [{"sha": "base1"}, {"sha": "head1"}]})]
+        with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print"):
+            self.assertEqual(client.merge(123, "head1"), "merge1")
+        self.assertEqual(run.call_count, 4)
+        self.assertEqual(sleeps, [1])
+        self.assertIn("repos/owner/project/pulls/123", run.call_args_list[2].args[0])
+        self.assertNotIn("repos/owner/project/pulls/123/merge", run.call_args_list[2].args[0])
+        self.assertIn("repos/owner/project/git/commits/merge1", run.call_args_list[3].args[0])
+
+    def test_merge_verification_rejects_a_different_head_merged_in_the_retry_window(self):
+        # A1: 502, then a 405 retry, but meanwhile another actor pushed head2
+        # and merged it. The PR reads merged, yet the merge commit's parents
+        # hold head2, not the requested head1, so this is not our merge.
+        client, _ = self.client()
+        responses = [self.failed("gh: Server Error (HTTP 502)"),
+                     self.failed("gh: Pull Request is not mergeable (HTTP 405)"),
+                     self.reply({"state": "closed", "merged": True,
+                                 "merge_commit_sha": "merge-of-head2",
+                                 "head": {"sha": "head2"}}),
+                     self.reply({"parents": [{"sha": "base1"}, {"sha": "head2"}]})]
+        with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print"):
+            with self.assertRaisesRegex(M.MergeError, "not mergeable"):
+                client.merge(123, "head1")
+        self.assertEqual(run.call_count, 4)
+        self.assertIn("repos/owner/project/git/commits/merge-of-head2", run.call_args_list[3].args[0])
+
+    def test_merge_verification_does_not_turn_a_409_verdict_into_success(self):
+        # A2: the first PUT is definitively refused (409, sha mismatch), and
+        # only afterwards does a different head get merged. The definitive
+        # refusal must stand instead of being reported as our success.
+        client, sleeps = self.client()
+        responses = [self.failed("gh: Validation Failed (HTTP 409): "
+                                  "head sha does not match the requested sha"),
+                     self.reply({"state": "closed", "merged": True,
+                                 "merge_commit_sha": "merge-of-head2",
+                                 "head": {"sha": "head2"}}),
+                     self.reply({"parents": [{"sha": "base1"}, {"sha": "head2"}]})]
+        with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print"):
+            with self.assertRaisesRegex(M.MergeError, "HTTP 409"):
+                client.merge(123, "head1")
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(sleeps, [])
+
+    def test_merge_merged_false_response_goes_through_the_same_verification(self):
+        # S1: a 200 merged:false reply is not taken at face value either.
+        client, _ = self.client()
+        responses = [self.reply({"merged": False, "message": "Pull Request is not mergeable"}),
+                     self.reply({"state": "closed", "merged": True,
+                                 "merge_commit_sha": "merge1"}),
+                     self.reply({"parents": [{"sha": "base1"}, {"sha": "head1"}]})]
         with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
                 mock.patch("builtins.print"):
             self.assertEqual(client.merge(123, "head1"), "merge1")
         self.assertEqual(run.call_count, 3)
-        self.assertEqual(sleeps, [1])
-        self.assertIn("repos/owner/project/pulls/123", run.call_args_list[2].args[0])
-        self.assertNotIn("repos/owner/project/pulls/123/merge", run.call_args_list[2].args[0])
+
+    def test_merge_merged_false_response_reraises_its_message_when_unverified(self):
+        client, _ = self.client()
+        responses = [self.reply({"merged": False, "message": "Pull Request is not mergeable"}),
+                     self.reply({"state": "closed", "merged": True,
+                                 "merge_commit_sha": "merge-of-head2"}),
+                     self.reply({"parents": [{"sha": "base1"}, {"sha": "head2"}]})]
+        with mock.patch.object(subprocess, "run", side_effect=responses), \
+                mock.patch("builtins.print"):
+            with self.assertRaisesRegex(M.MergeError, "not mergeable"):
+                client.merge(123, "head1")
+
+    def test_merge_parent_lookup_retries_transients_before_verifying(self):
+        client, sleeps = self.client()
+        responses = [self.failed("gh: Server Error (HTTP 502)"),
+                     self.failed("gh: Pull Request is not mergeable (HTTP 405)"),
+                     self.reply({"state": "closed", "merged": True,
+                                 "merge_commit_sha": "merge1"}),
+                     self.failed("gh: Server Error (HTTP 502)"),
+                     self.reply({"parents": [{"sha": "base1"}, {"sha": "head1"}]})]
+        with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print"):
+            self.assertEqual(client.merge(123, "head1"), "merge1")
+        self.assertEqual(run.call_count, 5)
+        self.assertEqual(sleeps, [1, 1])
+
+    def test_merge_parent_lookup_failure_reraises_the_original_error(self):
+        client, sleeps = self.client()
+        responses = [self.failed("gh: Server Error (HTTP 502)"),
+                     self.failed("gh: Pull Request is not mergeable (HTTP 405)"),
+                     self.reply({"state": "closed", "merged": True,
+                                 "merge_commit_sha": "merge1"}),
+                     *[self.failed("gh: Server Error (HTTP 502)")
+                       for _ in range(M.GITHUB_RETRY_ATTEMPTS)]]
+        with mock.patch.object(subprocess, "run", side_effect=responses) as run, \
+                mock.patch("builtins.print"):
+            with self.assertRaisesRegex(M.MergeError, "not mergeable") as caught:
+                client.merge(123, "head1")
+        self.assertNotIn("502", str(caught.exception))
+        self.assertEqual(run.call_count, 3 + M.GITHUB_RETRY_ATTEMPTS)
+        self.assertEqual(sleeps, [1] + list(M.GITHUB_RETRY_DELAYS))
 
     def test_merge_reraises_refusal_when_pr_is_not_merged(self):
         client, _ = self.client()

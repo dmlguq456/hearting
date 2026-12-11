@@ -278,6 +278,33 @@ class GitHub:
     def update(self, pr, head):
         self.api(f"pulls/{pr}/update-branch", "--method", "PUT", "-f", f"expected_head_sha={head}")
 
+    def _verified_merge_commit(self, pr, head):
+        """Merge commit proving this PR merged the requested head, else None.
+
+        `merged` alone only says the PR merged sometime; in the retry window
+        another actor may have pushed a new head and merged that instead.
+        Because merge_method=merge is pinned, the merge commit's parents are
+        [base, head], so the requested head must be among them. The reads go
+        through api(), which already retries transient failures; any read
+        that still fails (or is malformed) yields None -- a safe false
+        negative -- and the caller re-raises the original merge error.
+        """
+        try:
+            pull = self.api(f"pulls/{pr}")
+        except (MergeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            return None
+        if not (isinstance(pull, dict) and pull.get("merged") and pull.get("merge_commit_sha")):
+            return None
+        try:
+            parents = self.api(f"git/commits/{pull['merge_commit_sha']}")["parents"]
+        except (MergeError, OSError, ValueError, KeyError, TypeError,
+                subprocess.TimeoutExpired):
+            return None
+        if isinstance(parents, list) and any(
+                isinstance(row, dict) and row.get("sha") == head for row in parents):
+            return pull["merge_commit_sha"]
+        return None
+
     def merge(self, pr, head):
         try:
             result = self.api(f"pulls/{pr}/merge", "--method", "PUT", "-f", f"sha={head}",
@@ -285,18 +312,23 @@ class GitHub:
         except MergeError:
             # A lost response may already have merged the PR; a retry of the
             # merge then reads as a refusal. Verify the outcome once (the
-            # read itself retries transients) before reporting failure.
-            pull = None
-            try:
-                pull = self.api(f"pulls/{pr}")
-            except (MergeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
-                pull = None
-            if isinstance(pull, dict) and pull.get("merged") and pull.get("merge_commit_sha"):
-                return pull["merge_commit_sha"]
+            # reads themselves retry transients) before reporting failure,
+            # and only count it when the merge commit has our head as a
+            # parent -- a different head merged in the meantime is not ours.
+            verified = self._verified_merge_commit(pr, head)
+            if verified:
+                return verified
             raise
-        if not result.get("merged"):
-            raise MergeError(result.get("message", "GitHub did not merge the PR"))
-        return result["sha"]
+        if isinstance(result, dict) and result.get("merged"):
+            return result["sha"]
+        # A 200 that reports merged:false gets the same verification: the
+        # response may be stale/lost while the merge actually landed.
+        message = result.get("message", "GitHub did not merge the PR") \
+            if isinstance(result, dict) else "GitHub did not merge the PR"
+        verified = self._verified_merge_commit(pr, head)
+        if verified:
+            return verified
+        raise MergeError(message)
 
     def tree(self, commit):
         return self.api(f"git/commits/{commit}")["tree"]["sha"]
