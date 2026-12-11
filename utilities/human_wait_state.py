@@ -1785,6 +1785,9 @@ def _valid_shells(value):
 
 
 _RESOURCE_HOSTS, _RESOURCE_GPUS = 8, 16
+# 12-11 (the design's "GPU 값을 읽지 못한 호스트는 `?` 칸 대신 그 까닭 한 마디"): why a host's GPU values were not read: it could not be reached
+# (`host`), its driver and library do not match (`driver`, the probe's `nvml-driver-mismatch`), or its GPUs were not observed otherwise (`gpu`).
+_RESOURCE_UNREAD = ("host", "driver", "gpu")
 
 
 def _valid_resources(value):
@@ -1805,7 +1808,10 @@ def _valid_resources(value):
                     and isinstance(gpu.get("users"), list) and len(gpu["users"]) <= 4 and all(text(u) for u in gpu["users"])):
                 return {}
             gpus.append({name: gpu[name] for name in ("i", "busy", "util", "used", "total", "users")})
-        kept.append({"name": host["name"], "self": host.get("self") is True, "cpu": host.get("cpu"), "mem": host.get("mem"), "gpus": gpus})
+        # (12-11: a reason this release does not know, from a newer producer, is left out for that host alone: its values still draw.)
+        unread = host.get("unread") if host.get("unread") in _RESOURCE_UNREAD else None
+        kept.append({"name": host["name"], "self": host.get("self") is True, "cpu": host.get("cpu"), "mem": host.get("mem"), "gpus": gpus,
+                     **({"unread": unread} if unread else {})})
     observed = value.get("observed_at")
     return {"observed_at": float(observed), "hosts": kept} if kept and isinstance(observed, (int, float)) and not isinstance(observed, bool) else {}
 
@@ -1822,7 +1828,8 @@ RESOURCE_SAMPLE_S = 60.0
 RESOURCE_WANT_S, _RESOURCE_WANT_TOUCH_S = 90.0, 20.0
 _RESOURCE_SHARED_MAX = 1 << 20
 # `on` is set by the resident producer's own loop alone: a refresh anywhere else (a test, a one-shot) reads no host.
-_resources = {"started": 0.0, "at": 0.0, "snapshot": None, "thread": None, "on": False}
+# `view` is the last `resources` view the loop published (12-11: a pass that publishes none carries it on).
+_resources = {"started": 0.0, "at": 0.0, "snapshot": None, "thread": None, "on": False, "view": None}
 
 
 def note_resources_wanted(now=None):
@@ -1856,12 +1863,17 @@ def _resources_wanted(now):
     return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and 0 <= now - info.st_mtime < RESOURCE_WANT_S
 
 
-def share_resource_sample(snapshot):
+def _good_resource_sample(snapshot):
+    """Whether a host sample holds hosts (a probe's error or a payload of another shape is no sample)."""
+    return isinstance(snapshot, dict) and not snapshot.get("error") and isinstance(snapshot.get("hosts"), list)
+
+
+def share_resource_sample(snapshot, at=None):
     """Leave a host sample Fleet took for the producer (it reads a sample younger than ``RESOURCE_SAMPLE_S`` instead of its own probe)."""
-    if not isinstance(snapshot, dict) or snapshot.get("error") or not isinstance(snapshot.get("hosts"), list):
+    if not _good_resource_sample(snapshot):
         return
     try:
-        _write(state_root() / "resource-sample.json", {"at": time.time(), "snapshot": snapshot})
+        _write(state_root() / "resource-sample.json", {"at": time.time() if at is None else at, "snapshot": snapshot})
     except (OSError, TypeError, ValueError):
         pass
 
@@ -1893,9 +1905,17 @@ def _resource_sample(now):
         _resources["started"] = now
 
         def run():
+            # 12-11: the collector's own bound (`COLLECT_TIMEOUT`, which covers its parallel 20 s host probes; 20 s here cut a slow
+            # round short), and only a sample that holds hosts replaces the last one: a late or failed round keeps the last good
+            # sample (it ages out as before) instead of leaving the panel nothing. It is left beside the cache as Fleet's is, so a
+            # producer that starts again (a new release) draws from it at once.
             try:
                 from tools.fleet.collectors import compute_hosts
-                _resources.update(snapshot=compute_hosts.collect(timeout=20.0), at=time.time())
+                snapshot = compute_hosts.collect(timeout=compute_hosts.COLLECT_TIMEOUT)
+                if _good_resource_sample(snapshot):
+                    at = time.time()
+                    _resources.update(snapshot=snapshot, at=at)
+                    share_resource_sample(snapshot, at)
             except Exception:
                 pass
         _resources["thread"] = threading.Thread(target=run, name="resource-sample", daemon=True)
@@ -1915,6 +1935,16 @@ def resources_view(snapshot, sampled_at, index):
         return {}
     from tools.fleet.explorer.live import _host_records
     _labels, compute = _host_records({"compute_hosts": snapshot}, index)
+    # 12-11: why a host's GPU values were not read (`_RESOURCE_UNREAD`), from the host's own block (the records keep no reason).
+    unread = {}
+    for block in snapshot["hosts"]:
+        if not isinstance(block, dict) or not isinstance(block.get("host"), str):
+            continue
+        status = block.get("gpu_status")
+        if block.get("reachable") is False:
+            unread[block["host"]] = "host"
+        elif isinstance(status, dict):
+            unread[block["host"]] = "driver" if status.get("code") == "nvml-driver-mismatch" else "gpu"
     hosts = []
     for name, base, cpu, mem, _swap, gpus in compute[:_RESOURCE_HOSTS]:
         hosts.append({"name": _clipped(name, 32), "self": bool(base),
@@ -1922,7 +1952,8 @@ def resources_view(snapshot, sampled_at, index):
                       "mem": round(mem[0] * 100 / mem[1]) if mem and mem[1] else None,
                       "gpus": [{"i": int(g[0]), "busy": g[1] == "working", "util": g[4], "used": g[5], "total": g[6],
                                 "users": [_clipped(t, 32) for t in g[7][:4]]}
-                               for g in gpus[:_RESOURCE_GPUS] if g[0] is not None]})
+                               for g in gpus[:_RESOURCE_GPUS] if g[0] is not None],
+                      **({"unread": unread[name]} if name in unread else {})})
     return _valid_resources({"observed_at": sampled_at, "hosts": hosts})
 
 
@@ -5773,6 +5804,14 @@ def _refresh_cache() -> bool:
                         result["resources"] = resources_view(sample, sampled_at, records[0][1])
             except Exception:
                 pass  # route observation failure must not discard answer waits
+            # 12-11 (the person: "resources도 떴다가 사라졌다가 그러네 애초에"): a pass that could not read the displayed sessions whole
+            # (`all_new` false) or failed on the way publishes the last RESOURCES view as it was, instead of none: the section does not drop
+            # out for that pass. Its sample keeps its own time, so the panel's age bound still ends a view no pass renews.
+            if _resources["on"] and _resources_wanted(time.time()):
+                if result.get("resources"):
+                    _resources["view"] = result["resources"]
+                elif _resources.get("view"):
+                    result["resources"] = _resources["view"]
         if not publish_cache(result):
             failure = {"items": [], "complete": False, "observed_at": time.time(),
                        "health": [{"source": "producer", "state": "unknown"}]}

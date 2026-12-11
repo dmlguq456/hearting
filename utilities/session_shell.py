@@ -1341,7 +1341,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     from fleet.config import ui_text
     from fleet.session_view import observe
     from fleet.session_work import observe as observe_work, open_count, recent_memory, shown_records
-    from fleet.session_panel import MEMORY_ITEMS, presentation, request_rows, resource_rows, usage_rows
+    from fleet.session_panel import MEMORY_ITEMS, presentation, request_rows, resource_rows, resource_summary, usage_rows
     from fleet.session_line import peer_message_rows
     read_sid, read_pid, read_start, parked = _panel_read_target(harness, sid, native_pid, native_start)
     display_reads = human_wait_state.PanelQuestionReads(PeerReadContext())
@@ -1563,10 +1563,18 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     panel["peers"] = peer_groups((view.get("session_peers") or {}).get(harness + "\0" + read_sid), tag, harness)
     # 11-18: the RESOURCES section (the compute hosts' CPU, memory and GPU use and the numbers of the sessions that hold a GPU): the
     # sample the shared producer already took, in the cache read above (no read of its own).
+    # (12-11: a host whose GPU values were not read carries its one word why, `note`; `resources_summary` is the one row the section keeps
+    # where the panel has no room for its hosts.)
+    # 12-11: the sample's age is counted at the producer's pass that carried it (the projection's `observed_at`), not at this read: a
+    # projection is only shown while it is fresh (`cached_view`, or a late producer's `late_route_view`), so RESOURCES no longer goes
+    # before the rest of it while the producer is slow to write the next one.
+    observed = view.get("observed_at")
+    sampled_now = observed if isinstance(observed, (int, float)) and not isinstance(observed, bool) else time.time()
     panel["resources"] = [{"host": styled(row["host"]), "stats": [styled(item) for item in row["stats"]],
                            "gpus": [{name: styled(parts) for name, parts in gpu.items()} for gpu in row["gpus"]],
-                           "brief": [styled(item) for item in row["brief"]]}
-                          for row in resource_rows(view.get("resources"), time.time())]
+                           "brief": [styled(item) for item in row["brief"]], **({"note": styled(row["note"])} if row.get("note") else {})}
+                          for row in resource_rows(view.get("resources"), sampled_now)]
+    panel["resources_summary"] = styled(resource_summary(view.get("resources"), sampled_now)) if panel["resources"] else []
     for request in panel["requests"]:
         # Painted as a route's doer is: the same harness, model and effort keys.
         request["paint"] = route_paint(request)
