@@ -134,6 +134,9 @@ def main(argv=None):
             return pty_owner.run(harness, command, wrapped_command(harness, command), node,
                                  Path(__file__).with_name("host.cjs"), env, directory)
         except pty_owner.BeforeStartError:
+            # No native CLI ran (before the fork, or its child failed before exec): the original CLI
+            # takes the window. Its exec skips this block's own removal, so the session directory goes first.
+            shutil.rmtree(directory, ignore_errors=True)
             original()
 
 

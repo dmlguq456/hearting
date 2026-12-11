@@ -398,14 +398,30 @@ def cached_project_key(cwd, cache=None) -> str:
     return str(hit.get("key") or "") if fresh else ""
 
 
+def working_folder() -> str:
+    """This process's folder, never raising: ``os.getcwd()``, or where its path cannot be read
+    (12-11: a macOS network mount answers EPERM, a removed folder ENOENT) the inherited ``PWD``
+    when it names this same folder; else ''."""
+    try:
+        return os.getcwd()
+    except OSError:
+        named = os.environ.get("PWD", "")
+        with contextlib.suppress(OSError):
+            if os.path.isabs(named) and os.path.samestat(os.stat(named), os.stat(".")):
+                return named
+        return ""
+
+
 def project_key_for(cwd) -> str:
     """The memory tool's project key (origin, common root, marker), never raising.
 
     ``mem.project_key`` runs three ``git`` calls (slow on a loaded NFS box), and a
     pane-less prompt hook needs it every turn, so the answer is cached per cwd for
-    a few hours next to the rest of the state.
+    a few hours next to the rest of the state. No folder to name: '' (nothing cached).
     """
-    cwd = str(cwd or os.getcwd())
+    cwd = str(cwd or working_folder())
+    if not cwd:
+        return ""
     if cwd in _PROJECT_KEYS:
         return _PROJECT_KEYS[cwd]
     now = now_epoch()
@@ -850,7 +866,10 @@ def resolve_seat(harness: Optional[str], cwd=None, env=None, sid: Optional[str] 
         return Seat("project", "", harness=harness or "", sid=sid or "")
     if hook and steps.get("caller") == "codex":
         _note_seat_fallback("codex", str(sid), steps)
-    found = seat_for_project(harness or "unknown", project_key_for(cwd))
+    key = project_key_for(cwd)
+    if not key:  # no folder to name: the same empty seat as project=False
+        return Seat("project", "", harness=harness or "", sid=sid or "")
+    found = seat_for_project(harness or "unknown", key)
     return session_seat(found, harness or "", sid or "")
 
 

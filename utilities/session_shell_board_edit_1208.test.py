@@ -49,7 +49,7 @@ const until=(what,ready,ms=10000)=>new Promise((done,fail)=>{const end=Date.now(
 let copies=0;
 function host(lang,editor,wait=0){
   const c={Buffer,JSON,fs,path,require,clearTimeout,setTimeout,asked:[],answers:[],opened:[],full:[],table:null,relay:false,currentDelivery:null,
-    fleetView:undefined,process:{env:{VISUAL:editor},cwd:()=>'/p'},labels:input.labels[lang],label:(n,f)=>c.labels[n]||f,queueDisplay(){},
+    fleetView:undefined,process:{env:{VISUAL:editor},cwd:()=>'/p'},folder:()=>'/p',labels:input.labels[lang],label:(n,f)=>c.labels[n]||f,queueDisplay(){},
     readAction(extra,op){c.asked.push({op,...extra});return new Promise(done=>c.answers.push(done));},
     openPopup(name){c.opened.push(name);c.table={kind:name,loaded:true,rows:[[{text:'# board'}]]};},
     // Fleet's full-window program, as the host opens it: here the editor runs to its end (no PTY), then `done` with its exit code.

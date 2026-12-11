@@ -559,7 +559,7 @@ class BackendTest(unittest.TestCase):
             path.write_text(json.dumps(answers, ensure_ascii=False), encoding="utf-8")
             result = subprocess.run([NODE, "-e", HOST + r"""
 const answers=JSON.parse(fs.readFileSync(process.argv[2],'utf8')),asked=[];
-const ctx={process,path,JSON,Set,Array,Number,String,Math,Promise,panelModel:{},table:null,selection:1,lastWatch:[],listed:k=>k==='STATUS'||k==='BACKLOG',
+const ctx={process,folder:()=>process.cwd(),path,JSON,Set,Array,Number,String,Math,Promise,panelModel:{},table:null,selection:1,lastWatch:[],listed:k=>k==='STATUS'||k==='BACKLOG',
   readAction:(extra)=>{asked.push(JSON.parse(JSON.stringify(extra)));return Promise.resolve(answers.shift());},observeFiles:()=>false,queueProjection:()=>{},queueDisplay:()=>{},askTable:()=>{}};
 vm.createContext(ctx);
 vm.runInContext(cut('let statusValue=null,','// At a projection:')+'\nthis.api={askStatus,backlogDoc,ownFolder};',ctx);
@@ -973,7 +973,7 @@ class HostTest(unittest.TestCase):
     def test_the_status_read_brings_the_two_lists_and_a_document_that_did_not_change_keeps_its_own(self):
         self.node(r"""(async()=>{
 const asked=[];let answers=[];
-const ctx={process,path,JSON,Set,Array,Number,String,Math,Promise,panelModel:{},table:null,selection:1,lastWatch:[],listed:k=>k==='STATUS'||k==='BACKLOG',
+const ctx={process,folder:()=>process.cwd(),path,JSON,Set,Array,Number,String,Math,Promise,panelModel:{},table:null,selection:1,lastWatch:[],listed:k=>k==='STATUS'||k==='BACKLOG',
   readAction:(extra,op)=>{asked.push(JSON.parse(JSON.stringify(extra)));return Promise.resolve(answers.shift());},
   observeFiles:()=>false,queueProjection:()=>{},queueDisplay:()=>{},askTable:()=>{ctx.tableAsked=(ctx.tableAsked||0)+1;}};
 vm.createContext(ctx);
@@ -1015,7 +1015,7 @@ assert(ctx.panelModel.status_doc&&ctx.panelModel.backlog_doc);
         self.node(r"""(async()=>{
 const asked=[];let answer={ok:true,part:'detail',open:'i:x',styles:[{}],rows:[[['    note',0,8]]]};
 const ctx={Set,Array,Number,String,Math,Promise,statusList,selection:1,table:null,statusRoutes:()=>[],statusHeld:()=>({}),ownFolder:()=>'2026-11-02_camp',
-  POPUP_KIND:{BACKLOG:'backlog'},process,queueDisplay:()=>{},tableParts:r=>statusList.rowsOf(r),
+  POPUP_KIND:{BACKLOG:'backlog'},process,folder:()=>process.cwd(),queueDisplay:()=>{},tableParts:r=>statusList.rowsOf(r),
   panelView:{},readAction:(extra)=>{asked.push(JSON.parse(JSON.stringify(extra)));return Promise.resolve(answer);}};
 vm.createContext(ctx);
 vm.runInContext(cut('function askDetail(t,key){','// PgUp/PgDn on the list screen')+'\nthis.askDetail=askDetail;',ctx);
