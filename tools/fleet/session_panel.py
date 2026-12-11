@@ -916,10 +916,13 @@ def usage_rows(harness, values):
 
 # 11-18 (the person: "패널 제일 하단에 RESOURCES도 띄우자. USAGE 위에 그리고 어떤 세션이 잡고 있는지만 추가로 표시하고"): a host sample older than this is
 # not drawn (the producer takes a new one at most once a minute, and only while a side panel draws it: `human_wait_state.RESOURCE_SAMPLE_S`).
-# 12-11 (the person: "resources도 떴다가 사라졌다가 그러네 애초에"): the bound is the producer's real cycle, not a 30-second pass's. A sample
-# is started at most once a minute, its round takes up to the collector's 40 s (`compute_hosts.COLLECT_TIMEOUT`), it reaches the cache on
-# the pass after it and stands there until the pass after that, and a pass comes 30 s plus its own run apart (26 to 90 s measured):
-# 60 + 40 + 2 × 90 = 280 s, so 300. With 150 a panel lost its section for a while about every few minutes while Fleet was closed.
+# 12-11 (the person: "resources도 떴다가 사라졌다가 그러네 애초에"): the bound is the producer's real cycle, not a 30-second pass's, and the
+# age is counted at the producer's pass that carried the sample (the projection's `observed_at`; `session_shell` passes it as `now`), so
+# the time the panel waits for the next write no longer counts: a projection is shown only while it is fresh anyway (180 s, or a late
+# producer's 600 s). A sample is started at most once a minute, its round takes up to the collector's 40 s (`compute_hosts.COLLECT_TIMEOUT`)
+# and it reaches the pass after it: at its pass it is at most 60 + 40 + one pass gap old. Measured under load (12-11, load 57–119, 30
+# writes): a pass gap of 60 s at most (26–90 s on 12-11 morning), a pass's own run 13–59 s; so 160–190 s, and 300 leaves over 100 s. With
+# 150 by the wall clock a panel lost its section for a while about every few minutes while Fleet was closed.
 RESOURCES_MAX_AGE = 300.0
 # The widths of the memory gauge a GPU's group may take (11-19): the panel picks one of these, 4 to 10 cells.
 GAUGE_MIN, GAUGE_MAX = 4, 10

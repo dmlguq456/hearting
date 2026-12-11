@@ -2591,24 +2591,45 @@ def _gpu_key(name):
     return "gpu_legacy" if re.search(r"\b(gtx|titan)\b", text) else None
 
 
+def _owner_tags(session_index):
+    """``{(harness, id): row tag}`` for the processes a session owns: every session's own id first, then the ids it answers to
+    besides (a resumed session's earlier one), only where no session's own id is that id already (12-11: a later row's alias never
+    takes another session's own id). The GPU rows of a session (`_session_gpu_lines`) and RESOURCES (`_host_records`) read the same."""
+    tags = {}
+    for tag, info in session_index.items():
+        if info["sid"]:
+            tags[(_get(info["session"], "harness"), info["sid"])] = tag
+    for tag, info in session_index.items():
+        for known in info.get("ids") or ():
+            if known:
+                tags.setdefault((_get(info["session"], "harness"), known), tag)
+    return tags
+
+
 def _host_records(snapshot, session_index):
     hosts = _host_blocks(snapshot)
     if hosts is None:
         return [], []
     # 12-11: every id a session answers to (a resumed session's earlier id too, as `_session_gpu_lines` reads them), and for a
     # session the index has no row for (a pass that read only the displayed sessions: a headless worker, a window with no panel)
-    # the number Fleet's tag registry holds for it. A process no session owns, or one whose session has no number, holds no tag.
-    owner_tag = {}
-    for tag, info in session_index.items():
-        for known in info.get("ids") or (info["sid"],):
-            if known:
-                owner_tag[(_get(info["session"], "harness"), known)] = tag
+    # the number Fleet's tag registry holds for it, read once for the pass and only where a number is missing, and not where
+    # another row of this pass already wears that number. A process no session owns, one whose session has no number yet (an
+    # unconfirmed row, `?1`), or one whose session has no number at all, holds no tag (the person: "[?] 대신 그냥 아무것도 띄우지마").
+    owner_tag = _owner_tags(session_index)
+    registry = []
 
     def tag_of(owner):
         key = (_get(owner, "harness"), _get(owner, "session_id", "id"))
         if key not in owner_tag:
-            owner_tag[key] = _registered_tag(*key) if all(isinstance(part, str) and part for part in key) else None
-        return owner_tag[key]
+            tag = None
+            if all(isinstance(part, str) and part for part in key):
+                if not registry:
+                    from ..session_tags import assigned_tags
+                    registry.append(assigned_tags())
+                tag = registry[0](*key)
+            owner_tag[key] = None if tag in session_index else tag
+        tag = owner_tag[key]
+        return tag if tag and not str(tag).startswith(PENDING_TAG) else None
     labels, compute = [], []
     for host in hosts:
         if not isinstance(host, Mapping):
@@ -2668,10 +2689,7 @@ def _session_gpu_lines(snapshot, session_index):
     """
     hosts = sorted((h for h in _host_blocks(snapshot) or [] if isinstance(h, Mapping)),
                    key=lambda h: _text(h.get("host")) or "")
-    owner_tag = {}
-    for tag, info in session_index.items():
-        for known in info["ids"]:
-            owner_tag[(_get(info["session"], "harness"), known)] = tag
+    owner_tag = _owner_tags(session_index)
     lines = {}
     for host in hosts:
         if not isinstance(host, Mapping) or host.get("reachable") is False:

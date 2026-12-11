@@ -909,8 +909,10 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   machine first, then the configured hosts, eight at most) one row, its name and `CPU 34%  MEM 61%`, and under it every GPU of the host in its number's order side by side (`  GPU0 92% 21/24G [3b]  GPU1 0% 0/24G  GPU3 58%
   14/24G [c7]`: no gauge of the use since 11-18 ("게이지는 없애자 ... 가로로 나열"); the use is its number, in Fleet's level color (green, yellow from 50, red
   from 80); the memory; and the Fleet numbers of the sessions that hold it (12-11: by any id a session answers to, a resumed session's earlier
-  one too, and for a session no panel draws by the number Fleet's tag registry holds for it), nothing where its holder is no session or not
-  known (12-11, the person: "[?] 대신 그냥 아무것도 띄우지마": no `[?]`, no program name); a GPU nothing runs on
+  one too, a session's own id before another session's earlier ids, and for a session no panel draws by the number Fleet's tag registry
+  holds for it, read once a pass and not where another session of the pass wears that number), nothing where its holder is no session,
+  has no number yet (an unconfirmed row) or is not known (12-11, the person: "[?] 대신 그냥 아무것도 띄우지마": no `[?]`, no program name);
+  a GPU nothing runs on
   is the same group with the sample's own values and no session number, the whole of it `dim`, the use too and not in a level's color, since 11-19:
   "빈 GPU도 일관성있게 표시해줘. 그냥 0% 0/48GB 이런식으로 해놔. 컬러만 좀 어둡게 하면 되잖아. 0%에"; the host row has no count of them any more), two cells in and two cells
   apart, one grid for the whole section since 11-19 ("그리고 GPU 표시를 행과 열 간격을 맞춰."): every group of every host the same width (the label left-aligned to the longest label, the use and the memory right-aligned to the widest, the session numbers left-aligned after them and blank where a GPU has none, the last group of a row not padded behind), the same number of groups on every row, one form for all groups (memory, then use go together), and the host rows aligned the same way (the name column as wide as the longest name, each stat's value right-aligned; MEM then CPU are given up for the section before a name is cut), onto the next row where they do not fit and never splitting one GPU's group; a host whose GPU values were not read has no `?` groups but its
@@ -932,11 +934,15 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   is open (Fleet's own ten-second pump leaves each sample in `resource-sample.json` beside the cache, and a sample younger than the period,
   whoever took it, stands in for a probe). It keeps the last result in the cache (`resources`, bounded:
   eight hosts, sixteen GPUs each); the panel reads that cache only, never a host. 12-11 (the person: "resources도 떴다가 사라졌다가 그러네
-  애초에"): what it shows is at most about four and a half minutes old (the sample's period, its round of up to the collector's 40 seconds,
-  the pass that carries it and the one after, which come 26 to 90 seconds apart) and is not drawn once it is older than five minutes (it was
-  two and a half, a 30-second pass's bound, and the section came and went while Fleet was closed); a round that fails or runs late keeps the
-  last good sample rather than leaving nothing, and the producer leaves its good samples in `resource-sample.json` as Fleet does, so a
-  producer that starts again (a new release) draws from the last one at once. A window with
+  애초에"): a sample's age is counted at the producer's pass that carried it (the projection's `observed_at`), not at the panel's read, so
+  the wait for the next write no longer counts (the projection itself is shown only while it is fresh); at its pass a sample is at most
+  the period, its round of up to the collector's 40 seconds and one pass gap old (measured under load: gaps of 60 seconds at most, 26 to 90
+  earlier), and it is not drawn once it is older than five minutes there (it was two and a half by the wall clock, a 30-second pass's
+  bound, and the section came and went while Fleet was closed); a round that fails or runs late keeps the last good sample rather than
+  leaving nothing, a pass that could not read the displayed sessions whole (or failed on the way) publishes the last view as it was, and
+  the producer leaves its good samples in `resource-sample.json` as Fleet does, so a producer that starts again (a new release) draws
+  from the last one at once. A reason why a host was not read that this release does not know (a newer producer's) is left out for that
+  host alone. A window with
   no producer, no configured host and no local sample has no section. The existing `MEM` section is the saved memory records, not
   the machine's memory, so nothing is merged with it. Short of rows it gives way before any other part of the panel (its GPU rows,
   then its host rows), so the sections above and USAGE stand as they do without it; 12-11 (the design's "한 줄 요약은 끝까지 남김"): its name

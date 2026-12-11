@@ -1710,9 +1710,8 @@ def _valid_resources(value):
                     and isinstance(gpu.get("users"), list) and len(gpu["users"]) <= 4 and all(text(u) for u in gpu["users"])):
                 return {}
             gpus.append({name: gpu[name] for name in ("i", "busy", "util", "used", "total", "users")})
-        unread = host.get("unread")
-        if unread is not None and unread not in _RESOURCE_UNREAD:
-            return {}
+        # (12-11: a reason this release does not know, from a newer producer, is left out for that host alone: its values still draw.)
+        unread = host.get("unread") if host.get("unread") in _RESOURCE_UNREAD else None
         kept.append({"name": host["name"], "self": host.get("self") is True, "cpu": host.get("cpu"), "mem": host.get("mem"), "gpus": gpus,
                      **({"unread": unread} if unread else {})})
     observed = value.get("observed_at")
@@ -1731,7 +1730,8 @@ RESOURCE_SAMPLE_S = 60.0
 RESOURCE_WANT_S, _RESOURCE_WANT_TOUCH_S = 90.0, 20.0
 _RESOURCE_SHARED_MAX = 1 << 20
 # `on` is set by the resident producer's own loop alone: a refresh anywhere else (a test, a one-shot) reads no host.
-_resources = {"started": 0.0, "at": 0.0, "snapshot": None, "thread": None, "on": False}
+# `view` is the last `resources` view the loop published (12-11: a pass that publishes none carries it on).
+_resources = {"started": 0.0, "at": 0.0, "snapshot": None, "thread": None, "on": False, "view": None}
 
 
 def note_resources_wanted(now=None):
@@ -5706,6 +5706,14 @@ def _refresh_cache() -> bool:
                         result["resources"] = resources_view(sample, sampled_at, records[0][1])
             except Exception:
                 pass  # route observation failure must not discard answer waits
+            # 12-11 (the person: "resources도 떴다가 사라졌다가 그러네 애초에"): a pass that could not read the displayed sessions whole
+            # (`all_new` false) or failed on the way publishes the last RESOURCES view as it was, instead of none: the section does not drop
+            # out for that pass. Its sample keeps its own time, so the panel's age bound still ends a view no pass renews.
+            if _resources["on"] and _resources_wanted(time.time()):
+                if result.get("resources"):
+                    _resources["view"] = result["resources"]
+                elif _resources.get("view"):
+                    result["resources"] = _resources["view"]
         if not publish_cache(result):
             failure = {"items": [], "complete": False, "observed_at": time.time(),
                        "health": [{"source": "producer", "state": "unknown"}]}

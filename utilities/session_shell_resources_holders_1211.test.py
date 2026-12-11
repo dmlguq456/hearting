@@ -67,7 +67,9 @@ def view(snapshot=None, records=None, tags=None):
     """The producer's ``resources`` view of ``snapshot``, the tag registry answering ``tags`` (``{(harness, id): tag}``)."""
     import human_wait_state
     from tools.fleet import session_tags
-    with mock.patch.object(session_tags, "assigned_tag", lambda h, s: (tags or {}).get((h, s))):
+    answer = lambda h, s: (tags or {}).get((h, s))  # noqa: E731
+    with mock.patch.object(session_tags, "assigned_tag", answer), \
+            mock.patch.object(session_tags, "assigned_tags", lambda: answer, create=True):
         return human_wait_state.resources_view(snapshot or sample(), NOW, records if records is not None else index(**{"0f": ("claude", "sid-0f")}))
 
 
@@ -287,6 +289,136 @@ class HoldersTest(unittest.TestCase):
             self.assertTrue(boxes[0], jobs[i])
             self.assertEqual(boxes[0], boxes[1], jobs[i])
             self.assertEqual(boxes[0], boxes[2], jobs[i])
+
+
+def registry(home, rows):
+    """Fleet's tag registry in ``home`` (``XDG_STATE_HOME``): ``rows`` ``[(harness, session id, tag)]``, oldest first."""
+    path = Path(home) / "agent-fleet/tag-assignments.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "assignments": [
+        {"harness": h, "session_id": sid, "tag": tag, "first_seen": NOW - 600 + n, "started_at": NOW - 600 + n, "observation_revision": 0}
+        for n, (h, sid, tag) in enumerate(rows)]}), encoding="utf-8")
+
+
+def users_of(snapshot, records):
+    """Each GPU's session numbers as RESOURCES reads them (``tools.fleet.explorer.live._host_records``), the registry the real one."""
+    from tools.fleet.explorer import live
+    _labels, compute = live._host_records({"compute_hosts": snapshot}, records)
+    return [gpu[7] for host in compute for gpu in host[5]]
+
+
+class ReviewFollowUpTest(unittest.TestCase):
+    """12-11, independent review A of #2295: the gaps left in the same request, one test each."""
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory(prefix="rc1211f-")
+        self.addCleanup(home.cleanup)
+        self.home = home.name
+        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.home, "HOME": self.home, "FLEET_NOW_LANG": "ko"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_a_session_with_no_number_yet_holds_no_mark(self):
+        """(🟡4) An unconfirmed row (index key ``?1``, `live.PENDING_TAG`) has no number to show: its GPU carries nothing, not ``[?1]``."""
+        snap = sample(atlas=[card(0, 30, 4096, [proc(11, ("claude", "sid-new"))]), card(1, 0, 0)])
+        self.assertEqual(users_of(snap, index(**{"?1": ("claude", "sid-new")})), [[], [], [], []])
+        value = view(snap, records=index(**{"?1": ("claude", "sid-new")}))
+        rows, summary = panel_resources(value)
+        drawn = json.dumps([rows, summary], ensure_ascii=False)
+        self.assertNotIn("[?", drawn)
+
+    def test_a_number_another_row_of_the_pass_wears_is_not_taken_from_the_registry(self):
+        """(🟡2) The registry answers a number this pass already shows for another session (a registry changed between the collection
+        and this read): the GPU of the session outside the index takes no mark rather than that other session's number."""
+        registry(self.home, [("codex", "sid-outside", "a7")])
+        snap = sample(atlas=[card(0, 30, 4096, [proc(11, ("codex", "sid-outside"))]), card(1, 0, 0)])
+        self.assertEqual(users_of(snap, index(a7=("claude", "sid-shown")))[0], [])
+        # A number no row of the pass wears is still taken.
+        self.assertEqual(users_of(snap, index(b2=("claude", "sid-shown")))[0], ["a7"])
+
+    def test_a_sessions_own_id_comes_before_another_rows_alias(self):
+        """(🟡3) A later row's alias never takes the id another session runs as: the process of ``y`` is ``[a7]`` (y's own row), not the
+        ``[0f]`` that lists ``y`` among its earlier ids; the session's own GPU line reads the same."""
+        from tools.fleet.explorer import live
+        snap = sample(atlas=[card(0, 30, 4096, [proc(11, ("claude", "y"))]), card(1, 0, 0)])
+        records = index(a7=("claude", "y"), **{"0f": ("claude", "x", "y")})
+        self.assertEqual(users_of(snap, records)[0], ["a7"])
+        self.assertEqual(set(live._session_gpu_lines({"compute_hosts": snap}, records)), {"a7"})
+
+    def test_the_registry_is_read_once_a_pass(self):
+        """(🟡5) Several sessions outside the index take their numbers from one read of the registry, not one read each."""
+        from tools.fleet import session_tags
+        registry(self.home, [("codex", "w1", "a1"), ("codex", "w2", "a2"), ("codex", "w3", "a3")])
+        snap = sample(atlas=[card(i, 30, 4096, [proc(10 + i, ("codex", "w%d" % (i + 1)))]) for i in range(3)])
+        with mock.patch.object(session_tags, "_read", wraps=session_tags._read) as read:
+            users = users_of(snap, index(**{"0f": ("claude", "sid-0f")}))
+        self.assertEqual(users[:3], [["a1"], ["a2"], ["a3"]])
+        self.assertEqual(read.call_count, 1)
+
+    def test_a_reason_this_release_does_not_know_loses_only_that_reason(self):
+        """(🟡6) A newer producer's ``unread`` value this release does not know: that host draws without a reason, and the section stays
+        (it was dropped whole while two releases were mixed)."""
+        import human_wait_state
+        value = human_wait_state._valid_resources({"observed_at": NOW, "hosts": [
+            {"name": "atlas", "self": False, "cpu": 10, "mem": 20, "gpus": [{"i": 0, "busy": True, "util": 30, "used": 4.0, "total": 48.0, "users": ["0f"]}]},
+            {"name": "birch", "self": False, "cpu": 5, "mem": 6, "gpus": [], "unread": "a-later-reason"}]})
+        self.assertEqual([h["name"] for h in value.get("hosts", [])], ["atlas", "birch"])
+        self.assertNotIn("unread", value["hosts"][1])
+        self.assertEqual(view()["hosts"][1].get("unread"), "driver")             # a known reason is kept
+
+    def test_the_age_is_counted_at_the_pass_that_carried_the_sample(self):
+        """(🟡1) The panel counts a sample's age at the producer's pass that published it (the projection's ``observed_at``), so a
+        projection the panel still shows (fresh, or a late producer's) does not lose RESOURCES first: a projection 170 s old carrying
+        a sample 150 s older than itself draws it (320 s by the wall clock); one 301 s older than its projection does not."""
+        from fleet import session_panel
+        drawn = {}
+        with mock.patch.dict(os.environ):
+            from tools.fleet.tests import readme_captures, readme_demo, readme_panel
+            readme_captures.isolate()
+            os.environ["FLEET_NOW_LANG"] = "ko"
+            snapshot, demo_hosts = readme_demo.snapshot()
+            world = readme_panel.World(snapshot, readme_demo.NOW, demo_hosts)
+            base = world.view
+            for older in (150, session_panel.RESOURCES_MAX_AGE + 1):
+                carried = {"observed_at": readme_demo.NOW - 170 - older, "hosts": [
+                    {"name": "atlas", "self": False, "cpu": 10, "mem": 20,
+                     "gpus": [{"i": 0, "busy": True, "util": 30, "used": 4.0, "total": 48.0, "users": []}]}]}
+                world.view = lambda carried=carried: {**base(), "resources": carried, "observed_at": readme_demo.NOW - 170}
+                drawn[older] = readme_panel.projection(world, "claude", readme_panel.API, columns=44, rows=46, side=True)["panel"]
+        self.assertEqual(["".join(p["text"] for p in row["host"]) for row in drawn[150]["resources"]], ["atlas"])
+        self.assertTrue(drawn[150]["resources_summary"])
+        self.assertEqual(drawn[session_panel.RESOURCES_MAX_AGE + 1]["resources"], [])
+
+    def test_a_pass_that_cannot_read_the_sessions_whole_keeps_the_last_resources(self):
+        """(남은 것 ④) A producer pass whose collection was not whole (``all_new`` false) used to publish no ``resources``, and the
+        section dropped out for that pass: it now carries the last view on, as it was."""
+        import human_wait_state as state
+        import tools.fleet.collectors as collectors
+        from tools.fleet.collectors import compute_hosts
+        from tools.fleet.tests import readme_demo
+        snapshot, _hosts = readme_demo.snapshot(NOW)
+        clock = [NOW]
+        quick = type("Now", (), {"__init__": lambda self, target, **_k: setattr(self, "t", target), "start": lambda self: self.t(),
+                                 "is_alive": lambda self: False})
+        with mock.patch.object(state, "_resources", {"started": 0.0, "at": 0.0, "snapshot": None, "thread": None, "on": True, "view": None}), \
+                mock.patch("time.time", lambda: clock[0]), mock.patch.object(state.threading, "Thread", quick), \
+                mock.patch.object(collectors, "collect_all", lambda **_k: snapshot), \
+                mock.patch.object(compute_hosts, "collect", lambda **_k: sample()), \
+                mock.patch.object(state, "_request_producer", lambda *a, **k: None):
+            root = state.state_root()
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            published = []
+            for whole in (True, False, False):
+                snapshot.observations = {**snapshot.observations, "basic": {"all_new": whole}}
+                (root / ".demand").write_text(json.dumps({"claude\0readme-claude-api": clock[0]}))
+                os.chmod(root / ".demand", 0o600)
+                state.note_resources_wanted(clock[0])
+                self.assertTrue(state._refresh_cache())
+                published.append((state._read_cache(now=clock[0], max_age=float("inf")) or {}).get("resources"))
+                clock[0] += 30
+        self.assertTrue(published[0] and published[0]["hosts"])
+        self.assertEqual(published[1], published[0])
+        self.assertEqual(published[2], published[0])
 
 
 if __name__ == "__main__":

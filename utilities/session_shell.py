@@ -1563,7 +1563,11 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # sample the shared producer already took, in the cache read above (no read of its own).
     # (12-11: a host whose GPU values were not read carries its one word why, `note`; `resources_summary` is the one row the section keeps
     # where the panel has no room for its hosts.)
-    sampled_now = time.time()
+    # 12-11: the sample's age is counted at the producer's pass that carried it (the projection's `observed_at`), not at this read: a
+    # projection is only shown while it is fresh (`cached_view`, or a late producer's `late_route_view`), so RESOURCES no longer goes
+    # before the rest of it while the producer is slow to write the next one.
+    observed = view.get("observed_at")
+    sampled_now = observed if isinstance(observed, (int, float)) and not isinstance(observed, bool) else time.time()
     panel["resources"] = [{"host": styled(row["host"]), "stats": [styled(item) for item in row["stats"]],
                            "gpus": [{name: styled(parts) for name, parts in gpu.items()} for gpu in row["gpus"]],
                            "brief": [styled(item) for item in row["brief"]], **({"note": styled(row["note"])} if row.get("note") else {})}
