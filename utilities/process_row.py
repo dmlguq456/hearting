@@ -14,12 +14,16 @@ shell's Node host reads the same macOS token from ``ps -o lstart=`` in UTC
 ``same_start`` is the one judgment of whether a start another program wrote down
 names a process start: Claude Code writes its ``procStart`` on macOS as that same
 ``ps -o lstart=`` text (``Wed Dec  9 08:51:41 2026``), not as seconds.
+
+``pids``, ``cwd``, ``executable`` and ``open_files`` give what release pruning
+reads to decide whether a process still runs out of a release.
 """
 from __future__ import annotations
 
 import datetime
 import os
 from pathlib import Path
+import stat
 import struct
 import sys
 
@@ -38,6 +42,18 @@ _PID_MAX = 0x7FFFFFFF
 _ARGUMENT_ALIGN = 8
 _DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+# Paths, measured on the same Mac (2026-12-10): PROC_PIDVNODEPATHINFO is 2352 bytes
+# with the working directory's path at 152; PROC_PIDLISTFDS gives 8-byte
+# {int32 fd; uint32 type} entries (type 1 is a file); PROC_PIDFDVNODEPATHINFO is
+# 1200 bytes with the path at 176 and vinfo_stat's vst_mode at 28. Checked
+# against `lsof` on 12 processes: kind and path of all 135 descriptors (14
+# directories) and all 12 working directories agree.
+_LISTFDS, _VNODEPATHINFO = 1, 9
+_VNODEPATHINFO_SIZE, _CWD_PATH_AT = 2352, 152
+_FDTYPE_FILE, _FD_VNODEPATHINFO = 1, 2
+_FD_PATH_INFO_SIZE, _FD_MODE_AT, _FD_PATH_AT = 1200, 28, 176
+_PATH_SIZE, _EXECUTABLE_SIZE = 1024, 4096
+_FD_LIMIT = 1 << 16
 _native = {}
 
 
@@ -227,6 +243,12 @@ def _library(name):
             library.proc_pidinfo.restype = ctypes.c_int
             library.proc_listchildpids.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
             library.proc_listchildpids.restype = ctypes.c_int
+            library.proc_listallpids.argtypes = (ctypes.c_void_p, ctypes.c_int)
+            library.proc_listallpids.restype = ctypes.c_int
+            library.proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+            library.proc_pidpath.restype = ctypes.c_int
+            library.proc_pidfdinfo.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
+            library.proc_pidfdinfo.restype = ctypes.c_int
         else:
             library = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
             library.sysctl.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
@@ -276,5 +298,151 @@ def _darwin_children(pid):
         if count < 0 or count == 0 and ctypes.get_errno() != 0:
             return None
         return {child for child in buffer[:min(count, _CHILD_LIMIT)] if child > 0}
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def pids() -> list[int] | None:
+    """Every live process id; None when the list itself cannot be read."""
+    if sys.platform == "darwin":
+        return _darwin_pids()
+    try:
+        return [int(name) for name in os.listdir("/proc") if name.isdigit()]
+    except OSError:
+        return None
+
+
+def cwd(pid: int) -> str | None:
+    """The process's working directory; None when unread."""
+    if not _pid(pid):
+        return None
+    if sys.platform == "darwin":
+        raw = _darwin_info(pid, _VNODEPATHINFO, _VNODEPATHINFO_SIZE)
+        return None if raw is None else vnode_path(raw, _CWD_PATH_AT)
+    return _linux_link(pid, "cwd")
+
+
+def executable(pid: int) -> str | None:
+    """The file the process runs; None when unread."""
+    if not _pid(pid):
+        return None
+    return _darwin_executable(pid) if sys.platform == "darwin" else _linux_link(pid, "exe")
+
+
+def open_files(pid: int) -> list[tuple[int, str, bool]] | None:
+    """``(descriptor, path, is a directory)`` for each file the process holds open.
+
+    None when the descriptor list cannot be read. A descriptor that closes while
+    it is read, or that names no path (a pipe, a socket), is left out.
+    """
+    if not _pid(pid):
+        return None
+    if sys.platform == "darwin":
+        return _darwin_open_files(pid)
+    directory = Path("/proc") / str(pid) / "fd"
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return None
+    found = []
+    for name in names:
+        try:
+            path = os.readlink(directory / name)
+        except OSError:
+            continue
+        if path.startswith("/"):
+            found.append((int(name), path, os.path.isdir(directory / name)))
+    return found
+
+
+def vnode_path(raw: bytes, offset: int) -> str | None:
+    """The NUL-terminated path at ``offset`` of one libproc reading; None when empty."""
+    path = raw[offset:offset + _PATH_SIZE].split(b"\0", 1)[0]
+    return os.fsdecode(path) if path else None
+
+
+def fd_entries(raw: bytes) -> list[tuple[int, int]]:
+    """``(descriptor, type)`` of each entry in one ``PROC_PIDLISTFDS`` reading."""
+    return [struct.unpack_from("=iI", raw, at) for at in range(0, len(raw) - len(raw) % 8, 8)]
+
+
+def fd_file(raw: bytes) -> tuple[str, bool] | None:
+    """Path and whether it is a directory, of one ``PROC_PIDFDVNODEPATHINFO`` reading."""
+    if len(raw) != _FD_PATH_INFO_SIZE:
+        return None
+    path = vnode_path(raw, _FD_PATH_AT)
+    (mode,) = struct.unpack_from("=H", raw, _FD_MODE_AT)
+    return None if path is None else (path, stat.S_ISDIR(mode))
+
+
+def _linux_link(pid, name):
+    try:
+        return os.readlink(f"/proc/{pid}/{name}")
+    except OSError:
+        return None
+
+
+def _darwin_pids():
+    try:
+        import ctypes
+        library = _library("proc")
+        capacity = max(library.proc_listallpids(None, 0), 0) + 64
+        for _attempt in range(4):
+            buffer = (ctypes.c_int * capacity)()
+            count = library.proc_listallpids(buffer, ctypes.sizeof(buffer))
+            if count <= 0:
+                return None
+            if count < capacity:  # a full buffer may have left processes out
+                return [pid for pid in buffer[:count] if pid > 0]
+            capacity *= 2
+        return None
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def _darwin_info(pid, flavor, size):
+    try:
+        import ctypes
+        buffer = ctypes.create_string_buffer(size)
+        got = _library("proc").proc_pidinfo(pid, flavor, 0, buffer, size)
+        return buffer.raw[:got] if got == size else None
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def _darwin_executable(pid):
+    try:
+        import ctypes
+        buffer = ctypes.create_string_buffer(_EXECUTABLE_SIZE)
+        got = _library("proc").proc_pidpath(pid, buffer, _EXECUTABLE_SIZE)
+        path = buffer.raw[:max(got, 0)].split(b"\0", 1)[0]
+        return os.fsdecode(path) if path else None
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def _darwin_open_files(pid):
+    try:
+        import ctypes
+        library = _library("proc")
+        size = 256 * 8
+        while True:
+            listing = ctypes.create_string_buffer(size)
+            got = library.proc_pidinfo(pid, _LISTFDS, 0, listing, size)
+            if got <= 0:
+                return None
+            if got < size or size >= _FD_LIMIT * 8:
+                break
+            size *= 4
+        found = []
+        info = ctypes.create_string_buffer(_FD_PATH_INFO_SIZE)
+        for descriptor, kind in fd_entries(listing.raw[:got]):
+            if kind != _FDTYPE_FILE:
+                continue
+            read = library.proc_pidfdinfo(pid, descriptor, _FD_VNODEPATHINFO, info, _FD_PATH_INFO_SIZE)
+            file = fd_file(info.raw[:read]) if read == _FD_PATH_INFO_SIZE else None
+            if file is not None:
+                found.append((descriptor, *file))
+        return found
     except (OSError, AttributeError, TypeError, ValueError):
         return None

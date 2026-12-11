@@ -2,7 +2,8 @@
 "펼치기는 RESOURCES 머리 줄을 누르는 것으로 짓습니다").
 
 RESOURCES stands folded: one row a host, its name then, as many as fit from the first, ``GPU <busy>/<all>``, the sessions holding them (each once;
-``[?]`` for a holder not known), ``max N%`` (the highest use observed; ``max ?`` with none), ``CPU``, ``MEM``. A press on its head opens the rows
+none for a holder that is no session or not known, 12-11, the person: "[?] 대신 그냥 아무것도 띄우지마"), ``max N%`` (the highest use observed;
+``max ?`` with none), ``CPU``, ``MEM``. A press on its head opens the rows
 as they stood (the same cells as before) and folds them again; the window keeps which while it is up (no setting, no file), a new panel stands
 folded. The heights count the folded rows; the other sections lose no row for it. The expected rows are the design's ``res/A`` and
 ``expanded/A`` renders (PANEL-MEM-RESOURCES-USAGE-RENDERS-1127).
@@ -48,12 +49,12 @@ FOLDED = {
   ],
   3: [
    "atlas GPU 2/4 [4f][b2] max 92%",
-   "birch GPU 1/2 [?] max 0% CPU 0%",
+   "birch GPU 1/2 max 0% CPU 0%",
    "cove GPU 0/0 CPU 11% MEM 26%"
   ],
   6: [
    "atlas GPU 2/4 [4f][b2] max 92%",
-   "birch GPU 1/2 [?] max 0% CPU 0%",
+   "birch GPU 1/2 max 0% CPU 0%",
    "cove GPU 0/0 CPU 11% MEM 26%",
    "dune GPU 0/2 max 0% CPU 56%",
    "ember GPU 2/2 [9c][e8] max 100%",
@@ -66,12 +67,12 @@ FOLDED = {
   ],
   3: [
    "atlas GPU 2/4 [4f][b2] max 92% CPU 34%",
-   "birch GPU 1/2 [?] max 0% CPU 0% MEM 82%",
+   "birch GPU 1/2 max 0% CPU 0% MEM 82%",
    "cove GPU 0/0 CPU 11% MEM 26%"
   ],
   6: [
    "atlas GPU 2/4 [4f][b2] max 92% CPU 34%",
-   "birch GPU 1/2 [?] max 0% CPU 0% MEM 82%",
+   "birch GPU 1/2 max 0% CPU 0% MEM 82%",
    "cove GPU 0/0 CPU 11% MEM 26%",
    "dune GPU 0/2 max 0% CPU 56% MEM 41%",
    "ember GPU 2/2 [9c][e8] max 100% CPU 100%",
@@ -84,12 +85,12 @@ FOLDED = {
   ],
   3: [
    "atlas GPU 2/4 [4f][b2] max 92% CPU 34% MEM 61%",
-   "birch GPU 1/2 [?] max 0% CPU 0% MEM 82%",
+   "birch GPU 1/2 max 0% CPU 0% MEM 82%",
    "cove GPU 0/0 CPU 11% MEM 26%"
   ],
   6: [
    "atlas GPU 2/4 [4f][b2] max 92% CPU 34% MEM 61%",
-   "birch GPU 1/2 [?] max 0% CPU 0% MEM 82%",
+   "birch GPU 1/2 max 0% CPU 0% MEM 82%",
    "cove GPU 0/0 CPU 11% MEM 26%",
    "dune GPU 0/2 max 0% CPU 56% MEM 41%",
    "ember GPU 2/2 [9c][e8] max 100% CPU 100% MEM 77%",
@@ -113,8 +114,7 @@ FOLDED_ROWS = {
    "       1 40% 21/24G [b2]",
    "       2  0%  0/24G",
    "       3  0%  0/24G",
-   "birch  0  0% 21/24G [?]",
-   "       1  0%  0/24G",
+   "birch  0 0% 21/24G  1 0% 0/24G",
    "cove GPU 0/0 CPU 11% MEM 26%"
   ],
   6: [
@@ -122,8 +122,7 @@ FOLDED_ROWS = {
    "       1  40% 21/24G [b2]",
    "       2   0%  0/24G",
    "       3   0%  0/24G",
-   "birch  0   0% 21/24G [?]",
-   "       1   0%  0/24G",
+   "birch  0 0% 21/24G  1 0% 0/24G",
    "cove GPU 0/0 CPU 11% MEM 26%",
    "dune   0 0% 0/24G  1 0% 0/24G",
    "ember  0 100% 21/24G [9c]+1",
@@ -143,7 +142,7 @@ FOLDED_ROWS = {
    "       1 40% 21/24G [b2]",
    "       2  0%  0/24G",
    "       3  0%  0/24G",
-   "birch  0  0% 21/24G [?]   1  0%  0/24G",
+   "birch  0  0% 21/24G       1  0%  0/24G",
    "cove GPU 0/0 CPU 11% MEM 26%"
   ],
   6: [
@@ -151,7 +150,7 @@ FOLDED_ROWS = {
    "       1  40% 21/24G [b2]",
    "       2   0%  0/24G",
    "       3   0%  0/24G",
-   "birch  0 0% 21/24G [?]  1 0% 0/24G",
+   "birch  0 0% 21/24G  1 0% 0/24G",
    "cove GPU 0/0 CPU 11% MEM 26%",
    "dune   0 0% 0/24G  1 0% 0/24G",
    "ember  0 100% 21/24G [9c]+1",
@@ -167,13 +166,13 @@ FOLDED_ROWS = {
   3: [
    "atlas  0 92% 21/24G [4f]  1 40% 21/24G [b2]",
    "       2  0%  0/24G       3  0%  0/24G",
-   "birch  0  0% 21/24G [?]   1  0%  0/24G",
+   "birch  0  0% 21/24G       1  0%  0/24G",
    "cove GPU 0/0 CPU 11% MEM 26%"
   ],
   6: [
    "atlas  0  92% 21/24G [4f]    1  40% 21/24G [b2]",
    "       2   0%  0/24G         3   0%  0/24G",
-   "birch  0   0% 21/24G [?]     1   0%  0/24G",
+   "birch  0   0% 21/24G         1   0%  0/24G",
    "cove GPU 0/0 CPU 11% MEM 26%",
    "dune   0   0%  0/24G         1   0%  0/24G",
    "ember  0 100% 21/24G [9c]+1  1  80% 21/24G [9c]",

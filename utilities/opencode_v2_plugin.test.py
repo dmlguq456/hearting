@@ -841,8 +841,12 @@ const ctx = { location: { directory: process.cwd() }, client: { app: { log: asyn
     }
     return nativeResponse([])
   },
-  prompt: async () => {
+  prompt: async (request) => {
     writes++
+    if (process.env.CASE === "late-header") {
+      assert.equal(request.body.parts[0].text, process.env.EXPECTED_TEXT,
+        "the courier sent the sealed text instead of the fixed header text")
+    }
     if (process.env.CASE === "ambiguous") throw Object.assign(new Error("lost"), {
       response: { ok: false, status: 500 },
     })
@@ -904,6 +908,11 @@ try {
     assert.equal(released.rpc_claim, null)
   } else if (process.env.CASE === "quoted-dispatch-marker") {
     assert.equal(writes, 1, "a quoted marker was treated as a native dispatch receipt")
+  } else if (process.env.CASE === "late-header") {
+    assert.equal(writes, 1, JSON.stringify(traces))
+    const row = readTransfer()
+    assert.equal(row.state, "queued", "the fixed header text did not settle as queued: " + JSON.stringify(row.delay_header))
+    assert.ok(typeof row.delay_header === "string" && row.delay_header.startsWith("[지연 전달"))
   } else {
     assert.equal(writes, 1, JSON.stringify(traces))
     const stat = fs.readFileSync("/proc/self/stat", "utf8")
@@ -922,7 +931,8 @@ try {
 } finally { hooks.dispose?.({ silent: true }) }
 '''
         for case in ("root-change", "begin-refused", "ambiguous", "dispatch-race",
-                     "quoted-dispatch-marker", "compact-resume", "compact-busy", "compact-blocked"):
+                     "quoted-dispatch-marker", "compact-resume", "compact-busy", "compact-blocked",
+                     "late-header"):
             with self.subTest(case=case), ExitStack() as stack:
                 tmp = fixture_tempdir(stack)
                 root = Path(tmp)
@@ -986,7 +996,16 @@ try {
                             "delivery_id": record["delivery_id"],
                             "claim_owner": "retained-rewake:" + duty_id,
                         })
-                    expected_text = peer._read_pending(ref)["text"]
+                    if case == "late-header":
+                        import time as _time
+                        with peer.pending_lock(ref):
+                            peer._save_pending(dict(peer._read_pending(ref), created=_time.time() - 9600))
+                        with peer.pending_lock(ref):
+                            peer._save_pending(peer._fix_delay_header(peer._read_pending(ref)))
+                        _late = peer._read_pending(ref)
+                        expected_text = _late["delay_header"] + _late["text"]
+                    else:
+                        expected_text = peer._read_pending(ref)["text"]
                     fake_peer = root / "fake-peer-command.py"
                     fake_peer.write_text(r'''import json, os, sys
 from pathlib import Path
@@ -1075,6 +1094,9 @@ print(json.dumps([row]))
                         self.assertIn(row["state"], {"queued", "unverified", "received"})
                     elif case == "compact-blocked":
                         self.assertEqual(row["state"], "pending")
+                    elif case == "late-header":
+                        self.assertEqual(row["state"], "queued")
+                        self.assertTrue(row["delay_header"].startswith("[지연 전달"))
                     else:
                         self.assertEqual(row["state"], "unverified")
 
@@ -1094,6 +1116,19 @@ print(json.dumps([row]))
         self.assertLess(receipt_recheck, begin_write)
         self.assertLess(begin_write, sdk_write)
         self.assertIn('noReply: true', delivery[sdk_write:])
+
+    def test_v1_and_v2_courier_send_and_match_the_fixed_header_text(self):
+        source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text()
+        self.assertIn("function peerSendText(row)", source)
+        v1 = source[source.index("async function pendingPeerDelivery(ctx, sid)"):
+                    source.index("async function pendingPeerDeliveryV2(ctx, sid)")]
+        v2 = source[source.index("async function pendingPeerDeliveryV2(ctx, sid)"):
+                    source.index("// What the prompt hook may know", source.index("async function pendingPeerDeliveryV2(ctx, sid)"))]
+        for segment in (v1, v2):
+            self.assertIn("promptText(m) === peerSendText(row)", segment)
+            self.assertIn("text: peerSendText(claimed)", segment)
+        self.assertIn("promptText(saved) === peerSendText(claimed)", v1)
+        self.assertIn("promptText(m) === peerSendText(claimed)", v1)
 
     def test_python_reserve_begin_write_failure_stays_pending_and_ambiguous_write_is_not_retried(self):
         spec = importlib.util.spec_from_file_location("opencode_peer_message", ROOT / "utilities/peer-message.py")
@@ -1123,6 +1158,40 @@ print(json.dumps([row]))
             self.assertEqual(writing["state"], "unverified")
             self.assertIsNone(peer.reserve_pending_herdr(ref, recipient, claimant=claimant))
             self.assertTrue(peer._read_pending(ref)["text"].startswith("one original prompt"))
+
+    def test_python_late_reserve_and_begin_write_fix_the_header_they_return(self):
+        # The plugin courier sends and history-matches `delay_header + text` from the
+        # reserve/begin-write responses: the header is fixed once on the row, so a
+        # re-reserve after the minute boundary returns the same header.
+        spec = importlib.util.spec_from_file_location("opencode_peer_message_late", ROOT / "utilities/peer-message.py")
+        peer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(peer)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {
+                "HOME": tmp, "XDG_STATE_HOME": tmp + "/state",
+                "AGENT_PEER_LEDGER_ROOT": tmp + "/peer", "AGENT_DISPATCH_JOBS": tmp + "/jobs.log",
+                "AGENT_RUNTIME_ROOT": tmp + "/runtime"}):
+            import time as _time
+            sender = {"harness": "codex", "session_id": "sender"}
+            recipient = {"harness": "opencode", "session_id": "recipient"}
+            text, ref = peer.prepare_peer_message("one late prompt", sender, recipient, defer=True)
+            with peer.pending_lock(ref):
+                peer._save_pending(dict(peer._read_pending(ref), created=_time.time() - 9600))
+            claimant = {"pid": os.getpid(), "start": "123"}
+            reserved = peer.reserve_pending_herdr(ref, recipient, claimant=claimant)
+            self.assertIsNotNone(reserved)
+            header = reserved.get("delay_header")
+            self.assertTrue(header.startswith("[지연 전달 — 원래 보낸 시각 "), header)
+            self.assertIn("약 2시간 40분 지연", header)
+            self.assertEqual(peer._read_pending(ref)["delay_header"], header)
+            self.assertTrue(peer.release_unsent_herdr_claim(reserved))
+            junk = "[지연 전달 — 원래 보낸 시각 2026-01-01 00:00, 약 2시간 41분 지연] (ref %s)\n" % ref[:8]
+            with mock.patch.object(peer, "_late_delivery_prefix", return_value=junk):
+                retry = peer.reserve_pending_herdr(ref, recipient, claimant=claimant)
+                self.assertEqual(retry["delay_header"], header)
+                with mock.patch("dispatch_contract.process_identity_disposition", return_value="live"):
+                    writing = peer.begin_pending_write(retry, recipient=recipient, claimant=claimant)
+            self.assertEqual(writing["delay_header"], header)
+            self.assertEqual(header + text, header + peer._read_pending(ref)["text"])
 
     def test_v1_reinjects_contract_without_main_lifecycle_or_native_child_leak(self):
         node = shutil.which("node")
