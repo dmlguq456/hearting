@@ -1592,6 +1592,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
 
 
 ORIGIN_TAG = "preference-origin:"
+SAID_TAG = "preference-said:"
 _ORIGIN_RANK = {"observed": 1, "direct": 2}
 _AUDIENCE_KINDS = ("field", "unit", "audience")
 
@@ -1611,21 +1612,42 @@ def _origin_of(tags):
     return found.pop() if len(found) == 1 and found <= set(_ORIGIN_RANK) else None
 
 
+def said_time(value=None):
+    """When the user said a rule, as UTC ``YYYY-MM-DDTHH:MM:SS.mmmZ`` (so text order is time order):
+    an ISO time with its zone, or now when ``value`` is None; anything else is None."""
+    try:
+        moment = (datetime.datetime.now(datetime.timezone.utc) if value is None else
+                  datetime.datetime.fromisoformat(str(value).strip().replace("Z", "+00:00")))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        return None
+    return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _said_of(tags):
+    found = {said_time(t[len(SAID_TAG):]) for t in tags or () if isinstance(t, str) and t.startswith(SAID_TAG)}
+    return found.pop() if len(found) == 1 else None
+
+
 def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_topics=None,
-                     subject=None, cwd_origin=None, session_evidence=None, create_only=False,
-                     quiet=False, **kwargs):
+                     subject=None, cwd_origin=None, session_evidence=None, said=None, ordered=False,
+                     prior=None, quiet=False, **kwargs):
     """The one write of a durable ``preference`` for ``mem add`` and ``tidy-apply`` → ``(id, outcome)``.
 
     A ``preference-origin:direct|observed`` tag stays only with its ground in ``links``
-    (``evidence:``, or ``approval:`` for observed); the record is then keyed: a retry finds it,
-    an observation never replaces a direct instruction, and ``create_only`` (tidy) never changes
-    it. With no origin the write is the earlier one (README "Where a preference came from").
+    (``evidence:``, or ``approval:`` for observed); the record is then keyed: a retry finds it and an
+    observation never replaces a direct instruction. ``said`` (``said_time``) is when the user said
+    it, kept as ``preference-said:``. An ``ordered`` write (tidy) changes a kept rule only when it was
+    said later, never while its record is in a sync conflict, and only from the ``prior``
+    ``[body, tags, links]`` its caller read; a manual write is said now. With no origin the write is
+    the earlier one (README "Where a preference came from").
     """
     tags = [t for t in tags or [] if isinstance(t, str) and t]
     links = list(dict.fromkeys(item for item in links or [] if isinstance(item, str) and item))
     origin = _origin_of(tags)
     stated = len(tags)
-    tags = [t for t in tags if not t.startswith(ORIGIN_TAG)]
+    tags = [t for t in tags if not t.startswith((ORIGIN_TAG, SAID_TAG))]
     own = [] if not session_evidence or any(item.startswith("evidence:") for item in links) else [
         "evidence:" + session_evidence]
     if origin and not any(item.startswith("evidence:" if origin == "direct" else "approval:") for item in links + own):
@@ -1642,32 +1664,59 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
     if cwd_origin is None:
         cwd_origin = project_key(Path.cwd(), seed=True) if scope == "project" else "global"
     topics = _merge_auto_topics(topics, auto_topics)  # given labels stay; a route fills a missing kind
-    tags.append(ORIGIN_TAG + origin)
+    said = (said_time(said) if said else None) if ordered else said_time()
+    tags += [ORIGIN_TAG + origin] + ([SAID_TAG + said] if said else [])
     subject = subject or body
     source = preference_source(scope, cwd_origin, topics, subject)
+    record_id = f"preference_{slugify('preference ' + subject)}_{source[5:11]}"
     clean, outcome = sanitize(body)[0], ["written"]
+    if ordered and _in_conflict(record_id):
+        return None, "conflict"  # D-63: only an explicit `mem resolve` settles concurrent variants
 
     def decide(prev_body, prev_tags, prev_links):
-        merged = list(dict.fromkeys(list(prev_links) + links))
-        if create_only:
-            outcome[0] = "exists"
+        if prior is not None and [prev_body, list(prev_tags), list(prev_links)] != list(prior):
+            outcome[0] = "raced"  # changed since the caller read it: the caller's undo record would be wrong
             return None
+        merged = list(dict.fromkeys(list(prev_links) + links))
         if _ORIGIN_RANK.get(_origin_of(prev_tags), 0) > _ORIGIN_RANK[origin]:
             outcome[0] = "kept"  # a late observation never replaces what the user said
-            return (prev_body, prev_tags, merged) if merged != list(prev_links) else None
-        outcome[0] = "updated" if prev_body != clean else "unchanged"
-        rest = [t for t in prev_tags if not str(t).startswith(ORIGIN_TAG) and t not in tags]
-        same = prev_body == clean and merged == list(prev_links) and rest + tags == list(prev_tags)
-        return None if same else (clean, rest + tags, merged)  # a plain retry writes nothing
+            return None if ordered or merged == list(prev_links) else (prev_body, prev_tags, merged)
+        order = _said_order(said, _said_of(prev_tags)) if ordered else 1
+        if order is None or order <= 0:  # unknown, the same words again, or older words
+            outcome[0] = "order-unknown" if order is None else ("unchanged" if order == 0 else "stale")
+            return None
+        rest = [t for t in prev_tags if not str(t).startswith((ORIGIN_TAG, SAID_TAG)) and t not in tags]
+        if prev_body == clean and merged == list(prev_links) and rest + tags == list(prev_tags):
+            outcome[0] = "unchanged"
+            return None
+        outcome[0] = "updated" if prev_body != clean else "refreshed"
+        return clean, rest + tags, merged
 
     rid = write_record("durable", scope, "preference", body, cwd_origin=cwd_origin, tags=tags,
                        links=links, source=source, topics=topics, quiet=quiet, upsert=decide,
-                       dedup_body=False, record_id=f"preference_{slugify('preference ' + subject)}_{source[5:11]}",
-                       **kwargs)
-    if rid and outcome[0] in ("kept", "unchanged") and not quiet:
+                       dedup_body=False, record_id=record_id, **kwargs)
+    if rid and outcome[0] in ("kept", "unchanged", "refreshed") and not quiet:
         print(f"[preference] {rid} " + ("keeps the user's direct instruction; this write only adds its evidence"
                                         if outcome[0] == "kept" else "already holds this rule"))
     return rid, (outcome[0] if rid else "quality")
+
+
+def _said_order(new, old):
+    """1 when ``new`` was said after ``old``, 0 at the same moment, -1 before; None when either is unknown."""
+    return None if not new or not old else (new > old) - (new < old)
+
+
+def _in_conflict(record_id):
+    """True while ``record_id`` (or a later ``-N`` record of the same key) has unresolved sync variants."""
+    con = get_con()
+    try:
+        return con.execute("SELECT 1 FROM sync_conflicts WHERE resolved_by IS NULL AND "
+                           "(record_id=? OR substr(record_id, 1, ?)=?) LIMIT 1",
+                           (record_id, len(record_id) + 1, record_id + "-")).fetchone() is not None
+    except sqlite3.Error:
+        return False
+    finally:
+        con.close()
 
 
 # ---------- index ----------

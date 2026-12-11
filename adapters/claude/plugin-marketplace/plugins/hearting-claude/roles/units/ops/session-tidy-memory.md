@@ -102,7 +102,8 @@ only — no Markdown fence, no prose:
   with `"approval"` of the same shape where the user agreed to keep what was observed.
   Optional `topics` holds only what the user named: `field:<name>`, `unit:<family/name>`,
   `audience:all|main`; `source_key` may name the rule's subject. Words not found there are
-  rejected, and a rule already kept is left as it is (a main session writes its change).
+  rejected. A rule already kept changes only when the quoted words were said after it (the
+  apply reads their time from the input); otherwise it is left as it is.
 
 ### Boundaries
 

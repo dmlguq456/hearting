@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import datetime
 import json
 import os
 from pathlib import Path
@@ -87,6 +88,7 @@ class Chunk:
     choices: list = dataclasses.field(default_factory=list)
     skipped_oversize: int = 0
     blocked: str = ""      # "open-question": stopped before an unanswered question
+    said: list = dataclasses.field(default_factory=list)   # [offset in text, row time] of each ``[user]`` line
     error: str = ""
     unit: str = "byte"     # "byte" (Claude, Codex) | "rowid" (OpenCode V1) | "seq" (OpenCode 2)
     total: int = 0         # end of the snapshot this chunk was cut from
@@ -923,6 +925,37 @@ def _complete_rows(path: Path, cursor: int, limit: int) -> tuple[list, int, bool
         return rows, new_cursor, new_cursor >= size, skipped
 
 
+def _add_line(chunk: Chunk, texts: list, line: str, stamp) -> None:
+    """Append one dialogue line; a ``[user]`` line also keeps the time its row was written."""
+    if line.startswith("[user] "):
+        chunk.said.append([len(texts), _row_time(stamp)])
+    texts.append(line)
+
+
+def _join_lines(chunk: Chunk, texts: list) -> None:
+    """``chunk.text`` from its lines; each ``said`` entry then holds its line's offset in that text."""
+    starts, at = [], 0
+    for line in texts:
+        starts.append(at)
+        at += len(line) + 1
+    chunk.said = [[starts[index], stamp] for index, stamp in chunk.said]
+    chunk.text = "\n".join(texts)
+
+
+def _row_time(stamp) -> str:
+    """A row's time as UTC ``YYYY-MM-DDTHH:MM:SS.mmmZ`` (ISO text or epoch milliseconds), else ""."""
+    try:
+        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and stamp > 0:
+            moment = datetime.datetime.fromtimestamp(stamp / 1000, datetime.timezone.utc)
+        else:
+            moment = datetime.datetime.fromisoformat(str(stamp).strip().replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                return ""
+        return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    except (ValueError, OverflowError, OSError):
+        return ""
+
+
 def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chunk, peer: bool = False) -> None:
     """Fill ``chunk`` (rows, text, choices) from whole JSONL rows; ``before`` is where they start."""
     texts: list = []
@@ -936,12 +969,12 @@ def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chun
         chunk.rows += 1
         role, text = _text_of_jsonl_row(data, harness, peer)
         if text:
-            texts.append(_dialogue_line(role, text, peer))
+            _add_line(chunk, texts, _dialogue_line(role, text, peer), data.get("timestamp"))
         if harness == "claude":
             chunk.choices.extend(_claude_choices(data, uses))
         else:
             chunk.choices.extend(_codex_records(data, calls, path, before))
-    chunk.text = "\n".join(texts)
+    _join_lines(chunk, texts)
 
 
 def _read_jsonl(harness: str, path: Path, cursor: int, limit: int, peer: bool = False) -> Chunk:
@@ -1043,8 +1076,8 @@ def _digest_opencode(rows, chunk: Chunk, peer: bool = False) -> None:
                 continue
             text = _rt._opencode_text(part).strip()
             if text:
-                texts.append(_dialogue_line(role, text, peer))
-    chunk.text = "\n".join(texts)
+                _add_line(chunk, texts, _dialogue_line(role, text, peer), row[1])
+    _join_lines(chunk, texts)
 
 
 def _read_opencode(db_path: Path, session_id: str, cursor: int, limit: int,

@@ -105,7 +105,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `supersede <old> --by <new>` | Preserve the older row as historical and route its canonical id to the newer active record. Cross-scope/project, pending, profile, and cycle cases fail closed. |
 | `activate <id>` | Guardedly reactivate a historical row only when its successor is no longer active and no canonical ambiguity exists. |
 | `tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]` | Apply a session-tidy action list through a closed set (add, supersede, reinforce; no delete, graveyard unchanged), after recording answered-question decisions. Prints a final `[tidy] 묶음 <id>: …` line with the undo command. Exit 0 applied, 1 partial, 2 input/state error. |
-| `tidy-undo <batch-id>` | Reverse one tidy batch from its journal; refuses without changing anything if a touched record changed after the batch. |
+| `tidy-undo <batch-id>` | Reverse one tidy batch from its journal (a preference it updated gets back the words, grounds and time it replaced); refuses without changing anything if a touched record changed after the batch. |
 | `register-postit <path>` | Deprecated legacy-migration-only registry command. Working notes write DB working records directly. |
 
 ## Existing-store migration
@@ -377,10 +377,18 @@ the user said it; a main session's own write adds `evidence:session:<harness>:<i
 observed; it stays an observation). Without its ground the tag is dropped with one stderr line and
 the write is the earlier one. With it, `source` and ID come from scope, project, audience labels
 (`field:`, `unit:`, `audience:`) and subject (`--source`, else the body): a retry finds the same
-record, another audience stays separate, an observation never replaces a direct instruction, and a
-later write of the same or a higher origin replaces the body (`mem history <id>` keeps the old one).
-Session tidy writes one only when the quoted words are in its own input, and never changes one. One
-`route:<id>` link of this session's own route fills a missing `field:`/`unit:` even among several routes.
+record, another audience stays separate, and an observation never replaces a direct instruction.
+`preference-said:<UTC time>` records when the user said the kept words. A manual write is said now
+and replaces the body (`mem history <id>` keeps the old body, tags and links). Session tidy writes
+only words quoted from its own input, timed by the transcript row that holds them (the input's
+`said` list, or a choice's `asked_at`). It changes a kept rule, same ID, only with words said later;
+older words, the same words again, an observation or an unknown time leave it (`preference-stale`,
+`source-exists`, `preference-kept`, `preference-order-unknown`), and so does a record with unresolved
+sync variants (`preference-conflict`: D-63 leaves them to `mem resolve`). `mem tidy-undo` puts back
+the words, grounds and time a batch replaced only while the rule still holds what that batch wrote.
+Times compare as UTC: in one session the harness's own clock orders its rows; across sessions and
+servers the order is only as good as their clocks agree. One `route:<id>` link of this session's
+own route fills a missing `field:`/`unit:` even among several routes.
 
 ```bash
 mem add durable preference "Put the date in the first column of every table." \

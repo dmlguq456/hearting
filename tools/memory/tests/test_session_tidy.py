@@ -1977,6 +1977,22 @@ class ChunkReaderTest(TidyCase):
                 handle.write(json.dumps(claude_row("user", "메시지 새로"), ensure_ascii=False) + "\n")
             self.assertEqual(tt.read_pending("claude", "sid-1", path).text, "[user] 메시지 새로")
 
+    def test_each_user_line_keeps_the_time_its_row_was_written(self):
+        path = self.iso.root / "t.jsonl"
+        rows = [{**claude_row("user", "표의 첫 열에 날짜"), "timestamp": "2026-12-02T18:00:00.500+09:00"},
+                {**claude_row("assistant", "네"), "timestamp": "2026-12-02T09:00:01Z"},
+                {**claude_row("user", "<cross-session-message from=\"x\">남의 말</cross-session-message>"),
+                 "timestamp": "2026-12-02T09:00:02Z"},
+                claude_row("user", "시각이 없는 줄")]
+        jsonl(path, rows)
+        with self.library():
+            chunk = tt.read_pending("claude", "sid-t", path)
+        lines = chunk.text.split("\n")
+        self.assertEqual([line.split(" ")[0] for line in lines], ["[user]", "[assistant]", "[peer]", "[user]"])
+        self.assertEqual(chunk.said, [[0, "2026-12-02T09:00:00.500Z"], [chunk.text.index("[user] 시각"), ""]])
+        self.assertEqual(tt._row_time(1764666000123), "2025-12-02T09:00:00.123Z")   # OpenCode epoch milliseconds
+        self.assertEqual(tt._row_time("2026-12-02T09:00:00"), "")                   # no zone: no comparable time
+
     def test_a_replaced_or_shorter_file_restarts_from_the_beginning(self):
         path = self.iso.root / "s.jsonl"
         jsonl(path, [claude_row("user", "옛날 " + "x" * 200) for _ in range(5)])

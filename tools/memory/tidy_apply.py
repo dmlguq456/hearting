@@ -181,6 +181,21 @@ def _digest(con, rid: str) -> Optional[dict]:
             "body_sha": _sha(row[13] or "")}
 
 
+def _state(con, rid: str) -> Optional[dict]:
+    """A keyed preference's own words and grounds: what an undo of its update puts back."""
+    row = con.execute("SELECT body, tags, links, headline, entities, status, superseded_by FROM records "
+                      "WHERE id=?", (rid,)).fetchone() if rid else None
+    if row is None:
+        return None
+    return {"body": row[0], "tags": json.loads(row[1] or "[]"), "links": json.loads(row[2] or "[]"),
+            "headline": row[3], "entities": json.loads(row[4] or "[]"), "status": row[5], "superseded_by": row[6]}
+
+
+def _state_sha(con, rid: str) -> Optional[str]:
+    state = _state(con, rid)
+    return None if state is None else _sha(json.dumps(state, sort_keys=True, ensure_ascii=False))
+
+
 # ---------------------------------------------------------------------------
 # Undo journal
 # ---------------------------------------------------------------------------
@@ -304,27 +319,31 @@ def _validate_static(index: int, action, seen_sources: set, groups: list) -> Opt
     return None
 
 
-def _user_said(input_doc: dict, ref) -> str:
-    """``<harness>:<sid>#<hash>`` when ``ref`` (``{"session", "quote"}``) quotes the user's own words in
-    this batch's input: a ``[user]`` row of that session (never ``[peer]`` or an agent's row) or an
-    answer the user chose there. Else ""."""
+def _user_said(input_doc: dict, ref) -> tuple:
+    """``("<harness>:<sid>#<hash>", times)`` when ``ref`` (``{"session", "quote"}``) quotes the user's own
+    words in this batch's input: a ``[user]`` row of that session (never ``[peer]`` or an agent's row) or
+    an answer the user chose there; ``times`` are the times the input gives for those rows (the
+    session's ``said`` offsets) and answers (``asked_at``). Else ``("", [])``."""
     if not isinstance(ref, dict) or not isinstance(ref.get("session"), str) or not isinstance(ref.get("quote"), str):
-        return ""
+        return "", []
     quote = " ".join(ref["quote"].split()).casefold()
     if not QUOTE_MIN <= len(quote) <= QUOTE_MAX:
-        return ""
+        return "", []
     for entry in input_doc.get("sessions") or []:
         if not isinstance(entry, dict) or entry.get("sid") != ref["session"]:
             continue
         text = str(entry.get("text") or "")
         marks = list(ROW_RE.finditer(text))
-        said = [text[m.end():marks[i + 1].start() if i + 1 < len(marks) else len(text)]
+        times = {item[0]: item[1] for item in entry.get("said") or []
+                 if isinstance(item, list) and len(item) == 2 and isinstance(item[0], int)}
+        said = [(text[m.end():marks[i + 1].start() if i + 1 < len(marks) else len(text)], times.get(m.start()))
                 for i, m in enumerate(marks) if m.group(1) == "user"]
-        said += [" ".join(map(str, c.get("answers") or [])) + " " + str(c.get("note") or "")
+        said += [(" ".join(map(str, c.get("answers") or [])) + " " + str(c.get("note") or ""), c.get("asked_at"))
                  for c in input_doc.get("user_choices") or [] if isinstance(c, dict) and c.get("session") == ref["session"]]
-        if any(quote in " ".join(row.split()).casefold() for row in said):
-            return f"{entry.get('harness')}:{ref['session']}#{_sha(quote)[:12]}"
-    return ""
+        found = [when for row, when in said if quote in " ".join(row.split()).casefold()]
+        if found:
+            return f"{entry.get('harness')}:{ref['session']}#{_sha(quote)[:12]}", found
+    return "", []
 
 
 class Batch:
@@ -337,7 +356,7 @@ class Batch:
         self.result = {
             "schema_version": SCHEMA, "batch_id": batch_id, "cwd": cwd, "project_key": pkey,
             "status": "applied", "started": _now_iso(), "finished": None,
-            "added": [], "superseded": [], "reinforced": [], "choice_added": [],
+            "added": [], "superseded": [], "reinforced": [], "choice_added": [], "preference_updated": [],
             "skipped": [], "rejected": [], "discarded_over_budget": 0,
             "choice_over_cap": 0, "before": {}, "after": {}, "failure": None,
         }
@@ -377,49 +396,83 @@ class Batch:
         origin = action.get("origin")
         if origin not in ("direct", "observed"):
             return None, "preference-origin-missing"
-        links = []
+        links, times = [], {}
         for name in ("evidence", "approval"):
             if action.get(name) is not None:
-                where = _user_said(self.input_doc, action[name])
+                where, times[name] = _user_said(self.input_doc, action[name])
                 if not where:
                     return None, f"preference-{name}-unconfirmed"
                 links.append(f"{name}:{where}")
         need = "evidence" if origin == "direct" else "approval"  # the same ground mem.write_preference keeps
         if not any(item.startswith(need + ":") for item in links):
             return None, f"preference-{need}-unconfirmed"
+        said = [self.mem.said_time(at) if isinstance(at, str) and at else None for at in times[need]]
         topics = action.get("topics") or []
         if not isinstance(topics, list) or len(topics) > 8 or not all(
                 isinstance(t, str) and AUDIENCE_RE.match(t) for t in topics):
             return None, "topics-invalid"
         subject = action.get("source_key") or action["body"]
         return {"tags": ["preference-origin:" + origin], "links": links, "topics": topics, "subject": subject,
+                "said": max(said) if said and all(said) else None,  # the latest time said; one unknown is no order
                 "source": self.mem.preference_source("project", self.pkey, topics, subject)}, ""
 
-    def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str, pref=None):
+    def _write_preference(self, action: dict, pref: dict, label: str, may_update: bool):
+        """The one keyed preference write: a new rule (journal ``add``) or, when ``may_update``, the kept
+        rule said earlier than these words (journal ``update`` with what it replaces) →
+        ``((rid, op, "added"|"updated"), "")``, else ``(None, reason)``."""
+        mem = self.mem
+        con = mem.get_con()
+        try:
+            found = mem.find_by_source("durable", "project", "preference", pref["source"], self.pkey, con)
+            before = _state(con, found) if found else None
+        finally:
+            con.close()
+        if found and not may_update:
+            return None, "source-exists"
+        if found:
+            op = self.journal.intent(op="update", id=found, source=pref["source"], before=before, said=pref["said"],
+                                     body_sha=_sha(mem.sanitize(action["body"])[0]))
+        else:
+            op = self.journal.intent(op="add", source=pref["source"], tier="durable", type="preference", via=label)
+        rid, outcome = mem.write_preference(
+            "project", action["body"], cwd_origin=self.pkey, tags=pref["tags"], links=pref["links"],
+            topics=pref["topics"], subject=pref["subject"], said=pref["said"], ordered=True,
+            prior=[before["body"], before["tags"], before["links"]] if before else None, quiet=True,
+            journal_action="tidy-" + label, journal_insert_only=not found, journal_actor=ACTOR, journal_cwd=self.cwd,
+            headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
+        if found and rid and outcome == "written":  # the kept rule was retired meanwhile: this write is a new one
+            op.update(op="add", tier="durable", type="preference", via=label)
+            found = None
+        if not rid or outcome not in (("updated", "refreshed") if found else ("written",)):
+            self.journal.drop(op)
+            return None, {"written": "source-exists", "unchanged": "source-exists", "quality": "quality"}.get(
+                outcome, "preference-" + outcome)
+        con = mem.get_con()
+        try:
+            self.journal.done(op, id=rid, after=_digest(con, rid), record_state=_state_sha(con, rid))
+        finally:
+            con.close()
+        return (rid, op, "updated" if found else "added"), ""
+
+    def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str):
         mem = self.mem
         con = mem.get_con()
         try:
             if mem.find_by_source(tier, "project", rtype, source, self.pkey, con):
                 return None, "source-exists"
             body = action["body"]
-            if pref is None and mem.find_dup(tier, "project", mem.sanitize(body)[0], self.pkey, con=con):
+            if mem.find_dup(tier, "project", mem.sanitize(body)[0], self.pkey, con=con):
                 return None, "duplicate"
         finally:
             con.close()
         op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label)
-        common = dict(quiet=True, journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
-                      journal_cwd=self.cwd,
-                      headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
-        if pref is not None:  # the one preference write; an existing rule is never changed here
-            rid, outcome = mem.write_preference("project", body, cwd_origin=self.pkey, tags=pref["tags"],
-                                                links=pref["links"], topics=pref["topics"],
-                                                subject=pref["subject"], create_only=True, **common)
-        else:
-            rid, outcome = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source,
-                                            **common), "written"
-        if not rid or outcome != "written":
+        rid = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source, quiet=True,
+                               journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
+                               journal_cwd=self.cwd,
+                               headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
+        if not rid:
             self.journal.drop(op)
-            return None, "source-exists" if rid else "quality"
+            return None, "quality"
         con = mem.get_con()
         try:
             self.journal.done(op, id=rid, after=_digest(con, rid))
@@ -483,16 +536,22 @@ class Batch:
             pref = None
             if tier == "durable" and rtype == "preference":
                 pref, why = self._preference(action)
+                if pref is not None and pref["source"] in seen_sources:
+                    pref, why = None, "duplicate-source"  # one write per rule and batch keeps its undo exact
                 if pref is None:
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
                     continue
-            source = ((pref or {}).get("source") or action.get("source_key")
-                      or "tidy-add:" + _sha(" ".join(action["body"].split()).lower())[:24])
-            made, why = self._new_record(action, tier, rtype, source, kind, pref)
+                seen_sources.add(pref["source"])
+            source = action.get("source_key") or "tidy-add:" + _sha(" ".join(action["body"].split()).lower())[:24]
+            made, why = (self._write_preference(action, pref, kind, kind == "add") if pref
+                         else self._new_record(action, tier, rtype, source, kind))
             if made is None:
                 self.result["skipped"].append({"kind": kind, "reason": why, "index": index})
                 continue
-            rid, _op = made
+            rid, _op = made[:2]
+            if made[2:] == ("updated",):  # the same rule said later: no new record
+                self.result["preference_updated"].append(rid)
+                continue
             remaining -= 1
             if kind == "add":
                 self.result["added"].append(rid)
@@ -566,15 +625,16 @@ def summary_line(result: dict) -> str:
     batch = result["batch_id"]
     undo = t("tidy.apply.undo_hint", batch=batch)
     added = len(result["added"]) + len(result["choice_added"])
+    updated = len(result["superseded"]) + len(result.get("preference_updated") or [])
     parts = []
     if result["status"] in ("partial", "integrity-violation"):
-        done = added + len(result["superseded"]) + len(result["reinforced"])
+        done = added + updated + len(result["reinforced"])
         parts.append(t("tidy.apply.partial", count=done) if result["status"] == "partial"
                      else t("tidy.apply.integrity"))
         if result.get("failure"):
             parts.append(str(result["failure"])[:100])
         return _tidy_line(t, batch, " · ".join(parts) + f" — {undo}")
-    parts = [t("tidy.apply.added", count=added), t("tidy.apply.updated", count=len(result["superseded"])),
+    parts = [t("tidy.apply.added", count=added), t("tidy.apply.updated", count=updated),
              t("tidy.apply.reinforced", count=len(result["reinforced"])),
              t("tidy.apply.skipped", count=len(result["skipped"]))]
     if result["rejected"]:
@@ -602,12 +662,13 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
     if interrupted is not None and interrupted.doc.get("ops"):
         result = {"schema_version": SCHEMA, "batch_id": batch_id, "status": "partial",
                   "failure": st._ui_translator()("tidy.apply.interrupted"), "added": [], "choice_added": [],
-                  "superseded": [], "reinforced": [], "skipped": [], "rejected": [],
+                  "superseded": [], "reinforced": [], "skipped": [], "rejected": [], "preference_updated": [],
                   "discarded_over_budget": 0, "choice_over_cap": 0, "already_applied": True}
         ops = [op for op in interrupted.doc["ops"] if op.get("state") == "done"]
         result["added"] = [op["id"] for op in ops if op["op"] == "add"]
         result["superseded"] = [{"old": op["old_id"], "new": op["new_id"]} for op in ops if op["op"] == "supersede"]
         result["reinforced"] = [op["id"] for op in ops if op["op"] == "reinforce"]
+        result["preference_updated"] = [op["id"] for op in ops if op["op"] == "update"]
         return result
 
     pkey = td.project_origin(mem, cwd)
@@ -744,6 +805,12 @@ def _adopt(mem, con, op: dict, pkey: str) -> bool:
             op["after"] = now
             return True
         return False
+    if op["op"] == "update":
+        now = _state(con, op["id"])
+        if now and _sha(now["body"] or "") == op.get("body_sha") and mem.SAID_TAG + str(op.get("said")) in now["tags"]:
+            op["after"], op["record_state"] = _digest(con, op["id"]), _state_sha(con, op["id"])
+            return True
+        return False
     return False
 
 
@@ -764,7 +831,13 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
                     return t("tidy.undo.gone", record=op["id"])
                 if now["status"] == "superseded" and marker_hint and now["superseded_by"] == marker_hint:
                     continue
-                if now != after:
+                if now != after or (op.get("record_state") and _state_sha(con, op["id"]) != op["record_state"]):
+                    return t("tidy.undo.changed", record=op["id"])
+            elif op["op"] == "update":
+                # Only the state this batch wrote is put back; a later edit (manual or another batch) stays.
+                if _state(con, op["id"]) is None:
+                    return t("tidy.undo.gone", record=op["id"])
+                if _state_sha(con, op["id"]) != op.get("record_state") and _state(con, op["id"]) != op["before"]:
                     return t("tidy.undo.changed", record=op["id"])
             elif op["op"] == "supersede":
                 old, new = _digest(con, op["old_id"]), _digest(con, op["new_id"])
@@ -801,6 +874,25 @@ def _restore_strength(mem, rid: str, before: dict) -> bool:
         return True
     finally:
         con.close()
+
+
+def _restore_update(mem, op: dict, pkey: str, cwd: str) -> bool:
+    """Put back the words, grounds and title a batch's update replaced (the batch's own words go to
+    ``mem history``); idempotent."""
+    before = op["before"]
+    con = mem.get_con()
+    try:
+        now = _state(con, op["id"])
+    finally:
+        con.close()
+    if now == before or now is None or now["status"] != "active":
+        return now == before
+    rid = mem.write_record(
+        "durable", "project", "preference", before["body"], cwd_origin=pkey, source=op["source"],
+        tags=before["tags"], links=before["links"], headline=before["headline"], entities=before["entities"],
+        upsert=lambda *_: (before["body"], before["tags"], before["links"]), dedup_body=False, quiet=True,
+        journal_action="tidy-undo", journal_actor=ACTOR, journal_cwd=cwd)
+    return rid == op["id"]
 
 
 def _takedown(mem, rid: str, marker: str) -> tuple:
@@ -849,6 +941,9 @@ def undo_batch(mem, batch_id: str) -> tuple:
         if op["op"] == "reinforce":
             ok = _restore_strength(mem, op["id"], op["before"])
             fail = "" if ok else t("tidy.undo.reinforce_failed", record=op["id"])
+        elif op["op"] == "update":
+            ok = _restore_update(mem, op, pkey, cwd)
+            fail = "" if ok else t("tidy.undo.restore_failed", record=op["id"], error="")
         elif op["op"] == "supersede":
             ok, text = _takedown(mem, op["new_id"], marker)
             if ok:

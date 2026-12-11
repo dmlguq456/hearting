@@ -578,7 +578,7 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
                              "unit": chunk.unit, "cursor_from": chunk.cursor_from, "cursor_to": chunk.cursor_to,
                              "total": chunk.total, "eof": chunk.eof, "pending_after": chunk.pending_after,
                              "rows": chunk.rows, "skipped_oversize": chunk.skipped_oversize,
-                             "blocked": chunk.blocked, "text": chunk.text})
+                             "blocked": chunk.blocked, "text": chunk.text, "said": chunk.said})
             cursors.append({"harness": target["harness"], "sid": target["sid"], "cursor": chunk.cursor_to,
                             "source": target["transcript"], "chunk": chunk})
             for choice in chunk.choices:
