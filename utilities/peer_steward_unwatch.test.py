@@ -2363,7 +2363,8 @@ class _Takeover:
     The real panel save (`session_shell._panel_steward`: `steward on`, `watch`, `release_steward_target`, Fleet's own list)
     and the takeover it ends with, the real grant and release, and Fleet's `_role_winners` for the screen. `_TargetClear`'s
     world stands in for X's native row and address, its observer and Herdr; a steward's seat is not proven (none), and what
-    `peer-steward prompt` would seal is recorded (``told``): nothing reaches a window."""
+    `peer-steward prompt` would seal, and each Hearting notice a steward is given (12-11, `session_notice.notify`, its ref
+    ``('hearting', required_action)``), are recorded (``told``): nothing reaches a window."""
     stewards = None  # ((A's harness, A's ID), (B's harness, B's ID))
     PANE = _TargetClear.PANE
     SOCKETED = True  # X's window ledger keyed as its own hooks in a Herdr pane key it (12-10, rv-2240 🔴1)
@@ -2388,7 +2389,12 @@ class _Takeover:
             self.told.append((resolved_recipient['harness'], resolved_recipient['session_id'], args.text, args.ref))
             print('prompted=queued target=%s ref=r%d' % (args.target, len(self.told)))
             return 0
+
+        def hearting(harness, sid, *, key, subject, text, required_action='read-notice', **_fields):
+            self.told.append((harness, sid, text, ('hearting', required_action)))
+            return {'delivery_id': 'delivery-' + '0' * 64}
         with mock.patch.dict(sys.modules, {'hearting_shell_peer_steward': self.ps}), \
+                mock.patch('session_notice.notify', side_effect=hearting), \
                 mock.patch.object(self.ps, '_current_session_identity', self.ps._current_session_identity), \
                 mock.patch.object(self.ps, '_steward_seat', return_value=None), \
                 mock.patch.object(self.ps, 'cmd_prompt', side_effect=prompt), \
@@ -2456,7 +2462,7 @@ class _Takeover:
         marker = json.loads(f.peer_message.steward_marker_path(*self.A).read_text())
         self.assertTrue(f.peer_message.is_steward_marker(marker))   # A stays a steward, of no target
         (text, ref), = self.told_to(self.A)
-        self.assertEqual(ref, ['steward-panel'])
+        self.assertEqual(ref, ('hearting', 'read-notice'))
         self.assertIn(f'{self.B[0]}:{self.B[1]}', text)
         self.assertIn(f'{self.h}:x', text)
         self.panel(self.B)   # SAVE again: nothing older is left, and A is told nothing more

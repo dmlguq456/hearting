@@ -1770,7 +1770,7 @@ def _panel_steward(binding, request):
     # Piece E: the steward and each target taken or let go are told what changed; a notice not registered changes no relation.
     role = "" if before["steward"] == after["steward"] else "on" if after["steward"] else "off"
     lost = _steward_notices(steward, harness, sid, moved[True], moved[False], role)
-    lost = _tell(steward, taken_over, "steward-panel") or lost
+    lost = _tell_runtime(taken_over) or lost
     note = reasons.get("off", "") if step == "off" else "" if after["steward"] else reasons.get("on", "")
     # 12-09: a release the role's state refused is said once (the role is a newer session's; its /clear is not confirmed yet),
     # and a notice not registered on its own (``lost``), never in place of another reason.
@@ -1790,10 +1790,9 @@ def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
     ``{target: {"took-over" | "newer": {steward shown: None}}}``, each release that let that steward go or that it kept, chosen
     again since (``newer``: an entry of its since; ``rewatched``: a watch it armed since). A claim an entry makes under an
     old ID of a target's row (a person's /clear, before its first prompt or since its lineage left that window) is on that
-    row (`join_old_ids`, 12-11)."""
+    row (`join_old_ids`, 12-11). Each earlier steward is told as a Hearting notice (`_tell_runtime`): the person moved them."""
     from fleet.collectors import steward as fleet
     from fleet.config import ui_text
-    from fleet.session_tags import assigned_tag
     table, me, told, joined = {}, (harness, sid), {}, screen
     markers, relations = fleet.read_markers(), fleet.read_relations()  # one read for the join and the claims
     with contextlib.suppress(Exception):  # unread, the screen's own join (as before)
@@ -1810,31 +1809,88 @@ def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
                 told.setdefault(shown, {})[target] = None
             if seen is not None and (answer.get("marker") == "removed" or answer.get("reason") in ("newer", "rewatched")):
                 seen.setdefault(target, {}).setdefault("took-over" if answer.get("marker") == "removed" else "newer", {})[shown] = None
-    name = lambda h, s: ("[%s] " % tag if (tag := assigned_tag(h, s)) else "") + "%s:%s" % (h, s)  # noqa: E731
-    return [(*shown, ui_text("peer.steward_panel.taken_over", steward=name(*me), targets=", ".join(name(*t) for t in targets)))
+    names = lambda rows: _notice_names(rows, ui_text)  # noqa: E731
+    return [(*shown, ui_text("peer.steward_panel.subject"),
+             ui_text("peer.steward_panel.taken_over", steward=_notice_name(*me), targets=names(list(targets))), "read-notice")
             for shown, targets in told.items()]
+
+
+def _notice_name(harness, sid, title=True, tag=None):
+    """A session as a panel notice names it: Fleet's number (``tag``: the one the popup's list showed, else Fleet's now), its
+    harness and session id (the address to act on), and, when ``title``, the short summary its pane header shows
+    (`herdr_projection.session_title`), clipped: ``[bf] claude:<id> "summary"``. Without ``title`` (the session told, naming
+    itself): its number alone, or its address when it has none."""
+    from fleet.session_tags import assigned_tag
+    tag, summary = tag or assigned_tag(harness, sid), ""
+    if not title:
+        return "[%s]" % tag if tag else "%s:%s" % (harness, sid)
+    with contextlib.suppress(Exception):   # (no summary read: the number and address alone)
+        from fleet.herdr_projection import session_title
+        from fleet.session_handle import clip_cells
+        summary = clip_cells(" ".join(str(session_title(harness, sid) or "").replace('"', "'").split()), 24).strip()
+    return ("[%s] " % tag if tag else "") + "%s:%s" % (harness, sid) + (' "%s"' % summary if summary else "")
+
+
+def _notice_names(rows, ui_text, shown=6):
+    """``rows`` (``(harness, sid[, tag])``) named in one line: the first ``shown``, then how many more (a notice is one short line)."""
+    names = [_notice_name(row[0], row[1], tag=row[2] if len(row) > 2 else None) for row in rows[:shown]]
+    rest = len(rows) - len(names)
+    return ui_text("peer.steward_panel.more", shown=", ".join(names), count=rest) if rest > 0 else ", ".join(names)
 
 
 def _steward_notices(steward, harness, sid, taken, released, role):
     """Piece E (12-07): what a SAVE or TURN OFF changed (``taken``/``released``: ``(harness, sid, tag)``; ``role``: ``on``, ``off``
-    or ``""``), told once to the steward and once to each target by harness and session id through `peer-steward prompt`'s own
-    path: sealed and recorded, its pending row handed to the delivery duty, held while a person types there, an identical
-    pending notice reused. True when one was not registered."""
+    or ``""``), told once to the steward and once to each target. 12-11: the person did it, so each sentence names the person as
+    its subject and this session or the target as its object, never a bare `took [bf]` a steward can read as [bf] taking it.
+    The steward is told as a Hearting notice (`_tell_runtime`: sent by Hearting's runtime, not by this window's own session,
+    with the check to run next when it was given targets). Each target is told by its steward through `peer-steward prompt`'s
+    own path (`_tell`): sealed and recorded, its pending row handed to the delivery duty, held while a person types there, an
+    identical pending notice reused, its reply address the steward. True when one was not registered."""
     from fleet.config import ui_text
-    from fleet.session_tags import assigned_tag
-    name = lambda h, s, tag=None: ("[%s] " % tag if tag else "") + "%s:%s" % (h, s)
     parts = [ui_text("peer.steward_panel." + role)] if role else []
-    parts += [ui_text("peer.steward_panel." + key, targets=", ".join(name(*row) for row in rows))
+    parts += [ui_text("peer.steward_panel." + key, targets=_notice_names(rows, ui_text))
               for key, rows in (("took", taken), ("let_go", released)) if rows]
-    notices = [(harness, sid, ui_text("peer.steward_panel.steward", changes="; ".join(parts)))] if parts else []
-    notices += [(h, s, ui_text("peer.steward_panel.target_" + key, steward=name(harness, sid, assigned_tag(harness, sid))))
-                for key, rows in (("took", taken), ("let_go", released)) for h, s, _tag in rows]
-    return _tell(steward, notices, "steward-panel")
+    if taken:
+        parts.append(ui_text("peer.steward_panel.next"))
+    told = [(harness, sid, ui_text("peer.steward_panel.subject"),
+             ui_text("peer.steward_panel.steward", me=_notice_name(harness, sid, title=False), changes=" ".join(parts)),
+             "run-steward-check" if taken else "read-notice")] if parts else []
+    notices = [(h, s, ui_text("peer.steward_panel.target_" + key, steward=_notice_name(harness, sid)))
+               for key, rows in (("took", taken), ("let_go", released)) for h, s, _tag in rows]
+    # The targets first: this save hands each its notice itself (into an idle, empty window at once), before the steward's
+    # notice wakes the courier, which would otherwise race this save for the same window.
+    lost = _tell(steward, notices, "steward-panel")
+    return _tell_runtime(told) or lost
+
+
+def _tell_runtime(notices):
+    """Each ``(harness, sid, subject, text, required_action)`` told once as a Hearting notice (`session_notice.notify`, the path
+    a person's answer and the periodic steward check take): its sender is Hearting's runtime (`runtime-from: … Hearting
+    runtime`), never the session whose panel was used, so a steward told of its own window's change does not read it as its
+    own echo; its ``required_action`` rides beside the text. True when one was not registered."""
+    import time
+    lost, stamp = False, time.time_ns()
+    for index, (h, s, subject, text, action) in enumerate(notices):
+        # (Whatever fails here, what was saved stands; the panel says a notice is missing.) A notice's receipt has a size limit:
+        # a text too long for it (many targets with long summaries) goes cut, its required action still beside it.
+        record = None
+        for told in (text, text[:280].rstrip() + "…"):
+            try:
+                import session_notice
+                record = session_notice.notify(h, s, key="steward-panel:%s:%s:%d:%d" % (h, s, stamp, index), subject=subject,
+                                               text=told, required_action=action)
+                break
+            except ValueError:
+                continue
+            except Exception:  # noqa: BLE001
+                break
+        lost = lost or not record
+    return lost
 
 
 def _tell(steward, notices, ref):
     """Each ``(harness, sid, body)`` told once through `peer-steward prompt`'s own path (sealed, recorded, handed to the delivery
-    duty, held while a person types there); True when one was not registered."""
+    duty, held while a person types there); True when one was not registered for that very session (`_registered`)."""
     import contextlib
     import io
     lost = False
@@ -1843,8 +1899,26 @@ def _tell(steward, notices, ref):
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()), contextlib.suppress(Exception, SystemExit):
             steward.cmd_prompt(steward.build_parser().parse_args(["prompt", "%s:%s" % (h, s), body, "--ref", ref]),
                                resolved_recipient={"harness": h, "session_id": s})
-        lost = lost or " ref=" not in out.getvalue()   # `prompted=… ref=<ref>`: sealed, and kept until its session takes it
+        lost = not _registered(steward, out.getvalue(), h, s) or lost
     return lost
+
+
+def _registered(steward, out, harness, sid):
+    """Whether `prompt`'s line ``out`` kept the notice for this very session until it takes it: `prompted=true` (taken) or
+    `queued` (its row pending for it), or `unverified` with its row still addressed to it (a carrier's unclear answer, which its
+    courier tries again). 12-11: a target whose window now shows another session (`target-identity-changed`) or whose session
+    two windows claim (`attachment-ambiguous`) gets a retained refusal sealed to no session, which never reaches it: not kept."""
+    found = re.search(r"\bprompted=(\w+)\b[^\n]*\bref=(\S+)", out)
+    if not found or found[1] not in ("true", "queued", "unverified"):
+        return False
+    if found[1] != "unverified":
+        return True
+    try:
+        peer = steward.peer_message
+        row = peer._read_pending(found[2])
+        return bool(row) and peer._same_transfer_session(row.get("bound_to") or row.get("to"), {"harness": harness, "session_id": sid})
+    except Exception:  # noqa: BLE001 -- a row unread is not one kept for it
+        return False
 
 
 def _panel_board(binding, request):
