@@ -60,7 +60,7 @@ def without(module, name):
 
 def node_token(pid):
     return samples.node("console.log(JSON.stringify(m.processRow(Number(process.argv[2]),"
-                        "{platform:'darwin',read:()=>process.argv[3],uid:501})))", pid, PS[pid])
+                        "{platform:'darwin',ps:()=>process.argv[2]+' '+process.argv[3],uid:501})))", pid, PS[pid])
 
 
 class PanelStartsTest(unittest.TestCase):
