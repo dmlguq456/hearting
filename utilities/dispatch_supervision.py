@@ -2508,11 +2508,69 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
         time.sleep(pause)
 
 
+class WaitExpired(StopWaiting):
+    """Every unsettled child of a supervised owner stayed quiescent for the wait's quiet budget."""
+
+
+def _quiet_children(jobs: Path, owner: str) -> list[str]:
+    """The owner's unsettled children if each is proven quiescent and none rests in a wait meant to last."""
+    import dispatch_replacement as DR
+    from route_authority import _replacement_kind
+    rows, held = _owned_rows(jobs, owner), []
+    for aid, (status, meta) in sorted(rows.items()):
+        is_open = status in {"open", "running"}
+        if aid == owner or is_open and meta.get("launch_started") != "1" and meta.get("session_chain_id"):
+            continue  # a serial sub-session registered ahead starts from this same wait
+        if is_open and meta.get("launch_started") != "1":
+            return []  # a start waiting for its slot, admission or usage limit
+        if not is_open and not any(aid in (m.get("replacement_original_attempt_id"), m.get("automatic_retry_of"))
+                                   for _s, m in rows.values()) and (
+                _replacement_kind(status, meta, jobs=jobs) in DR.PAUSE_KINDS | {DR.FRAME_CAPACITY, "parked"}
+                or DR.owner_parked_gate(jobs, aid) is not None):
+            return []  # a usage-limit, answer or gate pause that a timer or a person resumes
+        if not is_open and not _pending({aid: rows[aid]}, [aid], jobs):
+            continue
+        if _settlement_decision(status, meta)[0].process_state != "quiescent":
+            return []
+        held.append(aid)
+    return held
+
+
+def quiet_owner_stop(jobs: Path, owner_attempt_id: str, seconds: float, *,
+                     holds: Callable[[], bool] | None = None,
+                     clock: Callable[[], float] = time.monotonic) -> Callable[..., str]:
+    """One managed wait's quiet budget, used as both `stop_check` and `on_observer_error`.
+
+    The clock runs only while the owner's unsettled children (open rows, or closed
+    rows `_pending` still holds) are all proven quiescent, none rests in a wait meant
+    to last, and `holds()` reports no undelivered resource. Anything live,
+    unverifiable, unreadable or paused restarts it, and so does a change in which
+    children are unsettled. After `seconds` of that it raises `WaitExpired`; the
+    supervisor leaves through its existing BLOCKED end, writing no notice here and
+    signalling nothing. Build one per wait: a model turn is not quiet time.
+    """
+    since, last = None, []
+
+    def check(_failure: BaseException | None = None) -> str:
+        nonlocal since, last
+        try:
+            held = [] if holds is not None and holds() else _quiet_children(Path(jobs), owner_attempt_id)
+        except Exception:  # noqa: BLE001 -- what could not be read is never quiet
+            held = []
+        now = clock()
+        since, last = (since if held and held == last else now if held else None), held
+        if held and now - since >= seconds:
+            raise WaitExpired("watch-deadline:" + ",".join(held))
+        return ""
+    return check
+
+
 def wait_for_child_settlement(*, jobs: Path, attempts: set[str],
                               parent_attempt_id: str,
                               join: Callable[[set[str]], dict],
                               reconcile: Callable[[set[str]], object],
-                              emit: Callable[[dict], None]) -> None:
+                              emit: Callable[[dict], None],
+                              stop: Callable[..., str] | None = None) -> None:
     """Retain an unresolved child after notification without another model turn.
 
     Exact recovery and the shared attempt policy decide when work is settled.
@@ -2561,4 +2619,5 @@ def wait_for_child_settlement(*, jobs: Path, attempts: set[str],
 
     wait_for_batch(join=observe, attempts=attempts, jobs=jobs,
                    parent_attempt_id=parent_attempt_id, emit=emit,
-                   stop_check=held_by_conflict)
+                   stop_check=lambda: held_by_conflict() or (stop() if stop else ""),
+                   on_observer_error=stop)

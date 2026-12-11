@@ -2335,6 +2335,13 @@ the record changes, and the record itself is kept (nothing is deleted,
 cancelled or retried). An observer whose join fails every round still runs
 that judgment on each failed round, and leaves the failure's type and text in
 the record's `observer_error`, written once per distinct failure.
+An owner's session supervisor gives each wait on its children one quiet budget,
+its own `--join-timeout`: the clock runs only while every unsettled child is
+proven to have no process, none waits for a start slot, a usage limit, an
+answer or a gate, and no held resource is still undelivered. Anything live,
+unverifiable or unreadable restarts it, including on a failed join round. Once
+it runs out, the supervisor ends the owner through the same BLOCKED end as an
+ended parent-deploy wait; it signals nothing and writes no extra notice.
 
 **Visibility is a requirement, not a nicety.** Independently of capability,
 Fleet and the status surfaces expose the workflow, its current stage, its child
