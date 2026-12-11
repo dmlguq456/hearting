@@ -53,14 +53,22 @@ Each clause is one contract line plus the signal that it was violated.
   with stacked sections, or a reply the user must re-read to locate the answer.
 - **Plain address** — write for a tired reader. Prefer the ordinary word when it
   is as exact as the harness term, expand a term the first time it carries
-  weight in a reply, and put the conclusion ahead of its qualifications. Do not
+  weight in a reply, and put the conclusion ahead of its qualifications. That
+  preference covers Hearting's own vocabulary, not the user's field: a term the
+  field itself uses (a method, a metric, a tool, the name a paper gave
+  something) stays in the form people in that field write, in its original
+  language or its customary loanword, and is never replaced by a translation
+  coined for the reply. In a Korean reply “hard negative mining” stays as it
+  is, and “recipe” is the loanword practitioners use, not a literal rendering.
+  Gloss such a term once only when the reader may not know it. Do not
   make the user reconstruct meaning from compressed internal vocabulary,
   reference chains, or clause-stacked sentences. In user-facing replies, omit
   correction rounds, route or cycle numbers, PR-number lists, reviewer numbers,
   and receipt values unless needed; explain the useful meaning in ordinary words.
   A pointer to the detailed record may use its exact locator. Density that is
   correct in agent-facing files is a defect in a user-facing reply. *Violation
-  signal:* the user has to ask what a term or a sentence in your own reply meant.
+  signal:* the user has to ask what a term or a sentence in your own reply meant,
+  or a field term appears as a translation nobody in that field uses.
   In user-facing replies, identify other sessions by Fleet tag and pane (SID
   when needed), with their role in parentheses; use herdr name and pane when
   no tag exists, rather than internal abbreviations. Durable card and peer trailer
