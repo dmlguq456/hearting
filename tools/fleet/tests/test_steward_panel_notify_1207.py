@@ -36,7 +36,7 @@ STEWARD = {"harness": "claude", "session_id": ME}
 # The notices' words, English and Korean (the panel's `ui_text`, the language the person declared). A number is Fleet's tag
 # (the stand-in's: a session id's last two characters; this window's `e9`), then harness and session id to address it by.
 # (12-11: each sentence names the person as its subject; the steward's own notice is a Hearting notice, `steward`.)
-EN = {"steward": "The person changed this session's supervision in the panel (this session is [e9]). {changes}",
+EN = {"steward": "The person changed, in the panel, which sessions this session ([e9]) supervises. {changes}",
       "on": "This session is a steward now.", "off": "This session is no longer a steward.",
       "took": "This session now supervises {targets}.", "let_go": "This session no longer supervises {targets}.",
       "next": "Next: run `peer-steward steward check` once now, read the state of the sessions this session supervises, and "
@@ -45,7 +45,7 @@ EN = {"steward": "The person changed this session's supervision in the panel (th
                      "session sends this session its instructions now." % ME,
       "target_let_go": "[Supervision] The person, in the panel, took this session off the supervision of session [e9] claude:%s. "
                        "That session no longer instructs this session." % ME}
-KO = {"steward": "사람이 패널에서 이 세션([e9])의 감독을 바꿨습니다. {changes}", "on": "이 세션은 이제 감독입니다.",
+KO = {"steward": "사람이 패널에서 이 세션([e9])이 감독하는 세션을 바꿨습니다. {changes}", "on": "이 세션은 이제 감독입니다.",
       "off": "이 세션은 이제 감독이 아닙니다.", "took": "이제 이 세션이 {targets}을(를) 감독합니다.",
       "let_go": "이 세션은 이제 {targets}을(를) 감독하지 않습니다.",
       "next": "다음: 지금 `peer-steward steward check`를 한 번 돌려 맡은 세션의 상태를 보고, 세션마다 필요한 지시를 보내세요.",

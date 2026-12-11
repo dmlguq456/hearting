@@ -13,6 +13,11 @@ and nothing said whether the sessions it was given got their notice. The four te
    kept for it and handed to its carrier, and its session's receipt clears the panel's mark.
 4. A target whose notice cannot be kept for it (its window shows another session now, two windows claim it): the save stands
    and the panel says the notice was not sent.
+5. (review rv-2310 🟡1) Two saves before the steward reads the first: one notice reaches it, never both in text order (the
+   "no longer supervises" one first, the "now supervises … Next: check" one last); it says where the steward stands now.
+6. (🟡3) A long notice names fewer sessions ("and N more") and keeps its last sentence, the next step: never cut at 600.
+7. (🟡4) A notice whose record was kept before its duty failed is registered (recovery rebuilds the duty): never "not sent",
+   and never written a second time under the same key.
 
 The relation is the stand-in of the piece-D tests (``Relation``); tests 2 to 4 run the real `peer-steward` `cmd_prompt`, the real
 pending stores and the real notice courier under throwaway roots, every receiving end a recording fake (``Ends``). No harness,
@@ -22,6 +27,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import contextlib
+import json
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -48,7 +54,7 @@ NEXT = {"en": "Next: run `peer-steward steward check` once now, read the state o
         "ko": "다음: 지금 `peer-steward steward check`를 한 번 돌려 맡은 세션의 상태를 보고, 세션마다 필요한 지시를 보내세요."}
 WORDS = {
     "en": {"subject": "Supervision",
-           "steward": "The person changed this session's supervision in the panel (this session is [e9]). {changes}",
+           "steward": "The person changed, in the panel, which sessions this session ([e9]) supervises. {changes}",
            "on": "This session is a steward now.", "off": "This session is no longer a steward.",
            "took": "This session now supervises {targets}.", "let_go": "This session no longer supervises {targets}.",
            "target_took": "[Supervision] The person, in the panel, made session %s the steward of this session. That session sends "
@@ -56,9 +62,10 @@ WORDS = {
            "target_let_go": "[Supervision] The person, in the panel, took this session off the supervision of session %s. That "
                             "session no longer instructs this session." % STEWARD_NAME,
            "taken_over": "The person moved {targets} from this session's supervision to session %s in the panel. This session no "
-                         "longer instructs the sessions moved." % STEWARD_NAME},
+                         "longer instructs the sessions moved." % STEWARD_NAME,
+           "held": "The sessions this session supervises now: {targets}.", "held_none": "This session supervises no session now."},
     "ko": {"subject": "감독 지정",
-           "steward": "사람이 패널에서 이 세션([e9])의 감독을 바꿨습니다. {changes}",
+           "steward": "사람이 패널에서 이 세션([e9])이 감독하는 세션을 바꿨습니다. {changes}",
            "on": "이 세션은 이제 감독입니다.", "off": "이 세션은 이제 감독이 아닙니다.",
            "took": "이제 이 세션이 {targets}을(를) 감독합니다.", "let_go": "이 세션은 이제 {targets}을(를) 감독하지 않습니다.",
            "target_took": "[감독 지정] 사람이 패널에서 이 세션의 감독을 %s 세션에게 맡겼습니다. 이제 그 세션이 이 세션에 지시를 "
@@ -66,7 +73,8 @@ WORDS = {
            "target_let_go": "[감독 지정] 사람이 패널에서 이 세션을 %s 세션의 감독에서 뺐습니다. 이제 그 세션은 이 세션에 지시하지 "
                             "않습니다." % STEWARD_NAME,
            "taken_over": "사람이 패널에서 {targets}의 감독을 이 세션에서 %s 세션으로 옮겼습니다. 이 세션은 이제 옮겨 간 세션에 "
-                         "지시하지 않습니다." % STEWARD_NAME},
+                         "지시하지 않습니다." % STEWARD_NAME,
+           "held": "지금 이 세션이 감독하는 세션: {targets}.", "held_none": "지금 이 세션이 감독하는 세션은 없습니다."},
 }
 
 
@@ -261,6 +269,72 @@ run(async()=>{
  }
 });
 """, {"answer": answer, "ko": labels("ko")})
+
+    # -- review rv-2310 (12-11) ---------------------------------------------------------------------------------------------
+
+    def stored(self, sid):
+        """The panel's Hearting notices kept for ``sid``, oldest first (read from the notice store as it lies)."""
+        import dispatch_pending_delivery as pending
+        directory = pending.record_directory(session_notice._registry(None).resolve().parent, sid)
+        records = [json.loads(path.read_text()) for path in directory.glob("delivery-*.json")]
+        return sorted((r for r in records if str(r["receipt"]["key"]).startswith("steward-panel:")),
+                      key=lambda r: [int(n) for n in r["receipt"]["key"].rsplit(":", 2)[1:]])
+
+    def test_5_two_saves_before_the_steward_reads_leave_one_notice_that_says_where_it_stands(self):
+        import dispatch_session_sweep as sweep
+        for lang, scene in (("en", "one-left"), ("ko", "none-left")):
+            words = WORDS[lang]
+            with self.subTest(lang=lang, scene=scene), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": lang}):
+                # The steward is busy (its popup open): neither save's notice reaches it before the second.
+                ends = Ends({ME: "form"})
+                relation = Relation(True, set(), [A, B, C])
+                self.save(relation, {"step": "save", "changes": [want(B, True)] + ([want(C, True)] if scene == "one-left" else [])},
+                          ends)
+                self.save(relation, {"step": "save", "changes": [want(B, False)]}, ends)
+                self.assertEqual(relation.held, {C} if scene == "one-left" else set())
+                now = (words["held"].format(targets=NAME[C]) + " " + NEXT[lang]) if scene == "one-left" else words["held_none"]
+                line = "- %s: %s (required_action=%s)" % (words["subject"], words["steward"].format(
+                    changes=words["let_go"].format(targets=NAME[B]) + " " + now), "run-steward-check" if scene == "one-left"
+                    else "read-notice")
+                # The steward's own callback (Claude's hook, OpenCode's plugin) shows the newest alone.
+                root = session_notice._registry(None).resolve().parent
+                visible = sweep.activate(root, "claude-parent-runtime", ME, request_recovery=False)
+                self.assertEqual([r["receipt"]["key"] for r in visible], [self.stored(ME)[-1]["receipt"]["key"]])
+                # The courier, once the steward's window is idle and empty: one delivery, one panel line, that one.
+                del ends.hold[ME]
+                before = len(ends.pasted)
+                self.courier(ends)
+                (pasted,) = ends.pasted[before:]
+                self.assertEqual([l for l in pasted.splitlines() if l.startswith("- ")], [line])
+                self.assertEqual([r["state"] for r in self.stored(ME)][-2:-1], ["rejected"])   # the first, never shown
+                self.peer.receive_peer_message(pasted, {"harness": "claude", "session_id": ME})
+                self.courier(ends)
+
+    def test_6_a_long_notice_names_fewer_sessions_and_keeps_its_next_step(self):
+        many = ["1111aaaa-0000-4000-8000-0000000001%02d" % n for n in range(8)]
+        for lang, more in (("en", r" and \d+ more\b"), ("ko", r" 외 \d+개")):
+            with self.subTest(lang), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": lang}), \
+                    mock.patch("fleet.herdr_projection.session_title", lambda h, s: "a summary of the work that runs on and on"):
+                relation = Relation(False, set(), many)
+                relation.key.update({sid: ("claude", sid) for sid in many})
+                self.save(relation, {"step": "save", "changes": [{"harness": "claude", "sid": sid, "want": True} for sid in many]},
+                          Ends())
+                (_sid, told, action), = self.notified
+                kept = self.stored(ME)[-1]["receipt"]
+                self.assertEqual((kept["text"], kept["required_action"], action), (told, "run-steward-check", "run-steward-check"))
+                self.assertLessEqual(len(kept["text"]), session_notice.MAX_TEXT)
+                self.assertTrue(kept["text"].endswith(NEXT[lang]), kept["text"])
+                self.assertRegex(kept["text"], more)
+                self.assertIn(WORDS[lang]["on"], kept["text"])
+
+    def test_7_a_notice_kept_before_its_duty_failed_is_registered(self):
+        import peer_obligations
+
+        def refused(*_args, **_fields):
+            raise peer_obligations.ObligationError("store-refused")
+        with mock.patch.object(peer_obligations.ObligationStore, "create", refused):
+            lost = session_shell._tell_runtime([("claude", ME, "Supervision", "a notice", "read-notice")])
+        self.assertEqual((lost, [r["receipt"]["text"] for r in self.stored(ME)]), (False, ["a notice"]))
 
 
 if __name__ == "__main__":

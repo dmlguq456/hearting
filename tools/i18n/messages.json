@@ -3062,6 +3062,18 @@
    "en": "awaiting delivery",
    "ko": "전달 대기"
   },
+  "peer.steward_panel.count": {
+   "en": "{count} session(s)",
+   "ko": "세션 {count}개"
+  },
+  "peer.steward_panel.held": {
+   "en": "The sessions this session supervises now: {targets}.",
+   "ko": "지금 이 세션이 감독하는 세션: {targets}."
+  },
+  "peer.steward_panel.held_none": {
+   "en": "This session supervises no session now.",
+   "ko": "지금 이 세션이 감독하는 세션은 없습니다."
+  },
   "peer.steward_panel.let_go": {
    "en": "This session no longer supervises {targets}.",
    "ko": "이 세션은 이제 {targets}을(를) 감독하지 않습니다."
@@ -3083,8 +3095,8 @@
    "ko": "이 세션은 이제 감독입니다."
   },
   "peer.steward_panel.steward": {
-   "en": "The person changed this session's supervision in the panel (this session is {me}). {changes}",
-   "ko": "사람이 패널에서 이 세션({me})의 감독을 바꿨습니다. {changes}"
+   "en": "The person changed, in the panel, which sessions this session ({me}) supervises. {changes}",
+   "ko": "사람이 패널에서 이 세션({me})이 감독하는 세션을 바꿨습니다. {changes}"
   },
   "peer.steward_panel.subject": {
    "en": "Supervision",
