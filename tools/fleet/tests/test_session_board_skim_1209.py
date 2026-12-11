@@ -315,8 +315,8 @@ class HostList(Folder):
         self.assertEqual(out["first"][6:9], ["", "▶ · a list line before the first part i…", ""])
         self.assertEqual(len(out["first"]), out["listed"][1] + 5)
         self.assertNotIn("  · 여섯", out["first"])
-        # The keys this part has: ↑↓, Enter, `e`, `q` (no `a`, `c`, `x`: they come with the line edits).
-        self.assertEqual(out["keys"][:2], ["↑↓ · Enter 열기", "e 고치기 · q 질문판"])
+        # The keys this part has: ↑↓, Enter, `e`, `q`, and (12-10, part 3) the line keys `a`, `c`, `x` before them.
+        self.assertEqual(out["keys"][:2], ["↑↓ · Enter 열기", "a 더하기 · c 고치기 · x 끝냄 · e 통째로 · q 질문판"])
         self.assertEqual(out["linkKeys"], [labels["popup_keys"].replace("{panel}", labels["popup_unfold"])])
         # A cut item opened in place: its whole words in rows of the width, then closed.
         at = out["opened"].index("▶ · " + "가" * 18)
@@ -332,7 +332,8 @@ class HostList(Folder):
         self.assertEqual(out["refused"], [labels["popup_unread"]])
         self.assertEqual(out["again"], "list")
         self.assertEqual(out["unread"], ["평가 B 결과 표", "reports/table.md", "", "읽지 못함 · reports/table.md"])
-        self.assertEqual(out["noted"], ["저장함 · 감독 1에게 알림", "", "하는 중     [e9] 색인"])
+        # (12-10: what the last edit came to stands on the popup's top row, not among the rows that scroll: `popupNow`)
+        self.assertEqual(out["noted"], ["하는 중     [e9] 색인", "할 것       —", "기다리는 것 질문 0 · 요청 0 · q 질문판"])
 
 
 RECORDS_SCRIPT = r"""
