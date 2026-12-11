@@ -1398,7 +1398,10 @@ def resolved_watch_references(harness: Optional[str] = None, sid: Optional[str] 
         except OSError:
             continue
         for path in paths:
-            if path.name.endswith((".receipt.json", ".ack.json", ".observation.json")) or path.is_symlink():
+            # A dotfile here is an atomic-write temp (`.tmp-*.json`, an observation or receipt in
+            # flight): its partial identity must never seed this watch's reference ahead of its arm
+            # (`_watch_entries` skips dotfiles the same way, or the two listings disagree).
+            if path.name.startswith(".") or path.name.endswith((".receipt.json", ".ack.json", ".observation.json")) or path.is_symlink():
                 continue
             arm = _st().read_json(path)
             if not isinstance(arm, dict) or not arm.get("watch_id"):
@@ -2550,6 +2553,42 @@ def _route_open(jobs, meta: dict) -> bool:
         return False
 
 
+def _route_closed(jobs, meta: dict) -> bool:
+    """Whether this row's exact route is proven closed by its outcome sidecar.
+    Unlike _route_open, an unreadable/mismatched file proves nothing, so an
+    open row keeps its display unless closure is verified; an owner follows
+    its verified lifecycle past a closed anchor generation."""
+    route, digest, _ = route_identity(meta)
+    filename = meta.get("owner_route_file") or meta.get("route_file")
+    if not filename:
+        return False
+
+    def verified_outcome(name, rid, dig) -> bool:
+        try:
+            path = Path(name)
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return (isinstance(value, dict) and value.get("route_id") == rid
+                    and value.get("route_hash") == dig
+                    and os.path.lexists(path.with_suffix(".outcome.json")))
+        except Exception:  # noqa: BLE001 - unproven closure
+            return False
+
+    if not verified_outcome(filename, route, digest):
+        return False
+    if meta.get("worker_type") == "owner" and meta.get("owner_route_file"):
+        try:
+            from owner_route_binding import resolve_owner_route_lifecycle
+            binding, status = resolve_owner_route_lifecycle(
+                jobs, owner_attempt_id=meta["attempt_id"])
+        except Exception:  # noqa: BLE001 - the verified anchor closure stands
+            binding, status = None, ""
+        if binding is not None and binding.route_file != filename and status in {
+                "owner-route-launch-binding", "owner-route-post-launch-attachment",
+                "owner-route-advance-current"}:
+            return verified_outcome(binding.route_file, binding.route_id, binding.route_hash)
+    return True
+
+
 def _logical_key(binding: dict) -> tuple:
     """The stable logical-job key shared by all attempt and parent bindings."""
     return (_jobs_key(binding.get("jobs") or ""), str(binding.get("route") or ""),
@@ -3240,9 +3279,11 @@ def resume_line(seat, harness: str, sid: str) -> str:
                     continue
                 # A finished attempt is shown only while its notice is owed and its route is
                 # still open: a closed route has nothing to resume, whatever record lingers.
+                # An open attempt is dropped likewise once its route is proven closed.
                 # An unreadable lineage (unknown) is not shown as this session's work yet.
                 if owns(meta, sid, jobs) is not True or (status == "done" and not (
-                        _delivery_open(jobs, meta) and _route_open(jobs, meta))):
+                        _delivery_open(jobs, meta) and _route_open(jobs, meta))) \
+                        or (status in OPEN_ROW_STATUSES and _route_closed(jobs, meta)):
                     continue
                 shown.setdefault((jobs, route_identity(meta)[0]), meta.get("route_file", ""))
         # The resume command differs only by its route, so it is written once per registry
