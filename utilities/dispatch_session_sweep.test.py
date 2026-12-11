@@ -625,7 +625,10 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
         self.assertEqual(again, [])
 
     def test_records_past_the_prompt_budget_stay_pending_for_the_next_prompt(self):
-        # Claude cancels a prompt hook at 10 s; a slow sweep hands out what it reached instead.
+        # Claude cancels a prompt hook at 10 s. A pass whose budget is already
+        # spent before its first claim starts no record at all this pass --
+        # the budget check gates entry into every record, not only the ones
+        # after a claim -- and the next prompt's pass delivers what it left.
         self._seed()
         later = "delivery-" + "b" * 32
         child = "att-0000000000000000000000000000cccc"
@@ -635,11 +638,12 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
                    receipt=receipt)
         with mock.patch.object(SWEEP, "DELIVER_BUDGET_SECONDS", 0):
             first, _ = SWEEP.sweep_deliver(self.root, "claude-parent-runtime", "sess-owner")
-            self.assertEqual(len(first), 1)
-            left = ({"delivery-" + "a" * 32, later} - {first[0]["delivery_id"]}).pop()
-            self.assertEqual(PD.read(self.root, "sess-owner", left)["state"], "pending")
-            second, _ = SWEEP.sweep_deliver(self.root, "claude-parent-runtime", "sess-owner")
-        self.assertEqual([record["delivery_id"] for record in second], [left])
+            self.assertEqual(first, [])
+            for delivery_id in ("delivery-" + "a" * 32, later):
+                self.assertEqual(PD.read(self.root, "sess-owner", delivery_id)["state"], "pending")
+        second, _ = SWEEP.sweep_deliver(self.root, "claude-parent-runtime", "sess-owner")
+        self.assertEqual({record["delivery_id"] for record in second},
+                         {"delivery-" + "a" * 32, later})
 
     def test_prompt_pass_starts_no_work_after_six_seconds_of_the_hook(self):
         # b6 decision 2026-11-04 (HOOK-LATENCY 7-4): a prompt pass that reaches

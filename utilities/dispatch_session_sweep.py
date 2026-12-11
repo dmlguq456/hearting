@@ -853,7 +853,12 @@ def sweep_deliver(
             continue
         if select is not None and not select(current):
             continue
-        if claimed and over_budget():
+        # The budget gates entry into each record, claim or no claim yet: a pass
+        # that spent its budget reaching this record (expectations, settled or
+        # held records ahead of it) starts no further work this pass. Records
+        # not reached stay pending for the next pass; which records claim when
+        # reached is unchanged.
+        if over_budget():
             break
         storage_key = current[STORAGE_KEY]
         delivery_id = current["delivery_id"]
