@@ -7775,8 +7775,8 @@ class ReviewSelfDispositionObserverTest(unittest.TestCase):
   fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
   f=fixture.HistoricalReviewSelfDispositionTest();f.setUp();self.addCleanup(f.doCleanups)
   f.historical_fixture(legacy=True);marker=f.replay()
-  meta=fixture.R._find_attempt_row_metadata(f.jobs,"att-review-self")
-  proof=D._marker_bound_prepare_marker_proof(meta,"att-review-self")
+  meta=fixture.R._find_attempt_row_metadata(f.jobs,f.review_attempt_id)
+  proof=D._marker_bound_prepare_marker_proof(meta,f.review_attempt_id)
   self.assertIsNotNone(proof)
   self.assertEqual(proof.marker,marker)
   self.assertIn(str(f.directory/f"{f.node['id']}.1.json"),dict(proof.immutable_file_digests))
@@ -7785,7 +7785,7 @@ class ReviewSelfDispositionObserverTest(unittest.TestCase):
   self.assertEqual(proof.marker["review_independence"],"independent")
   origin=f.directory/f"{f.node['id']}.1.json"
   origin.write_bytes(origin.read_bytes()+b" ")
-  self.assertIsNone(D._marker_bound_prepare_marker_proof(meta,"att-review-self"))
+  self.assertIsNone(D._marker_bound_prepare_marker_proof(meta,f.review_attempt_id))
 
 
 class GitOptionalLocksEnvironmentTest(unittest.TestCase):

@@ -7287,6 +7287,7 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
  """Isolated real publication/currentness/readiness; no live runtime writes."""
 
  def historical_fixture(self,harness="codex",legacy=False,ship=False,provenance_blocked=False,append_hash=False,evidence_changes=None,historical_home=None,report_prefix=""):
+  self.review_attempt_id=unique_attempt_id("att-review-self")
   repo=self.base/"repo"; repo.mkdir()
   subprocess.run(["git","init","-q",str(repo)],check=True)
   subprocess.run(["git","-C",str(repo),"-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
@@ -7397,7 +7398,7 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
    "route_id":route["route_id"],"completion_gate":node["completion_gate"],
    "request_digest":self.prepared["request_digest"] if ship else "fixed"}
   if provenance_blocked:
-   content.update(stage=node["completion_gate"],guard_session_id="att-review-self",blocker="none",
+   content.update(stage=node["completion_gate"],guard_session_id=self.review_attempt_id,blocker="none",
     cycle_id=self.producer["env"]["AGENT_ARTIFACT_CYCLE_ID"],route_cycle_id=self.producer["env"]["AGENT_ARTIFACT_CYCLE_ID"],
     round=4,verdict_sequence=3,verdict_ceiling=3,review_artifact="reviews/release/original.md",
     request_path=self.prepared["request"],request_prepared_at=self.prepared["prepared_at"],
@@ -7406,7 +7407,7 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
   content.update(evidence_changes or {})
   evidence.write_text(json.dumps(content))
   log=self.base/f"review.{harness}.jsonl"
-  meta=dict(axes,attempt_id="att-review-self",worker_type="review",harness=harness,
+  meta=dict(axes,attempt_id=self.review_attempt_id,worker_type="review",harness=harness,
    route_id=route["route_id"],route_hash=route["route_hash"],route_node=node["id"],route_file=str(path),
    parent_attempt_id="att-owner",artifact_root=str(artifact),log_file=str(log))
   from review_source_subject import is_implementation_review, seal_attempt
@@ -7493,7 +7494,7 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
   self.repo,self.artifact,self.output,self.meta=repo,artifact,output,meta
   self.report=report
   self.preserved={p:p.read_bytes() for p in (directory/f"{node['id']}.{origin['sequence']}.json",
-   directory/f"{node['id']}.att-review-self.attempt.json",evidence,self.jobs)}
+   directory/f"{node['id']}.{self.review_attempt_id}.attempt.json",evidence,self.jobs)}
   if provenance_blocked:
    self.preserved.update({report:report.read_bytes(),log:log.read_bytes(),Path(self.prepared["request"]):Path(self.prepared["request"]).read_bytes()})
   return route,node,evidence
@@ -7502,10 +7503,10 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
   with mock.patch.dict(os.environ,{"AGENT_DISPATCH_ATTEMPT_ID":actor}):
    if entrance=="writer":
     return R.write_completion_marker(self.route,self.node,self.node["id"],self.evidence,
-     attempt_id="att-review-self",attempt_metadata=R._find_attempt_row_metadata(self.jobs,"att-review-self"),
+     attempt_id=self.review_attempt_id,attempt_metadata=R._find_attempt_row_metadata(self.jobs,self.review_attempt_id),
      review_claim=self.claim,jobs=self.jobs)
    return R.complete_node(self.route,self.node,self.node["id"],self.evidence,
-    jobs=self.jobs,attempt_id="att-review-self",review_claim=self.claim)[0]
+    jobs=self.jobs,attempt_id=self.review_attempt_id,review_claim=self.claim)[0]
 
  def test_both_replay_entrances_current_observer_and_harness_semantics(self):
   for harness in ("claude","codex","opencode"):
@@ -7538,7 +7539,7 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
   self.historical_fixture(legacy=True)
   events=[json.loads(line) for line in self.log.read_text().splitlines()]
   item=events[0]["item"]
-  item["aggregated_output"]=json.dumps(self.origin)+"\n"+json.dumps({"attempt_id":"att-review-self","status":"already-closed"})
+  item["aggregated_output"]=json.dumps(self.origin)+"\n"+json.dumps({"attempt_id":self.review_attempt_id,"status":"already-closed"})
   self.log.write_text("\n".join(json.dumps(e) for e in events)+"\n")
   self.assertEqual(self.replay(),self.origin)
 
@@ -7601,12 +7602,12 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
   import concurrent.futures
   self.historical_fixture()
   def replay(index):
-   meta=R._find_attempt_row_metadata(self.jobs,"att-review-self")
+   meta=R._find_attempt_row_metadata(self.jobs,self.review_attempt_id)
    if index%2:
     return R.write_completion_marker(self.route,self.node,self.node["id"],self.evidence,
-     attempt_id="att-review-self",attempt_metadata=meta,jobs=self.jobs,review_claim=self.claim)
+     attempt_id=self.review_attempt_id,attempt_metadata=meta,jobs=self.jobs,review_claim=self.claim)
    return R.complete_node(self.route,self.node,self.node["id"],self.evidence,
-    attempt_id="att-review-self",jobs=self.jobs,review_claim=self.claim)[0]
+    attempt_id=self.review_attempt_id,jobs=self.jobs,review_claim=self.claim)[0]
   with mock.patch.dict(os.environ,{"AGENT_DISPATCH_ATTEMPT_ID":"att-owner"}), \
        concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
    markers=list(pool.map(replay,range(8)))
@@ -7655,7 +7656,7 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
      self.setUp();self.historical_fixture()
      if disposed:self.replay()
      row=self.jobs.read_text().splitlines()[0]
-     if not duplicate:row=row.replace("att-review-self","att-later-review")
+     if not duplicate:row=row.replace(self.review_attempt_id,"att-later-review")
      with self.jobs.open("a") as f:f.write(row+"\n")
      before=(self.directory/f"{self.node['id']}.json").read_bytes()
      with self.assertRaises(ValueError):self.replay()
