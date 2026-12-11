@@ -164,7 +164,10 @@ not evidence. The PostCompact of a booked compaction writes no card and queues
 no second memory tidy. A panel host that gives no answer to the screen request
 (`shell-no-answer`, as while it is replaced) is asked again for about a minute (12 looks, 5 seconds
 apart) before the booking ends with that reason; a host that is gone for good answers the same, so the
-two are not told apart, and this also covers the `/compact` step of a rest-time booking. After a confirmed compaction a manual booking asks
+two are not told apart, and this also covers the `/compact` step of a rest-time booking.
+A manual pane booking uses the same retry when the screen cannot be read
+(`screen-unknown`), rechecking the booking and screen at each attempt.
+After a confirmed compaction a manual booking asks
 `utilities/peer-steward.py continue` for the same session inside a window as long as
 the compaction wait (900 seconds from the confirmation). Every ask passes the same checks
 again and sends at most once; nothing already handed to the receiver is asked twice. A
@@ -411,8 +414,11 @@ references separately from registered bindings, including when the binding list 
 The common handover ledger preserves the original evidence generation, target, watch ID,
 and registered storage/receipt identity while resolving the confirmed current holder.
 Marker bytes are never copied to a successor session. A card, ordinary message, registered
-batch or display alias cannot create the role. Release takes priority for role continuity,
-while an accepted unresolved watch remains owned until its existing settlement or receipt
+batch or display alias cannot create the role. Only the session holding a role now releases
+it, and that release takes priority for role continuity (a released role is not handed over).
+A predecessor holding no role of its own cannot release one its successor took: its
+`steward off` answers `steward=handed-over holder=<harness:session_id>` and keeps its marker.
+An accepted unresolved watch remains owned until its existing settlement or receipt
 condition is met.
 
 Peer messages and `이어서해` select the exact native session through the

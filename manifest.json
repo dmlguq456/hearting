@@ -3,9 +3,9 @@
   "canonical_manifest": "harness-manifest.json",
   "topology_registry": {
     "source": "capabilities/topologies.json",
-    "digest": "sha256:8ced4f3eef5e0dd6affc7beda30984216070fa41deb76e0728cc815960157713",
+    "digest": "sha256:fc7e6fc4b2c95ff2c6f3304955b705f8d08b02b0c3f26e4ebcb406572e04fa56",
     "capabilities": 14,
-    "recipes": 31
+    "recipes": 29
   },
   "manifest_version": "2.0.0",
   "skills": [
@@ -70,15 +70,13 @@
       "group": "entry",
       "fam": "code",
       "modes": [
-        "dev",
-        "debug",
-        "audit"
+        "dev"
       ],
       "blurb": "Code-work entrypoint that detects spec context and closes the plan→execute→test→report loop.",
       "invocation_class": "entry-router",
       "use_when": "Use when source code must be implemented, debugged, refactored, or code-audited through a plan, execution, test, and report loop. Owns source changes; default preset.",
       "not_for": "Not for requirements-only changes, new empirical experiments, or document-only editing.",
-      "argument_hint": "--mode dev|debug <task/plan/error description> [--from <step>] [--intensity direct|quick|standard|strong|thorough|adversarial] [--user-refine]"
+      "argument_hint": "<task/plan/error description> [--from <step>] [--intensity direct|quick|standard|strong|thorough|adversarial] [--user-refine]"
     },
     {
       "slug": "skill__autopilot-design",
@@ -352,6 +350,18 @@
       "argument_hint": "<mode> --inputs <comma-separated-paths> --output <artifact-dir> [--intensity direct|quick|standard|strong|thorough|adversarial] <task description>"
     },
     {
+      "slug": "skill__interview",
+      "name": "interview",
+      "group": "pre",
+      "fam": "pre",
+      "modes": [],
+      "blurb": "Ask one question at a time until what to make and what it is for are settled; write a task file a route can take as it is.",
+      "invocation_class": "model-support",
+      "use_when": "Use when the person asks to settle what a request is for by interview. If multi-step or hard-to-undo work lacks a purpose one or two questions cannot supply, only suggest it in one line; never start it.",
+      "not_for": "Not for primary routing, starting the work, frame direction research, outside research or specs.",
+      "argument_hint": "[<task in one line>]"
+    },
+    {
       "slug": "skill__session-tidy",
       "name": "session-tidy",
       "group": "ops",
@@ -540,6 +550,12 @@
       "worker_type": "review",
       "floor": "moderate"
     },
+    "qa/root-cause": {
+      "family": "qa",
+      "role": "deep reviewer",
+      "worker_type": "review",
+      "floor": "high"
+    },
     "qa/security-review": {
       "family": "qa",
       "role": "deep reviewer",
@@ -708,6 +724,10 @@
     },
     "qa/plan-review": {
       "unit": "qa/plan-review",
+      "status": "portable-persona"
+    },
+    "qa/root-cause": {
+      "unit": "qa/root-cause",
       "status": "portable-persona"
     },
     "qa/security-review": {

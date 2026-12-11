@@ -408,7 +408,22 @@ class SoloIntensity(Base):
         passed = ("done", {"attempt_id": "att-p", "note": CELL.PASSING, "failure_class": "pass", "worker_type": "review",
                            "review_subject_digest": "d1"})
         again = self.decide(route, anchor, [passed], "d2")
-        self.assertEqual((again.allowed, again.budget.round_kind, again.budget.verdict_rounds), (True, "correction", 1))
+        self.assertEqual((again.allowed, again.budget.round_kind, again.budget.verdict_rounds), (True, "first", 1))
+
+    def test_a_review_again_on_content_a_pass_judged_has_no_prior_list_to_close(self):
+        # A resumed owner restarted a team review on the bytes one PASS already judged: no 🔴 list is open.
+        team = self.compose(shape="staged", intensity="strong", graph="execute,impl-review,test,report", slug="s2-same")
+        node = next(n for n in team["nodes"] if n["id"] == "impl-review")
+        passed = CELL.row(CELL.PASSING, "d1", "att-p", failure_class="pass")
+        blocked = CELL.row("dead-worker-blocked", "d1", "att-b", failure_class="blocked")
+        dispatch_node = _load("dispatch_node_for_solo_intensity", "dispatch-node.py")
+        for history in ([passed], [passed, blocked]):
+            again = self.decide(team, node, history, "d1")
+            self.assertEqual((again.allowed, again.budget.round_kind), (True, "first"))
+            block = dispatch_node.round_protocol_block(
+                again.budget, [(["", s, "", "", m["attempt_id"]], m) for s, m in history], "review", node["id"])
+            self.assertIn("independent first review", block)
+            self.assertNotIn("prior 🔴", block)
 
     def test_the_owner_cannot_close_any_leg_of_its_own_work(self):
         for intensity in ("strong", "thorough"):

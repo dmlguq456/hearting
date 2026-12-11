@@ -93,6 +93,32 @@ echo "$out" | grep -q 'early_death=capacity' \
   && ok "capacity death → exact row dead-capacity without usage-reset pollution" \
   || bad "capacity death contract failed. out=[$out]"
 
+# --- Case: a first-call usage refusal arrives only as stream-json lines longer than the
+# 200-character short-line scan; the native result classifier still closes it as capacity.
+python3 - "$tmp/first-call-429.jsonl" <<'PY'
+import json, sys, time
+sid = {"session_id": "sid-first-call"}
+rows = [{"type": "system", "subtype": "init", **sid, "model": "sonnet", "cwd": "/work",
+         "tools": ["Bash", "Edit", "Glob", "Grep", "Read", "Write", "Agent", "TodoWrite", "WebFetch", "NotebookEdit"]},
+        {"type": "rate_limit_event", **sid, "rate_limit_info": {"status": "rejected", "rateLimitType": "seven_day",
+         "resetsAt": int(time.time()) + 3600, "unifiedWindows": {"seven_day": {"utilization": 1}},
+         "isUsingOverage": False, "overageStatus": "rejected"}},
+        {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429, "terminal_reason": "api_error",
+         "result": "API Error: 429 " + json.dumps({"type": "error", "error": {"type": "rate_limit_error",
+         "message": "This request would exceed your account's rate limit. Please try again later."}}), **sid}]
+lines = [json.dumps(row) for row in rows]
+assert all(len(line) > 200 for line in lines)
+open(sys.argv[1], "w").write("\n".join(lines) + "\n")
+PY
+out=$(launch "#!/bin/sh
+cat '$tmp/first-call-429.jsonl'
+exit 1" firstcall1 4)
+echo "$out" | grep -q 'early_death=capacity' \
+  && awk -F'\t' '$2=="done" && $5=="firstcall1" && $6 ~ /(^|,)note=dead-capacity(,|$)/ && $6 ~ /(^|,)failure_class=capacity(,|$)/ { found=1 } END { exit !found }' "$AH/.dispatch/jobs.log" \
+  && [ "$(cat "$AH/.dispatch/usage-reset.claude")" = "$before_reset" ] \
+  && ok "first-call 429 in long stream-json lines → exact row dead-capacity, not launch-exit" \
+  || bad "first-call 429 not closed as capacity. out=[$out] row=[$(awk -F'\t' '$5=="firstcall1"' "$AH/.dispatch/jobs.log")]"
+
 # --- Case: clean fast exit does NOT close row ---
 out=$(launch "#!/bin/sh
 echo \"governor=\$AGENT_MODEL_GOVERNOR_ROOT\"

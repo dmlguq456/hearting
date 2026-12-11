@@ -318,7 +318,7 @@ const fs=require('node:fs'),a=require('node:assert/strict');
 const src=fs.readFileSync(process.argv[1],'utf8');
 const block=src.slice(src.indexOf("let nativeTurn = ''"),src.indexOf('let nativeEpoch = 0'));
 function world(h){
-  return new Function('uid',`
+  return new Function('uid','processRows',`
   let harness=${JSON.stringify(h)},state='unknown',sid='s1',relay=false,ended=false,selection=0,screenRevision=0;
   function queueDisplay(){}function schedule(){}function screenSnapshot(){return 'snap'+screenRevision;}
   let reply=null;async function source(op,x){return reply(op,x);}
@@ -332,7 +332,8 @@ function world(h){
     eventMark=++clock;if(state==='blocked'&&was!=='blocked')formSeen=false;}
   const record=fields=>{current={pid:1,procStart:'7',sessionId:'s1',...fields};readTurnRecord();};
   return {hook,record,reading:turn=>noteTurn(turn,++clock),shown:()=>shownState(),observeForm,setReply:f=>{reply=f;},
-    bump:()=>{screenRevision++;},get state(){return state;}};`)(process.getuid());
+    bump:()=>{screenRevision++;},get state(){return state;}};`)(process.getuid(),
+    require(require('node:path').join(require('node:path').dirname(process.argv[1]),'process-row.cjs')));
 }
 const tick=()=>new Promise(r=>setTimeout(r,5));
 (async()=>{

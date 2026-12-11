@@ -26,6 +26,7 @@ import sys
 import time
 from typing import Iterator, Mapping
 from route_authority import linked_worktree_slice as is_linked_worktree_slice
+from process_row import same_start
 
 from dispatch_contract_base import (
     _cancellation_quiescence_receipt_record, ARTIFACT_PROOF_RECEIPT,
@@ -519,7 +520,7 @@ def process_identity_disposition(pid: int, expected_start: str) -> str:
         return "dead"
     if visibility != "present":
         return "unresolved"
-    if actual_start != expected_start or state == "Z":
+    if not same_start(expected_start, actual_start) or state == "Z":
         return "dead"
     return "live"
 
@@ -1101,18 +1102,24 @@ def process_launch_identity(pid: int) -> dict[str, str]:
     return values
 
 
+def _proc_absent() -> str:
+    """'missing' only where procfs itself is there; without it (macOS) absence is unproven."""
+
+    return "missing" if (Path("/proc") / "self").is_dir() else "inaccessible"
+
+
 def _proc_observation(pid: int) -> tuple[str, str, str]:
     """Return (visibility,start,state) while distinguishing absence from denial."""
 
     try:
         raw = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
     except FileNotFoundError:
-        return "missing", "", ""
+        return _proc_absent(), "", ""
     except PermissionError:
         return "inaccessible", "", ""
     except OSError as exc:
         if exc.errno in {errno.ENOENT, errno.ESRCH}:
-            return "missing", "", ""
+            return _proc_absent(), "", ""
         return "inaccessible", "", ""
     try:
         tail = raw[raw.rfind(")") + 2 :].split()
@@ -1445,13 +1452,18 @@ def _tagged_descendants_from_scan(
             "unverifiable", (), "observer-namespace-mismatch"
         )
     cgroups = dict(scan.tag_access_cgroups)
-    access_reason = next((reason for pid, start, reason in scan.tag_access_errors
-                          if pid not in excluded_pids and not _denied_process_outside_attempt(
-                              start, metadata, host_complete=host_complete,
-                              cgroup=cgroups.get((pid, start), ""))), "")
-    if access_reason:
-        return ProcessGroupObservation("unverifiable", (), access_reason)
+    blocking = [(pid, reason) for pid, start, reason in scan.tag_access_errors
+                if pid not in excluded_pids and not _denied_process_outside_attempt(
+                    start, metadata, host_complete=host_complete,
+                    cgroup=cgroups.get((pid, start), ""))]
+    if blocking:
+        return ProcessGroupObservation("unverifiable", (), blocking[0][1], _blocker_word(blocking))
     return ProcessGroupObservation("empty")
+
+
+def _blocker_word(blocking: list[tuple[int, str]]) -> str:
+    """`blocker_pid=<pid>` of the first denied environment the verdict kept, `+<n>` for the rest."""
+    return f"blocker_pid={blocking[0][0]}" + (f"+{len(blocking) - 1}" if len(blocking) > 1 else "")
 
 
 def _process_group_from_scan(scan: ProcessTableScan, pgid: int) -> ProcessGroupObservation:
@@ -1569,6 +1581,14 @@ def _service_cgroup_outside_launch(cgroup: str, metadata) -> bool:
     return not inside(launch, cgroup) and not inside(cgroup, launch)
 
 
+def _lineage_empty_fact(metadata: dict[str, str]) -> bool:
+    """The exact gone leader, a subreaper governor, saw no child left (ECHILD) and was never respawned."""
+    pid, start = metadata.get("pid", ""), metadata.get("pid_start", "")
+    return bool(pid.isdigit() and start.isdigit() and metadata.get("lineage_empty") == f"{pid}:{start}"
+                and not metadata.get("owner_identity_lineage") and attempt_scan_namespace_authority(metadata)
+                and local_identity_namespace_authority(metadata) and process_start_ticks(int(pid)) != start)
+
+
 def _denied_process_outside_attempt(
     start: str, metadata: dict[str, str], *, host_complete=False, cgroup: str = ""
 ) -> bool:
@@ -1587,6 +1607,8 @@ def _denied_process_outside_attempt(
         # The watcher sealed this receipt only from an empty tagged scan, and an
         # environment passes from parent to child only, so no process born since
         # can carry this attempt's tag. Readable tags still answer `live`.
+        return True
+    if _lineage_empty_fact(metadata):
         return True
     if _service_cgroup_outside_launch(cgroup, metadata):
         return True
@@ -1672,7 +1694,8 @@ def attempt_tagged_descendants(
                     continue
                 stable_start, reason = _tag_access_observation(entry, start)
                 if reason:
-                    access_errors.append((stable_start, reason, _denied_process_cgroup(entry, stable_start)))
+                    access_errors.append((int(entry.name), stable_start, reason,
+                                          _denied_process_cgroup(entry, stable_start)))
                 continue
             incomplete_reason = f"procfs-environ:{entry.name}:{exc.errno or 'error'}"
             continue
@@ -1692,10 +1715,10 @@ def attempt_tagged_descendants(
         return ProcessGroupObservation(
             "unverifiable", (), "observer-namespace-mismatch"
         )
-    access_reason = next((reason for start, reason, cgroup in access_errors if not _denied_process_outside_attempt(
-        start, metadata, host_complete=host_complete, cgroup=cgroup)), '')
-    if access_reason:
-        return ProcessGroupObservation('unverifiable', (), access_reason)
+    blocking = [(pid, reason) for pid, start, reason, cgroup in access_errors if not _denied_process_outside_attempt(
+        start, metadata, host_complete=host_complete, cgroup=cgroup)]
+    if blocking:
+        return ProcessGroupObservation('unverifiable', (), blocking[0][1], _blocker_word(blocking))
     return ProcessGroupObservation("empty")
 
 
@@ -2361,7 +2384,7 @@ def _attempt_process_quiescence(
                 _cleanup_receipt_reason(metadata) and not _settled_cleanup_receipt(metadata)))
         ):
             return result
-        return ProcessQuiescence("unverifiable", "attempt-descendant-unverifiable")
+        return ProcessQuiescence("unverifiable", "attempt-descendant-unverifiable", blocker=probe.blocker)
     return result
 
 
@@ -2603,6 +2626,7 @@ def observed_attempt_liveness(
         reason=reason,
         process_state=process.state,
         process_reason=process.reason,
+        blocker=getattr(process, "blocker", ""),
     )
 
 

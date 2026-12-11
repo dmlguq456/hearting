@@ -5,10 +5,13 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import hashlib
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -327,13 +330,297 @@ class OpenCodeV2ContextTest(unittest.TestCase):
                     command="opencode-fixture",
                 )
 
+    # -- a runtime that gives no answer is not a model without a limit (2026-12-01) -------------------
+    def fake_opencode(self, *, version="exec sleep 5", api="exec sleep 5", debug="echo '{}'"):
+        """An `opencode` stand-in that records each call and answers by subcommand."""
+        calls = self.cwd / "calls"
+        executable = self.cwd / "opencode-fixture"
+        executable.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{calls}"\n'
+            'case "$1" in\n'
+            f"  --version) {version} ;;\n"
+            f"  api) {api} ;;\n"
+            f"  debug) {debug} ;;\n"
+            "esac\n", encoding="utf-8")
+        executable.chmod(0o755)
+        return str(executable), calls
+
+    def prepare(self, executable, environ):
+        return context.prepare_launch_context(
+            model="fixture/catalog-name", context_window="800000", config_content="{}",
+            cwd=str(self.cwd), environ=environ, command=executable)
+
+    def test_a_model_api_that_does_not_answer_in_time_is_an_unavailable_runtime(self):
+        executable, calls = self.fake_opencode()
+        with mock.patch.object(context, "INSPECTION_TIMEOUT_SECONDS", 0.3):
+            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "timed out") as raised:
+                self.prepare(executable, {"OPENCODE_RUNTIME_VERSION": "2.0.32"})
+        # A stall is asked once more (the failed group is already reaped);
+        # the second stall settles it.
+        self.assertEqual(calls.read_text().splitlines(), [
+            "api --standalone GET /api/model", "api --standalone GET /api/model"])
+        self.assertEqual(raised.exception.stage, "before")
+        self.assertTrue(raised.exception.timeout_like)
+
+    def test_a_model_api_that_fails_is_an_unavailable_runtime_and_a_missing_model_is_not(self):
+        executable, calls = self.fake_opencode(api="exit 3")
+        with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "exited 3") as raised:
+            self.prepare(executable, {"OPENCODE_RUNTIME_VERSION": "2.0.32"})
+        # A non-zero exit is a settled answer: no retry, and not a stall.
+        self.assertEqual(calls.read_text().splitlines(), ["api --standalone GET /api/model"])
+        self.assertEqual(raised.exception.stage, "before")
+        self.assertFalse(raised.exception.timeout_like)
+        answer = json.dumps({"location": self.location, "data": [model_info(model_id="other")]})
+        executable, _calls = self.fake_opencode(api=f"echo '{answer}'")
+        with self.assertRaisesRegex(context.OpenCodeContextError, "missing or ambiguous") as raised:
+            self.prepare(executable, {"OPENCODE_RUNTIME_VERSION": "2.0.32"})
+        self.assertNotIsInstance(raised.exception, context.OpenCodeInspectionUnavailable)
+
+    def test_an_unread_version_does_not_take_the_v1_path(self):
+        executable, calls = self.fake_opencode()
+        with mock.patch.object(context, "VERSION_TIMEOUT_SECONDS", 0.3):
+            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "did not report its version") as raised:
+                self.prepare(executable, {})
+        self.assertEqual(calls.read_text().splitlines(), ["--version"])   # no `debug config`
+        self.assertEqual(raised.exception.stage, "version")
+
     def test_version_probe_uses_shared_parser_for_v_prefixed_output(self):
-        completed = subprocess.CompletedProcess(
-            ["opencode-fixture", "--version"], 0, "opencode v2.0.32\n", "",
-        )
-        with mock.patch.object(context.subprocess, "run", return_value=completed):
+        class FakeProcess:
+            pid = 424242
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return "opencode v2.0.32\n", ""
+
+            def poll(self):
+                return 0
+
+        with mock.patch.object(context.subprocess, "Popen", return_value=FakeProcess()) as popen:
             self.assertEqual(context._installed_version(
                 "opencode-fixture", cwd=str(self.cwd), env={}), "2.0.32")
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+
+    # -- the probe owns its process group and retakes a stalled snapshot -------------------
+
+    def _process_dead(self, pid: int, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            except OSError:
+                return True
+            if stat.rsplit(")", 1)[-1].split()[0] == "Z":
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_a_timed_out_inspection_reaps_its_whole_group_including_the_grandchild(self):
+        client_pid = self.cwd / "client.pid"
+        grandchild_pid = self.cwd / "grandchild.pid"
+        executable = self.cwd / "opencode-fixture"
+        executable.write_text(
+            "#!/bin/sh\n"
+            f'echo "$$" > "{client_pid}"\n'
+            f'sleep 30 &\n'
+            f'echo "$!" > "{grandchild_pid}"\n'
+            "wait\n", encoding="utf-8")
+        executable.chmod(0o755)
+        with mock.patch.object(context, "INSPECTION_TIMEOUT_SECONDS", 0.3), \
+                mock.patch.object(context, "_GROUP_TERMINATE_GRACE_SECONDS", 0.5):
+            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "timed out"):
+                context._run([str(executable), "api", "--standalone", "GET", "/api/model"],
+                             cwd=str(self.cwd), env={})
+        pids = [int(client_pid.read_text().strip()), int(grandchild_pid.read_text().strip())]
+        dead = [self._process_dead(pid) for pid in pids]
+        for pid, gone in zip(pids, dead):
+            if not gone:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        self.assertEqual(dead, [True, True],
+                         f"client and grandchild must both be reaped, pids={pids}")
+
+    def _setsid_term_ignoring_client(self, grandchild_pid: Path) -> Path:
+        """Fake client whose grandchild mimics the real serve shape: own
+        session (setsid), ignores SIGTERM, inherits the client env."""
+        grandchild = self.cwd / "grandchild.py"
+        grandchild.write_text(
+            "import os, signal, time\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f'Path("{grandchild_pid}").write_text(str(os.getpid()))\n'
+            "time.sleep(30)\n", encoding="utf-8")
+        executable = self.cwd / "opencode-fixture"
+        executable.write_text(
+            "#!/bin/sh\n"
+            f'setsid python3 "{grandchild}" &\n'
+            "wait\n", encoding="utf-8")
+        executable.chmod(0o755)
+        return executable
+
+    def _kill_quietly(self, pid: int):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    def test_a_timed_out_inspection_reaps_a_setsid_grandchild_that_ignores_term(self):
+        grandchild_pid = self.cwd / "grandchild.pid"
+        executable = self._setsid_term_ignoring_client(grandchild_pid)
+        with mock.patch.object(context, "INSPECTION_TIMEOUT_SECONDS", 0.3), \
+                mock.patch.object(context, "_GROUP_TERMINATE_GRACE_SECONDS", 0.5):
+            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "timed out"):
+                context._run([str(executable), "api", "--standalone", "GET", "/api/model"],
+                             cwd=str(self.cwd), env={})
+        pid = int(grandchild_pid.read_text().strip())
+        gone = self._process_dead(pid)
+        if not gone:
+            self._kill_quietly(pid)
+        self.assertTrue(gone, f"setsid TERM-ignoring grandchild {pid} must be reaped")
+
+    def test_marker_reap_leaves_other_markers_and_other_windows_untouched(self):
+        # A bystander carrying a different probe marker, and one carrying no
+        # marker at all (another window's server shape), both in their own
+        # sessions: neither may be signaled by this probe's reap.
+        marker_env = context._PROBE_MARKER_ENV
+        other_env = {**os.environ, marker_env: "hearting-inspection-other-window"}
+        plain_env = {key: value for key, value in os.environ.items() if key != marker_env}
+        bystanders = [
+            subprocess.Popen(["sleep", "30"], env=other_env, start_new_session=True),
+            subprocess.Popen(["sleep", "30"], env=plain_env, start_new_session=True),
+        ]
+        grandchild_pid = self.cwd / "grandchild.pid"
+        executable = self._setsid_term_ignoring_client(grandchild_pid)
+        try:
+            with mock.patch.object(context, "INSPECTION_TIMEOUT_SECONDS", 0.3), \
+                    mock.patch.object(context, "_GROUP_TERMINATE_GRACE_SECONDS", 0.5):
+                with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "timed out"):
+                    context._run([str(executable), "api", "--standalone", "GET", "/api/model"],
+                                 cwd=str(self.cwd), env={})
+            own_pid = int(grandchild_pid.read_text().strip())
+            own_gone = self._process_dead(own_pid)
+            if not own_gone:
+                self._kill_quietly(own_pid)
+            self.assertTrue(own_gone, f"own marker grandchild {own_pid} must be reaped")
+            for bystander in bystanders:
+                self.assertFalse(
+                    self._process_dead(bystander.pid, timeout=0.2),
+                    f"bystander {bystander.pid} must survive another probe's reap")
+        finally:
+            for bystander in bystanders:
+                self._kill_quietly(bystander.pid)
+                try:
+                    bystander.wait(timeout=3)
+                except subprocess.SubprocessError:
+                    pass
+
+    def test_probe_marker_is_in_the_client_env_only_and_fresh_each_run(self):
+        code = ("import os, sys; "
+                f"print(os.environ.get('{context._PROBE_MARKER_ENV}', ''))")
+        env: dict[str, str] = {}
+        markers = []
+        for _ in range(2):
+            output = context._run([sys.executable, "-c", code],
+                                  cwd=str(self.cwd), env=env)
+            markers.append(output.strip())
+        # The client (and therefore its serve child) inherits a marker, each
+        # run gets a different one, and the caller's env dict is untouched.
+        self.assertTrue(all(markers))
+        self.assertEqual(len(set(markers)), 2)
+        self.assertEqual(env, {})
+        self.assertNotIn(context._PROBE_MARKER_ENV, os.environ)
+
+    def test_a_timeout_is_not_retried_while_the_failed_probes_marker_survives(self):
+        stalled = context.OpenCodeInspectionUnavailable(
+            "timed out", timeout_like=True, probe_marker="hearting-inspection-x",
+            probe_cleared=False)
+        recovered = self.model_response(model_info())
+        with mock.patch.object(context, "_api_json",
+                               side_effect=[stalled, recovered]) as api:
+            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "timed out"):
+                context._v2_snapshot(cwd=str(self.cwd), env={}, command="opencode-fixture",
+                                     model="fixture/catalog-name")
+        self.assertEqual(api.call_count, 1)
+
+    def test_a_stalled_snapshot_that_recovers_is_retried_once_and_launches(self):
+        before = self.model_response(model_info(context_limit=900000, input_limit=500000,
+                                                output_limit=16000))
+        after = self.model_response(model_info(context_limit=800000, input_limit=500000,
+                                               output_limit=16000))
+        before_file = self.cwd / "before.json"
+        after_file = self.cwd / "after.json"
+        before_file.write_text(json.dumps(before), encoding="utf-8")
+        after_file.write_text(json.dumps(after), encoding="utf-8")
+        calls = self.cwd / "calls"
+        counter = self.cwd / "count"
+        executable = self.cwd / "opencode-fixture"
+        executable.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{calls}"\n'
+            f'n=$(cat "{counter}" 2>/dev/null || echo 0)\n'
+            "n=$((n + 1))\n"
+            f'echo "$n" > "{counter}"\n'
+            'case "$1" in\n'
+            "  api)\n"
+            '    if [ "$n" -eq 1 ]; then exec sleep 5; fi\n'
+            f'    if [ "$n" -eq 2 ]; then cat "{before_file}"; else cat "{after_file}"; fi\n'
+            "    ;;\n"
+            "esac\n", encoding="utf-8")
+        executable.chmod(0o755)
+        config = {"providers": {"fixture": {"models": {"catalog-name": {
+            "limit": {"context": 900000, "input": 500000, "output": 16000}}}}}}
+        with mock.patch.object(context, "INSPECTION_TIMEOUT_SECONDS", 0.3), \
+                mock.patch.object(context, "_GROUP_TERMINATE_GRACE_SECONDS", 0.5):
+            launch = context.prepare_launch_context(
+                model="fixture/catalog-name", context_window="800000",
+                config_content=json.dumps(config), cwd=str(self.cwd),
+                environ={"OPENCODE_RUNTIME_VERSION": "2.0.32"}, command=str(executable))
+        self.assertEqual(launch["final_limits"]["context"], 800000)
+        self.assertEqual(calls.read_text().splitlines(), [
+            "api --standalone GET /api/model",
+            "api --standalone GET /api/model",
+            "api --standalone GET /api/model",
+        ])
+
+    def test_timeout_retry_budget_is_one_per_snapshot_across_the_settlement_reread(self):
+        # timeout -> retry payload is an unsettled (empty) snapshot ->
+        # settlement re-read stalls again. The per-snapshot budget is spent,
+        # so the third call settles it: exactly 3 calls, never a 4th.
+        empty = {"location": self.location, "data": []}
+        empty_file = self.cwd / "empty.json"
+        empty_file.write_text(json.dumps(empty), encoding="utf-8")
+        calls = self.cwd / "calls"
+        counter = self.cwd / "count"
+        executable = self.cwd / "opencode-fixture"
+        executable.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{calls}"\n'
+            f'n=$(cat "{counter}" 2>/dev/null || echo 0)\n'
+            "n=$((n + 1))\n"
+            f'echo "$n" > "{counter}"\n'
+            'case "$1" in\n'
+            "  api)\n"
+            '    if [ "$n" -eq 2 ]; then\n'
+            f'      cat "{empty_file}"\n'
+            "    else\n"
+            "      exec sleep 5\n"
+            "    fi\n"
+            "    ;;\n"
+            "esac\n", encoding="utf-8")
+        executable.chmod(0o755)
+        with mock.patch.object(context, "INSPECTION_TIMEOUT_SECONDS", 0.3), \
+                mock.patch.object(context, "_GROUP_TERMINATE_GRACE_SECONDS", 0.5):
+            with self.assertRaisesRegex(context.OpenCodeInspectionUnavailable, "timed out") as raised:
+                self.prepare(str(executable), {"OPENCODE_RUNTIME_VERSION": "2.0.32"})
+        self.assertEqual(calls.read_text().splitlines(), [
+            "api --standalone GET /api/model",
+            "api --standalone GET /api/model",
+            "api --standalone GET /api/model",
+        ])
+        self.assertTrue(raised.exception.timeout_like)
 
 
 if __name__ == "__main__":

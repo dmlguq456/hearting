@@ -124,18 +124,18 @@ def stages_block(registry, recipe):
 
 
 def unit_stages_block(registry, recipe):
-    """The `unit` recipe as `stages` shows it: one leg whose unit is any read-only unit.
+    """The `unit` recipe as `stages` shows it: one leg whose unit is read-only or writes only its own folder.
 
     The leg's unit is chosen at compose (`--unit`), so the unit list rides `unit_choices` and each
     unit's default field (from its head) is named in the summary; a unit without one needs `--field`."""
     units=[]
     for name in TOPO.unit_names():
         head=TOPO._unit_frontmatter(name)
-        if head["read_only"]=="true":
-            units.append((name,head["field"]))
+        if head["read_only"]=="true" or head.get("writes")=="output":
+            units.append((name,(head["field"] or "needs --field")+(" (writes its own folder)" if head.get("writes") else "")))
     node=recipe["standard_plus"]["nodes"][0]
-    summary=("one read-only unit leg the depth-0 session launches, no owner; compose --unit <family/name>; field: "
-             +", ".join(f"{name}={field or 'needs --field'}" for name,field in units))
+    summary=("one unit leg (read-only or writing its own folder) the depth-0 session launches, no owner; "
+             "compose --unit <family/name>; field: "+", ".join(f"{name}={field}" for name,field in units))
     view={"id":node["id"],"unit":"<family/name>","unit_choices":[name for name,_ in units],
           "parallel_group":None,"human_gates":[],"terminal":node.get("terminal") is True,
           "part":f"{recipe['capability']}:{node['id']}","summary":summary,"kind":node["kind"],
@@ -1308,6 +1308,13 @@ def _session_latest_route(artifact_root, event="compose"):
     except Exception:
         return None
     return None
+
+
+def _direct_work_text(slug, cwd):
+    """The words of a direct record opened without a task (the commit refusal's command): what the
+    record is for, its slug in its folder. The gate refuses only where this session holds no route,
+    so any earlier request of the session's belongs to another folder and is not carried here."""
+    return f"{slug} in {Path(cwd or '.').resolve().name}\n"
 
 
 def _session_campaign_key(artifact_root):

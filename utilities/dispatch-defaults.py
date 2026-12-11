@@ -173,6 +173,16 @@ def field_vocabulary(topology_path=None):
     return tuple(n for n in names if isinstance(n, str)) if isinstance(names, list) else ()
 
 
+def kind_vocabulary(topology_path=None):
+    """Kind names the registry's `kind_harness_lean` declares; empty when unreadable."""
+    try:
+        with open(topology_path or default_topology_path(), encoding="utf-8") as f:
+            kinds = (json.load(f).get("kind_harness_lean") or {}).get("kinds")
+    except (OSError, ValueError, AttributeError):
+        return ()
+    return tuple(kinds) if isinstance(kinds, dict) else ()
+
+
 SHIPPED_CONFIG_PATH = os.path.join(_repo_root(), "profiles", "dispatch-defaults.yaml")
 
 
@@ -506,17 +516,20 @@ def _validate(config, capmap, topology_path=None):
                 optional("allocation.usage_gate_used_percent must be an integer from 0 to 100",
                          ("allocation", "usage_gate_used_percent"))
             depth_affinity = allocation.get("depth_affinity", {})
+            # A kind name (`kind_harness_lean`) overrides that kind's lean: a harness, or `none`.
+            kinds = set(kind_vocabulary(topology_path)) if isinstance(depth_affinity, dict) else set()
             if not isinstance(depth_affinity, dict):
                 optional("allocation.depth_affinity keys must be a subset of owner and worker",
                          ("allocation", "depth_affinity"))
-            elif not set(depth_affinity) <= {"owner", "worker"}:
-                optional("allocation.depth_affinity keys must be a subset of owner and worker",
+            elif not set(depth_affinity) <= {"owner", "worker"} | kinds:
+                optional("allocation.depth_affinity keys must be owner, worker or a kind of work",
                          *[("allocation", "depth_affinity", key) for key in depth_affinity
-                           if key not in {"owner", "worker"}])
-            elif any(not _one_of(value, DISPATCHABLE_HARNESSES) for value in depth_affinity.values()):
+                           if key not in {"owner", "worker"} | kinds])
+            elif any(not _one_of(value, DISPATCHABLE_HARNESSES | ({"none"} if key in kinds else set()))
+                     for key, value in depth_affinity.items()):
                 optional("allocation.depth_affinity values must name known harnesses",
                          *[("allocation", "depth_affinity", key) for key, value in depth_affinity.items()
-                           if not _one_of(value, DISPATCHABLE_HARNESSES)])
+                           if not _one_of(value, DISPATCHABLE_HARNESSES | ({"none"} if key in kinds else set()))])
             if "owner_order" in allocation and not valid_owner_order(allocation["owner_order"]):
                 optional("allocation.owner_order must be a list of distinct known harnesses",
                          ("allocation", "owner_order"))
@@ -838,7 +851,7 @@ def normalize_policy(config):
             allocation["owner_order"] = [h for h in allocation["owner_order"] if h in enabled]
         depth_affinity = allocation.get("depth_affinity")
         if isinstance(depth_affinity, dict):
-            for key in [k for k, v in depth_affinity.items() if v not in enabled]:
+            for key in [k for k, v in depth_affinity.items() if v not in enabled and v != "none"]:
                 del depth_affinity[key]
         weights = allocation.get("harness_weights")
         if isinstance(weights, dict):
@@ -1091,6 +1104,39 @@ def query_field_weights(config, field, table):
     return row
 
 
+def query_kind_lean(config, kinds, table, cells=("owner", "worker")):
+    """`(kind_lean, weight)` for a route of `kinds` (the registry's `kind_harness_lean`
+    kinds it is, in table order), or `(None, None)`.
+
+    `kind_lean` names the kinds and the preferred cell each leans: `owner` and `worker`, or
+    only `owner` for a kind that is the owner of a team route; a later kind wins a cell. The
+    user's `depth_affinity.<kind>` replaces a kind's harness (`none` drops it), and a
+    disabled harness is not written, nor a cell the user's `depth_affinity` already fills (it
+    is never read). `weight` is the table's strength, sealed as `depth_affinity_weight` only
+    when a cell is written and the user did not write that key. Only strategies that
+    read the depth preference (`capacity-aware`, `balanced`) get one. `cells` limits the
+    cells a route may lean (a route whose frame legs read the owner cell passes `worker`).
+    """
+    allocation = config.get("allocation")
+    rows = (table or {}).get("kinds") if isinstance(table, dict) else None
+    if (not kinds or not isinstance(rows, dict) or not isinstance(allocation, dict)
+            or allocation.get("strategy") not in ("capacity-aware", "balanced")):
+        return None, None
+    overrides = allocation.get("depth_affinity") if isinstance(allocation.get("depth_affinity"), dict) else {}
+    enabled, lean, named = query_owners(config), {}, []
+    cells = [cell for cell in cells if not overrides.get(cell)]   # a cell the user wrote is the user's
+    for kind in kinds:
+        row = rows.get(kind) or {}
+        harness = overrides.get(kind, row.get("lean"))
+        leaned = [cell for cell in (("owner",) if row.get("owner_of") else ("owner", "worker")) if cell in cells]
+        if harness in enabled and leaned:
+            lean.update(dict.fromkeys(leaned, harness))
+            named.append(kind)
+    if not lean:
+        return None, None
+    return {"kind": "+".join(named), **lean}, None if "depth_affinity_weight" in allocation else table.get("weight")
+
+
 def query_allocation(config):
     neutral = {"depth_affinity": {}, "depth_affinity_weight": 0.5, "usage_headroom_exponent": 1}
     allocation = config.get("allocation")
@@ -1102,6 +1148,9 @@ def query_allocation(config):
             "harness_order": list(query_owners(config)),
         }
         result.update({key: allocation.get(key, value) for key, value in neutral.items()})
+        # Kind-name entries are read by `query_kind_lean`; the sealed preference keeps the two cells.
+        if isinstance(result["depth_affinity"], dict):
+            result["depth_affinity"] = {k: v for k, v in result["depth_affinity"].items() if k in ("owner", "worker")}
         # Optional and absent by default, so a config without weights seals
         # the same allocation bytes as before this key existed.
         flat = flat_harness_weights(allocation.get("harness_weights"))

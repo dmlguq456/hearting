@@ -151,11 +151,12 @@ for(const face of ['dark','light']){
     assert.equal(new Set(R.orbit).size,R.orbit.length);assert.equal(new Set(R.scan).size,R.scan.length);
     for(const rm of ['rule','border','scanners']){
       const opt={rm,background:bg,theme:face==='light'?'light':undefined};
-      const mine=tones(SCENE(h,opt)),own=new Set([...R.orbit,...R.scan]);
+      // 12-08: the `scanners` trough is the face's frame gray itself, not a ramp step.
+      const mine=tones(SCENE(h,opt)),own=new Set([...R.orbit,...R.scan,F[face].frame]);
       assert(mine.size>0,face+h+rm);assert([...mine].every(t=>own.has(t)),face+' '+h+' '+rm+' '+[...mine]);
       // Not the vanilla ramp (and not another harness's): the unknown harness keeps the face's own.
-      const plain=tones(SCENE('',opt));assert([...plain].every(t=>[...F[face].orbit,...F[face].scan].includes(t)),face+rm+[...plain]);
-      assert([...plain].every(t=>!own.has(t)||[...F[face].orbit,...F[face].scan].includes(t)));
+      const plain=tones(SCENE('',opt));assert([...plain].every(t=>[...F[face].orbit,...F[face].scan,F[face].frame].includes(t)),face+rm+[...plain]);
+      assert([...plain].every(t=>!own.has(t)||[...F[face].orbit,...F[face].scan,F[face].frame].includes(t)));
     }
     // 24-bit color: the wave's two ends are the harness's.
     const wave=SCENE(h,{rm:'scanners',background:bg,theme:face==='light'?'light':undefined,colors:16777216});

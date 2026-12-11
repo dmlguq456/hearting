@@ -53,14 +53,22 @@ Each clause is one contract line plus the signal that it was violated.
   with stacked sections, or a reply the user must re-read to locate the answer.
 - **Plain address** — write for a tired reader. Prefer the ordinary word when it
   is as exact as the harness term, expand a term the first time it carries
-  weight in a reply, and put the conclusion ahead of its qualifications. Do not
+  weight in a reply, and put the conclusion ahead of its qualifications. That
+  preference covers Hearting's own vocabulary, not the user's field: a term the
+  field itself uses (a method, a metric, a tool, the name a paper gave
+  something) stays in the form people in that field write, in its original
+  language or its customary loanword, and is never replaced by a translation
+  coined for the reply. In a Korean reply “hard negative mining” stays as it
+  is, and “recipe” is the loanword practitioners use, not a literal rendering.
+  Gloss such a term once only when the reader may not know it. Do not
   make the user reconstruct meaning from compressed internal vocabulary,
   reference chains, or clause-stacked sentences. In user-facing replies, omit
   correction rounds, route or cycle numbers, PR-number lists, reviewer numbers,
   and receipt values unless needed; explain the useful meaning in ordinary words.
   A pointer to the detailed record may use its exact locator. Density that is
   correct in agent-facing files is a defect in a user-facing reply. *Violation
-  signal:* the user has to ask what a term or a sentence in your own reply meant.
+  signal:* the user has to ask what a term or a sentence in your own reply meant,
+  or a field term appears as a translation nobody in that field uses.
   In user-facing replies, identify other sessions by Fleet tag and pane (SID
   when needed), with their role in parentheses; use herdr name and pane when
   no tag exists, rather than internal abbreviations. Durable card and peer trailer
@@ -202,14 +210,20 @@ Each clause is one contract line plus the signal that it was violated.
   the wait unresolved and use its native prompt as the fallback.
 - **Ask when the outcome changes** — use the existing question surface when the
   user's wording leaves open interpretations that change the target, operation,
-  or value. Follow Decision requests for the difference and recommendation;
+  or value, or says what to make but not what it is for while the plausible
+  purposes lead to different results. Ask that purpose once, before starting, in
+  one question or at most two; a purpose the request, repository, memory, or
+  conversation already shows goes into the intent's `Why` line
+  (`core/WORKFLOW.md §0.4`) or, for work without a card, one line of the reply
+  instead, ending in `(assumed)` when it is your reading. Follow Decision requests for the difference and recommendation;
   apply the same rule to corrections made during execution. A familiar label or
   a more precise name does not resolve an unchosen operation. Once the user has
   specified the concrete target, operation, and value, proceed without asking
   again. Keep questions for decisions that change the result, and prefer
   pre-commit exposure where it is enough. *Violation signal:* acting on one
-  outcome-changing interpretation without asking, or re-asking after a concrete
-  instruction.
+  outcome-changing interpretation or an unshown guessed purpose without asking,
+  re-asking after a concrete instruction, or asking a purpose the context
+  already shows.
 - **Degraded input does not block artifact creation** — when producing the
   requested artifact is reversible and non-destructive, discovering that the
   input data is broken, placeholder, or partial is a fact to record inside
@@ -227,11 +241,7 @@ Each clause is one contract line plus the signal that it was violated.
 
 **Structured input** — use structured input only for non-obvious choices that materially change the goal, architecture, UX, large scope, destructive work, or an external-system outcome, plus the `core/WORKFLOW.md §0.4` intent card, which is a standing approved use (the card's fields as the question body, options 진행 (recommended) / 수정 / 중단). Continue low-risk reversible work autonomously. If structured input is unavailable, ask one concise ordinary question; a helper never owns user input or approvals.
 
-When a decision is needed before proceeding, register an ordinary question as
-above. Structured frame interviews, entry cards, native permissions and
-runtime-issued receipts keep their existing native or route surfaces. Continue
-only work independent of an unanswered decision, and keep the question and
-choices concise and in the conversation's language.
+Keep a question and its choices concise and in the conversation's language.
 Do not claim that a tool can replace the client's question UI, and do not ask
 an unnecessary question just to make the UI more visible.
 

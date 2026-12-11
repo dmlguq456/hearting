@@ -88,32 +88,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/release/ci_scope.py >> "$GITHUB_OUTPUT"
 
-      - name: Run launcher binding suites
-        if: steps.scope.outputs.full_tests == 'true'
-        run: |
-          python3 tools/install/codex_launcher.test.py
-          python3 utilities/codex_launcher.test.py
-
+      # The launcher, mutation-safety, activation and lifecycle suites belong
+      # to the full suite's census: a shard runs each of them once per run,
+      # under the same isolation a direct run re-enters. This job keeps the
+      # two checks that are not suites.
       - name: Verify destructive mutation safety
         if: steps.scope.outputs.full_tests == 'true'
-        run: |
-          python3 tools/install/check_destructive_calls.py tools/install
-          python3 tools/install/test_destructive_guard.py
-          python3 tools/install/test_fixture_env.py
-          python3 tools/install/test_safe_fs.py
-          python3 tools/install/test_distribution_safe.py
-          python3 tools/install/deletion_safety.test.py
-          python3 tools/install/route_release_retention.test.py
-          python3 tools/install/installer_runtime.test.py
-
-      - name: Run activation and lifecycle suites
-        if: steps.scope.outputs.full_tests == 'true'
-        run: |
-          python3 utilities/codex_tui_config.test.py
-          python3 tools/install/runtime_activation.test.py
-          ./tools/install/runtime-activation.test.sh
-          ./tools/install/release-lifecycle.test.sh
-          ./tools/install/extension-lifecycle.test.sh
+        run: python3 tools/install/check_destructive_calls.py tools/install
 
       - name: Check the installed-layout regression trigger (C-4)
         if: steps.scope.outputs.full_tests == 'true'
@@ -151,12 +132,14 @@ jobs:
           # denied" before the suite starts.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Verify Codex detached receipt and marker ordering
+      - name: Verify Codex detached receipt, marker ordering and a namespace left under a governor
         if: steps.scope.outputs.full_tests == 'true'
         env:
           HEARTING_REQUIRE_PIDNS: "1"
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 utilities/dispatch_namespace_e2e.test.py -v
+        run: |
+          python3 utilities/dispatch_namespace_e2e.test.py -v
+          python3 utilities/quiescence_lineage_fact.test.py -v -k test_a_pid_namespace
 
       - name: Run pinned native Codex permission-profile tests
         if: steps.scope.outputs.full_tests == 'true'

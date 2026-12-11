@@ -33,33 +33,31 @@ diagnosis** (`autopilot-lab:diagnose`, or `metrics` run with this unit), and a
 
 ### Procedure
 
-1. **Locate the evidence** — the provided log file, or the recent training commit/diff.
-2. **Parse the log** — write a reproducible script extracting loss curve, gradient
-   norm, learning-rate schedule, and memory; plot when useful.
-3. **Read the model code and form hypotheses** — derive them from evidence and the
-   recent diff, not from the symptom table alone.
-4. **Report the top 1–3 causes** — each with confidence, exact evidence lines, a small
-   runnable verification method, and a fix direction for the implementation role.
+- **Locate the evidence** — the provided log file, or the recent training commit/diff.
+- **Form hypotheses** — derive them from evidence and the recent diff, not from the
+  symptom table alone.
+- **Report the top 1–3 causes** — each with confidence, exact evidence lines, a small
+  runnable verification method, and a fix direction for the implementation role.
 
 ### Result diagnosis
 
 When the assignment is why evaluation results look the way they do (a metric gap,
 a field sample that fails, a regression between checkpoints):
 
-1. Read the raw results (`raw-results/**` or the `raw_data_dir` paths `run.json`
-   records) and `summary-stats.json`, plus any field samples or
-   reproduction conditions the assignment names, against the person's primary
-   comparison (for example the unprocessed input, not only an internal control).
-2. Split the aggregate by condition so offsetting gains and losses show, and open
-   the worst representative cases in the existing outputs.
-3. State each hypothesis with the evidence for and against it; keep observed facts
-   apart from hypotheses.
-4. Give the conditions under which the result reproduces.
-5. Give a verdict per hypothesis (supported, refuted, open).
-6. Name the smallest experiment that would falsify the leading hypothesis; a new
-   tuning or training run qualifies only when the evidence points to it. Label a
-   diagnostic oracle (a re-scored or re-assembled output) as such, never as an
-   improvement.
+- Read the raw results (`raw-results/**` or the `raw_data_dir` paths `run.json`
+  records) and `summary-stats.json`, plus any field samples or
+  reproduction conditions the assignment names, against the person's primary
+  comparison (for example the unprocessed input, not only an internal control).
+- Split the aggregate by condition so offsetting gains and losses show, and open
+  the worst representative cases in the existing outputs.
+- State each hypothesis with the evidence for and against it; keep observed facts
+  apart from hypotheses.
+- Give the conditions under which the result reproduces.
+- Give a verdict per hypothesis (supported, refuted, open).
+- Name the smallest experiment that would falsify the leading hypothesis; a new
+  tuning or training run qualifies only when the evidence points to it. Label a
+  diagnostic oracle (a re-scored or re-assembled output) as such, never as an
+  improvement.
 
 Write `reviews/diagnosis.md` in that order (comparison and per-condition breakdown,
 hypotheses, reproduction conditions, verdict, falsifying experiment).
@@ -87,6 +85,14 @@ plausibility checks to the material family.
 Always carried with the worker text. These are defaults you may override: a better method
 is fine. Precedence: this turn's instruction > project conventions > the person's profile >
 the defaults below.
+
+### Procedure — default order (training incident)
+
+1. Locate the evidence the must layer names.
+2. **Parse the log** — write a reproducible script extracting loss curve, gradient
+   norm, learning-rate schedule, and memory; plot when useful.
+3. **Read the model code**, then form hypotheses and report the top causes as the must
+   layer says.
 
 ### Symptoms → Likely causes
 

@@ -700,8 +700,8 @@ class DispatchNodePinRowTest(unittest.TestCase):
         self.jobs.write_text("", encoding="utf-8")
         self.home = base / "home"
         self.home.mkdir()
-        # A runtime wrapper may create these empty ignored folders under the source tree it runs from.
-        for name in (".core-grounding", ".spec-grounding"):
+        # A runtime wrapper may create this empty ignored folder under the source tree it runs from.
+        for name in (".spec-grounding",):
             if not (ROOT / name).exists():
                 self.addCleanup(lambda path=ROOT / name: path.is_dir() and not any(path.iterdir()) and path.rmdir())
         self.env = {key: value for key, value in os.environ.items()

@@ -8,6 +8,7 @@ to fit (1,300 routes took 7.5-8.5 s; 3,000 took 85 s). Now each route is measure
    before, beside the native area and under it, with and without requests (a second zone). The table was drawn by main
    (fda108ac6) before the change.
 2. 5,000 routes beside the native area draw within the node time limit (main: minutes).
+3. Under the native area a row no longer measures every route's title again (the follow-up: the two widths made once).
 Everything is synthetic.
 """
 import os, sys  # noqa: E401
@@ -55,17 +56,22 @@ const routes=[route(0),tall(1),route(2,{title:'Route 2 has a title long enough t
 // The box's rows (its borders included) and the routes its lower border says are hidden, at one height; `-` where it is not drawn.
 const boxOf=(width,height,side,requests)=>{
   const rows=draw(width,height,side,{routes,route_count:6,route_total:6,route_label:'route 6',requests:Array.from({length:requests},(_,i)=>request(i))});
-  const top=rows.findIndex(s=>/│ ╭─ (6 ROUTE|route 6)/.test(s)),end=rows.findIndex((s,i)=>i>top&&/│ ╰/.test(s));
+  const top=rows.findIndex(s=>/│ ╭─ (6 ROUTE|6 DISPATCH|route 6)/.test(s)),end=rows.findIndex((s,i)=>i>top&&/│ ╰/.test(s));
   if(top<0||end<0)return '-';
   const more=(rows[end].match(/↓ ?(\d+)/)||[])[1];
   return (end-top+1)+(more?'↓'+more:'');
 };
-// Drawn by main (fda108ac6), heights 8-40 beside the native area, 6-20 under it.
+// Drawn by main (fda108ac6), heights 8-40 beside the native area, 6-20 under it. (12-01, the tabs: beside the native area the work tab is drawn —
+// the tab row and its empty row, the request zone of one request, the frame counting the middle as eight rows — so the side rows were drawn
+// again by the same windows; under the native area they are main's. 12-02: the frame's two rows without a word here, the empty row under the
+// tab row and the rule under the head, give way to the box where it stands larger for them, so each window comes two rows lower. 12-02, the
+// work tab's boxes: the routes' one zone is a box of its own, `6 DISPATCH`, with no rule, and the work tab shows no request, so beside the native
+// area each window takes a row fewer and comes a row lower, with requests as without.)
 const want={
- 'side 36 requests 0':'4↓5 5↓4 6↓3 7↓2 8↓1 9 9 9 9 9 9 9 9 9 9 9 9 21 21 23 23 24 24 27 27 28 28 31 31 33 33 34 34',
- 'side 36 requests 2':'4↓7 4↓7 5↓6 6↓5 7↓4 8↓3 9↓2 11↓1 12 12 12 12 12 12 12 12 12 12 12 12 12 12 26 26 28 28 29 29 32 32 33 33 36',
- 'side 44 requests 0':'4↓5 5↓4 6↓3 7↓2 8↓1 9 9 9 9 9 9 9 9 9 9 9 9 21 21 23 23 24 24 27 27 28 28 31 31 33 33 35 35',
- 'side 44 requests 2':'4↓7 4↓7 5↓6 6↓5 7↓4 8↓3 9↓2 11↓1 12 12 12 12 12 12 12 12 12 12 12 12 12 12 26 26 28 28 29 29 32 32 33 33 36',
+ 'side 36 requests 0':'3↓5 4↓4 5↓3 6↓2 7↓1 8 8 8 8 8 8 8 8 8 8 8 8 20 20 22 22 22 22 26 26 26 26 30 30 32 33 33 33',
+ 'side 36 requests 2':'3↓5 4↓4 5↓3 6↓2 7↓1 8 8 8 8 8 8 8 8 8 8 8 8 20 20 22 22 22 22 26 26 26 26 30 30 32 33 33 33',
+ 'side 44 requests 0':'3↓5 4↓4 5↓3 6↓2 7↓1 8 8 8 8 8 8 8 8 8 8 8 8 20 20 22 22 22 22 26 26 26 26 30 30 32 32 34 35',
+ 'side 44 requests 2':'3↓5 4↓4 5↓3 6↓2 7↓1 8 8 8 8 8 8 8 8 8 8 8 8 20 20 22 22 22 22 26 26 26 26 30 30 32 32 34 35',
  'bottom 60 requests 0':'- 3↓5 4↓5 5↓4 6↓3 7↓2 8↓1 9 9 11 11 11 11 11 11',
  'bottom 60 requests 2':'- 3↓7 4↓7 5↓7 5↓6 6↓5 7↓4 8↓3 9↓2 11↓1 12 12 14 14 14'};
 for(const [side,width,low,high] of [[true,36,8,40],[true,44,8,40],[false,60,6,20]])for(const requests of [0,2]){
@@ -81,7 +87,22 @@ class ManyRoutesTest(unittest.TestCase):
 const n=5000,routes=Array.from({length:n},(_,i)=>({id:'rt-'+String(i).padStart(16,'0'),title:'Route '+i,state:'idle',kind:'idle',paint:{glyph:P('●')}}));
 const rows=draw(36,33,true,{routes,route_count:n,route_total:n,route_label:'route '+n});
 assert.equal(rows.length,33);
-assert(rows.some(s=>/╭─ 5000 ROUTE/.test(s))&&rows.some(s=>/↓ \d+ more ─╯/.test(s)),rows.join('\n'));
+assert(rows.some(s=>/╭─ 5000 DISPATCH/.test(s))&&rows.some(s=>/↓ \d+ more ─╯/.test(s)),rows.join('\n'));
+""")
+
+    def test_under_the_native_area_each_title_is_measured_as_often_whatever_the_number_of_routes(self):
+        node(self, r"""
+// Under the native area, where no stage form fits, each row shared the title and the stage text by the widest of every route,
+// measured again for each row (a title read n+3 times a draw). The two widths are made once for the box.
+const reads=n=>{let count=0;
+  const routes=Array.from({length:n},(_,i)=>Object.defineProperty({id:'rt-'+String(i).padStart(16,'0'),state:'idle',kind:'idle',paint:{glyph:P('●')}},
+    'title',{enumerable:true,get(){count++;return 'Route '+i;}}));
+  const rows=draw(60,14,false,{routes,route_count:n,route_total:n,route_label:'route '+n});
+  assert(rows.some(s=>s.includes('route '+n)),rows.join('\n'));
+  return count/n;};
+const few=reads(100),many=reads(400);
+assert.equal(many,few,`a title is read ${few} times among 100 routes and ${many} among 400`);
+assert(few<=8,String(few));
 """)
 
 

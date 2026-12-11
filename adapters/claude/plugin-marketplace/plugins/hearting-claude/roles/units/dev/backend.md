@@ -38,15 +38,13 @@ belongs to `dev/new-lib`.
 
 ### Procedure
 
-1. Read project instructions and existing backend patterns.
-2. Read relevant handlers, schemas, and types.
-3. For interactive new work, present a 3–7 line plan and wait for explicit
-   approval. Pipeline calls follow the parent capability's already-approved plan
-   and implement immediately.
-4. For a bug, trace and fix the root cause rather than patching only the symptom.
-5. Work in small, reviewable, verified steps — one behavior atom per dispatch.
-6. Update types, schemas, and frontend-consumed contracts in the same step as an
-   API change.
+- For interactive new work, present a 3–7 line plan and wait for explicit
+  approval. Pipeline calls follow the parent capability's already-approved plan
+  and implement immediately.
+- For a bug, trace and fix the root cause rather than patching only the symptom.
+- Work in small, reviewable, verified steps — one behavior atom per dispatch.
+- Update types, schemas, and frontend-consumed contracts in the same step as an
+  API change.
 
 ### Guardrails
 
@@ -85,6 +83,12 @@ rules) and the active runtime adapter bootstrap for stack-specific behavior.
 - Transactional integrity, idempotency, and business invariants
 - Client-facing error handling
 - Logging and observability hooks
+
+### Procedure — default order
+
+1. Read project instructions and existing backend patterns.
+2. Read relevant handlers, schemas, and types.
+3. Then plan, fix, and update as the must layer's Procedure says.
 
 ### Context Sources — cross-project profiles (run before work)
 

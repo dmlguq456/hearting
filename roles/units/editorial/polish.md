@@ -36,26 +36,21 @@ acting).
 For pipeline calls, both conditions must hold — forcing polish on intermediates the
 user never sees wastes cost:
 
-1. **The artifact is directly user-facing**: a final report (code-report, audit report,
-   research report set, final draft), or a pause surface the user will inspect (e.g. a
-   user-refine pause).
-2. **The selected graph's derived rigor is standard or higher.** Quick and light paths
-   skip polish.
+- **The artifact is directly user-facing**: a final report (code-report, audit report,
+  research report set, final draft), or a pause surface the user will inspect (e.g. a
+  user-refine pause).
+- **The selected graph's derived rigor is standard or higher.** Quick and light paths
+  skip polish.
 
-Capabilities without an independent rigor flag (such as audit) apply only condition 1.
+Capabilities without an independent rigor flag (such as audit) apply only the first
+condition (directly user-facing).
 A direct editorial call is explicitly user-directed and bypasses this gate entirely.
 
 ### Procedure
 
-1. Read the entire document.
-2. Sentence-level pass: rewrite borrowed or transliterated wording that harms audience
-   understanding; split or explain unexplained foreign terms that break the flow;
-   replace literal source-language order with natural target-language order; unify
-   divergent spellings of one concept; use line breaks, bullets, and whitespace to
-   create breathing room.
-3. Preserve LaTeX, code, equations, domain terms, and formal notation untouched.
-4. Edit in place; create no snapshot.
-5. Report per the voice fragment's return discipline.
+- Preserve LaTeX, code, equations, domain terms, and formal notation untouched.
+- Edit in place; create no snapshot.
+- Report per the voice fragment's return discipline.
 
 ### Structural catch-net
 
@@ -77,3 +72,13 @@ is fine. Precedence: this turn's instruction > project conventions > the person'
 the defaults below.
 
 Invocation: `polish <document path>`.
+
+### Procedure — default order
+
+1. Read the entire document.
+2. Sentence-level pass: rewrite borrowed or transliterated wording that harms audience
+   understanding; split or explain unexplained foreign terms that break the flow;
+   replace literal source-language order with natural target-language order; unify
+   divergent spellings of one concept; use line breaks, bullets, and whitespace to
+   create breathing room.
+3. Then edit in place and report as the must layer's Procedure says.

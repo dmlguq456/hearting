@@ -75,7 +75,8 @@ const cases=[
  ['erase',['가','\x7f'],[],null,false],
  ['tab',['3','\t','\t','\t','reopen'],[3],['v3'],false],
  ['default-number',['2','가나'],[2],['v2','가나'],false],
- ['default-down-to-row',['click-write'],[2],['v2'],true],
+ // 12-02: entering the answer row takes the default mark off; Enter with nothing written sends nothing.
+ ['default-down-to-row',['click-write'],[],null,false],
  ['last-default-down',['\x1b[B','가'],[3],['v3','가'],true],
  ['click-choice',['click-3','가나'],[3],['v3','가나'],true],
  ['paste-default',['\x1b[200~가나\x1b[201~'],[],['가나'],false],
@@ -93,7 +94,7 @@ const cases=[
  if(changed)assert(!oldPassed,name+' must reject old implementation');
  console.log(JSON.stringify({name,mark,payload,current:'PASS',baseline:oldPassed?'PASS':'FAIL'}));
 }
-for(const extra of [{recommended:undefined},{recommended:2}]){const x=setup(current,extra);assert.deepEqual(marked(x.b),[extra.recommended===2?3:1]);x.b.input(Buffer.from('\x1b[B'));if(extra.recommended===2){assert.deepEqual(marked(x.b),[3]);x.b.input(Buffer.from('가'));assert.deepEqual(marked(x.b),[]);}}
+for(const extra of [{recommended:undefined},{recommended:2}]){const x=setup(current,extra);assert.deepEqual(marked(x.b),[extra.recommended===2?3:1]);x.b.input(Buffer.from('\x1b[B'));if(extra.recommended===2){assert.deepEqual(marked(x.b),[]);x.b.input(Buffer.from('가'));assert.deepEqual(marked(x.b),[]);}}
 const plain=setup(current,{choices:[]});assert.deepEqual(marked(plain.b),[]);plain.b.input(Buffer.from('가나\r'));await new Promise(r=>setImmediate(r));assert.deepEqual(plain.sent.answers.q,['가나']);
 const choice=setup(current,{free_text:false});assert.deepEqual(marked(choice.b),[2]);choice.b.input(Buffer.from('t'));assert(!choice.b.typing);assert(!words(choice.b).includes('t text'));
 const decision=setup(current,{},'decision');assert.deepEqual(marked(decision.b),[]);decision.b.input(Buffer.from('\r'));await new Promise(r=>setImmediate(r));assert(!decision.sent);
@@ -150,9 +151,12 @@ for(const [width,side] of [[52,true],[40,true],[90,false]]){
   lab:{key:'lab:grp_1',head:[P('4 LAB')],right:[P('실패 1 대기 1')],rows:[],strip:[P('!1')]},
   messages:[1,2,3].map(at=>({way:'←',who:'[e7]',text:'MESSAGE_'+at,at}))};
  // Both inputs a host ever gave: the editor's rows (before 11-15) and the summary (now).
- const r=v.render({width,height:20,side,model,state:'idle',harness:'claude',configuration:{},questions:o=>b.detail(o),brief:()=>b.summary(),sent:()=>b.sent()});
+ // 12-01 (the tabs): beside the native area the routes stand in the work tab and the messages in the requests tab, the summary (QUESTIONS) in both; the bottom layout has them all in one.
+ // (12-02, the work tab's boxes: the routes stand in a box per zone, so the four routes, which name no zone, are the box `4 DISPATCH`; the bottom layout keeps `route 4`.)
+ for(const [tab,wants] of side?[['work',['4 DISPATCH','ROUTE_0']],['requests',['MESSAGE_3']]]:[[undefined,['route 4','ROUTE_0','MESSAGE_3']]]){
+ const r=v.render({width,height:20,side,tab,model,state:'idle',harness:'claude',configuration:{},questions:o=>b.detail(o),brief:()=>b.summary(),sent:()=>b.sent()});
  const rows=r.rows.map(row=>row.map(p=>p.text).join('')),all=rows.join('\n');
- for(const want of [side?'4 ROUTE':'route 4','ROUTE_0','MESSAGE_3',side?'╭─ 3 QUESTIONS ─':'3 QUESTIONS','◑ to answer · 패널을'])assert(all.includes(want),width+' lost '+want+'\n'+all);
+ for(const want of [...wants,side?'╭─ 3 QUESTIONS ─':'3 QUESTIONS','◑ to answer · 패널을'])assert(all.includes(want),width+' '+tab+' lost '+want+'\n'+all);
  assert(!/\bLAB\b/.test(all),all);
  assert(!/╭─ ▶ ◑|╭─ ◑/.test(all),'no question box in the panel\n'+all);
  assert(rows.filter(s=>/패널을|아래 두 줄|넓힌|지금 그대로|21칸/.test(s)).length<=2,all);
@@ -165,6 +169,7 @@ for(const [width,side] of [[52,true],[40,true],[90,false]]){
  // (11-28: a wait's row opens on that wait, `question:<id@revision>`; the rest of the box as before.)
  for(let i=q;i<=last;i++)assert(r.hits.filter(h=>/^question(:|$)/.test(h.action)).some(h=>h.row===i),i+JSON.stringify(r.hits));
  assert(r.hits.some(h=>h.action==='question:q1@'+'a'.repeat(64)),JSON.stringify(r.hits));
+ }
 }
 console.log('ok');
 """, json.dumps(presented(76, 52), ensure_ascii=False), json.dumps(presented(76, 40), ensure_ascii=False),

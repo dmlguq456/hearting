@@ -1199,11 +1199,13 @@ def _marker_relation(harness: str, sid: str, marker: dict, evidence: list[dict],
 
 
 def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str] = None, *,
-                                seat_key: Optional[str] = None, include_released: bool = False) -> list[dict]:
+                                seat_key: Optional[str] = None, include_released: bool = False,
+                                strict: bool = False) -> list[dict]:
     """Resolve valid original role evidence to its confirmed current same-seat holder.
 
     This is a read-only projection. It never creates or copies a marker. Ordinary
     handover rows and session aliases are not role evidence.
+    (``strict``: a failed read raises instead of reading as an empty ledger.)
     """
     try:
         pm = _peer_message()
@@ -1224,7 +1226,10 @@ def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str]
                 directory = _st().state_root() / "sessions"
                 keys.update(path.stem for path in directory.glob("*.jsonl")
                             if path.is_file() and not path.is_symlink())
-            rows = [entry for key in sorted(keys) for entry in _transition_rows(key)]
+            ordered = sorted(keys)
+            # One ledger-directory resolution for all seats; an empty key keeps its old read.
+            rows = (_seat_keys_transition_rows(ordered) if all(ordered)
+                    else [entry for key in ordered for entry in _transition_rows(key)])
         marker_relations = []
         marker_reader = getattr(pm, "steward_evidence_targets", None)
         for (marker_harness, marker_sid), marker in markers.items():
@@ -1246,6 +1251,8 @@ def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str]
             marker_relations.append(relation)
         states, releases = _role_states(rows=rows, marker_relations=marker_relations)
     except Exception:  # noqa: BLE001 - unknown authority is never a new role
+        if strict:
+            raise
         return []
     out = []
     for identity, saved in sorted(states.items()):
@@ -1376,13 +1383,16 @@ def _unlink_torn_ack(path: Path, identity) -> bool:
 
 
 def resolved_watch_references(harness: Optional[str] = None, sid: Optional[str] = None, *,
-                              seat_key: Optional[str] = None) -> list[dict]:
-    """Return exact, unresolved watch duties and their current confirmed recipient."""
+                              seat_key: Optional[str] = None, strict: bool = False) -> list[dict]:
+    """Return exact, unresolved watch duties and their current confirmed recipient
+    (``strict``: a failed read raises instead of reading as none)."""
     try:
         pm = _peer_message()
         states = _watch_states(seat_key)
         roots = _watch_roots(pm)
     except Exception:  # noqa: BLE001
+        if strict:
+            raise
         return []
     arms: dict[str, dict] = {}
     for root in roots:
@@ -1392,7 +1402,10 @@ def resolved_watch_references(harness: Optional[str] = None, sid: Optional[str] 
         except OSError:
             continue
         for path in paths:
-            if path.name.endswith((".receipt.json", ".ack.json", ".observation.json")) or path.is_symlink():
+            # A dotfile here is an atomic-write temp (`.tmp-*.json`, an observation or receipt in
+            # flight): its partial identity must never seed this watch's reference ahead of its arm
+            # (`_watch_entries` skips dotfiles the same way, or the two listings disagree).
+            if path.name.startswith(".") or path.name.endswith((".receipt.json", ".ack.json", ".observation.json")) or path.is_symlink():
                 continue
             arm = _st().read_json(path)
             if not isinstance(arm, dict) or not arm.get("watch_id"):
@@ -1599,8 +1612,10 @@ def watch_acknowledgements_valid(binding: dict) -> bool:
     return True
 
 
-def acknowledge_watch(watch_id: str, harness: str, sid: str, carrier: str) -> str:
-    """Create the original watch ACK only for its revalidated current recipient."""
+def acknowledge_watch(watch_id: str, harness: str, sid: str, carrier: str, *,
+                      wait: Optional[float] = None) -> str:
+    """Create the original watch ACK only for its revalidated current recipient
+    (``wait``: bound on the seat lock; still held after it reads as ``unknown``)."""
     try:
         row = resolve_watch(watch_id, include_acked=True)
         if row is None:
@@ -1613,7 +1628,7 @@ def acknowledge_watch(watch_id: str, harness: str, sid: str, carrier: str) -> st
             return "unknown"
         path = root / "peer-watches" / f"{watch_id}.ack.json"
         seat_key = row.get("seat_key")
-        lock = _st().seat_lock(str(seat_key)) if seat_key else contextlib.nullcontext()
+        lock = _st().seat_lock(str(seat_key), wait=wait) if seat_key else contextlib.nullcontext()
         with lock:
             if root.is_symlink() or path.parent.is_symlink():
                 return "unknown"
@@ -1810,12 +1825,12 @@ def _seat_of(key: str, snapshot: Optional[dict] = None):
     return st.Seat("pane", key)
 
 
-def pane_seat(env=None, harness: Optional[str] = None, sid: Optional[str] = None):
+def pane_seat(env=None, harness: Optional[str] = None, sid: Optional[str] = None, pid: Optional[int] = None):
     """The proven pane or exact native seat; project seats never hand over."""
     st = _st()
     env = os.environ if env is None else env
     detected, own_sid = st.session_from_env(harness, env)
-    seat = st.resolve_seat(harness or detected, env=env, sid=sid or own_sid, project=False)
+    seat = st.resolve_seat(harness or detected, env=env, sid=sid or own_sid, project=False, pid=pid)
     return seat if seat.kind in ("pane", "native") else None
 
 
@@ -2542,6 +2557,42 @@ def _route_open(jobs, meta: dict) -> bool:
         return False
 
 
+def _route_closed(jobs, meta: dict) -> bool:
+    """Whether this row's exact route is proven closed by its outcome sidecar.
+    Unlike _route_open, an unreadable/mismatched file proves nothing, so an
+    open row keeps its display unless closure is verified; an owner follows
+    its verified lifecycle past a closed anchor generation."""
+    route, digest, _ = route_identity(meta)
+    filename = meta.get("owner_route_file") or meta.get("route_file")
+    if not filename:
+        return False
+
+    def verified_outcome(name, rid, dig) -> bool:
+        try:
+            path = Path(name)
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return (isinstance(value, dict) and value.get("route_id") == rid
+                    and value.get("route_hash") == dig
+                    and os.path.lexists(path.with_suffix(".outcome.json")))
+        except Exception:  # noqa: BLE001 - unproven closure
+            return False
+
+    if not verified_outcome(filename, route, digest):
+        return False
+    if meta.get("worker_type") == "owner" and meta.get("owner_route_file"):
+        try:
+            from owner_route_binding import resolve_owner_route_lifecycle
+            binding, status = resolve_owner_route_lifecycle(
+                jobs, owner_attempt_id=meta["attempt_id"])
+        except Exception:  # noqa: BLE001 - the verified anchor closure stands
+            binding, status = None, ""
+        if binding is not None and binding.route_file != filename and status in {
+                "owner-route-launch-binding", "owner-route-post-launch-attachment",
+                "owner-route-advance-current"}:
+            return verified_outcome(binding.route_file, binding.route_id, binding.route_hash)
+    return True
+
+
 def _logical_key(binding: dict) -> tuple:
     """The stable logical-job key shared by all attempt and parent bindings."""
     return (_jobs_key(binding.get("jobs") or ""), str(binding.get("route") or ""),
@@ -3232,9 +3283,11 @@ def resume_line(seat, harness: str, sid: str) -> str:
                     continue
                 # A finished attempt is shown only while its notice is owed and its route is
                 # still open: a closed route has nothing to resume, whatever record lingers.
+                # An open attempt is dropped likewise once its route is proven closed.
                 # An unreadable lineage (unknown) is not shown as this session's work yet.
                 if owns(meta, sid, jobs) is not True or (status == "done" and not (
-                        _delivery_open(jobs, meta) and _route_open(jobs, meta))):
+                        _delivery_open(jobs, meta) and _route_open(jobs, meta))) \
+                        or (status in OPEN_ROW_STATUSES and _route_closed(jobs, meta)):
                     continue
                 shown.setdefault((jobs, route_identity(meta)[0]), meta.get("route_file", ""))
         # The resume command differs only by its route, so it is written once per registry

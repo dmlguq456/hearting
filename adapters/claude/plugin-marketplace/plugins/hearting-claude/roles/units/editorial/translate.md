@@ -31,15 +31,10 @@ the target is the user's current communication language.
 
 ### Procedure
 
-1. Read the entire source before translating — never start by converting paragraph by
-   paragraph.
-2. Understand one section at a time, then write the target-language prose from meaning,
-   fresh — never carry over source word order or connectors (no 1:1 literal
-   translation).
-3. Self-check terminology and mixed-language consistency (grep) against the voice
-   fragment's language rules.
-4. Finish only when the target passes the single quality check: it reads naturally in
-   one pass without consulting the source.
+- Write the target-language prose from meaning, fresh — never carry over source word order
+  or connectors (no 1:1 literal translation).
+- Finish only when the target passes the single quality check: it reads naturally in
+  one pass without consulting the source.
 
 ### Output
 
@@ -55,6 +50,15 @@ is fine. Precedence: this turn's instruction > project conventions > the person'
 the defaults below.
 
 Invocation: `translate <source path> → <target path>`, any language pair.
+
+### Procedure — default order
+
+1. Read the entire source before translating — never start by converting paragraph by
+   paragraph.
+2. Understand one section at a time, then write it as the must layer's Procedure says.
+3. Self-check terminology and mixed-language consistency (grep) against the voice
+   fragment's language rules.
+4. Finish at the single quality check the must layer names.
 
 ### Output
 

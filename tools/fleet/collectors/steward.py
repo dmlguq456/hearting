@@ -19,6 +19,7 @@ unknown targets remain communication only.
 """
 import os
 import copy
+import functools
 import sqlite3
 import threading
 from contextlib import closing
@@ -75,7 +76,7 @@ def _relations_generation():
             continue
         paths.append((os.fspath(directory), dispatch._stat_stamp(directory)))
         for child in directories:
-            if child.name == 'obligations' or not child.is_dir():
+            if child.name in {'obligations', 'runner-duties'} or not child.is_dir():
                 continue
             paths.append((os.fspath(child), dispatch._stat_stamp(child)))
             paths.extend((os.fspath(path), dispatch._stat_stamp(path))
@@ -150,6 +151,378 @@ def _session_keys(sess):
     return keys
 
 
+_UTILITIES = {}
+_LEDGER_PARSES = []  # one bounded parse cache for this process's passes (as Fleet's collection pass keeps one)
+
+
+def _ledger_reads():
+    """One pass's ledger read scope: each window's ledger parsed once, and an unchanged one not again in this process."""
+    import contextlib
+    tidy = _utility("session_tidy")
+    if not _LEDGER_PARSES:
+        _LEDGER_PARSES.append(tidy.LedgerParseCache())
+    stack = contextlib.ExitStack()
+    stack.enter_context(tidy.seat_ledger_read_scope(_LEDGER_PARSES[0]))
+    stack.enter_context(tidy.seat_ledger_readonly_scope())
+    return stack
+
+
+def _utility(name):
+    """A ``utilities`` module (the seat ledger, the /clear lineage) by its import name."""
+    if name not in _UTILITIES:
+        import importlib
+        import sys
+        if str(_utilities_dir()) not in sys.path:
+            sys.path.insert(0, str(_utilities_dir()))
+        _UTILITIES[name] = importlib.import_module(name)
+    return _UTILITIES[name]
+
+
+class Lineage:
+    """One pass's reads (a check, a panel list, a SAVE, a grant): each session's confirmed /clear predecessors, read from
+    that session's own ledger (`before`: every edge writer appends the edge there, `session_tidy._append_ledger_entry`; no
+    ledger-wide graph), which session-shell window each native registry session sits in now (`seated`, `sits`), each window
+    ledger's session summary, folded once, and, for `row_keys`' ends alone, the /clear lineage graph built at its first
+    use. ``fresh()``: read all again at the next use (a lock taken: X2 may be X3 now), keeping what was read before it
+    (``then``). Unreadable, an ID has no predecessor and ends at itself."""
+
+    def __init__(self):
+        self.handover, self.graph, self.ends, self.summaries = _utility("dispatch_seat_handover"), None, {}, {}
+        self.parents, self.then, self.befores, self.seats, self.windows = {}, {}, {}, {}, {}
+
+    def summary(self, window):
+        """`session_tidy.session_summary` of one window's ledger, folded once for the pass."""
+        if window.key not in self.summaries:
+            self.summaries[window.key] = _utility("session_tidy").session_summary(window)
+        return self.summaries[window.key]
+
+    def _parents(self, harness, sid, then=False):
+        if then and (harness, sid) in self.then:
+            return self.then[(harness, sid)]
+        if (harness, sid) not in self.parents:
+            tidy, found = _utility("session_tidy"), set()
+            name = tidy._native_session_key(harness, sid)
+            raw = tidy.read_bytes(tidy.state_root() / "sessions" / f"{name}.jsonl") if name else None
+            if raw and (b'"handover"' in raw or b'"succession"' in raw):
+                for row in tidy._parse_ledger_lines(raw):
+                    edge = tidy.tidy_lineage_edge(row)
+                    if edge is not None and edge[0] == harness and edge[2] == sid and edge[1] != sid:
+                        found.add(edge[1])
+            self.parents[(harness, sid)] = frozenset(found)
+        return self.parents[(harness, sid)]
+
+    def before(self, harness, sid, then=False):
+        """Every earlier ID of ``sid`` on its confirmed /clear lineage, nearest first (``then``: as read before the lock),
+        to its start however long. A session with two confirmed predecessors (a merge) or a cycle on the way: none, as
+        the lineage graph leaves such a component unresolved (`dispatch_seat_handover._unresolved_vertices`)."""
+        if (harness, sid, then) not in self.befores:
+            out, seen, current = [], {sid}, sid
+            while True:
+                parents = self._parents(harness, current, then)
+                if not parents:
+                    break
+                if len(parents) > 1 or next(iter(parents)) in seen:
+                    out = []
+                    break
+                current = next(iter(parents))
+                seen.add(current)
+                out.append(current)
+            self.befores[(harness, sid, then)] = out
+        return self.befores[(harness, sid, then)]
+
+    def related(self, harness, earlier, later, then=False):
+        """Whether ``earlier`` is an earlier ID of ``later`` on a confirmed /clear lineage."""
+        return bool(earlier and later) and earlier != later and earlier in self.before(harness, later, then)
+
+    def seated(self, harness):
+        """``{window ledger key: {session ID: (cwd, pid)}}``: the native registry's ``harness`` sessions by each window
+        their process's environment names (`_seat_keys`): candidates alone, `sits` proves one. A session a person's /clear
+        just started is in the registry at once; its hooks first write its window's ledger at its first prompt (the pane
+        proof waits for the native record: `session_shell.lifecycle`, `pane_ownership._shell_seat_pane`)."""
+        if harness not in self.seats:
+            seats = {}
+            for row in _registry_sessions():
+                kind = str(getattr(row, "kind", "") or "")
+                if row.harness == harness and row.session_id and getattr(row, "pid", None) and not kind.endswith("server"):
+                    for key in _seat_keys(row.pid, getattr(row, "proc_start", None)):
+                        seats.setdefault(key, {})[row.session_id] = (row.cwd, row.pid)
+            self.seats[harness] = seats
+        return self.seats[harness]
+
+    def sits(self, harness, sid, pid):
+        """The window ledger key of the session-shell window ``sid`` sits in on process ``pid`` (`_shell_window`)."""
+        if (harness, sid, pid) not in self.windows:
+            self.windows[(harness, sid, pid)] = _shell_window(harness, sid, pid)
+        return self.windows[(harness, sid, pid)]
+
+    def end(self, harness, sid):
+        """``sid``'s lineage end on the /clear lineage graph (built once; `row_keys`' ends)."""
+        if (harness, sid) not in self.ends:
+            if self.graph is None:
+                try:
+                    self.graph = self.handover.lineage_graph()
+                except (OSError, ValueError, TypeError):
+                    self.graph = False
+            try:
+                self.ends[(harness, sid)] = self.handover._chain_end(self.graph, harness, sid)[0] if self.graph else sid
+            except (OSError, ValueError, TypeError):
+                self.ends[(harness, sid)] = sid
+        return self.ends[(harness, sid)]
+
+    def fresh(self):
+        self.then = {**self.then, **self.parents}
+        self.graph, self.ends, self.summaries, self.parents, self.befores, self.seats, self.windows = (
+            None, {}, {}, {}, {}, {}, {})
+
+
+def _seat_keys(pid, start=None):
+    """The window ledger keys a live process's environment names (its Herdr pane on its socket, its tmux pane): where
+    its session might sit, to prove (`_shell_window`); none for another process now on that pid."""
+    from . import procscan
+    tidy, keys = _utility("session_tidy"), []
+    try:
+        if start and str(procscan.read_proc_start(int(pid)) or "") != str(start):
+            return keys
+        env = procscan.read_environ(int(pid))
+        pane, tmux = str(env.get("HERDR_PANE_ID") or "").strip(), str(tidy.terminal_tmux_pane(env) or "").strip()
+        if pane and not _utility("terminal_surface").is_tmux_pane(pane):
+            keys.append(tidy._pane_seat_of(pane, endpoint=tidy._env_endpoint_scope(env)).key)
+        if tmux:
+            keys.append(tidy._pane_seat_of(tmux, endpoint="").key)
+    except (OSError, ValueError, TypeError):
+        return []
+    return keys
+
+
+def _shell_window(harness, sid, pid):
+    """The window ledger key of the session-shell window ``sid`` sits in on its native process ``pid``, by what the pane
+    proof joins (`pane_ownership._shell_seat_pane`), read from the process table with no Herdr read: the shell a Herdr
+    (or tmux) server started for a pane is that pane's (its environment names it); the foreground group of that shell's
+    terminal is the pane's; and the one shell binding whose PTY owner leads it (`session_shell.pane_seat`) is this
+    session's on this process. None for any other: a session outside a session shell writes its window ledger as it
+    starts (no gap to fill), and one in a tmux or an editor's terminal inside a pane is not that pane's session."""
+    from . import procscan
+    rows, tidy, shell = _utility("process_row"), _utility("session_tidy"), _utility("session_shell")
+    try:
+        current, server = rows.row(int(pid)), ""
+        for _ in range(32):
+            parent = rows.row(current["parent"]) if current and current["parent"] > 1 else None
+            if parent is None:
+                return None
+            server = str(procscan._comm_of(parent["pid"]) or "").lower()
+            if "herdr" in server or "tmux" in server:
+                break
+            current = parent
+        else:
+            return None
+        group = current["tpgid"]
+        if not current["tty"] or group <= 1:
+            return None
+        binding = shell.pane_seat({"foreground_process_group_id": group, "foreground_processes": [{"pid": group}]},
+                                  harness, rows=shell.bindings(harness=harness, sid=sid))
+        if not binding or binding.get("sid") != sid or binding.get("native_pid") != int(pid):
+            return None
+        env = procscan.read_environ(current["pid"])
+        pane = str(env.get("TMUX_PANE" if "tmux" in server else "HERDR_PANE_ID") or "").strip()
+        return tidy._pane_seat_of(pane, endpoint="" if "tmux" in server else tidy._env_endpoint_scope(env)).key if (
+            pane) else None
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def row_keys(harness, rows, lineage=None):
+    """``{session_id: (the IDs its row joins, its lineage's end then)}`` for ``harness``'s rows: what `own_row` reads.
+    With ``lineage`` (a `Lineage`) each row carries its end, read as the rows are (a /clear follow's screen); without one
+    (the native registry's: each session by its current ID; the screen's for `target_aim`, which asks the lineage against
+    its target alone) none."""
+    return {row.session_id: ({sid for h, sid in _session_keys(row) if h == harness},
+                             lineage.end(harness, row.session_id) if lineage else None)
+            for row in rows if row.harness == harness and row.session_id}
+
+
+def own_row(keys, harness, lineage, sid, contains=None):
+    """Whether ``keys`` (`row_keys`) draw ``sid`` a row of its own: one joining no confirmed successor of it
+    (Herdr still naming a cleared window by its old ID), unless it ended its lineage then and is succeeded now.
+    ``lineage``: an ID's end now; ``contains``: `seat_chain_contains`."""
+    joins, then = keys.get(sid, (None, None))
+    if joins is None or then is None:
+        return joins is not None
+    end, contains = lineage(sid), contains or _utility("dispatch_seat_handover").seat_chain_contains
+    return (then != sid or end == sid) and not (end != sid and any(
+        other != sid and contains(harness, sid, other) for other in joins))
+
+
+_HERDR_CONFIG = ("HERDR_CONFIG_PATH", "XDG_CONFIG_HOME", "HOME")
+_HERDR_CALLER = ("HERDR_SOCKET_PATH", "AGENT_HERDR_SESSION", "HERDR_SESSION")
+
+
+def _windows(pane, server=None, namespace=None):
+    """The ledgers a window's own hooks key (`session_tidy`): its Herdr endpoint's, found from the server (and socket)
+    an entry recorded as Herdr's own configuration places it (`peer_address.herdr_namespace`), and, from a caller in a
+    Herdr pane of that same server, the socket that pane exports (a Herdr started on another configuration folder); then
+    the endpoint-free legacy one. A tmux pane has that alone; a caller with no Herdr environment (the runner) reads the
+    configured place alone."""
+    if not pane:
+        return []
+    tidy = _utility("session_tidy")
+    legacy = tidy._pane_seat_of(pane, endpoint="")
+    if _utility("terminal_surface").is_tmux_pane(pane) or str(server or "").startswith("tmux:"):
+        return [legacy]
+    config, caller = (tuple((name, os.environ[name]) for name in names if os.environ.get(name))
+                      for names in (_HERDR_CONFIG, _HERDR_CALLER))
+    return [*(tidy._pane_seat_of(pane, endpoint=endpoint, socket_path=socket)
+              for socket, endpoint in _endpoints(server or "default", namespace or "", config, caller)), legacy]
+
+
+@functools.lru_cache(maxsize=64)
+def _endpoints(server, namespace, config, caller):
+    """``((socket, endpoint key), ...)`` of a Herdr server as its panes' hooks key their ledgers (`_windows`): where its
+    configuration places it, then the caller's own exported socket when the caller runs on that server."""
+    address = _utility("peer_address")
+    sockets = [namespace or address.herdr_namespace(dict(config), server)]
+    if not namespace and dict(caller).get("HERDR_SOCKET_PATH"):
+        sockets.append(address.herdr_namespace(dict(config + caller), server))
+    return tuple((socket, _utility("session_tidy")._env_endpoint_scope({"HERDR_SOCKET_PATH": socket}))
+                 for socket in dict.fromkeys(sockets))
+
+
+def target_aim(harness, sid, keys=None, lineage=None, whole=True, drawn=False):
+    """The one rule (12-09) naming a steward's entry, or a watch's agent, this target: the row Fleet shows. Its ID, an
+    earlier ID of the window the entry recorded that Fleet's window join gives this target (`session_tidy.
+    pane_session_aliases` on that window's own ledger, `_windows`: a person's /clear leaves the entry there; before the
+    target's first prompt writes that ledger, the session-shell window it sits in now, `Lineage.sits`), or an earlier ID on
+    its confirmed /clear lineage, in that window or out of it (`Lineage.before`: X -> X2 there, X2 resumed elsewhere and
+    cleared to X3); an ID with a row of its own is its own target (#2213). ``whole`` (a release, a wait's naming) also
+    reads a later ID of the target as its own (a release by its old ID: the entry a follow moved on); not ``whole`` (an
+    old entry's row for the check and the panel, a grant's renewal), earlier IDs alone. ``keys`` reads the rows
+    (`row_keys`) once, only for an ID that could be another's; None: the native registry's, each session its own row.
+    ``drawn``: ``keys`` are the screen's (Herdr may still name a cleared window by its old ID): a row joining a confirmed
+    successor of its ID is not its own, nor one its pair succeeded only since the lock (``then``: as read before it).
+    ``lineage`` (a `Lineage`) is the pass's one read; no lineage graph. ``aimed.lock()``: from then on rows not read yet
+    are the native registry's (unread is no "no row") and the lineage and the window join are read again (a lock taken)."""
+    tidy, lineage = _utility("session_tidy"), lineage or Lineage()
+    registry = functools.cache(lambda: row_keys(harness, _registry_sessions()))
+    rows, locked = functools.cache(keys or registry), []
+
+    def live(one, other):  # ``one`` has a row of its own (``other``: the other ID of the pair asked)
+        screen = rows.cache_info().currsize or not locked
+        joins = (rows() if screen else registry()).get(one, (None,))[0]
+        if joins is None or not (drawn and screen):
+            return joins is not None
+        return not any(later != one and lineage.related(harness, one, later) for later in joins) and (
+            lineage.related(harness, one, other, then=True) or not lineage.related(harness, one, other))
+
+    @functools.cache
+    def joined(pane, server, namespace):  # empty unless this target ran in that window or sits there now
+        windows = _windows(pane, server, namespace)
+        for window in windows:
+            cwd = lineage.summary(window).get((harness, sid), {}).get("cwd")
+            if cwd:
+                return set(tidy.pane_session_aliases(harness, sid, pane, cwd, endpoint=window.endpoint))
+        for window in windows:  # its first prompt not written there yet (a /clear just now): the window's last session
+            seated = lineage.seated(harness).get(window.key) or {}  # by environment; proven the target first, then alone
+            if sid not in seated or lineage.sits(harness, sid, seated[sid][1]) != window.key or any(
+                    lineage.sits(harness, other, seat[1]) == window.key for other, seat in seated.items() if other != sid):
+                continue
+            known = {other: row for (h, other), row in lineage.summary(window).items() if h == harness and other != sid}
+            last = max(known, key=lambda other: float(known[other].get("last_seen") or 0), default=None)
+            cwd = last and known[last].get("cwd")
+            if cwd and _repository_key(cwd) and _repository_key(cwd) == _repository_key(seated[sid][0]):
+                return {last, *tidy.pane_session_aliases(harness, last, pane, cwd, endpoint=window.endpoint)}
+        return set()
+
+    def aimed(entry):
+        entry = entry if isinstance(entry, dict) else {}
+        one, where = entry.get("session_id"), (entry.get("pane"), entry.get("server"), entry.get("namespace"))
+        if entry.get("harness") != harness or not one:
+            return False
+        if one == sid:
+            return True
+        with _ledger_reads():
+            if one in joined(*where) and not live(one, sid):
+                return True
+            if lineage.related(harness, one, sid):
+                return not live(one, sid)
+            return whole and lineage.related(harness, sid, one) and not live(sid, one)
+    aimed.lineage = lineage
+    aimed.lock = lambda: (lineage.fresh(), joined.cache_clear(), locked.append(True))
+    return aimed
+
+
+def entry_row(entry, keys, lineage=None):
+    """The session ID of the row of ``keys`` (`row_keys`) an entry names now by `target_aim`: the one session its window
+    held since or holds now that its ID is an earlier ID of (a /clear, booked or not, starts the successor in the same
+    window), else the one its confirmed /clear lineage reached out of that window, else its own when that has a row."""
+    sid, harness, lineage = entry.get("session_id"), entry.get("harness"), lineage or Lineage()
+    if not sid:
+        return None
+    windows = _windows(entry.get("pane"), entry.get("server"), entry.get("namespace"))
+    aims = lambda other: target_aim(harness, other, lambda: keys, lineage, whole=False)(entry)  # noqa: E731
+    since = {other for window in windows for h, other in lineage.summary(window) if h == harness}
+    found = [other for other in since - {sid} if other in keys and aims(other)]
+    if not found and sid not in keys:
+        seated = {other for window in windows for other in lineage.seated(harness).get(window.key) or ()}
+        found = [other for other in seated - since if other in keys and aims(other)] or [
+            other for other in keys if other != sid and lineage.related(harness, sid, other) and aims(other)]
+    return found[0] if len(found) == 1 else sid if sid in keys and not found else None
+
+
+def named_rows(entries, rows, known=()):
+    """``{(harness, session ID)}`` the steward ``entries`` name among ``rows`` (the screen's) now (`entry_row`): an
+    entry under an old ID a person's /clear left is the row it names, one checked row for a target, never one per ID.
+    An entry ``known`` already, of no supported harness, or unread names its own ID. One lineage read, each window's
+    ledger parsed once."""
+    keys, lineage, out = {}, Lineage(), set()
+    with _ledger_reads():
+        for entry in entries:
+            key = (str(entry.get("harness") or "").lower(), entry.get("session_id"))
+            if not key[1]:
+                continue
+            if key in known or key[0] not in ("claude", "codex", "opencode"):
+                out.add(key)
+                continue
+            try:
+                keys[key[0]] = keys.get(key[0]) or row_keys(key[0], rows)
+                out.add((key[0], entry_row(entry, keys[key[0]], lineage) or key[1]))
+            except Exception:  # unread: its own ID
+                out.add(key)
+    return out
+
+
+def join_old_ids(rows, markers=None, relations=None):
+    """``rows`` (the native registry's: each session its current ID alone; or the screen's), copied, each joined to the
+    earlier IDs that steward entries still name after a person's /clear and that name its row now (`entry_row`), as
+    Fleet's window join joins the screen's rows. No Herdr read, and the same rows whatever Herdr environment the caller
+    runs in: the steward check (a steward's own, the runner's periodic one) reads its targets' state by them (12-09), and
+    a panel takeover lets go of the steward each such entry is (12-11)."""
+    markers = read_markers() if markers is None else markers
+    relations = read_relations() if relations is None else relations
+    evidence, entries = getattr(_peer_message_module(), "steward_evidence_targets", None), []
+    for marker in markers.values() if evidence else ():
+        try:
+            entries += evidence(marker)
+        except Exception:  # an unreadable marker joins nothing (as `_role_winners` skips it)
+            continue
+    entries += [entry for relation in relations if relation.get("released") is not True
+                for entry in relation.get("targets") or ()]
+    rows, keys, lineage, asked = [copy.copy(row) for row in rows], {}, Lineage(), set()
+    present, by_id = {key for row in rows for key in _session_keys(row)}, {(row.harness, row.session_id): row for row in rows}
+    with _ledger_reads():  # each window's ledger parsed once
+        for entry in entries:
+            harness, sid = str(entry.get("harness") or "").lower(), entry.get("session_id")
+            where = (harness, sid, entry.get("pane"), entry.get("server"), entry.get("namespace"))
+            if not sid or (harness, sid) in present or where in asked:  # (a role's entries repeat its marker's)
+                continue
+            asked.add(where)
+            if harness not in keys:
+                keys[harness] = row_keys(harness, rows)
+            row = by_id.get((harness, entry_row(entry, keys[harness], lineage)))
+            if row is not None:
+                row.session_aliases = [*(getattr(row, "session_aliases", None) or ()), sid]
+                present.add((harness, sid))
+    return rows
+
+
 def _repository_key(cwd):
     from ..gitinfo import resolve_gitdir
     from . import dispatch
@@ -203,13 +576,14 @@ def _observed_registry_records(harness, directory, reader):
 
 
 def _registry_sessions():
-    """Reuse native session metadata; no process, herdr or role probe."""
+    """Reuse native session metadata; no process, herdr or role probe (its process, for `Lineage.seated` alone)."""
     rows = []
     for harness in ('claude', 'codex', 'opencode'):
         for record in _registry_records(harness) or ():
             if record and record.get("sessionId") and record.get("cwd"):
                 rows.append(SimpleNamespace(harness=harness, session_id=record["sessionId"],
-                                            cwd=record["cwd"], runtime_name=record.get("name")))
+                                            cwd=record["cwd"], runtime_name=record.get("name"), pid=record.get("pid"),
+                                            proc_start=record.get("procStart"), kind=record.get("kind")))
     return rows
 
 
@@ -341,8 +715,9 @@ def _native_role_sessions(markers, rows, relations=()):
     return out
 
 
-def _role_winners(markers, rows, evidence, relations=()):
-    """Newest evidenced same-repo supervisor per canonical target; no marker mutation."""
+def _role_winners(markers, rows, evidence, relations=(), table=None):
+    """Newest evidenced same-repo supervisor per canonical target; no marker mutation. ``table`` (a dict) gets each claim
+    on a target the screen can draw: ``{target: [(instant, steward, its marker or holder key, ts)]}`` (a panel takeover's)."""
     from .peer_messages import _parse_ts
     by_key, by_name, repos = {}, {}, {}
     for row in rows:
@@ -394,7 +769,7 @@ def _role_winners(markers, rows, evidence, relations=()):
             child = one(candidates)
             if child is None or child[1] != parent[1]:
                 continue
-            resolved.append((parent[0], child[0], target))
+            resolved.append((parent[0], child[0], target, parent_key))
     for relation in relations:
         if relation.get("released") is True:
             continue
@@ -410,11 +785,11 @@ def _role_winners(markers, rows, evidence, relations=()):
             child = one(candidates)
             if child is None or child[1] != parent[1]:
                 continue
-            resolved.append((parent[0], child[0], target))
-    starts = {(parent, child) for parent, child, target in resolved
+            resolved.append((parent[0], child[0], target, parent_key))
+    starts = {(parent, child) for parent, child, target, _key in resolved
               if target.get("source") == "start" or "start_ts" in target}
     claims = {}
-    for parent, child, target in resolved:
+    for parent, child, target, key in resolved:
         # Waiting for the launcher does not turn its worker into a supervisor.
         # Use canonical, same-repo endpoints so names and resumed IDs agree.
         if ((target.get("source") or target.get("kind")) == "watch"
@@ -423,6 +798,8 @@ def _role_winners(markers, rows, evidence, relations=()):
         raw_ts = str(target.get("ts") or "")
         instant = _parse_ts(raw_ts)
         instant = instant if instant is not None else float("-inf")
+        if table is not None:
+            table.setdefault(child, []).append((instant, parent, key, raw_ts))
         rank = (instant, *parent)
         owners = claims.setdefault(child, {})
         previous = owners.get(parent)
@@ -438,6 +815,8 @@ def _role_winners(markers, rows, evidence, relations=()):
     # same-repository target is a supervisor. Relations between those actors
     # are communication, not another layer of supervision. Keep marker bytes.
     supervisors = {claim[1] for claim in winners.values()}
+    for child in supervisors.intersection(table or ()):  # a steward's claims on another steward: no target's
+        table.pop(child)
     return {child: claim for child, claim in winners.items() if child not in supervisors}
 
 
@@ -474,7 +853,7 @@ def self_role_candidate(harness, session_id, *, aliases=(), markers=None, relati
 
 
 def role_targets(harness, session_id, *, aliases=(), markers=None, cwd=None, sessions=None,
-                 _winners=None, include_native=False, _relations=None):
+                 _winners=None, include_native=False, _relations=None, _claims=None):
     """One same-repository role lookup for Fleet and herdr, with proven prior ids.
 
     Current snapshot rows override registry history for their exact join keys.
@@ -523,7 +902,7 @@ def role_targets(harness, session_id, *, aliases=(), markers=None, cwd=None, ses
     rows = [own] + [row for row in rows if not own_keys.intersection(_session_keys(row))]
     if read_native and not native_loaded:
         rows += _native_role_sessions(markers, rows, relations)
-    winners = _role_winners(markers, rows, evidence, relations)
+    winners = _role_winners(markers, rows, evidence, relations, _claims)
     return _owner_targets(winners, harness, session_id)
 
 
@@ -542,7 +921,7 @@ def unresolved_role_targets(harness, session_id, *, sessions=None):
             h, sid, name = target.get("harness"), target.get("session_id"), target.get("name")
             if target.get("source") not in {"start", "watch"}:
                 continue
-            if (sid and (h, sid) in keys) or (name and (h, name) in names):
+            if (sid and (h, sid) in keys) or (not sid and name and (h, name) in names):
                 continue
             # Known native metadata may put it in a foreign repository: exclude
             # that communication edge rather than labelling it unresolved.
@@ -701,8 +1080,8 @@ def _process_proof(harness, session_id, observation):
     tap, launch argument) under a complete census while it exists in native
     history/transcripts, a Codex rollout nobody holds open, or an OpenCode session no
     client shows and no running runtime can still be running. Only a complete observation
-    can say ``ended``; an unreadable table or a PID namespace that hides processes is
-    ``unknown``."""
+    can say ``ended``, except an unshown OpenCode session last written before this boot;
+    an unreadable table or a PID namespace that hides processes is ``unknown``."""
     try:
         if harness == "claude":
             census = observation.claude()
@@ -725,13 +1104,15 @@ def _process_proof(harness, session_id, observation):
             return "unknown"
         if session_id in seen["visible"]:
             return "live"
-        if not seen["complete"]:
-            return "unknown"
         from . import opencode
         activity = opencode.session_activity(session_id)
         if activity is None:
             return "unknown"
         updated, idle = activity
+        if seen.get("boot_ms") is not None and updated < seen["boot_ms"]:
+            return "ended"  # the boot fence the marker's own process proof uses
+        if not seen["complete"]:
+            return "unknown"
         started = seen["earliest_start_ms"]
         if started is None or updated < started or (idle is not None and idle >= updated):
             return "ended"
@@ -815,7 +1196,7 @@ def session_liveness(harness, session_id, *, agents=None, observation=None):
     a herdr row means live; Claude, Codex and OpenCode then answer from the processes that
     hold the session (``_process_proof``); otherwise the registry record's process is checked
     (dead pid, recycled pid, or an ``exited`` status). Anything unobserved is
-    ``unknown`` and keeps counting."""
+    ``unknown``; the per-repository count takes only ``live``."""
     harness = str(harness or "").lower()
     if not session_id:
         return "unknown"
@@ -931,8 +1312,9 @@ def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None
 
     A holder belongs to the repository when its role shows there (``basis="role"``,
     the Fleet flag rule) or its marker recorded the repository at grant time
-    (``basis="grant"``) while no row says otherwise. ``counted`` is False only for
-    a session whose exit is proven."""
+    (``basis="grant"``) while no row says otherwise. Only a session seen open
+    (``liveness == "live"``) is ``counted``; an ended or unobserved one is listed and
+    takes no place (the limit bounds what open stewards run; passing beats blocking)."""
     if not repository_key:
         return []
     markers = read_markers() if markers is None else markers
@@ -983,29 +1365,18 @@ def _repo_holders(repository_key, *, markers=None, relations=None, sessions=None
                   markers.get((str(origin.get("harness") or "").lower(), origin.get("sid"))) or {})
         out.append({"harness": harness, "session_id": sid,
                     "name": _holder_name(harness, sid, rows), "liveness": liveness,
-                    "basis": basis, "counted": liveness != "ended",
-                    "seat_key": relation.get("seat_key") or marker.get("seat_key"),
+                    "basis": basis, "counted": liveness == "live",
                     "last_activity": marker.get("updated") or marker.get("since"),
                     "activity_basis": "role-marker",
-                    "count_reason": "end-unproven" if liveness == "unknown" else liveness})
-    # A new holder at the same physical seat does not consume two places.
-    # Keep uncertainty and history; this is counting, never authority to end work.
-    for holder in out:
-        seat_key = holder["seat_key"]
-        if not seat_key or holder["liveness"] == "live":
-            continue
-        if any(other is not holder and other["seat_key"] == seat_key
-               and other["liveness"] != "ended"
-               and other["last_activity"] and holder["last_activity"]
-               and other["last_activity"] > holder["last_activity"] for other in out):
-            holder.update(counted=False, count_reason="same-seat-successor")
+                    "count_reason": "not-seen-open" if liveness == "unknown" else liveness})
     return out
 
 
 def repo_supervision(cwd=None, *, repository_key=None, limit=None, markers=None, relations=None,
                      sessions=None, agents=None, observation=None, _read=None):
     """The one count of current supervisors in a repository (linked worktrees fold
-    into their primary). The grant limit and the Fleet display both call this."""
+    into their primary): the holders seen open. The grant limit and the Fleet display
+    both call this."""
     key = repository_key or _repository_key(cwd)
     limit = _steward_limit() if limit is None else limit
     holders = _repo_holders(key, markers=markers, relations=relations, sessions=sessions,

@@ -11,7 +11,7 @@ Split out of `dispatch_contract.py`, which re-exports every name defined here.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -198,6 +198,7 @@ ATTEMPT_MUTABLE_METADATA = {
     "cancellation_receipt_digest",
     "quiescence_pgid_proof",
     "quiescence_descendant_proof",
+    "lineage_empty",  # the subreaper governor's last act, closed rows too (`_lineage_empty_fact`)
     # Launch-root diagnostics, written once on the fence-failure path. They must be
     # MUTABLE, not terminal evidence: `_immutable_attempt_identity` folds every key
     # outside this set into the row's identity, so recording them as evidence would
@@ -206,6 +207,12 @@ ATTEMPT_MUTABLE_METADATA = {
     "launch_mismatch_fields",
     "launch_mismatch_expected",
     "launch_mismatch_observed",
+    # Inspection-failure diagnostics, written once on the never-launched
+    # path beside `launch_outcome`: the failure's message and the
+    # preparation step (version/before/after) it died in. Mutable for the
+    # same reason as the launch-mismatch keys above.
+    "detail",
+    "inspection_stage",
     # A continued turn's session (`resumed` | `fresh:<reason>`): a launch whose earlier session file is gone by
     # the time it is carried into the new home starts fresh after its claim (`carry_session`).
     "session",
@@ -760,6 +767,8 @@ class ProcessQuiescence:
     reason: str
     pid: int | None = None
     identity: AuthoritativeProcessIdentity | None = None
+    # `blocker_pid=<pid>[+N]` of an unexcluded unreadable process: display only, never this attempt's pid.
+    blocker: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -809,6 +818,7 @@ class ProcessGroupObservation:
     state: str
     members: tuple[tuple[int, str, str], ...] = ()
     reason: str = ""
+    blocker: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -843,6 +853,7 @@ class AttemptReadiness:
     state: str
     reason: str
     attempt_id: str = ""
+    blocker: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -853,6 +864,7 @@ class ObservedAttemptLiveness:
     reason: str
     process_state: str
     process_reason: str
+    blocker: str = field(default="", compare=False)
 
 
 class ParentExtinctionEvidence(NamedTuple):
@@ -1417,34 +1429,111 @@ def bounded_candidate_outcomes(values: object, omitted: object = 0) -> tuple[lis
     return rows, count
 
 
+def review_input_producer_id(node, marker) -> str | None:
+    """Producer node whose evidence a document review consumed.
+
+    The review marker's source-subject provenance names it (`route_node`); a
+    plan review without that provenance still consumed the `plan` node's
+    evidence when it depends on `plan`. Anything else has no known producer.
+    """
+    if isinstance(marker, Mapping):
+        subject = marker.get("source_subject")
+        if isinstance(subject, Mapping):
+            provenance = subject.get("provenance")
+            if isinstance(provenance, Mapping):
+                producer = provenance.get("input_producer")
+                if isinstance(producer, Mapping):
+                    route_node = producer.get("route_node")
+                    if isinstance(route_node, str) and re.fullmatch(
+                            r"[A-Za-z0-9][A-Za-z0-9._-]*", route_node):
+                        return route_node
+    depends_on = node.get("depends_on") if isinstance(node, Mapping) else None
+    if isinstance(depends_on, (list, tuple)) and "plan" in depends_on:
+        return "plan"
+    return None
+
+
+def _route_file_plan_producer(route_file: str | None, dep_id: str) -> str | None:
+    """`plan` when the route file's node `dep_id` depends on it, else None."""
+    if not route_file or not dep_id:
+        return None
+    try:
+        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(route, dict):
+        return None
+    for row in route.get("nodes", []):
+        if isinstance(row, dict) and row.get("id") == dep_id:
+            return "plan" if "plan" in (row.get("depends_on") or ()) else None
+    return None
+
+
+def _revise_author_arg(author_attempt_id: str | None) -> str:
+    """The `--author-attempt-id` value: the known attempt, else a placeholder.
+
+    `revise` refuses without this flag, so the guidance always carries it;
+    the value is filled only from an explicitly passed attempt or the calling
+    attempt's own environment, never guessed from a session label.
+    """
+    for value in (author_attempt_id, os.environ.get(ATTEMPT_DESCENDANT_ENV)):
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", value):
+            return shlex.quote(value)
+    return "<attempt that made the change>"
+
+
 def route_state_next_action(reason: str, detail: str, route_file: str | None,
-                             node, *, evidence: str | None = None) -> str:
+                             node, *, evidence: str | None = None,
+                             producer: str | None = None,
+                             author_attempt_id: str | None = None) -> str:
     """The supported next action a route-state refusal carries (13.59.3 rule 6).
 
     ``node`` may be a node dict or a bare node id string; only its id is used.
     ``detail`` is the raiser's detail string (often the dependency node id for
     `completion-marker-missing`/`completion-evidence-revised-unrecorded`).
     ``evidence``, when the caller holds the marker, fills the evidence path.
+    ``producer`` names the upstream node a changed review input belongs to
+    when the caller derived it from the review marker; `revise` targets that
+    producer, whose revision tombstones the downstream review marker.
     """
     node_id = node.get("id") if isinstance(node, Mapping) else node
     target = detail or node_id or "<node>"
     route_arg = f"--route {route_file}" if route_file else "--route <route-file>"
     evidence_arg = shlex.quote(evidence) if evidence else "<evidence-path>"
-    if reason == "completion-evidence-revised-unrecorded":
+    author_arg = _revise_author_arg(author_attempt_id)
+
+    def _revise_line(revise_target: str) -> str:
         return (
-            f"capability-route.py revise {route_arg} --node {target} "
+            f"capability-route.py revise {route_arg} --node {revise_target} "
             f"--evidence {evidence_arg} "
             "--basis <review-findings|user-direction|owner-correction> "
             "[--answers <downstream review/test verdict attempt ids>] "
             "[--direction <gate-release-id|memo-path>] [--reason <text>] "
-            "--author-attempt-id <attempt that made the change>"
+            f"--author-attempt-id {author_arg}"
         )
+
+    if reason == "completion-evidence-revised-unrecorded":
+        return _revise_line(target)
+    if reason == "review-input-content-changed":
+        # The review's input changed after its PASS: revising the producer
+        # node (not the review node) reopens the review on the new evidence.
+        # Without a confirmed producer no such revision exists — naming the
+        # review node itself always refuses — so fall through to "-".
+        if producer:
+            return _revise_line(producer)
+    if reason == "completion-marker-integrity-broken" and detail.endswith(
+            ":review-input-content-changed"):
+        dep_id = detail.split(":", 1)[0]
+        confirmed = producer or _route_file_plan_producer(route_file, dep_id)
+        if confirmed:
+            return _revise_line(confirmed)
     if reason == "completion-marker-missing":
         return (
             f"wait for node {target} to publish a completion marker, or if its "
             f"gate evidence already changed run: capability-route.py revise {route_arg} "
             f"--node {target} --evidence {evidence_arg} "
-            "--basis review-findings|user-direction|owner-correction"
+            "--basis review-findings|user-direction|owner-correction "
+            f"--author-attempt-id {author_arg}"
         )
     if reason == "completion-evidence-superseded":
         return (

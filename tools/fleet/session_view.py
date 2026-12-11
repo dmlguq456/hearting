@@ -86,7 +86,8 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
         record = claude.read_registry(pid, home, extra=("waitingFor",))
         if record and record.get("sessionId") == sid:
             claude._apply_registry(sess, record)
-            if str(record.get("procStart") or "") == str(proc_start):
+            from .collectors.procscan import same_start
+            if same_start(str(record.get("procStart") or ""), str(proc_start)):
                 # `waiting` is an answer wait only for these `waitingFor` reasons; a menu or
                 # settings dialog (`dialog open`) and an unlisted reason are left to the hooks.
                 if record.get("status") == "waiting":
@@ -95,7 +96,7 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
                     turn = {"busy": "working", "idle": "idle"}.get(record.get("status"))
         transcript = claude._newest_transcript_path(home, cwd, sid)
         if transcript:
-            sess.model, sess.effort, _at = claude._subagent_budget(transcript)
+            sess.model, sess.effort, _at = claude._last_reply(transcript)
         tap_path = Path(home) / ".statusline" / (sid + ".json")
         paths.append(tap_path)
         try:
@@ -104,7 +105,7 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
             callback = None
             unread.extend(_TAP_CELLS + _TAP_QUOTA)
         if callback:
-            claude._apply_statusline(sess, callback)
+            claude._apply_statusline(sess, callback, transcript, tap_path)
             # Native context use is distinct from the compaction-trigger %.
             sess.ctx_pct = _claude_percentage(callback)
     elif harness == "codex":

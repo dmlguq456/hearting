@@ -26,6 +26,6 @@
 
 The audit ends with the report. If corrections are explicitly requested, use the existing code or refine flow with the report as input:
 
-1. Any 🔴 issue → invoke `/autopilot-refine "<fix prompt suggested by audit log>"` or `/autopilot-code --mode dev "<fix>"`.
+1. Any 🔴 issue → invoke `/autopilot-refine "<fix prompt suggested by audit log>"` or `/autopilot-code "<fix>"`.
 2. 🟡 only → defer or batch-fix by user judgment.
 3. Clean → no further action.

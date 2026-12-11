@@ -32,7 +32,7 @@ from stage_session_contract import load_manifest
 from dispatch_contract_base import (
     _route_module, agent_home_equivalent, attempt_row_never_started, ATTEMPT_SCHEMA_VERSION,
     AttemptReadiness, DispatchContractError, owner_closure_shape, parse_registry_metadata,
-    route_state_next_action, row_is_subsession,
+    review_input_producer_id, route_state_next_action, row_is_subsession,
 )
 
 from dispatch_contract_roots import (
@@ -500,6 +500,41 @@ def evidence_digest(evidence):
     return digest.hexdigest()
 
 
+def _review_input_revision_action(route_file, dep_node, marker, marker_path):
+    """The `revise` line for a review whose input changed after its PASS.
+
+    The revision targets the producer node whose evidence changed (the
+    review marker's provenance names it), with that producer's current
+    evidence path; revising it tombstones the downstream review marker so
+    the next start reruns the review on the new input. The author attempt
+    is the producer evidence-change history's recording attempt when one
+    was recorded as an attempt id; otherwise the shared guidance keeps its
+    placeholder. None when no producer is known.
+    """
+    producer = review_input_producer_id(dep_node, marker)
+    if producer is None:
+        return None
+    producer_path = marker_path.parent / f"{producer}.json"
+    evidence = None
+    try:
+        producer_marker = json.loads(producer_path.read_text(encoding="utf-8"))
+        record = producer_marker.get("evidence") if isinstance(producer_marker, dict) else None
+        if isinstance(record, dict) and isinstance(record.get("path"), str):
+            evidence = record["path"]
+    except (OSError, ValueError):
+        pass
+    author = None
+    for row in reversed(evidence_change_history(producer_path, producer)):
+        observed_by = row.get("observed_by")
+        if isinstance(observed_by, str) and re.fullmatch(r"att-[A-Za-z0-9._:-]+", observed_by):
+            author = observed_by
+            break
+    return route_state_next_action(
+        "review-input-content-changed", producer,
+        str(route_file) if route_file else None, producer,
+        evidence=evidence, producer=producer, author_attempt_id=author)
+
+
 def completion_marker_gate(
     route_file: str | None,
     route_node: str | None,
@@ -576,7 +611,7 @@ def completion_marker_gate(
                     raise DispatchContractError("saved-resource-output-changed", dep)
                 continue
             missing.append(dep)
-            _resource_predecessor_action(route, dep, resource_actions, route_file)
+            _resource_predecessor_action(route, dep, resource_actions, route_file, jobs)
             continue
         try:
             marker = json.loads(marker_path.read_text(encoding="utf-8"))
@@ -612,6 +647,8 @@ def completion_marker_gate(
                 raise DispatchContractError(
                     "completion-marker-integrity-broken",
                     f"{dep}:{currency.state}:{currency.reason}",
+                    next_action=(_review_input_revision_action(route_file, dep_node, marker, marker_path)
+                                if currency.reason == "review-input-content-changed" else None),
                 )
             missing.append(dep)
             if currency.state == "resource-stage-not-current":
@@ -663,7 +700,8 @@ def completion_marker_gate(
             else "predecessor-process-unverifiable"
         )
         detail = ",".join(
-            f"{dep}:{item.attempt_id or '-'}:{item.reason}" for dep, item in blocked
+            f"{dep}:{item.attempt_id or '-'}:{item.reason}"
+            + (f":{item.blocker}" if getattr(item, "blocker", "") else "") for dep, item in blocked
         )
         raise DispatchContractError(reason, detail)
     _sibling_attempt_gate(
@@ -1494,12 +1532,12 @@ RESOURCE_STAGE_UNSETTLED = "resource-stage-unsettled"
 RESOURCE_STAGE_UNOBSERVABLE = "resource-stage-unobservable"
 
 
-def _resource_predecessor_action(route, dep: str, actions: dict, route_file=None) -> None:
+def _resource_predecessor_action(route, dep: str, actions: dict, route_file=None, jobs=None) -> None:
     """A resource predecessor with no current marker is continued, never waited on."""
     node = next((row for row in route.get("nodes", []) if row.get("id") == dep), None)
     try:
         import worker_bootstrap as wb
-        step = wb.human_run_step(route, route_file, node) if route_file else ""
+        step = wb.human_run_step(route, route_file, node, jobs) if route_file else ""
     except Exception:  # advisory text only: the refusal itself is unchanged
         step = ""
     if node is not None and node.get("kind") == "resource-runner":
@@ -2492,4 +2530,4 @@ def completion_attempt_readiness(
         return AttemptReadiness("ready", process.reason, attempt_id)
     if process.state == "live":
         return AttemptReadiness("draining", process.reason, attempt_id)
-    return AttemptReadiness("unverifiable", process.reason, attempt_id)
+    return AttemptReadiness("unverifiable", process.reason, attempt_id, getattr(process, "blocker", ""))

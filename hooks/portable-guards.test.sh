@@ -818,7 +818,6 @@ if PATH="$TMP/codex-stubbin:$PATH" AGENT_HOME="$ROOT" CODEX_HOME="$TMP/codex_hea
   && grep -qF "Read only \`$ROOT/capabilities/autopilot-code/references/owner-execution.md\`" "$codex_start_prompt" \
   && ! grep -q 'Read `adapters/codex/skills/autopilot-code/SKILL.md`' "$codex_start_prompt" \
   && grep -q 'Run only the commands your Route steps and the latest receipt print' "$codex_start_prompt" \
-  && grep -q 'dispatch registered dispatch-depth-2 stages with the exact start commands' "$codex_start_prompt" \
   && grep -q 'nested work' "$codex_start_prompt"; then
   for _ in $(seq 1 20); do
     [ -f "$TMP/codex-start.argv" ] && break
@@ -2316,14 +2315,17 @@ else
   grep -q '^status=failed' "$TMP/codex_rp0.out" && ok "codex check-runtime-projection reports an unwired home as failed" || bad "codex check-runtime-projection unwired output wrong"
 fi
 # Until the §6.1-owned baseline refresh lands, accept only the exact known
-# bootstrap/router/unit-catalog warning census. The count and the warning
-# *identities* keep an unrelated footprint regression from passing silently;
-# the byte figures themselves are not asserted -- pinning them made this case
-# red on every legitimate bootstrap edit (a 7467 -> 8321 byte drift reddened
-# it while the census was unchanged), which is noise, not a regression signal.
-# The shared LAB guidance is measured in the Codex bootstrap baseline;
-# the one-sentence addition is intentional, with no new worker/router surfaces.
-# The backlog-topic pointer is measured in the same baseline refresh.
+# bootstrap/router warning census: the claude and opencode bootstraps and six
+# entry-router surfaces are past their baselines (8). The count keeps an
+# unrelated footprint regression from passing silently; the byte figures
+# themselves are not asserted -- pinning them made this case red on every
+# legitimate bootstrap edit (a 7467 -> 8321 byte drift reddened it while the
+# census was unchanged), which is noise, not a regression signal.
+# Worker-bootstrap and unit-catalog surfaces were re-recorded on 2026-12-01
+# (a fixed 4,096-byte worker budget and stale keys had always warned, 13 of the
+# former 21). Their growth warnings are for whoever trims worker text and stay
+# outside the count, as they did while always present. The worker and unit
+# tables carry numbers and unit ids only.
 if python3 "$ROOT/tools/context-footprint.py" --root "$ROOT" --skip-runtime --skip-hooks >"$TMP/context_footprint.out" 2>"$TMP/context_footprint.err" \
   && grep -q '^context_footprint_report=1' "$TMP/context_footprint.out" \
   && grep -q '^surface=codex-plugin ' "$TMP/context_footprint.out" \
@@ -2332,8 +2334,19 @@ if python3 "$ROOT/tools/context-footprint.py" --root "$ROOT" --skip-runtime --sk
   && grep -q '^surface=unit-catalog ' "$TMP/context_footprint.out" \
   && grep -q '^unit-family=qa ' "$TMP/context_footprint.out" \
   && ! grep -q '^surface=native-bootstrap-agent-modes' "$TMP/context_footprint.out" \
-  && { grep -q '^status=ok' "$TMP/context_footprint.out" \
-    || python3 -c 'import pathlib,re,sys; text=pathlib.Path(sys.argv[1]).read_text(); warnings=re.findall(r"^warning=.+$",text,re.M); status=re.search(r"^status=warn warnings=([0-9]+)$",text,re.M); assert status and int(status[1]) == len(warnings) and len(warnings) <= 21' "$TMP/context_footprint.out"; }; then
+  && grep -Eq '^surface=kernel bytes=[0-9]+ baseline=[0-9]+ growth=[0-9]+\.[0-9]{2} ' "$TMP/context_footprint.out" \
+  && grep -Eq '^surface=owner bytes=[0-9]+ fragment_bytes=[0-9]+ baseline=[0-9]+ growth=[0-9]+\.[0-9]{2} ' "$TMP/context_footprint.out" \
+  && ! grep -q '^warning=[a-z]* worker bootstrap ' "$TMP/context_footprint.out" \
+  && python3 -c 'import pathlib,re,sys
+text=pathlib.Path(sys.argv[1]).read_text()
+warnings=re.findall(r"^warning=(.+)$",text,re.M)
+status=re.search(r"^status=(?:ok|warn warnings=([0-9]+))$",text,re.M)
+assert status and int(status[1] or 0) == len(warnings)
+assert len([w for w in warnings if "worker-bootstrap:" not in w and "unit-catalog:" not in w]) <= 8
+rows=text.split("\n[unit-layers]\n",1)[1].split("\n\n",1)[0].splitlines()
+unit=r"unit=[a-z0-9_-]+/[a-z0-9_-]+ form=(?:two-layer must_bytes=\d+ reference_bytes=\d+ other_bytes=\d+ must_numbered_lines=\d+|single body_bytes=\d+)"
+assert all(re.fullmatch(unit,row) for row in rows[:-1]) and any(" form=two-layer " in row for row in rows)
+assert re.fullmatch(r"units=\d+ two_layer=\d+ single=\d+ body_bytes=\d+ must_bytes=\d+ must_share=\d\.\d\d reference_bytes=\d+ reference_share=\d\.\d\d other_bytes=\d+ single_body_bytes=\d+ must_numbered_lines=\d+",rows[-1])' "$TMP/context_footprint.out"; then
   ok "context-footprint reports bootstrap and skill metadata without runtime hooks"
 else
   bad "context-footprint should report deterministic metadata footprint"

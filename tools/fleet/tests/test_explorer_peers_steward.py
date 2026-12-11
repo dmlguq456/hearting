@@ -49,7 +49,7 @@ def _source(rows, targets, snapshot=None):
 
 def _model(ended=False):
     rows = [_row("s1", "repo-a"), _row("t1", "repo-a"), _row("t2", "repo-a", "codex"),
-            _row("x1", "repo-b")]
+            _row("x1", "repo-b", "opencode")]          # its watch names it opencode: one id, one harness (12-07)
     rows[0]["peer_last_sent"] = {"to_session_id": "sid-t1", "to_harness": "claude",
                                  "kind": "steer", "age_min": 3}
     targets = [
@@ -94,7 +94,7 @@ def _graph_model(rows, targets, snapshot=None):
 def _chain_model():
     """s1 → s2 → t2 is one column; l1/l2 keep their side lane and x1 stays LINKS-only."""
     rows = [_row("s1", "repo-a"), _row("s2", "repo-a", "codex"), _row("t2", "repo-a"),
-            _row("l1", "repo-a"), _row("l2", "repo-a"), _row("x1", "repo-b")]
+            _row("l1", "repo-a"), _row("l2", "repo-a"), _row("x1", "repo-b", "opencode")]
     rows[3]["peer_last_sent"] = {"to_session_id": "sid-l2", "to_harness": "claude",
                                  "kind": "steer", "age_min": 3}
     rows[3]["peer_last_recv"] = {"from_session_id": "sid-l2", "from_harness": "claude",

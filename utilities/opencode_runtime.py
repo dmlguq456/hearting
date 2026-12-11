@@ -2141,12 +2141,23 @@ def _read_v2_shell_tasks(connection, session_id, after_seq=0, refresh_seqs=()):
                 continue
             state = part.get("state") if isinstance(part.get("state"), dict) else {}
             inputs = state.get("input") if isinstance(state.get("input"), dict) else None
-            if not isinstance(inputs, dict) or inputs.get("background") is not True:
+            if not isinstance(inputs, dict):
                 continue
+            # A foreground shell tool is the same native record minus the
+            # background mark: its invocation status is the execution itself
+            # (running, then completed/error with the exit in its metadata),
+            # while a background invocation completes at once and the
+            # session-message shell row owns the execution. Keep both, told
+            # apart by background_requested / the record kind.
+            background_requested = inputs.get("background") is True
             invocation_status = state.get("status")
             if invocation_status in ("streaming", "running"):
                 mutable_seqs.add(seq)
             times = part.get("time") if isinstance(part.get("time"), dict) else {}
+            metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+            exit_code = metadata.get("exit")
+            if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+                exit_code = None
             native_id = part.get("id") or part.get("callID")
             if not isinstance(native_id, str) or not native_id:
                 parse_reasons.append("assistant-shell-native-id-unavailable")
@@ -2155,11 +2166,14 @@ def _read_v2_shell_tasks(connection, session_id, after_seq=0, refresh_seqs=()):
             tasks[task_key] = {
                 "native_id": native_id,
                 "native_id_kind": "assistant-tool-part",
-                "native_record_kind": "assistant-shell-tool-part",
+                "native_record_kind": ("assistant-shell-tool-part" if background_requested
+                                       else "assistant-shell-tool-part-foreground"),
+                "background_requested": background_requested,
                 "call_id": part.get("callID"),
                 "name": "shell",
-                "input": {"command": inputs.get("command"), "background": True},
+                "input": {"command": inputs.get("command"), "background": background_requested},
                 "invocation_status": invocation_status,
+                "exit_code": exit_code,
                 "started_at_ms": times.get("ran") or times.get("created") or created,
                 "start_source": "assistant-shell-part.time.ran|created",
                 "invocation_completed_at_ms": times.get("completed"),
@@ -2244,7 +2258,7 @@ def _read_v1_messages(connection, session_id):
             text = "\n".join(visible)[-MAX_MESSAGE_TEXT:]
         else:
             text = str(data.get("content") or "")[-MAX_MESSAGE_TEXT:]
-        messages.append({"type": role, "seq": None, "text": text,
+        messages.append({"id": message_id, "type": role, "seq": None, "text": text,
                          "created": created, "updated": updated,
                          "completed": (data.get("time") or {}).get("completed")
                          if isinstance(data.get("time"), dict) else None,

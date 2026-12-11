@@ -264,6 +264,7 @@ class _NativeSeat:
     """
 
     STATUS = {"idle": "idle", "working": "busy", "blocked": "waiting"}
+    cwd = None  # a test that needs Fleet's registry row for this session gives the record its directory
 
     def __init__(self, test, *, sid, pane="w1:p9", status="idle", name=None):
         import pane_ownership
@@ -280,7 +281,7 @@ class _NativeSeat:
 
     def set(self, status):
         record = {"sessionId": self.sid, "procStart": self.birth,
-                  "status": self.STATUS.get(status, status)}
+                  "status": self.STATUS.get(status, status), **({"cwd": self.cwd} if self.cwd else {})}
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps(record), encoding="utf-8")
         os.replace(temporary, self.path)
@@ -1682,7 +1683,8 @@ class _WatchMixin(_TmpRootMixin):
 
     # Herdr calls a test accepts by prefix. Only a caller that itself runs in a Herdr window
     # (`HERDR_PANE_ID`) lets `_steward_seat` read its own pane; a test that runs such a caller
-    # names the call here so it stays visible instead of being masked. Every other caller,
+    # names the call here so it stays visible instead of being masked. A /clear follow reads Fleet's
+    # screen (`herdr agent list`) once; the tests that make one count it. Every other caller,
     # including a Codex caller with no window, reaches Herdr zero times.
     herdr_allowed = ()
 
@@ -2049,6 +2051,43 @@ class WatchArmTest(_WatchMixin, unittest.TestCase):
         self.assertNotEqual(observation.get("state"), "terminal_pending")
         self.assertNotEqual((observation.get("native_wait") or {}).get("state"), "result")
 
+    def test_a_confirmed_target_clear_moves_the_watch_on_and_the_new_sessions_idle_reaches_the_steward(self):
+        """Scene 5 (12-07): the same session change with its /clear confirmed by a succession edge ends the
+        watch `session-replaced` in its real observer, which arms the watch again on the successor for the
+        same steward, until and wake; that session's idle then settles the new watch's receipt."""
+        import session_tidy
+        armed = self._run("watch", self.target, "--until", "idle", "--wake", "none", env=self._env("held"))
+        watch_id = self._fields(armed.stdout)["watch_id"]
+        self._wait_for_lock(watch_id)
+        self.seat.rebind("sid-after-clear")
+        self.seat.set("working")
+        session_tidy._append_ledger_entry(session_tidy.Seat("pane", "e9" * 8), {
+            "ts": time.time(), "harness": "claude", "sid": "sid-after-clear", "event": "succession",
+            "from": "sid-peer", "source": "tidy-clear"})
+        arm = peer_steward._read_json(self.watch_root / f"{watch_id}.json")
+        peer_steward._publish_watch_readiness(
+            peer_steward.peer_obligations.ObligationStore(),
+            {"watch_root": self.watch_root, "watches": [(watch_id, arm)]},
+            read_context=None, incarnation="clear-pass")
+        receipt = self._wait_for_receipt(watch_id)
+        self.assertEqual((receipt["reason"], receipt["successor_session_id"]), ("session-replaced", "sid-after-clear"))
+        self._wait_for_watcher_exit(watch_id)  # the follow runs in that observer before it exits
+        (follow, again), = [(path.stem, json.loads(path.read_text())) for path in self._arm_records()
+                            if path.stem != watch_id]
+        self.assertEqual((again["steward"]["session_id"], again["agent"]["session_id"], again["until"],
+                          again["wake"], again["steward_seat"]),
+                         ("steward-1", "sid-after-clear", ["idle"], "none", arm["steward_seat"]))
+        markers = peer_steward.peer_message.read_steward_markers()
+        self.assertEqual(set(markers[("claude", "steward-1")]["targets"]), {"sid-after-clear"})  # moved, not added
+        self._wait_for_lock(follow)
+        self._release()
+        done = self._wait_for_receipt(follow)
+        self.assertEqual((done["state"], done["steward"]["session_id"], done["agent"]["session_id"]),
+                         ("idle", "steward-1", "sid-after-clear"))
+        # The follow read Fleet's screen once (`herdr agent list`; this Herdr does not answer): counted, then cleared.
+        self.assertEqual(self.calllog.read_text().splitlines(), ["agent list"])
+        self.calllog.unlink()
+
     def test_a_no_change_pass_never_overwrites_a_pending_terminal_request(self):
         """A confirmed end/replacement request waits in the observation for its watcher;
         the runner's "native state, no notice" write must not replace it."""
@@ -2190,7 +2229,7 @@ sys.path.insert(0, sys.argv[1])
 spec = importlib.util.spec_from_file_location("ps", sys.argv[1] + "/peer-steward.py")
 ps = importlib.util.module_from_spec(spec); spec.loader.exec_module(ps)
 seat = json.loads(sys.argv[3])
-ps._steward_seat = lambda harness, sid: seat
+ps._steward_seat = lambda harness, sid, caller=None: seat
 sys.exit(ps.main(["watch", sys.argv[2]]))
 """
         return subprocess.run([sys.executable, "-c", code, str(_HERE), self.target, json.dumps(seat)],
@@ -2673,7 +2712,7 @@ print(json.dumps({"queued": bool(queued), "kind": ((duty or {}).get("intent") or
                     mock.patch.object(peer_steward.subprocess, "Popen", side_effect=tracked_popen), \
                     mock.patch.object(
                         peer_steward, "_steward_seat",
-                        side_effect=lambda _harness, sid: {
+                        side_effect=lambda _harness, sid, _caller=None: {
                             "kind": "pane", "key": seat_by_steward[sid],
                         }), \
                     contextlib.redirect_stdout(output):
@@ -2888,6 +2927,105 @@ print(json.dumps({"queued": bool(queued), "kind": ((duty or {}).get("intent") or
                              [], f"{path.name}: foreground waits are fixed-deadline and task observers are event-driven")
             if name == "peer-steward.py":
                 self.assertIn("delay = min(15.0, delay * 1.7)", source)
+
+
+class UnwatchRewatchTest(_WatchMixin, unittest.TestCase):
+    """`unwatch` then `watch` of one target before the old observer settles (PR #2190 review)."""
+
+    def test_rewatch_before_the_old_observer_settles_arms_a_new_watch(self):
+        first = self._fields(self._run("watch", self.target, env=self._env("held")).stdout)
+        old_id, observer = first["watch_id"], int(first["pid"])
+        self._wait_for_lock(old_id)
+        os.kill(observer, signal.SIGSTOP)  # the old observer has not taken the request yet
+        try:
+            released = self._run("unwatch", self.target, env=self._env("held"))
+            again = self._fields(self._run("watch", self.target, env=self._env("held")).stdout)
+        finally:
+            os.kill(observer, signal.SIGCONT)
+        self.assertIn("steward-target=released harness=claude session_id=sid-peer watches=1 "
+                      "marker=removed", released.stdout)
+        self.assertEqual(again["state"], "armed")
+        self.assertNotEqual(again["watch_id"], old_id)
+        self.assertEqual(self._wait_for_receipt(old_id)["state"], "released")
+        marker = json.loads(peer_steward.peer_message.steward_marker_path(
+            "claude", "steward-1").read_text())
+        self.assertIn("sid-peer", marker["targets"])
+        self.assertFalse((self.watch_root / f"{again['watch_id']}.receipt.json").exists())
+        self._release()
+        self._wait_for_receipt(again["watch_id"])
+
+    def _watch_racing_a_release(self, point):
+        """`watch <target>` in this process; the steward's `unwatch` of the same target lands
+        once, right before the claim lock (`claim`) or right before the marker grant (`mark`)."""
+        open_lock, mark, landed = peer_steward._open_lock, peer_steward._mark_observed, []
+
+        def release(here):
+            if here == point and not landed:
+                landed.append(peer_steward.release_steward_target("claude", "steward-1", "claude", "sid-peer"))
+
+        def claim(path):
+            if str(path).endswith(".arm"):
+                release("claim")
+            return open_lock(path)
+
+        def grant(*args, **kwargs):
+            release("mark")
+            return mark(*args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self._env("held"), clear=True), \
+                mock.patch.object(peer_steward, "_open_lock", claim), \
+                mock.patch.object(peer_steward, "_mark_observed", grant), contextlib.redirect_stdout(out):
+            rc = peer_steward.cmd_watch(peer_steward.build_parser().parse_args(["watch", self.target]))
+        self.assertEqual((rc, [r["status"] for r in landed]), (0, ["released"]))
+        return self._fields(out.getvalue())
+
+    def _marked(self):
+        path = peer_steward.peer_message.steward_marker_path("claude", "steward-1")
+        return "sid-peer" in ((json.loads(path.read_text()) if path.exists() else {}).get("targets") or {})
+
+    def test_release_after_the_reuse_check_arms_a_fresh_watch_with_its_entry(self):
+        first = self._fields(self._run("watch", self.target, env=self._env("held")).stdout)
+        self._wait_for_lock(first["watch_id"])
+        again = self._watch_racing_a_release("claim")  # past the reuse check, before the lock
+        self.assertEqual(again["state"], "armed")
+        self.assertNotEqual(again["watch_id"], first["watch_id"])
+        self.assertEqual(self._wait_for_receipt(first["watch_id"])["state"], "released")
+        self.assertTrue(self._marked())
+        self.assertFalse((self.watch_root / f"{again['watch_id']}.receipt.json").exists())
+        self._release()
+        self._wait_for_receipt(again["watch_id"])
+
+    def test_release_between_arming_and_the_grant_leaves_no_entry(self):
+        armed = self._watch_racing_a_release("mark")
+        self.assertEqual(self._wait_for_receipt(armed["watch_id"])["state"], "released")
+        self.assertFalse(self._marked())
+
+    def test_a_watch_settled_before_its_grant_still_leaves_its_entry(self):
+        # Only a release refuses the grant. The observer settling first (the target turned
+        # idle, or the watch timed out or lost its pane) leaves the entry a finished watch keeps.
+        mark, marker = peer_steward._mark_observed, peer_steward.peer_message.steward_marker_path("claude", "steward-1")
+        for reason, state in (("watch-deadline", "timeout"), ("pane-exited", "pane-exited"), (None, "idle")):
+            seen = {path.stem for path in self._arm_records()}
+
+            def grant(*args, **kwargs):
+                watch_id = next(path.stem for path in self._arm_records() if path.stem not in seen)
+                if reason is None:
+                    self._wait_for_lock(watch_id)
+                    self._release()
+                else:
+                    peer_steward._write_terminal_watch_receipt(
+                        watch_id, json.loads((self.watch_root / f"{watch_id}.json").read_text()), reason)
+                self.assertEqual(self._wait_for_receipt(watch_id)["state"], state)
+                return mark(*args, **kwargs)
+
+            with self.subTest(state=state), mock.patch.dict(os.environ, self._env("held"), clear=True), \
+                    mock.patch.object(peer_steward, "_mark_observed", grant), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = peer_steward.cmd_watch(peer_steward.build_parser().parse_args(["watch", self.target]))
+                self.assertEqual((rc, self._fields(out.getvalue())["state"]), (0, "armed"))
+                self.assertTrue(self._marked())
+            marker.unlink(missing_ok=True)
 
 
 class WorkerStartedRunnerWatchTest(_WatchMixin, unittest.TestCase):

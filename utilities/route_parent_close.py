@@ -863,6 +863,10 @@ def _drain_workflow(value, ledger, resources, grace, kill_wait):
         processes, observed = _workflow_processes(value["route"], ledger, value.get("workflow_processes", []))
         if not observed:
             return False
+        if not processes:
+            # An empty set stays empty under subtraction; skip the /proc-wide
+            # protected-record scan.
+            return True
         processes -= _protected(resources)
         if not processes:
             return True
@@ -930,6 +934,46 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
             continue
         agents.append((pid, start))
     return agents, observed, preserved
+
+
+def identity_unobservable(meta):
+    """True once an open row's identity can never be had from this observer.
+
+    The row names a namespace-local PID recorded from another PID namespace, no
+    host mapping gives an authoritative identity, every PID namespace the row
+    recorded has left the host (``namespace_gone``: nothing the attempt started
+    can be running anywhere, so an environment denied here cannot be its
+    descendant's), and a fresh, complete tag walk attributed nothing
+    (``observer-namespace-mismatch``). That is an exact fact, not a read that
+    may succeed next time: a recorded namespace still present (the child may
+    share this observer's PID space with an environment it denies for now), an
+    unverifiable namespace walk, a procfs read failure, a visible tagged
+    process, or any identity keeps the ordinary answer. Nothing is signalled on
+    the strength of this answer.
+    """
+    if DC.authoritative_process_identities(meta):
+        return False
+    current, recorded = DC.process_namespace_identity(), meta.get("pid_observer_ns", "")
+    if not current or not recorded or current == recorded or meta.get("pid_scope") != "namespace-local":
+        return False
+    if DC.namespace_gone(meta) != "extinct":
+        return False
+    # A caller's shared snapshot may predate a process born meanwhile.
+    with DC.process_table_scan_scope(fresh=True):
+        probe = DC.attempt_tagged_descendants(meta)
+    return probe.state == "unverifiable" and probe.reason == "observer-namespace-mismatch"
+
+
+def unobservable_pending(result):
+    """True when every attempt a pending close waits for is confirmed unobservable.
+
+    Re-judging such a close only reproduces the same answer, so a watcher may
+    stop asking. A close that also waits on a workflow, a resource, or an
+    attempt whose identity can still be read is not covered.
+    """
+    pending = (result or {}).get("pending_attempts") or []
+    return bool(pending) and (result or {}).get("state") == "termination-pending" \
+        and set(pending) <= set(result.get("unobservable_attempts") or [])
 
 
 def _agent_processes(meta, resources, *, terminal=False):
@@ -1053,7 +1097,8 @@ def owner_continuation_processes(meta, jobs):
     if remaining.state == "populated":
         return DC.ProcessQuiescence("live", "attempt-descendant-live", remaining.members[0][0]), []
     if remaining.state != "empty":
-        return DC.ProcessQuiescence("unverifiable", "attempt-descendant-unverifiable"), []
+        return DC.ProcessQuiescence("unverifiable", "attempt-descendant-unverifiable",
+                                    blocker=getattr(remaining, "blocker", "")), []
     # Locations are recovery context, not another admission condition. Only
     # records with actually preserved positive identities appear in this list.
     records = {}
@@ -1079,9 +1124,13 @@ def _signal(pid, start, signum):
 
 
 def _non_resource_targets(meta, identity, candidates):
+    # ``identity`` is None only for a pid-less row with no recorded leader
+    # to anchor birth order to; the exact tagged census (and the exact
+    # pid+start revalidation in ``_signal``) is the anchor then.
+    expected_start = int(identity.expected_start) if identity is not None else 0
     targets = []
     for pid, start in candidates:
-        if not start.isdigit() or int(start) < int(identity.expected_start):
+        if not start.isdigit() or int(start) < expected_start:
             continue
         try:
             env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
@@ -1102,6 +1151,10 @@ def reap_terminal_descendants(jobs, fields, *, grace=0.3, kill_wait=0.5):
 
     This is shared by the post-exit watcher and terminal reconcile. A result
     alone cannot stop a live leader, and a tag never grants group-wide signals.
+    A pid-less never-launched row (no leader was ever claimed, e.g. a
+    pre-launch probe timed out) has no identity to anchor to, but its probe
+    can still leave a tagged setsid survivor; that exact tagged census is
+    then the target set, still bounded and still resource-preserving.
     """
     from codex_dispatch_terminal import terminal_envelope_observed
 
@@ -1109,16 +1162,24 @@ def reap_terminal_descendants(jobs, fields, *, grace=0.3, kill_wait=0.5):
     if not DC.attempt_scan_namespace_authority(meta):
         return
     identities = DC.authoritative_process_identities(meta)
-    if not identities:
+    identity = identities[0] if identities else None
+    if identity is None and (meta.get("pid") or meta.get("pid_host")):
+        # A leader was recorded but is not authoritative from here: keep
+        # failing closed instead of guessing from the tag census alone.
         return
-    identity = identities[0]
-    visible, birth, state = DC.process_observation(identity.pid)
-    if visible == "inaccessible" or (visible == "present" and birth == identity.expected_start and state != "Z"):
-        return
+    if identity is not None:
+        visible, birth, state = DC.process_observation(identity.pid)
+        if visible == "inaccessible" or (visible == "present" and birth == identity.expected_start and state != "Z"):
+            return
     route = {"route_id": meta.get("owner_route_id") or meta.get("route_id") or meta["attempt_id"],
              "route_hash": meta.get("owner_route_hash") or meta.get("route_hash", "")}
     path = Path(meta.get("owner_route_file") or meta.get("route_file") or fields[3])
     resources = known_resources(route, path, jobs, {meta["attempt_id"]})
+    # The pid-less branch classifies against this one snapshot (the same
+    # snapshot known_resources already took); recomputing it per pass only
+    # re-walks every resource branch without new evidence.
+    preserved_identities = (
+        set(_protected_records(resources)) if identity is None else set())
     deadline, sent = time.monotonic() + grace + kill_wait, set()
     while True:
         current = _rows(jobs, {meta["attempt_id"]}).get(meta["attempt_id"])
@@ -1126,21 +1187,33 @@ def reap_terminal_descendants(jobs, fields, *, grace=0.3, kill_wait=0.5):
             return  # A successor/result writer changed the selected row.
         if fields[1] not in {"done", "killed", "cancelled"} and not terminal_envelope_observed(meta.get("log_file")):
             return
-        visible, birth, state = DC.process_observation(identity.pid)
-        if visible == "inaccessible" or (visible == "present" and birth == identity.expected_start and state != "Z"):
-            return
+        if identity is not None:
+            visible, birth, state = DC.process_observation(identity.pid)
+            if visible == "inaccessible" or (visible == "present" and birth == identity.expected_start and state != "Z"):
+                return
         tagged = DC.attempt_tagged_descendants(meta)
         if tagged.state != "populated":
             return
-        # Reuse the complete parent-close decision, including uncertain
-        # resource namespaces and branches born during this drain pass.
-        agents, observed = _agent_processes(meta, resources)
+        if identity is None:
+            # No leader anchor exists, and _classify_agent_processes would
+            # assume a never-launched row ran nothing -- the populated
+            # tagged census just disproved that. Take the tagged members
+            # minus the classified preserved resource identities; the env
+            # resource filter in _non_resource_targets still applies.
+            agents = [(pid, start) for pid, start, state in tagged.members
+                      if state != "Z" and (pid, start) not in preserved_identities]
+            observed = True
+        else:
+            # Reuse the complete parent-close decision, including uncertain
+            # resource namespaces and branches born during this drain pass.
+            agents, observed = _agent_processes(meta, resources)
         if not observed:
             return
         owned = set(agents)
         targets = _non_resource_targets(meta, identity, [
             (pid, start) for pid, start, state in tagged.members
-            if state != "Z" and pid != identity.pid and (pid, start) in owned])
+            if state != "Z" and (identity is None or pid != identity.pid)
+            and (pid, start) in owned])
         if not targets:
             return
         escalated = time.monotonic() >= deadline - kill_wait
@@ -1336,6 +1409,7 @@ def continue_close(value, *, jobs=None, grace=0.3, kill_wait=0.5, attempt_id=Non
     protected_resources = list(protected.values())
     rows = _rows(jobs, set(value["attempts"]))
     pending = []
+    unobservable = []
     # Reconstruct annotations after a crash between durable intent and registry.
     for aid in value["attempts"]:
         if aid not in rows:
@@ -1400,6 +1474,9 @@ def continue_close(value, *, jobs=None, grace=0.3, kill_wait=0.5, attempt_id=Non
             time.sleep(0.02)
         if not settled:
             pending.append(aid)
+            # Nothing was signalled for this row and its identity cannot be had here.
+            if fields[1] in OPEN and not sent and identity_unobservable(meta):
+                unobservable.append(aid)
     if not _drain_workflow(value, ledger, protected_resources, grace, kill_wait):
         pending.append("workflow:" + route["route_id"])
     resource_pending = (_stop_resources(value, resources, protected_resources, ledger) if stop_resources else set())
@@ -1421,7 +1498,8 @@ def continue_close(value, *, jobs=None, grace=0.3, kill_wait=0.5, attempt_id=Non
             pending.append("resource:" + resource["run_id"])
     if pending:
         return {"state": "termination-pending", "reason": NOTE, "pending_attempts": pending,
-                "resources": resource_states}
+                "resources": resource_states,
+                **({"unobservable_attempts": unobservable} if unobservable else {})}
     with ledger.lock():
         prior = settled_result(route, ledger)
         if prior:

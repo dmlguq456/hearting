@@ -777,10 +777,12 @@ def codex_pane_for_session(sid: str, cwd: str = "", source: str = "") -> str:
 
 
 def resolve_seat(harness: Optional[str], cwd=None, env=None, sid: Optional[str] = None,
-                 source: str = "", *, project: bool = True, hook: bool = False) -> Seat:
+                 source: str = "", *, project: bool = True, hook: bool = False,
+                 pid: Optional[int] = None) -> Seat:
     """The pane, native or project seat; ``project=False`` skips the project key (an empty one).
     ``hook``: the caller is the runtime's own hook for ``sid`` (a Codex daemon hook carries no
-    thread id of its own; see ``pane_ownership.codex_caller_binding``)."""
+    thread id of its own; see ``pane_ownership.codex_caller_binding``). ``pid``: the pane proof
+    runs as this process (``verified_pane``), not as the caller."""
     env = os.environ if env is None else env
     live_caller = env is os.environ
     # Outside Herdr, the caller's tmux pane is the hint; the same live proof decides.
@@ -821,13 +823,13 @@ def resolve_seat(harness: Optional[str], cwd=None, env=None, sid: Optional[str] 
     if (live_caller or harness != "codex") and not endpoint_unproven:
         hint = pane
         pane = verified_pane(pane, harness, sid, executable=_herdr_executable(),
-                             server=server, socket_path=socket_path)
+                             server=server, socket_path=socket_path, pid=pid)
         tmux_hint = terminal_tmux_pane(env)
         if not pane and tmux_hint and tmux_hint != hint:
             # A tmux server started under herdr hands its panes a herdr pane id that is not
             # theirs; the pane's own tmux hint gets the same live proof.
             hint, pane = tmux_hint, verified_pane(tmux_hint, harness, sid, executable=_herdr_executable(),
-                                                  server=server, socket_path=socket_path)
+                                                  server=server, socket_path=socket_path, pid=pid)
         if steps:
             steps.update(pane_hint=steps["pane_hint"] or bool(hint), verified_pane=pane or "")
     if pane:
@@ -3458,9 +3460,16 @@ def _bound_delivery_source(prompt_text: str, sid: str) -> str:
         return ""
 
 
+# Each envelope form peer-message's ``prompt_origin`` accepts contains one of these
+# literals: the `(peer-from:` / `(runtime-from:` trailer, a form-2 display text's
+# `↳ ` line or `— ` tail, Claude's `<cross-session-message`. A prompt with none of
+# them has no origin, so the reader (about 45 modules) is not loaded for it.
+_TRANSFER_PROMPT_MARKS = ("-from:", "↳ ", "— ", "<cross-session-message")
+
+
 def _current_request_origin(prompt_text: str, harness: str, sid: str) -> Optional[dict]:
     """Use the common transfer reader on this prompt only; never search nearby receipts."""
-    if not prompt_text:
+    if not isinstance(prompt_text, str) or not any(mark in prompt_text for mark in _TRANSFER_PROMPT_MARKS):
         return None
     try:
         import importlib.util
@@ -3672,6 +3681,28 @@ def previous_transcript_line(harness: str, sid: str, location, t=None) -> str:
     return t("tidy.card.previous", harness=harness, sid=sid[:8], detail=detail)
 
 
+def _board_line(card: dict, t) -> str:
+    """12-08: the project's memo board, when it stands: one line. 12-09 (sian SIAN-PANEL-BOARD-SKIM-1209 §3.4): its rule and the
+    command that shows and writes it in place of its path, and what runs over now (the board read by the panel's one rule)."""
+    try:
+        tools = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        from fleet import session_board
+        from fleet.collectors.project_status import artifact_root
+        root = artifact_root(str(card.get("cwd") or "")) if card.get("cwd") else None
+        parts = session_board.read_parts(root) if root else None
+        if parts is None:
+            return ""
+        tally = session_board.counts(parts)
+        said = " · ".join(t(name, n=tally[key]) for key, name in (("over", "fleet.board.over"), ("hidden", "fleet.board.hidden"))
+                          if tally[key])
+        return "\n" + t("tidy.card.board", cells=session_board.LINE_CELLS, items=session_board.PART_ITEMS,
+                        now=" · " + t("tidy.card.board_now", said=said) if said else "")
+    except Exception:  # noqa: BLE001 -- the card is injected without the line
+        return ""
+
+
 def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
                          previous_transcript: Optional[dict] = None) -> str:
     """Card text within ``cap`` UTF-8 bytes; guidance is part of the fixed header."""
@@ -3680,7 +3711,7 @@ def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
     prefix = t("tidy.card.prefix", stamp=stamp, ago=_ago(now - float(card.get("authored_at_epoch") or now), t))
     identity = f" · {_card_author_label(card)}"
     header = f"{prefix}{identity}\n{t('tidy.card.first_reply', fields='·'.join(CARD_FIXED_FIELDS))}"
-    footer = t("tidy.card.full_card", path=card_path)
+    footer = t("tidy.card.full_card", path=card_path) + _board_line(card, t)
     previous_line = ""
     if isinstance(previous_transcript, dict):
         previous_line = previous_transcript_line(

@@ -9,6 +9,7 @@ import shutil
 import sys
 import subprocess
 import tempfile
+import time
 import unittest
 import unittest.mock
 from contextlib import ExitStack
@@ -543,7 +544,8 @@ setInterval(() => {}, 1000);
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the TUI identity bridge")
     def test_pane_header_is_projected_once_per_selection_and_once_per_idle(self):
         # OpenCode 2's server plugin cannot prove its TUI, so this TUI asks the shared
-        # projector for its own header: when the selection moves and on idle, nothing else.
+        # projector for its own header: when the selection moves and when its turn ends
+        # (V1 session.idle, V2 the data stream's session.execution.* end), nothing else.
         source = ROOT / "adapters/opencode/tui/hearting-tui-identity.ts"
         script = r'''import { pathToFileURL } from "node:url";
 import { readFileSync, existsSync } from "node:fs";
@@ -554,10 +556,16 @@ const fire = (type, properties = {}) => (handlers[type] || []).forEach((fn) => f
 const lifecycle = { onDispose: () => {} };
 const route = { current: { name: "session", params: { sessionID: "ses_one" } } };
 const v2 = process.env.HEARTING_API === "v2";
+// OpenCode 2's TUI ends a turn on its data stream (2.0.32 carries no bus session.idle).
+const listeners = [];
+const data = { listen: (fn) => { listeners.push(fn); return () => {}; } };
+const emit = (type, payload) => listeners.forEach((fn) => fn({ details: { type, data: payload } }));
 const api = v2
   ? { ui: { router: { current: () => ({ type: "session", sessionID: route.current.params.sessionID }) } },
-      event: events, lifecycle }
+      event: events, data, lifecycle }
   : { route, event: events, lifecycle, slots: { register: () => {} } };
+const turnEnd = (sid, type = "session.execution.succeeded") =>
+  v2 ? emit(type, { sessionID: sid }) : fire("session.idle", { sessionID: sid });
 if (v2) plugin.default.setup(api); else await plugin.default.tui(api);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const calls = () => existsSync(process.env.HEARTING_PROJECTION_LOG)
@@ -567,13 +575,16 @@ const seen = [];
 seen.push(await settle(1));                                   // selection recorded
 fire("message.updated"); fire("session.status", { sessionID: "ses_one" }); await wait(300);
 seen.push(calls().length);                                    // same selection again: none
-fire("session.idle", { sessionID: "ses_other" });
-await wait(300); seen.push(calls().length);                  // another session's idle: none
-fire("session.idle", { sessionID: "ses_one" });
-seen.push(await settle(2));                                   // own idle: one
+turnEnd("ses_other");
+if (v2) { emit("session.execution.started", { sessionID: "ses_one" }); fire("session.idle", { sessionID: "ses_one" }); }
+await wait(300); seen.push(calls().length);                  // another session's turn end, a start: none
+turnEnd("ses_one");
+seen.push(await settle(2));                                   // own turn end: one
 route.current = { name: "session", params: { sessionID: "ses_two" } };
 fire("tui.session.select", { sessionID: "ses_two" });
 seen.push(await settle(3));                                   // selection moved: one more
+turnEnd("ses_two", "session.execution.interrupted");
+seen.push(await settle(4));                                   // an interrupted turn ends too: one
 route.current = { name: "home", params: {} };
 fire("session.deleted", { info: { id: "ses_two" } }); await wait(300);
 seen.push(calls().length);                                    // cleared selection: none
@@ -599,10 +610,10 @@ process.exit(0);
                          "HEARTING_PROJECTION_LOG": str(log)})
                 self.assertEqual(done.returncode, 0, done.stderr)
                 result = json.loads(done.stdout.strip().splitlines()[-1])
-                self.assertEqual(result["seen"], [1, 1, 1, 2, 3, 3], api)
+                self.assertEqual(result["seen"], [1, 1, 1, 2, 3, 4, 4], api)
                 self.assertEqual(result["calls"], [
                     ["--harness", "opencode", "--session-id", sid, "--no-report-session"]
-                    for sid in ("ses_one", "ses_one", "ses_two")], api)
+                    for sid in ("ses_one", "ses_one", "ses_two", "ses_two")], api)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the TUI identity bridge")
     def test_tui_teardown_clears_the_selected_sessions_wait_only(self):
@@ -646,6 +657,110 @@ dispose();
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertFalse((waits / "opencode" / "ses_nativeBridge123.json").exists(), api)
                 self.assertTrue((waits / "opencode" / "ses_otherPane456.json").exists(), api)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the TUI identity bridge")
+    def test_tui_dispose_alone_writes_no_receipt_but_process_exit_does(self):
+        # Plugin dispose also runs for deactivation/hot reload while the TUI
+        # process lives on (tools/install/runtime_activation.py), so dispose
+        # alone — and same-process reactivation after it — must leave no
+        # steward end receipt. The receipt lands only after the process
+        # itself exits, through the detached watcher
+        # (utilities/opencode_tui_exit.py) into the hook's SessionEnd path.
+        from peer_steward_base import peer_message
+        source = ROOT / "adapters/opencode/tui/hearting-tui-identity.ts"
+        script = r'''import { pathToFileURL } from "node:url";
+import { writeFileSync } from "node:fs";
+const plugin = await import(pathToFileURL(process.env.HEARTING_PLUGIN));
+const sid = "ses_nativeBridge123";
+let dispose;
+const events = { on: () => () => {} };
+const lifecycle = { onDispose: (fn) => { dispose = fn; } };
+const api = process.env.HEARTING_API === "v2"
+  ? { ui: { router: { current: () => ({type: "session", sessionID: sid}) } },
+      event: events, lifecycle }
+  : { route: { current: {name: "session", params: {sessionID: sid}} },
+      event: events, lifecycle, slots: {register: () => {}} };
+if (process.env.HEARTING_API === "v2") plugin.default.setup(api);
+else await plugin.default.tui(api);
+dispose();
+// Hot reload: a new generation activates in the same, still-living process.
+if (process.env.HEARTING_API === "v2") plugin.default.setup(api);
+else await plugin.default.tui(api);
+writeFileSync(process.env.HEARTING_READY, "ready");
+setInterval(() => {}, 1000);
+'''
+        quiet = ("AGENT_SESSION_ROLE", "AGENT_DISPATCH_CHILD", "AGENT_DISPATCH_DEPTH",
+                 "OPENCODE_DISPATCH_SLUG", "FLEET_TITLE_REFRESH", "MEM_DISTILL")
+        selected, other = "ses_nativeBridge123", "ses_otherPane456"
+        with tempfile.TemporaryDirectory(prefix="opencode-identity-end-") as temporary:
+            root = Path(temporary)
+            for api in ("v1", "v2"):
+                entry = root / (api + ".mjs")
+                shutil.copyfile(source, entry)
+                state = root / ("state-" + api)
+                waits = root / ("waits-" + api)
+                ledger = root / ("ledger-" + api)
+                state.mkdir()
+                marker_dir = ledger / "peer-steward" / "opencode"
+                marker_dir.mkdir(parents=True)
+                for sid in (selected, other):
+                    (marker_dir / (sid + ".json")).write_text(json.dumps(
+                        {"harness": "opencode", "session_id": sid, "targets": {}}))
+                env = {key: value for key, value in os.environ.items() if key not in quiet}
+                ready = root / ("ready-" + api)
+                child_env = {**env, "XDG_STATE_HOME": str(state),
+                             "FLEET_INTERACTION_STATE_DIR": str(waits),
+                             "AGENT_HOME": str(ROOT),
+                             "AGENT_PEER_LEDGER_ROOT": str(ledger),
+                             "HEARTING_PLUGIN": str(entry), "HEARTING_API": api,
+                             "HEARTING_READY": str(ready)}
+                marker_path = marker_dir / (selected + ".json")
+                proc = subprocess.Popen(
+                    [shutil.which("node"), "--input-type=module", "-e", script],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, env=child_env)
+                try:
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline and not ready.exists() and proc.poll() is None:
+                        time.sleep(0.05)
+                    self.assertTrue(ready.exists(), api)
+                    self.assertIsNone(proc.poll(), api)
+                    # Dispose + same-process reactivation: no receipt yet.
+                    self.assertNotIn("session_end", json.loads(marker_path.read_text()), api)
+                    # Real process exit: the watcher writes the receipt.
+                    proc.terminate()
+                    proc.wait(timeout=15)
+                    deadline = time.monotonic() + 15
+                    marker = {}
+                    while time.monotonic() < deadline:
+                        marker = json.loads(marker_path.read_text())
+                        if marker.get("session_end", {}).get("reason") == "tui-exited":
+                            break
+                        time.sleep(0.1)
+                    self.assertEqual(marker.get("session_end", {}).get("reason"), "tui-exited", api)
+                    with unittest.mock.patch.dict(os.environ, {"AGENT_PEER_LEDGER_ROOT": str(ledger)}):
+                        self.assertEqual(peer_message.steward_marker_path("opencode", selected), marker_path)
+                        self.assertEqual(peer_message.steward_session_end_proof("opencode", selected), "ended", api)
+                    self.assertFalse((waits / "opencode" / (selected + ".json")).exists(), api)
+                    self.assertNotIn("session_end", json.loads((marker_dir / (other + ".json")).read_text()), api)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=15)
+                # A second SessionEnd write (the session.deleted path) overwrites
+                # the receipt and keeps the same ended proof.
+                second = subprocess.run(
+                    [sys.executable, str(ROOT / "hooks" / "fleet-interaction-state.py"),
+                     "clear", "--harness", "opencode"],
+                    input=json.dumps({"session_id": selected, "scope": "session",
+                                      "hook_event_name": "SessionEnd", "reason": "session.deleted"}),
+                    capture_output=True, text=True, timeout=30, env=child_env)
+                self.assertEqual(second.returncode, 0, second.stderr)
+                marker = json.loads(marker_path.read_text())
+                self.assertEqual(marker.get("session_end", {}).get("reason"), "session.deleted", api)
+                with unittest.mock.patch.dict(os.environ, {"AGENT_PEER_LEDGER_ROOT": str(ledger)}):
+                    self.assertEqual(peer_message.steward_session_end_proof("opencode", selected), "ended", api)
+                self.assertNotIn("session_end", json.loads((marker_dir / (other + ".json")).read_text()), api)
 
 
 class StartedOnIsNotProofTest(unittest.TestCase):

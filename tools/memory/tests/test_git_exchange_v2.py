@@ -515,6 +515,104 @@ class BareGitExchangeTest(unittest.TestCase):
         with self.assertRaises(Exception):
             exchange_fetch_validate(exchange)
 
+    def test_macos_bare_init_config_keys_are_accepted_and_others_still_rejected(self):
+        import git_exchange_v2
+
+        op = self._op(REPLICA_A, "record-macos", "macos exchange")
+        # macOS ``git init --bare`` writes these two keys into the config.
+        exchange_root = init_bare(self.root / "macos-init.git")
+        for key in ("core.ignorecase", "core.precomposeunicode"):
+            git(exchange_root, "--git-dir", str(exchange_root), "config", key, "true")
+        exchange = new_exchange(exchange_root, self.remote, REF)
+        result = exchange_publish(exchange, [op])
+        self.assertEqual(result.confirmed, (op["op_id"],))
+
+        git(exchange_root, "--git-dir", str(exchange_root), "config",
+            "core.precomposeunicode", "false")
+        exchange_fetch_validate(exchange)
+        config = exchange_root / "config"
+        accepted = config.read_bytes()
+        for key, value in (("core.ignorecase", "maybe"), ("core.sharedRepository", "group")):
+            with self.subTest(key=key, value=value):
+                git(exchange_root, "--git-dir", str(exchange_root), "config", key, value)
+                with self.assertRaisesRegex(git_exchange_v2.ExchangeError,
+                                            f"not allowlisted: {key.lower()}$"):
+                    exchange_fetch_validate(exchange)
+                config.write_bytes(accepted)
+
+    def test_torn_fetched_ref_is_discarded_and_the_fetch_recovers(self):
+        import git_exchange_v2
+
+        op_a = self._op(REPLICA_A, "record-torn-a", "before power loss")
+        op_b = self._op(REPLICA_B, "record-torn-b", "after power loss")
+        exchange_root = self.root / "torn-fetch.git"
+        exchange = new_exchange(exchange_root, self.remote, REF)
+        exchange_publish(exchange, [op_a])
+        exchange_publish(new_exchange(self.root / "peer.git", self.remote, REF), [op_b])
+        fetched = exchange_root.joinpath(*git_exchange_v2.FETCH_REF.split("/"))
+        for torn in (b"", b"0123abc", b"\x00" * 41):
+            with self.subTest(torn=torn):
+                fetched.parent.mkdir(parents=True, exist_ok=True)
+                fetched.write_bytes(torn)
+                snapshot = exchange_fetch_validate(exchange)
+                self.assertEqual(
+                    set(snapshot.raw_objects),
+                    {operation_path(op_a["op_id"]), operation_path(op_b["op_id"])},
+                )
+                self.assertEqual(fetched.read_text().strip(), snapshot.tip)
+
+    def test_broken_evidence_ref_is_named_kept_and_not_called_offline(self):
+        import git_exchange_v2
+
+        op = self._op(REPLICA_A, "record-evidence", "evidence refs")
+        exchange_root = self.root / "broken-evidence.git"
+        exchange = new_exchange(exchange_root, self.remote, REF)
+        exchange_publish(exchange, [op])
+        later = self._op(REPLICA_A, "record-evidence-later", "render after a crash")
+        cases = (
+            (git_exchange_v2.INTEGRATION_REF, "integration-ref-broken", exchange_fetch_validate),
+            (git_exchange_v2.GUARD_REF, "remote-guard-ref-broken", exchange_fetch_validate),
+            (git_exchange_v2.RENDERED_REF, "rendered-ref-broken",
+             lambda item: exchange_publish(item, [later])),
+        )
+        for ref, check, action in cases:
+            with self.subTest(ref=ref):
+                path = exchange_root.joinpath(*ref.split("/"))
+                original = path.read_bytes()
+                path.write_bytes(b"")
+                with self.assertRaises(git_exchange_v2.ExchangeError) as caught:
+                    action(exchange)
+                self.assertNotIsInstance(caught.exception,
+                                         git_exchange_v2.ExchangeUnavailable)
+                self.assertEqual(caught.exception.check, check)
+                label = git_exchange_v2.failure_label(caught.exception)
+                self.assertRegex(label, rf"^{check} at (?:~/…|/…)$")
+                self.assertNotIn(str(self.root), label)
+                self.assertEqual(path.read_bytes(), b"")
+                path.write_bytes(original)
+
+    def test_local_fault_names_exchange_failures_and_leaves_transport_alone(self):
+        import git_exchange_v2
+
+        cases = (
+            (b"warning: ignoring broken ref refs/hearting/memory/v2/rendered\n",
+             "rendered-ref-broken"),
+            (b"fatal: bad object refs/heads/stray\n", "exchange-ref-broken"),
+            (b"error: cannot lock ref 'refs/hearting/memory/v2/fetched': Unable to create "
+             b"'/home/someone/x.git/refs/hearting/memory/v2/fetched.lock': File exists.\n",
+             "exchange-ref-locked"),
+            (b"error: unable to create temporary file: No space left on device\n",
+             "exchange-not-writable"),
+            (b"remote: fatal: bad object refs/heads/x\nfatal: early EOF\n", None),
+            (b"ssh: connect to host example.invalid port 22: Connection refused\n"
+             b"fatal: Could not read from remote repository.\n", None),
+            (b"fatal: unable to access 'https://example.invalid/m.git/': "
+             b"Could not resolve host: example.invalid\n", None),
+        )
+        for stderr, token in cases:
+            with self.subTest(stderr=stderr):
+                self.assertEqual(git_exchange_v2._local_fault(stderr), token)
+
     def test_exchange_local_instead_of_cannot_redirect_explicit_remote(self):
         import git_exchange_v2
 

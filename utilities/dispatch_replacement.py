@@ -149,15 +149,21 @@ def registry_text(jobs):
 
 def _rows(lines):
     """Registry rows by attempt id. Callers re-read the same registry many times in one
-    process, so the last parse is reused for identical content; each call gets copies.
-    The memo keeps each row's line index, not a second split copy of every line: a
-    resident observer would otherwise hold the whole registry text twice."""
+    process (a deliver pass alone asks a claim's disposition, its projection and its
+    recovery state for the same generation), so the last parse is reused while the
+    lines are unchanged: the identical lines object -- ``registry_text`` under one
+    read scope or one cached registry view, whose stat signature already kept the
+    file from being read again -- hits at once, and equal fresh lines hit by
+    content. Each call gets copies of the cached fields and metadata, so a caller
+    mutating what it received cannot pollute the memo (values are strings), and the
+    same lines always answer the same rows. The memo holds the one last generation
+    only; the next different generation replaces it."""
     lines = tuple(lines)
     key, cached = _ROWS_MEMO
-    if cached is None or key != lines:
-        cached = _parse_rows(lines, keep_fields=False)
+    if cached is None or (key is not lines and key != lines):
+        cached = _parse_rows(lines)
         _ROWS_MEMO[:] = [lines, cached]
-    return {aid: (lines[index].split('\t'), dict(meta)) for aid, (index, meta) in cached.items()}
+    return {aid: (list(fields), dict(meta)) for aid, (fields, meta) in cached.items()}
 
 
 _REGISTRY_ROWS_MEMO = [None, None, None]
@@ -302,6 +308,8 @@ def seal_launch_input(args, harness: str, task: str) -> str:
     }
     if getattr(args, 'replacement_retry_brief', ''):
         payload['retry_brief'] = args.replacement_retry_brief
+    if getattr(args, 'child_correction_refs', None):
+        payload['correction_refs'] = args.child_correction_refs
     # The temp folder a non-Git start chose; recovery reuses only this value
     # (`dispatch_wrapper_common.recorded_worker_temp_dir`). Absent otherwise.
     if getattr(args, 'worker_temp_dir', ''):
@@ -486,6 +494,15 @@ def _frame_rule_top(jobs, meta):
     return not (pin.get('model') or pin.get('effort'))
 
 
+def _frame_model_pinned(meta):
+    """Did the frame leg's route parent pin a model? Its relaunch runs that model, never a lower one."""
+    try:
+        route = _read(Path(meta['route_file'])) or {}
+    except (KeyError, DC.DispatchContractError):
+        return False
+    return route.get('route_id') == meta.get('route_id') and bool(route_authority.selection_pin_rows(route).get('frame', {}).get('model'))
+
+
 def _frame_pair_rotation_verified(jobs, meta):
     """Verify the exact launch input and sibling behind a rotated alternative."""
     if (meta.get('worker_type') != 'frame' or meta.get('dispatch_depth') != '1'
@@ -613,6 +630,25 @@ def created_as(jobs, meta):
     return str(((record or {}).get('proof') or {}).get('death_kind') or '')
 
 
+def observed_retry_spent(jobs, meta, *, lines=None):
+    """Count the observation across replacements since the last answer or gate release."""
+    rows, seen = None, set()
+    while True:
+        kind = created_as(jobs, meta)
+        if kind == OBSERVED:
+            return True
+        if kind in {CORRECTED, 'parked'} or not (prior := meta.get('replacement_original_attempt_id')):
+            return False
+        if not kind or prior in seen:
+            return True  # a missing claim or cycle cannot renew the allowance
+        if rows is None:
+            rows = registry_rows(jobs) if lines is None else _rows(lines)
+        if prior not in rows:
+            return True
+        seen.add(prior)
+        meta = rows[prior][1]
+
+
 def death_kind(fields, meta, *, jobs=None, lines=None):
     return route_authority._replacement_kind(fields[1], meta, jobs=jobs, lines=lines)
 
@@ -704,7 +740,9 @@ def _blocked_handoff(fields, meta):
 
 def _process_error(proof, meta, attempt_id=None):
     """`replacement-process-<state>`; a live one says what is still alive."""
-    error = DC.DispatchContractError('replacement-process-'+proof.state, proof.reason)
+    blocker = getattr(proof, 'blocker', '')   # display only: the unreadable process the wait is on
+    error = DC.DispatchContractError('replacement-process-'+proof.state,
+                                     f"{proof.reason}:{blocker}" if blocker else proof.reason)
     error.next_action = 'same-command'
     error.retry_when = ('Once the exact owner and its unregistered children are seen to have exited '
                         '(registered resource runs may keep running).')
@@ -1439,6 +1477,14 @@ def _fixed_provider_refusal(kind, source):
             and refused_candidate(source) is not None)
 
 
+def _refusal_reselect(jobs, aid, source):
+    """A settled no-alternative refusal: the parent's next explicit start may run its exact claim
+    again with a new pin or model (the selector still leaves the refused pair out)."""
+    attention = _read(_directory(jobs) / "attention/by-source" / (_id(aid) + ".json")) or {}
+    return (refused_candidate(source) is not None
+            and (attention.get("attention") or {}).get("reason") == PROVIDER_REFUSAL_NO_ALTERNATIVE)
+
+
 def _provider_refusal_attention(source):
     return {"state": "needs-attention", "reason": PROVIDER_REFUSAL_NO_ALTERNATIVE,
             "source_attempt_id": source["attempt_id"], "node": source.get("route_node") or "__owner__",
@@ -1998,7 +2044,37 @@ def _completion_unobservable(node, retry_when):
     return waiting
 
 
-def _completion_unproven(route, node, marker, currency):
+def _review_input_revision_evidence(node, marker, marker_path):
+    """(producer, evidence, author) for a review whose input changed, or Nones.
+
+    The revision targets the producer node named by the review marker's
+    provenance; its evidence path comes from the producer's sibling marker
+    beside `marker_path`, and its author from the producer's recorded
+    evidence-change history when that observer was an attempt id.
+    """
+    producer = DC.review_input_producer_id(node, marker)
+    if producer is None or marker_path is None:
+        return producer, None, None
+    directory = Path(marker_path).parent
+    producer_path = directory / f"{producer}.json"
+    evidence = None
+    try:
+        producer_marker = json.loads(producer_path.read_text(encoding='utf-8'))
+        record = producer_marker.get('evidence') if isinstance(producer_marker, dict) else None
+        if isinstance(record, dict) and isinstance(record.get('path'), str):
+            evidence = record['path']
+    except (OSError, ValueError):
+        pass
+    author = None
+    for row in reversed(DC.evidence_change_history(producer_path, producer)):
+        observed_by = row.get('observed_by')
+        if isinstance(observed_by, str) and re.fullmatch(r"att-[A-Za-z0-9._:-]+", observed_by):
+            author = observed_by
+            break
+    return producer, evidence, author
+
+
+def _completion_unproven(route, node, marker, currency, marker_path=None):
     """A completed node's evidence judgement blocks reuse; retrying cannot change it.
 
     Carry the judgement and the existing supported action so the caller does
@@ -2016,8 +2092,23 @@ def _completion_unproven(route, node, marker, currency):
         error.next_step = (f"Completed node {node_id} reads {currency.state} ({currency.reason}); "
                            f"{DC.resource_stage_next_action(currency, node_id)}, then resume.")
         return error
-    action = DC.route_state_next_action(currency.reason, node_id, route.get('route_id'), node,
-                                        evidence=evidence or None)
+    if currency.reason == 'review-input-content-changed':
+        # The review's input changed after its PASS: name the producer
+        # revision that reopens it instead of a same-start retry.
+        producer, producer_evidence, author = _review_input_revision_evidence(
+            node, marker, marker_path)
+        if producer is None:
+            # No confirmed producer (e.g. a review of a sealed plan input):
+            # revising the review node itself always refuses, so keep the
+            # existing inspect guidance instead of naming that dead path.
+            action = '-'
+        else:
+            action = DC.route_state_next_action(
+                currency.reason, producer, route.get('route_id'), producer,
+                evidence=producer_evidence, producer=producer, author_attempt_id=author)
+    else:
+        action = DC.route_state_next_action(currency.reason, node_id, route.get('route_id'), node,
+                                            evidence=evidence or None)
     judged = (f"Completed node {node_id} reads {currency.state} ({currency.reason}); "
               "running the same start again cannot change that.")
     if action != '-':
@@ -2181,7 +2272,7 @@ def _reuse_snapshot(jobs, route, lines, *, proof=None, pinned=None):
         unfinished = DC.resource_stage_unsettled(currency)
         if (currency.state != 'current' and not superseded and not merge_unobservable
                 and not gates_off_edit and not reopened and not unfinished):
-            raise _completion_unproven(route, node, marker, currency)
+            raise _completion_unproven(route, node, marker, currency, marker_path=path)
         ready = DC.completion_attempt_readiness(route, node, marker, Path(jobs), registry_lines=lines)
         if ready.state != 'ready':
             raise DC.DispatchContractError('replacement-completion-unsettled', str(node['id']))
@@ -2415,6 +2506,7 @@ def validate_claim_source(jobs, lines, record, *, owned_launch=None):
         raise DC.DispatchContractError('replacement-claim-drift')
     rows = _rows(lines); prior = record['original_attempt_id']
     if (recovery_delivery_state(jobs, prior) == 'settled'
+            and not (prior in rows and _refusal_reselect(jobs, prior, rows[prior][1]))
             and not _identity_refusal_reentry(jobs, lines, prior, record, allow_registered=True,
                                               allow_launch_claimed=True, owned_launch=owned_launch)):
         raise DC.DispatchContractError('replacement-duty-settled')
@@ -2761,10 +2853,11 @@ def _command(jobs, record, source, replay):
     if prompt.is_symlink() or (not _write_once(prompt.parent,prompt,raw) and prompt.read_bytes()!=raw):
         raise DC.DispatchContractError('replacement-task-conflict')
     unit = source.get('capability') == 'unit'
-    if ((source.get('worker_type') == 'frame' or unit)
-            and (record.get('proof') or {}).get('death_kind') == 'capacity'):
+    kind = (record.get('proof') or {}).get('death_kind')
+    if (source.get('worker_type') == 'frame' or unit) and kind == 'capacity' or unit and kind == 'runtime':
         # Use the route's ordinary selector and the node's sealed profile, scope and role.
-        # A unit also uses the normal continuation session decision and the unfinished cycle.
+        # A unit also uses the normal continuation session decision and the unfinished cycle;
+        # after a provider refusal (its only `runtime` end) the selector leaves the refused pair out.
         command = [sys.executable, str(root/'utilities/dispatch-owner.py'), '--start',
                    '--route-evidence', record['route_file'], '--route-node', source['route_node'],
                    '--jobs', str(Path(jobs).resolve()), '--worktree', replay['worktree'],
@@ -2900,8 +2993,8 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
     from dispatch_allocation import allocation_for_profile, attempt_counts, effective_harness_weights
     from dispatch_capacity_evidence import harness_hold, usage_states
     _, route = _route(jobs, source.get('attempt_id'), source)
-    from model_profile import sealed_pin_harness
-    pin = sealed_pin_harness(route_authority.route_in_force(route), worker_type=source.get('worker_type'))
+    pinned = route_authority.selection_pin_rows(route).get(route_authority.pin_target(source.get('worker_type'))) or {}
+    pin = pinned.get('harness') or None
     harness = source.get('harness') or source.get('owner_harness')
     profile = source.get('model_profile')
     allocation = allocation_for_profile(route.get('dispatch_allocation') or {}, profile)
@@ -2914,9 +3007,10 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
         raise DC.DispatchContractError('explicit-adapter-disabled-by-user-policy', pin)
     if source.get('worker_type') == 'owner' or source.get('capability') == 'unit':
         # The ordinary selector judges the movable candidates. A pinned unit or owner
-        # waits at a real limit. Include the unit's model so model-scoped holds are visible.
+        # waits at a real limit. Include the unit's model so model-scoped holds are visible:
+        # a model pinned on that harness is the one the launch runs (route_selection_pin).
         if source.get('capability') == 'unit' and pin:
-            model = model or _candidate_unit_model(source, pin)
+            model = pinned.get('model') or model or _candidate_unit_model(source, pin)
         return harness_hold(jobs, pin, model=model, recheck=True) if pin else None
     if not harness:
         return None
@@ -2925,7 +3019,9 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
             return None  # the ordinary frame selector chooses an enabled checked target
         # This is the exact source's replay, already admitted on this route.
         # Its real usage hold still applies below.
-    hold = harness_hold(jobs, harness, model=model or source.get('model'), recheck=True)
+    # Ask for the model the replay runs: a model pinned on this harness comes first (route_selection_pin).
+    run_model = (pinned.get('model') if pin == harness else None) or model or source.get('model')
+    hold = harness_hold(jobs, harness, model=run_model, recheck=True)
     if hold:
         if allow_frame_peer and source.get('worker_type') == 'frame':
             peer_harness = _same_role_successful_frame_peer_harness(jobs, source)
@@ -3069,10 +3165,8 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
     if recovery_delivery_state(jobs, aid) == "settled":
         if not resume_capacity:
             return {"state": "not-applicable"}
-        attention = _read(_directory(jobs) / "attention/by-source" / (_id(aid) + ".json")) or {}
-        can_reselect = (refused_candidate(source) is not None
-                        and (attention.get("attention") or {}).get("reason") == PROVIDER_REFUSAL_NO_ALTERNATIVE)
-        if not can_reselect and not _identity_refusal_reentry(jobs, lines, aid, allow_registered=True):
+        if not _refusal_reselect(jobs, aid, source) and not _identity_refusal_reentry(
+                jobs, lines, aid, allow_registered=True):
             return {"state": "not-applicable"}
     unit = source.get('capability') == 'unit'
     if unit and not resume_capacity:
@@ -3105,7 +3199,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
             _, current_route = _route(jobs, aid, source)
             refused = refused_candidate(source) if kind in {"silent", "runtime"} else None
             if not resume_capacity and _fixed_provider_refusal(kind, source):
-                # A direct or batch replay has fixed launch inputs. Let the
+                # A direct replay has fixed launch inputs. Let the
                 # caller see the failed pair before it chooses a new placement.
                 return _provider_refusal_attention(source)
             try:
@@ -3119,7 +3213,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
             moved = (route_authority.moved_owner_harness(current_route, launch_input(jobs, aid, source).get('harness'))
                      if source.get('worker_type') == 'owner' else None)
             hold_source = {**source, 'harness': moved, 'model': None} if moved else source
-            hold = None if refused and source.get("worker_type") == "owner" else _capacity_hold(
+            hold = None if refused and (unit or source.get("worker_type") == "owner") else _capacity_hold(
                 jobs, hold_source, None if moved else _retry_model(source, kind),
                 allow_frame_peer=(kind == "capacity" and source.get("worker_type") == "frame"))
             if unit:
@@ -3158,9 +3252,8 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                         'harness': replacement_meta.get('harness'), 'requested_harness': pinned, 'detail': progress.detail,
                         'source_attempt_id': aid, 'node': source.get('route_node') or '__owner__'}
         replay = launch_input(jobs,aid,source)
-        from dispatch_replacement_batch import command as batch_command
         command = (_owner_command(jobs, record, source, replay) if source.get('worker_type') == 'owner'
-                   else batch_command(jobs, record, source, replay) or _command(jobs,record,source,replay))
+                   else _command(jobs,record,source,replay))
         env = dict(os.environ)
         # The old launcher reservation/owner tuple is not a grant for its successor.
         for key in list(env):
@@ -3236,7 +3329,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                 'attempt_id':replacement,'record':record,'launcher_exit':completed.returncode,
                 'launcher_diagnostic':'\n'.join(output.splitlines()[-20:]),
                 'source_attempt_id':aid,'node':source.get('route_node') or '__owner__'}
-        if completed.returncode == 64 and reason == 'replacement-launch-pending':
+        if completed.returncode in {64, 73} and reason == 'replacement-launch-pending':
             # Only the final structured check can establish this returned refusal;
             # selection traces and an earlier failed check are not its result.
             final_check = {}
@@ -3244,9 +3337,20 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                 key, separator, value = line.partition('=')
                 if separator and key == 'check':
                     final_check = {'check': value}
-                elif separator and final_check and key in {'reason', 'detail'}:
+                elif separator and final_check and key in {'reason', 'detail', 'attempt_id'}:
                     final_check[key] = value
-            if (final_check.get('check') == 'failed'
+            # A refusal before this exact attempt started (its own row closed never-launched,
+            # the same parent) keeps the existing wait its reason names; anything else stays pending.
+            proven = (completed.returncode == 73 and final_check.get('check') == 'failed'
+                      and final_check.get('reason') in {'admission-busy', 'handover-unreadable'}
+                      and final_check.get('attempt_id', replacement) == replacement
+                      and current and never_started(current[0][1], current[1]))
+            try:
+                proven = proven and route_authority.replacement_parent_matches(source, current[1], jobs, lineage=True)
+            except DC.DispatchContractError:
+                proven = False  # the parent cannot be read now: the current judgment (launch pending) waits
+            refusal = final_check.get('reason') if proven else None
+            if (completed.returncode == 64 and final_check.get('check') == 'failed'
                     and final_check.get('reason') == 'headless-main-session-only-model'):
                 result.update(
                     reason=final_check['reason'],
@@ -3256,6 +3360,15 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                         'before resuming the same replacement claim.')
                 if 'detail' in final_check:
                     result['detail'] = final_check['detail'][:240]
+            elif refusal == 'handover-unreadable':
+                wait = route_authority.lineage_unreadable_wait(current[1], jobs)
+                result.update(reason=wait.reason, next_action=wait.next_action,
+                              retry_when=wait.retry_when, detail=wait.detail[:240])
+            elif refusal == 'admission-busy' and source.get('worker_type') == 'owner':
+                result.update(reason='owner-launch-not-started', required_action='resume-later',
+                              launch_reason=refusal, next_step='The owner did not start (admission-busy); '
+                              'nothing ran and nothing failed. Run resume_command again later (after about '
+                              'a minute); it starts the owner again.')
         return result
     except (DC.DispatchContractError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         reason = getattr(exc,'reason','replacement-observation-unavailable')
@@ -3278,8 +3391,9 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
             return exhausted_attention(jobs, aid, source, family_record=family_record)
         result = {'state':'needs-attention','reason':reason,'source_attempt_id':aid,
                   'node': source.get('route_node') or '__owner__'}
-        if (reason.startswith('replacement-') or reason == 'pin-ignored-for-replacement') and getattr(exc,'detail',reason) != reason:
-            result['detail'] = str(exc.detail)[:240]
+        if ((reason.startswith('replacement-') or reason == 'pin-ignored-for-replacement'
+                or getattr(exc, 'retry_when', '')) and getattr(exc,'detail',reason) != reason):
+            result['detail'] = str(exc.detail)[:240]  # a typed wait names its record and cause
         elif not isinstance(exc, DC.DispatchContractError):
             result['detail'] = f'{type(exc).__name__}: {exc}'[:240]
         result.update(getattr(exc,'live',None) or {})
@@ -3690,6 +3804,17 @@ def recovery_instructions(args):
     if carried is not None:
         text += (f'{prior} was itself the continuation of {carried["original_attempt_id"]}; '
                  'what that continuation was given follows.\n')
+    # Every answer an earlier owner of this lineage was given stays binding for the work:
+    # the replacement seals the whole list once and renders it so the owner and its
+    # children read the same list from the same launch input.
+    lineage = _correction_lineage_refs(jobs, prior, lines,
+                                       skip_launch=prior if carried is not None else None)
+    if lineage:
+        if not hasattr(args, 'child_correction_refs'):
+            args.child_correction_refs = []
+        args.child_correction_refs[:0] = lineage
+        from dispatch_owner_input import child_correction_text
+        text += child_correction_text(jobs, prior, source, lineage)
     for claim, answered in ((record, prior), (carried, carried and carried['original_attempt_id'])):
         proof = carried_proof if claim is carried and pinned_continuation else (claim or {}).get('proof') or {}
         if proof.get('parked_gate'):
@@ -3701,7 +3826,9 @@ def recovery_instructions(args):
                          'ended BLOCKED and a person has answered it')
                 text += (f'The owner {answered} {ended}; '
                          'that answer is for this work.\n')
-            text += _correction_context(jobs, answered, proof)
+            if not hasattr(args, 'child_correction_refs'):
+                args.child_correction_refs = []
+            text += _correction_context(jobs, answered, proof, args.child_correction_refs)
     return text + CONTINUATION_WAIT_NOTE + retry_context
 
 
@@ -3756,18 +3883,68 @@ def _unstarted_replacement_claim(jobs, aid):
     return None
 
 
-def _correction_context(jobs, prior, proof):
+def _correction_lineage_refs(jobs, prior, lines, skip_launch=None):
+    """Correction refs every earlier owner of the replacement lineage holds, oldest first.
+
+    Walks the lineage `taken_over_turn` follows (`automatic_retry_of` /
+    `replacement_original_attempt_id`, at most 16 links) and collects, per earlier
+    owner, its sealed launch `correction_refs` and the route-parent corrections its
+    receipt recorded as delivered, so the replacement seals the whole list once and
+    its children keep what every generation was given. `skip_launch` drops one
+    owner's launch refs: a carried never-started predecessor's are exactly the
+    carried answers the framed correction section renders and seals itself."""
+    from dispatch_owner_input import _path, correction_receipt, correction_refs
+    rows = _rows(lines)
+    chain, seen, attempt = [], set(), prior
+    while attempt and attempt not in seen and len(seen) < 16:
+        seen.add(attempt)
+        row = rows.get(attempt)
+        if row is None:
+            break
+        chain.append((attempt, row[1]))
+        attempt = row[1].get('automatic_retry_of') or row[1].get('replacement_original_attempt_id')
+    refs, known = [], set()
+
+    def add(items):
+        for ref in items:
+            if tuple(ref) not in known:
+                known.add(tuple(ref))
+                refs.append(ref)
+
+    for attempt, meta in reversed(chain):   # oldest first
+        path = _path(jobs, attempt)
+        if meta.get('replacement_input_digest') and attempt != skip_launch:
+            try:
+                add(launch_input(jobs, attempt, meta).get('correction_refs') or [])
+            except (OSError, ValueError):
+                add([[str(_directory(jobs) / 'inputs' / (attempt + '.json')), "", ""]])
+        value = correction_receipt(path)
+        if value.get('schema_version') == 1 and value.get('attempt_id') == attempt:
+            add(correction_refs(path, [item for item in value.get('requests', [])
+                                       if item.get('from_route_parent') is True
+                                       and item.get('state') in ('accepted', 'turn-completed')]))
+    return refs
+
+
+def _correction_context(jobs, prior, proof, refs=None):
     """All currently unconsumed answers, after verifying the claim's pinned floor."""
-    from dispatch_owner_input import OwnerInput
-    retained = _retained_corrections(jobs, prior)
-    kept = {item['id']: item for item in retained}
+    from dispatch_owner_input import OwnerInput, _path, correction_refs, retained, unreadable_corrections
+    path, unreadable = _path(jobs, prior), set()
+    receipt = retained(jobs, prior, full=True, unreadable=unreadable)
+    # A claim that pinned answers must still be checked against them: an unreadable
+    # record cannot prove its digests, so it drifts exactly like a changed one.
+    if unreadable and not (proof.get('corrections') or []):
+        if refs is not None:
+            refs.append([str(path), "", ""])
+        return unreadable_corrections(unreadable)
+    kept = {item['id']: item for item in receipt}
     seen = {}
     for pinned in proof.get('corrections') or []:
         item = kept.get(pinned.get('id'))
         if item is None or item['digest'] != pinned.get('digest'):
             raise DC.DispatchContractError('replacement-correction-drift', str(pinned.get('id')))
     items = []
-    for item in retained:
+    for item in receipt:
         old = seen.get(item['id'])
         if old is not None:
             if old != item['digest']:
@@ -3775,6 +3952,8 @@ def _correction_context(jobs, prior, proof):
             continue
         seen[item['id']] = item['digest']
         items.append(item)
+    if refs is not None:
+        refs.extend(correction_refs(path, [item for item in items if item.get("from_route_parent") is True]))
     handoff = proof.get('handoff')
     if proof.get('source_result') == 'EXITED':
         return ('The previous owner exited before settlement. The correction below names the remaining work; '

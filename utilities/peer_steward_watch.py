@@ -2,6 +2,7 @@
 
 Split out of `peer-steward.py`, which re-exports every name defined here.
 """
+import contextlib
 import datetime
 import fcntl
 import hashlib
@@ -35,7 +36,7 @@ from peer_steward_base import (
 _WATCH_SCHEMA = 1
 _WATCH_STATES = _AGENT_STATES + (
     "timeout", "agent-not-found", "herdr-unavailable", "pane-exited",
-    "session-ended", "session-replaced", "steward-exited", "superseded",
+    "session-ended", "session-replaced", "steward-exited", "superseded", "released",
 )
 _JOIN_EXIT = {"timeout": 3, "agent-not-found": 2, "herdr-unavailable": 4,
               "pane-exited": 2, "session-ended": 0, "session-replaced": 0,
@@ -143,14 +144,33 @@ def _watch_paths(watch_id, root=None):
     )
 
 
-def _prepare_watch_notice(watch_id, arm, receipt):
+def watch_notice_lines(arm, receipt, more=False):
+    """What a watch's notice adds under its receipt line, one text for the three harnesses (a queued notice's body,
+    the OpenCode sweep's row): a panel watch's first says one more comes (``more``: its second watch stands), and
+    that second one (`told`), the last armed by itself, says no more come and how to watch on (12-09)."""
+    if more:
+        return ["The target may only have read its assignment notice; one more notice comes when its next work ends."]
+    if not ((arm or {}).get("told") and (receipt or {}).get("state") in {"idle", "done", "blocked"}):
+        return []
+    agent = (receipt or {}).get("agent") or (arm or {}).get("agent") or {}
+    address = (f"{agent['harness']}:{agent['session_id']}" if agent.get("harness") and agent.get("session_id")
+               else (arm or {}).get("target") or agent.get("name") or "unknown")
+    return [f"No more notices come on their own; to keep watching the target, run `hearting run peer-steward watch {address}`."]
+
+
+def _prepare_watch_notice(watch_id, arm, receipt, more=False):
     """Queue one stable exact-ref notice under the original steward identity."""
     steward = (arm or {}).get("steward") or {}
     steward_seat = (arm or {}).get("steward_seat") or {}
     harness, sid = steward.get("harness"), steward.get("session_id")
+    lines = watch_notice_lines(arm, receipt, more)
     if (arm or {}).get("wake") == "opencode":
         # The OpenCode plugin carries the receipt itself from the undelivered sweep; a queued
-        # self-notice would hide that receipt from the sweep and nothing would deliver it.
+        # self-notice would hide that receipt from the sweep and nothing would deliver it. What
+        # the notice adds rides that sweep's row (`notice_lines`), written beside the receipt.
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            current = _read_json(_watch_paths(watch_id).arm) or dict(arm or {})
+            _write_json_atomic(_watch_paths(watch_id).arm, {**current, "notice_lines": lines})
         return None
     if (harness not in {"claude", "codex", "opencode"}
             or not peer_message.usable_session_id(sid)
@@ -159,8 +179,8 @@ def _prepare_watch_notice(watch_id, arm, receipt):
         return None
     agent = (receipt or {}).get("agent") or (arm or {}).get("agent") or {}
     target = agent.get("name") or agent.get("session_id") or (arm or {}).get("target") or "unknown"
-    body = (f"[peer-steward] watch_id={watch_id} state={(receipt or {}).get('state', 'unknown')} "
-            f"target={target}; exact watch receipt is available")
+    body = "\n".join([f"[peer-steward] watch_id={watch_id} state={(receipt or {}).get('state', 'unknown')} "
+                      f"target={target}; exact watch receipt is available", *lines])
     sender = {"harness": harness, "session_id": sid}
     if steward.get("project"):
         sender["project"] = steward["project"]
@@ -173,7 +193,10 @@ def _prepare_watch_notice(watch_id, arm, receipt):
         if current.get("notice_transfer_ref") != transfer_ref:
             _write_json_atomic(_watch_paths(watch_id).arm,
                                {**current, "notice_transfer_ref": transfer_ref})
-        if (arm or {}).get("wake") == "queue":
+        # `none` that `auto` chose (no carrier where the watch was armed, a panel save) rides the
+        # same courier as `queue`; a watch armed with `--wake none` itself stays quiet.
+        wake = (arm or {}).get("wake")
+        if wake == "queue" or (wake == "none" and (arm or {}).get("wake_requested") == "auto"):
             _queue_watch_notice(transfer_ref, arm)
         return transfer_ref
     except Exception:  # noqa: BLE001 - status/reconnect remains the ordinary fallback
@@ -436,8 +459,10 @@ def _watch_monotonic_deadline(arm, *, wall=None, monotonic=None, boot_id=None):
         return None
 
 
-def _steward_seat(harness, sid):
+def _steward_seat(harness, sid, caller=None):
     """The caller's own pane/native seat, proved without asking Herdr about other panes.
+    ``caller``: the native TUI of a session-shell attachment already confirmed for ``sid`` (the
+    panel backend, no descendant of it, saves for its window); the pane proof runs as that TUI.
 
     Herdr is asked about one pane only: the caller's own, when the caller runs in a
     Herdr window (`HERDR_PANE_ID`). A tmux pane (`TMUX_PANE`) is read through tmux, and a
@@ -469,7 +494,7 @@ def _steward_seat(harness, sid):
             if not window:
                 return None
         import dispatch_seat_handover
-        seat = dispatch_seat_handover.pane_seat(harness=harness, sid=sid)
+        seat = dispatch_seat_handover.pane_seat(harness=harness, sid=sid, pid=caller)
         return seat.as_dict() if seat is not None and seat.kind in {"pane", "native"} else None
     except Exception:
         return None
@@ -611,6 +636,23 @@ def _read_json(path):
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def _publish_observation(paths, observation):
+    """Every observation write, one at a time under the watch's observation lock; a stale
+    non-terminal one never replaces a pending end request (retire, closed steward,
+    release). Returns what is stored."""
+    fd = _open_lock(paths.lock.with_name(paths.lock.stem + ".observation.lock"))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        current = _read_json(paths.observation)
+        if (isinstance(current, dict) and current.get("state") == "terminal_pending"
+                and observation.get("state") != "terminal_pending"):
+            return current
+        _write_json_atomic(paths.observation, observation)
+        return observation
+    finally:
+        os.close(fd)
 
 
 def _pid_identity_ok(pid, pid_start):
@@ -954,8 +996,7 @@ def _preserve_watch_native_result_unknown(paths, arm, result, reason):
         "native_wait": unknown_wait,
         "observed_ts": _utc_now(),
     })
-    _write_json_atomic(paths.observation, observation)
-    return unknown_wait, observation
+    return unknown_wait, _publish_observation(paths, observation)
 
 
 def _record_watch_native_result(paths, arm, result):
@@ -979,7 +1020,7 @@ def _record_watch_native_result(paths, arm, result):
         "native_wait": native_wait,
         "observed_ts": _utc_now(),
     })
-    _write_json_atomic(paths.observation, observation)
+    _publish_observation(paths, observation)
     return True
 
 
@@ -1003,8 +1044,7 @@ def _write_watch_observation(paths, observation, *, control_updates=()):
                 observation[field] = current[field]
             else:
                 observation.pop(field, None)
-    _write_json_atomic(paths.observation, observation)
-    return observation
+    return _publish_observation(paths, observation)
 
 
 def _persist_watch_session(args, paths, server, session_id):

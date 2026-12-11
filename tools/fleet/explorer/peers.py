@@ -116,8 +116,9 @@ def _draw_card(grid, session, tag, bx, by, box_w, right, border, extra, owners):
                 glyph, key = _stage_mark(index, str(stage.get("state") or ""),
                                         lit=bool(getattr(grid, "beat", 1)))
                 xx = put(xx, yy, glyph, key)
-            done = sum(str(stage.get("state")) == "done" for stage in stages)
-            put(xx + 1, yy, f"{done}/{len(stages)}", "dim")
+            if stages:                           # the route's count, as every route display writes it
+                from ..session_line import stage_at
+                put(xx + 1, yy, f"{stage_at(stages, 'state') + 1}/{len(stages)}", "dim")
             if tables.route_is_history(owner):
                 # A finished owner line recedes; the card border and its live neighbours do not.
                 tables._recede_row(grid, yy, bx + 2, br)

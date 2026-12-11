@@ -42,29 +42,29 @@ the card itself is wrong.
 
 ### Verification rules (CRITICAL)
 
-1. **Name-only match is never sufficient.** If a card has only the name and
-   the venue/year/metric is not verbatim, the result is 🟡 — card *existence*
-   alone never verifies a value.
-2. **Circular references are forbidden.** Never use a strategy document's
-   venue-mapping table as ground truth to pass a draft claim; validate draft
-   and strategy each *directly against cards*. (Incident: a wrong venue passed
-   two layers because the strategy checker accepted a name-only match and the
-   draft checker mirrored the strategy.)
-3. **Section-heading context cross-check (MANDATORY).** Cross-check each
-   claim's nearest enclosing section heading (H1–H3) token set against the
-   matched card's classification token set using conflict pairs such as:
-   - {deep learning, neural, DNN} ↔ {classical, statistical, signal
-     processing, non-learning}
-   - {denoising, noise reduction} ↔ {dereverberation, reverb} ↔ {BWE,
-     bandwidth extension} ↔ {GSR, general restoration, universal SE}
-   - {single-task, sub-task} ↔ {universal, multi-task, GSR}
-   On conflict, emit 🔴 (e.g. a classical method silently listed under a
-   deep-learning heading). The seed pairs are a mechanism default; the user's
-   task-taxonomy and preference context lives in
-   `mem profile 05_domain_expertise`.
-4. **A blank beats a wrong fill.** When a claim cannot be verified from cards,
-   recommend an explicit `[?]` placeholder instead of inventing venue, year,
-   task, or metric — hallucinated values accumulate across refinement cycles.
+- **Name-only match is never sufficient.** If a card has only the name and
+  the venue/year/metric is not verbatim, the result is 🟡 — card *existence*
+  alone never verifies a value.
+- **Circular references are forbidden.** Never use a strategy document's
+  venue-mapping table as ground truth to pass a draft claim; validate draft
+  and strategy each *directly against cards*. (Incident: a wrong venue passed
+  two layers because the strategy checker accepted a name-only match and the
+  draft checker mirrored the strategy.)
+- **Section-heading context cross-check (MANDATORY).** Cross-check each
+  claim's nearest enclosing section heading (H1–H3) token set against the
+  matched card's classification token set using conflict pairs such as:
+  - {deep learning, neural, DNN} ↔ {classical, statistical, signal
+    processing, non-learning}
+  - {denoising, noise reduction} ↔ {dereverberation, reverb} ↔ {BWE,
+    bandwidth extension} ↔ {GSR, general restoration, universal SE}
+  - {single-task, sub-task} ↔ {universal, multi-task, GSR}
+  On conflict, emit 🔴 (e.g. a classical method silently listed under a
+  deep-learning heading). The seed pairs are a mechanism default; the user's
+  task-taxonomy and preference context lives in
+  `mem profile 05_domain_expertise`.
+- **A blank beats a wrong fill.** When a claim cannot be verified from cards,
+  recommend an explicit `[?]` placeholder instead of inventing venue, year,
+  task, or metric — hallucinated values accumulate across refinement cycles.
 
 ### Output — single table, no narrative
 

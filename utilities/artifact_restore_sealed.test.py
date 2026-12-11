@@ -215,6 +215,53 @@ class RestoreTest(B.ProducerTestBase):
         for path, exists in before.items():
             self.assertEqual(path.exists(), exists)
 
+    def pad_manifest(self, size, filler=b' '):
+        # Insignificant whitespace keeps the sealed document and its recorded digest: only the
+        # file grows, the way a cycle with tens of thousands of files makes it grow.
+        raw = self.manifest_path.read_bytes().rstrip()
+        self.assertLess(len(raw), size)
+        self.manifest_path.write_bytes(raw + filler * (size - len(raw) - 1) + b'\n')
+        self.immutable[self.manifest_path] = self.file_identity(self.manifest_path)
+
+    def manifest_input(self):
+        return next(r for r in self.request['inputs'] if r['role'] == 'manifest')
+
+    def test_sealed_manifest_past_64_mib_restores_with_hash_checks_kept(self):
+        self.pad_manifest(S.MAX_JSON)
+        self.plan()
+        self.assertEqual(self.manifest_input()['size'], S.MAX_JSON)
+        self.pad_manifest(S.MAX_JSON + 1)
+        self.plan()
+        self.assertEqual(self.manifest_input()['size'], S.MAX_JSON + 1)
+        self.assertEqual(self.manifest_input()['sha256'], 'sha256:' + sha_file(self.manifest_path))
+        before = sorted(str(p.relative_to(self.root)) for p in self.root.rglob('*'))
+        # Same size, same parsed document, other bytes: the request's source hash still refuses it.
+        raw = self.manifest_path.read_bytes()
+        self.manifest_path.write_bytes(raw[:-2] + b'\t\n')
+        r = self.apply()
+        self.assertEqual(r.returncode, 65, r.stderr.decode())
+        self.assertIn('input-drift', r.stderr.decode())
+        self.assertEqual(before, sorted(str(p.relative_to(self.root)) for p in self.root.rglob('*')))
+        self.manifest_path.write_bytes(raw)
+        self.immutable[self.manifest_path] = self.file_identity(self.manifest_path)
+        r = self.apply()
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        self.assertEqual([x['disposition'] for x in json.loads(r.stdout)['files']], ['verified-created'] * 4)
+        for p in self.files:
+            self.assertEqual(p.read_bytes(), self.content[p])
+        r = self.cli('verify', '--request', str(self.request_path))
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        self.unchanged()
+
+    def test_manifest_past_shared_manifest_bound_is_refused_without_writes(self):
+        self.plan()
+        before = sorted(str(p.relative_to(self.root)) for p in self.root.rglob('*'))
+        r = self.apply(driver='manifest-bound')
+        self.assertEqual(r.returncode, 64, r.stderr.decode())
+        self.assertEqual(json.loads(r.stderr.decode().splitlines()[-1])['detail'], 'oversize')
+        self.assertEqual(before, sorted(str(p.relative_to(self.root)) for p in self.root.rglob('*')))
+        self.unchanged()
+
     def test_last_target_foreign_preserves_all_before_mutation(self):
         self.plan()
         self.files[-1].parent.mkdir()
@@ -641,6 +688,9 @@ def driver(argv):
             parent.rename(parent.with_name('request-only-moved'))
             parent.mkdir()
             request.write_bytes(prior)
+    if name == 'manifest-bound':
+        # One byte under this cycle's manifest: the shared bound is read when the source is opened.
+        S.M.MAX_MANIFEST_BYTES = Path(document['cycles'][0]['manifest_path']).stat().st_size - 1
     S.Snapshot.__init__ = snapshot_init
     def link(a, b, c, d):
         if name == 'unsupported':

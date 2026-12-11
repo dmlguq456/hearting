@@ -36,11 +36,19 @@ def _own_window_value(peer_address, row, pid):
     return env.get("HERDR_PANE_ID") or env.get("TMUX_PANE")
 
 
-def native_agent(harness, session_id, *, pane=None, server=None):
+def _own_window(peer_address, row, pid):
+    """`_own_window_value` and the server that same environment names: `tmux:<socket>`, else its Herdr one."""
+    import terminal_surface
+    pane, env = _own_window_value(peer_address, row, pid), row.get("env", {})
+    socket = terminal_surface.tmux_socket(env)
+    return pane, ("tmux:" + socket if socket else None) if terminal_surface.is_tmux_pane(pane) else pane and peer_address._server_name(env)
+
+
+def native_agent(harness, session_id, *, pane=None, server=None, census=None):
     """Return the existing agent-info shape from one exact native session.
 
     A shell attachment is preferred because it binds native PID birth and SID.
-    The process census fallback must yield exactly one matching runtime process.
+    The process census fallback (``census()``, one a runner pass shares) must yield exactly one matching runtime process.
     Missing, conflicting, or unreadable evidence is unknown, never absent.
     """
     if (harness not in {"claude", "codex", "opencode"}
@@ -52,7 +60,7 @@ def native_agent(harness, session_id, *, pane=None, server=None):
         binding, binding_reason = session_shell.exact_binding(harness, session_id)
         if binding_reason == "attachment-ambiguous":
             return None
-        rows = peer_address.native_sessions()
+        rows = (census or peer_address.native_sessions)()
         if binding is not None:
             pid = int(binding["native_pid"])
             birth = str(binding["native_start"])
@@ -62,7 +70,7 @@ def native_agent(harness, session_id, *, pane=None, server=None):
                 return None
             # The same window value the census row below reads: a shell-attached
             # session in a Herdr window has HERDR_PANE_ID, not TMUX_PANE.
-            pane = pane or _own_window_value(peer_address, row, pid)
+            pane, server = (pane, server) if pane else _own_window(peer_address, row, pid)
         else:
             matches = [item for item in rows if item.get("harness") == harness
                        and item.get("sid") == session_id]
@@ -75,7 +83,7 @@ def native_agent(harness, session_id, *, pane=None, server=None):
             if not proc:
                 return None
             birth = str(proc[5])
-            pane = pane or _own_window_value(peer_address, row, pid)
+            pane, server = (pane, server) if pane else _own_window(peer_address, row, pid)
         import pane_ownership
         live = pane_ownership._process(pid)
         if not live or str(live[5]) != birth:
@@ -84,7 +92,7 @@ def native_agent(harness, session_id, *, pane=None, server=None):
         if namespace != os.readlink("/proc/self/ns/pid"):
             return None
         from terminal_surface import native_turn
-        state = native_turn(harness, pid, session_id)
+        state = native_turn(harness, pid, session_id, marks := {})
         name = None
         try:
             from peer_steward_base import _from_name
@@ -96,8 +104,8 @@ def native_agent(harness, session_id, *, pane=None, server=None):
         except OSError:
             cwd = None
         agent = {"agent": harness, "agent_status": state, "agent_session": {"value": session_id},
-                 "name": name or session_id[:8], "pane_id": pane or "-", "pid": pid,
-                 "pid_start": birth, "pid_namespace": namespace, "cwd": cwd}
+                 "name": name or session_id[:8], "pane_id": pane or "-", "server": server, "pid": pid,
+                 "pid_start": birth, "pid_namespace": namespace, "cwd": cwd, "turn_mark": marks.get("turn")}
         return {"result": {"type": "agent_info", "agent": agent}}
     except (OSError, RuntimeError, TypeError, ValueError, KeyError, ImportError):
         return None

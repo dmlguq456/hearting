@@ -38,7 +38,7 @@ class SeatNumberContinuationTest(unittest.TestCase):
         patch = mock.patch("fleet.collectors.herdr.list_agents", return_value=[])
         self.agents = patch.start()
         self.addCleanup(patch.stop)
-        patch = mock.patch("fleet.herdr_projection._report")
+        patch = mock.patch("fleet.herdr_projection.refresh_observed_tag_metadata")  # numbers only
         patch.start()
         self.addCleanup(patch.stop)
         self.start = procscan.read_proc_start(os.getpid())
@@ -51,7 +51,7 @@ class SeatNumberContinuationTest(unittest.TestCase):
     def census(self, sessions, panes):
         self.agents.return_value = [agent(s.harness, s.session_id, pane)
                                     for s, pane in zip(sessions, panes)]
-        session_tags.refresh(sessions)
+        session_tags.assign(sessions)
 
     def rows(self):
         return session_tags._read(session_tags._path())
@@ -95,7 +95,7 @@ class SeatNumberContinuationTest(unittest.TestCase):
                 with mock.patch.object(session_tags, "_keep", return_value=True):
                     if pane is None:
                         self.agents.return_value = []
-                        session_tags.refresh([successor])
+                        session_tags.assign([successor])
                     else:
                         self.census([successor], [pane])
                 self.assertNotEqual(resolve_tag("codex", new), kept)

@@ -193,16 +193,12 @@ def _republish_answer_marks(projection):
     sent = _answers_in_transit(projection.get("selected_responses"), projection.get("observed_at"))
     _mark_answers(projection, sent)
     try:
-        path = _fleet_cache_path()
-        meta = os.lstat(path) if path.exists() else None
-        fleet = (json.loads(path.read_text(encoding="utf-8"))
-                 if meta and stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
-                 and not stat.S_IMODE(meta.st_mode) & 0o077 and meta.st_size <= _CACHE_MAX_BYTES else None)
-        if isinstance(fleet, dict) and fleet.get("schema_version") == 1 and isinstance(fleet.get("items"), list):
+        fleet = _read_fleet_file()
+        if fleet is not None:
             before = [row.get("answer") for row in fleet["items"] if isinstance(row, dict)]
             _mark_answers(fleet, sent, private=False)
             if before != [row.get("answer") for row in fleet["items"] if isinstance(row, dict)]:
-                _write(path, fleet)
+                _write(_fleet_cache_path(), fleet)
     except (OSError, ValueError, TypeError):
         pass
     return projection
@@ -500,6 +496,17 @@ def _cache_path() -> Path:
 
 def _fleet_cache_path() -> Path:
     return state_root() / "fleet.json"
+
+
+def _read_fleet_file():
+    """The published Fleet view, or None when it is absent or not this owner's private file."""
+    path = _fleet_cache_path()
+    meta = os.lstat(path) if path.exists() else None
+    fleet = (json.loads(path.read_text(encoding="utf-8"))
+             if meta and stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+             and not stat.S_IMODE(meta.st_mode) & 0o077 and meta.st_size <= _CACHE_MAX_BYTES else None)
+    return (fleet if isinstance(fleet, dict) and fleet.get("schema_version") == 1
+            and isinstance(fleet.get("items"), list) else None)
 
 
 @contextmanager
@@ -929,6 +936,7 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
             with suppress(OSError):
                 _remove_signal_source(marker, slot)
     if added:
+        _publish_registered(added)
         _request_producer()
     return found
 
@@ -1134,18 +1142,50 @@ def _settle_published_wait(wait_id):
                              unattributed=[ref for ref in value.get("unattributed", ()) if ref != wait_id])
             if value:
                 _write_cache_value(value)
-            path = _fleet_cache_path()
-            meta = os.lstat(path) if path.exists() else None
-            fleet = (json.loads(path.read_text(encoding="utf-8"))
-                     if meta and stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
-                     and not stat.S_IMODE(meta.st_mode) & 0o077 and meta.st_size <= _CACHE_MAX_BYTES else None)
-            if isinstance(fleet, dict) and fleet.get("schema_version") == 1 and any(row.get("id") == wait_id for row in fleet.get("items", ()) if isinstance(row, dict)):
+            fleet = _read_fleet_file()
+            if fleet and any(row.get("id") == wait_id for row in fleet["items"] if isinstance(row, dict)):
                 fleet["items"] = [row for row in fleet["items"] if not isinstance(row, dict) or row.get("id") != wait_id]
                 counts = wait_counts(fleet["items"])
                 fleet.update(total=counts["total"], older=counts["older"], ownerless=counts["ownerless"],
                              unattributed=[ref for ref in fleet.get("unattributed", ()) if ref != wait_id])
                 _write(_fleet_cache_path(), fleet)
     except (OSError, ValueError, TypeError):
+        pass
+
+
+def _publish_registered(signals):
+    """Add just-registered questions to the published views at once, the pair of
+    ``_settle_published_wait`` (12-08).
+
+    Without this only the collection's next whole pass showed them (up to about three pass
+    lengths after a pass read S4). Each row is the one that collection publishes; one its
+    source no longer holds open stays out. ``published_at`` lets a publication whose pass
+    began before it keep it (before any publication, the first one). One call's signals share
+    the session's question file: its state is read once per file, not again per signal
+    (12-08, review A of #2216). Best effort: the next collection publishes the same rows."""
+    try:
+        with _cache_write_lock():
+            value, fleet = _projection_or_new(), _read_fleet_file()
+            if not value or not isinstance(value.get("items"), list):
+                return
+            have = {row.get("id") for row in value["items"] if isinstance(row, dict)}
+            read = {}               # one reading per question file decides a whole bundle
+            rows = []
+            for signal in signals:
+                item = {"id": signal["id"], "source": "S4", "kind": "message", "since": signal["since"],
+                        "attribution": "exact", "stale": False, "owner_state": "live",  # it asks just now
+                        "owner": {key: signal[key] for key in ("harness", "session_id", "seat_key")}}
+                if item["id"] not in have and _message_source_state(item, read) == "open":
+                    rows.append(dict(_projection_row(item), published_at=time.time()))
+            if rows:
+                value["items"] += rows
+                sent = _answers_in_transit(value.get("selected_responses"), value.get("observed_at"))
+                _mark_answers(value, sent)
+                if _write_cache_value(value) and fleet:
+                    fleet["items"] += [_fleet_row(row) for row in rows]
+                    _mark_answers(fleet, sent, private=False)
+                    _write(_fleet_cache_path(), fleet)
+    except Exception:  # noqa: BLE001 - best effort (a damaged board too): the next collection publishes the same rows
         pass
 
 
@@ -1549,21 +1589,34 @@ def _owner_projection(item: dict) -> dict:
     return row
 
 
-def _message_source_state(item: dict) -> str:
+def _message_source_state(item: dict, read: dict | None = None) -> str:
     """What the exact S4 source a collection read says now: ``open`` (still that open
     question), ``ended`` (removed, replaced by its session's next one, or no longer open),
     ``unread`` (not read just now — not the same as ended; the collection's reading stands)
-    or ``unchecked`` (no exact source to re-read; the next collection decides)."""
+    or ``unchecked`` (no exact source to re-read; the next collection decides). A published
+    message row names no seat: its session's file alone is read. ``read`` shares one reading
+    per question file across the caller's items (12-08): a map it holds, keyed by
+    ``(harness, session_id, seat_key)``, so a bundle's publication reads the file once — the
+    file cannot change inside the publication's lock."""
     owner = item.get("owner") or {}
-    if not owner.get("seat_key"):
+    if not owner.get("seat_key") and item.get("kind") != "message":
         return "unchecked"
     try:
         if item.get("kind") == "message":
-            rows, state = message_questions(owner.get("harness"), owner.get("session_id"), owner["seat_key"])
+            key = (owner.get("harness"), owner.get("session_id"), owner.get("seat_key"))
+            if read is not None and key in read:
+                rows, state = read[key]
+            else:
+                rows, state = message_questions(owner.get("harness"), owner.get("session_id"),
+                                                owner.get("seat_key"))
+                if read is not None:
+                    read[key] = (rows, state)
             if state != "ok":
                 return "unread"
             if item.get("id") in rows:
                 return "open" if rows[item["id"]].get("lifecycle") == "open" else "ended"
+            if not owner.get("seat_key"):
+                return "unchecked"
         path = _slot_path({"harness": owner.get("harness"), "session_id": owner.get("session_id"),
                            "seat_key": owner["seat_key"], "id": item.get("id")})
     except (OSError, ValueError, TypeError):
@@ -1611,6 +1664,25 @@ def _valid_peers(value):
                 and all(isinstance(entry.get(name), list) and len(entry[name]) <= 16 and all(pair(i) for i in entry[name])
                         for name in ("supervisors", "targets"))):
             kept[key] = {"tag": entry["tag"], "supervisors": entry["supervisors"], "targets": entry["targets"]}
+    return kept
+
+
+def _valid_shells(value):
+    """The bounded ``session_shells`` map (each displayed session's SHELL box rows), or {}. Past its share of the
+    cache a session's rows are left out, not every session's."""
+    if not isinstance(value, dict) or len(value) > _SESSION_DOERS:
+        return {}
+    text = lambda x: x is None or isinstance(x, str) and len(x) <= 320 and x.isprintable()
+    number = lambda x: x is None or isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    row_ok = lambda r: (isinstance(r, dict) and r.get("state") in ("running", "done", "unknown") and isinstance(r.get("failed"), bool)
+                        and all(text(r.get(k)) for k in ("description", "command", "kind", "cell", "output"))
+                        and all(number(r.get(k)) for k in ("exit", "started_at", "completed_at", "elapsed_s"))
+                        and isinstance(r.get("tail"), list) and len(r["tail"]) <= 3 and all(isinstance(x, str) and text(x) for x in r["tail"]))
+    kept, room = {}, _CACHE_MAX_BYTES // 8
+    for key, rows in value.items():
+        if (isinstance(key, str) and "\0" in key and len(key) <= 300 and isinstance(rows, list)
+                and 0 < len(rows) <= 12 and all(map(row_ok, rows)) and len(json.dumps(rows)) <= room):
+            kept[key], room = rows, room - len(json.dumps(rows))
     return kept
 
 
@@ -1756,36 +1828,68 @@ def resources_view(snapshot, sampled_at, index):
     return _valid_resources({"observed_at": sampled_at, "hosts": hosts})
 
 
+def _projection_row(item):
+    """The private published row of one collected wait (``publish_cache``, ``_publish_registered``)."""
+    owner = item.get("owner") or {}
+    row = {key: item.get(key) for key in ("id", "source", "kind", "since", "route_id",
+           "attempt_id", "gate_id", "attribution", "stale")}
+    route_hash = item.get("route_hash")
+    if isinstance(route_hash, str) and _SAFE_ROUTE_HASH.fullmatch(route_hash):
+        row["route_hash"] = route_hash
+    row["owner"] = {"harness": owner.get("harness"), "session_id": owner.get("session_id")}
+    row.update(_owner_projection(item))
+    if item.get("source") == "S1":
+        for key in ("request_id", "turn_id", "item_id"):
+            ref = (_safe_request_id(item.get(key)) if key == "request_id"
+                   else _safe_native_ref(item.get(key)))
+            if ref is not None:
+                row[key] = ref
+    return row
+
+
+def _fleet_row(item):
+    """The question-free Fleet row of one private published row."""
+    source = item.get("source")
+    kind = item.get("kind")
+    if source == "S1":
+        source = "S1-approval" if kind in {"approval", "permission"} else "S1-question"
+        kind = "approval" if source == "S1-approval" else "decision"
+    elif source == "S2":
+        kind = "human gate"
+    elif source == "S3":
+        kind = "blocked owner"
+    elif source == "S4":
+        kind = "message" if kind == "message" else "marker"
+    owner = item.get("owner") or {}
+    fleet_item = {
+        "id": item.get("id"), "source": source, "kind": kind,
+        "session_id": owner.get("session_id"), "harness": owner.get("harness"),
+        "pane_id": None, "route_id": item.get("route_id"),
+        "node": item.get("gate_id"), "attempt_id": item.get("attempt_id"),
+        "since": item.get("since"),
+        "stale": "older" if item.get("stale") else "current",
+    }
+    for key in ("owner_state", "fold", "cwd"):
+        if item.get(key) is not None:
+            fleet_item[key] = item[key]
+    registered = item.get("registered_owner")
+    if isinstance(registered, dict):
+        fleet_item["registered_harness"] = registered.get("harness")
+        fleet_item["registered_session_id"] = registered.get("session_id")
+    if item.get("source") == "S1":
+        for key in ("request_id", "turn_id", "item_id"):
+            ref = (_safe_request_id(item.get(key)) if key == "request_id"
+                   else _safe_native_ref(item.get(key)))
+            if ref is not None:
+                fleet_item[key] = ref
+    return fleet_item
+
+
 def publish_cache(result: dict) -> bool:
     """Publish private and question-free Fleet views atomically per projection."""
     if not isinstance(result, dict) or not isinstance(result.get("items"), list):
         return False
-    by_session: dict[str, list[str]] = {}
-    items = []
-    for item in result["items"]:
-        if not isinstance(item, dict):
-            continue
-        owner = item.get("owner") or {}
-        harness, sid = owner.get("harness"), owner.get("session_id")
-        row = {key: item.get(key) for key in ("id", "source", "kind", "since", "route_id",
-               "attempt_id", "gate_id", "attribution", "stale")}
-        route_hash = item.get("route_hash")
-        if isinstance(route_hash, str) and _SAFE_ROUTE_HASH.fullmatch(route_hash):
-            row["route_hash"] = route_hash
-        row["owner"] = {"harness": harness, "session_id": sid}
-        row.update(_owner_projection(item))
-        if item.get("source") == "S1":
-            for key in ("request_id", "turn_id", "item_id"):
-                ref = (_safe_request_id(item.get(key)) if key == "request_id"
-                       else _safe_native_ref(item.get(key)))
-                if ref is not None:
-                    row[key] = ref
-        items.append(row)
-        # A blocked owner is its parent agent's to answer (``person_wait``): its route row says
-        # it waits, no session's question block or count does. The private board keeps it.
-        if harness and sid and not item.get("stale") and person_wait(item):
-            key = str(harness) + "\0" + str(sid)
-            by_session.setdefault(key, []).append(str(item.get("id") or ""))
+    items = [_projection_row(item) for item in result["items"] if isinstance(item, dict)]
     counts = wait_counts(items)
     current_total, stale_total = counts["total"], counts["older"]
     observed_at = float(result.get("observed_at") or time.time())
@@ -1804,11 +1908,12 @@ def publish_cache(result: dict) -> bool:
     value = {"schema_version": 3, "observed_at": observed_at,
              "complete": bool(result.get("complete")), "total": current_total,
              "older": stale_total, "stale_total": stale_total, "ownerless": counts["ownerless"],
-             "items": items, "by_session": by_session,
+             "items": items, "by_session": {},  # indexed with the answer marks, below
              "route_status": result.get("route_status", {}),
              "route_panels": panels,
              "session_doers": _valid_doers(result.get("session_doers")),
              "session_peers": _valid_peers(result.get("session_peers")),
+             "session_shells": _valid_shells(result.get("session_shells")),
              "resources": _valid_resources(result.get("resources")),
              "route_sessions": result.get("route_sessions", []),
              "reconnect_aware": True,   # absent from an older release's cache (see `_replace_older_producer`)
@@ -1817,42 +1922,7 @@ def publish_cache(result: dict) -> bool:
              "health": [{"source": row.get("source"), "state": row.get("state")}
                         for row in result.get("health", ()) if isinstance(row, dict)]}
     try:
-        fleet_items = []
-        for item in items:
-            source = item.get("source")
-            kind = item.get("kind")
-            if source == "S1":
-                source = "S1-approval" if kind in {"approval", "permission"} else "S1-question"
-                kind = "approval" if source == "S1-approval" else "decision"
-            elif source == "S2":
-                kind = "human gate"
-            elif source == "S3":
-                kind = "blocked owner"
-            elif source == "S4":
-                kind = "message" if kind == "message" else "marker"
-            owner = item.get("owner") or {}
-            fleet_item = {
-                "id": item.get("id"), "source": source, "kind": kind,
-                "session_id": owner.get("session_id"), "harness": owner.get("harness"),
-                "pane_id": None, "route_id": item.get("route_id"),
-                "node": item.get("gate_id"), "attempt_id": item.get("attempt_id"),
-                "since": item.get("since"),
-                "stale": "older" if item.get("stale") else "current",
-            }
-            for key in ("owner_state", "fold", "cwd"):
-                if item.get(key) is not None:
-                    fleet_item[key] = item[key]
-            registered = item.get("registered_owner")
-            if isinstance(registered, dict):
-                fleet_item["registered_harness"] = registered.get("harness")
-                fleet_item["registered_session_id"] = registered.get("session_id")
-            if item.get("source") == "S1":
-                for key in ("request_id", "turn_id", "item_id"):
-                    ref = (_safe_request_id(item.get(key)) if key == "request_id"
-                           else _safe_native_ref(item.get(key)))
-                    if ref is not None:
-                        fleet_item[key] = ref
-            fleet_items.append(fleet_item)
+        fleet_items = [_fleet_row(item) for item in items]
         fleet_value = {"schema_version": 1, "observed_at": observed_at,
                        "complete": bool(result.get("complete")), "total": current_total,
                        "older": stale_total, "ownerless": counts["ownerless"], "items": fleet_items,
@@ -1921,24 +1991,31 @@ def publish_cache(result: dict) -> bool:
                 for projection in (value, fleet_value):
                     projection["complete"] = False
                     projection["health"] = [*projection["health"], {"source": "S4", "state": "unknown"}]
+            # A question registered after this pass began is published already
+            # (``_publish_registered``): while its source holds it open it stays (12-08). A
+            # failure record (an empty publication whose `observed_at` is after its
+            # `published_at`) drops it until the next whole pass, as an empty pass leaves
+            # every question out.
+            collected = {row["id"] for row in items}
+            inherited = [row for row in (previous or {}).get("items") or () if isinstance(row, dict)
+                         and row.get("source") == "S4" and row.get("id") not in collected
+                         and type(row.get("published_at")) is float and row["published_at"] >= observed_at
+                         and _message_source_state(row) == "open"]
+            items += inherited
+            fleet_value["items"] += [_fleet_row(row) for row in inherited]
             if removed:
                 value["items"] = [row for row in items if row["id"] not in removed]
-                value["by_session"] = {key: [ref for ref in refs if ref not in removed]
-                                       for key, refs in by_session.items()
-                                       if any(ref not in removed for ref in refs)}
                 fleet_value["items"] = [row for row in fleet_value["items"]
                                         if row["id"] not in removed]
-                counts = wait_counts(value["items"])
                 for projection in (value, fleet_value):
-                    projection.update(counts)
                     projection["unattributed"] = [ref for ref in projection["unattributed"]
                                                    if ref not in removed]
-                value["stale_total"] = value["older"]
             # An answer the person sent and that still travels (rule 5, 11-14): listed, uncounted.
+            # The counts and each session's index come from the rows published here; a blocked
+            # owner is its parent agent's to answer (``person_wait``): listed, in neither.
             sent = _answers_in_transit(selected, observed_at)
-            if sent:
-                _mark_answers(value, sent)
-                _mark_answers(fleet_value, sent, private=False)
+            _mark_answers(value, sent)
+            _mark_answers(fleet_value, sent, private=False)
             if not _write_cache_value(value):
                 return False
             _write(_fleet_cache_path(), fleet_value)
@@ -2033,6 +2110,52 @@ def cached_view(*, now=None, request=True, max_age=_DISPLAY_TTL, display_reads=N
             "route_panels": value.get("route_panels", {}),
             "session_doers": _valid_doers(value.get("session_doers")),
             "session_peers": _valid_peers(value.get("session_peers")),
+            "session_shells": _valid_shells(value.get("session_shells")),
+            "resources": _valid_resources(value.get("resources")),
+            "observed_at": value["observed_at"]}
+
+
+def _producer_running():
+    """Whether a producer holds ``.projection.lock`` now (it holds it for its whole life).
+
+    A non-blocking shared probe, released at once; a missing lock file is no producer."""
+    try:
+        fd = os.open(state_root() / ".projection.lock",
+                     os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # a FIFO there would block a plain open
+            return False
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def late_route_view(*, display_reads=None):
+    """The panel's last route rows while a live producer's pass runs long, else None (12-01).
+
+    A cache's age counts from when its pass began, so a pass longer than half of
+    ``_DISPLAY_TTL`` lets ``cached_view`` expire before the next write and the panel's
+    ROUTE box emptied every cycle. While the producer still holds its lock it is late, not
+    gone: the panel keeps its display-only rows (only the route popup's first screen says as
+    of when; the box shows no time, hence the age cap below).
+    The question fields stay out, so counts, waits and answers read exactly what they did.
+    A clock that went back (negative age) is still refused by ``_read_cache``; the lock is
+    probed only for a published cache, never while there is none."""
+    # 600 s is the producer's own idle cut (_producer_loop): an older cache is a resting producer's.
+    value = _read_cache(max_age=600.0, display_reads=display_reads)
+    if value is None or not _producer_running():
+        return None
+    return {"route_panels": value.get("route_panels", {}),
+            "session_doers": _valid_doers(value.get("session_doers")),
+            "session_peers": _valid_peers(value.get("session_peers")),
+            "session_shells": _valid_shells(value.get("session_shells")),
             "resources": _valid_resources(value.get("resources")),
             "observed_at": value["observed_at"]}
 
@@ -5473,6 +5596,26 @@ def session_doers(snapshot):
     return doers
 
 
+def session_shells(snapshot, keys):
+    """``{"<harness>\\0<session id>": [row, ...]}``: the SHELL box rows of each displayed session that has any."""
+    from tools.fleet.collectors.shell_jobs import panel_shell_rows
+    shells = {}
+    for session in getattr(snapshot, "sessions", None) or ():
+        displayed = [key for key in (str(getattr(session, "harness", "")) + "\0" + str(sid)
+                                     for sid in (getattr(session, "session_id", None),
+                                                 *(getattr(session, "session_aliases", None) or ())))
+                     if key in keys]
+        if not displayed:
+            continue    # not on screen: its rows are never built (12-08, review of #2211)
+        rows = panel_shell_rows(getattr(session, "shell_jobs", None))
+        if rows and len(shells) < _SESSION_DOERS:
+            for key in displayed:
+                shells[key] = rows
+                if len(shells) >= _SESSION_DOERS:
+                    break
+    return shells
+
+
 def _bounded(value):
     """At most as many keys as the cache keeps (`_valid_doers`, `_valid_peers`): a longer map would leave every panel with none."""
     return dict(list(value.items())[:_SESSION_DOERS]) if isinstance(value, dict) else {}
@@ -5523,6 +5666,8 @@ def _refresh_cache() -> bool:
                     # (The session records the pass worked out for the route rows are used again, not worked out twice.)
                     from tools.fleet.explorer.live import session_peers
                     result["session_peers"] = _bounded(session_peers(snapshot, records=records[0] if records else None))
+                    # The displayed sessions' own shell and background commands (the SHELL box), from this same pass.
+                    result["session_shells"] = session_shells(snapshot, demands)
                     # The compute hosts' last sample (the resident producer's loop only, and only while a side panel that draws RESOURCES
                     # asks for it; a one-shot refresh has none): CPU, memory and each GPU's use.
                     if _resources["on"] and records and _resources_wanted(time.time()):
