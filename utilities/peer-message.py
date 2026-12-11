@@ -6505,7 +6505,8 @@ def _steward_process_evidence(harness, session_id):
             if not pane_ownership._native_user_tui(pid, harness):
                 return None
         before = pane_ownership._process(pid)
-        if not before or str(before[5]) != birth:
+        from process_row import same_start
+        if not before or not same_start(birth, str(before[5])):
             return None
         context = _steward_process_context()
         if os.readlink(f"/proc/{pid}/ns/pid") != context["pid_namespace"]:

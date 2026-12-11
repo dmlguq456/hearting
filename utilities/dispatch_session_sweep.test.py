@@ -625,7 +625,10 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
         self.assertEqual(again, [])
 
     def test_records_past_the_prompt_budget_stay_pending_for_the_next_prompt(self):
-        # Claude cancels a prompt hook at 10 s; a slow sweep hands out what it reached instead.
+        # Claude cancels a prompt hook at 10 s. Even when the budget is already
+        # spent before the first claim, the first record is still attempted so
+        # a pass under repeated load always makes minimal progress; records
+        # past the budget stay pending for the next pass.
         self._seed()
         later = "delivery-" + "b" * 32
         child = "att-0000000000000000000000000000cccc"
@@ -4217,6 +4220,31 @@ console.log(JSON.stringify({carrierEnv: out.env.AGENT_PARENT_COMPLETION_CARRIER}
             with self.subTest(mode=mode):
                 js_env = self.run_plugin_env(script, mode)
                 self.assertEqual(js_env, expected)
+
+    def test_deliver_helper_gets_30s_while_other_actions_keep_10s_and_ticks_cannot_overlap(self):
+        # The deliver action runs the whole sweep entry (expectations plus the
+        # budgeted claim pass), measured at 6.4-9.2 s on an unloaded machine and
+        # past the old flat 10 s bound whenever the host is loaded (stage-1
+        # measurement, 2026-12-11). Only deliver gets 30 s; every other carrier
+        # action keeps its 10 s bound. The longer bound cannot stack helper
+        # calls for one session: the interval tick (5 s), the idle callback and
+        # the in-turn leg all enter through the one `busy` set, which deliver()
+        # checks and then claims with no await in between, and releases only in
+        # its finally after the helper promise settles -- so a tick that fires
+        # while a deliver is in flight logs delivery-in-flight and spawns
+        # nothing. No second in-flight marker is needed.
+        source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
+        carrier = source[source.index("function carrierCommand"):
+                         source.index("function createCompletionCarrier")]
+        self.assertRegex(carrier, r'action === "deliver" \? 30000 : 10000')
+        self.assertIn("timeout: timeoutMs", carrier)
+        self.assertIn("}, timeoutMs)", carrier)
+        deliver = source[source.index("async function deliver(sid"):]
+        deliver = deliver[:deliver.index("    return {")]
+        self.assertLess(deliver.index("busy.has(sid)"), deliver.index("busy.add(sid)"))
+        self.assertLess(deliver.index("busy.add(sid)"), deliver.index('command("deliver"'))
+        self.assertLess(deliver.index('command("deliver"'), deliver.index("busy.delete(sid)"))
+        self.assertIn("deliver(id)", source[source.index("setInterval("):])
 
     def run_plugin_env(self, script, mode):
         js = r'''

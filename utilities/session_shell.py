@@ -2493,7 +2493,7 @@ def _input_readiness(binding, request):
         # takes input as at `idle`, so a waiting message goes in (11-16: held for that shell's life).
         # Only this delivery reading counts it so; tidy and Fleet read the record themselves.
         idle = bool(record and record.get("pid") == binding["native_pid"]
-                    and str(record.get("procStart")) == binding["native_start"]
+                    and process_row.same_start(str(record.get("procStart")), binding["native_start"])
                     and record.get("sessionId") == binding["sid"] and record.get("status") in ("idle", "shell"))
     return {"ok": True, "idle": idle, "ready": idle and reason is None and valid_binding(binding),
             "reason": reason or (None if idle else "native-idle-unobserved")}

@@ -62,10 +62,15 @@ let widthProvider;
 new Unicode11Addon().activate({unicode:{register:provider=>{widthProvider=provider;}}});
 const cellWidth=text=>[...text].reduce((width,char)=>width+widthProvider.wcwidth(char.codePointAt(0)),0);
 const incarnation = crypto.randomBytes(24).toString('hex'), token = process.env.HEARTING_SHELL_TOKEN;
-// Linux /proc, macOS `ps`: the same start token utilities/process_row.py reads.
+// Linux /proc, macOS `ps` and `lsof`: the same start token utilities/process_row.py reads. A request's
+// process questions share the reading `serve` holds for it (macOS: one `ps`); anything outside a
+// request, or after it (a timer it started), reads afresh: a pid read once may be another process later.
 const processRows=require('./process-row.cjs');
-const DARWIN=process.platform==='darwin';
-function processRow(pid) { return processRows.processRow(pid); }
+const requestRows=new (require('node:async_hooks').AsyncLocalStorage)();
+// Events read their processes one after another, so they still reach `request` in the order they came.
+let eventsRead=Promise.resolve();
+function processReading() { const held=requestRows.getStore(); return held&&held.open?held.reading:processRows.reading(); }
+function processRow(pid) { return processReading().row(pid); }
 function descends(pid, ancestor) {
   const seen = new Set();
   for (let i=0; i<32; i++) {
@@ -77,14 +82,8 @@ function descends(pid, ancestor) {
 }
 const host = processRow(process.pid);
 if (!host) bypass();
-function sameTerminal(pid, root) {
-  // macOS has no /proc/<pid>/fd: the two processes' controlling terminal stands in for it.
-  if (DARWIN) { const terminal=processRows.controllingTerminal(pid); return terminal>0&&terminal===processRows.controllingTerminal(root); }
-  try {
-    const candidate = fs.statSync(`/proc/${pid}/fd/0`), original = fs.statSync(`/proc/${root}/fd/0`);
-    return candidate.isCharacterDevice() && original.isCharacterDevice() && candidate.rdev === original.rdev;
-  } catch { return false; }
-}
+// fd 0 is the same character device for both, on macOS as on Linux (macOS: one `lsof` for the two).
+function sameTerminal(pid, root) { return processReading().sameTerminal(pid, root); }
 let native, rootNative, sid = '', sequence = 0, selection = 0, state = 'unknown', epoch = 0, empty = false;
 // What the panel shows as this session's state is the host's own observation (spec
 // rules 25-26, 11-12 rule 6); hook events confirm and correct it. Display only: `state`
@@ -132,7 +131,8 @@ function readTurnRecord(){
     value=JSON.parse(fs.readFileSync(turnRecord,'utf8'));
   }catch{return;}
   // The same identity the pane reader requires: this exact process and session.
-  if(!value||value.pid!==native.pid||String(value.procStart??'')!==String(native.start)||value.sessionId!==sid)return;
+  // (macOS: Claude Code writes `procStart` as `ps -o lstart=` text in UTC, the same second as `native.start`.)
+  if(!value||value.pid!==native.pid||!processRows.sameStart(String(value.procStart??''),String(native.start))||value.sessionId!==sid)return;
   noteTurn(recordTurn(value),mark);
 }
 // Codex after an approval: the question screen shown, then gone, while no newer event came.
@@ -328,7 +328,7 @@ function armOwed(){
 // Why an `inject` is refused, in the order `safe()` reads it: the first condition that held the
 // window ('' when none did). Recorded with the waiting message so a refusal is told apart later.
 function injectRefusal(req){
-  return relay?'relay':succeeding?'succeeding':!running?'not-running':!exact(req)?'attachment':req.epoch!==epoch?'epoch'
+  return relay?'relay':ended?'ended':succeeding?'succeeding':!running?'not-running':!exact(req)?'attachment':req.epoch!==epoch?'epoch'
     :state!=='idle'?'state':!empty?'not-empty':paste?'paste':keyTail?'keys':block.focused&&!block.waitingForReceipt?'form'
     :settings?'settings':fleetView?'fleet':currentDelivery?'delivery':!terminal.modes.bracketedPasteMode?'paste-mode':'';
 }
@@ -2665,7 +2665,7 @@ async function request(req) {
   if(!running||succeeding)return refused(req,succeeding?'succeeding':'not-running');
   if(typeof req.ref!=='string'||req.ref.length>128)return {ok:false,reason:'peer-ref-unavailable',not_started:true};
   if(deliveries.has(req.ref))return {ok:true,duplicate:true,state:deliveries.get(req.ref)};
-  const safe=()=>!relay&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode;
+  const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode;
   if(!safe())return refused(req);
   const selected=selection,revision=screenRevision;
   const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state});
@@ -2693,7 +2693,15 @@ function serve(conn,line) {
   setImmediate(async()=>{
     let result;try{
       const req=JSON.parse(line.toString());
-      result=await request(req);
+      // This request's one reading, read before it runs without holding the event loop (macOS: one
+      // `ps`; an event also one `lsof` for its reporter's and the session root's input), so a tool
+      // that does not answer stops neither typed input nor other requests. An event names its
+      // reporter, the session's root and the native, read once the events before it have read theirs.
+      const held={reading:processRows.reading(),open:true};
+      if(req?.op==='event'||req?.op==='display-observation'){
+        await (eventsRead=eventsRead.then(()=>held.reading.ready([req.pid,rootNative?.pid,native?.pid],[req.pid,rootNative?.pid])).catch(()=>{}));
+      }else await held.reading.ready([native?.pid]);
+      try{result=await requestRows.run(held,()=>request(req));}finally{held.open=false;}
       // A turn's end (or any event that leaves the window resting) may free a window that turned a courier away.
       if(req?.op==='event'&&state==='idle')armOwed();}
     catch{result={ok:false,reason:'control-unavailable',not_started:false};}
@@ -2734,11 +2742,13 @@ terminal.parser.registerOscHandler(52,data=>{
 
 // ---- the native, the input owner and the backend: the same for a first host and a successor ----
 function adoptNative(paused) {
-  const broker=processRow(Number(process.env.HEARTING_SHELL_BROKER_PID));
+  const reading=processRows.reading();
+  reading.prefetch([Number(process.env.HEARTING_SHELL_BROKER_PID),Number(process.env.HEARTING_SHELL_NATIVE_PID)]);
+  const broker=reading.row(Number(process.env.HEARTING_SHELL_BROKER_PID));
   if(!broker||broker.pid!==host.parent||broker.start!==process.env.HEARTING_SHELL_BROKER_START)throw Error('PTY owner changed');
   child=require('./adopted-pty.cjs')(pty,Number(process.env.HEARTING_SHELL_PTY_FD),
     Number(process.env.HEARTING_SHELL_NATIVE_PID),Number(process.env.HEARTING_SHELL_PTY_EXIT_FD),paused);
-  native=processRow(child.pid);rootNative=native;
+  native=reading.row(child.pid);rootNative=native;
 }
 function createInputOwner() {
   inputOwner=require('./input-owner.cjs')(Number(process.env.HEARTING_SHELL_INPUT_FD),
@@ -3002,7 +3012,8 @@ async function commitSuccessor(file) {
     if(seed.harness!==harness)throw Error('seed harness');
     seedFile=file;
     adoptNative(true);
-    const root=processRow(seed.rootNative.pid),row=processRow(seed.native.pid);
+    const reading=processRows.reading();reading.prefetch([seed.rootNative.pid,seed.native.pid]);
+    const root=reading.row(seed.rootNative.pid),row=reading.row(seed.native.pid);
     if(!root||root.start!==seed.rootNative.start||child.pid!==root.pid||!row||row.start!==seed.native.start)throw Error('native changed');
     rootNative=root;native=row;
     sid=seed.sid;sequence=seed.sequence;selection=seed.selection;state=seed.state;epoch=seed.epoch;nativeEpoch=seed.nativeEpoch;

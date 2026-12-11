@@ -86,7 +86,8 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
         record = claude.read_registry(pid, home, extra=("waitingFor",))
         if record and record.get("sessionId") == sid:
             claude._apply_registry(sess, record)
-            if str(record.get("procStart") or "") == str(proc_start):
+            from .collectors.procscan import same_start
+            if same_start(str(record.get("procStart") or ""), str(proc_start)):
                 # `waiting` is an answer wait only for these `waitingFor` reasons; a menu or
                 # settings dialog (`dialog open`) and an unlisted reason are left to the hooks.
                 if record.get("status") == "waiting":
