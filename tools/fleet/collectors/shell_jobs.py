@@ -235,17 +235,25 @@ def jsonl_delta(path, cache_key, *, max_bytes=MAX_READ_PER_TICK):
     chunks read from one pinned fd (entry ``fstat`` stamp/size fixed), so a
     rename mid-loop cannot splice two generations into one stream; the next
     tick sees the stamp change and resets. An in-place rewrite (same inode,
-    e.g. copytruncate) is caught after the loop by comparing the head 256
-    bytes against the entry snapshot: on mismatch the whole tick is
-    discarded (``lines=[]``, ``reset=True``, cursor rewound) and the next
-    tick re-reads the new generation from byte zero; append-only growth
-    never changes the head, so this cannot false-trigger. Lines are always
-    delivered in file order, exactly once: a failed chunk or boundary read
-    keeps the cursor at the last good end with the stored boundary
-    refreshed to that end (from bytes already read), so the next tick does
-    not mistake the failure for a generation change, and
-    already-processed lines are returned with that chunk's
-    ``unavailable`` state.
+    e.g. copytruncate) during the loop is usually caught after the loop by
+    comparing the head 256 bytes against the entry snapshot: on mismatch
+    the whole tick is discarded (``lines=[]``, ``reset=True``, cursor
+    rewound) and the next tick re-reads the new generation from byte zero;
+    append-only growth never changes the head, so this cannot false-trigger
+    on appends alone. Lines are delivered in file order and, apart from
+    the narrow window below, exactly once: a failed chunk, boundary, or
+    head-recheck read keeps the cursor at the last good end with the stored
+    boundary refreshed to that end (from bytes already read), so the next
+    tick does not mistake the failure for a generation change, and
+    already-processed lines are returned with that read's ``unavailable``
+    state. The remaining window: a same-inode rewrite that overlaps a
+    chunk/boundary/head-recheck read failure, or lands between the head
+    recheck and the boundary re-read, can splice the two generations into
+    one tick (to be delivered or discarded with it) or store the new
+    generation's boundary under the old generation's cursor, so exactly-once
+    delivery is not guaranteed for a rewrite concurrent with those reads;
+    a replacement whose first 256 bytes match the old generation likewise
+    passes the head comparison.
     """
     identity = (str(cache_key), os.path.abspath(path))
     try:
@@ -347,20 +355,30 @@ def jsonl_delta(path, cache_key, *, max_bytes=MAX_READ_PER_TICK):
             except OSError as exc:
                 current_head = None
                 head_error = type(exc).__name__
+            if head_error is not None:
+                # A transient failure of the head re-read alone is not a
+                # generation change: keep this tick's lines and the cursor
+                # at the last good end, with the boundary refreshed from
+                # the bytes already read (as on a chunk/boundary failure),
+                # so the next tick neither resets nor re-delivers.
+                state["read_error"] = head_error
+                state["boundary"] = stream_tail
+                _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+                return {"lines": lines, "state": "unavailable", "reason": head_error,
+                        "reset": reset, "covered": False, "source": identity,
+                        "generation": (stamp[0], stamp[1], state["revision"])}
             if current_head != entry_head:
                 # Same-inode rewrite mid-loop spliced two generations into
-                # this tick's stream (or the head could not be re-read).
-                # Discard the tick whole and rewind; the next tick re-reads
-                # the current generation from byte zero.
+                # this tick's stream. Discard the tick whole and rewind;
+                # the next tick re-reads the current generation from zero.
                 state["offset"] = 0
                 state["carry"] = b""
                 state["boundary"] = b""
                 state["revision"] = state.get("revision", 0) + 1
-                state["read_error"] = head_error
                 state.pop("gap", None)
                 _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
-                return {"lines": [], "state": "unavailable" if head_error else "partial",
-                        "reason": head_error or "source-rewritten-during-read",
+                return {"lines": [], "state": "partial",
+                        "reason": "source-rewritten-during-read",
                         "reset": True, "covered": False, "offset": 0, "size": size,
                         "source": identity,
                         "generation": (stamp[0], stamp[1], state["revision"])}
@@ -1836,7 +1854,12 @@ def correlate_output_writers(job, candidates, *, namespace=None, root_pid=None):
     (``zsh -c 'cmd > out'``) keeps the session's output file on its own stdout
     while the inner command's stdout is redirected elsewhere, so the leaf
     candidate never holds it. Every ancestor tested here passed the same
-    start-time and namespace checks as the candidate above.
+    start-time and namespace checks as the candidate above. Matches are
+    folded before counting: one (pid, start) reached through several
+    candidates is a single writer, and any leaf holding the file itself
+    outranks ancestor matches (also across candidates, so a pipeline stage
+    that never holds the file cannot re-count the wrapper above the stage
+    that does); ancestor matches count only when no leaf holds it.
     """
     path = job.get("output_path") if isinstance(job, dict) else None
     if not isinstance(path, str) or not path:
@@ -1849,8 +1872,15 @@ def correlate_output_writers(job, candidates, *, namespace=None, root_pid=None):
         namespace = namespace.value
     if not isinstance(namespace, str) or not namespace:
         return {"process_state": "unknown", "process_reason": "parent-pid-namespace-unavailable"}
-    matched = []
+    leaf_writers = {}
+    ancestor_writers = {}
     observation_gaps = []
+
+    def writer_identity(candidate, chain_pid, chain_start, namespace_value):
+        return {"pid": chain_pid, "start": chain_start,
+                "namespace": namespace_value,
+                "observer_context": _observer_context().value,
+                "ancestry": candidate.get("ancestry")}
     for candidate in candidates or ():
         if not isinstance(candidate, dict) or candidate.get("ownership_verified") is not True:
             continue
@@ -1909,13 +1939,27 @@ def correlate_output_writers(job, candidates, *, namespace=None, root_pid=None):
                 observation_gaps.append("ancestry-generation-mismatch")
                 continue
             chain.append((anc_pid, anc_observation.value))
-        for chain_pid, chain_start in chain:
+        # Fold matches per tier instead of per candidate: the same
+        # (pid, start) reached through several candidates is one writer,
+        # and a leaf holding the file itself (chain[0], deepest first)
+        # outranks ancestor matches found through any candidate.
+        leaf_pid, leaf_start = chain[0]
+        if _fd_is_writer(leaf_pid, path):
+            leaf_writers.setdefault(
+                (leaf_pid, leaf_start),
+                writer_identity(candidate, leaf_pid, leaf_start,
+                                current_namespace.value))
+            continue
+        for chain_pid, chain_start in chain[1:]:
             if _fd_is_writer(chain_pid, path):
-                matched.append({"pid": chain_pid, "start": chain_start,
-                                "namespace": current_namespace.value,
-                                "observer_context": _observer_context().value,
-                                "ancestry": candidate.get("ancestry")})
+                ancestor_writers.setdefault(
+                    (chain_pid, chain_start),
+                    writer_identity(candidate, chain_pid, chain_start,
+                                    current_namespace.value))
                 break
+    # Ancestor matches count only when no leaf holds the file; distinct
+    # leaves that each hold it still count separately, below.
+    matched = list(leaf_writers.values()) or list(ancestor_writers.values())
     if len(matched) == 1:
         identity = matched[0]
         _bounded(_VERIFIED_PROCESSES, _job_key(job), identity, _JSONL_LIMIT * 8)
