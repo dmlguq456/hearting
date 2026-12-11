@@ -1788,12 +1788,18 @@ def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
     wait for its launcher) is let go ``before=`` it, judged under the grant lock while this one's claim (``taker=``) still stands
     there. ``[(harness, sid, notice)]``: one per steward shown. ``seen`` (12-09, the panel's lines), filled when given:
     ``{target: {"took-over" | "newer": {steward shown: None}}}``, each release that let that steward go or that it kept, chosen
-    again since (``newer``: an entry of its since; ``rewatched``: a watch it armed since)."""
+    again since (``newer``: an entry of its since; ``rewatched``: a watch it armed since). A claim an entry makes under an
+    old ID of a target's row (a person's /clear, before its first prompt or since its lineage left that window) is on that
+    row (`join_old_ids`, 12-11)."""
     from fleet.collectors import steward as fleet
     from fleet.config import ui_text
     from fleet.session_tags import assigned_tag
-    table, me, told = {}, (harness, sid), {}
-    fleet.role_targets(harness, sid, sessions=screen, include_native=True, _claims=table)
+    table, me, told, joined = {}, (harness, sid), {}, screen
+    markers, relations = fleet.read_markers(), fleet.read_relations()  # one read for the join and the claims
+    with contextlib.suppress(Exception):  # unread, the screen's own join (as before)
+        joined = fleet.join_old_ids(screen, markers, relations)
+    fleet.role_targets(harness, sid, markers=markers, sessions=joined, include_native=True, _relations=relations,
+                       _claims=table)
     for target in chosen:
         claims = table.get(target, ())
         mine = max((claim for claim in claims if claim[1] == me), key=lambda claim: claim[0], default=None)
