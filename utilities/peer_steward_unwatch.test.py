@@ -25,6 +25,7 @@ spec.loader.exec_module(f)
 WATCH_IDS = {'child-a': 'a' * 16, 'child-b': 'b' * 16, 'child-c': 'c' * 16, 'again-a': 'd' * 16}
 PID_BASE = 4_100_000_000  # above any pid_max: no live process is ever read for these rows
 TARGET_PID = PID_BASE + 99  # the target's own process, beside the fixture's one per Fleet row
+SEATED_PID = PID_BASE + 98  # the native registry's process for a target a person's /clear just made
 
 
 class UnwatchTest(f.GrantFixture):
@@ -3025,7 +3026,8 @@ class _Takeover:
     def cleared(self, booked=False, watch_open=False):
         """A person's /clear in X's window starts X2 (``booked``: confirmed by the window's booking, a lineage edge; else
         none). Unless ``watch_open``, A's first watch told X idle and ended first, and nothing armed another: no watch
-        follows X, and A's entry stays on X. The native registry has each session's ID now alone (no window join)."""
+        follows X, and A's entry stays on X. The native registry has each session's ID now alone (no window join). X2's
+        window ledger already names X2, as after its first prompt (before it: `cleared_unwritten`)."""
         if not watch_open:
             paths = self.ps._watch_paths(self.first, self.root)
             arm = json.loads(paths.arm.read_text())
@@ -3044,7 +3046,7 @@ class _Takeover:
     def panel_rows(self, who):
         """``who``'s panel list rows for X: ``[(session id, checked)]``."""
         from fleet import session_panel
-        return [(row['sid'], row['held']) for row in session_panel.steward_choices(*who)['rows'] if row['sid'] in ('x', 'x2')]
+        return [(row['sid'], row['held']) for row in session_panel.steward_choices(*who)['rows'] if row['sid'] in ('x', 'x2', 'x3')]
 
     def taken_over_meanwhile(self, booked=False):
         """A's `wait X2` begun after the /clear while B's SAVE takes X2 over: the answer reaches A and writes nothing, X2 is
@@ -3239,11 +3241,8 @@ class _Takeover:
         self.wait_in('x2', later(20), later(30), self.PANE)
         self.assertEqual((self.held(self.A), self.winners()), ({'x', 'x2'}, {'x': self.A[1], 'x2': self.A[1]}))
 
-    def test_49_a_check_a_panel_list_and_a_grant_read_the_lineage_at_most_once(self):
-        """(fix 1 (3), rv 🔴3) Beside X, A holds six dead IDs on six windows, a live session in three of them. The check, the
-        panel list and a wait's grant under its lock each build the /clear lineage graph once at most (before: once per row,
-        entry and candidate, every build reading every window ledger)."""
-        self.cleared()
+    def dead_ids(self):
+        """Beside X, A holds six dead IDs on six windows, a live session in three of them."""
         marker, base = self.marker_of(self.A), time.time() - 600
         for n in range(6):
             seat = self.tidy._pane_seat_of(f'%w{n}', endpoint=self.window.endpoint)
@@ -3254,19 +3253,22 @@ class _Takeover:
                 self.tidy.record_event(seat, self.h, f'live{n}', 'start', source='startup', cwd=str(self.primary), now=base + 60 + n)
                 self.rows.append(SimpleNamespace(harness=self.h, session_id=f'live{n}', cwd=str(self.primary), session_aliases=[]))
         f.peer_message.steward_marker_path(*self.A).write_text(json.dumps(marker))
-        builds, real = [], self.ho.lineage_graph
 
-        def counted(*args, **kwargs):
-            builds.append('under-lock' if self.locks else 'free')
-            return real(*args, **kwargs)
-        with mock.patch.object(self.ho, 'lineage_graph', side_effect=counted):
+    def test_49_a_check_a_panel_list_and_a_grant_read_the_lineage_at_most_once(self):
+        """(fix 1 (3), rv 🔴3) Beside X, A holds six dead IDs on six windows, a live session in three of them. The check, the
+        panel list and a wait's grant under its lock each build the /clear lineage graph once at most (before: once per row,
+        entry and candidate, every build reading every window ledger)."""
+        self.cleared()
+        self.dead_ids()
+        builds, patch = _Takeover.parses(self)  # (12-11: on every copy of the lineage module the process reads with)
+        with patch:
             self.observed(self.A, 'idle')
             check = len(builds)
             self.panel_rows(self.A)
             panel = len(builds) - check
             del builds[:]
             self.wait(self.A, later(-30), later(90), target='x2')
-        self.assertLessEqual(max(check, panel, builds.count('under-lock')), 1, (check, panel, builds))
+        self.assertLessEqual(max(check, panel, builds.count(True)), 1, (check, panel, builds))
 
     def test_50_an_old_ids_entry_passes_on_its_window_only_while_x_is_on_it(self):
         """(fix 1 (5), rv 🟡2) X's entry recorded X's window on server 'work' and when X was first chosen. After a booked
@@ -3281,6 +3283,232 @@ class _Takeover:
         entry = self.marker_of(self.A)['targets']['x2']
         self.assertEqual((self.held(self.A), entry.get('pane'), entry.get('server'), entry.get('start_ts')),
                          ({'x2'}, '%n', 'default', '2026-10-01T00:00:00Z'))
+
+    # -- follow-up (12-11; rv-2240 B, the 6th live check): a person's /clear before the target's first prompt, the wait's
+    #    lineage cost, a Herdr socket off its configured place, a lineage that left X's window, the legacy window key --------
+
+    def seated(self, sid, pane=None, socket=None):
+        """<harness>:<sid>'s process sits in ``pane`` (X's window) of the Herdr server listening on ``socket``: the native
+        registry lists it with its pid, and its environment names that pane and socket, as Herdr exports them to a pane's
+        processes. Every other session of the registry by its ID alone."""
+        from fleet.collectors import procscan
+        env = {'HERDR_PANE_ID': pane or self.PANE, 'HERDR_SOCKET_PATH': socket or herdr_socket()}
+        real_env, real_start = procscan.read_environ, procscan.read_proc_start
+        for name, value in (('read_environ', lambda pid: dict(env) if str(pid) == str(SEATED_PID) else real_env(pid)),
+                            ('read_proc_start', lambda pid: '77' if str(pid) == str(SEATED_PID) else real_start(pid))):
+            patcher = mock.patch.object(procscan, name, side_effect=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        f.fleet_steward._registry_sessions.side_effect = lambda: [SimpleNamespace(
+            harness=row.harness, session_id=row.session_id, cwd=row.cwd, **(
+                {'pid': SEATED_PID, 'proc_start': '77'} if (row.harness, row.session_id) == (self.h, sid) else {}))
+            for row in self.rows]
+
+    def cleared_unwritten(self, socket=None):
+        """A person's /clear in X's window starts X2 as the 6th live check saw it: until X2's first prompt the window's
+        ledger has X alone (the hook's start row waits for the native record, `session_shell.lifecycle`, and the pane
+        proof refuses the window until then, `pane_ownership._shell_seat_pane`; its first prompt writes it), while the
+        native registry already lists X2 on X's process and Fleet draws X2's row with no join. A's first watch told X idle
+        and ended first: nothing follows X, and A's entry stays on X."""
+        paths = self.ps._watch_paths(self.first, self.root)
+        arm = json.loads(paths.arm.read_text())
+        self.ps._write_json_atomic(paths.receipt, {'watch_id': self.first, 'state': 'idle', 'agent': arm['agent'],
+                                                   'steward': arm['steward'], 'armed_ts': arm['armed_ts'],
+                                                   'done_ts': later(-300), 'reason': None})
+        self.rows[:] = [row for row in self.rows if row.session_id != 'x']
+        self.rows.append(SimpleNamespace(harness=self.h, session_id='x2', cwd=str(self.primary), session_aliases=[]))
+        self.current = 'x2'
+        self.seated('x2', socket=socket)
+        self.assertEqual(({key[1] for key in self.tidy.session_summary(self.window)}, self.winners()), ({'x'}, {}))
+
+    def first_prompt(self):
+        """X2's first prompt: its hook writes X2's first row into X's window ledger, and Fleet's window join gives X2's
+        row X."""
+        self.tidy.record_event(self.window, self.h, 'x2', 'prompt', cwd=str(self.primary), now=time.time())
+        live = {(row.harness, row.session_id) for row in self.rows}
+        row = next(row for row in self.rows if row.session_id == 'x2')
+        row.session_aliases = [old for old in self.tidy.pane_session_aliases(
+            self.h, 'x2', self.PANE, str(self.primary), endpoint=self.window.endpoint) if (self.h, old) not in live]
+        self.assertIn('x', row.session_aliases)
+
+    def test_51_the_check_and_the_panel_read_x2_before_its_first_prompt(self):
+        """(follow-up (0), the 6th live check) Right after a person's /clear, X's window ledger has X alone and the native
+        registry has X2 on X's process. The check reads X2's state (resting: on its `waiting=` line, also in the runner's
+        pass with no Herdr variable), and A's panel lists X once, as X2 checked. Before, `state=unknown` on no `waiting=`
+        line (as the 6th live check saw), and two rows, X checked."""
+        self.cleared_unwritten()
+        self.assertEqual(self.observed(self.A, 'idle'), ([('x', 'x2', 'idle', 'live')], True, 1))
+        self.assertEqual(self.periodic('idle')[1:], ('notified', ['x2']))
+        self.assertEqual(self.panel_rows(self.A), [('x2', True)])
+
+    def test_52_a_wait_on_x2_before_its_first_prompt_renews_as_entry(self):
+        """(follow-up (0)) A's `wait X2` answered before X2's first prompt renews A's entry under X2: one entry, one row.
+        Before, X's entry stood beside X2's."""
+        self.cleared_unwritten()
+        self.assertEqual(self.wait(self.A, later(-30), later(90), target='x2').split()[0], 'state=idle')
+        self.assertEqual((self.held(self.A), self.panel_rows(self.A)), ({'x2'}, [('x2', True)]))
+
+    def test_53_a_takeover_before_x2s_first_prompt_leaves_x2_with_no_steward_after_it(self):
+        """(follow-up (0), the 6th live check's reading) A's `wait X2` begins before X2's first prompt; B's SAVE takes X2
+        over meanwhile: the answer reaches A and writes nothing, and A's entry on X is let go. X2's first prompt then writes
+        its window ledger (Fleet's window join gives X2's row X): X2 stays B's, and once B lets it go it has no steward.
+        Before, A's entry on X stayed, named X2 again after that prompt, and X2 showed as A's once B let it go."""
+        self.cleared_unwritten()
+        line = self.wait(self.A, later(-30), later(90), lambda: self.panel(self.B, ('x2', True)), target='x2')
+        self.assertEqual(line.split()[:3], ['state=idle', f'agent={self.h}', 'session_id=x2'])
+        self.assertEqual((self.winners(), self.held(self.A)), ({'x2': self.B[1]}, {'-'}))
+        self.first_prompt()
+        self.assertEqual(self.winners(), {'x2': self.B[1]})
+        self.panel(self.B, ('x2', False))
+        self.assertEqual(self.winners(), {})
+
+    def handovers(self):
+        """Every copy of `dispatch_seat_handover` this process reads the lineage with: the fixture's module table drops one
+        a test imported, so Fleet's collector may hold an earlier test's."""
+        return list({id(module): module for module in (self.ho, f.fleet_steward._utility('dispatch_seat_handover'),
+                                                       sys.modules.get('dispatch_seat_handover')) if module}.values())
+
+    def parses(self):
+        """Count each read of the /clear lineage graph: every window ledger's bytes, parsed unless this process holds the
+        same ones parsed (``(under the grant lock?)``). Each wait counted is a new process: nothing read before it."""
+        parsed, stack = [], contextlib.ExitStack()
+        for module in self.handovers():
+            def counted(*args, _real=module._build_lineage_graph, **kwargs):
+                parsed.append(bool(self.locks))
+                return _real(*args, **kwargs)
+            stack.enter_context(mock.patch.object(module, '_build_lineage_graph', side_effect=counted))
+            module._LINEAGE_GRAPH_CACHE.clear()
+        return parsed, stack
+
+    def test_54_a_wait_builds_no_lineage_graph_and_none_under_the_grant_lock(self):
+        """(follow-up (1), rv B 🟡2) Beside X, A holds six dead IDs on six windows and a watch. A's `wait X` (its entry under
+        X's own ID) and, after a person's /clear, A's `wait X2` (its entry left on X) parse no ledger into the /clear lineage
+        graph; nor does the 4th scene's worst order (X's entry asked first, B's SAVE in another process taking X2 over
+        meanwhile, so the grant lock asks every other entry), under the grant lock or before it. Before, the screen's rows
+        read their lineage ends on it as the wait began (0.8-1.25 s at 1,160 ledgers), and that order parsed it under the
+        lock."""
+        self.dead_ids()
+        parsed, patch = self.parses()
+        with patch:
+            self.assertEqual(self.wait(self.A, later(-30), later(90)).split()[0], 'state=idle')
+        self.cleared()
+        parsed, patch = self.parses()
+        with patch:
+            self.assertEqual(self.wait(self.A, later(-30), later(90), target='x2').split()[0], 'state=idle')
+        self.assertEqual(parsed, [])
+        marker = self.marker_of(self.A)
+        marker['targets'] = {'x': {**marker['targets']['x2'], 'session_id': 'x', 'ts': '2026-01-01T00:00:00Z'},
+                             **{key: value for key, value in marker['targets'].items() if key != 'x2'}}
+        f.peer_message.steward_marker_path(*self.A).write_text(json.dumps(marker))
+        parsed, patch = self.parses()
+
+        def save():  # B's SAVE in its own process: what it reads is not this one's
+            held = len(parsed)
+            self.panel(self.B, ('x2', True))
+            del parsed[held:]
+            for module in self.handovers():
+                module._LINEAGE_GRAPH_CACHE.clear()
+        with patch:
+            line = self.wait(self.A, later(-30), later(90), save, target='x2')
+        self.assertEqual((line.split()[0], parsed, self.winners().get('x2'), 'x2' in self.held(self.A)),
+                         ('state=idle', [], self.B[1], False))
+
+    def rekey(self, socket):
+        """X's window ledger as its hooks key it when Herdr listens on ``socket`` ('': the endpoint-free legacy key)."""
+        window = self.tidy._pane_seat_of(self.PANE, endpoint=self.tidy._env_endpoint_scope(
+            {'HERDR_SOCKET_PATH': socket}) if socket else '')
+        for path in list((self.tidy.state_root() / 'sessions').glob(self.window.key + '*')):
+            os.replace(path, path.with_name(window.key + path.name[len(self.window.key):]))
+        self.window = window
+
+    def test_55_a_herdr_socket_off_its_configured_place_reads_xs_window(self):
+        """(follow-up (2), rv B 🟡1) Herdr runs on another configuration folder: X's window ledger is keyed by the socket its
+        panes export, which the configured place does not give. A waits and B saves from panes of that same server (their
+        environments export that socket): both read A's entry on X by X's window, so B's SAVE wins, A's answer takes
+        nothing back, and once B lets X2 go it has no steward. Before, both read the configured place alone: A's answer
+        wrote X2 back, shown as A's once B let it go."""
+        socket = os.path.join(str(self.base), 'alt-herdr', 'herdr.sock')
+        self.rekey(socket)
+        self.cleared()
+
+        def save():
+            with mock.patch.dict(os.environ, {'HERDR_SOCKET_PATH': socket}):
+                self.panel(self.B, ('x2', True))
+        with mock.patch.dict(os.environ, {'HERDR_SOCKET_PATH': socket}):
+            line = self.wait(self.A, later(-30), later(90), save, target='x2')
+        self.assertEqual((line.split()[0], self.winners(), self.held(self.A)), ('state=idle', {'x2': self.B[1]}, {'-'}))
+        with mock.patch.dict(os.environ, {'HERDR_SOCKET_PATH': socket}):
+            self.panel(self.B, ('x2', False))
+        self.assertEqual(self.winners(), {})
+
+    def chained(self):
+        """X -> X2 by a booked /clear in X's window; X2 resumed in window %n and cleared there (booked) -> X3: a lineage that
+        left X's window. A's entry stays on X (no watch open); the native registry has each session's ID now alone."""
+        self.cleared(booked=True)
+        window = self.window
+        self.window = self.tidy._pane_seat_of('%n', endpoint=window.endpoint)
+        self.tidy.record_event(self.window, self.h, 'x2', 'start', source='resume', cwd=str(self.primary), now=time.time())
+        with mock.patch.object(type(self), 'PANE', '%n'):
+            self.clear('x2', 'x3')
+        self.window = window
+        f.fleet_steward._registry_sessions.side_effect = lambda: [
+            SimpleNamespace(harness=row.harness, session_id=row.session_id, cwd=row.cwd) for row in self.rows]
+        self.assertEqual((self.ho.chain_end(self.h, 'x'), self.held(self.A)), (('x3', 'successor'), {'x'}))
+
+    def test_56_a_lineage_that_left_xs_window_is_x3_for_the_check_the_panel_and_a_wait(self):
+        """(follow-up (3), rv B 🟡3) After X -> X2 -> X3 left X's window, the check reads A's entry on X as X3 (resting: on
+        its `waiting=` line), A's panel lists it once, as X3 checked, and A's `wait X3` renews the entry under X3 alone.
+        Before, `state=unknown` on no `waiting=` line, two rows, and A held X beside X3."""
+        self.chained()
+        self.assertEqual(self.observed(self.A, 'idle'), ([('x', 'x3', 'idle', 'live')], True, 1))
+        self.assertEqual(self.panel_rows(self.A), [('x3', True)])
+        with mock.patch.object(type(self), 'PANE', '%n'):
+            self.assertEqual(self.wait(self.A, later(-30), later(90), target='x3').split()[0], 'state=idle')
+        self.assertEqual((self.held(self.A), self.panel_rows(self.A)), ({'x3'}, [('x3', True)]))
+
+    def test_57_a_takeover_of_x3_lets_go_of_as_entry_on_x(self):
+        """(follow-up (3), rv B 🟡3) The 4th scene after a lineage left X's window: A's `wait X3` begins, B's SAVE takes X3
+        over meanwhile; A's entry on X is let go, the answer writes nothing, and once B lets X3 go it has no steward.
+        Before, A's entry on X stayed and the answer wrote X3 back: X3 showed as A's once B let it go."""
+        self.chained()
+        with mock.patch.object(type(self), 'PANE', '%n'):
+            line = self.wait(self.A, later(-30), later(90), lambda: self.panel(self.B, ('x3', True)), target='x3')
+        self.assertEqual((line.split()[0], self.winners(), self.held(self.A)), ('state=idle', {'x3': self.B[1]}, {'-'}))
+        self.panel(self.B, ('x3', False))
+        self.assertEqual(self.winners(), {})
+
+    def test_58_the_check_and_the_panel_join_xs_window_by_its_endpoint_free_key(self):
+        """(follow-up (5), rv B 🟡5) X's window ledger under the endpoint-free legacy key (a pane whose hooks had no Herdr
+        socket to key by): after a person's /clear the check reads X2 and A's panel lists X once, as X2 checked."""
+        self.rekey('')
+        self.cleared()
+        self.assertEqual(self.observed(self.A, 'idle'), ([('x', 'x2', 'idle', 'live')], True, 1))
+        self.assertEqual(self.panel_rows(self.A), [('x2', True)])
+
+    def test_59_each_pass_reads_a_window_ledger_as_it_is_now(self):
+        """(follow-up (4), rv B 🟡4) Panel passes in one process over A's entry on X: X3 appended to X's window ledger in the
+        same second as X2 (two candidates: none), the file rewritten in place at the same size and time, removed and made
+        again: each pass reads the window as it is then."""
+        self.cleared()
+        entry = dict(self.marker_of(self.A)['targets']['x'])
+        rows = lambda: list(self.rows)  # noqa: E731
+        self.assertEqual(f.fleet_steward.named_rows([entry], rows()), {(self.h, 'x2')})
+        path = self.tidy._native_ledger_path(self.window)
+        before = path.stat()
+        self.tidy.record_event(self.window, self.h, 'x3', 'start', source='clear', cwd=str(self.primary), now=time.time())
+        self.rows.append(SimpleNamespace(harness=self.h, session_id='x3', cwd=str(self.primary), session_aliases=[]))
+        self.assertEqual(f.fleet_steward.named_rows([entry], rows()), {(self.h, 'x')})
+        raw, stamp = path.read_bytes(), path.stat()
+        swapped = raw.replace(b'"x3"', b'"y3"')
+        with open(path, 'r+b') as handle:
+            handle.write(swapped)
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual((len(swapped), path.stat().st_mtime_ns), (len(raw), stamp.st_mtime_ns))
+        self.assertEqual(f.fleet_steward.named_rows([entry], rows()), {(self.h, 'x2')})
+        path.unlink()
+        self.assertEqual(f.fleet_steward.named_rows([entry], rows()), {(self.h, 'x')})
+        path.write_bytes(swapped)
+        self.assertEqual((before.st_size < len(raw), f.fleet_steward.named_rows([entry], rows())), (True, {(self.h, 'x2')}))
 
 
 class ClaudeToCodexTakeoverTest(_Takeover, f.GrantFixture):
