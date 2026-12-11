@@ -1144,7 +1144,36 @@ def _repair_managed_pointers(state: dict) -> bool:
 _WORKER_MASKED_HOMES = (("CLAUDE_CONFIG_DIR", ".claude"), ("CODEX_HOME", ".codex"))
 
 
-def _home_behind_worker(value: str) -> Optional[Path]:
+def _is_worker_built_home(path) -> bool:
+    try:
+        return (Path(path).expanduser() / "worker-home.json").is_file()
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
+def _same_directory(left, right) -> bool:
+    try:
+        return (Path(left).expanduser().resolve(strict=False)
+                == Path(right).expanduser().resolve(strict=False))
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
+def _usable_worker_pin(pinned) -> Optional[Path]:
+    """The pinned home behind a worker, when it is a real non-worker directory."""
+    if not isinstance(pinned, str) or not pinned:
+        return None
+    pin = Path(pinned).expanduser()
+    if not pin.is_absolute() or _is_worker_built_home(pin) or not pin.is_dir():
+        return None
+    return pin
+
+
+def _home_behind_worker(value: str, pinned=None) -> Optional[Path]:
+    # A missing, legacy, damaged or circular manifest falls back to the pin
+    # (as `utilities/peer_obligations._original_home` does); with no usable
+    # pin the home behind the worker is unknown and None is returned.
+    pin = _usable_worker_pin(pinned)
     current = Path(value).expanduser()
     for _hop in range(8):
         manifest = current / "worker-home.json"
@@ -1153,30 +1182,128 @@ def _home_behind_worker(value: str) -> Optional[Path]:
         try:
             recorded = json.loads(manifest.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return None
+            return pin
         step = (
             recorded.get("model_config_home") or recorded.get("codex_config_home")
             if isinstance(recorded, dict) else None
         )
         if not isinstance(step, str) or not Path(step).is_absolute():
-            return None
+            return pin
         current = Path(step)
-    return None
+    return pin
+
+
+def _data_root_from_state(environ) -> Optional[Path]:
+    """The managed data root recorded in the (user-pinned) distribution state."""
+    state_root = environ.get("HARNESS_STATE_ROOT")
+    if state_root:
+        path = Path(state_root).expanduser() / "distribution.json"
+    else:
+        home = Path(environ.get("HOME") or Path.home()).expanduser()
+        path = Path(environ.get("XDG_STATE_HOME") or home / ".local/state").expanduser() / "hearting/distribution.json"
+    try:
+        recorded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    root = recorded.get("release_root") if isinstance(recorded, dict) else None
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        return None
+    release = Path(root)
+    return release.parent.parent if release.parent.name == "releases" else None
 
 
 def _user_environment(environ) -> dict:
     """`environ` with each worker-built config home replaced by the user's own."""
     env = dict(environ)
     home = Path(env.get("HOME") or Path.home()).expanduser()
+    worker_home = env.get("HEARTING_WORKER_HOME") or None
+    pinned = env.get("HEARTING_MODEL_CONFIG_HOME")
+    masked = []
     for name, default in _WORKER_MASKED_HOMES:
         value = env.get(name)
-        if not value or not os.path.isfile(Path(value).expanduser() / "worker-home.json"):
+        if not value:
             continue
-        restored = _home_behind_worker(value)
-        if restored is None or restored.resolve(strict=False) == (home / default).resolve(strict=False):
+        own = bool(worker_home) and _same_directory(value, worker_home)
+        if own or _is_worker_built_home(value):
+            masked.append((name, default, value, own))
+    # The pin names the home this worker replaced, so it may only restore that
+    # worker's own masked variable (or the sole masked one when the worker
+    # marker is absent); applying it to another harness would cross homes.
+    own_names = {name for name, _, _, own in masked if own}
+    if own_names:
+        pin_names = own_names
+    elif len(masked) == 1 and not worker_home:
+        pin_names = {masked[0][0]}
+    else:
+        pin_names = set()
+    for name, default, value, own in masked:
+        if own and not _is_worker_built_home(value):
+            restored = _usable_worker_pin(pinned) if name in pin_names else None
+        else:
+            restored = _home_behind_worker(value, pinned if name in pin_names else None)
+        if restored is None:
+            # Unknown behind a broken manifest: keep the worker value so the
+            # runtime is skipped there instead of writing the default home.
+            continue
+        if restored.resolve(strict=False) == (home / default).resolve(strict=False):
             env.pop(name)
         else:
             env[name] = str(restored)
+
+    # A v1 OpenCode worker also masks XDG_CONFIG_HOME/XDG_DATA_HOME (its
+    # runtime/config/opencode links back to its worker home), which would
+    # hide the user's OpenCode home and move data_root() under the worker.
+    opencode_worker = None
+    opencode_dir = env.get("OPENCODE_CONFIG_DIR")
+    if opencode_dir and ((worker_home and _same_directory(opencode_dir, worker_home))
+                          or _is_worker_built_home(opencode_dir)):
+        opencode_worker = Path(opencode_dir).expanduser()
+    xdg_config = env.get("XDG_CONFIG_HOME")
+    if xdg_config:
+        linked = (Path(xdg_config).expanduser() / "opencode").resolve(strict=False)
+        if _is_worker_built_home(linked):
+            opencode_worker = opencode_worker or linked
+    restored_opencode = None
+    if opencode_worker is not None:
+        own_opencode = bool(worker_home) and _same_directory(opencode_worker, worker_home)
+        use_pin = own_opencode or not pin_names
+        if _is_worker_built_home(opencode_worker):
+            restored_opencode = _home_behind_worker(
+                str(opencode_worker), pinned if use_pin else None)
+        elif own_opencode:
+            restored_opencode = _usable_worker_pin(pinned) if use_pin else None
+        if restored_opencode is not None:
+            default_opencode = home / ".config" / "opencode"
+            if restored_opencode.resolve(strict=False) == default_opencode.resolve(strict=False):
+                env.pop("XDG_CONFIG_HOME", None)
+            else:
+                env["XDG_CONFIG_HOME"] = str(restored_opencode.parent)
+            if opencode_dir:
+                env["OPENCODE_CONFIG_DIR"] = str(restored_opencode)
+        runtime = opencode_worker.resolve(strict=False) / "runtime"
+        xdg_data = env.get("XDG_DATA_HOME")
+        if xdg_data and _same_directory(xdg_data, runtime / "data"):
+            # With HARNESS_DATA_ROOT already pinned, data_root() needs no
+            # recovery and the state path must not rewrite XDG_DATA_HOME.
+            data_root = _data_root_from_state(env) if "HARNESS_DATA_ROOT" not in env else None
+            if data_root is not None and data_root.name == "hearting":
+                env["XDG_DATA_HOME"] = str(data_root.parent)
+            else:
+                auth = runtime / "data/opencode/auth.json"
+                if auth.is_symlink():
+                    env["XDG_DATA_HOME"] = str(auth.resolve(strict=False).parent.parent)
+                elif data_root is not None:
+                    env["HARNESS_DATA_ROOT"] = str(data_root)
+                    env.pop("XDG_DATA_HOME", None)
+                elif restored_opencode is not None:
+                    env.pop("XDG_DATA_HOME", None)
+        xdg_state = env.get("XDG_STATE_HOME")
+        if xdg_state and _same_directory(xdg_state, runtime / "state"):
+            pinned_state = env.get("HARNESS_STATE_ROOT")
+            if pinned_state and Path(pinned_state).name == "hearting":
+                env["XDG_STATE_HOME"] = str(Path(pinned_state).expanduser().parent)
+            elif restored_opencode is not None:
+                env.pop("XDG_STATE_HOME", None)
     if env.pop("HEARTING_WORKER_HOME", None):
         # The worker's model-home pin names one harness's home for every harness.
         env.pop("HEARTING_MODEL_CONFIG_HOME", None)
@@ -1186,6 +1313,8 @@ def _user_environment(environ) -> dict:
 @contextlib.contextmanager
 def _as_user_environment():
     names = (*(name for name, _ in _WORKER_MASKED_HOMES),
+             "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+             "OPENCODE_CONFIG_DIR", "HARNESS_DATA_ROOT",
              "HEARTING_WORKER_HOME", "HEARTING_MODEL_CONFIG_HOME")
     saved = {name: os.environ.get(name) for name in names}
     user = _user_environment(os.environ)
@@ -1231,6 +1360,45 @@ def _activation_source(runtime: str) -> Optional[Path]:
     return Path(value).resolve(strict=False) if value else None
 
 
+def _version_key(value) -> Optional[tuple]:
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"v?(\d+(?:\.\d+)*)(?:[-._].*)?", value.strip())
+    return tuple(int(part) for part in match.group(1).split(".")) if match else None
+
+
+def _version_less(left: tuple, right: tuple) -> bool:
+    width = max(len(left), len(right))
+    return left + (0,) * (width - len(left)) < right + (0,) * (width - len(right))
+
+
+def _managed_release_version(source: Path, releases: Path) -> Optional[tuple]:
+    """Version of a real managed release under `releases/`, else None (garbage)."""
+    if source.parent != releases:
+        return None
+    version = _version_key(source.name)
+    if version is None:
+        return None
+    metadata = source / ".hearting-release.json"
+    if metadata.is_file():
+        try:
+            recorded = json.loads(metadata.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(recorded, dict) or recorded.get("version") != source.name:
+            return None
+    marker = source / "RELEASE_VERSION"
+    if marker.is_file():
+        try:
+            if marker.read_text(encoding="utf-8").strip() != source.name:
+                return None
+        except OSError:
+            return None
+    elif not metadata.is_file():
+        return None
+    return version
+
+
 def _selected_update_runtimes(state: dict, requested: Iterable[str]) -> tuple[list[str], dict]:
     old_root = Path(state["release_root"]).resolve(strict=False)
     # An earlier release of this managed install is still its own: a runtime an
@@ -1250,7 +1418,7 @@ def _selected_update_runtimes(state: dict, requested: Iterable[str]) -> tuple[li
         if mode == "linked":
             skipped[runtime] = "linked"
         elif mode != "packaged" or source is None or (
-            source != old_root and source.parent != releases
+            source != old_root and _managed_release_version(source, releases) is None
         ):
             skipped[runtime] = "foreign"
         else:
@@ -5773,10 +5941,19 @@ def _install_or_update(
                 # A runtime still on an earlier managed release catches up now,
                 # not only when the next version is published.
                 current_root = Path(previous_state["release_root"])
-                behind = [
-                    runtime for runtime in adopted
-                    if _activation_source(runtime) != current_root.resolve(strict=False)
-                ]
+                # Catch-up only moves forward: a runtime on a newer (or
+                # unrecognised) release is left exactly where it is.
+                releases = (data_root() / "releases").resolve(strict=False)
+                current_version = _version_key(previous_state.get("version")) or _version_key(current_root.name)
+                behind = []
+                for runtime in adopted:
+                    source = _activation_source(runtime)
+                    if source is None or source == current_root.resolve(strict=False):
+                        continue
+                    source_version = _managed_release_version(source, releases)
+                    if (source_version is not None and current_version is not None
+                            and _version_less(source_version, current_version)):
+                        behind.append(runtime)
                 caught_up = (
                     _activate_release(current_root, behind) if behind
                     else {"runtimes": [], "session_action": {}}
@@ -6387,6 +6564,12 @@ def _scheduler_environment() -> dict[str, str]:
         "HARNESS_BIN_DIR": str(bin_dir()),
     }
     user = _user_environment(os.environ)
+    for name, default in (
+        ("XDG_CONFIG_HOME", _home() / ".config"),
+        ("XDG_DATA_HOME", _home() / ".local/share"),
+        ("XDG_STATE_HOME", _home() / ".local/state"),
+    ):
+        values[name] = str(_env_path(name, default, user))
     for name in (
         "HARNESS_DATA_ROOT",
         "HARNESS_STATE_ROOT",

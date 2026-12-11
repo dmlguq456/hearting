@@ -137,6 +137,26 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
             {"harness": harness, "schema": 2, key: str(replaced)}))
         return home
 
+    def v1_opencode_worker(self, replaced):
+        """A v1 OpenCode worker home: XDG dirs masked under runtime/, config/opencode linked home."""
+        home = self.root / "state/dispatch/homes/workers/opencode-owner"
+        home.mkdir(parents=True)
+        (home / "worker-home.json").write_text(json.dumps(
+            {"harness": "opencode", "schema": 2, "model_config_home": str(replaced)}))
+        runtime = home / "runtime"
+        for kind in ("data", "cache", "state", "config"):
+            (runtime / kind).mkdir(parents=True)
+        (runtime / "config/opencode").symlink_to(home)
+        env = {
+            "XDG_CONFIG_HOME": str(runtime / "config"),
+            "XDG_DATA_HOME": str(runtime / "data"),
+            "XDG_STATE_HOME": str(runtime / "state"),
+            "OPENCODE_CONFIG_DIR": str(home),
+            "HEARTING_WORKER_HOME": str(home),
+            "HEARTING_MODEL_CONFIG_HOME": str(replaced),
+        }
+        return home, env
+
     def update(self, version, **env):
         archive, digest = self.archives[version]
         release = {
@@ -271,6 +291,122 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
         self.assertEqual(self.activation(self.claude)["source_root"], str(elsewhere))
         again = self.update("v2.0.0")
         self.assertEqual((again["status"], again["runtimes"]), ("up-to-date", []))
+
+    # -- a v1 OpenCode worker masks the XDG homes ---------------------------
+    def test_a_v1_opencode_worker_updates_the_users_opencode_and_data_root(self):
+        old, = self.install("v1.0.0")
+        for home in (self.claude, self.codex, self.opencode):
+            self.activate(home, old)
+        worker, masked = self.v1_opencode_worker(self.opencode)
+        self.release("v2.0.0")
+        result = self.update("v2.0.0", **masked)
+        self.assertEqual((result["runtimes"], result["skipped"]),
+                         (["claude", "codex", "opencode"], {}))
+        recorded = self.activation(self.opencode)
+        self.assertEqual(recorded["source_root"], str(self.releases / "v2.0.0"))
+        self.assertEqual((recorded["worker"], recorded["pin"]), ("", ""))
+        self.assertIsNone(self.activation(worker), "the worker's own home is not written")
+        # The new release is staged under the user's data root, not the worker's.
+        self.assertTrue((self.releases / "v2.0.0").is_dir())
+        self.assertEqual((self.data_root / "current").resolve(),
+                         (self.releases / "v2.0.0").resolve())
+        self.assertFalse((worker / "runtime/data/hearting").exists())
+
+    def test_the_scheduler_bakes_the_users_xdg_homes_behind_a_v1_opencode_worker(self):
+        worker, masked = self.v1_opencode_worker(self.opencode)
+        values = {**self.env, **masked}
+        with mock.patch.dict(os.environ, values, clear=True):
+            baked = distribution._scheduler_environment()
+        self.assertEqual(baked["XDG_CONFIG_HOME"], self.env["XDG_CONFIG_HOME"])
+        self.assertEqual(baked["XDG_DATA_HOME"], self.env["XDG_DATA_HOME"])
+        self.assertNotIn("OPENCODE_CONFIG_DIR", baked)
+
+    # -- a broken worker manifest must not fall back to the default home ----------
+    def test_a_broken_worker_manifest_falls_back_to_the_pin_not_the_default(self):
+        custom = self.root / "configs/claude-custom"
+        custom.mkdir(parents=True)
+        legacy = self.worker_home("legacy-owner", custom)
+        (legacy / "worker-home.json").write_text(json.dumps({"harness": "claude", "schema": 1}))
+        broken = self.root / "state/dispatch/homes/workers/broken-owner"
+        broken.mkdir(parents=True)
+        (broken / "worker-home.json").write_text("{not json")
+        first = self.root / "state/dispatch/homes/workers/cycle-a"
+        second = self.root / "state/dispatch/homes/workers/cycle-b"
+        first.mkdir(parents=True)
+        second.mkdir(parents=True)
+        (first / "worker-home.json").write_text(json.dumps({"model_config_home": str(second)}))
+        (second / "worker-home.json").write_text(json.dumps({"model_config_home": str(first)}))
+        unmarked = self.root / "state/dispatch/homes/workers/unmarked-owner"
+        unmarked.mkdir(parents=True)
+        for worker in (legacy, broken, first, unmarked):
+            with self.subTest(worker=worker.name):
+                env = {**self.env, "CLAUDE_CONFIG_DIR": str(worker),
+                       "HEARTING_WORKER_HOME": str(worker),
+                       "HEARTING_MODEL_CONFIG_HOME": str(custom)}
+                restored = distribution._user_environment(env)
+                self.assertEqual(restored.get("CLAUDE_CONFIG_DIR"), str(custom))
+
+    def test_a_broken_worker_manifest_without_a_usable_pin_keeps_the_worker_home(self):
+        worker = self.worker_home("legacy-owner", self.claude)
+        (worker / "worker-home.json").write_text(json.dumps({"harness": "claude", "schema": 1}))
+        for pin in (None, str(worker), str(self.root / "no-such-home")):
+            with self.subTest(pin=pin):
+                env = {**self.env, "CLAUDE_CONFIG_DIR": str(worker),
+                       "HEARTING_WORKER_HOME": str(worker)}
+                if pin is not None:
+                    env["HEARTING_MODEL_CONFIG_HOME"] = pin
+                restored = distribution._user_environment(env)
+                self.assertEqual(restored.get("CLAUDE_CONFIG_DIR"), str(worker),
+                                 "no usable pin keeps the worker home instead of the default")
+
+    def test_a_broken_manifest_update_writes_the_pinned_home_not_the_default(self):
+        custom = self.root / "configs/claude-custom"
+        custom.mkdir(parents=True)
+        old, = self.install("v1.0.0")
+        for home in (custom, self.claude, self.codex, self.opencode):
+            self.activate(home, old)
+        worker = self.worker_home("legacy-owner", custom)
+        (worker / "worker-home.json").write_text(json.dumps({"harness": "claude", "schema": 1}))
+        self.release("v2.0.0")
+        result = self.update("v2.0.0", CLAUDE_CONFIG_DIR=str(worker),
+                             HEARTING_WORKER_HOME=str(worker),
+                             HEARTING_MODEL_CONFIG_HOME=str(custom))
+        self.assertEqual((result["runtimes"], result["skipped"]),
+                         (["claude", "codex", "opencode"], {}))
+        self.assertEqual(self.activation(custom)["source_root"], str(self.releases / "v2.0.0"))
+        self.assertEqual(self.activation(self.claude)["source_root"], str(old),
+                         "the default home is left alone when the pin names another")
+
+    # -- catch-up only ever moves forward -----------------------------------
+    def test_catch_up_does_not_downgrade_a_newer_release(self):
+        old, newer = self.install("v1.0.0", "v2.0.0")
+        # Rollback residue: state and current name v1, Claude's activation is on v2.
+        state = json.loads(self.state.read_text())
+        state.update(version="v1.0.0", archive_sha256=self.archives["v1.0.0"][1],
+                     release_root=str(old))
+        self.state.write_text(json.dumps(state))
+        current = self.data_root / "current"
+        current.unlink()
+        current.symlink_to(old)
+        self.activate(self.claude, newer)
+        self.activate(self.codex, old)
+        self.activate(self.opencode, old)
+        result = self.update("v1.0.0")
+        self.assertEqual((result["status"], result["runtimes"]), ("up-to-date", []))
+        self.assertEqual(self.activation(self.claude)["source_root"], str(newer),
+                         "a newer release is not downgraded by a same-release rerun")
+
+    def test_catch_up_ignores_a_garbage_release_child(self):
+        old, = self.install("v1.0.0")
+        garbage = self.releases / "v0.5.0"
+        garbage.mkdir(parents=True)
+        self.activate(self.claude, garbage)
+        self.activate(self.codex, old)
+        self.activate(self.opencode, old)
+        result = self.update("v1.0.0")
+        self.assertEqual((result["status"], result["runtimes"]), ("up-to-date", []))
+        self.assertEqual(self.activation(self.claude)["source_root"], str(garbage),
+                         "a bare releases/ child is not a managed release to catch up from")
 
     def test_the_scheduler_bakes_the_users_homes_not_a_workers(self):
         custom = self.root / "configs/codex"
