@@ -1233,6 +1233,7 @@ def _user_environment(environ) -> dict:
     if own_names:
         pin_names = own_names
     elif len(masked) == 1 and not worker_home:
+        # No marker: the sole masked variable is taken as the pin's harness, an estimate.
         pin_names = {masked[0][0]}
     else:
         pin_names = set()
@@ -1266,7 +1267,7 @@ def _user_environment(environ) -> dict:
     restored_opencode = None
     if opencode_worker is not None:
         own_opencode = bool(worker_home) and _same_directory(opencode_worker, worker_home)
-        use_pin = own_opencode or not pin_names
+        use_pin = own_opencode or (not worker_home and not masked)
         if _is_worker_built_home(opencode_worker):
             restored_opencode = _home_behind_worker(
                 str(opencode_worker), pinned if use_pin else None)

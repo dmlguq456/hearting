@@ -137,6 +137,11 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
             {"harness": harness, "schema": 2, key: str(replaced)}))
         return home
 
+    def broken_worker_home(self, name, harness="claude"):
+        home = self.worker_home(name, self.home, harness=harness)
+        (home / "worker-home.json").write_text("{not json")
+        return home
+
     def v1_opencode_worker(self, replaced):
         """A v1 OpenCode worker home: XDG dirs masked under runtime/, config/opencode linked home."""
         home = self.root / "state/dispatch/homes/workers/opencode-owner"
@@ -376,6 +381,52 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
         self.assertEqual(self.activation(custom)["source_root"], str(self.releases / "v2.0.0"))
         self.assertEqual(self.activation(self.claude)["source_root"], str(old),
                          "the default home is left alone when the pin names another")
+
+    # -- another harness's pin must not be applied to OpenCode ----------------
+    def test_another_harnesses_pin_is_not_applied_to_opencode_behind_another_masked_worker(self):
+        pin = self.root / "configs/claude-home"
+        pin.mkdir(parents=True)
+        marked = self.worker_home("claude-owner", pin)
+        masked_claude = self.broken_worker_home("broken-claude-owner")
+        broken_opencode = self.broken_worker_home("broken-opencode-owner", harness="opencode")
+        env = {**self.env, "CLAUDE_CONFIG_DIR": str(masked_claude),
+               "OPENCODE_CONFIG_DIR": str(broken_opencode),
+               "HEARTING_WORKER_HOME": str(marked),
+               "HEARTING_MODEL_CONFIG_HOME": str(pin)}
+        restored = distribution._user_environment(env)
+        self.assertEqual(restored.get("OPENCODE_CONFIG_DIR"), str(broken_opencode),
+                         "a claude pin must not restore the opencode home")
+        self.assertEqual(restored.get("XDG_CONFIG_HOME"), self.env["XDG_CONFIG_HOME"])
+        self.assertEqual(restored.get("CLAUDE_CONFIG_DIR"), str(masked_claude))
+
+    def test_another_harnesses_pin_is_not_applied_to_opencode_when_masked_homes_are_ambiguous(self):
+        pin = self.root / "configs/claude-home"
+        pin.mkdir(parents=True)
+        masked_claude = self.broken_worker_home("broken-claude-owner")
+        masked_codex = self.broken_worker_home("broken-codex-owner", harness="codex")
+        broken_opencode = self.broken_worker_home("broken-opencode-owner", harness="opencode")
+        env = {**self.env, "CLAUDE_CONFIG_DIR": str(masked_claude),
+               "CODEX_HOME": str(masked_codex),
+               "OPENCODE_CONFIG_DIR": str(broken_opencode),
+               "HEARTING_MODEL_CONFIG_HOME": str(pin)}
+        env.pop("HEARTING_WORKER_HOME", None)
+        restored = distribution._user_environment(env)
+        self.assertEqual(restored.get("OPENCODE_CONFIG_DIR"), str(broken_opencode),
+                         "an ambiguous pin must not restore the opencode home")
+        self.assertEqual(restored.get("XDG_CONFIG_HOME"), self.env["XDG_CONFIG_HOME"])
+        self.assertEqual(restored.get("CLAUDE_CONFIG_DIR"), str(masked_claude))
+        self.assertEqual(restored.get("CODEX_HOME"), str(masked_codex))
+
+    def test_a_markerless_opencode_worker_without_other_masked_homes_still_uses_the_pin(self):
+        pin = self.root / "configs/opencode-home"
+        pin.mkdir(parents=True)
+        broken_opencode = self.broken_worker_home("broken-opencode-owner", harness="opencode")
+        env = {**self.env, "OPENCODE_CONFIG_DIR": str(broken_opencode),
+               "HEARTING_MODEL_CONFIG_HOME": str(pin)}
+        env.pop("HEARTING_WORKER_HOME", None)
+        restored = distribution._user_environment(env)
+        self.assertEqual(restored.get("OPENCODE_CONFIG_DIR"), str(pin))
+        self.assertEqual(restored.get("XDG_CONFIG_HOME"), str(pin.parent))
 
     # -- catch-up only ever moves forward -----------------------------------
     def test_catch_up_does_not_downgrade_a_newer_release(self):
