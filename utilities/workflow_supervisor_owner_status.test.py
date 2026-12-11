@@ -294,6 +294,24 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
         states = {item["id"]: item["state"] for item in self.report([row])[0]["records"]}
         self.assertTrue(states[same].endswith("; recipient qualification unknown"), states[same])
 
+    def test_a_new_key_conflict_withholds_future_delivery_and_keeps_the_old_evidence(self):
+        old = self.add("Use the first column for dates.", "--topic", "field:code")
+        log = self.prompt("slug.att-1", self.block())
+        other = self.add("Use the last column for dates.", "--topic", "field:code")
+        self.setdb("UPDATE records SET source=? WHERE id IN (?,?)", "pref:synthetic", old, other)
+        block = self.section("att-2")
+        self.assertNotIn(old, block)
+        self.assertNotIn(other, block)
+        record, = self.report([self.row("att-1", log)])[0]["records"]
+        self.assertEqual(record["id"], old)
+        self.assertEqual(record["state"], "withheld (conflicting preference); unchanged since delivery; "
+                                          "no longer qualifies for this recipient")
+        self.setdb("UPDATE records SET scope='project',cwd_origin=? WHERE id=?",
+                   "git:example.invalid/other/project", other)
+        block = self.section("att-3")
+        self.assertIn(old, block)
+        self.assertNotIn(other, block)
+
     def test_a_prompt_pruned_between_listing_and_reading_is_that_attempts_result_only(self):
         self.add("PRUNE-ONE a record.", "--topic", "field:code")
         good = self.prompt("slug.att-1", self.block("att-1"))

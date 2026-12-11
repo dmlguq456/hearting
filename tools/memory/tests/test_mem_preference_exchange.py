@@ -305,6 +305,14 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
         self.assertEqual(json.loads(self.mem("a", "show-conflict", rid, "--json").stdout)["variants"], before)
 
     def test_independently_issued_addresses_of_one_rule_are_one_conflict_to_settle(self):
+        def check_default_reads(name, *, resolved):
+            for args in (("bootstrap-context", "--cwd", str(self.project), "--query", "date"),
+                         ("inject",), ("candidates", "date"), ("recall", "date", "--json", "--full", "--no-touch")):
+                with self.subTest(store=name, reader=args[0], resolved=resolved):
+                    output = self.mem(name, *args).stdout
+                    self.assertNotIn(FIRST, output)
+                    self.assertEqual(LAST in output, resolved, output)
+
         for first, second in (("a", "b"), ("b", "a")):
             key = "Maße" if first == "a" else "Größe"
             old = self.driver("a", (
@@ -322,6 +330,8 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
             for name in ("a", "b"):
                 (split,) = [c for c in self.conflicts(name) if c.get("kind") == "split-key"]
                 self.assertEqual(sorted(split["record_ids"]), sorted([old, new]), name)
+                if first == "a":  # the second pair reuses the first pair's words
+                    check_default_reads(name, resolved=False)
             blocked = self.tidy("a", f"blocked-{first}", OTHER, SAID_OTHER, T5, key=key.lower())
             self.assertEqual(blocked["skipped"][0]["reason"], "preference-conflict")
             shown = json.loads(self.mem(second, "show-conflict", new, "--json").stdout)["variants"]
@@ -337,6 +347,8 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
                 self.assertFalse([c for c in self.conflicts(name) if c.get("kind") == "split-key"], name)
                 tags, _links = self.row(name, new)
                 self.assertIn("preference-said:" + T4, tags)
+                if first == "a":
+                    check_default_reads(name, resolved=True)
 
     def test_resolving_with_a_pending_variant_keeps_it_pending_and_both_stores_exchange(self):
         (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1)["added"]

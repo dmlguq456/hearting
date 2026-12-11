@@ -1797,17 +1797,32 @@ def _preference_address(con, scope, cwd_origin, source, fallback):
     return (rows[0][0] if rows else fallback), sum(1 for row in rows if row[1] == "active") > 1
 
 
+_SPLIT_PREFERENCE_ROWS = """
+    WITH keyed AS (
+        SELECT id, source, CASE WHEN scope='global' THEN 'global' ELSE cwd_origin END AS project_key
+        FROM records
+        WHERE tier='durable' AND type='preference' AND status='active' AND source LIKE 'pref:%'
+    )
+    SELECT id, project_key, source FROM keyed JOIN (
+        SELECT project_key, source FROM keyed GROUP BY project_key, source HAVING count(*) > 1
+    ) USING (project_key, source)
+"""
+
+
+def settled_preference_sql(id_column):
+    """Predicate for reads that may present a record as a current instruction."""
+    return f"{id_column} NOT IN (SELECT id FROM ({_SPLIT_PREFERENCE_ROWS}))"
+
+
 def _split_keys(con, visible, rid=None):
     """``[{"project_key", "source", "ids"}]`` of the keyed preferences held by several active records
     in ``visible`` projects (only the key holding ``rid`` when given)."""
     groups = {}
-    for scope, origin, source, record in con.execute(
-            "SELECT scope, cwd_origin, source, id FROM records WHERE type='preference' AND tier='durable' "
-            "AND status='active' AND source LIKE 'pref:%' ORDER BY id"):
-        groups.setdefault(("global" if scope == "global" else origin, source), []).append(record)
+    for record, project, source in con.execute(_SPLIT_PREFERENCE_ROWS + " ORDER BY id"):
+        groups.setdefault((project, source), []).append(record)
     return [{"project_key": project, "source": source, "ids": ids}
             for (project, source), ids in sorted(groups.items())
-            if len(ids) > 1 and project in visible and (rid is None or rid in ids)]
+            if project in visible and (rid is None or rid in ids)]
 
 
 def _split_variants(con, split):
@@ -2232,11 +2247,13 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                 probe_ok = False
             else:
                 expression = " OR ".join(terms)
+                con.execute("BEGIN")  # Keep the optional full body on the same snapshot as its capsule.
                 found = con.execute(
                     "SELECT r.id,r.tier,r.type,COALESCE(r.headline,''),"
                     "bm25(records_capsule_fts) "
                     "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                     "WHERE records_capsule_fts MATCH ? AND r.status='active' "
+                    f"AND {settled_preference_sql('r.id')} "
                     "AND (r.injection_flag=0 OR r.injection_flag IS NULL) "
                     "AND (r.scope='global' OR r.cwd_origin=?) "
                     f"AND {_unexpired_sql('r')} "
@@ -2377,6 +2394,7 @@ _BOOTSTRAP_FENCE_SQL = (
     "AND (r.scope='global' OR r.cwd_origin=?) "
     "AND (r.expires IS NULL OR r.expires='' OR r.expires>=?) "
     f"AND {BOOTSTRAP_TYPE_FENCE} "
+    f"AND {settled_preference_sql('r.id')} "
 )
 
 
@@ -2491,6 +2509,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
         stop_at = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS  # past it the lookup fails into ""
         con.set_progress_handler(lambda: int(time.monotonic() > stop_at), 10000)
+        con.execute("BEGIN")  # Labels and declared queries see the same set of active rules.
         if groups and not con.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' "
             "AND name='records_capsule_fts'"
@@ -2729,6 +2748,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     p.extend(topic_params)
                 # Exclude injection-flagged records across every retrieval path.
                 conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
+                conds.append(settled_preference_sql("r.id"))
                 return (" AND ".join(conds) if conds else "1"), p
 
             has_fts = con.execute(
@@ -2862,7 +2882,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 fence, fence_params = _visibility_clause(
                     "", all_projects=not bool(cwd), include_superseded=include_superseded)
                 full_bodies = dict(con_body.execute(
-                    f"SELECT id, body FROM records WHERE id IN ({ph}) AND {fence}",
+                    f"SELECT id, body FROM records WHERE id IN ({ph}) AND {fence} AND {settled_preference_sql('id')}",
                     [*ids, *fence_params]).fetchall())
             finally:
                 if touch:
@@ -2872,7 +2892,9 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
         hit_ids = []
         hit_states = {}
         for rid, rt, rs, rtype, cwd_orig, snip, _strength, _score, state in rows_final[:limit]:
-            rendered = full_bodies.get(rid, snip) if full else snip.replace("\n", " ")
+            if full and rid not in full_bodies:
+                continue  # This row ceased to be visible between the ranked search and the full read.
+            rendered = full_bodies[rid] if full else snip.replace("\n", " ")
             hits.append((rt, rs, rtype, rid, rendered))
             hit_ids.append(rid)
             hit_states[rid] = state or "ordinary"
@@ -3001,7 +3023,7 @@ def topics(query=None, limit=30, include_superseded=False):
     try:
         pkey = project_key(Path.cwd())
         status = "1" if include_superseded else "r.status='active'"
-        visible = "(r.scope='global' OR r.cwd_origin=?)"
+        visible = f"(r.scope='global' OR r.cwd_origin=?) AND {settled_preference_sql('r.id')}"
         if query:
             clause, params = _topic_filter(con, query)
             rows = con.execute(
@@ -5967,7 +5989,8 @@ def inject_cleanup_candidates(con, encc, max_groups=5, soft_ceiling=80):
     lines = []
 
     # 1. Project-scoped durable near-duplicate groups in one pass.
-    dup_where = "status='active' AND tier='durable' AND scope='project' AND cwd_origin=?"
+    dup_where = ("status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
+                 f"AND {settled_preference_sql('id')}")
     dup_params = (encc,)
     seen = {}
     excerpts = {}  # ID to first-line excerpt; no re-query.
@@ -6099,6 +6122,7 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
             (encc, today())))
         dur  = list(db_iter_records(
             con, "status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
+                 f"AND {settled_preference_sql('id')} "
                  f"AND {_unexpired_sql('')}"
                  " AND (injection_flag=0 OR injection_flag IS NULL)",
             (encc, today())))

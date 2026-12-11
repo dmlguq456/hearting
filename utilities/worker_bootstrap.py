@@ -3213,9 +3213,10 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
         ids = list(dict.fromkeys(item["id"] for item in items))
         con = sqlite3.connect(_mem.DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
         try:
+            placeholders = ",".join("?" * len(ids))
             found = {row[0]: row for row in con.execute(
-                "SELECT id,status,superseded_by,updated,expires,injection_flag,body,topics,scope,cwd_origin "
-                "FROM records WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)}
+                "SELECT id,status,superseded_by,updated,expires,injection_flag,body,topics,scope,cwd_origin,"
+                f"{_mem.settled_preference_sql('r.id')} FROM records r WHERE id IN ({placeholders})", ids)}
         finally:
             con.close()
         today = datetime.now().date().isoformat()
@@ -3225,13 +3226,15 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
             if row is None:
                 states[item["id"]] = "not found"
                 continue
-            _id, status, successor, updated, expires, flagged, body, topics, scope, origin = row
+            _id, status, successor, updated, expires, flagged, body, topics, scope, origin, settled = row
             if status == "superseded" and successor:
                 state = f"superseded by {successor}"
             elif status != "active":
                 state = str(status or "unknown")
             elif flagged:
                 state = "withheld (flagged)"
+            elif not settled:
+                state = "withheld (conflicting preference)"
             elif expires and str(expires) < today:
                 state = "expired"
             else:
@@ -3250,7 +3253,9 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
                 text = "delivered text not recoverable"
             if evidence == "older-format":
                 text += " (older prompt format: delivery unconfirmed)"
-            if labels is None or not project:
+            if not settled:
+                recipient = "no longer qualifies for this recipient"
+            elif labels is None or not project:
                 recipient = "recipient qualification unknown"
             elif (scope == "global" or origin == project) and _mem.bootstrap_qualifies(topics, labels, project):
                 recipient = "still qualifies for this recipient"

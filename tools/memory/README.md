@@ -383,7 +383,9 @@ store already gave it, an older build's included, and writing a rule's key again
 brings that ID back (session tidy never brings back a rule a person retired: `preference-retired`).
 Two stores that gave one key different IDs before they met hold it in several active records: `mem
 conflicts` lists that as a `split-key` conflict, `mem show-conflict <id>` shows each record with its
-head, session tidy does not write it (`preference-conflict`), and `mem resolve <id> [words] --parents
+head, and session tidy reports `preference-conflict`. Worker inputs, session summaries, candidates
+and recall omit the disputed records until resolution. The original prompt remains evidence of
+what an earlier worker was given. `mem resolve <id> [words] --parents
 <every head>` keeps `<id>` and retires the others into it in one operation (D-63: no automatic
 winner; a pending record must be consumed first). `preference-said:<UTC time>` records when the user said the kept words. A
 manual write is said now and replaces the body (`mem history <id>` keeps the old body, tags and
