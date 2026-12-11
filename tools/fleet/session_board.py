@@ -1018,7 +1018,8 @@ def _add(text, block, named=None, group=None, after=None, first=False, more=(), 
     board, made from the template first), else ``(None, refusal)``. They go right under the item ``after`` names (``_match``: after its
     detail lines) where it still reads so; else, with ``first``, before the first item of the part ``group`` (an id) or ``named``; else
     after the last line that part holds (never above a code block or words it would take for its own detail); the first part with a
-    name where neither is given; a part ``named`` that is not there is made at the board's end. Written only where the board then reads
+    name where neither is given; a part ``named`` that is not there is made at the board's end, and a part ``group`` names alone that is
+    not there is ``changed`` (the popup's: nothing is put anywhere else). Written only where the board then reads
     as before with that one item more (``_only``). ``patched`` (an undo's, on a board unchanged since) is the board to write instead,
     checked the same way."""
     made = text is None
@@ -1027,8 +1028,11 @@ def _add(text, block, named=None, group=None, after=None, first=False, more=(), 
     eol = _eol(lines)
     anchor = _match(parts, after) if after else None
     found = [_part_of(parts, anchor)] if anchor is not None else []
-    found = found or ([p for p in parts if p.get("id") == group] if group else []) or (
-        named_parts(parts, named) if named is not None else [p for p in parts if p["name"]][:1] or parts[:1])
+    found = found or ([p for p in parts if p.get("id") == group] if group else [])
+    if group and not found and named is None:
+        # (the part the person chose is gone or renamed: its line goes nowhere else; 12-10, the review of #2242 B 🟡1)
+        return None, {"ok": False, "reason": "changed", "gone": "part"}
+    found = found or (named_parts(parts, named) if named is not None else [p for p in parts if p["name"]][:1] or parts[:1])
     if found:
         into = found[0]
         index = next(n for n, p in enumerate(parts) if p is into)
@@ -1120,11 +1124,15 @@ def _drop(text, point, patched=None):
     lines[:0] = ["﻿"] if bom else []              # (a byte order mark stays the board's first character)
     lines, headed = _headed(text, lines, eol)
     new = "".join(lines) if patched is None else patched
-    at = _order(parts, item)
-    if not _only(parts, parse(_readable(new)), at, "drop"):
+    later, at = parse(_readable(new)), _order(parts, item)
+    if not _only(parts, later, at, "drop"):
         return None, {"ok": False, "reason": "not-read"}
-    return new, {"part": _part_of(parts, item)["name"], "text": item["text"], "removed": len(gone), "headed": headed and patched is None,
-                 "_undo": {"op": "drop", "before": text, "sign": _sign(new), "line": item["line"]}}
+    # (its undo puts it back under the item before it as that item reads on the board this leaves, the lines of its words counted there:
+    # 12-10, the review of #2242 B 🔴1)
+    part = _part_of(parts, item)
+    prev = _point(later, _at(later, at - 1)[1]) if part["items"].index(item) else None
+    return new, {"part": part["name"], "text": item["text"], "removed": len(gone), "headed": headed and patched is None,
+                 "_undo": {"op": "drop", "before": text, "sign": _sign(new), "line": item["line"], "prev": prev}}
 
 
 def _gone(item):
@@ -1228,10 +1236,9 @@ def undo_line(root):
             old = before.splitlines()[record["line"]]
             return _change(None, None, text, record["item"], None, written=old[1:] if old.startswith("﻿") else old, patched=patched)
         lines, part = before.splitlines(), _part_of(then, item)
-        place = part["items"].index(item)
         new, answer = _add(text, [lines[n][1 if n == 0 and lines[n].startswith("﻿") else 0:] for n in _gone(item)],
-                           named=part["name"] or None, group=part["id"], after=_point(then, part["items"][place - 1]) if place else None,
-                           first=not place, more=item["more"], patched=patched)
+                           named=part["name"] or None, group=part["id"], after=record["prev"], first=record["prev"] is None,
+                           more=item["more"], patched=patched)
         return new, {**answer, "text": item["text"]}
     answer = _write(root, change)
     answer.pop("_undo", None)
@@ -1310,6 +1317,8 @@ def line_note(answer, stewards=0, lost=False):
     읽음`` where the line changed meanwhile (for `c`, that its words go in as a new line on Enter), and the command's words for any other
     refusal."""
     if not answer.get("ok"):
+        if answer.get("gone") == "part":
+            return ui_text("fleet.board.line.part_gone")
         if answer.get("reason") == "changed":
             return ui_text("fleet.board.line.conflict_change" if answer.get("what") == "change" else "fleet.board.line.conflict")
         return refusal(answer)

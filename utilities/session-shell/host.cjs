@@ -431,7 +431,7 @@ function readAction(extra,operation='action',own=false) {
     worker.stdout.setEncoding('utf8');
     worker.stdout.on('data',bytes=>{
       if(settled)return;
-      raw+=bytes;if(Buffer.byteLength(raw)>262144){finish({ok:false,reason:'action-unavailable'});return;}   // (256 KiB: the backlog's list of titles and the memo board's list are up to 200 KiB, a heavier board answering its document; every other answer is kept to 60 KiB by the backend)
+      raw+=bytes;if(Buffer.byteLength(raw)>262144){finish({ok:false,reason:'action-unavailable'});return;}   // (256 KiB: the backlog's list of titles and the memo board's list are up to 200 KiB, a heavier board answering its document, and what the board's line keys add rides on top of that within 240 KiB; every other answer is kept to 60 KiB by the backend)
       if(raw.includes('\n'))try{finish(JSON.parse(raw.split('\n')[0]));}catch{finish({ok:false,reason:'action-unavailable'});}
     });
     worker.stdin.end(JSON.stringify({op:operation,binding:binding(),...extra})+'\n');

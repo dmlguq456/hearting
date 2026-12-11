@@ -1018,6 +1018,10 @@
    "en": "nothing to undo",
    "ko": "되돌릴 것이 없음"
   },
+  "fleet.board.line.part_gone": {
+   "en": "that part changed meanwhile, nothing put in · read again · Esc, then choose the part again",
+   "ko": "그 칸이 그 사이 바뀌어 넣지 않음 · 다시 읽음 · Esc 뒤 칸을 다시 고르세요"
+  },
   "fleet.board.line.told": {
    "en": "told {n} steward(s)",
    "ko": "감독 {n}에게 알림"

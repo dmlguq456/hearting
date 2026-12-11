@@ -148,10 +148,11 @@ class LineStep(Folder):
         answer = self.line({"op": "add", "anchor": stale, "part": self.part("마감"), "text": "그래도 넣음"})
         self.assertEqual((answer["ok"], answer["part"]), (True, "마감"))
         self.assertEqual(self.read(), OLD.replace("- A\n", "- A 고침\n").replace("- B\n", "- B\n- 그래도 넣음\n"))
-        # A part gone (an id the board no longer has): as the command's add with no part, the first part's end.
+        # A part gone (an id the board no longer has): the line goes nowhere else (12-11, the review of #2242 B 🟡1: `test_37`).
+        before = self.board.read_bytes()
         answer = self.line({"op": "add", "part": {"id": "gone"}, "text": "칸 없는 줄"})
-        self.assertEqual((answer["ok"], answer["part"], answer["new_part"]), (True, "마감", False))
-        self.assertIn("- 그래도 넣음\n- 칸 없는 줄\n", self.read())
+        self.assertEqual((answer["ok"], answer["reason"]), (False, "changed"))
+        self.assertEqual(self.board.read_bytes(), before)
         # No board: made from the template first, the line in its first part.
         self.board.unlink()
         made = self.line({"op": "add", "text": "12-12 중간 발표"})
@@ -516,6 +517,75 @@ class Fix1(Folder):
         self.assertEqual(self.fill(anchor)["words"], "탭이 든 줄")
         self.assertTrue(self.line({"op": "change", "anchor": anchor, "text": "탭이 든 줄 고침"})["ok"])
         self.assertEqual(self.read(), HEAD + "## 칸\n- 탭이 든 줄 고침\n")
+
+
+class Fix2(Folder):
+    """The closing review of #2242 (B, 12-11): `u` of `x` beside a line of the same words; the list's line keys past its weighing; a part
+    gone meanwhile."""
+
+    def test_35_x_then_u_beside_a_line_of_the_same_words(self):
+        """The item before the one taken out has the same words: `u` puts it back where it stood, the board unchanged or changed since."""
+        for board, nth in ((HEAD + "## C\n- 같은\n- 같은\n- 끝\n\n## D\n- d1\n", 2), (HEAD + "## C\n- 같은\n- 같은\n- 같은\n- 끝\n\n## D\n- d1\n", 3),
+                           (HEAD + "## C\n- 같은\n  자세히\n- 같은\n  자세히\n- 끝\n\n## D\n- d1\n", 2)):
+            self.write(board)
+            self.assertTrue(self.line({"op": "drop", "anchor": self.item("C", "같은", nth)})["ok"])
+            undone = self.line({"op": "undo"})
+            self.assertEqual((undone["ok"], undone["note"]), (True, "되돌림 · C"), board)
+            self.assertEqual(self.read(), board)                               # (unchanged since: the first bytes)
+            self.assertTrue(self.line({"op": "drop", "anchor": self.item("C", "같은", nth)})["ok"])
+            self.write(self.read().replace("- d1\n", "- d1 다른 세션\n"))
+            self.assertTrue(self.line({"op": "undo"})["ok"], board)
+            self.assertEqual(self.read(), board.replace("- d1\n", "- d1 다른 세션\n"))   # (changed since: back where it stood, not at the end)
+
+    def fill(self, unit, every=5):
+        out, n = HEAD, 0
+        while True:
+            piece = ("\n## 칸 %d\n" % n if n % every == 0 else "") + unit(n)
+            if len((out + piece).encode()) > session_board.TEXT_LIMIT - 200:
+                return out
+            out, n = out + piece, n + 1
+
+    def list_answer(self, columns):
+        with mock.patch.object(session_shell, "_popup_view_model", side_effect=AssertionError("no Fleet collection")):
+            return session_shell._panel_popup({"harness": "claude", "sid": ME}, {"kind": "board", "columns": columns, "cwd": str(self.cwd),
+                                                                                "routes": [], "part": "list", "measure": True})
+
+    def test_36_boards_whose_items_all_have_detail_lines_still_list(self):
+        """A board main lists still lists at 92, 100 and 196 cells, its heads' keys and items' detail digests riding past the weighing,
+        the whole within what the host reads; a board too long for them is listed as before, without them."""
+        w = "가나다라마바사아자차"
+        shapes = [lambda n: "- 항목 %d\n  자세히%s\n" % (n, w[:6]), lambda n: "- 항목 %d\n  자세히%s\n  자세히%s\n" % (n, w[:3], w[:3]),
+                  lambda n: "- " + w * 2 + " %d [›](reports/options.md)\n" % n, lambda n: "- 가나다라마바사아자차가나다 %d\n" % n]
+        for shape in shapes:
+            self.write(self.fill(shape))
+            for columns in (92, 100, 196):
+                answer = self.list_answer(columns)
+                self.assertIn("list", answer, columns)
+                sent = len(json.dumps({"id": 0, **answer}, ensure_ascii=False).encode()) + 1
+                self.assertLessEqual(sent, session_shell.HOST_ANSWER_BYTES - 8 * 1024)
+                self.assertTrue(any(str(e.get("key", "")).startswith("h:") for e in answer["list"]))
+        # (a board whose line keys would pass what the host reads: listed as before, without them)
+        self.write(self.fill(shapes[0]))
+        self.assertTrue(all("check" in e for e in self.list_answer(92)["list"] if str(e.get("key", "")).startswith("i:")))
+        with mock.patch.object(session_shell, "HOST_ANSWER_BYTES", 150 * 1024):
+            answer = self.list_answer(92)
+        self.assertIn("list", answer)
+        self.assertFalse(any("check" in e or str(e.get("key", "")).startswith("h:") for e in answer["list"]))
+
+    def test_37_a_part_gone_meanwhile_takes_no_line(self):
+        """The part the person chose is renamed meanwhile: `a` (and a `c` turned into one) writes nothing, `changed`, and says so."""
+        self.write(OLD)
+        part, a = self.part("차례"), self.item("차례", "C")
+        self.write(OLD.replace("## 차례\n", "## 차례 급함\n"))
+        before = self.board.read_bytes()
+        for line in ({"op": "add", "part": part, "text": "차례에 넣을 줄"}, {"op": "add", "anchor": a, "part": part, "text": "C 아래"}):
+            answer = self.line(line)
+            self.assertEqual((answer["ok"], answer["reason"], answer["note"]),
+                             (False, "changed", "그 칸이 그 사이 바뀌어 넣지 않음 · 다시 읽음 · Esc 뒤 칸을 다시 고르세요"), line)
+            self.assertEqual(self.board.read_bytes(), before)
+        # (an anchor that still stands takes the line, whatever its part is called now)
+        self.assertTrue(self.line({"op": "add", "anchor": self.item("차례 급함", "C"), "part": part, "text": "C 아래"})["ok"])
+        self.assertTrue(self.read().endswith("## 차례 급함\n- C\n- C 아래\n"))
 
 
 class Notices(RealPrompt, Folder):
@@ -924,6 +994,16 @@ class Host(Folder):
         self.assertEqual(out["closed"], [False, 0])
         self.assertEqual(out["bad"], [False, "이 줄에는 UTF-8이 아닌 바이트가 있어 c로 고치지 않음 · e로 통째로 고치세요"])
         self.assertEqual(self.board.read_bytes(), before)
+
+    def test_38_a_part_renamed_while_a_line_is_typed(self):
+        """The part renamed while `a`'s line is typed: Enter writes nothing, says so, and the line keeps its words."""
+        self.write(RULE)
+        out = self.host(r"""
+          api.openPopup('BOARD');await settle();api.table.sel=pick('평가셋 B 공개 여부');await keys('a새 줄');
+          fs.writeFileSync(input.root+'/board.md',fs.readFileSync(input.root+'/board.md','utf8').replace('## 사용자 차례\n','## 사용자 차례 급함\n').replace('- 평가셋 B 공개 여부\n','- 평가셋 B 공개 여부 (바뀜)\n'));
+          await keys('\r');await settle();out.after=[api.note,!!line(),line()&&words()];""")
+        self.assertEqual(out["after"], ["그 칸이 그 사이 바뀌어 넣지 않음 · 다시 읽음 · Esc 뒤 칸을 다시 고르세요", True, "새 줄"])
+        self.assertNotIn("새 줄", self.read())
 
 
 if __name__ == "__main__":

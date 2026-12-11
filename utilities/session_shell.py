@@ -2012,6 +2012,8 @@ def popup_rows(grid, *, colors=256, no_color=False):
 
 POPUP_ANSWER_BYTES = 60 * 1024    # what a table's answer may weigh: the host reads 64 KB of one, and an answer past it is no table
 BACKLOG_ANSWER_BYTES = 200 * 1024   # what the backlog's list answer may weigh (its titles only; the host reads 256 KiB of an answer): 500 titles stand whole
+HOST_ANSWER_BYTES = 256 * 1024      # what the host reads of one answer (host.cjs `readAction`)
+BOARD_RIDE_BYTES = 16 * 1024        # kept free under it for what rides on the board's list past its weighing (`measure`, about 5 KB)
 
 
 def _popup_table(kind, rows, styles, hits, total, *, colors, no_color, **extra):
@@ -2262,7 +2264,15 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
             # (12-09: the memo board's list is of a board of 48 KiB at most, and holds the whole words of every item it cut: it may weigh
             # what the backlog's may)
             listed = {**result, "list": entries_of(listing)}
-            if weight(listed) <= (BACKLOG_ANSWER_BYTES if board else POPUP_ANSWER_BYTES):
+            if board:
+                # (12-10, the review of #2242 B 🔴2: the board's list is weighed as it was before its line keys, without what points them
+                # at a part's head and at an item's detail lines (a head's `key`, `check`), which ride past the weighing within what the
+                # host reads; a board so long that they would not fit is listed as before, its heads and those items then not for `c`)
+                bare = {**listed, "list": [{k: v for k, v in e.items() if k != "check" and not (k == "key" and str(v).startswith("h:"))}
+                                           for e in listed["list"]]}
+                if weight(bare) <= BACKLOG_ANSWER_BYTES:
+                    return listed if weight(listed) <= HOST_ANSWER_BYTES - BOARD_RIDE_BYTES else bare
+            elif weight(listed) <= POPUP_ANSWER_BYTES:
                 return listed
         forget()
     runs = lay(rows + (later() if later else []))
