@@ -1069,6 +1069,36 @@ class OldIdAfterClearTest(f.GrantFixture):
         self.assertEqual(self.unwatch('a2', 'codex:x'), (0, [
             'steward-target=released harness=codex session_id=x watches=0 marker=removed']))
 
+    def test_a_ledger_read_failure_under_the_lock_is_failed_not_released(self):
+        # The read under the seat lock fails inside `resolved_steward_relations` itself
+        # (not at its caller): a swallowed failure used to read as an empty ledger, so
+        # the release went through and answered `released` while the role stayed.
+        self.hand_over()
+        real_rows = self.ho._transition_rows
+
+        def rows(seat_key=None):
+            if seat_key is not None:                  # only the read under the seat lock fails
+                raise OSError('unreadable')
+            return real_rows(seat_key)
+        with mock.patch.object(self.ho, '_transition_rows', rows):
+            self.assertEqual(self.unwatch('a2', 'codex:x'), (1, [
+                'steward-target=failed harness=codex session_id=x watches=1 marker=kept '
+                'reason=release-check-failed:OSError']))
+        self.assertFalse(f.peer_message.steward_marker_path('claude', 'a2').exists())
+        self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
+        self.assertEqual(self.unwatch('a2', 'codex:x'), (0, [
+            'steward-target=released harness=codex session_id=x watches=0 marker=removed']))
+        self.assertEqual(self.open_roles(), [('a2', ('y',))])
+
+    def test_strict_relations_read_distinguishes_failure_from_an_empty_ledger(self):
+        empty = 'e' * 16                              # a seat with no ledger at all
+        self.assertEqual(self.ho.resolved_steward_relations(seat_key=empty), [])
+        self.assertEqual(self.ho.resolved_steward_relations(seat_key=empty, strict=True), [])
+        with mock.patch.object(self.ho, '_transition_rows', side_effect=OSError('unreadable')):
+            self.assertEqual(self.ho.resolved_steward_relations(seat_key=empty), [])
+            with self.assertRaises(OSError):
+                self.ho.resolved_steward_relations(seat_key=empty, strict=True)
+
     def test_under_the_seat_lock_only_that_seats_ledger_is_read(self):
         self.session('b', self.primary)
         self.watch('w', self.tidy.Seat('pane', 'c2' * 8), steward='b')   # another seat's ledger and role
