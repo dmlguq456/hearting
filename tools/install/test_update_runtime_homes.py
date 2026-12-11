@@ -437,6 +437,7 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
                      release_root=str(old))
         self.state.write_text(json.dumps(state))
         current = self.data_root / "current"
+        # destructive-ok: reason=repoint this test's current link at the older release; boundary=the current symlink under this test's temporary data root
         current.unlink()
         current.symlink_to(old)
         self.activate(self.claude, newer)
