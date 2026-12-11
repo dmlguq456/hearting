@@ -1802,6 +1802,38 @@ def _preference_address(con, scope, cwd_origin, source, fallback):
     return (rows[0][0] if rows else fallback), sum(1 for row in rows if row[1] == "active") > 1
 
 
+def merged_into(con, ids):
+    """``{id: (target, last_state)}`` for records an effective ``merge`` took out of the table: where
+    they went, and their last state from the operation log (the merge names each source's heads),
+    so a reader can still say what became of them. Read-only; unknown ids are left out."""
+    out = {}
+    ids = list(ids)
+    if not ids:
+        return out
+    try:
+        rows = con.execute(
+            "SELECT g.record_id, o.payload_bytes FROM sync_graveyard g JOIN sync_objects o "
+            f"ON o.op_id=g.destructive_op_id WHERE g.effective=1 AND g.record_id IN ({','.join('?' * len(ids))})",
+            ids).fetchall()
+        for rid, raw in rows:
+            payload = protocol_v2.canonical_loads(bytes(raw))
+            if payload.get("kind") != "merge":
+                continue
+            edge = next((m.get("edge") for m in payload["mutations"] if m.get("record_id") == rid), None)
+            heads = next((f["heads"] for f in payload.get("frontiers") or () if f.get("record_id") == rid), [])
+            last = None
+            if len(heads) == 1:
+                head = con.execute("SELECT payload_bytes FROM sync_objects WHERE op_id=?", heads).fetchone()
+                if head:
+                    last = next((m.get("post_state") for m in protocol_v2.canonical_loads(bytes(head[0]))["mutations"]
+                                 if m.get("record_id") == rid), None)
+            if edge:
+                out[rid] = (edge["target"], last)
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return {}
+    return out
+
+
 def has_sync_conflicts(con):
     """Read-only consumers can also open stores that predate the v2 tables."""
     return con.execute(

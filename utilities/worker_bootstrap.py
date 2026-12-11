@@ -3191,7 +3191,8 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
     """Each delivered record's state now, read-only, as ``<record>; <text>; <recipient>``.
 
     ``<record>`` is the current row against the lookup's own fences: ``active``, ``expired``,
-    ``superseded by <id>``, ``withheld (flagged)``, ``not found``. ``<text>`` compares what the prompt
+    ``superseded by <id>``, ``merged into <id>`` (a settled split key; its last state from the log),
+    ``withheld (flagged)``, ``not found``. ``<text>`` compares what the prompt
     carried: a whole body ``unchanged``/``changed since delivery``; a body the renderer cut is only an
     excerpt (``delivered excerpt unchanged; full text not compared``); a title or an older prompt falls back
     to the record's date (``changed since delivery`` or ``delivered text not recoverable``). ``<recipient>``
@@ -3225,11 +3226,17 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
                     "SELECT record_id,min(json_extract(CAST(variant_bytes AS TEXT),'$.type')='preference') "
                     "FROM sync_conflicts WHERE resolved_by IS NULL AND project_key IN ('global',?) "
                     f"AND record_id IN ({placeholders}) GROUP BY record_id", [project, *ids]))
+            merged = _mem.merged_into(con, [rid for rid in ids if rid not in found and rid not in conflicts])
         finally:
             con.close()
         today = datetime.now().date().isoformat()
         for item in items:
             row = found.get(item["id"])
+            if row is None and item["id"] in merged and merged[item["id"]][1]:
+                target, last = merged[item["id"]]  # merged into the kept record; judged by its last state
+                row = (item["id"], "merged", target, last.get("updated"), last.get("expires"),
+                       last.get("injection_flag"), last.get("body"), json.dumps(last.get("topics") or []),
+                       last.get("scope"), last.get("cwd_origin"), 1)
             if row is None:
                 rid = item["id"]
                 if rid in conflicts:
@@ -3241,6 +3248,8 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
             _id, status, successor, updated, expires, flagged, body, topics, scope, origin, settled = row
             if status == "superseded" and successor:
                 state = f"superseded by {successor}"
+            elif status == "merged":
+                state = f"merged into {successor}"
             elif status != "active":
                 state = str(status or "unknown")
             elif flagged:

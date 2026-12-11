@@ -358,6 +358,11 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
             self.sync(second, first, second)
             for name in ("a", "b"):
                 self.assertEqual(self.merged(name, [old, new], new)[:2], (LAST, [old]), name)   # one in use, one buried
+                readback = self.driver(name, (                                         # a past prompt's record
+                    f"sys.path.insert(0, {str(MEMORY_DIR.parents[1] / 'utilities')!r})\nimport worker_bootstrap\n"
+                    f"print(worker_bootstrap.memory_record_states([{{'id': {old!r}, 'form': 'body', "
+                    f"'body': mem.bootstrap_clean_body({FIRST!r})}}], worktree={str(self.project)!r})[{old!r}])"))
+                self.assertTrue(readback.startswith(f"merged into {new}; unchanged since delivery;"), readback)
                 self.assertFalse([c for c in self.conflicts(name) if c.get("kind") == "split-key"], name)
                 tags, _links = self.row(name, new)
                 self.assertIn("preference-said:" + T4, tags)
