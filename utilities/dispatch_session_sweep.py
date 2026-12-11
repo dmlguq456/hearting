@@ -853,6 +853,12 @@ def sweep_deliver(
             continue
         if select is not None and not select(current):
             continue
+        # The budget stops a pass only after it has claimed something: the
+        # first record is attempted even when the budget is already spent
+        # reaching it (expectations, settled or held records ahead), so a
+        # pass under repeated load still makes minimal progress. Records
+        # not reached stay pending for the next pass; which records claim
+        # when reached is unchanged.
         if claimed and over_budget():
             break
         storage_key = current[STORAGE_KEY]
