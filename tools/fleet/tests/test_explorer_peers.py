@@ -88,6 +88,22 @@ def _eight_marks_delta(expected_cells):
     return expected_cells
 
 
+def _stage_count_delta(expected_cells):
+    """The approved 2026-12-01 delta (one count on every screen): a card's owner line writes the route's stage count as
+    every route display does (``session_line.stage_at``: the stage that matters now, by its place), where the reference
+    wrote how many stages were done. Only the digit before ``/`` after a stage strip moves; every other cell is as captured."""
+    import re
+    from tools.fleet.session_line import stage_at
+    states = {"✓": "done", "●": "active", "✕": "failed", "·": "todo"}
+    for row in expected_cells:
+        text = "".join(str(cell[0] or " ")[:1] for cell in row)
+        for match in re.finditer(r"([✓●✕·]+) (\d)/(\d)\b", text):
+            at = stage_at([{"st": states[glyph]} for glyph in match.group(1)])
+            if len(match.group(1)) == int(match.group(3)) and at + 1 < 10:
+                row[match.start(2)][0] = str(at + 1)
+    return expected_cells
+
+
 def _lane_region(vm, boxes):
     """Every cell a side lane or its two labels paint, in screen coordinates."""
     cells = set()
@@ -225,6 +241,7 @@ class PeerPaneReference(unittest.TestCase):
                     expected_cells = _links_words_delta(frame, expected_cells)
                     expected_cells = _stage_cyan_delta(actual_cells, expected_cells)
                     expected_cells = _eight_marks_delta(expected_cells)
+                    expected_cells = _stage_count_delta(expected_cells)
                     expected_hits = [[hit[0] - 5, hit[1] - SEPARATOR, hit[2] - SEPARATOR, hit[3]]
                                      for hit in expected_full_hits
                                      if hit[0] >= 5 and hit[1] >= SEPARATOR]

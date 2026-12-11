@@ -87,7 +87,7 @@ class OpenCodeDispatchContextTest(unittest.TestCase):
         return row
 
     def _invoke(self, *, wrong_location=False, shared_stale=False, environment=None,
-                variant="fast", snapshot_variants=None, resolver_catalog=None):
+                variant="fast", snapshot_variants=None, resolver_catalog=None, native_run=False):
         calls = []
         self.before = self._model(1000000, 500000, 16000, snapshot_variants)
 
@@ -162,7 +162,7 @@ class OpenCodeDispatchContextTest(unittest.TestCase):
             mock.patch.object(DISPATCH, "seal_foreground_result", return_value=object()),
             mock.patch.object(DISPATCH, "launch_reap_watch", return_value=4243),
             mock.patch.object(CONTEXT, "_installed_version", return_value="2.0.32"),
-            mock.patch.object(CONTEXT, "_run", side_effect=native_api),
+            *(() if native_run else (mock.patch.object(CONTEXT, "_run", side_effect=native_api),)),
             mock.patch.object(DISPATCH.subprocess, "Popen", new=spawn),
             mock.patch.object(DISPATCH.opencode_runtime, "read_model_catalog",
                               return_value=resolver_catalog or {
@@ -325,6 +325,28 @@ class OpenCodeDispatchContextTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].split("\t")[1], "done")
         self.assertIn("launch_outcome=never-launched", rows[0])
+
+    def test_a_model_api_past_its_bound_closes_the_row_as_an_unanswered_runtime(self):
+        # 2026-12-01: on a stalled NAS the first `api --standalone` passed its bound; the row read
+        # "limit unavailable" and kept the reason only in this receipt.
+        (self.bin / "opencode").write_text("#!/bin/sh\nexec sleep 5\n", encoding="utf-8")
+        with mock.patch.object(CONTEXT, "INSPECTION_TIMEOUT_SECONDS", 0.3):
+            result, receipt, _calls, spawn, _worker_commands = self._invoke(native_run=True)
+        self.assertEqual(result, 69, receipt)
+        self.assertIn("reason=opencode-runtime-inspection-failed\n", receipt)
+        self.assertIn("timed out after 0.3 seconds", receipt)
+        self.assertIn("child_spawned=0", receipt)
+        self.assertFalse(any(any("launch-fence.py" in str(arg) for arg in call.args[0])
+                             for call in spawn.call_args_list))
+        row, = self.jobs.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(row.split("\t")[1], "done")
+        self.assertIn("launch_outcome=never-launched", row)
+        self.assertIn("note=dead-opencode-runtime-inspection-failed", row)
+        # The failure's own words and step stay on the row, not only in the
+        # receipt above: a stall at the first snapshot, retried once.
+        self.assertIn("inspection_stage=before", row)
+        self.assertIn("detail=", row)
+        self.assertIn("timed out after 0.3 seconds", row)
 
     def test_reused_shared_server_with_unchanged_model_fails_before_worker_spawn(self):
         result, receipt, calls, spawn, worker_commands = self._invoke(shared_stale=True)

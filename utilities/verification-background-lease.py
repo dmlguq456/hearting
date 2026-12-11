@@ -561,7 +561,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(f"--memory-budget {exc}")
     try:
-        from verification_runtime import verification_command
+        from verification_runtime import gpu_device_not_visible, verification_command
+        requested_command = command
         command, command_env = verification_command(command)
     except (OSError, ValueError, KeyError) as exc:
         print(f"loopback-only-unsupported: {exc}", file=sys.stderr)
@@ -680,6 +681,10 @@ def main(argv: list[str] | None = None) -> int:
                     lease_path.unlink()
                 except FileNotFoundError:
                     pass
+    if gpu_device_not_visible(requested_command, status):
+        print("verification_reason=gpu-device-not-visible")
+        print("GPU devices are not visible here. Run the host check in the session that launched the unit "
+              "and include its output in the brief.", flush=True)
     return status
 
 

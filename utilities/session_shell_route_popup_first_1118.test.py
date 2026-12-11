@@ -181,7 +181,10 @@ const control=(name,value='')=>fs.writeFileSync(cfg.control+'/'+name,String(valu
 const write=(file,value)=>{fs.writeFileSync(file+'.new',value,{mode:0o600});fs.renameSync(file+'.new',file);};
 const plain=s=>box(s)?box(s).rows.map(l=>l.trimEnd()):[];
 const frames={},checks={};
-const head=()=>at(cfg.routes+' ROUTE');
+// (12-02, the work tab's boxes: beside the native area the routes stand in a box per zone, `N DISPATCH` for these (the backend sets `direct` only for
+// a direct shape) where they were one `N ROUTE` box; the head is that box's top line, or `N ROUTE` where the zones go back into one box)
+const routeHead=s=>s.some(line=>line.includes(cfg.routes+' DISPATCH')||line.includes(cfg.routes+' ROUTE'));
+const head=async()=>(await at(cfg.routes+' DISPATCH'))||(await at(cfg.routes+' ROUTE'));
 const opened=async()=>{const p=await head();await press(p.x+2,p.y,0);};
 const close=async()=>{await key('\x1b',300);await until(s=>!box(s),'closed');};
 // What the popup first shows: the panel's box (`PANEL_R…` titles) or Fleet's table (`FLEET_R…`).
@@ -196,7 +199,7 @@ const measure=async(label,press_=opened)=>{
   const full=await until(filled,'the filled table ('+label+')');m.full_ms=Date.now()-t0;m.full_title=title(full.s);frames[label+'_full']=plain(full.s);
   return m;};
 (async()=>{try{
-  await until(s=>has('READY_'+cfg.harness)(s)&&has(cfg.routes+' ROUTE')(s)&&has('PANEL_R1')(s),'the panel with its routes');
+  await until(s=>has('READY_'+cfg.harness)(s)&&routeHead(s)&&has('PANEL_R1')(s),'the panel with its routes');
   if(!enterCase)await sleep(700);
   const sc=cfg.scenario;
   if(enterCase){
@@ -322,7 +325,7 @@ const measure=async(label,press_=opened)=>{
       c.arrow={table_keys:popupHas('↑↓ route')(arrow.s),page_keys:popupHas('Enter 표로 돌아가기')(arrow.s),paged:paged(arrow.s)};
       // (f) The section's head: the table (the panel's box or Fleet's), never the page.
       await close();control('vm-delay',cfg.delay);
-      // (an unfolded panel's box is titled `route N`; the folded strip and the side panel say `N ROUTE`: both are the section's head)
+      // (an unfolded panel's box is titled `route N`; the folded strip says `N ROUTE` and the side panel `N DISPATCH`: all are the section's head)
       {const p=(await head())||(await at('route '+cfg.routes));await press(p.x+2,p.y,0);}
       const top=await until(either,'a table from the head at '+w);
       c.head={kind:kind(top.s),paged:paged(top.s),keys:popupHas('Enter 표로 돌아가기')(top.s)};

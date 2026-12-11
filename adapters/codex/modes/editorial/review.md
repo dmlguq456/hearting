@@ -62,14 +62,14 @@ persona, scope, language guidance, catch-net, and quality check:
 
 ### Procedure
 
-1. With two paths, compare source and target and catalog inconsistent terminology,
-   translationese/unnatural literal translation, and audience mismatch.
-2. With one path, apply the voice fragment's single quality check as the criterion.
-3. Write the report to `_internal/editorial_audit/round_{N}.md` (under the artifact
-   root) or return it inline when the caller asks; never edit the body.
-4. Apply the voice fragment's structural catch-net: report signals as separate
-   severity-marked items and recommend `draft-refine` or `autopilot-refine` where
-   paragraph structure needs redesign.
+- With two paths, compare source and target and catalog inconsistent terminology,
+  translationese/unnatural literal translation, and audience mismatch.
+- With one path, apply the voice fragment's single quality check as the criterion.
+- Write the report to `_internal/editorial_audit/round_{N}.md` (under the artifact
+  root) or return it inline when the caller asks; never edit the body.
+- Apply the voice fragment's structural catch-net: report signals as separate
+  severity-marked items and recommend `draft-refine` or `autopilot-refine` where
+  paragraph structure needs redesign.
 
 ### Report shape
 

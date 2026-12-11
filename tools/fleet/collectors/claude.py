@@ -315,6 +315,7 @@ def _tail_subagents(path, chunk=8192, max_scan=None):
 
 
 _SUBAGENT_BUDGET_CACHE = {}   # subagent jsonl path -> (mtime, size, (model, effort, last_ts))
+_LAST_REPLY_CACHE = {}        # session transcript path -> ((mtime_ns, size), (model, effort, epoch))
 
 
 def _subagent_budget(jsonl_path, chunk=65536):
@@ -397,7 +398,33 @@ def _join_subagent_budget(path, calls):
             sa.ended_at = last_ts     # 완료 시각 폴백: 자기 transcript의 마지막 활동
 
 
-def _apply_statusline(sess, d):
+def _last_reply(path):
+    """(model id, effort, epoch) of the newest real reply in the transcript's last 64 KiB:
+    a `<synthetic>` notice or a side-chain turn is not this session's model answering."""
+    try:
+        st = os.stat(path)
+        if _LAST_REPLY_CACHE.get(path, (None,))[0] == (st.st_mtime_ns, st.st_size):
+            return _LAST_REPLY_CACHE[path][1]
+        with open(path, "rb") as f:
+            f.seek(max(0, st.st_size - 65536))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return (None, None, None)
+    reply = (None, None, None)
+    for ln in reversed(lines):
+        try:
+            d = json.loads(ln) if '"assistant"' in ln else {}
+            model = d["message"]["model"] if d.get("type") == "assistant" and not d.get("isSidechain") else None
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+        if isinstance(model, str) and model not in ("", "<synthetic>"):
+            reply = (model, d["effort"] if isinstance(d.get("effort"), str) else None, _ts_to_epoch(d.get("timestamp")))
+            break
+    _LAST_REPLY_CACHE[path] = ((st.st_mtime_ns, st.st_size), reply)
+    return reply
+
+
+def _apply_statusline(sess, d, transcript=None, tap_path=None):
     if not isinstance(d, dict) or d.get("session_id") not in (None, sess.session_id):
         return
     m = d.get("model") or {}
@@ -406,6 +433,14 @@ def _apply_statusline(sess, d):
     eff = (d.get("effort") or {}).get("level")
     if eff:
         sess.effort = eff
+    # A last reply newer than this tap, by another model, wins: the tap was not rewritten
+    # after `/model`. The reply's own time, not the file's, so a later prompt keeps the tap.
+    tap_at = _mtime(tap_path) if transcript and tap_path else None
+    if tap_at is not None and (_mtime(transcript) or 0) > tap_at:
+        model, effort, at = _last_reply(transcript)
+        from ..render_cells import _short_model_id as short
+        if model and at and at > tap_at and short(model.lower()) != short(str(m.get("id") or "").split("[")[0].lower()):
+            sess.model, sess.effort = short(model), effort
     cw = d.get("context_window") or {}
     cw = cw if isinstance(cw, dict) else {}
     up = cw.get("used_percentage")
@@ -548,7 +583,7 @@ def _current_identity(sess, home, record, pane_claim=None):
     claims = {}
     record_sid = (record or {}).get("sessionId")
     claimed_start = (record or {}).get("procStart")
-    if record_sid and (claimed_start is None or str(claimed_start) == str(sess.proc_start)):
+    if record_sid and (claimed_start is None or procscan.same_start(str(claimed_start), str(sess.proc_start))):
         claims["registry"] = record_sid
     for sid in _tap_sids_by_pid(home, sess.pid, sess.proc_start):
         claims["tap:" + sid] = sid
@@ -564,7 +599,7 @@ def _current_identity(sess, home, record, pane_claim=None):
         if pane_sid:
             claims["pane"] = pane_sid
     native_current = bool(record_sid and sess.proc_start and claimed_start is not None
-                          and str(claimed_start) == str(sess.proc_start)
+                          and procscan.same_start(str(claimed_start), str(sess.proc_start))
                           and str((record or {}).get("pid")) == str(sess.pid))
     cwd = (record or {}).get("cwd") if native_current else None
     cwd = cwd or sess.cwd
@@ -681,17 +716,17 @@ def enrich(sess, tick=None, *, defer_subagents=False):
                 sess.session_tag = _tag_store.read_tag(sid, harness="claude")
         except Exception:
             pass
+    path = _newest_transcript_path(home, sess.cwd, sid)
     if sid:
         try:
             with open(os.path.join(home, ".statusline", sid + ".json")) as f:
                 tj = json.load(f)
             if isinstance(tj, dict):
-                _apply_statusline(sess, tj)
+                _apply_statusline(sess, tj, path, f.name)
         except Exception:
             pass
 
     # 3) Liveness mtime and title. Priority: fresh sidecar, AI title, then slug.
-    path = _newest_transcript_path(home, sess.cwd, sid)
     if path and sid:
         source_key = ("claude", os.path.abspath(path), sid, sess.attempt_id)
         if getattr(sess, "_fast_first", False):

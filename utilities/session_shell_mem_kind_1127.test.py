@@ -44,16 +44,18 @@ SETS = {
           ("preference", "working", "project", "8m", "Prefer a short summary.", "guide"),
           ("lesson", "durable", "global", "14m", "Pin the demo clock.", "")],
 }
-# The design's `mem/A` rows (the same cells as `mem/now`).
+# The design's `mem/A` rows (the same cells as `mem/now`). 12-02 (the person: "메모리는 하나의 기억마다 두줄씩은 쓸 수 있게 해주고"): each record's
+# first row; a headline that goes on takes a second row (two cells further in), so the first breaks at a blank and the kind stays where the two
+# rows keep the headline 14 cells (set 3 at 36 keeps `artifact-po…` now).
 ROWS = {
-    36: {"1": ["│  ◆ 2m preference Review one cha… │", "│  ◇ 8m decision Keep limits in t… │", "│  ◆ 14m reference See the quota … │"],
-         "2": ["│  ◆ 2m feedback Lead with the te… │", "│  ◇ 8m convention Use UTC in rep… │", "│  ◆ 14m correction Keep the orig… │"],
-         "3": ["│  ◆ 2m fact The fixture has four… │", "│  ◇ 8m project Demo API migratio… │", "│  ◆ 14m Open the sample chart.    │"],
-         "4": ["│  ◆ 2m preference Use short char… │", "│  ◇ 8m preference Prefer a short… │", "│  ◆ 14m lesson Pin the demo cloc… │"]},
-    44: {"1": ["│  ◆ 2m preference Review one change per … │", "│  ◇ 8m decision Keep limits in the gatew… │", "│  ◆ 14m reference See the quota notes.    │"],
-         "2": ["│  ◆ 2m feedback Lead with the test resul… │", "│  ◇ 8m convention Use UTC in reports.     │", "│  ◆ 14m correction Keep the original tit… │"],
-         "3": ["│  ◆ 2m fact The fixture has four GPUs.    │", "│  ◇ 8m project Demo API migration.        │", "│  ◆ 14m artifact-po… Open the sample cha… │"],
-         "4": ["│  ◆ 2m preference Use short chart captio… │", "│  ◇ 8m preference Prefer a short summary. │", "│  ◆ 14m lesson Pin the demo clock.        │"]},
+    36: {"1": ["│  ◆ 2m preference Review one      │", "│  ◇ 8m decision Keep limits in    │", "│  ◆ 14m reference See the quota   │"],
+         "2": ["│  ◆ 2m feedback Lead with the     │", "│  ◇ 8m convention Use UTC in      │", "│  ◆ 14m correction Keep the       │"],
+         "3": ["│  ◆ 2m fact The fixture has four  │", "│  ◇ 8m project Demo API           │", "│  ◆ 14m artifact-po… Open the     │"],
+         "4": ["│  ◆ 2m preference Use short chart │", "│  ◇ 8m preference Prefer a short  │", "│  ◆ 14m lesson Pin the demo       │"]},
+    44: {"1": ["│  ◆ 2m preference Review one change per   │", "│  ◇ 8m decision Keep limits in the        │", "│  ◆ 14m reference See the quota notes.    │"],
+         "2": ["│  ◆ 2m feedback Lead with the test        │", "│  ◇ 8m convention Use UTC in reports.     │", "│  ◆ 14m correction Keep the original      │"],
+         "3": ["│  ◆ 2m fact The fixture has four GPUs.    │", "│  ◇ 8m project Demo API migration.        │", "│  ◆ 14m artifact-po… Open the sample      │"],
+         "4": ["│  ◆ 2m preference Use short chart         │", "│  ◇ 8m preference Prefer a short summary. │", "│  ◆ 14m lesson Pin the demo clock.        │"]},
     60: {"1": ["│  ◆ 2m preference Review one change per pass.             │", "│  ◇ 8m decision Keep limits in the gateway.               │", "│  ◆ 14m reference See the quota notes.                    │"],
          "2": ["│  ◆ 2m feedback Lead with the test result.                │", "│  ◇ 8m convention Use UTC in reports.                     │", "│  ◆ 14m correction Keep the original title.               │"],
          "3": ["│  ◆ 2m fact The fixture has four GPUs.                    │", "│  ◇ 8m project Demo API migration.                        │", "│  ◆ 14m artifact-po… Open the sample chart.               │"],
@@ -77,12 +79,15 @@ const styles=job.mono?{dim:{},loc_repo:{},zone_request:{},zone_dispatch:{}}:{dim
 const out={};
 for(const [name,set] of Object.entries(job.sets)){
   const items=set.map(([kind,tier,scope,age,text,group])=>({kind,tier,scope,age,text,body:text+' Check the example.',...(job.groups?{group}:{})}));
-  const model={styles,colors:256,no_color:job.mono===true,memory_items:items};
+  const model={styles,colors:256,no_color:job.mono===true,memory_items:items,...(job.messages?{messages:Array.from({length:job.messages},(_,i)=>({way:'←',who:'[7'+i+']',harness:'claude',when:'09:3'+i,kind:'reply',text:'note '+i,body:'note '+i,delivery:null}))}:{}),
+    ...(job.backlog?{backlog_doc:{word:'BACKLOG',has_doc:true,total:3,counts:{topics:3},items:['a','b','c'].map((t,i)=>({key:'i:'+i,text:'item '+t,kind:'task',state:'ready'}))}}:{})};
   for(const width of job.widths){
-    const r=view.render({width,height:40,side:true,model,state:'idle',harness:'claude',frame:0,since:0,brief:()=>null,sent:()=>[],cellWidth:cells,configuration:{}});
+    const r=view.render({width,height:job.height||40,side:true,tab:'records',model,state:'idle',harness:'claude',frame:0,since:0,brief:()=>null,sent:()=>[],cellWidth:cells,configuration:{}});
     const lines=r.rows.map(row=>row.map(p=>p.text).join(''));
     const at=lines.findIndex(s=>/^│ MEM +› │$/.test(s));
-    const rows=at<0?[]:r.rows.slice(at+1,at+4);
+    // (12-02: a record's first row; its second, two cells further in, follows it)
+    const all=[];for(let k=at+1;at>=0&&k<lines.length&&/^│  ([◆◇·] | {2}\S)/.test(lines[k]);k++)all.push(r.rows[k]);
+    const rows=all.filter(row=>/^│  [◆◇·] /.test(row.map(p=>p.text).join('')));
     const cols=width,inner=view.popupWidth(cols,'table')-4;
     const body=view.memoryBody({model,columns:inner,cellWidth:cells});
     const shown=view.popup({cols,rows:50,band:0,kind:'table',title:[{text:'MEM',dim:true}],body,sections:['MEM'],current:0,model,configuration:{},cellWidth:cells,background:'dark'});
@@ -100,8 +105,8 @@ process.stdout.write(JSON.stringify(out));
 KEY = {"work": 43, "guide": 99}
 
 
-def render(sets, widths=(36, 44, 60), *, mono=False, groups=True):
-    job = {"sets": sets, "widths": list(widths), "mono": mono, "groups": groups}
+def render(sets, widths=(36, 44, 60), *, mono=False, groups=True, height=None, messages=0, backlog=False):
+    job = {"sets": sets, "widths": list(widths), "mono": mono, "groups": groups, "height": height, "messages": messages, "backlog": backlog}
     done = subprocess.run(["node", "-e", NODE, str(SHELL)], input=json.dumps(job), capture_output=True, text=True, timeout=120)
     if done.returncode:
         raise AssertionError(done.stdout + done.stderr)
@@ -135,7 +140,7 @@ class MemKindColorTest(unittest.TestCase):
                             self.assertEqual((part["fg"], part["dim"]), (253, False), (width, name, part))
                         else:
                             self.assertEqual((part["fg"], part["dim"]), (None, True), (width, name, part))
-                self.assertEqual(got["hits"], ["popup:MEM", "popup:MEM:0", "popup:MEM:1", "popup:MEM:2"])
+                self.assertEqual(list(dict.fromkeys(got["hits"])), ["popup:MEM", "popup:MEM:0", "popup:MEM:1", "popup:MEM:2"])
 
     def test_the_popup_head_colors_the_same_word_and_keeps_its_text(self):
         drawn = render(SETS)
@@ -149,6 +154,32 @@ class MemKindColorTest(unittest.TestCase):
                     self.assertEqual(colored, [(kind, KEY[group])] if group else [], (width, name, head))
                     # (scope `project` and kind `project`: the scope stays dim.)
                     self.assertTrue(all(p["dim"] for p in head if p["fg"] is None), head)
+
+    def test_a_long_age_takes_the_kind_word_from_every_row_not_from_its_row_alone(self):
+        # 12-01: at 36 a `2h 0m` row leaves its headline under 14 cells with `preference`; the word goes from all rows (no row with a color cue
+        # stands beside one without), and where every row keeps 14 cells the words and their colors are as they were. (12-02: a second row
+        # counts where the first keeps four cells, so at 36 the words stay; at 26 the `2h 0m` row keeps two.)
+        mixed = [("preference", "durable", "global", "5m", "Pure YAML configs with anchors.", "guide"),
+                 ("preference", "working", "project", "2h 0m", "Keep limits in the gateway.", "work"),
+                 ("decision", "durable", "global", "5m", "Never send mail directly.", "guide")]
+        drawn = render({"m": mixed, "s": [mixed[0], mixed[2], mixed[0]]}, widths=(26,))
+        self.assertEqual([text(row) for row in drawn["m:26"]["rows"]],
+                         ["│  ◆ 5m Pure YAML        │", "│  ◇ 2h 0m Keep limits   │", "│  ◆ 5m Never send mail  │"])
+        self.assertFalse(any(p["fg"] in (43, 99) for row in drawn["m:26"]["rows"] for p in row))
+        self.assertEqual([text(row) for row in drawn["s:26"]["rows"]],
+                         ["│  ◆ 5m preference Pure  │", "│  ◆ 5m decision Never   │", "│  ◆ 5m preference Pure  │"])
+        self.assertEqual([p["fg"] for row in drawn["s:26"]["rows"] for p in row if p["fg"] in (43, 99)], [99, 99, 99])
+        self.assertTrue(all(" preference " in text(row) or " decision " in text(row) for row in render({"m": mixed}, widths=(36,))["m:36"]["rows"]))
+
+    def test_only_the_rows_shown_decide_whether_the_kind_word_stays(self):
+        # 12-01: on a short panel the `2h 0m` record is folded away; the `5m` rows that stand keep their kind word and its color.
+        # (12-01, the tabs: MEM stands in the records tab, where MESSAGES does not; there the BACKLOG part shares the middle and MEM folds first.)
+        recs = [("preference", "durable", "global", "5m", "Pure YAML configs with anchors.", "guide"),
+                ("decision", "durable", "global", "5m", "Never send mail directly.", "guide"),
+                ("preference", "working", "project", "2h 0m", "Keep limits in the gateway.", "work")]
+        for height in (11, 12):
+            shown = [r for r in render({"s": recs}, widths=(36,), height=height, backlog=True)["s:36"]["rows"] if text(r).startswith("│  ◆")]
+            self.assertTrue(shown and all(" preference " in text(r) or " decision " in text(r) for r in shown), (height, [text(r) for r in shown]))
 
     def test_a_colorless_terminal_and_an_older_backend_draw_the_same_cells_as_before(self):
         plain = render(SETS, mono=True)

@@ -653,19 +653,43 @@ class DispatchOwnerRewakeTest(unittest.TestCase):
         self.assertIn(f"--jobs {self.jobs}", message)
         self.assertNotIn("--status done", message)  # the start handle replaces the harvest command
 
-    def test_unparked_failure_keeps_the_harvest_receipt(self) -> None:
+    def test_unparked_blocked_owner_wake_names_the_log_and_correction(self) -> None:
         launch = rewake.parse_launch(self.payload())
         assert launch is not None
+        log = self.root / "owner.jsonl"
+        log.write_text("")
         self.jobs.write_text(
             "2026-08-06T00:00:00Z\tdone\t/repo\t/wt\towner\t"
             "attempt_schema_version=2,attempt_id=att-owner-1,failure_class=blocked,"
-            "note=dead-worker-blocked,worker_type=owner,launch_outcome=never-launched\n",
+            f"note=dead-worker-blocked,worker_type=owner,launch_started=1,log_file={log}\n",
             encoding="utf-8",
         )
         with mock.patch("dispatch_replacement.owner_parked_gate", return_value=None):
             message = rewake.receipt(launch, "ready", "terminal-quiescent", self.root)
         self.assertIn("required_action=inspect-done-failure", message)
         self.assertNotIn("owner-parked", message)
+        self.assertIn(str(log), message)
+        self.assertIn("correction_command", message)
+        self.assertLess(message.index(str(log)), message.index("correction_command"))
+        self.assertIn("correct --jobs", message)
+        self.assertIn("--attempt-id att-owner-1 --message-file <answer file>", message)
+        self.assertNotIn("capability-route.py start", message)
+
+    def test_blocked_unit_and_frame_wakes_keep_exact_inspection(self) -> None:
+        from uuid import uuid4
+
+        for kind in ("unit", "frame"):
+            with self.subTest(kind=kind):
+                launch = rewake.parse_launch(self.payload())
+                assert launch is not None
+                launch = replace(launch, attempt_id=f"att-{uuid4().hex}")
+                self.jobs.write_text(
+                    "2026-08-06T00:00:00Z\tdone\t/repo\t/wt\tleg\t"
+                    f"attempt_schema_version=2,attempt_id={launch.attempt_id},failure_class=blocked,"
+                    f"note=dead-worker-blocked,worker_type={kind},launch_started=1\n")
+                message = rewake.receipt(launch, "ready", "terminal-quiescent", self.root)
+                self.assertNotIn("correction_command", message)
+                self.assertIn(f"observed-status --jobs {self.jobs} --attempt {launch.attempt_id}", message)
 
     def write_marker_bound_owner(self, *, status: str = "open", child: bool = False):
         evidence = self.root / "report.md"
@@ -2674,7 +2698,6 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
         self.enterContext(mock.patch.object(D, "resolve_attempt_cleanup",
                                             return_value={"settled": True}))
         self.enterContext(mock.patch("dispatch_capacity_evidence.harness_hold", return_value=None))
-        self.enterContext(mock.patch("dispatch_replacement_batch.command", return_value=None))
         self.enterContext(mock.patch("artifact_producer.prepare_route_artifact_env", return_value={}))
         # The one fake seam the plan allows: the launcher `run`. `follow_replacement`
         # calls `advance_batch` without a `run`, so the fixture supplies it here.
@@ -6239,6 +6262,19 @@ class ParentClosedOwnerWakeTest(unittest.TestCase):
                         self.assertEqual(rewake._read_arm(rewake.arm_path(fixture.jobs, aid))["arms"], 1)
                 finally:
                     fixture.doCleanups()
+
+
+# These subclasses reuse the parent's fixture for their own tests and override none of its
+# setUp, tearDown, class attributes or helpers: the inherited tests would only run again.
+for _klass, _parent in (
+    (LosingCarrierLeavesGatesTest, CarrierOneClaimGateTest),
+    (ReopenedConversationWakeTest, CarrierOneClaimGateTest),
+    (BoundaryWaitOverSeveralRowsTest, CarrierOneClaimGateTest),
+):
+    for _name in dir(_parent):
+        if _name.startswith("test") and callable(getattr(_parent, _name)) and _name not in _klass.__dict__:
+            setattr(_klass, _name, None)
+del _klass, _parent, _name  # a module-level class alias would be collected again
 
 
 if __name__ == "__main__":

@@ -256,6 +256,21 @@ class RetainedIntentTest(Fixture):
         self.assertNotEqual(ref2, ref)
         self.assertEqual(self.adds[before:], [("A", OTHER_SID, "delivery-peer-" + ref2)])
 
+    def test_07_resent_first_input_says_whether_it_was_already_received(self):
+        body = "same first prompt sent twice"
+        ref = self.prompt(body)
+        before = len(self.adds)
+        status, waiting = self.command("prompt", PANE, body)
+        self.assertEqual((status, REF.search(waiting)[1], len(self.adds)), (0, ref, before), waiting)
+        self.assertIn("prompted=queued", waiting)
+        self.assertIn("reason=awaiting-native-receiver", waiting)
+        self.mark_first(ref, received=True)
+        status, again = self.command("prompt", PANE, body)
+        self.assertEqual((status, REF.search(again)[1], len(self.adds)), (0, ref, before), again)
+        self.assertIn("prompted=true", again)
+        self.assertIn("reason=already-received", again)
+        self.assertEqual(self.records[-1]["receipt"], "native-process:already-received")
+
     def test_07_same_recipient_at_another_address_and_same_address_on_another_server(self):
         ref = self.prompt("same prompt after a window move")
         self.mark_first(ref, received=True)
@@ -410,6 +425,42 @@ class FirstInputRunnerTest(Fixture):
         self.assertEqual(pm.pending_delivery_recipient(pm._read_pending(ref))["session_id"], SID)
         self.assert_adds(*(() if COMPARE_MAIN else (ref,)))
 
+    def test_01_name_address_first_input_runner_adds_once(self):
+        self.screen = fixture.CODEX_FORM
+        ref = self.prompt("name-address first input", target="worker")
+        self.assert_adds()
+        self.assertEqual(pm._read_pending(ref)["state"], "pending")
+        duty = steward.peer_obligations.ObligationStore().get("message-" + ref)
+        self.assertEqual(duty["intent"]["identity"]["pane"], PANE)
+        self.screen = fixture.CODEX_EMPTY
+        self.retry_duty(ref)
+        self.retry_duty(ref)
+        self.assert_adds(ref)
+
+    def test_01_legacy_name_address_first_input_runner_adds_once(self):
+        sender = {"harness": "claude", "session_id": SENDER, "name": "sender"}
+        recipient = {"harness": "codex", "session_id": SID, "name": "worker"}
+        _text, ref = pm.prepare_peer_message(
+            "legacy name-address first input", sender, recipient,
+            defer=True, original_target="worker")
+        row = pm._read_pending(ref)
+        self.assertEqual(pm.pending_delivery_recipient(row)["session_id"], SID)
+        store = steward.peer_obligations.ObligationStore()
+        store.create("message-" + ref, "message",
+                     {"server": "default", "pane": "", "harness": "codex", "session_id": SID},
+                     {"ref": ref, "body_digest": row["body_sha256"], "target": "worker",
+                      "from": sender, "to": row["to"], "refs": row["refs"]})
+        self.screen = fixture.CODEX_FORM
+        self.retry_duty(ref)
+        self.assert_adds()
+        self.assertEqual(pm._read_pending(ref)["state"], "pending")
+        self.screen = fixture.CODEX_EMPTY
+        self.retry_duty(ref)
+        self.retry_duty(ref)
+        self.assert_adds(ref)
+        settled = steward.peer_obligations.ObligationStore().get("message-" + ref)
+        self.assertEqual(settled["intent"]["identity"]["pane"], "")
+
     def test_01_route_assignment_keeps_pane_evidence_for_the_original_duty(self):
         import dispatch_seat_handover as handover
         self.caller = (SENDER, "codex")
@@ -458,6 +509,27 @@ class FirstInputRunnerTest(Fixture):
         self.assert_adds()
         self.assertEqual(pr.load(request_id)["state"], "open" if COMPARE_MAIN else "cancelled")
         self.assertEqual(pm._read_pending(ref)["state"], "pending")
+
+
+class ProvenPaneTest(Fixture):
+    def test_proven_pane_tmux_socket_is_qualified(self):
+        socket_path = str(self.tmp_root / "tmux.sock")
+        rows = [{"harness": "codex", "sid": SID, "pid": self.owner[0], "binding": None,
+                 "env": {"TMUX": f"{socket_path},1,0", "TMUX_PANE": "%12"}}]
+        with mock.patch.object(peer_address, "native_sessions", return_value=rows):
+            self.assertEqual(steward._proven_pane("codex", SID), f"%12@{socket_path}")
+
+    def test_proven_pane_rejects_foreign_server_and_ambiguous_candidates(self):
+        foreign = [{"harness": "codex", "sid": SID, "pid": self.owner[0], "binding": None,
+                    "env": {"HERDR_PANE_ID": PANE, "HERDR_SESSION": "other-server"}}]
+        with mock.patch.object(peer_address, "native_sessions", return_value=foreign):
+            self.assertIsNone(steward._proven_pane("codex", SID))
+        ambiguous = [{"harness": "codex", "sid": SID, "pid": self.owner[0], "binding": None,
+                      "env": {"HERDR_PANE_ID": PANE}},
+                     {"harness": "codex", "sid": SID, "pid": 44102, "binding": None,
+                      "env": {"HERDR_PANE_ID": OTHER_PANE}}]
+        with mock.patch.object(peer_address, "native_sessions", return_value=ambiguous):
+            self.assertIsNone(steward._proven_pane("codex", SID))
 
 
 class ComposerAndConnectionTest(Fixture):

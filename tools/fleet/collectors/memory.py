@@ -398,7 +398,7 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
             if not {"id", "scope", "cwd_origin", "type", "headline", "updated"}.issubset(columns):
                 return {"state": "incomplete", "by_repo": {}, "record_count": None}
             fields = ("id", "canonical_id", "cwd_origin", "type", "tags", "links", "artifact_refs",
-                      "headline", "updated", "created")
+                      "entities", "headline", "updated", "created")
             select = ", ".join(name if name in columns else f"NULL AS {name}" for name in fields)
             where = ["scope='project'"]
             if "status" in columns:
@@ -447,8 +447,8 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
 
     by_repo, seen, limited = {}, set(), False
     for values in rows:
-        (rid, canonical, origin, rtype, tags_raw, links_raw, refs_raw, headline, updated,
-         _created, kind, total, today_count) = values
+        (rid, canonical, origin, rtype, tags_raw, links_raw, refs_raw, entities_raw, headline,
+         updated, _created, kind, total, today_count) = values
         repo = _repo_label(origin)
         canonical = canonical or rid
         if repo is None or not rid or canonical in seen:
@@ -456,7 +456,8 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
         seen.add(canonical)
         entry = by_repo.setdefault(repo, {"decisions": [], "decisions_today": 0, "open": [],
                                           "limited": False, "updated": ""})
-        record = {"id": str(rid)[:256], "type": str(rtype or "")[:80],
+        record = {"id": str(rid)[:256], "cwd_origin": str(origin or "")[:512],
+                  "type": str(rtype or "")[:80],
                   "headline": str(headline or "")[:240], "updated": str(updated or "")[:40]}
         if kind == "decision":
             entry["decisions"].append(record)
@@ -465,7 +466,8 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
                 entry["decisions_today"] += int(today_count or 0)
         else:
             record.update(tags=_json_strings(tags_raw), links=_json_strings(links_raw, 256),
-                          artifact_refs=_json_strings(refs_raw, 512))
+                          artifact_refs=_json_strings(refs_raw, 512),
+                          entities=_json_strings(entities_raw, 160))
             if open_stage(record) is None:   # finished, observed or resolved: not open work
                 continue
             entry["open"].append(record)

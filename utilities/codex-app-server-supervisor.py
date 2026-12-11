@@ -757,7 +757,7 @@ def configure_permission_profiles(args: argparse.Namespace, command: list[str]) 
     args.turn_permissions_supported = False
     args.owner_turn_permission_profiles = None
     args.verification_profile_active = False
-    from verification_runtime import bound_lab_context
+    from verification_runtime import bound_lab_context, bound_verification_unit
     verification = bound_lab_context(args)
     if verification is not None:
         from verification_runtime import review_scope, prepare_review_directories
@@ -780,6 +780,10 @@ def configure_permission_profiles(args: argparse.Namespace, command: list[str]) 
             )
             if profile is None:
                 raise SupervisorError("codex-non-git-recordish-profile-unsupported")
+            if unit := bound_verification_unit(args):
+                profile, args.local_network = code_stage_profile_config(
+                    args.worktree, args.writable_root, args.sandbox, args.network_access,
+                    route=unit["route"], node_id=unit["node_id"], base_profile=profile)
             args.native_permission_profile = profile
             args.recordish_profile_active = True
             return

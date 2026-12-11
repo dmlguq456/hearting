@@ -24,8 +24,10 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from fixture_processes import unique_attempt_id  # noqa: E402
 SUPERVISOR = ROOT / "utilities" / "claude-session-supervisor.py"
-PARENT = "att-parent"
+PARENT = unique_attempt_id("att-parent")
 DELIVERY_TIMING_POINTS = (
     "last_child_terminal_ns", "join_completed_ns", "same_thread_resume_ns",
     "exact_harvest_ns", "next_stage_start_ns", "final_report_marker_ns",
@@ -167,8 +169,7 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
                                   'private':'RAW_PARENT_CONTEXT_SENTINEL'}))
                 print(json.dumps({'type':'result','subtype':'success','is_error':False,
                                   'result':text}))
-                """
-            ),
+                """).replace("att-parent", PARENT),
             encoding="utf-8",
         )
         self.stream_claude.write_text(
@@ -1388,7 +1389,7 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
         self.assertEqual(sum(row.get("type") == "result" for row in rows), 1)
 
     def test_premature_pass_resumes_same_owner_before_terminal_commit(self):
-        self.jobs.write_text(owner_row(self.lease).replace("attempt_id=att-parent", "workflow_completion=runtime-v1,attempt_id=att-parent"))
+        self.jobs.write_text(owner_row(self.lease).replace(f"attempt_id={PARENT}", f"workflow_completion=runtime-v1,attempt_id={PARENT}"))
         route = self.base / "workflow-route.json"
         value = seal_route({"schema_version": 2, "cwd": str(self.base),
             "nodes": [{"id": "report", "dispatch_depth": 2, "terminal": True}], "resume_retry_boundaries": []})
@@ -1556,8 +1557,7 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
                     text = 'artifact: report.md\\nverdict: PASS\\nblocker: none'
                 print(json.dumps({'type':'result','subtype':'success','is_error':False,
                                   'result':text}))
-                """
-            ),
+                """).replace("att-parent", PARENT),
             encoding="utf-8",
         )
         self.jobs.write_text(owner_row(self.lease), encoding="utf-8")
@@ -2195,6 +2195,22 @@ class TypedReceiptStageAdvanceNegotiationTest(unittest.TestCase):
                 }
             ],
         }
+
+    def test_timeout_deferred_child_is_accepted_as_pending(self):
+        value = self._join_value()
+        value["state"] = "timeout"
+        value["children"] = [
+            {
+                "attempt_id": "att-child",
+                "status": "done",
+                "readiness": "pending",
+                "reason": "completion-deferred",
+                "required_action": "complete-deferred",
+            }
+        ]
+        receipt = supervisor.typed_receipt(value, PARENT, {"att-child"})
+        self.assertEqual(receipt["state"], "timeout")
+        self.assertEqual(receipt["children"], value["children"])
 
     def test_default_call_is_byte_identical_to_pre_sd110(self):
         value = self._join_value()
@@ -3658,6 +3674,17 @@ class TurnTokenUsageTest(unittest.TestCase):
         self.assertIsNone(supervisor.turn_token_usage(args, 2, "resume-process", {"type": "result"}))
         self.assertIsNone(supervisor.turn_token_usage(
             args, 2, "resume-process", {"usage": {"input_tokens": True, "output_tokens": -1}}))
+
+
+# These subclasses reuse the parent's fixture for their own tests and override none of its
+# setUp, tearDown, class attributes or helpers: the inherited tests would only run again.
+for _klass, _parent in (
+    (EscapedTerminalCommitRegistryRegressionTest, ClaudeSessionSupervisorTest),
+):
+    for _name in dir(_parent):
+        if _name.startswith("test") and callable(getattr(_parent, _name)) and _name not in _klass.__dict__:
+            setattr(_klass, _name, None)
+del _klass, _parent, _name  # a module-level class alias would be collected again
 
 
 if __name__ == "__main__":

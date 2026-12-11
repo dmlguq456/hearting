@@ -75,6 +75,9 @@ def _policy_fields(allocation) -> dict:
     fields["harness_weights"] = dict(weights) if isinstance(weights, dict) else None
     field_weights = allocation.get("field_weights")
     fields["field_weights"] = dict(field_weights) if isinstance(field_weights, dict) else None
+    kind_lean = allocation.get("kind_lean")
+    if isinstance(kind_lean, dict):  # only a route of a kind: other rows keep their keys
+        fields["kind_lean"] = dict(kind_lean)
     fields["inert_keys"] = inert_allocation_keys(allocation)
     return fields
 
@@ -291,6 +294,9 @@ def format_row(row: dict) -> str:
         f"attempt={row.get('attempt_id') or '-'} event={row.get('event_id')} "
         f"{_field_segment(row)}"
     )
+    lean = row.get("kind_lean")
+    if isinstance(lean, dict) and lean.get("kind"):
+        line += f" kind={lean['kind']} lean=" + "|".join(f"{c}:{lean[c]}" for c in ("owner", "worker") if c in lean)
     raw = _fmt_map(row.get("capacity_raw_headroom") or {})
     if raw != "-":
         line += f" raw={raw}"

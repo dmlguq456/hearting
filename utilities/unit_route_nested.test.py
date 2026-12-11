@@ -10,7 +10,10 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import importlib.util
 import json
+import shlex
 import subprocess
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -302,6 +305,107 @@ class CalledResultTest(U.UnitLegBase):
         self.assertNotIn("summary", result)
         self.assertEqual(result["required_action"], "compose-again")     # the same work can be asked again
         sealed.assert_not_called()
+
+
+class EphemeralComposeAgainTest(U.UnitLegBase):
+    """A record-free unit route that ended without a pass (or never started): the receipt's compose-again
+    command is the compose it was given -- `--ephemeral`, its profile, its `--jobs` and its pins kept, and
+    no `--artifact-root` naming the scratch root. With no given argv (a `start --wait` poll) the command is
+    rebuilt from the sealed route, which carries the same pieces except the jobs the start resolved."""
+
+    REASON = "opencode-runtime-inspection-failed"
+
+    def setUp(self):
+        super().setUp()
+        self.jobs = Path(self.root) / "jobs.log"
+        self.jobs_str = str(self.jobs.resolve())
+        self.argv = ["compose", "--start", "--unit", "qa/code-review", "--ephemeral", "--profile", "deep",
+                     "--jobs", self.jobs_str, "--pin", "worker=claude", "--prompt-file", "-"]
+
+    def scratch_route(self):
+        scratch = unit_ephemeral.scratch_root(self.root)
+        self.assertTrue(unit_ephemeral.is_scratch_root(scratch), scratch)
+        route = R.compose_route(capability=None, capability_mode=None, shape=None, graph=None, slug="unit-eph",
+                                cwd=R.ROOT, artifact_root=str(scratch), spec_read="fixture", unassigned=True,
+                                unit="qa/code-review", profile="deep",
+                                registered_headless_evidence=T.registered_headless(),
+                                work_request={"text": U.BRIEF, "owner_harness": None})
+        path = Path(L.admit_runtime_route(scratch, route).route_file)
+        return route, path
+
+    def follow_attention(self, route, path, compose_argv=None):
+        self.jobs.write_text(self.leg_row(route, path, status="done"))
+        outcome = {"attempt_id": W.attempt_id(route, "unit"), "classification": "attention"}
+        with mock.patch.object(W, "default_parent_session_id", return_value="parent"), \
+                mock.patch.object(W, "join_selected_attempts", return_value={"state": "ready", "children": []}), \
+                mock.patch.object(W, "_outcome", return_value=outcome):
+            return W.start_work(route, path, self.jobs, wait=True, run=lambda *a, **k: None,
+                                sleep=lambda _s: None, compose_argv=compose_argv)
+
+    def pairs(self, argv):
+        return [argv[i:i + 2] for i in range(len(argv) - 1)]
+
+    def test_the_given_ephemeral_compose_is_kept_when_the_worker_ended_without_a_pass(self):
+        route, path = self.unit_route(profile="deep")
+        result = self.follow_attention(route, path, compose_argv=self.argv)
+        self.assertEqual((result["state"], result["reason"]), ("needs-attention", "unit-outcome-needs-inspection"))
+        argv = shlex.split(result["parent_next_command"])
+        self.assertIn("--ephemeral", argv, result["parent_next_command"])
+        self.assertNotIn("--artifact-root", argv, result["parent_next_command"])
+        for pair in (["--profile", "deep"], ["--jobs", self.jobs_str], ["--pin", "worker=claude"],
+                     ["--unit", "qa/code-review"]):
+            self.assertIn(pair, self.pairs(argv), result["parent_next_command"])
+        brief = Path(argv[argv.index("--prompt-file") + 1])
+        self.assertEqual(brief, W._saved_task(route))
+        self.assertEqual(brief.read_text(), U.BRIEF)
+
+    def test_a_scratch_route_rebuilds_the_ephemeral_compose_without_the_given_argv(self):
+        route, path = self.scratch_route()
+        explicit = route.get("explicit_profiles") or {}
+        self.assertEqual(explicit.get(W.unit_leg(route)["id"]), "deep", explicit)
+        result = self.follow_attention(route, path)
+        self.assertEqual((result["state"], result["reason"]), ("needs-attention", "unit-outcome-needs-inspection"))
+        command = result["parent_next_command"]
+        argv = shlex.split(command)
+        self.assertIn("--ephemeral", argv, command)
+        self.assertNotIn("--artifact-root", argv, command)
+        for pair in (["--profile", "deep"], ["--jobs", self.jobs_str], ["--unit", "qa/code-review"]):
+            self.assertIn(pair, self.pairs(argv), command)
+        # The rebuilt command is one compose accepts as record-free (under test isolation only: the
+        # ephemeral branch makes the scratch root it runs in).
+        explain = argv[:argv.index("--start")] + argv[argv.index("--start") + 1:] + ["--explain"]
+        done = subprocess.run(explain, text=True, capture_output=True, check=False, cwd=str(R.ROOT),
+                              env={**F.clean_environment(), "AGENT_HOME": str(R.ROOT),
+                                   "AGENT_RUNTIME_DIR": str(Path(self._tmp.name) / "runtime")})
+        self.assertNotIn("compose-ephemeral-refused", done.stderr + done.stdout, command)
+
+    def closing_launch(self, route, path):
+        def launch(command, **kwargs):
+            aid = command[command.index("--attempt-id") + 1]
+            with self.jobs.open("a") as stream:
+                stream.write(self.leg_row(route, path, status="done", harness="opencode",
+                                          launch_claimed="0", launch_outcome="never-launched",
+                                          note="dead-" + self.REASON))
+            return subprocess.CompletedProcess(command, 69, f"check=failed\nreason={self.REASON}\n"
+                f"attempt_id={aid}\nchild_spawned=0\n", "")
+        return launch
+
+    def test_a_worker_that_never_started_keeps_the_ephemeral_compose_however_it_is_rebuilt(self):
+        for label, build, argv in (("given", lambda: self.unit_route(profile="deep", slug="unit-never"), self.argv),
+                                   ("scratch", self.scratch_route, None)):
+            with self.subTest(label):
+                route, path = build()
+                self.jobs.write_text("")
+                with mock.patch.object(W, "default_parent_session_id", return_value="parent"), \
+                        mock.patch.object(W, "prepare_task_request", return_value=None):
+                    result = W.start_work(route, path, self.jobs, run=self.closing_launch(route, path),
+                                          compose_argv=argv)
+                self.assertEqual((result["state"], result["reason"]),
+                                 ("needs-attention", "unit-launch-not-started"), result)
+                command = result["parent_next_command"]
+                tokens = shlex.split(command)
+                self.assertIn("--ephemeral", tokens, command)
+                self.assertNotIn("--artifact-root", tokens, command)
 
 
 class CallerDeliveryTest(unittest.TestCase):
@@ -596,16 +700,28 @@ class ComposeEphemeralTest(U.UnitLegBase):
 class RefusedRecordFreeStartTest(unittest.TestCase):
     """A worker's record-free start that no worker follows (the governor's wait, a root it does not accept) is closed."""
 
-    def closes(self, started, child="1"):
+    ARGV = ["compose", "--start", "--unit", "general/explore", "--ephemeral", "--profile", "deep", "--prompt-file", "-"]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.route = {"artifact_root": str(self.root), "route_id": "rt-x", "work_request": {"text": "find it\n"}}
+
+    def receipt(self, started, child="1", rows=None):
         import route_autoclose
-        route = {"artifact_root": "/scratch/root", "route_id": "rt-x"}
         env = {k: v for k, v in os.environ.items() if k != "AGENT_DISPATCH_CHILD"}
         if child is not None:
             env["AGENT_DISPATCH_CHILD"] = child
         with mock.patch.object(route_autoclose, "close_one") as close, \
-                mock.patch.dict(os.environ, env, clear=True), mock.patch.dict(sys.modules, {R.__name__: R}):
-            R._close_unstarted_record_free(route, "/scratch/root/route.json", started)
-        return close.called
+                mock.patch.object(W, "_rows", return_value=rows or {}), mock.patch.object(W, "_route_module"), \
+                mock.patch.dict(os.environ, env, clear=True):
+            printed = W._close_unstarted_record_free(self.route, self.root / "route.json", self.root / "jobs.log",
+                                                     started, self.ARGV)
+        return close.called, printed
+
+    def closes(self, started, child="1"):
+        return self.receipt(started, child)[0]
 
     def test_a_refused_start_with_no_row_and_no_resume_is_closed(self):
         self.assertTrue(self.closes({"state": "waiting-capacity", "launches": []}))
@@ -616,6 +732,196 @@ class RefusedRecordFreeStartTest(unittest.TestCase):
         self.assertFalse(self.closes({"state": "waiting-capacity", "launches": [], "auto_resume": {"armed": True}}))
         self.assertFalse(self.closes({"state": "completed", "launches": []}))
         self.assertFalse(self.closes({"state": "needs-attention", "launches": []}, child=None))
+
+    def test_a_leg_registered_before_it_ended_or_paused_keeps_its_own_receipt(self):
+        # PR #1923's review: a lookup whose row was `done` before the first receipt read `unit-outcome-needs-inspection`
+        # ("Read its result ..."); a receipt that said "Nothing ran" there would drop that reading. Registered or not
+        # is the registry's word: a row names this route.
+        ended = {"state": "needs-attention", "reason": "unit-outcome-needs-inspection", "unit_attempt_id": "att-x",
+                 "launches": [], "result": {"attempt_id": "att-x", "classification": "missing"},
+                 "required_action": "compose-again", "parent_next": "compose", "parent_next_command": "cr compose",
+                 "next_step": "The unit worker ended without a pass. Read its result and report."}
+        paused = {"state": "waiting-capacity", "reason": "unit-capacity-wait", "unit_attempt_id": "att-x",
+                  "launches": [], "required_action": "resume-after-capacity", "parent_next": "bounded-wait",
+                  "parent_next_command": "cr start --route rt-x --wait", "resume_command": "cr start --route rt-x"}
+        for started in (ended, paused):
+            closed, printed = self.receipt(dict(started), rows={"att-x": ("done", {"route_id": "rt-x"})})
+            self.assertTrue(closed)                   # nothing follows it from inside a worker, as before
+            self.assertEqual(printed, started)
+        self.assertFalse((self.root / ".runtime" / "route-autoclose").exists())   # no compose was made for them
+
+    def test_a_brief_that_cannot_be_kept_leaves_the_route_open_with_its_own_start(self):
+        # PR #1923's review: with `.runtime/route-autoclose` not writable the route was closed first, and the receipt
+        # then named that closed route's `start --wait`. The compose is made before the close, so the route stays open.
+        (self.root / ".runtime").mkdir()
+        (self.root / ".runtime" / "route-autoclose").write_text("")
+        waiting = {"state": "waiting-capacity", "reason": "launch-capacity-wait", "launches": [],
+                   "required_action": "resume-after-capacity", "resume_command": "cr start --route rt-x",
+                   "parent_next": "bounded-wait", "parent_next_command": "cr start --route rt-x --wait"}
+        closed, printed = self.receipt(dict(waiting))
+        self.assertFalse(closed)
+        self.assertEqual(printed, waiting)            # its start and wait name a route that is still open
+
+
+class RefusedRecordFreeReceiptTest(U.UnitLegBase):
+    """The receipt a refused record-free start saves is the one it prints, settled before the save."""
+
+    def setUp(self):
+        super().setUp()
+        self.route, self.path = self.unit_route()
+        self.jobs = Path(self.root) / "jobs.log"
+        self.jobs.write_text("")
+        for patch in (mock.patch.object(W, "default_parent_session_id", return_value="parent"),
+                      mock.patch.object(W, "prepare_task_request", return_value=None),
+                      mock.patch.dict(os.environ, {"AGENT_DISPATCH_CHILD": "1"})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    @staticmethod
+    def governor_wait(command, **kwargs):
+        return subprocess.CompletedProcess(command, 75, "check=failed\nreason=model-worker-governor-denied\n"
+                                           "child_spawned=0\nretryable=1\nrefusal=start-budget\n"
+                                           "worker_class=dispatch\nretry_after_seconds=60\n", "")
+
+    def test_the_governor_wait_is_saved_as_printed_with_no_wait_on_the_closed_route(self):
+        import route_autoclose
+        argv = ["compose", "--start", "--unit", "qa/code-review", "--ephemeral", "--prompt-file", "brief.md"]
+        with mock.patch.object(route_autoclose, "close_one") as close:
+            printed = W.start_work(self.route, self.path, self.jobs, run=self.governor_wait, compose_argv=argv)
+        self.assertTrue(close.called)
+        self.assertEqual((printed["state"], printed["reason"]), ("waiting-capacity", "launch-capacity-wait"))
+        self.assertEqual(printed["required_action"], "compose-again")
+        self.assertNotIn("parent_next", printed)
+        self.assertNotIn("parent_next_command", printed)
+        task = Path(self.root) / ".runtime" / "route-autoclose" / f"{self.route['route_id']}.task.md"
+        self.assertEqual(task.read_text(), U.BRIEF)
+        self.assertEqual(shlex.split(printed["resume_command"])[2:], [*argv[:-1], str(task)])
+        saved = json.loads(Path(printed["receipt_file"]).read_text())["receipt"]
+        self.assertEqual(saved, printed)
+
+    def test_a_start_that_compose_does_not_settle_is_saved_as_before(self):
+        printed = W.start_work(self.route, self.path, self.jobs, run=self.governor_wait)
+        self.assertEqual(printed["required_action"], "resume-after-capacity")
+        self.assertEqual(printed["parent_next"], "bounded-wait")
+
+
+class RefusedRecordFreeComposeCliTest(unittest.TestCase):
+    """The real CLI: a worker's `compose --ephemeral` the governor refuses (its root does not verify, so nothing is
+    spawned) prints and saves one receipt whose resume_command, run as printed, is that same compose."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._remove_tmp, tmp)
+        base = Path(tmp.name)
+        self.project = base / "project"
+        self.project.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        subprocess.run(["git", "-C", str(self.project), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q",
+                        "--allow-empty", "-m", "init"], check=True)
+        fake = base / "bin"                           # no model is ever reached, whatever the launch does
+        fake.mkdir()
+        for name in ("claude", "codex", "opencode"):
+            (fake / name).write_text("#!/bin/sh\nexit 97\n")
+            (fake / name).chmod(0o755)
+        self.evidence = base / "headless.json"
+        self.evidence.write_text(json.dumps({"candidates": [
+            {"harness": harness, "transport": "headless", "surface": "registered-headless", "status": "supported",
+             "probe_source": "fixture-probe", "probe_time": "2026-07-20T00:00:00Z"} for harness in ("claude", "codex")]}))
+        self.jobs = base / "registry" / "jobs.log"
+        self.jobs.parent.mkdir()
+        self.jobs.write_text("")
+        self.env = {**F.clean_environment(), "AGENT_HOME": str(R.ROOT), "AGENT_DISPATCH_CHILD": "1",
+                    "AGENT_MODEL_GOVERNOR_ROOT": str(base / "elsewhere"),
+                    "PATH": f"{fake}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+    def _remove_tmp(self, tmp):
+        # Closing the refused route asks the artifact entrance for a refresh in a detached child nobody
+        # waits on (capability_route_close.request_refresh), so that writer can still be creating files
+        # under scratch/.runtime after the CLI exits (CI: rmtree ENOTEMPTY there). Wait for it (bounded),
+        # then retry the removal (bounded) instead of failing teardown on the first collision.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and self._refresher_alive(tmp.name):
+            time.sleep(0.05)
+        while True:
+            try:
+                tmp.cleanup()
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+
+    @staticmethod
+    def _refresher_alive(path):
+        try:
+            done = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return any(path in line and "_refresh_requested" in line for line in done.stdout.splitlines())
+
+    def run_cli(self, argv, brief=None):
+        done = subprocess.run(argv, input=brief, text=True, capture_output=True, cwd=str(self.project), env=self.env,
+                              timeout=600, stdin=None if brief is not None else subprocess.DEVNULL)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        receipt = json.loads([line for line in done.stdout.splitlines() if line.startswith("{")][-1])
+        return receipt, done.stderr.strip().splitlines()[-1]
+
+    @staticmethod
+    def closed(receipt):
+        path = Path(receipt["route_file"])
+        return path.with_name(path.stem + ".outcome.json").is_file()
+
+    def compose(self, brief):
+        return self.run_cli(
+            [sys.executable, str(HERE / "capability-route.py"), "compose", "--start", "--unit", "general/explore",
+             "--ephemeral", "--pin", "worker=claude", "--profile", "deep", "--jobs", str(self.jobs),
+             "--prompt-file", "-", "--cwd", str(self.project), "--registered-headless-evidence", str(self.evidence)],
+            brief=brief)
+
+    def test_the_printed_compose_runs_again_record_free_with_its_profile_and_registry(self):
+        first, line = self.compose("find it\n")
+        self.assertEqual((first["state"], first["reason"], first["launch_reason"]),
+                         ("needs-attention", "unit-launch-not-admitted", "noncanonical-model-governor-root"))
+        self.assertTrue(self.closed(first))
+        self.assertEqual(first["required_action"], "compose-again")
+        self.assertNotIn("parent_next", first)
+        argv = shlex.split(first["resume_command"])
+        self.assertEqual(argv[2], "compose")
+        for pair in (["--profile", "deep"], ["--jobs", str(self.jobs)], ["--pin", "worker=claude"]):
+            self.assertIn(pair, [argv[i:i + 2] for i in range(len(argv) - 1)])
+        self.assertIn("--ephemeral", argv)
+        self.assertNotIn("--artifact-root", argv)
+        self.assertIn(f"resume_command={first['resume_command']}", line)
+        # the saved receipt is the printed one (compose adds only its own display facts after the save)
+        saved = json.loads(Path(first["receipt_file"]).read_text())["receipt"]
+        self.assertEqual({key: first.get(key) for key in saved}, saved)
+        self.assertEqual(Path(first["receipt_file"]).parent, self.jobs.parent / "start-receipts")
+
+        again, _ = self.run_cli(argv)                 # as printed: no stdin, the brief comes from its file
+        route = json.loads(Path(again["route_file"]).read_text())
+        scratch = json.loads(Path(first["route_file"]).read_text())["artifact_root"]
+        self.assertEqual(route["artifact_root"], scratch)
+        self.assertTrue(unit_ephemeral.is_scratch_root(Path(scratch)))
+        self.assertEqual([node["model_profile"] for node in route["nodes"]], ["deep"])
+        self.assertEqual(route["work_request"]["text"], "find it\n")
+        self.assertEqual(Path(again["receipt_file"]).parent, self.jobs.parent / "start-receipts")
+        self.assertEqual(again["required_action"], "compose-again")
+        self.assertTrue(self.closed(again))           # refused again, it is closed again: none is left open
+
+    def test_a_brief_the_scratch_root_cannot_keep_leaves_that_route_open_with_its_own_start(self):
+        import shutil
+        first, _ = self.compose("find it\n")
+        keep = Path(json.loads(Path(first["route_file"]).read_text())["artifact_root"]) / ".runtime" / "route-autoclose"
+        shutil.rmtree(keep, ignore_errors=True)
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        keep.write_text("")                           # PR #1923's review: the brief's file cannot be written here
+        refused, line = self.compose("find another\n")
+        self.assertEqual((refused["state"], refused["reason"]), ("needs-attention", "unit-launch-not-admitted"))
+        self.assertFalse(self.closed(refused))        # so its start, which the receipt names, still has a route
+        self.assertEqual(shlex.split(refused["resume_command"])[2], "start")
+        self.assertEqual(refused["required_action"], "resume-later")
+        saved = json.loads(Path(refused["receipt_file"]).read_text())["receipt"]
+        self.assertEqual({key: refused.get(key) for key in saved}, saved)
 
 
 if __name__ == "__main__":

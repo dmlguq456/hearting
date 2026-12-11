@@ -2512,7 +2512,7 @@ def pin_handoff_continuation(route, path, jobs, outcome):
 
 
 def _advance(route, path, jobs, result, *, wait=False, interview=None, answers=None,
-             decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time):
+             decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time, compose_argv=None):
     """Advance preparation once; repeating this call creates no duplicate job."""
     request = continuation_work_request(route, jobs)
     path, jobs = Path(path).resolve(), Path(jobs).resolve()
@@ -2544,7 +2544,8 @@ def _advance(route, path, jobs, result, *, wait=False, interview=None, answers=N
             UC.restore_closure(path, set_aside)
     try:
         receipt = _advance_open(route, path, jobs, result, request, resume, wait=wait, interview=interview,
-                                answers=answers, decision=decision, run=run, sleep=sleep, clock=clock)
+                                answers=answers, decision=decision, run=run, sleep=sleep, clock=clock,
+                                compose_argv=compose_argv)
     except BaseException:
         with contextlib.suppress(Exception):
             keep_closure()
@@ -2555,14 +2556,14 @@ def _advance(route, path, jobs, result, *, wait=False, interview=None, answers=N
 
 
 def _advance_open(route, path, jobs, result, request, resume, *, wait, interview, answers, decision, run, sleep,
-                  clock):
+                  clock, compose_argv=None):
     """`_advance` past a reopening: settle a closed route, or prepare and start what the route runs next."""
     from dispatch_notice_state import closed_outcome
     closed = closed_outcome(path, route)
     if closed and closed.get("autoclose"):
         # The runtime closed this route after it sat unused (route_autoclose.py).
         # Nothing to repair: the same work starts again as a new route.
-        command = _compose_again(route)
+        command = _compose_again(route, jobs=jobs)
         return {**result, "state": "autoclosed", "reason": "route-closed-automatically",
                 "required_action": "compose-again", "outcome": closed, "resume_command": command,
                 "parent_next": "compose", "parent_next_command": command,
@@ -2688,7 +2689,8 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                 "artifact_env": prepare_route_artifact_env(path, start=True, jobs=jobs, require_cycle=False)}
     leg = unit_leg(route)
     if leg is not None:
-        result = _advance_unit(route, path, jobs, result, leg, wait=wait, run=run, sleep=sleep, clock=clock)
+        result = _advance_unit(route, path, jobs, result, leg, wait=wait, run=run, sleep=sleep, clock=clock,
+                               compose_argv=compose_argv)
         return _with_next_leg(route, result)
     rows = _rows(jobs)
     existing_owner = _slot(route, "owner", rows, jobs)
@@ -2795,7 +2797,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                     return _capacity_pause(result, attention[0], resume)
                 return {**result, "state": "needs-attention", "reason": attention[0]["reason"],
                         "node": attention[0].get("node", ""),
-                        **{key: attention[0][key] for key in ("next_action", "retry_when") if attention[0].get(key)}}
+                        **{key: attention[0][key] for key in ("next_action", "retry_when", "detail") if attention[0].get(key)}}
         if joined["state"] != "ready":
             if wait:
                 return _wait_expired(result)
@@ -2973,6 +2975,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                         return _capacity_pause(result, replacement, resume)
                     return {**result, "state": "needs-attention", "reason": replacement["reason"],
                             "missing_terminal_gates": missing,
+                            **{key: replacement[key] for key in ("detail", "required_action", "launch_reason") if replacement.get(key)},
                             "next_action": replacement.get("next_action", "same-command"),
                             "retry_when": replacement.get("retry_when", ""),
                             "next_step": replacement.get("retry_when") or replacement.get(
@@ -3020,9 +3023,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
             opening = ("The owner ended FAIL; the person decides whether to accept the result as it is or to give "
                        "the owner a fix or an answer.")
         else:
-            # A first BLOCKED/format-error end is continued by the runtime on its own report
-            # (`observed`); only a second stop, a held gate or an unreadable result reaches here.
-            opening = "The owner stopped BLOCKED after the runtime already continued it once, and is waiting for an answer."
+            opening = "The owner stopped BLOCKED and is waiting for an answer."
         if report:
             report_context = "owner_report says what it needs."
         elif metadata.get("log_file"):
@@ -3045,11 +3046,24 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                        "its files kept) and no owner runs again.")
                     + " Do not recompose the route."}
     if replacement.get("state") == "needs-attention":
+        if (not wait and replacement.get("reason") == "handover-unreadable"
+                and str(replacement.get("detail", "")).endswith("readable again on a second look")
+                and result.get("owner_started") and status in {"open", "running"}):
+            # The first read failed, the wait's own second read confirms the handover, and this
+            # same owner already started and is still live: that answer is running, not an alarm.
+            directive, reason, _ = parent_next(metadata.get("parent_completion_delivery", ""), aid, agent_home=ROOT)
+            return {**result, "state": "running", "parent_next": directive, "parent_next_reason": reason,
+                    "parent_next_command": resume + " --wait" if directive == "bounded-wait" else "",
+                    "next_step": "You are the parent session; the owner runs as a separate attempt. Do not kill, "
+                        "replace, or redo its work inline. Follow parent_next: end-turn means yield; "
+                        "bounded-wait means run parent_next_command once."}
         result["replacement_attention"] = [replacement]
         if replacement["reason"] == "replacement-capacity-wait":
             return _capacity_pause(result, replacement, resume)
+        # The wait's own record and cause, and an unstarted owner's start wait the automatic resume reads.
         attention = {**result, "state": "needs-attention", "reason": replacement["reason"],
                      "node": replacement.get("node", ""),
+                     **{key: replacement[key] for key in ("detail", "required_action", "launch_reason") if replacement.get(key)},
                      "next_action": replacement.get("next_action", "same-command"),
                      "retry_when": replacement.get("retry_when", ""),
                      "next_step": replacement.get("retry_when") or replacement.get("next_step", "Retry resume_command after the exact launch settles.")}
@@ -3096,9 +3110,12 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
 
 
 def _unit_stop(row, capacity=False) -> str:
-    """How a unit turn's capacity end reads, or "". Any recorded capacity evidence reads the same broad way:
-    none of it tells a usage limit from a provider at capacity. `dead-usage-limit` alone is no evidence: the
-    early-death watcher also writes it for any retry exhaustion (a 503, a reset connection, a 401)."""
+    """How a unit turn's capacity end or provider refusal reads, or "". Any recorded capacity evidence reads the
+    same broad way: none of it tells a usage limit from a provider at capacity. `dead-usage-limit` alone is no
+    evidence: the early-death watcher also writes it for any retry exhaustion (a 503, a reset connection, a 401)."""
+    from dispatch_attempt_policy import content_refusal
+    if content_refusal(kind := row.get("provider_failure_kind")):
+        return f"was refused by its provider ({kind})"
     from dispatch_capacity_evidence import _LEGACY_QUOTA_NOTES
     from dispatch_supervisor_terminal import _CODEX_CAPACITY_STRUCTURED_CODES as codes
     notes = {"dead-capacity", *_LEGACY_QUOTA_NOTES} - {"dead-usage-limit"}
@@ -3109,7 +3126,7 @@ def _unit_stop(row, capacity=False) -> str:
     return ""
 
 
-def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, resumed=False):
+def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, resumed=False, compose_argv=None):
     """Start the one leg of a unit route, or report where it is; repeating this launches nothing twice.
 
     There is no owner and no gate: the depth-0 session launches the worker with the brief, the shared
@@ -3130,20 +3147,39 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
                     "launch_reason": reason, "unit_attempt_id": aid, "required_action": "resume-later",
                     "next_step": f"The unit worker did not start ({reason}); nothing ran. Run resume_command "
                         "again once the reason is cleared; it starts the same worker again."}
+    if _never_started(*rows[aid]) and rows[aid][1].get("failure_class") != "cancelled":
+        # Its launcher closed the row before the worker spawned (the owner's `owner-launch-not-started`):
+        # no worker will answer, so say so now instead of following it. A caller that started it through a
+        # subagent call then runs that call natively; the closed row's notice names the same reason.
+        # A leg someone stopped before it spawned is a stop, not a failed start: it keeps the cancelled receipt.
+        launch = result["launches"][-1] if result["launches"] else {}
+        reason = _launch_failure_reason(launch) if launch else "-"
+        if reason == "-":
+            reason = str(rows[aid][1].get("note") or "-").removeprefix("dead-")
+        command = (_compose_as_given(route, compose_argv) if compose_argv is not None
+                   else _compose_again(route, jobs=jobs))
+        return {**result, "state": "needs-attention", "reason": "unit-launch-not-started",
+                "launch_reason": reason, "unit_attempt_id": aid, "required_action": "compose-again",
+                "parent_next": "compose", "parent_next_command": command,
+                "next_step": f"The unit worker did not start ({reason}); nothing ran and nothing failed. To run "
+                    "the same unit, run parent_next_command (a new route; this one stays as it ended)."}
     attempts, caller = {aid}, rows[aid][1].get("caller_attempt_id")
     # A leg a Claude worker started: its wait is the string its refusal line gave (`native_subagent_redirect`).
     worker = bool(caller and os.environ.get("AGENT_HOME")) and rows.get(caller, ("", {}))[1].get("harness") == "claude"
     result.update(unit_attempt_id=aid, owner_started=False, **_wait_fields(attempts, rows, resume),
                   **_turn_fields(rows[aid][1], jobs))
-    from dispatch_replacement import advance, death_kind, _capacity_wait as replacement_capacity_wait
-    capacity = death_kind(["", rows[aid][0]], rows[aid][1], jobs=jobs) == "capacity"
+    from dispatch_replacement import (PROVIDER_REFUSAL_NO_ALTERNATIVE, SAME_PROVIDER_REFUSAL, advance, death_kind,
+                                      _capacity_wait as replacement_capacity_wait)
+    # A unit's `runtime` end is its provider's content refusal: the same explicit start replaces it.
+    replaced = {"capacity", "runtime"}
+    ends = {death_kind(["", rows[aid][0]], rows[aid][1], jobs=jobs)}
     joined = _timed_join(result, clock, jobs=jobs, expected_attempts=attempts,
-                         timeout=_wait_budget(result, worker) if wait and not capacity else 0,
-                         recover=True, observe_only=not wait or capacity)
+                         timeout=_wait_budget(result, worker) if wait and not ends & replaced else 0,
+                         recover=True, observe_only=not wait or bool(ends & replaced))
     result["observation"] = joined
     status, source = _rows(jobs).get(aid, rows[aid])
-    capacity = capacity or death_kind(["", status], source, jobs=jobs) == "capacity"
-    if joined["state"] == "ready" or capacity:
+    ends.add(death_kind(["", status], source, jobs=jobs))
+    if joined["state"] == "ready" or ends & replaced:
         outcome = _outcome(jobs, aid)
         if outcome.get("cancellation_requested") or outcome.get("stopped"):
             return {**result, "state": outcome.get("state", "cancelled"),
@@ -3154,9 +3190,9 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
             return {**result, "state": "completed", "result": outcome, **_unit_summary(jobs, aid, sleep=sleep),
                     **_turn_fields(_rows(jobs).get(aid, ("", {}))[1], jobs),
                     **({"parent_next_command": ""} if worker else {})}
-        if capacity:
+        if ends & replaced:
             step = (replacement_capacity_wait(jobs, aid, source)
-                    if resumed else advance(jobs, aid, run=run, resume_capacity=True))
+                    if resumed and "capacity" in ends else advance(jobs, aid, run=run, resume_capacity=True))
             if step.get("reason") == "replacement-capacity-wait" and wait and not resumed:
                 from capacity_auto_resume import _epoch
                 retry = _epoch(step.get("retry_at")) or clock() + CAPACITY_PROBE_SECONDS
@@ -3169,20 +3205,25 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
             if step.get("state") in {"running", "reused"}:
                 # Follow the admitted row with the remaining wait window, even if its result came back immediately.
                 return _advance_unit(route, path, jobs, result, leg, wait=wait, run=run, sleep=sleep,
-                                     clock=clock, resumed=True)
+                                     clock=clock, resumed=True, compose_argv=compose_argv)
             if step.get("reason") == "replacement-capacity-wait":
                 return _capacity_pause({**result, "result": outcome}, step, resume, unit=True)
             if step.get("state") == "needs-attention":
                 # Only the turn's stop and the step's reason go before the step's own instruction: whether
                 # the continuation launched is not settled here, so nothing is promised about it.
+                # No other harness was free to take a refused review, or the route pins the refused one.
+                elsewhere = step["reason"] == PROVIDER_REFUSAL_NO_ALTERNATIVE and (
+                    f"{SAME_PROVIDER_REFUSAL} To run it on another harness, run resume_command with "
+                    "`--pin worker=<harness>`.")
                 return {**result, "state": "needs-attention", "reason": step["reason"],
                         "result": outcome, "replacement_attention": [step],
                         "parent_next": "inspect-receipt", "parent_next_command": "",
                         "next_step": f"The unit worker {_unit_stop(source, True)}; its recovery reported "
-                            f"{step['reason']}. " + (step.get("retry_when") or step.get("next_step")
+                            f"{step['reason']}. " + (elsewhere or step.get("retry_when") or step.get("next_step")
                             or "Inspect the unit recovery receipt before continuing this route.")}
         # Ordinary failed or missing results keep the existing inspection and compose path.
-        command = _compose_again(route)
+        command = (_compose_as_given(route, compose_argv) if compose_argv is not None
+                   else _compose_again(route, jobs=jobs))
         return {**result, "state": "needs-attention", "reason": "unit-outcome-needs-inspection",
                 "result": outcome, "required_action": "compose-again", "parent_next": "compose",
                 "parent_next_command": command,
@@ -3441,6 +3482,41 @@ def _with_next_leg(route, result):
     return {**result, "next_leg": leg} if leg else result
 
 
+def _planned_leg_started(route, path, jobs):
+    if path.with_suffix(".outcome.json").exists():
+        return True
+    if route["effective_intensity"] == "direct":
+        from artifact_journal import target
+        return target(route["artifact_root"], route["route_id"]) is not None
+    return any(route["route_id"] in {meta.get("route_id"), meta.get("owner_route_id")}
+               and (meta.get("launch_started") == "1" or
+                    (status in {"open", "running"} and meta.get("launch_claimed") != "0") or
+                    (status not in {"open", "running"} and not _never_started(status, meta)))
+               for status, meta in _rows(jobs).values())
+
+
+def _inherited_worker_pin(route):
+    """The leg's worker pin is still the one it inherited: sealed, or last recorded by its plan."""
+    own = [row for row in route_authority.pin_changes(route) if row["target"] == "worker"]
+    return not own or own[-1].get("source") == "approved-plan"
+
+
+def _refresh_planned_worker_pin(route, path, jobs, pin, module):
+    """Until its owner starts, a prepared leg follows a changed pin of the leg or frame before
+    it; a pin given to the leg itself stays."""
+    if (not pin or pin == route_authority.selection_pin_rows(route).get("worker")
+            or not _inherited_worker_pin(route) or _planned_leg_started(route, path, jobs)):
+        return
+    harness, session = route_authority.caller_identity()
+    tuples, candidates = module._pin_change_probe(route, jobs, "worker", pin["harness"], harness)
+    from dispatch_wrapper_common import jobs_lock
+    with jobs_lock(Path(jobs)):
+        if _inherited_worker_pin(route) and not _planned_leg_started(route, path, jobs):
+            route_authority.record_pin_change(
+                route, target="worker", pin=pin, by={"harness": harness, "session_id": session},
+                source="approved-plan", tuples=tuples, candidates=candidates)
+
+
 def _plan_leg(route, jobs, index):
     """`(route, path)` of leg `index` of the approved plan `route` belongs to: the one already
     recorded in the plan cursor, or compiled now from the previous leg and recorded.
@@ -3462,24 +3538,28 @@ def _plan_leg(route, jobs, index):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path.with_name(lock_path.name + ".lock"), "a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        pins = RP.next_leg_selection_pins(route, decision, root)
         for row in RP.plan_cursor(root, frame_route_id, binding["digest"]):
             if row["index"] == index:
                 leg_path = root / row["route_file"]
-                return module.verify_route(json.loads(leg_path.read_text(encoding="utf-8"))), leg_path
+                leg_route = module.verify_route(json.loads(leg_path.read_text(encoding="utf-8")))
+                _refresh_planned_worker_pin(leg_route, leg_path, jobs, pins.get("worker"), module)
+                return leg_route, leg_path
         cycle = RP.completed_cycle(route)
         if cycle is None:
             raise ValueError("route-plan-previous-leg-not-sealed")
         context = decision["first_leg_compose"]["context"]
         prompt = Path(context["prompt_file"])
+        launch_context = {**route, "selection_pins": pins} if pins else route
         readiness = {}
 
         def probe(cwd=None):
             key = cwd or route["cwd"]
             if key not in readiness:
-                readiness[key] = module.proposal_readiness({**route, "cwd": key}, jobs)
+                readiness[key] = module.proposal_readiness({**launch_context, "cwd": key}, jobs)
             return readiness[key]
         leg_route = module.compile_first_leg(
-            binding["leg"], frame_route=route, frame_cycle_id=cycle["cycle_id"], context=context,
+            binding["leg"], frame_route=launch_context, frame_cycle_id=cycle["cycle_id"], context=context,
             binding=binding, index=index, readiness=probe,
             work_request={"text": prompt.read_text(encoding="utf-8"), "owner_harness": context.get("owner")})
         leg_path = Path(module.canonical_route_path(str(root), leg_route["route_id"]))
@@ -3531,13 +3611,25 @@ def _advance_plan(route, jobs, result, *, run, sleep, clock):
                                          "route_file": str(leg_path), **published}}
 
 
-def _compose_again(route) -> str:
-    """The compose command that starts an automatically closed route's work again: the same shape,
-    stages, intensity, pins and plan reference the closed route was sealed with."""
+def _saved_task(route) -> Path:
+    """The route's brief in a file a compose command can read again (written once, beside its closures)."""
     task = Path(route["artifact_root"]) / ".runtime" / "route-autoclose" / f"{route['route_id']}.task.md"
     if not task.is_file():
         task.parent.mkdir(parents=True, exist_ok=True)
         task.write_text(str((route.get("work_request") or {}).get("text") or ""), encoding="utf-8")
+    return task
+
+
+def _compose_again(route, jobs=None) -> str:
+    """The compose command that starts an automatically closed route's work again: the same shape,
+    stages, intensity, pins and plan reference the closed route was sealed with.
+
+    A record-free route's artifact root is its scratch root: naming it again with `--artifact-root` would
+    rebuild a recorded route there, so the scratch form (`--ephemeral`, the sealed profile and the jobs
+    the start resolved) is rebuilt instead."""
+    task = _saved_task(route)
+    import unit_ephemeral
+    scratch = unit_ephemeral.is_scratch_root(Path(route.get("artifact_root", "")))
     selection = route.get("selection") if isinstance(route.get("selection"), dict) else {}
     shape = selection.get("shape") or ("direct" if route.get("effective_intensity") == "direct" else "staged")
     # The form is read from the nodes, not the recorded word: `compose --shape solo --signal ...` sealed a
@@ -3559,8 +3651,9 @@ def _compose_again(route) -> str:
         named += ["--field", route["field"]]  # a field the person named stays with the work
     argv = [sys.executable, entrypoint(ROOT, "utilities/capability-route.py"), "compose",
             "--slug", str(route.get("slug") or route["route_id"]), *named, "--shape", shape,
-            "--cwd", route["cwd"], "--artifact-root", route["artifact_root"],
-            "--prompt-file", str(task), "--start"]
+            "--cwd", route["cwd"]]
+    argv += ["--ephemeral"] if scratch else ["--artifact-root", route["artifact_root"]]
+    argv += ["--prompt-file", str(task), "--start"]
     if RESOURCE_RESUME.route_selected(route):
         argv += ["--graph", "resume-run,run-verify"]
     elif shape == "staged" and ((route.get("composed_recipe") or {}).get("compose") or {}).get("graph"):
@@ -3573,9 +3666,20 @@ def _compose_again(route) -> str:
         if intensity.get("source") == "explicit" and intensity.get("signal") in {
                 "direct", "quick", "standard", "strong", "thorough", "adversarial"}:
             argv += ["--intensity", intensity["signal"]]
+    if scratch:
+        # Only a profile the person named for this unit's own node is rebuilt (`--profile` seals that key);
+        # an exceptional profile is the given-argv path's to keep (`_compose_as_given`).
+        explicit = route.get("explicit_profiles")
+        leg = unit_leg(route)
+        if isinstance(explicit, dict) and leg is not None:
+            import model_profile
+            if explicit.get(leg["id"]) in model_profile.PORTABLE_PROFILES:
+                argv += ["--profile", explicit[leg["id"]]]
+        if jobs is not None:
+            argv += ["--jobs", str(jobs)]
     for token in RP.pin_tokens(route_authority.route_in_force(route).get("selection_pins")):
         argv += ["--pin", token]
-    if route.get("route_plan") is not None:
+    if route.get("route_plan") is not None and not scratch:
         sealed = route["route_plan"]
         argv += ["--route-plan", f"{Path(route['artifact_root']).resolve() / sealed['decision']}#{sealed['index']}"]
     if route.get("campaign_key"):
@@ -3587,8 +3691,51 @@ def _compose_again(route) -> str:
     return shlex.join(argv)
 
 
+def _compose_as_given(route, argv) -> str:
+    """The compose a record-free start was given, run again: its own arguments (`--ephemeral`, profile, pins,
+    `--jobs`), with `--prompt-file` naming the brief it read (standard input is read once)."""
+    task, given = str(_saved_task(route)), list(argv)
+    for index, arg in enumerate(given):
+        if arg == "--prompt-file" and index + 1 < len(given):
+            given[index + 1] = task
+        elif arg.startswith("--prompt-file="):
+            given[index] = "--prompt-file=" + task
+    return shlex.join([sys.executable, entrypoint(ROOT, "utilities/capability-route.py"), *given])
+
+
+def _close_unstarted_record_free(route, path, jobs, result, compose_argv):
+    """A record-free route a worker composed and the start refused (the governor's wait, or a root the governor
+    does not accept) has a route file and an open cycle; nothing will start it (no resume is armed for a
+    worker, which is told not to ask again). Close it the way the runtime closes any route nobody works on, so
+    none is left open in the scratch root.
+
+    A closed route's start or wait leads nowhere, so a start refused before anything was registered names the
+    compose it was given instead. That command is made before the close: a brief that cannot be kept leaves
+    the route open with its own receipt. A registered leg (ended at once, or at a usage limit) keeps its own."""
+    if (result.get("state") not in ("waiting-capacity", "needs-attention") or result.get("registered_attempts")
+            or result.get("auto_resume") or os.environ.get("AGENT_DISPATCH_CHILD") != "1"):
+        return result
+    try:
+        registered = any(route["route_id"] in {meta.get("route_id"), meta.get("owner_route_id")}
+                         for _, meta in _rows(Path(jobs)).values())
+        command = None if registered else _compose_as_given(route, compose_argv)
+        import route_autoclose
+        route_autoclose.close_one(Path(route["artifact_root"]), Path(path), route, "start-refused",
+                                  _route_module(), trigger="compose", now=time.time())
+    except Exception as exc:  # noqa: BLE001
+        print(f"route_close_unstarted error={type(exc).__name__}", file=sys.stderr)
+        return result
+    if command is None:
+        return result
+    kept = {key: value for key, value in result.items() if key not in ("parent_next", "parent_next_command")}
+    return {**kept, "required_action": "compose-again", "resume_command": command,
+            "next_step": "Nothing ran, and this record-free route is closed: a start refused inside a worker is "
+                         "not resumed. Do that work yourself or put the reason in your report; once the reason "
+                         "is cleared, resume_command composes the same unit again."}
+
+
 def start_work(route, path, jobs, *, wait=False, interview=None, answers=None,
-               decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time):
+               decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time, compose_argv=None):
     import route_parent_close
     closing = route_parent_close.intent(route, jobs)
     if not closing:
@@ -3621,7 +3768,8 @@ def start_work(route, path, jobs, *, wait=False, interview=None, answers=None,
               file=sys.stderr)
     try:
         result = _advance(route, path, jobs, result, wait=wait, interview=interview,
-                          answers=answers, decision=decision, run=run, sleep=sleep, clock=clock)
+                          answers=answers, decision=decision, run=run, sleep=sleep, clock=clock,
+                          compose_argv=compose_argv)
     except (OSError, ValueError) as exc:
         preparation_failed = str(exc).startswith("source-worktree-preparation-failed:")
         result = {**result, "state": "needs-attention",
@@ -3693,7 +3841,10 @@ def start_work(route, path, jobs, *, wait=False, interview=None, answers=None,
             result["frame_closure"] = closure
             result["next_step"] = (str(result.get("next_step") or "") + " " + closure["next_step"]).strip()
     from start_receipt import save
-    return save(_arm_capacity_resume(result, path, jobs), jobs)
+    result = _arm_capacity_resume(result, path, jobs)
+    if compose_argv is not None:   # `compose --ephemeral`: settled here, so the saved receipt is the printed one
+        result = _close_unstarted_record_free(route, path, jobs, result, compose_argv)
+    return save(result, jobs)
 
 
 UNIT_SUMMARY_READS = 10          # the seal follows the route close by well under a second

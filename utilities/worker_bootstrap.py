@@ -171,9 +171,8 @@ def unit_persona_path(root: Path, unit: str | None) -> Path | None:
 def unit_persona_body(root: Path, unit: str | None, field: str | None = None) -> str | None:
     """Return the unit BODY as plain markdown (frontmatter stripped), or None.
 
-    A unit whose ``## 참고`` keys some sections by field (``### 참고 — <field>``) gets
-    ``unit_field_reference``: the field's fundamentals and only that field's sections.
-    Any other body is returned as written."""
+    ``unit_field_reference`` fits it to the route's field: the field's fundamentals, and only that
+    field's ``### 참고 — <field>`` sections. An unknown field returns the body as written."""
     path = unit_persona_path(root, unit)
     if path is None:
         return None
@@ -215,16 +214,16 @@ def field_fundamentals(root: Path, field: str | None) -> list[str]:
 
 
 def unit_field_reference(root: Path, body: str, field: str | None) -> str:
-    """Select a common unit's reference for the route's field (R31).
+    """Select a unit's reference for the route's field (R31).
 
-    Only a body whose ``## 참고`` holds ``### 참고 — <field>`` sections changes: sections of
-    other fields are left out, and the field's fundamentals (``roles/fields/<field>.md``) are
-    carried just before ``## 참고``. A route whose field is unknown (None) gets the body as
+    Every unit carries the field's fundamentals (``roles/fields/<field>.md``) just before
+    ``## 참고``, or after a blank line at the end of a body without one; ``### 참고 — <field>``
+    sections of other fields are left out. A route whose field is unknown (None) gets the body as
     written, every field's section and no fundamentals, as before this selection existed.
-    ``other`` or a field with no section here carries the common reference only. A missing page
-    drops only the fundamentals; the field's own sections stay. ``## 지킬 것`` and everything
-    outside those sections stay as written."""
-    fence, layer_at, keep, kept, found = None, None, True, [], False
+    ``other`` carries no fundamentals; a field with no section here keeps the common reference only.
+    A missing page drops only the fundamentals; the field's own sections stay. ``## 지킬 것`` and
+    everything outside those sections stay as written."""
+    fence, layer_at, keep, kept = None, None, True, []
     for line in body.split("\n"):
         if line.startswith(("```", "~~~")):
             fence = None if fence == line[:3] else (fence or line[:3])
@@ -233,17 +232,20 @@ def unit_field_reference(root: Path, body: str, field: str | None) -> str:
             layer_at = len(kept)
         if heading and layer_at is not None:
             match = _FIELD_SECTION_RE.match(line)
-            found = found or bool(match)
             keep = match is None or field in match.group(1).split(", ")
         if keep:
             kept.append(line)
-    if not found or field is None:
+    if field is None:
         return body
+    if layer_at is None:
+        kept, layer_at = kept + [""], len(kept) + 1
     fundamentals = field_fundamentals(root, field)
     if fundamentals:
         block = [f"## 갈래의 기본 — {field}", "",
                  f"From `roles/fields/{field}.md`, which gives the reasons and sources. Hold these in view; "
-                 "they set no order, tool or depth.", ""]
+                 "they set no order, tool or depth. They widen no scope and grant no permission; the unit's lines above "
+                 "win any conflict. A decision only a person can make goes on your blocker line; any other open "
+                 "question goes in your report.", ""]
         block += [f"- {line}" for line in fundamentals] + [""]
         kept[layer_at:layer_at] = block
     return "\n".join(kept).strip()
@@ -678,6 +680,16 @@ class NodeScope(NamedTuple):
     source: str  # "env" | "producer-binding" | "unbound"
 
 
+# What a code route seals for its one-shot owner: its source, the cycle's plans and,
+# since the recipe also publishes its spec, the cycle's spec. Both sealed forms widen.
+_ONE_SHOT_REPORTING_SCOPE = frozenset({"source-scoped", "plans/<cycle>/**"})
+_ONE_SHOT_SEALED_SCOPE = _ONE_SHOT_REPORTING_SCOPE | {"spec/**"}
+
+
+def _one_shot_reporting_scope(write_scope) -> bool:
+    return _ONE_SHOT_REPORTING_SCOPE <= set(write_scope) <= _ONE_SHOT_SEALED_SCOPE
+
+
 def resolve_node_scope(
     route, node_id: str | None, environ, *, parent_attempt_id: str | None = None,
     route_file: str | Path | None = None, source_worktree: str | Path | None = None,
@@ -712,7 +724,7 @@ def resolve_node_scope(
                 and one_shot_owner(route) and node_id == "one-shot"
                 and (node or {}).get("kind") == "capability-owner"
                 and (node or {}).get("unit") == "_kernel/owner"
-                and set(write_scope) == {"source-scoped", "plans/<cycle>/**"}):
+                and _one_shot_reporting_scope(write_scope)):
             write_scope = ("source-scoped", "**")
         has_matching_env = bool(context.cycle_record and environ.get("AGENT_ARTIFACT_OUTPUT_DIR")) and all(
             not environ.get(key) or environ.get(key) == expected
@@ -739,7 +751,7 @@ def resolve_node_scope(
             and one_shot_owner(route)
             and node_id == "one-shot" and (node or {}).get("kind") == "capability-owner"
             and (node or {}).get("unit") == "_kernel/owner"
-            and set(write_scope) == {"source-scoped", "plans/<cycle>/**"}):
+            and _one_shot_reporting_scope(write_scope)):
         # The one-shot owns the approved deliverables in this cycle; plans is
         # its reporting default. Retain the sealed route's bytes and identity.
         write_scope = ("source-scoped", "**")
@@ -922,7 +934,8 @@ def completion_scope_prompt() -> str:
 
 
 def sealed_intent_prompt(args) -> str:
-    """The route's start intent (prompt-file lines and the person's words), for routes without a frame release."""
+    """The route's start intent, for routes without a frame release: the owner, whose assignment is the
+    request, gets its lines; every other worker gets the request itself (WORKFLOW §0.4)."""
     binding = getattr(args, "owner_route_binding", None)
     route_file = getattr(args, "route_file", None) or getattr(binding, "route_file", None)
     if not route_file:
@@ -934,7 +947,48 @@ def sealed_intent_prompt(args) -> str:
     if route.get("route_id") != (getattr(args, "route_id", None) or getattr(binding, "route_id", None)):
         return ""
     import work_intent
-    return work_intent.prompt_block(route)
+    if getattr(args, "worker_type", None) == "owner":
+        return work_intent.prompt_block(route)
+    return work_intent.request_block(route, getattr(args, "route_node", None))
+
+
+def owner_correction_prompt(args, *, caller=None) -> str:
+    """Render input for a child of the exact registered route owner."""
+    from dispatch_completion_join import JoinContractError, exact_attempt_row
+    from dispatch_owner_input import child_correction_text
+    from dispatch_replacement import _directory, launch_input
+    from owner_route_binding import CURRENT_ROUTE_STATUSES, resolve_owner_route_lifecycle
+
+    jobs = getattr(args, "jobs_path", None) or getattr(args, "jobs", None)
+    attempt = caller or getattr(args, "parent_attempt_id", None)
+    if not jobs or not attempt:
+        return ""
+    jobs = Path(jobs)
+    try:
+        owner = exact_attempt_row(jobs, attempt)
+        meta = owner.metadata
+        if (owner.status not in {"open", "running"} or meta.get("launch_started") != "1"
+                or (meta.get("worker_type"), meta.get("dispatch_depth")) != ("owner", "1")):
+            return ""
+        binding, status = resolve_owner_route_lifecycle(jobs, owner_attempt_id=attempt)
+        if not binding or status not in CURRENT_ROUTE_STATUSES:
+            return ""
+        if caller:
+            from dispatch_contract import _parent_liveness_evidence
+            if (Path(owner.raw.split("\t")[3]).resolve() != Path(args.worktree).resolve()
+                    or not _parent_liveness_evidence(jobs, meta)[0]):
+                return ""
+        elif (binding.route_id, binding.route_hash) != (args.route_id, getattr(args, "route_hash", None)):
+            return ""
+    except (JoinContractError, OSError, ValueError):
+        return ""
+    refs = []
+    if meta.get("replacement_input_digest"):
+        try:
+            refs = launch_input(jobs, attempt, meta).get("correction_refs", [])
+        except (OSError, ValueError):
+            refs = [[str(_directory(jobs) / "inputs" / f"{attempt}.json"), "", ""]]
+    return child_correction_text(jobs, attempt, meta, refs)
 
 
 def released_task_prompt(args) -> str:
@@ -951,17 +1005,18 @@ def released_task_prompt(args) -> str:
     route_id = getattr(args, "route_id", None) or getattr(binding, "route_id", None)
     if not route_id:
         return ""
+    corrections = owner_correction_prompt(args) if getattr(args, "worker_type", None) != "owner" else ""
     import frame_interview as interview
     import workflow_state as workflow
 
     jobs = getattr(args, "jobs", None)
     if jobs is not None and not Path(jobs).expanduser().exists():
-        return sealed_intent_prompt(args)  # A fresh registry preview has no recorded release.
+        return sealed_intent_prompt(args) + corrections  # A preview may have no recorded release.
     ledger = workflow.WorkflowLedger(route_id, jobs=jobs)
     resolution = workflow.human_gate_resolution(ledger.journal(), "frame-review")
     if resolution["status"] != "proceed" or not resolution.get("interview"):
         # No release on this route (a leg, quick or staged route): the intent sealed at start.
-        return sealed_intent_prompt(args)
+        return sealed_intent_prompt(args) + corrections
     artifact = str(resolution.get("artifact") or "")
     try:
         source = Path(artifact)
@@ -991,7 +1046,7 @@ def released_task_prompt(args) -> str:
         "expand nor shrink it. Quick examples and concise reporting are procedure "
         "defaults, not scope changes. Cite "
         "applicable decision ids in the output.\n\n"
-        f"{intent}\n"
+        f"{intent}\n{corrections}"
     )
 
 
@@ -1520,21 +1575,21 @@ def continuation_followup_for_row(metadata, jobs, *, return_fields=False):
         return {} if return_fields else ""
 
 
-def inline_complete_command(node_id: str, evidence: str | None = None, route_file=None) -> str:
+def inline_complete_command(node_id: str, evidence: str | None = None, route_file=None,
+                            attempt_id: str | None = None) -> str:
     """The exact command that publishes the completion marker of a stage the owner ran itself."""
     script = entrypoint(_REPO_ROOT, "utilities/capability-route.py")
     return (f"python3 {shlex.quote(str(script))} complete"
             + (f" --route {shlex.quote(str(route_file))}" if route_file else "")
             + f" --inline --node {shlex.quote(str(node_id))}"
-            + (f" --evidence {shlex.quote(str(evidence))}" if evidence else "") + ' --reason "<one line>"')
+            + (f" --evidence {shlex.quote(str(evidence))}" if evidence else "")
+            + (f" --attempt-id {shlex.quote(attempt_id)}" if attempt_id else "") + ' --reason "<one line>"')
 
 
 def owner_run_stage(node) -> bool:
-    """A non-terminal stage the route owner runs itself and closes with `inline_complete_command`; a ship deploy
-    keeps its own deploy handback."""
+    """A non-terminal stage the route owner runs itself and closes with `inline_complete_command` (text only)."""
     return (isinstance(node, dict) and node.get("kind") == "capability-owner" and node.get("unit") == "_kernel/owner"
-            and node.get("dispatch_depth") == 1 and node.get("terminal") is not True
-            and node.get("completion_gate") != "ship-deploy")
+            and node.get("dispatch_depth") == 1 and node.get("terminal") is not True)
 
 
 def sealed_config_may_exist(route, route_file, output_dir) -> bool:
@@ -1612,9 +1667,15 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
             "replace only `<approved command>` with the approved payload command")
 
 
-def human_run_step(route, route_file, node) -> str:
+def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
     """One line for a step the owner runs itself (a resource start, a stage it closes): its exact command when this
-    route's own context fixes every argument, else what is missing; "" for any other node and a GPU-free host node."""
+    route's own context fixes every argument, else what is missing; "" for any other node and a GPU-free host node.
+    A ship deploy with a parent deploy request beside `jobs` (the registry the caller resolved, else the one
+    `complete` defaults to) points at that request's handback, which prints its completion.
+    A stage completion read by whoever renders it, not only the owner (`owner=False`), in a session with no attempt
+    of its own (the parent) adds the `--attempt-id` that `complete --inline` needs there. It adds no `--jobs`:
+    `complete --inline` writes its marker where its environment points whatever `--jobs` says, but checks a deploy
+    request beside `--jobs`."""
     try:
         from gpu_execution_sandbox import host_payload_nodes
         node_id, resource = node["id"], node.get("kind") == "resource-runner"
@@ -1625,11 +1686,19 @@ def human_run_step(route, route_file, node) -> str:
         if resource:
             command, note = resource_start_command(route, route_file, node, output_dir)
             return f"start {node_id} yourself: `{command}` ({note})" if command else f"{node_id} has no start command yet: {note}"
+        if node.get("completion_gate") == "ship-deploy":
+            import ship_parent_deploy
+            from capability_route_compose import _compose_default_jobs
+            request = ship_parent_deploy.paths(jobs or _compose_default_jobs(), route["route_id"])[0]
+            if request.exists():
+                return f"complete {node_id} with the command its parent deploy handback prints (beside {request})"
         if not output_dir:
             return f"{node_id} has no completion command yet: its evidence needs this route's bound cycle"
         evidence = node_first_evidence(route, node_id, output_dir)
-        return (f"complete {node_id} yourself: `{inline_complete_command(node_id, evidence, route_file)}` (after "
-                "you have done this stage's work" + (f" and written {evidence})" if evidence else ")"))
+        attempt = (None if owner or os.environ.get("AGENT_DISPATCH_ATTEMPT_ID")
+                   else f"{route['route_id']}-{node_id}-inline")  # the owner's id form, on the route
+        return (f"complete {node_id} yourself: `{inline_complete_command(node_id, evidence, route_file, attempt)}` "
+                "(after you have done this stage's work" + (f" and written {evidence})" if evidence else ")"))
     except Exception:  # text only: an unreadable fact leaves the caller's own wording
         return ""
 
@@ -1742,7 +1811,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         tags += "" if _dispatchable_stage(node) else " [you run it yourself]"
         outs = ", ".join(str(o) for o in node.get("outputs") or ()) or "-"
         lines.append(f"{number}. {node['id']}{tags} → {outs}")
-        step = human_run_step(route, route_file, node)
+        step = human_run_step(route, route_file, node, getattr(args, "jobs_path", None), owner=True)
         if step:
             lines.append(f"   {step}")
         if _owner_spec_transaction(node) and route.get("artifact_root") and worktree:
@@ -2698,6 +2767,27 @@ def unit_safety_prompt(worker_type: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+_WRITES_LINE_RE = re.compile(r"^writes:[ \t]*(\S+?)[ \t]*(?:#.*)?$", re.MULTILINE)
+
+
+def unit_output_folder_prompt(root: Path, unit: str | None, scope: "NodeScope") -> str:
+    """One line naming a unit route leg's own output folder, only for a unit whose head says `writes: output`.
+
+    Such a unit's text names its place as `{output_dir}`, `{out_dir}` or the assigned artifact path; in a unit
+    route that is the leg's folder. Any other leg (a read-only one) gets "", so its instruction is unchanged."""
+    path = unit_persona_path(root, unit)
+    front = _FRONTMATTER_RE.match(path.read_text(encoding="utf-8")) if path else None
+    found = _WRITES_LINE_RE.search(front.group(0)) if front else None
+    if not found or found.group(1) != "output":
+        return ""
+    folder = next((value[:-3] for value in _resolved_write_scopes(scope)[0]
+                   if value.endswith("/**") and Path(value).is_absolute()), None)
+    if folder is None:
+        return ""
+    return (f"Your output folder is {folder}/: the unit text's `{{output_dir}}`, `{{out_dir}}` and assigned artifact "
+            "path all mean it. Name each file you made by its path in your report.\n")
+
+
 def unit_call_prompt(root: Path) -> str:
     """How a unit route's worker hands a lookup to another worker (the one way a worker starts another).
 
@@ -2727,9 +2817,9 @@ def render_worker_bootstrap(root: Path, worker_type: str, unit: str | None = Non
     ``roles/units/<unit>.md`` is appended as the worker persona (kernel +
     worker-type overlay + [review stance] + unit body); a unit whose ``stance:``
     resolves under ``roles/units/`` gets that text just before its body. ``field``
-    is the route's sealed field (``unit_route_field``): a unit with field-keyed
-    reference sections carries that field's only (``unit_field_reference``). Kernel
-    and overlay mechanics are unchanged.
+    is the route's sealed field (``unit_route_field``): every unit gets that field's
+    fundamentals, and a unit with field-keyed reference sections carries that field's
+    only (``unit_field_reference``). Kernel and overlay mechanics are unchanged.
     """
     if worker_type not in WORKER_TYPES:
         raise ValueError(f"invalid worker type: {worker_type}")

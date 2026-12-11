@@ -76,7 +76,7 @@ class UpdateSurfaceTests(unittest.TestCase):
     def test_the_pinned_automatic_run_is_covered_through_the_real_release_step(self):
         state = {"channel": "pinned", "version": "1.0.0", "release_root": "/r", "archive_sha256": "x"}
         with mock.patch.object(distribution, "_load_state", return_value=state), \
-                mock.patch.object(distribution, "_refresh_update_timer", side_effect=lambda result: result), \
+                mock.patch.object(distribution, "_refresh_update_timer", side_effect=lambda result, *_: result), \
                 mock.patch.object(distribution, "_model_follow_pass", return_value=([LINE], [])):
             result = distribution.update(automatic=True)
         self.assertEqual((result["status"], result["report_lines"]), ("pinned", [LINE]))

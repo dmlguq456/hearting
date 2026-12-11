@@ -6,6 +6,7 @@ worker_type: stage
 floor: high
 field: research
 read_only: false
+writes: output
 stance: none
 io:
   verdict: [complete, partial, error]
@@ -59,23 +60,14 @@ A paper discovered by several queries naturally receives a higher
 `discovery_count` — a strong centrality signal. Do NOT deduplicate away
 repeat discoveries; cross-source frequency is the importance signal.
 
-**Sources** (in order for EACH query; if any source takes >3 minutes, skip it):
+**Sources** (for EACH query; if any source takes >3 minutes, skip it). The
+default order and endpoints are in the reference layer; these limits hold in any
+order:
 
-1. **HF paper_search:** use pre-fetched results if provided in the prompt;
-   otherwise skip (MCP tools are not available to this worker).
-2. **OpenAlex:** `https://api.openalex.org/works?search={query}&per_page={max}`
-   — title, authors, year, cited_by_count, oa_url, id.
-3. **arXiv API:** `http://export.arxiv.org/api/query?search_query={query}&max_results={max}`
-   — title, authors, arXiv ID, summary.
-4. **Google Scholar direct:** `curl -s -L` with a browser User-Agent against
-   `https://scholar.google.com/scholar?q={query}`; parse HTML for titles,
-   years, citation counts, links. Rate limit: 3 s between requests, 50/day
-   max. On CAPTCHA or empty response, skip.
-5. **Web search:** `"Google Scholar {query}"`, `"{query} site:arxiv.org"` —
-   supplementary.
-6. **Semantic Scholar** (only if `S2_API_KEY` is set):
-   `curl -s -H "x-api-key: $S2_API_KEY" "https://api.semanticscholar.org/graph/v1/paper/search?query={query}&limit={max}&fields=title,authors,year,citationCount,externalIds"`
-   with a mandatory `sleep 1` after each call.
+- **Google Scholar direct:** Rate limit: 3 s between requests, 50/day
+  max. On CAPTCHA or empty response, skip.
+- **Semantic Scholar** (only if `S2_API_KEY` is set): call it
+  with a mandatory `sleep 1` after each call.
 
 **Output:** write `search_results.json` (schema provided by the orchestrator)
 plus `search_results.md` (human-readable ranked table) to the output
@@ -119,8 +111,8 @@ by any method, then fall through to the next rung.
 
 ### Branch: chaining (reference chaining)
 
-6. Write `chaining_results.md`: new papers, frequency table, Mermaid citation
-   graph, recommended additions (top papers by reference_frequency).
+Write `chaining_results.md`: new papers, frequency table, Mermaid citation
+graph, recommended additions (top papers by reference_frequency).
 
 The orchestrator controls loopback (medium: max 1, deep: max 2); this unit
 handles only its single invocation scope.
@@ -228,6 +220,22 @@ the output directory, and optional pre-fetched HF results.
 
 **Input type detection:** arXiv ID (NNNN.NNNNN) → fetch metadata first; PDF
 path → read and extract keywords; refs folder → extract keywords per PDF.
+
+**Sources** (in order for EACH query, within the limits the must layer names):
+
+1. **HF paper_search:** use pre-fetched results if provided in the prompt;
+   otherwise skip (MCP tools are not available to this worker).
+2. **OpenAlex:** `https://api.openalex.org/works?search={query}&per_page={max}`
+   — title, authors, year, cited_by_count, oa_url, id.
+3. **arXiv API:** `http://export.arxiv.org/api/query?search_query={query}&max_results={max}`
+   — title, authors, arXiv ID, summary.
+4. **Google Scholar direct:** `curl -s -L` with a browser User-Agent against
+   `https://scholar.google.com/scholar?q={query}`; parse HTML for titles,
+   years, citation counts, links.
+5. **Web search:** `"Google Scholar {query}"`, `"{query} site:arxiv.org"` —
+   supplementary.
+6. **Semantic Scholar** (only if `S2_API_KEY` is set):
+   `curl -s -H "x-api-key: $S2_API_KEY" "https://api.semanticscholar.org/graph/v1/paper/search?query={query}&limit={max}&fields=title,authors,year,citationCount,externalIds"`.
 
 **Merge & rank:** fuzzy-match titles across sources, merge metadata and source
 lists, count `discovery_count`, then sort by discovery_count DESC, venue_tier

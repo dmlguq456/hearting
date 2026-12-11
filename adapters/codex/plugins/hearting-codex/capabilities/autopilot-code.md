@@ -9,17 +9,17 @@ This is the portable capability contract for `autopilot-code`. It defines runtim
 |---|---|
 | Identifier | `autopilot-code` |
 | Group | `entry` |
-| Supported modes | `dev, debug, audit` |
+| Supported modes | `dev` |
 | Portable meaning | Code-work entrypoint that detects spec context and closes the plan→execute→test→report loop. |
-| Argument shape | `--mode dev\|debug <task/plan/error description> [--from <step>] [--intensity direct\|quick\|standard\|strong\|thorough\|adversarial] [--user-refine]` |
+| Argument shape | `<task/plan/error description> [--from <step>] [--intensity direct\|quick\|standard\|strong\|thorough\|adversarial] [--user-refine]` |
 | Execution topology | `staged`; registry `capabilities/topologies.json` |
 | Entry load phase | `post-approval`; owner contract `capabilities/autopilot-code.md` |
 
 ## Invocation Semantics
 
 General code-work entrypoint for libraries, research code, and applications,
-whether new or existing; it detects the cwd automatically. It supports `dev`
-(features/new work) and `debug` (diagnosis/fixes). When `spec/` exists, read it
+whether new or existing; it detects the cwd automatically. Its one mode, `dev`,
+covers new work and fixes alike. When `spec/` exists, read it
 and branch by spec mode: app adds design critique, migration safety, and
 push/deploy handling; library checks public API consistency; CLI checks command
 and option consistency; research checks reproducibility, configs, and metrics.
@@ -31,8 +31,21 @@ same-route spec transaction before implementation.
 Reusable evaluation drivers and HTML/report-generator bugs are code work.
 Experiment execution and result reporting belong to lab/eval, whose small
 support scripts do not automatically require a separate code cycle.
-Code review within implementation/debug work uses `--mode audit`; independent
-inspection of completed work uses `audit`. Both may inspect code.
+Review during implementation is the route's review node (`--intensity standard`
+or higher) or a `qa/code-review` unit; inspecting finished work is `audit`. Both
+may inspect code.
+
+## Weaving a cause or a wide check
+
+The owner weaves units rather than switching modes. A symptom whose cause is not
+yet clear calls `qa/root-cause` before any plan (`compose --start --unit
+qa/root-cause --prompt-file <symptom>`, `capabilities/unit.md`), fixes only what
+the narrowed fix names, and reproduces the original symptom again on the fixed
+source. A wide check first fans out read-only review units (`qa/code-review`,
+`design/verifier`), fixes the low-risk findings inside this route (wording,
+tokens, accessibility attributes, simple duplication), and reports the rest for
+the person to decide: a behavior, architecture, schema or data change is never
+low risk.
 
 Adapters may expose this capability through native commands, skill files, prompt instructions, or explicit wrappers. The adapter must report unsupported runtime mechanics instead of silently treating another runtime's native file format as portable.
 
@@ -130,13 +143,13 @@ Minimum role mapping:
 - review: QA/reviewer role for plan, code, and test review;
 - app UI changes: design role as critic or handoff verifier when design artifacts exist.
 
-Pipeline intensity is the primary ceremony selector. `direct` is inline and `quick` is one registered `solo` owner (default `balanced` for dev; `balanced-deep` for debug and audit, whose result is itself the judgment; autopilot-research and autopilot-spec also stay at `balanced-deep`). `standard` through `adversarial` on the `solo` form (`--shape solo --intensity <standard|strong|thorough|adversarial>`, or a promotion signal on `--shape solo`) is `solo` with independent verification: the same one registered owner, which makes the work itself (default `balanced`) and then starts independent review of it with the command its task gives (no inline fallback). `standard` runs one review, the `impl-review` node (`qa/code-review`, default `deep`); `strong` runs the declared implementation-review group's two legs (`impl-review` `deep` and `impl-review-alternative` `light`, a different harness preferred) with the one same start command; `thorough` and `adversarial` add the declared `impl-review-failure-mode` leg (`deep`), and `adversarial` is the `thorough` nodes with `qa: adversarial`. The owner fixes every blocking finding of every blocking report in one pass and starts the closure checks with the same command, with the retry limit of the `team` route at that intensity (one correction through `strong`, two at `thorough` and `adversarial`), and cannot close any review itself. From `strong` an independent test follows the review legs (`test`, `qa/test`, default `light`): once every leg passes, the receipt's `Next ready:` line gives its start, and a failing test sends the fixed work through the reviews again, then the test, within the same retry limit per node. The route ends only when every review leg and, from `strong`, the test pass on the current source. A route whose entry path chose frame (the default; also a preset `quick` or `team` route) opens with a depth-0 frame pair, both legs `top`; a route made from a proposal has none (its frame ran), nor has a `compose --shape solo|team` unless its `--graph` names frame legs: only those run, one (`deep`) or two (`top`) (a pin with a profile or an explicit profile wins and is never lowered automatically; a frame-rule `top` that stops at a usage limit is retried once at `deep` and the lowering is recorded). A route made from an approved proposal (`compose --route-plan`) has no frame nodes; `core/WORKFLOW.md §0.2.1` owns the `framed` default. The `team` owner (a conductor) defaults to `deep`, a `solo` owner at `standard` or higher to `balanced`; an explicit profile such as `light` takes precedence, including through `compose --profile light`. On the code `team` graph, `strong` opens width-two plan (`deep + balanced-deep`), plan-check (`light + balanced-deep`) and implementation-review (`balanced-deep + light`) groups. `thorough|adversarial` add the declared light implementation-risk plan leg, the auxiliary light simplicity plan-check leg and the deep failure-mode review leg. Those groups are dispatch-depth-2 siblings with disjoint artifacts, exact all-join, and route-sealed role/profile/perspective; other stages remain sequential. The selected graph determines which stages run; intensity supplies their default review and verification rigor without a separate user-facing QA axis. Concrete models remain adapter-specific.
+Pipeline intensity is the primary ceremony selector. `direct` is inline and `quick` is one registered `solo` owner (default `balanced`; autopilot-research and autopilot-spec stay at `balanced-deep`). `standard` through `adversarial` on the `solo` form (`--shape solo --intensity <standard|strong|thorough|adversarial>`, or a promotion signal on `--shape solo`) is `solo` with independent verification: the same one registered owner, which makes the work itself (default `balanced`) and then starts independent review of it with the command its task gives (no inline fallback). `standard` runs one review, the `impl-review` node (`qa/code-review`, default `deep`); `strong` runs the declared implementation-review group's two legs (`impl-review` `deep` and `impl-review-alternative` `light`, a different harness preferred) with the one same start command; `thorough` and `adversarial` add the declared `impl-review-failure-mode` leg (`deep`), and `adversarial` is the `thorough` nodes with `qa: adversarial`. The owner fixes every blocking finding of every blocking report in one pass and starts the closure checks with the same command, with the retry limit of the `team` route at that intensity (one correction through `strong`, two at `thorough` and `adversarial`), and cannot close any review itself. From `strong` an independent test follows the review legs (`test`, `qa/test`, default `light`): once every leg passes, the receipt's `Next ready:` line gives its start, and a failing test sends the fixed work through the reviews again, then the test, within the same retry limit per node. The route ends only when every review leg and, from `strong`, the test pass on the current source. A route whose entry path chose frame (the default; also a preset `quick` or `team` route) opens with a depth-0 frame pair, both legs `top`; a route made from a proposal has none (its frame ran), nor has a `compose --shape solo|team` unless its `--graph` names frame legs: only those run, one (`deep`) or two (`top`) (a pin with a profile or an explicit profile wins and is never lowered automatically; a frame-rule `top` that stops at a usage limit is retried once at `deep` and the lowering is recorded). A route made from an approved proposal (`compose --route-plan`) has no frame nodes; `core/WORKFLOW.md §0.2.1` owns the `framed` default. The `team` owner (a conductor) defaults to `deep`, a `solo` owner at `standard` or higher to `balanced`; an explicit profile such as `light` takes precedence, including through `compose --profile light`. On the code `team` graph, `strong` opens width-two plan (`deep + balanced-deep`), plan-check (`light + balanced-deep`) and implementation-review (`balanced-deep + light`) groups. `thorough|adversarial` add the declared light implementation-risk plan leg, the auxiliary light simplicity plan-check leg and the deep failure-mode review leg. Those groups are dispatch-depth-2 siblings with disjoint artifacts, exact all-join, and route-sealed role/profile/perspective; other stages remain sequential. The selected graph determines which stages run; intensity supplies their default review and verification rigor without a separate user-facing QA axis. Concrete models remain adapter-specific.
 
 ## Stage Mapping
 
 | Common stage | `autopilot-code` realization |
 |---|---|
-| `intake` | parse `dev|debug|audit`, classify spec significance, choose intensity and QA override |
+| `intake` | parse the request, classify spec significance, choose intensity and QA override |
 | `orient` | read `spec/prd.md` and relevant source context; `orient-lite` reads only the touched area |
 | `plan` | none for `direct`; micro-plan by the registered-headless dispatch-depth-1 `solo` owner; `code-plan` durable artifact for a `team` route |
 | `plan-check` | none for `direct`; 3-4 question gate inside the registered-headless dispatch-depth-1 quick conductor; lightweight plan QA for `standard`; risk/adversarial critique only for `strong+` |
@@ -149,7 +162,7 @@ Quick keeps its inline micro-plan, focused verification, and concise report. Tho
 
 Stage-local gates must not become full independent QA loops after every sub-stage. Keep plan-check small, concentrate expensive independent review in the selected risk point or final verification, and keep raw logs in artifacts rather than parent context. A stage remains one semantic gate even when the dispatch-depth-1 owner realizes it as several bounded sessions; those sub-sessions have no gate authority and return their assigned artifact report plus phase-brief/ledger/handoff evidence. `code-plan`, `code-refine`, and `code-test` inherit the selected graph: `code-plan` is standard+ durable planning, `code-refine` is optional correction, and `code-test` is final concrete verification rather than hardcoded-thorough QA. `code-execute` runs the focused checks its own environment can run; a check that environment cannot run is a `handed-over:` line in its dev log, which `code-test` receives and runs (the owner when no test stage follows), not an unfinished execute item.
 
-**Corrections are batched, never atomic.** A failed review gate (`plan-check`, `impl-review`, `test`) is followed by exactly one correction pass that closes every 🔴 finding of that round together, plus the follow-on gaps the review named; the owner never redispatches the full `plan` or `execute` node to fix a single finding. The plan correction runs through the `code-refine` boundary and the code correction re-enters the `execute` boundary as a bounded fix under the same node. The re-review after a correction is a **closure check** under the review unit's Round Protocol, whether or not the correction changed the implementation source — the assignment names the prior blocking review and the changed paths and asks whether its 🔴 items are closed and the delta is clean. A changed implementation source receives its own verdict budget; a prior subject's PASS is historical and cannot satisfy it. Each same-subject correction consumes one unit of the `core/CONVENTIONS.md §1.1` retry budget. Owner-closure remains available only for an exhausted history with an eligible blocking review; an exhausted all-PASS history cannot be converted into owner-closure. When the existing writer admits owner-closure, the owner completes that exact blocking attempt with the evidence contract in `core/OPERATIONS.md §5.10`.
+**Corrections are batched, never atomic.** A failed review gate (`plan-check`, `impl-review`, `test`) is followed by exactly one correction pass that closes every 🔴 finding of that round together, plus the follow-on gaps the review named; the owner never redispatches the full `plan` or `execute` node to fix a single finding. The plan correction runs through the `code-refine` boundary and the code correction re-enters the `execute` boundary as a bounded fix under the same node. The re-review after a correction is a **closure check** under the review unit's Round Protocol, whether or not the correction changed the implementation source — the assignment names the prior blocking review and the changed paths and asks whether its 🔴 items are closed and the delta is clean. That check starts first on the harness of the review that blocked (a new session there; a pin, a limit or a disabled harness keeps the usual order), for a single review and for each blocked leg of a review group alike. A changed implementation source receives its own verdict budget; a prior subject's PASS is historical and cannot satisfy it. Each same-subject correction consumes one unit of the `core/CONVENTIONS.md §1.1` retry budget. Owner-closure remains available only for an exhausted history with an eligible blocking review; an exhausted all-PASS history cannot be converted into owner-closure. When the existing writer admits owner-closure, the owner completes that exact blocking attempt with the evidence contract in `core/OPERATIONS.md §5.10`.
 
 A same start on unchanged bound blocking review input returns the original FAIL and correction guidance without spending another round. After the batched correction, repeat that start for the closure check. A settled execute handoff that ended `BLOCKED` is never continued by the runtime from its wording: the same start returns that result and prints the next step (read the blocker; if it needs the person, raise it to the parent; otherwise write the remaining items and any in-scope choice to a file and rerun the same start with `--prompt-file <file>`, within the existing budget). Preserve its partial commits.
 
@@ -232,6 +245,10 @@ Additional code-entry gates:
 - for app mode, treat design tokens and handoff artifacts as source contracts, not suggestions;
 - for destructive DB/schema/migration work, explain the command and risk, but do not auto-run destructive operations without explicit user approval;
 - for every approved start whose selected graph changes source, use the common preparation boundary in `core/OPERATIONS.md` before collecting eligibility evidence, sealing, publishing, or launching. It applies to direct and team work, explicit or omitted primary cwd, first source-changing framed legs, and successor/printed next-leg starts. A framed start also prepares its read cwd: on an implicit linked cwd, dirty or unmerged state is retained for frame reading without approving a source-changing leg to use it; that leg still needs the existing proposed `cwd` approval. The first source-changing leg carries forward the frame's newly allocated worktree when that allocation is sealed. New independent work starts from the commit SHA resolved by a successful fetch of the remote default; when there are no remotes, it uses the primary worktree's current `HEAD` commit without fetching. Explicit approved task worktrees and exact saved route/cursor/receipt/continuation state retain their existing changes and identity. Probe the final cwd and seal only tuples whose `checked_worktree` exactly matches the route `cwd`. Source-changing preparation failure prevents publication and launch and remains retryable through the same start; framed-start preparation failure records a one-line reason and continues from the original cwd.
+- a sealed Git route can reopen its approved worktree after device numbers change.
+  Recheck the canonical paths, inodes, Git directory links, and any saved filesystem
+  and directory-handle identity. Older seals use the saved paths and inodes with
+  the live Git common directory link. Live paths must still name the open directories.
 - after main/orchestrator merges, verifies the integrated tree, and pushes the
   integration ref, invoke the guarded worktree cleanup check/apply path; never
   infer cleanup eligibility from a runtime session-end event.
@@ -251,7 +268,7 @@ Additional code-entry gates:
 
 ## Portable Procedure
 
-1. Parse arguments and infer `dev`, `debug`, or `audit` when the adapter allows natural-language entry.
+1. Parse arguments when the adapter allows natural-language entry.
 2. Use the selected route node's declared outputs; standalone work keeps the `plans/<date>_<slug>/` default.
 3. Run git/worktree preflight and remember the starting `HEAD`.
 4. If `spec/` exists, read `spec/prd.md` plus relevant mode contracts before planning.

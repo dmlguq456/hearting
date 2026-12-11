@@ -9,7 +9,7 @@
 interpreter=$1
 hook=$2
 shift 2
-dir=$(dirname -- "$0")
+case $0 in */*) dir=${0%/*} ;; *) dir=. ;; esac   # no dirname process per hook
 if [ -n "${AGENT_HOME:-}" ] && [ -f "$AGENT_HOME/core/CORE.md" ]; then
   dir=$AGENT_HOME/hooks
 fi

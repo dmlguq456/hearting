@@ -978,13 +978,16 @@ def _cancel_locked(record, reason, now, *, deadline=False):
     _event(record, "cancelled")
 
 
-def set_cancel_notice(request_id, notice_ref, *, failed=""):
+def set_cancel_notice(request_id, notice_ref, *, failed="", skipped=""):
     with request_lock(request_id):
         record = _load_for_update(request_id)
         if record.get("cancel") is None:
             return record
         if notice_ref:
             record["cancel"]["notice_ref"] = notice_ref
+            record["cancel"].pop("notice_skipped", None)
+        if skipped:
+            record["cancel"]["notice_skipped"] = clean(skipped, 120)
         if failed:
             _event(record, "cancel_notice_failed", reason=clean(failed, 120))
         _store(record)
@@ -1281,6 +1284,22 @@ _HOLD_WORDS = {"busy": ("peer.delivery.hold_busy",), "form": ("peer.delivery.hol
                "unobserved": ("peer.delivery.hold_unobserved",),
                "old-shell": ("session_shell.upgrade_pending", "fleet.session_block.wait_old_shell"),
                "no-shell": ("fleet.session_block.wait_no_shell",)}
+_CODEX_HOLD_WORDS = {"draft": _HOLD_WORDS["draft"], "form": _HOLD_WORDS["form"],
+                     "screen-unknown": ("peer.delivery.hold_screen_unknown",),
+                     "user-queue": ("peer.delivery.hold_user_queue",),
+                     "start-refused": ("peer.delivery.hold_start_refused",)}
+
+
+def codex_queue_hold(row):
+    """The reason a queued Codex message is still waiting after an interrupted turn."""
+    if not row or row.get("state") != "queued":
+        return ""
+    target = row.get("bound_to") or row.get("to") or {}
+    prefix = "native-queue-held-interrupted:"
+    receipt = str(row.get("receipt") or "")
+    if target.get("harness") == "codex" and receipt.startswith(prefix):
+        return receipt[len(prefix):] or "screen-unknown"
+    return ""
 
 
 def _ui_text(key):
@@ -1292,14 +1311,17 @@ def _ui_text(key):
 
 
 def hold_words(row, text=None):
-    """Why a still-pending row waits (its ``held``), in words; "" when nothing is known.
+    """Why delivery still waits, in words; "" when nothing is known.
 
     ``text`` is the caller's own ``ui_text`` (the panel and Fleet pass theirs, so the words and the language are one
     reading); without it the catalog is read here, as `peer-steward show` does."""
     row = row or {}
-    if row.get("state") != "pending":
+    if reason := codex_queue_hold(row):
+        keys = _CODEX_HOLD_WORDS.get(reason, _CODEX_HOLD_WORDS["screen-unknown"])
+    elif row.get("state") == "pending":
+        keys = _HOLD_WORDS.get(str((row.get("held") or {}).get("reason") or ""), ())
+    else:
         return ""
-    keys = _HOLD_WORDS.get(str((row.get("held") or {}).get("reason") or ""), ())
     return " · ".join((text or _ui_text)(key) for key in keys)
 
 
@@ -1308,6 +1330,8 @@ def delivery_word(row):
     state = (row or {}).get("state")
     key = {"pending": "peer.delivery.waiting", "unverified": "peer.delivery.sent",
            "queued": "peer.delivery.queued", "received": "peer.delivery.seen"}.get(state)
+    if codex_queue_hold(row):
+        key = "peer.delivery.waiting"
     if key is None:
         return ""
     return " · ".join(part for part in (_ui_text(key), hold_words(row)) if part)
@@ -1332,7 +1356,8 @@ def describe(record, *, rows=None, now=None):
             report["n"], report["kind"], report["revision"], str(report["late"]).lower(),
             elapsed_text(report.get("elapsed") or 0), report.get("result", ""), report.get("remaining", "")))
     if record.get("cancel"):
-        lines.append("cancelled reason=%s" % record["cancel"].get("reason", ""))
+        lines.append("cancelled reason=%s%s" % (record["cancel"].get("reason", ""),
+                                                 " notice=no-receiver" if record["cancel"].get("notice_skipped") else ""))
         if record["cancel"].get("summary"):
             lines.extend(record["cancel"]["summary"].splitlines())
     for entry in _sending(record):

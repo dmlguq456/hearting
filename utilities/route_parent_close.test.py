@@ -132,6 +132,18 @@ class FailedLaunchStopTest(unittest.TestCase):
                                                      mock.call(47, "906", signal.SIGKILL)])
 
 
+class DrainWorkflowEmptyProcessesTest(unittest.TestCase):
+    def test_no_workflow_processes_settle_without_protected_scan(self):
+        # An empty workflow-process set already proves the drain: returning
+        # True must not compute the /proc-wide protected set. Counting
+        # _protected calls fails on the pre-fix loop, which subtracted first.
+        ledger = SimpleNamespace(claims=lambda: {})
+        value = {"route": {"route_id": "rt-fixture", "route_hash": "fixture-hash"}}
+        with mock.patch.object(CLOSE, "_protected", wraps=CLOSE._protected) as protected:
+            self.assertTrue(CLOSE._drain_workflow(value, ledger, [], 0.02, 0.01))
+        self.assertEqual(protected.call_count, 0)
+
+
 class ParentCloseTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -277,7 +289,7 @@ class ParentCloseTest(unittest.TestCase):
     def terminal_fail_stage(self, *, parent="att-owner", name="att-terminal-fail",
                             status="done", foreground=True, cleanup=True,
                             invalid_foreground=False, cleanup_overrides=None,
-                            cleanup_digest=None):
+                            cleanup_digest=None, pid_ns=None):
         import base64
 
         attempt_id = self.aid(name)
@@ -285,7 +297,7 @@ class ParentCloseTest(unittest.TestCase):
         metadata = {
             "registered_worker": "1", "launch_claimed": "1", "launch_started": "1",
             "pid_scope": "namespace-local", "pid": "99999996", "pid_start": "123456",
-            "pgid": "99999996", "pid_ns": external_namespace,
+            "pgid": "99999996", "pid_ns": pid_ns or external_namespace,
             "pid_observer_ns": external_namespace,
             "route_node": self.route["nodes"][0]["id"],
             "failure_class": "fail", "note": "worker-failed",
@@ -357,6 +369,75 @@ class ParentCloseTest(unittest.TestCase):
         fields, current = CLOSE._rows(self.jobs)[child["attempt_id"]]
         self.assertEqual(fields[1], "open")
         self.assertNotIn("parent_close_settled", current)
+
+    def test_open_child_with_unconfirmable_identity_is_marked_and_never_signalled(self):
+        self.row("att-owner")  # the owner is already gone; only the child can remain
+        child = self.terminal_fail_stage(status="open", name="att-open-unobservable")
+        self.assertFalse(DC.authoritative_process_identities(child))
+        with mock.patch.object(CLOSE, "_signal") as signalled:
+            result = self.close()
+        self.assertEqual(result["state"], "termination-pending")
+        self.assertEqual(result["pending_attempts"], [child["attempt_id"]])
+        self.assertEqual(result["unobservable_attempts"], [child["attempt_id"]])
+        self.assertTrue(CLOSE.unobservable_pending(result))
+        signalled.assert_not_called()
+        fields, current = CLOSE._rows(self.jobs)[child["attempt_id"]]
+        self.assertEqual(fields[1], "open")
+        self.assertNotIn("parent_close_settled", current)
+
+    def test_open_child_in_this_pid_space_with_a_denied_environment_is_not_marked(self):
+        # Review of 816d8d799: the recorder stood outside, but the child runs in this
+        # observer's PID space and denies its environment for now (not dumpable; an exec
+        # can make it readable again). Its namespace is present, not gone: keep watching.
+        self.row("att-owner")
+        child = self.terminal_fail_stage(status="open", name="att-open-same-space", foreground=False,
+                                         cleanup=False, pid_ns=DC.process_namespace_identity())
+        hidden = subprocess.Popen(
+            [sys.executable, "-c", "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); "
+             "print('ready', flush=True); time.sleep(60)"],
+            env={**os.environ, "AGENT_DISPATCH_ATTEMPT_ID": child["attempt_id"]},
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(hidden.stdout.close)
+        self.addCleanup(hidden.wait)
+        self.addCleanup(hidden.kill)
+        self.assertEqual(hidden.stdout.readline().strip(), "ready")
+        self.assertEqual(DC.namespace_gone(child), "present")
+        self.assertFalse(CLOSE.identity_unobservable(child))
+        with mock.patch.object(CLOSE, "_signal") as signalled:
+            result = self.close()
+        self.assertIn(child["attempt_id"], result.get("pending_attempts", []), result)
+        self.assertNotIn("unobservable_attempts", result)
+        signalled.assert_not_called()
+
+    def test_open_child_with_a_transient_read_failure_is_not_marked(self):
+        self.row("att-owner")  # the owner is already gone; only the child can remain
+        child = self.terminal_fail_stage(status="open", name="att-open-transient")
+        transient = DC.ProcessGroupObservation("unverifiable", (), "procfs-environ:1:5")
+        with patch_split(DC, "attempt_tagged_descendants", return_value=transient):
+            result = self.close()
+        self.assertEqual(result["state"], "termination-pending")
+        self.assertIn(child["attempt_id"], result["pending_attempts"])
+        self.assertNotIn("unobservable_attempts", result)
+        self.assertFalse(CLOSE.unobservable_pending(result))
+
+    def test_open_child_with_an_identity_is_not_marked_and_keeps_its_stop(self):
+        owner = self.process("att-owner")
+        self.row("att-owner", process=owner)
+        worker = self.process("att-live-child")
+        child = self.row("att-live-child", parent="att-owner", process=worker)
+        self.assertTrue(DC.authoritative_process_identities(child))
+        self.assertFalse(CLOSE.identity_unobservable(child))
+        result = self.close()
+        self.assertNotIn("unobservable_attempts", result)
+        self.assertEqual(result["state"], "cancelled", result)
+        self.assertIsNotNone(worker.wait(timeout=5))
+
+    def test_pending_beyond_unobservable_children_is_not_parked(self):
+        self.assertFalse(CLOSE.unobservable_pending(None))
+        self.assertFalse(CLOSE.unobservable_pending({"state": "termination-pending", "pending_attempts": ["a", "workflow:r"],
+                                                     "unobservable_attempts": ["a"]}))
+        self.assertTrue(CLOSE.unobservable_pending({"state": "termination-pending", "pending_attempts": ["a"],
+                                                    "unobservable_attempts": ["a"]}))
 
     def test_terminal_namespace_without_receipt_stays_pending(self):
         owner = self.process("att-owner")

@@ -48,11 +48,8 @@ def _digest(value) -> str:
 
 
 def entries(jobs, route_id) -> list:
-    path = _store_path(jobs, route_id)
-    try:
-        return json.loads(path.read_text(encoding="utf-8")).get("requests", [])
-    except (OSError, ValueError):
-        return []
+    from dispatch_owner_input import correction_receipt
+    return correction_receipt(_store_path(jobs, route_id)).get("requests", [])
 
 
 def submit(jobs, route_id, text, request_id=None, *, source_session=None, unit=None) -> dict:
@@ -145,7 +142,10 @@ def recorded_leg(meta) -> bool:
 
 def capacity_turn_options(source, argv) -> dict:
     """A replacement finishes the same logical turn, carrying its original request text."""
-    text = "Continue the unfinished work after the usage limit. Preserve any earlier completed findings."
+    from dispatch_attempt_policy import content_refusal
+    text = ("Do the requested work. Preserve any earlier completed findings."
+            if content_refusal(source.get("provider_failure_kind")) else
+            "Continue the unfinished work after the usage limit. Preserve any earlier completed findings.")
     for index, token in enumerate(argv[:-1]):
         if token == "--continuation-text":
             text = argv[index + 1]       # The interrupted turn's own request, even across another capacity stop.
@@ -472,6 +472,16 @@ def previous_result(jobs, prev_attempt_id, *, after_capacity=False) -> str:
     return ""
 
 
+def _refused_turn(jobs, prev_attempt_id) -> bool:
+    """Whether the interrupted turn ended on its provider's content refusal rather than a usage limit."""
+    from dispatch_attempt_policy import content_refusal
+    from dispatch_completion_join import exact_attempt_row
+    try:
+        return content_refusal(exact_attempt_row(Path(jobs), prev_attempt_id).metadata.get("provider_failure_kind"))
+    except Exception:  # noqa: BLE001 -- an unreadable row keeps the usage-limit wording
+        return False
+
+
 def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
     """What the continued turn is told. A woken session already holds the brief and the kernel's rules:
     it gets this turn's dispatch facts and text. A capacity retry finishes the existing report.
@@ -482,7 +492,9 @@ def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
     previous = previous_result(jobs, args.continues_attempt_id, after_capacity=after_capacity)
     carried = f"Previous turn's result (turn {number - 1}):\n{previous}\n\n" if previous else ""
     if after_capacity:
-        opening = "The worker stopped at a usage limit. Resume the interrupted turn"
+        opening = ("The earlier attempt ended without a result. Resume the interrupted turn"
+                   if _refused_turn(jobs, args.continues_attempt_id) else
+                   "The worker stopped at a usage limit. Resume the interrupted turn")
         report = ("Finish the interrupted turn's report under artifact_output_dir. "
                   "If that file already exists, continue from what is there. Keep earlier findings.")
         request = f"{carried}Request for the interrupted turn:\n{text.rstrip()}\n"
@@ -572,12 +584,19 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
     reason = plan.reason if plan is not None and plan.kind != "resumed" else "session-missing"
     resumed = plan is not None and plan.kind == "resumed"
     if getattr(args, "continues_attempt_id", None) and not getattr(args, "automatic_retry_of", None):
+        from dispatch_owner_input import correction_refs
+        route_id = getattr(args, "route_id", None) or getattr(getattr(args, "owner_route_binding", None), "route_id", "")
+        text = getattr(args, "continuation_text", "") or ""
+        attempt = getattr(args, "attempt_id", "")
+        args.child_correction_refs = correction_refs(_store_path(jobs, route_id), [
+            entry for entry in entries(jobs, route_id) if entry["text"] == text
+            and attempt_id_for(route_id, OWNER, entry["id"]) == attempt])
         number = int(getattr(args, "turn", 0) or 2)
         previous = previous_result(jobs, args.continues_attempt_id)
         carried = f"Previous turn's result (turn {number - 1}):\n{previous}\n\n" if previous else ""
         request = (f"{carried}Request for this turn, from the session that opened this work. It is a follow-up "
                    f"within the same scope, not an approval of work beyond it:\n"
-                   f"{(getattr(args, 'continuation_text', '') or '').rstrip()}\n")
+                   f"{text.rstrip()}\n")
         kept = "The earlier turn ended PASS; its report, review records and closure stay as they are."
         if resumed:
             return (f"This is turn {number} of the same assignment on the same route, in the same session. {kept} "
@@ -587,17 +606,21 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
                 f"woken ({reason}), so you start fresh; write this turn's report under your artifact_output_dir."
                 f"\n\n{request}")
     if resumed:
+        if getattr(args, "automatic_retry_of", None):
+            # The woken session holds the later request itself, but its children read this
+            # launch's refs: carry that request's ref through the replacement lineage too.
+            taken_over_turn(jobs, args.automatic_retry_of, args=args)
         return (f"This continues the earlier owner's work on the same route, in its own session, as a new attempt. "
                 f"{OWNER_SCOPE} The dispatch facts below are this attempt's. Read the context that follows, then "
                 f"continue; end with the final handoff as before.\n\n{metadata_block}{recovery}")
-    number, asked = taken_over_turn(jobs, args.automatic_retry_of)
+    number, asked = taken_over_turn(jobs, args.automatic_retry_of, args=args)
     later = (f"The earlier owner was turn {number} of this route, a later request after the first turn ended PASS; "
              f"that turn's request:\n{asked.rstrip()}\n") if asked else ""
     return (f"{prompt}{recovery}{later}\nThe earlier owner's session could not be woken ({reason}), so this attempt "
             "starts fresh from the assignment and the recovery context above.\n")
 
 
-def taken_over_turn(jobs, attempt) -> tuple:
+def taken_over_turn(jobs, attempt, *, args=None) -> tuple:
     """`(turn, request text)` of the later owner turn `attempt` belongs to, through its replacements;
     `(1, "")` for a route's first turn or an unreadable row."""
     from dispatch_completion_join import exact_attempt_row
@@ -608,9 +631,13 @@ def taken_over_turn(jobs, attempt) -> tuple:
             meta = exact_attempt_row(Path(jobs), attempt).metadata
             if meta.get("continues_attempt_id"):
                 route_id = meta.get("owner_route_id") or meta.get("route_id")
-                text = next((entry["text"] for entry in entries(jobs, route_id)
-                             if attempt_id_for(route_id, OWNER, entry["id"]) == attempt), "")
-                return turn_of(meta), text
+                entry = next((item for item in entries(jobs, route_id)
+                              if attempt_id_for(route_id, OWNER, item["id"]) == attempt), None)
+                if entry and args is not None:
+                    from dispatch_owner_input import correction_refs
+                    args.child_correction_refs = (correction_refs(_store_path(jobs, route_id), [entry])
+                                                  + list(getattr(args, "child_correction_refs", [])))
+                return turn_of(meta), entry["text"] if entry else ""
             attempt = meta.get("automatic_retry_of") or meta.get("replacement_original_attempt_id")
     except Exception:  # noqa: BLE001 -- an unreadable lineage carries no later request
         pass

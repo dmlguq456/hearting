@@ -81,6 +81,11 @@ while :; do
     exit 0
   fi
   if [ "$ready_rc" -eq 3 ]; then
+    # A group leg its passed peers' start continues: that start comes first (the owner notice's line).
+    printf '%s\n' "$ready_out" | python3 -c 'import json, sys
+receipts = [json.loads(line) for line in sys.stdin if line.startswith("{")]
+for start in dict.fromkeys(c["next_command"] for r in receipts for c in r.get("children") or () if c.get("next_command")):
+    print(start)' 2>/dev/null
     echo "⚠️ quiescent terminal failure/conflict detected — inspect the exact result (exit 3)"
     printf '%s\n' "$ready_out"
     exit 3

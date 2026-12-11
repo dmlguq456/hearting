@@ -28,7 +28,7 @@ roles/units/
 ```yaml
 ---
 unit: qa/code-review          # id = <family>/<name>; unique across the catalog
-family: qa                    # grouping LABEL (the former "team" name-space); never a runtime agent
+family: qa                    # grouping LABEL; never a runtime agent
 role: fast reviewer           # PORTABLE role name only — concrete model resolves via the
                               # per-adapter models.conf; a model literal here is a guard violation
 worker_type: review           # owner | stage | review | support | frame → dispatch lifecycle overlay
@@ -44,6 +44,10 @@ field: code                   # OPTIONAL default field (plan|design|code|lab|res
                               # common or ambiguous units leave it out and `compose --unit` then needs --field.
                               # The one home of this pairing (the `unit` route reads it).
 read_only: true               # the unit's NATURE; the concrete write_scope stays NODE-owned
+writes: output                # OPTIONAL, only with read_only: false: the body names no place of its own
+                              # and writes only the output folder its node gives it; only the `unit`
+                              # route reads it (it opens such a unit too). Absent = the unit may write
+                              # the source, and a unit route refuses it.
 stance: _shared/stance.md     # ref, or `none` for non-review units
 io:
   verdict: [PASS, FAIL, BLOCKED]   # verdict SEMANTICS; each surface renders its own syntax
@@ -89,14 +93,14 @@ repeated in both.
 **Field reference (common units, R31).** A unit that runs under more than one field may key part
 of its 참고 by field with a `### 참고 — <field>` section (field ids as in `roles/fields/`; a section
 that fits several fields names them, `### 참고 — code, lab`, and is written once). The
-runtime then carries the route's sealed field (an old route: its recipe's default field), and
-for that unit only: the field's `## Fundamentals` lines from `roles/fields/<field>.md` under
-`## 갈래의 기본 — <field>` just before `## 참고`, the common reference, and that field's sections.
-Other fields' sections are left out. A route whose field is unknown renders the body as written
-(every field's section, no fundamentals), as before this selection existed; `other` or a field
-with no section in the unit carries the common reference only; a missing page drops only the
-fundamentals, the field's own sections stay. 지킬 것 is never keyed by field. A unit with no
-such section renders as written.
+runtime reads the route's sealed field (an old route: its recipe's default field) and gives
+every unit the field's `## Fundamentals` lines from `roles/fields/<field>.md` under
+`## 갈래의 기본 — <field>` just before `## 참고` (a body without one: at its end), the common
+reference, and that field's sections. Other fields' sections are left out. A route whose field
+is unknown renders the body as written (every field's section, no fundamentals), as before this
+selection existed; `other` carries no fundamentals and a field with no section in the unit keeps
+the common reference only; a missing page drops only the fundamentals, the field's own sections
+stay. 지킬 것 is never keyed by field.
 
 ## Floor guidance (from the investigation gradient)
 
@@ -105,7 +109,7 @@ such section renders as written.
 - `low`: dev/*, editorial/*, qa/data-curate.
 - `moderate`: qa/code-review, qa/plan-review, qa/security-review (confidence bar = 8;
   silence means "no HIGH/MEDIUM found", never "proven safe").
-- `high`/`highest`: qa/ml-debug, research/{research-survey,claim-verify,plan-review},
+- `high`/`highest`: qa/ml-debug, qa/root-cause, research/{research-survey,claim-verify,plan-review},
   design/{critic,maker} — the domain core is the value; do not thin it.
 
 ## Guard contract

@@ -512,8 +512,8 @@ class OneShotProfileContractGuards(unittest.TestCase):
         # under): an edition-3 seal handed to a listed owner follows edition 3's own rule and verifies. Another
         # capability is still a forgery, now refused by the sealed recipe rather than by the scope.
         hand_attached = copy.deepcopy(default)
-        hand_attached.update(capability_mode="debug")
-        R.verify_route(self.reseal(hand_attached), R.ROOT)
+        with mock.patch.object(NODES, "JUDGMENT_FIRST_OWNERS", NODES.JUDGMENT_FIRST_OWNERS | {("autopilot-code", "dev")}):
+            R.verify_route(self.reseal(hand_attached), R.ROOT)
         other_capability = copy.deepcopy(default)
         other_capability.update(capability="audit", capability_mode="default")
         with self.assertRaisesRegex(ValueError, "differ from the sealed recipe"):
@@ -846,8 +846,6 @@ class TopExceptionRoute(unittest.TestCase):
 QUICK_OWNER_ROWS = (
     ("autopilot-apply", "default", "balanced"),
     ("autopilot-code", "dev", "balanced"),
-    ("autopilot-code", "debug", "balanced-deep"),
-    ("autopilot-code", "audit", "balanced-deep"),
     ("autopilot-design", "default", "balanced"),
     ("autopilot-design", "media", "balanced"),
     ("autopilot-draft", "doc", "balanced"),
@@ -1020,12 +1018,12 @@ class QuickOwnerDefaultByRecipe(unittest.TestCase):
                 fresh = self.compose(*pair)
                 self.assertEqual((fresh["profile_selection_contract_version"], fresh["owner_model_profile"]),
                                  (1, "balanced-deep"), pair)
-        debug = self.compose("autopilot-code", "debug")
-        self.assertEqual((debug["profile_selection_contract_version"], debug["owner_model_profile"]),
+        judged = self.compose("audit", "default")
+        self.assertEqual((judged["profile_selection_contract_version"], judged["owner_model_profile"]),
                          (1, "balanced-deep"))
         # and the other way: an edition-3 seal on a pair the list holds today is read by edition 3's own rule
         with mock.patch.object(NODES, "JUDGMENT_FIRST_OWNERS", frozenset()):
-            by_hand = self.compose("autopilot-code", "debug")
+            by_hand = self.compose("audit", "default")
         self.assertEqual((by_hand["profile_selection_contract_version"], by_hand["owner_model_profile"]),
                          (3, "balanced"))
         R.verify_route(by_hand, ROOT)

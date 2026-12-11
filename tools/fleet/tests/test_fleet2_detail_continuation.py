@@ -75,7 +75,6 @@ class Fleet2DetailContinuationBoundaryTests(unittest.TestCase):
             sessions=[session], jobs=[job], resources=[resource],
             route_entities=[_job("route-2")], node_evidence=evidence,
             observations={"basic": {"state": "ok", "generation_identity": "basic-1"}},
-            tag_metadata=[{"agent": "codex"}],
         )
 
         copied = details._copy_for_enrichment(original, required_only=True)
@@ -101,16 +100,14 @@ class Fleet2DetailContinuationBoundaryTests(unittest.TestCase):
         job.resource_children = [resource]
         evidence = {"route-1": {"execute": {"attempt_history": [{"status": "open"}]}}}
         original = LiveSnapshot(jobs=[job], resources=[resource], node_evidence=evidence,
-                                tag_metadata=[{"agent": "codex"}], memory={"count": 1})
+                                memory={"count": 1})
         copied = details._copy_for_enrichment(original, required_only=False)
         self.assertIs(copied.node_evidence, evidence)
         self.assertIs(copied.memory, original.memory)
         self.assertIs(copied.jobs[0].resource_children[0], copied.resources[0])
         copied.resources[0].display_title = "new title"
-        copied.tag_metadata[0]["agent"] = "claude"
         copied.jobs[0].title = "new job title"
         self.assertIsNone(resource.display_title)
-        self.assertEqual(original.tag_metadata[0]["agent"], "codex")
         self.assertNotEqual(original.jobs[0].title, "new job title")
 
     def test_changed_or_missing_neighbourhood_proof_rejects_the_row(self):

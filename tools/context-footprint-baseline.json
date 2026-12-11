@@ -1,5 +1,5 @@
 {
- "measurement": "UTF-8 bytes for bootstrap, worker-bootstrap, and native-bootstrap aggregates; normalized name+description+relative-path characters for metadata regression; characters for hook stdout",
+ "measurement": "UTF-8 bytes for bootstrap, worker-bootstrap, native-bootstrap, and unit-catalog aggregates; normalized name+description+relative-path characters for metadata regression; characters for hook stdout",
  "recorded_at": "2026-07-28",
  "partial_correction": {
   "recorded_at": "2026-10-24",
@@ -9,7 +9,7 @@
  "schema": 1,
  "surfaces": {
   "bootstrap:claude": 5377,
-  "bootstrap:codex": 9796,
+  "bootstrap:codex": 10362,
   "bootstrap:opencode": 6678,
   "entry-router:canonical:max": 3069,
   "entry-router:canonical:total": 33922,
@@ -31,16 +31,23 @@
   "metadata:codex-local": 522,
   "metadata:codex-plugin": 552,
   "metadata:opencode": 522,
-  "native-bootstrap:agent-modes-total": 119743,
   "native-bootstrap:agents-total": 52536,
-  "worker-bootstrap:kernel": 2121,
-  "worker-bootstrap:owner": 2868,
-  "worker-bootstrap:review": 2428,
-  "worker-bootstrap:stage": 2456,
-  "worker-bootstrap:support": 2412
+  "unit-catalog:total": 271677,
+  "worker-bootstrap:frame": 5421,
+  "worker-bootstrap:kernel": 3556,
+  "worker-bootstrap:owner": 9061,
+  "worker-bootstrap:review": 4677,
+  "worker-bootstrap:stage": 5697,
+  "worker-bootstrap:support": 3847
  },
  "codex_bootstrap_correction": {
-  "recorded_at": "2026-11-29",
-  "reason": "Measured LAB guidance and backlog-topic pointer bootstrap; preserve the 21-warning ceiling."
+  "recorded_at": "2026-12-10",
+  "reason": "Measured LAB guidance and backlog-topic pointer bootstrap (2026-11-29), then the plain-address field-terms clause (2026-12-10); preserve the warning ceiling."
+ },
+ "worker_bootstrap_correction": {
+  "recorded_at": "2026-12-01",
+  "version": "v4.87.11",
+  "scope": "worker-bootstrap and unit-catalog measurements only",
+  "reason": "Every worker type had outgrown the 2026-07-28 values (kernel 2121, owner 2868) and the fixed 4,096-byte worker budget, so both always warned and further growth went unseen. Re-recorded at today's measurement, frame added, so the ordinary 5% baseline warning shows growth from here. native-bootstrap:agent-modes-total was the old name of unit-catalog:total. The worker-bootstrap values were re-recorded again after the shared worker text was trimmed (kernel 5694 to 3556), so growth is measured from the trimmed size."
  }
 }

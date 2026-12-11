@@ -554,7 +554,7 @@ def _verify_route(route, expected_cwd, *, allow_stale_registry):
     if allocation is not None:
         required = {"strategy", "window", "harness_order"}
         optional = {"usage_gate_used_percent", "depth_affinity", "depth_affinity_weight", "usage_headroom_exponent",
-                    "harness_weights", "field_weights", "owner_order", "split_light_history"}
+                    "harness_weights", "field_weights", "kind_lean", "owner_order", "split_light_history"}
         if not isinstance(allocation, dict) or not required <= set(allocation) or set(allocation) - required - optional:
             raise ValueError("invalid dispatch_allocation shape")
         if allocation.get("strategy") not in {
@@ -609,6 +609,14 @@ def _verify_route(route, expected_cwd, *, allow_stale_registry):
                 for name, value in row.items()
             ):
                 raise ValueError("invalid dispatch_allocation field weights")
+        if "kind_lean" in allocation:
+            # The preferred cells of the route's kinds of work, and the kinds that named them.
+            lean = allocation["kind_lean"]
+            if (not isinstance(lean, dict) or not isinstance(lean.get("kind"), str) or not lean["kind"]
+                    or not set(lean) - {"kind"} or set(lean) - {"kind", "owner", "worker"}
+                    or any(not isinstance(lean[cell], str) or lean[cell] not in DEFAULTS.DISPATCHABLE_HARNESSES
+                           for cell in set(lean) - {"kind"})):
+                raise ValueError("invalid dispatch_allocation kind lean")
         order = allocation.get("harness_order")
         if (
             not isinstance(order, list)

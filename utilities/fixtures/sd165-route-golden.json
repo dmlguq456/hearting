@@ -1,18 +1,18 @@
 {
  "capability_registry_digest": {
-  "analyze-project": "sha256:323f2a4577ca11b2a8ed0046732a4f2ffb79558a0d755cd49e15decc546a8c40",
-  "analyze-user": "sha256:ffd52aa06e867ea467abf339835b6bfba737847680b9a55ea1209bfc85c8b93c",
-  "audit": "sha256:4ce40b55d08a6c02eee2429dd03ae695c01ad288deb74772a2020399055327c0",
-  "autopilot-apply": "sha256:a98c9d9f61a8af75d3bb4693f41ce63e2054a89adbe05b44b75f3e28a607168c",
-  "autopilot-code": "sha256:1c9e252a586b8b164f1b0327b31fdab0f3fcd2dd793f21740d251eb797fa0c4b",
-  "autopilot-design": "sha256:575a8ec468590810c539c1102fb7056136f16f1723c4675954845228d5e4f00d",
-  "autopilot-draft": "sha256:ba2b597292214c4ed622e5d2b7122ebfb88a58f12aa65e3c923c2187e934f1ee",
-  "autopilot-lab": "sha256:f786218e5d2809e979c48dbe3eaea226074e930c3dad9c5b6d31481a9945def5",
-  "autopilot-refine": "sha256:67b2b68f5ab05f0a5ba2144703b9f8b0848cf4dcf58754ae0c3f56bd14fdc4ef",
-  "autopilot-research": "sha256:859a2b3b8ab0b2d84f20caa41ee9028ebfaa062d99f0e415312b5d74718b16c6",
-  "autopilot-ship": "sha256:3b772af74248ad572a7d1d6f63255ce5ceaab31f74f342fe29e48d90ee15a6a1",
-  "autopilot-spec": "sha256:2a9b3523da3120831198b42fda1838e700ce3c1be5730bf3d8fa995bc17d3446",
-  "route-frame": "sha256:02a25131b3bd58d81de6a80e1c77ab8c12d692d36a16a5df6ce60f5f001f2f04"
+  "analyze-project": "sha256:662fc02d291119c77c9b93bf8be2b7fe12c88d04c40ef1a333407b584d1ecb62",
+  "analyze-user": "sha256:f3861e58f342228729476c2c3f2ae74adede2558d35d0062e5c6cfab82f00efa",
+  "audit": "sha256:864129a7015a1597c75bba9a89ef098c0fd35be218e716c2d246ba6f0d2b2184",
+  "autopilot-apply": "sha256:e5d392dc81feefea6dc1e303ef8d95b5f272ddf72c50fd330f0693817752a674",
+  "autopilot-code": "sha256:f4849d62940f74ae592cd33d55c27569a6449fcf9955429fd8f654d91ea93d6b",
+  "autopilot-design": "sha256:3b0d1a5c14b5a4a67e96a08da3ed1e175c0f3ff213f336c42857050acd1cae6c",
+  "autopilot-draft": "sha256:58acd4f751a209ab8a05dc06beff7f817675e67c8cd8c534e9fd82e101ce9d1f",
+  "autopilot-lab": "sha256:dfd0c5d6fdf4be58139e779a98480ba31ed20210f2524435910acd75fcc87caa",
+  "autopilot-refine": "sha256:518ac2d39cdb317b244afab5d39f3b478d915808a88ab221dd7a6043c8b0fd68",
+  "autopilot-research": "sha256:17a63825378bb30bb475fd6761d126d1cea8eebff9b7e762774530e597838757",
+  "autopilot-ship": "sha256:8ac0fef484525f662f52ba9cd53f5b423a10eb919e5c8b56345f8905941a5aa6",
+  "autopilot-spec": "sha256:16dce01691a1070dba73b8e51ae833c1c332346bd41244fb47968fcfda88eb99",
+  "route-frame": "sha256:73cf71e71f9ea661bcb534838705cd2e2939335ed53ee04246dee33b528778c6"
  },
  "scenarios": {
   "framed:route-frame": {
@@ -139,20 +139,20 @@
    "resume_retry_boundaries": "bb7db87ef08da493ad79",
    "workflow_contract": "803911889260563af32e"
   },
-  "full:autopilot-code:audit": {
+  "full:autopilot-code:dev": {
    "briefs": {
-    "execute": "169320765779a74b2430",
-    "frame": "899151d204b112c4fb58",
-    "frame-alternative": "1626889663b320cf9fdd",
-    "impl-review": "cdd2d40816a2d4baf703",
-    "plan": "83c4cefbe17a329f373f",
-    "plan-check": "0ddcc515dfadd83eda6e",
-    "report": "546c565ee919d334bcc3",
-    "test": "843bc09c1933578d4b05"
+    "execute": "fef4e4e1ddd03c6eb22c",
+    "frame": "f6c63d6245f144ce9242",
+    "frame-alternative": "b879546f6cf9cf7c1bd6",
+    "impl-review": "5e6d79a24847b246aff7",
+    "plan": "77e95d75424a69284afe",
+    "plan-check": "fb4a6d459dcc9fb42fc5",
+    "report": "10c5294152dffc0c174d",
+    "test": "f650478262b851dc4d72"
    },
    "card": "[경로] autopilot-code · team(standard) frame→frame-alternative→plan→plan-check→execute→impl-review→test→report · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "e5d55b4db5bd774a2f12",
-   "composed_recipe": "319c5a3c6747edaef35f",
+   "composed_recipe": "7b8692308b266e70a114",
    "conditional_extensions": "1c35f287e42041098273",
    "human_gate_bindings": "5c42bb7fed19a3bc080e",
    "human_gates": "5b005605a5f0ddb1dfdf",
@@ -525,7 +525,7 @@
    },
    "card": "[경로] autopilot-code · team(standard) execute→test→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "066508ccd6fbc97d04a0",
-   "composed_recipe": "4b32652bbd49c3704b72",
+   "composed_recipe": "98bb3dc2b38d8882aae1",
    "conditional_extensions": "1c35f287e42041098273",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -551,7 +551,7 @@
    },
    "card": "[경로] autopilot-code · team(standard) execute→test · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "9c2637bb7ed2a02f43b6",
-   "composed_recipe": "d9dd0bf4ceb94ba49a22",
+   "composed_recipe": "d44d62ff656959a14159",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -979,16 +979,16 @@
    "resume_retry_boundaries": "e85c1b13185c5ab84312",
    "workflow_contract": "c29cc3010fda1674b0ed"
   },
-  "preset:autopilot-code:audit:standard": {
+  "preset:autopilot-code:dev:standard": {
    "briefs": {
-    "execute": "169320765779a74b2430",
-    "frame": "899151d204b112c4fb58",
-    "frame-alternative": "1626889663b320cf9fdd",
-    "impl-review": "cdd2d40816a2d4baf703",
-    "plan": "83c4cefbe17a329f373f",
-    "plan-check": "0ddcc515dfadd83eda6e",
-    "report": "546c565ee919d334bcc3",
-    "test": "843bc09c1933578d4b05"
+    "execute": "fef4e4e1ddd03c6eb22c",
+    "frame": "f6c63d6245f144ce9242",
+    "frame-alternative": "b879546f6cf9cf7c1bd6",
+    "impl-review": "5e6d79a24847b246aff7",
+    "plan": "77e95d75424a69284afe",
+    "plan-check": "fb4a6d459dcc9fb42fc5",
+    "report": "10c5294152dffc0c174d",
+    "test": "f650478262b851dc4d72"
    },
    "card": "[경로] autopilot-code · team(standard) frame→frame-alternative→plan→plan-check→execute→impl-review→test→report · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "77b96d149e2aad4b1825",
@@ -1020,19 +1020,19 @@
    "resume_retry_boundaries": "58165fcf9a342bb1db4d",
    "workflow_contract": "bdf7b87120746579513d"
   },
-  "preset:autopilot-code:audit:strong": {
+  "preset:autopilot-code:dev:strong": {
    "briefs": {
-    "execute": "6035cd8ff76e419258db",
-    "frame": "bd30a0a056fafdd842dd",
-    "frame-alternative": "cb78d3b9b4763501f984",
-    "impl-review": "5943918c25b3e9831e98",
-    "impl-review-alternative": "441888fff30ad8312858",
-    "plan": "3947ec29b0805f4b6100",
-    "plan-alternative": "2b869bdf39a897eab128",
-    "plan-check": "9e6c753a06b06ccd4648",
-    "plan-check-alternative": "4ca1ebd754ec93501ffb",
-    "report": "5d7fbdae44ce9e653b53",
-    "test": "3d5e842c01aadf879bbc"
+    "execute": "e8d8fb96236149af43c1",
+    "frame": "2600db261d2918dc8345",
+    "frame-alternative": "2362f82c9adf789fe106",
+    "impl-review": "a916f05ad3ce9e3e7186",
+    "impl-review-alternative": "decdfe51c76ed30ce26f",
+    "plan": "36a4871b0572806ec1d8",
+    "plan-alternative": "3348b81e6bcba0556a1f",
+    "plan-check": "426d8e7955a8f217133f",
+    "plan-check-alternative": "94a2bdcf093416e7473b",
+    "report": "d01b5eaf933cd0ae4e73",
+    "test": "1961519a87023765ec22"
    },
    "card": "[경로] autopilot-code · team(strong) frame→frame-alternative→plan→plan-alternative→plan-check→plan-check-alternative→execute→impl-review→impl-review-alternative→test→report · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "77b96d149e2aad4b1825",
@@ -1070,22 +1070,22 @@
    "resume_retry_boundaries": "58165fcf9a342bb1db4d",
    "workflow_contract": "75c1fdfbdf488979aa69"
   },
-  "preset:autopilot-code:audit:thorough": {
+  "preset:autopilot-code:dev:thorough": {
    "briefs": {
-    "execute": "32e5f045de807e04363d",
-    "frame": "4cf3dd15e641e50f18a1",
-    "frame-alternative": "25ba88b98c803c18b4a3",
-    "impl-review": "7a8ef11dc883a92be00a",
-    "impl-review-alternative": "f0ffa6518f4a5c8d5695",
-    "impl-review-failure-mode": "e13f6d7579a20a732d66",
-    "plan": "4ee5c3c5a685607726b8",
-    "plan-alternative": "20fd65ae7dc6241910ec",
-    "plan-check": "eb74e432be3efd5aeda1",
-    "plan-check-alternative": "48e329fd15b27abda13c",
-    "plan-check-simplicity": "3e4ea9a107555472dde6",
-    "plan-implementation-risk": "5b75bd46d9fd740311fd",
-    "report": "39b8ec3702d00334c04f",
-    "test": "69ae06fe22f6ba37ae42"
+    "execute": "3360208df9b756a85b92",
+    "frame": "b4e7c56a6e9f7ae53a76",
+    "frame-alternative": "3f0fc76d7379e496f388",
+    "impl-review": "d853554574a6e2148962",
+    "impl-review-alternative": "d34dfaf4a7b10ebf7df7",
+    "impl-review-failure-mode": "1785ce9339055d5200fd",
+    "plan": "cc64bd74b767f91b86b0",
+    "plan-alternative": "da9387102d3cbd292b40",
+    "plan-check": "044d41a5e8de195e91d3",
+    "plan-check-alternative": "8c8e08f3978f73517883",
+    "plan-check-simplicity": "e169fa2f6262195d3709",
+    "plan-implementation-risk": "64ff3efc77f7173eb7c9",
+    "report": "5ca6108c645eb5b14c89",
+    "test": "e6e692a21ca9344528a8"
    },
    "card": "[경로] autopilot-code · team(thorough) frame→frame-alternative→plan→plan-alternative→plan-implementation-risk→plan-check→plan-check-alternative→plan-check-simplicity→execute→impl-review→impl-review-alternative→impl-review-failure-mode→test→report · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "77b96d149e2aad4b1825",
@@ -2136,7 +2136,7 @@
    },
    "card": "[경로] autopilot-code · team(standard) execute→test→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 sd165-code (기존 합류) · 활성 캠페인 1개: sd165-code\n  입력 plan.md·checklist.md ← <cyc> <TMP>/campaigns/<date>_sd165-code/<date>_prior-1/artifacts\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "066508ccd6fbc97d04a0",
-   "composed_recipe": "e6fb98d11487bbb3e0fe",
+   "composed_recipe": "a907bd30d77c638655dd",
    "conditional_extensions": "1c35f287e42041098273",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",

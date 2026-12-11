@@ -1587,6 +1587,9 @@ def _node_groups(view_nodes, route, rid, legs, now, done, leg_status, borrowed_i
     if not view_nodes:
         return []
     detail = _parallel_stage_details(view_nodes, now)
+    from .pages import current_leg_values
+    at, _stage, _done, total, _box = current_leg_values(detail) if detail else (None,) * 5
+    count = f"{at + 1}/{total}" if detail else None    # the stage line's count (12-01), a parallel pair spread out (12-02)
     short, mode = route.get("capability"), route.get("mode")
     unit_route = short == "unit"         # no owner and no mode: its leg band names neither
     mode = None if unit_route else mode
@@ -1610,7 +1613,7 @@ def _node_groups(view_nodes, route, rid, legs, now, done, leg_status, borrowed_i
         role = "frame" if borrowed_identity else "owner"
         return [{
             "kind": "frame", "n": frame_name, "st": leg_status,
-            "verdict": f"{done}/{len(view_nodes)}", "lines": lines, "detail": detail,
+            "verdict": count, "lines": lines, "detail": detail,
             "title": [[frame_name, "head"]] + _route_title_line(rid, route, route.get("resume"), role),
             "loops": [],
         }]
@@ -1623,7 +1626,7 @@ def _node_groups(view_nodes, route, rid, legs, now, done, leg_status, borrowed_i
     if route.get("age"):
         owner_line.append([" · " + route["age"], "dim"])
     return [{
-        "kind": "leg", "n": name, "st": leg_status, "verdict": f"{done}/{len(view_nodes)}",
+        "kind": "leg", "n": name, "st": leg_status, "verdict": count,
         "lines": [] if unit_route else [owner_line], "detail": detail,
         "title": [[name, "head"]] + _route_title_line(rid, route, route.get("resume"), "worker" if unit_route else "owner"),
         "loops": [],
@@ -2101,7 +2104,7 @@ def _finish_peers(nodes, edges, session_rows, session_index, routes, handovers, 
         tag = route.get("session_tag")
         if tag in linked:
             cards.setdefault(tag, {"owners": []})["owners"].append({
-                "state": route.get("state"), "label": route.get("tree_label") or route.get("capability") or "·",
+                "state": route_marker_state(route), "label": route.get("tree_label") or route.get("capability") or "·",
                 "stages": [{"name": stage["name"], "state": stage["st"]} for stage in route.get("stages") or ()]})
     for tag, label, job in jobs:
         if tag in linked:
@@ -2276,21 +2279,33 @@ def _peer_session_views(session_rows, session_index, now, snapshot):
     return views
 
 
-def _steward_targets(session_rows, session_index, tag_by_sid):
-    """``{steward tag: [watched tags]}``: the registered steward relations between two live sessions of
-    one repository, the one reading of "who supervises whom" (the steward columns and the panel's PEERS line)."""
+def _end_tags(session_rows, session_index, tag_by_sid):
+    """``tag_of(harness, session id)``: the Fleet number of a recorded end (a watch, a message). This pass's session of
+    that harness first, since two harnesses can hold one id (12-07: a Claude and a Codex session both ``shared``); then
+    the id alone (a record with no harness, a name a session had before it resumed), never a session of another harness."""
+    harness_of = {row["tag"]: (row["harness"] or "").lower() for row in session_rows}
+    by_key = {(harness_of.get(tag, ""), known): tag for tag, info in session_index.items() for known in info["ids"]}
+
+    def tag_of(harness, sid):
+        harness = (_text(harness) or "").lower()
+        tag = by_key.get((harness, sid)) or tag_by_sid.get(sid)
+        return None if harness and harness_of.get(tag) not in (None, "", harness) else tag
+    return tag_of
+
+
+def _steward_targets(session_rows, session_index, tag_of):
+    """``{steward tag: [watched tags]}``: the registered steward relations between two live sessions, wherever each is
+    registered now (12-07: a target whose folder moved to another repository stays watched), the one reading of "who
+    supervises whom" (the PEERS lines; the steward columns keep the ones within a repository)."""
     harness_of = {row["tag"]: row["harness"] for row in session_rows}
-    repo_of = {row["tag"]: row["repo"] for row in session_rows}
     steward_targets = {}
     for row in session_rows:
         tag = row["tag"]
         session = session_index[tag]["session"]
         targets = []
         for target in (_get(session, "steward_targets") or ()):
-            sid = _text(_get(target, "session_id"))
-            other = tag_by_sid.get(sid)
-            if (other and other in harness_of and other != tag
-                    and repo_of.get(other) == row["repo"] and other not in targets):
+            other = tag_of(_get(target, "harness"), _text(_get(target, "session_id")))
+            if other and other in harness_of and other != tag and other not in targets:
                 targets.append(other)
         if targets:
             steward_targets[tag] = targets
@@ -2328,7 +2343,8 @@ def session_peers(snapshot, now=None, records=None):
     tag_by_sid = {known: tag for tag, info in index.items() for known in info["ids"]}
     joined = _get(_get(snapshot, "observations", default={}) or {}, "replay_sources", default={}) or {}
     tag_by_sid.update(_get(joined, "historical_tags", default={}) or {})
-    targets = _steward_targets(rows, index, tag_by_sid)
+    tag_of = _end_tags(rows, index, tag_by_sid)
+    targets = _steward_targets(rows, index, tag_of)
     harness_of = {row["tag"]: row["harness"] for row in rows}
     supervisors = {}
     for steward, watched in targets.items():
@@ -2344,7 +2360,7 @@ def session_peers(snapshot, now=None, records=None):
         for entries, side in ((_get(session, "steward_targets"), below), (_get(session, "steward_parents"), above)):
             for item in entries or ():
                 sid, other_harness = _text(_get(item, "session_id")), (_text(_get(item, "harness")) or "").lower()
-                if not sid or tag_by_sid.get(sid) in harness_of or sid in info["ids"] or other_harness not in HARNESSES:
+                if not sid or other_harness not in HARNESSES or tag_of(other_harness, sid) in harness_of:
                     continue
                 if (other_harness, sid) not in registered:           # one registry read per end, not one per window
                     registered[(other_harness, sid)] = _registered_tag(other_harness, sid)
@@ -2365,13 +2381,14 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
     joined = _get(observations, "replay_sources", default={}) or {}
     tag_by_sid.update(_get(joined, "historical_tags", default={}) or {})
     harness_of = {row["tag"]: row["harness"] for row in session_rows}
+    tag_of = _end_tags(session_rows, session_index, tag_by_sid)
     candidates, linked = [], set()
 
     def add(link, stamp=None):
         candidates.append((float(stamp or 0), link))
 
     def endpoint(sid, harness, live_only=False):
-        tag = tag_by_sid.get(sid)
+        tag = tag_of(harness, sid)
         if tag and (not live_only or tag in harness_of):
             return [tag, harness_of.get(tag) or harness]
         return str(sid)[:8] if _text(sid) and _text(harness) else None      # an ended session: its short id
@@ -2412,7 +2429,7 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
             raw_ts = _get(target, "ts", "start_ts")
             stamp = _epoch_of(raw_ts)
             when = when_text(stamp, now) or None
-            live_tag = tag_by_sid.get(sid)
+            live_tag = tag_of(_get(target, "harness"), sid)
             live_tag = live_tag if live_tag in harness_of else None
             if live_tag:
                 linked.add(live_tag)
@@ -2481,7 +2498,10 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
     by_repo = {}
     for row in session_rows:
         by_repo.setdefault(row["repo"], []).append(row["tag"])
-    steward_targets = _steward_targets(session_rows, session_index, tag_by_sid)
+    steward_targets = _steward_targets(session_rows, session_index, tag_of)
+    in_repo = {steward: [t for t in targets if repo_of.get(t) == repo_of.get(steward)]   # a column stands in one repository
+               for steward, targets in steward_targets.items()}
+    in_repo = {steward: targets for steward, targets in in_repo.items() if targets}
     mutual = {(a, b) for (a, b) in sent if (b, a) in sent}
     nodes, steward_columns, ordered_lanes = [], [], []
     for repo, tags in by_repo.items():
@@ -2495,7 +2515,7 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
                 if tag in used or tag in column:
                     return                    # a placed tag never appears twice
                 column.append(tag)
-                for target in steward_targets.get(tag, ()):
+                for target in in_repo.get(tag, ()):
                     visit(target)
 
             visit(start)
@@ -2504,8 +2524,8 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
         # A column starts at a head (a steward nobody in this repo watches) and follows the
         # steward graph, so the stack does not depend on session order. A pure cycle has no
         # head; it starts at its lowest tag. Heads keep the sessions' own order.
-        watched = {target for targets in steward_targets.values() for target in targets}
-        heads = [tag for tag in tags if tag in steward_targets and tag not in watched]
+        watched = {target for targets in in_repo.values() for target in targets}
+        heads = [tag for tag in tags if tag in in_repo and tag not in watched]
         pending = []
         starts = list(heads)
         while True:
@@ -2515,7 +2535,7 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
                 columns.append(column)
                 if len(column) > 1:
                     steward_columns.append(column)
-            pending = sorted(tag for tag in tags if tag not in used and tag in steward_targets)
+            pending = sorted(tag for tag in tags if tag not in used and tag in in_repo)
             if not pending:
                 break
             starts = [pending[0]]
@@ -3936,6 +3956,11 @@ def route_marker_state(route):
         return "stale"
     if route.get("activity") == "running":
         return "working"
+    if state == "done" and route.get("outcome"):
+        # 12-01: a finished route whose result did not pass reads ✕ in every route display, as the shell panel's row does.
+        from ..session_panel import PASSED
+        if not PASSED.fullmatch(" ".join(str(route["outcome"]).split())):
+            return "dead"
     return state if state in ("working", "blocked", "dead", "done") else "idle"
 
 
@@ -4164,11 +4189,12 @@ def _panel_bands(groups):
                 "title": pieces(group.get("title"), 10)}
         detail = group.get("detail") if isinstance(group.get("detail"), (list, tuple)) else ()
         if detail and all(isinstance(item, Mapping) for item in detail):
-            at, stage, done, total = current_leg_values(detail)
-            # (Fleet's own words for it, `str(n or name)` (`None` for a parallel pair, as Fleet writes it); a value of another shape is none)
+            at, stage, done, total, box = current_leg_values(detail)
+            # (Fleet's own words for it, `str(n or name)`; a value of another shape is none. `box`: its box's place, the hue)
             name = stage.get("n") or stage.get("name")
             band["stage"] = {"n": (str(name) if name is None or isinstance(name, (str, int, float)) else "")[:64],
-                             "st": stage.get("st") if isinstance(stage.get("st"), str) else "", "at": at, "done": done, "of": total}
+                             "st": stage.get("st") if isinstance(stage.get("st"), str) else "", "at": at, "done": done, "of": total,
+                             "box": box}
         bands.append(band)
     return bands
 

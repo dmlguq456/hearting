@@ -432,10 +432,10 @@ def claude_native_statusline(callback, environ):
     record = None
     pid = environ.get("HEARTING_STATUS_DISPLAY_PID", "")
     if pid.isdigit() and int(pid) > 1:
-        from .collectors.procscan import read_proc_start
+        from .collectors.procscan import read_proc_start, same_start
         before = read_proc_start(int(pid))
         record = session_registry.read("claude", int(pid))
-        if (not record or str(record.get("procStart")) != before or read_proc_start(int(pid)) != before):
+        if (not record or not same_start(str(record.get("procStart")), before) or read_proc_start(int(pid)) != before):
             record = None
     state = "unknown"
     if record and record.get("sessionId") == sid:
@@ -1102,6 +1102,17 @@ def stage_glyph(state):
             "done": "✓", "completed": "✓", "failed": "✕", "dead": "✕"}.get(str(state or ""), "")
 
 
+def stage_at(stages, key="st"):
+    """The one stage count every route display writes (12-01): the panel's ``execute ✕ 2/5``, Fleet's ROUTES row and its
+    popup table, the route page's stage box and the PEERS card. The stage that matters now is the first running or failed
+    one, else the first not done, else the last; ``index + 1`` of ``len(stages)`` is the count. None for no stages."""
+    marks = [stage_glyph(stage.get(key)) for stage in stages]
+    if not marks:
+        return None
+    return next((i for i, mark in enumerate(marks) if mark in ("●", "✕")),
+                next((i for i, mark in enumerate(marks) if mark != "✓"), len(marks) - 1))
+
+
 # -- messages: what this session and other sessions sent each other -----------------------
 
 _MESSAGE_FRAME = re.compile(r"^(?:\s*\[[^\]\n]{0,160}\]\s*|\s*#{1,6}\s+|\s+)")
@@ -1199,32 +1210,36 @@ def context_line_parts(percent, tokens=None, cleared_at=None, resting_since=None
 # input · ...`` / ``전달 대기 · 입력창에 글 있음 · 보내거나 지우면 받음``. ``head`` is the first word alone,
 # the part a narrow row never cuts; a row from before the reason was kept has the word alone.
 def pending_wait(row):
-    """``(whole, head)`` for a pending row that has not gone in, else None."""
-    if not isinstance(row, dict) or row.get("state") != "pending":
+    """``(whole, head)`` for a pending or held Codex row, else None."""
+    if not isinstance(row, dict) or row.get("state") not in {"pending", "queued"}:
         return None
     from .config import ui_text
     head = ui_text("peer.delivery.waiting")
     try:
         from .explorer.output import utility
-        cause = utility("peer_request").hold_words(row, ui_text)
+        request = utility("peer_request")
+        if row["state"] == "queued" and not request.codex_queue_hold(row):
+            return None
+        cause = request.hold_words(row, ui_text)
     except Exception:  # noqa: BLE001 - a display word never costs the row
+        if row["state"] == "queued":
+            return None
         cause = ""
     return (head + " · " + cause if cause else head), head
 
 
 # The sender's ledger status (peer-message `record --status`): the receiver's own
-# acknowledgement, the transport's acceptance, a failure, and `unknown`, written only
-# when the recipient could not be resolved (peer-steward), so it never arrives: `not
-# delivered`, with no age, in the caution color (it is not on its way). A `sent` message whose
-# pending row has not gone in reads `awaiting delivery` and why (``pending``), as `peer-steward show` does.
+# acknowledgement, the transport's acceptance, a failure, or `unknown`. A `sent` message
+# with a pending row, or a message with a held Codex receipt, reads `awaiting delivery` and why.
 def _message_delivery(status, at, now, pending=None):
     from .config import ui_text
     if status == "received":
         return [ui_text("fleet.session_panel.message_delivered"), "dim"]
-    if status == "sent":
+    if status == "sent" or (status == "unknown" and (pending or {}).get("state") == "queued"):
         waiting = pending_wait(pending)
         if waiting:
             return [waiting[0], "dim", waiting[1]]
+    if status == "sent":
         return [ui_text("fleet.session_panel.message_sent"), "dim"]
     if status == "failed":
         return [ui_text("fleet.session_panel.message_failed"), "lvl_r"]
@@ -1243,6 +1258,11 @@ def self_addressed(own, own_tag, harness, sid, tag):
     return bool(own_tag) and bool(tag) and str(tag).strip("[]") == str(own_tag).strip("[]")
 
 
+def pending_message_ref(record):
+    """A ledger row whose pending receipt can explain its delivery."""
+    return record.get("message_id") if record.get("status") in {"sent", "unknown"} else None
+
+
 def peer_message_rows(received, sent, tag_of, limit=8, now=None, own=None, pending_of=None, pending_limit=8):
     """The latest ``limit`` peer messages, oldest first.
 
@@ -1259,8 +1279,8 @@ def peer_message_rows(received, sent, tag_of, limit=8, now=None, own=None, pendi
     so a record already written reads the same as a new one.
 
     ``pending_of(ref)`` (11-17) gives the pending row of a sent message, read once for each of the
-    (at most ``limit``) rows that stay and whose status is still ``sent``: a row that has not gone in
-    reads ``awaiting delivery`` and why. Without it, or where it gives nothing, the word is ``sent``.
+    (at most ``limit``) rows that stay and whose status is ``sent`` or ``unknown``: a pending or held
+    Codex row reads ``awaiting delivery`` and why. Without it, the ledger's own word stands.
     Only the newest ``pending_limit`` such rows are read (a long list reads the few the eye is on).
     """
     now = time.time() if now is None else now
@@ -1286,17 +1306,17 @@ def peer_message_rows(received, sent, tag_of, limit=8, now=None, own=None, pendi
                      "kind": _text(record.get("kind"), ""), "text": _text(record.get("summary"), ""),
                      "at": record.get("at") or 0,
                      "delivery": _message_delivery(record.get("status"), record.get("at"), now),
-                     "_ref": record.get("message_id") if record.get("status") == "sent" else None})
+                     "_pending": (pending_message_ref(record), record.get("status"))})
     rows = [row for row in rows if row["text"]]
     rows.sort(key=lambda row: row["at"])
     rows = rows[-limit:]
     reads = 0
     for row in reversed(rows):
-        ref = row.pop("_ref", None)
+        ref, status = row.pop("_pending", (None, None))
         if pending_of is not None and isinstance(ref, str) and ref and reads < pending_limit:
             reads += 1
             try:
-                row["delivery"] = _message_delivery("sent", row["at"], now, pending_of(ref))
+                row["delivery"] = _message_delivery(status, row["at"], now, pending_of(ref))
             except Exception:  # noqa: BLE001 - an unreadable row reads as before
                 pass
     for row in rows:

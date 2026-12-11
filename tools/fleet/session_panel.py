@@ -3,7 +3,7 @@ import functools
 import re
 from pathlib import Path
 from .config import ui_text
-from .session_line import route_text, status_lines, _clean_model, _model_key, _effort_text, _eff_key, _percent, _level
+from .session_line import pending_wait, route_text, status_lines, _clean_model, _model_key, _effort_text, _eff_key, _percent, _level
 from .session_handle import sanitize_title
 from .token_budget import compaction_imminent
 from .render_stages import route_stage_key
@@ -371,7 +371,7 @@ def route_row(row, now=None, *, cells=None):
     """A route row's painted values (spec rules 5-7); an unreported value is left out."""
     import time
     from .session_line import (route_glyph, effort_label, gauge_parts, elapsed_text,
-                               stage_glyph, token_text, _number)
+                               stage_glyph, stage_at, token_text, _number)
     from .explorer.live import _short_capability
     now = time.time() if now is None else now
     # The producer's Fleet marker; an older cache row has only its state.
@@ -473,8 +473,8 @@ def route_row(row, now=None, *, cells=None):
             mark = stage_glyph(node.get("st"))
             flow.append(name + (" " + mark if mark else ""))
         shown["flow"] = " › ".join(flow)
-        current = next((i for i, node in enumerate(stages) if stage_glyph(node.get("st")) in {"●", "✕"}), None)
-        if current is not None:
+        current = stage_at(stages)
+        if stage_glyph(stages[current].get("st")) in {"●", "✕"}:
             shown["step"] = (sanitize_title(str(stages[current].get("name") or ""))[:32] + " "
                              + stage_glyph(stages[current].get("st")) + " " + str(current + 1) + "/" + str(len(stages)))
     return shown
@@ -502,6 +502,8 @@ def _request_delivery(row, gone=False):
     # `awaiting delivery` and why), not `sent`.
     word = {"pending": "waiting", "unverified": "sent", "queued": "delivered",
             "received": "seen"}.get(state)
+    if state == "queued" and pending_wait(row):
+        word = "waiting"
     if gone and word in ("waiting", "sent", "delivered"):
         word = "gone"
     return word
@@ -523,10 +525,11 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
     11-16 (the person: "[6c] claude opus 5.5 xhigh 이런식으로"): the other session's harness
     (the record's), and its model and effort from ``doer_of(harness, session_id)`` (a session
     value already read: ``{"model", "effort"}`` or None; nothing is collected here), painted as
-    a route's doer (:func:`doer_paint`). A session that is gone keeps its name alone.
+    a route's doer (:func:`doer_paint`). A session that is gone keeps its name alone. (12-01, the
+    person: "request 형식에 모델명은 제외하게끔 하자. 모델은 바뀔수가 있으니까. 하네스까지만 쓰면 될것
+    같네..": the panel draws the harness alone of the paint, the model and effort stay in the row.)
     """
     from .model import DONE_AFTERGLOW_MIN
-    from .session_line import pending_wait
     rows = []
     for view in views or ():
         record = view.get("record") if isinstance(view, dict) else None
@@ -558,8 +561,9 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
         other = record.get("recipient" if side == "out" else "requester") or {}
         tag = tag_of(other.get("harness"), other.get("session_id"))
         who = "[" + str(tag).strip("[]") + "]" if tag else str(other.get("name") or "")
-        # The other session as a route's doer reads (`[6c] claude Opus 5.5 xhigh`): only while it has its
-        # Fleet number; its model and effort only as far as a value already read knows them.
+        # The other session as a route's doer reads (`[6c] claude`; 12-01: the panel draws the harness alone, the
+        # model and effort stay in the paint): only while it has its Fleet number; its model and effort only
+        # as far as a value already read knows them.
         doer = {}
         if tag and other.get("harness") in ("claude", "codex", "opencode"):
             known = None
@@ -575,14 +579,14 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
             repo = known.get("repo")
             if isinstance(repo, str) and repo and repo != own_repo:
                 doer["repo"] = repo
-        delivery = _request_delivery(deliveries.get(current.get("transfer_ref")),
-                                     gone=bool(view.get("gone")))
+        delivery_row = deliveries.get(current.get("transfer_ref"))
+        delivery = _request_delivery(delivery_row, gone=bool(view.get("gone")))
         word = lambda key: ui_text("fleet.session_panel." + key)  # noqa: E731
         work = word("request_state_" + state)
         # A reserved message whose seal is not there is shown, never dropped (not confirmed).
         unconfirmed = [e for e in record.get("sending") or () if isinstance(e, dict)]
         # Folded: what this session still waits to see (a sent request not yet seen), else the work.
-        waiting = pending_wait(deliveries.get(current.get("transfer_ref"))) if delivery == "waiting" else None
+        waiting = pending_wait(delivery_row) if delivery == "waiting" else None
         delivery_text = (waiting[0] if waiting else word("request_delivery_" + delivery)) if delivery else ""
         status = (delivery_text
                   if side == "out" and state in ("open", "partial") and delivery in ("waiting", "sent", "delivered")
@@ -637,6 +641,8 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
             **({"news": True} if side == "out" and event_at is not None
                and 0 <= now - event_at < DONE_AFTERGLOW_MIN * 60 else {}),
             **({"status_head": waiting[1]} if waiting and status == waiting[0] else {}),
+            **({"delivery_held": True} if waiting and status == waiting[0]
+               and delivery_row["state"] == "queued" else {}),
             "details": details, "body": body_lines[:_REQUEST_BODY_LINES],
             "body_more": len(body_lines) > _REQUEST_BODY_LINES,
             "body_label": word("request_body"), **doer})
@@ -823,7 +829,8 @@ def memory_group(kind, topics=None):
 MEMORY_TIERS = ("durable", "working")
 MEMORY_SCOPES = ("project", "global")
 # 11-16 (panel polish 1116): the MEM section's records (the panel's `MEM_MAX`); 11-18 (the person: "MEM는 최대 최근 3개만 띄워도 되겠다"): the newest three.
-MEMORY_ITEMS = 3
+# 12-02 (the records tab; the person: "기록에 MEM, Backlog 같은거는 좀 5줄 정도"): five.
+MEMORY_ITEMS = 5
 
 
 def session_memory_items(values, now=None):
@@ -954,6 +961,8 @@ def resource_rows(value, now):
             users = [("[" + str(tag).strip("[]") + "]", "loc_repo") for tag in gpu["users"]] if busy else []
             if users:
                 row["users"] = [part for i, one in enumerate(users) for part in ((one,) if not i else ((" ", "dim"), one))]
+            # 12-08 (the folded row, one group a GPU: ``resource_gpu_brief``): its number and, on a busy GPU, who holds it.
+            row.update(resource_gpu_brief(gpu))
             gpus.append(row)
         row = {"host": [(host["name"], "loc_repo")], "gpus": gpus}
         stats = []
@@ -971,7 +980,8 @@ def resource_brief(host, stats):
     folded row after its name, its fields in the order the panel lets them in from the first: ``GPU 2/4`` (the GPUs a process runs on, of
     all), the sessions that hold them (each once, in GPU order; ``[?]`` for a busy GPU whose holder is not known), ``max 92%`` (the highest
     use the sample observed; ``max ?`` where it observed none), then ``CPU`` and ``MEM`` as the host row has them. A host with no GPU has
-    ``GPU 0/0`` and no use; no value is made up."""
+    ``GPU 0/0`` and no use; no value is made up. (12-08: the panel draws a host with GPUs as one group a GPU, ``resource_gpu_brief``; this
+    summary stands for a host with no GPU.)"""
     gpus = host["gpus"]
     fields = [[("GPU ", "dim"), ("%d/%d" % (sum(1 for gpu in gpus if gpu["busy"]), len(gpus)), "loc_repo")]]
     users = []
@@ -988,6 +998,24 @@ def resource_brief(host, stats):
         known = [gpu["util"] for gpu in gpus if gpu["util"] is not None]
         fields.append([("max ", "dim"), ("%d%%" % round(max(known)), "loc_repo")] if known else [("max ?", "dim")])
     return fields + [list(stat) for stat in stats]
+
+
+def resource_gpu_brief(gpu):
+    """12-08 (the person: "그 resources 부분에 GPU 사용량을 좀 더 상세히 표시하도록 다시 고쳐줘."; of the design's three, "접힌 줄을 GPU마다로"): the
+    two fields the folded row's group of a GPU has besides the use and the memory the open rows already carry: ``num``, the GPU's number
+    (``dim``, as its open label), and on a busy GPU ``held``, the sessions that hold it, each once, one part each (``[4f]``, ``[b2]``: the
+    panel shows the first and how many more), or ``[?]`` ``dim`` where the sample does not know whose it is. A GPU nothing runs on holds
+    nothing: no ``held``. The panel lays the groups out and writes ``?`` where the use or the memory was not observed; no value is made up
+    here."""
+    out = {"num": [("%d" % gpu["i"], "dim")]}
+    if gpu["busy"]:
+        marks = []
+        for tag in gpu["users"] or ():
+            mark = "[" + str(tag).strip("[]") + "]"
+            if mark not in marks:
+                marks.append(mark)
+        out["held"] = [(mark, "loc_repo") for mark in marks] or [("[?]", "dim")]
+    return out
 
 
 # A finished route's result row (the producer keeps the two most recent after the current
@@ -1025,11 +1053,46 @@ def route_bands(items):
                 "title": pieces(item.get("title"), 10)}
         stage = item.get("stage")
         if (isinstance(stage, dict) and isinstance(stage.get("n"), str) and all(count(stage.get(key)) for key in ("at", "done", "of"))
-                and 0 < stage["of"] and stage["done"] <= stage["of"]):
+                and 0 < stage["of"] and stage["done"] <= stage["of"] and stage["at"] < stage["of"]):
             band["stage"] = {"n": text(stage["n"], 64), "st": text(stage.get("st"), 16), "at": stage["at"], "done": stage["done"],
-                             "of": stage["of"]}
+                             "of": stage["of"], **({"box": stage["box"]} if count(stage.get("box")) else {})}
         bands.append(band)
     return bands
+
+
+def shell_rows(raw, now=None):
+    """12-08 (the person: "그 세션이 돌리는 쉘이나 명령들이 패널에 떴으면", then "작업 탭에 SHELL 상자"): the work tab's SHELL box rows
+    from the producer's ``session_shells`` (running first, a finished one for Fleet's 15 minutes). Its mark (``⠋`` running, ``✓`` exit
+    0, ``✕ <code>`` (``✕`` without one), ``◌`` unknown), its name (the description, else the redacted command, else the Codex cell),
+    its time (elapsed, or how long it took), the output's last lines and the popup's command, start time and output file.
+    12-09 (the person: "실제 쉘파일 명령어나 종류 같은 것들도 함께 표시해서 두줄 정도가 뜨게끔 해줘."): its second row's values, the kind
+    (``background``, ``Bash``, ``exec_command``, ``write_stdin``, ``exec``, ``shell``, worded; none where the producer did not tell it)
+    and, where the name is the description, the redacted command (``detail``); a name that is the command already is not repeated."""
+    import time
+    from .session_line import elapsed_text, when_text
+    now = time.time() if now is None else now
+    clean = lambda value: sanitize_title(str(value))[:320] if isinstance(value, str) else ""
+    kinds = ("background", "bash", "exec_command", "write_stdin", "exec", "shell")
+    rows = []
+    for job in raw if isinstance(raw, list) else ():
+        if not isinstance(job, dict) or job.get("state") not in ("running", "done", "unknown"):
+            continue
+        code, started = job.get("exit") if type(job.get("exit")) is int else None, job.get("started_at")
+        mark, key = {"running": ("⠋", "g_work"), "unknown": ("◌", "dim")}.get(job["state"]) or (
+            ("✕" + (" %d" % code if code else ""), "g_dead") if job.get("failed") is True or code else ("✓", "lvl_g"))
+        seconds = (job.get("elapsed_s") if job["state"] == "done" else
+                   int(now - started) if type(started) in (int, float) and started <= now else None)
+        cell, described = clean(job.get("cell")), clean(job.get("description"))
+        rows.append({"state": job["state"], "mark": mark, "mark_key": key,
+                     "name": described or clean(job.get("command"))
+                     or ui_text("fleet.session_panel.shell_cell") + (" " + cell if cell else ""),
+                     "kind": ui_text("fleet.session_panel.shell_kind_" + job["kind"]) if job.get("kind") in kinds else "",
+                     "detail": clean(job.get("command")) if described else "",
+                     "time": ("%ds" % seconds if seconds < 60 else elapsed_text(seconds // 60))
+                     if type(seconds) is int and seconds >= 0 else "",
+                     "command": clean(job.get("command")), "started": when_text(started, now), "output": clean(job.get("output")),
+                     "lines": [clean(line) for line in job.get("tail") or () if clean(line).strip()][-3:]})
+    return rows
 
 
 def presentation(values, view, harness, sid, columns, *, native_owned=(), display=None, now=None):
@@ -1114,7 +1177,29 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         # 11-15 (panel polish 1): the action under a question to answer here.
         "answer_action",
         # 11-17 (route row 5): a frame route whose two legs are done waits for the person's direction.
-        "direction_wait")}
+        "direction_wait",
+        # 12-02: the tab row's names (the panel draws `작업 │ 요청 │ 기록` when a backend sends none).
+        "tab_work", "tab_requests", "tab_records",
+        # 12-07: the steward popup's keys, lines and reasons (its title and buttons are fixed words, as a section's name).
+        "popup_steward", "steward_none", "steward_turn_on", "steward_saving", "steward_turning_off", "steward_failed",
+        *("steward_" + why for why in ("limited", "target_gone", "not_on", "not_watched", "not_released", "not_off",
+                                       "action_pending", "action_unavailable", "notice_waiting", "notice_failed")),
+        # 12-09: what a SAVE or TURN OFF came to, under the popup's buttons (sian SIAN-STEWARD-PANEL-RESULT-1209).
+        *("steward_" + what for what in ("taken_from", "kept_by", "took", "let_go", "rewatched", "clear_pending", "handed_over_to",
+                                         "limited_by", "on", "off", "off_count", "unchanged", "current_session_unverified",
+                                         "result_unread")),
+        # 12-08: the memo board popup's keys and what its edit came to.
+        "popup_board", *("board_" + what for what in ("told", "no_steward", "notice_failed", "same", "changed", "failed", "unread", "blank", "quick",
+                                         "editor_failed",
+                                         # 12-09 (part 2): a save another write held off, and one that could not be written.
+                                         "busy", "unwritten",
+                                         # 12-09: the records tab's word on a board that runs over.
+                                         "over",
+                                         # 12-10 (part 3): the count by the popup's input line (`32/60칸`).
+                                         "cells")))}
+    # 12-10 (the memo board's line keys, part 3): the keys while its input line stands (`Enter 넣기 · Esc 그만 · … · 60칸까지`).
+    from .session_board import LINE_CELLS
+    labels["popup_board_line"] = ui_text("fleet.session_panel.popup_board_line", cells=LINE_CELLS)
     # Fixed words are English in every language (spec rule 3).
     labels.update(settings="Settings", routes="route", context="context", route_line="route line", worker_box="worker box",
                   rule_motion="rule motion")
@@ -1170,9 +1255,51 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
             "model": model_line, "model_value": model, "effort_value": values.get("effort"),
             "warning": ui_text("fleet.context.compaction_imminent") if compaction_imminent(values.get("compaction_pressure")) else "",
             "routes": routes, "routes_known": raw is not None,
+            "shells": shell_rows((view.get("session_shells") or {}).get(key), now),
             "route_label": route_text(values.get("route_label") or ""),
             "title": routes[0]["title"] if routes else "", "labels": labels,
             "summary": compact_status(values, columns, native_owned),
             "session": session_status(values, max(20, columns - 4)),
             "brief": session_brief(values),
             "status": status_lines(values, max(20, columns - 4), wrap_long=True)}
+
+
+def steward_choices(harness, sid, sessions=None):
+    """The steward popup's list (12-07, panel supervision piece D): this repository's open sessions but this one (a linked
+    worktree is the same repository) and every target this session holds wherever its folder is registered now (plan
+    scene 6), a held one checked. Fleet's number is for the eye; a row is its harness and session id. ``sessions`` (a list)
+    gets the screen's rows read here: a SAVE's takeover reads them again (12-08)."""
+    from .collectors import herdr, steward
+    from .session_tags import assigned_tag
+    me, rows = (harness, sid), steward._projection_sessions()
+    if sessions is not None:
+        sessions.extend(rows)
+    repository = steward.repository_for_session(harness, sid, sessions=rows)
+    agents, seen = herdr.list_agents(), steward.end_observation()
+    evidence = getattr(steward._peer_message_module(), "steward_evidence_targets", None)
+    targets = steward.role_targets(harness, sid, sessions=rows, include_native=True)
+    held = {(str(target.get("harness") or "").lower(), target.get("session_id")) for target in targets if target.get("session_id")}
+    # An entry a person's /clear left on an old ID is the row it names now (`named_rows`): one checked row, never two.
+    held |= steward.named_rows(evidence(steward.read_markers().get(me)) if evidence else (), rows, held)
+    live = {(row.harness, row.session_id) for row in rows if row.session_id and repository
+            and steward._repository_key(row.cwd) == repository
+            and steward.session_liveness(row.harness, row.session_id, agents=agents, observation=seen) != "ended"}
+    keys = sorted((key for key in (live | held) - {me} if key[0] in ("claude", "codex", "opencode")),
+                  key=lambda key: (str(assigned_tag(*key) or "~"), key))
+    return {"steward": bool(steward.role_flag(harness, sid, sessions=rows, _targets=targets)),
+            "rows": [{"harness": h, "sid": s, "tag": assigned_tag(h, s), "held": (h, s) in held} for h, s in keys]}
+
+
+def board_stewards(cwd):
+    """The project's steward (flag) sessions, ``[(harness, sid)]``: the open sessions of the repository of ``cwd`` (a linked worktree
+    is the same repository) that hold the steward role as Fleet flags it. The memo board tells them the person's edit (12-08)."""
+    from .collectors import herdr, steward
+    rows, repository = steward._projection_sessions(), steward._repository_key(cwd)
+    agents, seen, markers, out = herdr.list_agents(), steward.end_observation(), steward.read_markers(), []
+    for row in rows:
+        key = (str(row.harness or "").lower(), row.session_id)
+        if (repository and row.session_id and key[0] in ("claude", "codex", "opencode") and key not in out
+                and steward._repository_key(row.cwd) == repository and steward.role_flag(*key, markers=markers, sessions=rows)
+                and steward.session_liveness(*key, agents=agents, observation=seen) != "ended"):
+            out.append(key)
+    return out

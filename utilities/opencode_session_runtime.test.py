@@ -976,7 +976,7 @@ assert owner['session_id'] == session, owner
 Path('resource-owner.json').write_text(json.dumps(owner))
 event('text', part={'text':'artifact: -\\nverdict: PASS\\nblocker: none'})
 event('step_finish', part={'reason':'stop'})
-""")
+""".replace('att-parent', fixture.PARENT))
         command = f.command() + ['--runtime-harness', 'opencode', '--opencode-command',
                                   shlex.join([sys.executable, str(native)])]
         result = subprocess.run(command, input='register full-run in this first turn',

@@ -336,9 +336,10 @@ class KeysTest(unittest.TestCase):
                     lists = session_status.panel_lists(root, {"path": "", "has_doc": False}, {})
                     backlog = lists["backlog"]
                     counts = dict(backlog["counts"])
+                    self.assertEqual(counts.pop("items"), backlog["total"])       # (12-02: every job, for the records tab's head)
                     if text == PLAIN:
                         self.assertEqual(counts.pop("topics"), 0)
-                        self.assertEqual(backlog["topic_rows"], [])
+                        self.assertNotIn("topic_rows", backlog)                 # (12-03: a document with no topic shows its jobs)
                     else:
                         self.assertEqual(counts.pop("topics"), 3)
                     seen.append(([item["key"] for item in backlog["items"]], backlog["total"], counts, backlog["more"], backlog["has_doc"]))
@@ -420,7 +421,7 @@ class BoardTest(unittest.TestCase):
         self.answer(doc)
         panel = self.status.panel_lists(self.root, {})["backlog"]
         self.assertEqual(panel["counts"]["topics"], 4)
-        self.assertEqual([row["text"] for row in panel["topic_rows"]], ["Shared · B", "Shared · A", "Third"])
+        self.assertEqual([row["text"] for row in panel["topic_rows"]], ["Shared · B", "Shared · A", "Third", "Left out"])   # (12-03: an unranked topic follows)
         key = panel["topic_rows"][0]["key"]
         self.node("const t={sel:" + json.dumps(key) + ",fold:new Set(),items:new Set()},bs=board.newState(b);" + r"""
 board.prepare(b,bs,t);

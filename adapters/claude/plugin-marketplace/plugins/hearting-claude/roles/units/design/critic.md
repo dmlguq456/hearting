@@ -53,13 +53,11 @@ Evaluate all six axes from observed evidence and triage findings by severity.
 
 When called before code exists there is nothing to render — do not pretend otherwise.
 Read the plan, the design handoff contract (`spec/design/05_handoff/handoff.md`), and
-the live token file, then critique the **planned** approach:
+the live token file, then critique the **planned** approach. Severity line (always
+applied; the rest of the check list is in the reference layer):
 
-1. Does planned token use honor the contract? A plan that redefines tokens with inline
-   hex/px values is a must-fix finding.
-2. Are the planned layout and components sound on the six axes?
-3. Does the plan avoid the `_design-rules.md` slop blocklist?
-4. Are empty/loading/error states planned?
+- Does planned token use honor the contract? A plan that redefines tokens with inline
+  hex/px values is a must-fix finding.
 
 Write findings to the designated plan-review log
 (`{log_dir}/_internal/plan_reviews/design_review.md`, items prefixed `[<axis>]`) for
@@ -88,6 +86,15 @@ the defaults below.
 | Responsiveness | Mobile, tablet, and desktop breakpoint behavior |
 | UX flow | Loading, error, empty, cancellation, and undo states |
 | Tone consistency | Token, font, and color consistency across components; no mixing within one component |
+
+### Plan-review branch — what to look at
+
+Default criteria for the planned approach. The severity line in the must layer names the
+fixed 🔴 case; anything that must be fixed before execution is 🔴 per Output.
+
+- Are the planned layout and components sound on the six axes?
+- Does the plan avoid the `_design-rules.md` slop blocklist?
+- Are empty/loading/error states planned?
 
 ### Output
 

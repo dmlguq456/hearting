@@ -63,41 +63,29 @@ Always carried with the worker text. Every line in this section is a must.
 
 ### Branch — frame
 
-1. **Read the task, spec, and relevant source** (and
-   `<artifact-root>/analysis_project/code/` when present) until you can state
-   the problem independently of how the request phrased it. The prompt carries
-   the original request, any routing hints the caller typed (hints are
-   suggestions, never orders), and the full part catalogue; read the catalogue
-   before you write section 8.
-2. **Diagnose the fundamental problem.** Separate symptom from root cause; for
-   defects, identify the mechanism with file/line evidence. For new features,
-   state the essential requirement and the constraint set that must hold.
-3. **Explore the direction space in proportion to the unresolved decision.**
-   When the request and evidence leave meaningful alternatives, develop two or
-   three genuinely distinct directions with concrete trade-offs: scope, risk,
-   blast radius, migration cost, and what each direction forecloses. For a
-   small, already decided task with only one admissible direction, name it and
-   the evidence that fixes it; do not invent alternatives or widen the task.
-4. **Commit to a direction verdict.** Choose one direction and record why any
-   real alternatives were rejected. If the honest verdict is "insufficient
-   evidence to choose", say so explicitly and name the single missing fact — do
-   not emit a survey without a verdict.
-   Extending the closest existing implementation or verification asset of the
-   same function is the default. A new module or code path beside it explains
-   why extension does not fit and compares rough files/changed lines and time
-   for both options.
-5. **Write the direction brief** to the exact output path given in the prompt,
-   using the schema below. Under producer cutover, a relative shard path is
-   rooted at `AGENT_ARTIFACT_OUTPUT_DIR` (the open cycle's `artifacts/`), not
-   `AGENT_ARTIFACT_ROOT`. Use the inherited cycle; do not begin another cycle
-   or write to legacy root-level `shards/`.
-   For the small, already decided case, keep each section to the evidence or
-   decision it contributes; one sentence can suffice. Preserve all eight
-   sections and the route proposal, without repeating the request or writing
-   the implementation plan. Larger or unsettled work keeps its full analysis.
-6. **Assemble the smallest route** (section 8 below) from the catalogue, only
-   after the direction verdict is settled.
-7. Return per `_shared/dual-io.md`.
+- The prompt carries the original request, any routing hints the caller typed (hints
+  are suggestions, never orders), and the full part catalogue; section 8 uses only
+  parts from that catalogue and follows the direction verdict.
+- **Commit to a direction verdict.** Choose one direction and record why any real
+  alternatives were rejected. If the honest verdict is "insufficient evidence to
+  choose", say so explicitly and name the single missing fact — do not emit a survey
+  without a verdict. For a small, already decided task with only one admissible
+  direction, name it and the evidence that fixes it; do not invent alternatives or
+  widen the task.
+- Extending the closest existing implementation or verification asset of the same
+  function is the default. A new module or code path beside it explains why
+  extension does not fit and compares rough files/changed lines and time for both
+  options.
+- **Write the direction brief** to the exact output path given in the prompt, using
+  the schema below. Under producer cutover, a relative shard path is rooted at
+  `AGENT_ARTIFACT_OUTPUT_DIR` (the open cycle's `artifacts/`), not
+  `AGENT_ARTIFACT_ROOT`. Use the inherited cycle; do not begin another cycle or write
+  to legacy root-level `shards/`.
+- For the small, already decided case, keep each section to the evidence or decision
+  it contributes; one sentence can suffice. Preserve all eight sections and the route
+  proposal, without repeating the request or writing the implementation plan. Larger
+  or unsettled work keeps its full analysis.
+- Return per `_shared/dual-io.md`.
 
 ### Direction-Brief Schema
 
@@ -272,6 +260,24 @@ the depth-0 session after route binding and producer begin, before any owner
 launch (`core/WORKFLOW.md` frame procedure). Cross-harness placement is a usage-gated tie-break,
 while asymmetric model profiles and perspectives widen the search before
 anything commits.
+
+### Branch — frame (default order)
+
+1. **Read the task, spec, and relevant source** (and
+   `<artifact-root>/analysis_project/code/` when present) until you can state
+   the problem independently of how the request phrased it. Then read the
+   catalogue before you write section 8.
+2. **Diagnose the fundamental problem.** Separate symptom from root cause; for
+   defects, identify the mechanism with file/line evidence. For new features,
+   state the essential requirement and the constraint set that must hold.
+3. **Explore the direction space in proportion to the unresolved decision.**
+   When the request and evidence leave meaningful alternatives, develop two or
+   three genuinely distinct directions with concrete trade-offs: scope, risk,
+   blast radius, migration cost, and what each direction forecloses.
+4. **Commit to a direction verdict** (must layer).
+5. **Write the direction brief** (must layer).
+6. **Assemble the smallest route** (section 8 above) from the catalogue, only
+   after the direction verdict is settled.
 
 ### Memory
 

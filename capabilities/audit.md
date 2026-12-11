@@ -53,8 +53,8 @@ unfinished children remain unresolved.
 This does not turn a negative implementation-review gate into a passing gate.
 
 Use this capability for independent inspection of completed work, including
-code and experiment provenance. Code review within an implementation/debug
-cycle stays `autopilot-code --mode audit`. Measuring new data quality or
+code and experiment provenance. Review during implementation stays the code
+route's review node or a `qa/code-review` unit. Measuring new data quality or
 reproducing an experimental failure is lab/eval; inspecting already completed
 evidence is audit. This boundary preserves both code-review capabilities.
 

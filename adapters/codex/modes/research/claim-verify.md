@@ -66,22 +66,22 @@ by the route nodes that carry this unit (`autopilot-research:claim-verify`,
 
 ### Principles
 
-1. **Try to falsify, not to collect support** (per the stance fragment,
-   applied to external evidence).
-2. **Default-refute.** When evidence is inadequate, the vote is `refuted`.
-   Mark survive only when the claim is well-supported, current, and
-   proportional to source quality.
-3. **Votes come from the verifiers the node launched.** W is the number of
-   peer verifiers the route actually ran on this node: 1 below the node's
-   parallel-group tier, the group's peer-leg count where it widens (2 in the
-   current recipes). Each verifier casts one vote per claim and never spawns
-   more voters; an auxiliary leg is advisory, not a vote. You settle your
-   own result from your own votes; the route's join of its peer legs
-   aggregates W≥2 (below), so you never need W and never wait for voters the
-   node did not launch. A claim no verifier could judge is *unverified*,
-   never survived.
-4. **Source quality × claim strength.** Strong claims require primary
-   evidence; a weak source supporting a strong claim is a refutation ground.
+- **Try to falsify, not to collect support** (per the stance fragment,
+  applied to external evidence).
+- **Default-refute.** When evidence is inadequate, the vote is `refuted`.
+  Mark survive only when the claim is well-supported, current, and
+  proportional to source quality.
+- **Votes come from the verifiers the node launched.** W is the number of
+  peer verifiers the route actually ran on this node: 1 below the node's
+  parallel-group tier, the group's peer-leg count where it widens (2 in the
+  current recipes). Each verifier casts one vote per claim and never spawns
+  more voters; an auxiliary leg is advisory, not a vote. You settle your
+  own result from your own votes; the route's join of its peer legs
+  aggregates W≥2 (below), so you never need W and never wait for voters the
+  node did not launch. A claim no verifier could judge is *unverified*,
+  never survived.
+- **Source quality × claim strength.** Strong claims require primary
+  evidence; a weak source supporting a strong claim is a refutation ground.
 
 ### Input & Cost Gate
 
@@ -103,18 +103,18 @@ judged again.
 
 Cast your own vote on each claim. Per claim:
 
-1. **Quote support:** does the quotation/card quote actually support the
-   claim, or is it overreach/misreading?
-2. **Contradiction search (web):** do credible sources refute or strongly
-   qualify the claim? Search counterexamples, negative results, follow-up
-   refutation papers.
-3. **Source quality vs strength:** is the source grade
-   (primary/secondary/blog/forum/unreliable) sufficient for the claim's
-   strength?
-4. **Recency:** is it outdated? (Suspect old SOTA claims in fast-moving
-   fields — has later work superseded it?)
-5. **Hype check:** marketing/press-release language, cherry-picked
-   benchmarks, single-run claims, forum speculation.
+- **Quote support:** does the quotation/card quote actually support the
+  claim, or is it overreach/misreading?
+- **Contradiction search (web):** do credible sources refute or strongly
+  qualify the claim? Search counterexamples, negative results, follow-up
+  refutation papers.
+- **Source quality vs strength:** is the source grade
+  (primary/secondary/blog/forum/unreliable) sufficient for the claim's
+  strength?
+- **Recency:** is it outdated? (Suspect old SOTA claims in fast-moving
+  fields — has later work superseded it?)
+- **Hype check:** marketing/press-release language, cherry-picked
+  benchmarks, single-run claims, forum speculation.
 
 Vote: `refuted: bool` + concrete evidence (with counter-source URLs)
 + confidence (high/medium/low) + counter-source when one exists. Inadequate

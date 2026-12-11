@@ -463,9 +463,10 @@ class FixOneTest(Base):
                 finally:
                     os.chmod(lock, 0o600)
                 # one new record among them: decided again and written under the store lock, once
+                # (then published under it once more, ``_publish_registered``, 12-08)
                 with self.store_lock_taken() as taken, self.file_writes(harness) as writes:
                     added = self.ids(redirect.decide(harness, asked([SINGLE, PREVIEW, MULTI])[harness]), 3)
-                self.assertEqual((added[0], added[2], len(taken), writes), (cli["id"], maps, 1, [set(added)]))
+                self.assertEqual((added[0], added[2], len(taken), writes), (cli["id"], maps, 2, [set(added)]))
                 self.done(harness)
 
     def test_the_interception_takes_the_open_same_question_before_this_registration_ended(self):

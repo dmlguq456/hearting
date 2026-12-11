@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
 from dispatch_contract import WRAPPER_PARENT_HARNESSES, process_namespace_identity
 from dispatch_completion_join import (  # noqa: E402
+    completion_match_followups,
+    completion_followup_text,
     JoinContractError,
     CompletionDeferred,
     CODEX_QUEUE_PARENT_DELIVERY,
@@ -36,7 +38,6 @@ from dispatch_completion_join import (  # noqa: E402
     wait_for_delivery_projection,
     receipt_with_stage_advance,
     validate_delivery_timing,
-    completion_followup_text,
 )
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
 import dispatch_batch_obligations as batch_obligations  # noqa: E402
@@ -510,6 +511,7 @@ class NoticeWatcher:
                     expected_sealed_batch_id=str(receipt.get("sealed_batch_id") or ""),
                 )
             if queue_socket:
+                from dispatch_notice_state import keep_claim
                 from dispatch_recipient_receipt import claimed_send_current
                 body, _legacy = self._native_notice_text(claimed, storage_key)
                 fresh_target = queue_target(
@@ -533,6 +535,18 @@ class NoticeWatcher:
                     if not claimed_send_current(self.root, storage_key, claimed,
                             self.owner, "codex", target, jobs=self.args.jobs):
                         raise CompletionError("native-queue-target-changed")
+                    if receipt.get("kind") == "notice" and not keep_claim(
+                            self.root, storage_key, claimed["delivery_id"], claimed,
+                            self.owner, jobs=self.args.jobs):
+                        fresh = pending_delivery.read(
+                            self.root, storage_key, claimed["delivery_id"])
+                        if not (fresh and fresh.get("state") == "claimed"
+                                and fresh.get("claim_owner") == self.owner):
+                            # Proven stale (keep_claim rejected it) or handed
+                            # back (deferred): never reach the queue.
+                            raise CompletionError("notice-obligation-resolved")
+                        # Unreadable evidence stays recoverable: keep_claim
+                        # left our claim untouched, so send as before.
                     prepared = pending_delivery.prepare_submission_fence(
                         self.root, storage_key, claimed["delivery_id"],
                         claim_owner=self.owner, expected_identity=fence_identity)
@@ -1199,10 +1213,9 @@ def _batch_units(root: Path, thread_id: str, members: list[dict]) -> list[tuple[
     cannot fit one queue message. The attempts counter is pinned so every sibling sidecar
     and every pass renders the same bytes for the same members."""
     members = sorted(members, key=lambda record: record["delivery_id"])
-    body = codex_queue_delivery.native_batch_unit_body(root, thread_id, members)
-    if len(body.encode("utf-8")) <= QUEUE_BODY_LIMIT or len(members) == 1:
-        legacy = codex_queue_delivery.native_batch_unit_body(root, thread_id, members, include_provider_failure=False)
-        return [(members, list(dict.fromkeys((body, legacy))))]
+    bodies = codex_queue_delivery.native_batch_unit_bodies(root, thread_id, members)
+    if len(bodies[0].encode("utf-8")) <= QUEUE_BODY_LIMIT or len(members) == 1:
+        return [(members, bodies)]
     middle = len(members) // 2
     return (_batch_units(root, thread_id, members[:middle])
             + _batch_units(root, thread_id, members[middle:]))
@@ -1263,7 +1276,7 @@ def _native_queue_delivery_once(
     if thread.get("cwd") and not isinstance(thread.get("cwd"), str):
         raise CompletionError("native-queue-thread-cwd-invalid")
     followup = completion_followup_text(receipt, jobs=str(args.jobs))
-    legacy_followup = completion_followup_text(receipt, jobs=str(args.jobs), include_provider_failure=False)
+    followups = completion_match_followups(receipt, jobs=str(args.jobs), current=followup)
     client_message_id = codex_queue_delivery.native_client_message_id(
         args.thread_id, [row.metadata.get("delivery_id", "") for row in rows])
     # The first batch read selected the queue. Re-read immediately before the
@@ -1305,7 +1318,7 @@ def _native_queue_delivery_once(
     )
     try:
         contexts = codex_queue_delivery.native_completion_bodies(
-            args.thread_id, records, receipt, followup, legacy_followup)
+            args.thread_id, records, receipt, followups)
     except Exception:  # noqa: BLE001 - malformed marker input cannot alter ACK dedupe.
         contexts = []
     acked_by = f"codex-native-queue:{client_message_id}"

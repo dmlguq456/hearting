@@ -24,7 +24,9 @@ shared-utility-deferred	artifact_spec_storage.py
 shared-utility-deferred	artifact_viewer.py
 shared-utility-deferred	artifact_workflow_group_review.py
 shared-utility-deferred	atomic_publish.py
+shared-utility-deferred	backlog.py
 shared-utility-deferred	backlog_items.py
+shared-utility-deferred	board.py
 shared-utility-deferred	campaign_title_repair.py
 shared-utility-deferred	claude_process_identity.py
 shared-utility-deferred	detached_lifetime.py
@@ -80,6 +82,7 @@ shared-utility-deferred	harness_behavior_cases_tidy_steer.py
 shared-utility-deferred	harness_behavior_cases_solo_review.py
 shared-utility-deferred	harness_behavior_cases_unit_route.py
 shared-utility-deferred	harness_behavior_cases_unit_nested.py
+shared-utility-deferred	harness_behavior_cases_unit_writes.py
 shared-utility-deferred	harness_behavior_cases_unit_continue.py
 shared-utility-deferred	harness_behavior_cases_owner_continue.py
 shared-utility-deferred	harness_behavior_cases_owner_fail.py
@@ -101,12 +104,14 @@ shared-utility-deferred	merge-line.py
 shared-utility-deferred	memory_work_labels.py
 shared-utility-deferred	opencode_context_window.py
 shared-utility-deferred	opencode_session_runtime.py
+shared-utility-deferred	opencode_tui_exit.py
 shared-utility-deferred	owner_write_advisory.py
 shared-utility-deferred	pane_ownership.py
 shared-utility-deferred	pr-chain.py
 shared-utility-deferred	gpu_execution_sandbox.py
 shared-utility-deferred	prd_readability.py
 shared-utility-deferred	prior-art.py
+shared-utility-deferred	process_row.py
 shared-utility-deferred	questions.py
 shared-utility-deferred	recovery_evidence.py
 shared-utility-deferred	recovery_history.py
