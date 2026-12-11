@@ -3147,6 +3147,16 @@ function nativeMessageTime(info) {
   return Number.isFinite(value) && value > 0 ? (value < 1e12 ? value * 1000 : value) : 0
 }
 
+// The text this courier sends for a row: the delay header fixed on the row at its
+// first send (by the python reserve/begin-write boundary) in front of the sealed
+// text, else the sealed text itself. History matching uses this same text, so a
+// late row's send and its receipt compare equal. The sealed text stays `row.text`
+// for the reserve byte check and for guidance parsing.
+function peerSendText(row) {
+  return row && typeof row.delay_header === "string" && row.delay_header
+    && typeof row.text === "string" ? row.delay_header + row.text : row?.text
+}
+
 async function pendingPeerDelivery(ctx, sid) {
   const inFlight = !!sid && pendingPeerBusy.has(sid)
   const worker = isWorkerSession()
@@ -3271,7 +3281,7 @@ async function pendingPeerDelivery(ctx, sid) {
           || !binding.duty_id.startsWith("registered-batch-")
           || binding.claim_owner !== `retained-rewake:${binding.duty_id}`
           || !path.isAbsolute(binding.jobs)) return null
-      return { text: row.text, ...binding }
+      return { text: peerSendText(row), ...binding }
     }
     const expectedNativeMessages = rows.map(expectedDispatchMessage).filter(Boolean)
     const nativeReceiptCheck = async (nativeRows, expected = []) => {
@@ -3306,7 +3316,7 @@ async function pendingPeerDelivery(ctx, sid) {
       }
       const created = Number(row.created) * 1000
       const matches = messages.filter((m) => m?.info?.sessionID === sid && m.info.role === "user"
-        && promptText(m) === row.text
+        && promptText(m) === peerSendText(row)
         && (!row.no_trailer || (nativeMessageTime(m.info) > 0
           && nativeMessageTime(m.info) >= created - 2000)))
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
@@ -3396,7 +3406,7 @@ async function pendingPeerDelivery(ctx, sid) {
       let persistenceResponseLost = false
       try {
         accepted = await bounded(client.prompt({ path: { id: sid }, query: { directory }, body: {
-          noReply: true, parts: [{ type: "text", text: claimed.text }],
+          noReply: true, parts: [{ type: "text", text: peerSendText(claimed) }],
         }}), 5000)
       } catch (error) {
         accepted = null
@@ -3410,7 +3420,7 @@ async function pendingPeerDelivery(ctx, sid) {
       const saved = pendingPeerSdkData(accepted)
       let savedInfo = saved?.info?.sessionID === sid && saved.info.role === "user"
         && typeof saved.info.id === "string" && saved.info.id
-        && promptText(saved) === claimed.text ? saved : null
+        && promptText(saved) === peerSendText(claimed) ? saved : null
       pendingPeerTrace(ctx, sid, "noReply-save", savedInfo ? "persisted-response-verified" : "persisted-response-unverified", {
         ...pendingPeerSdkMeta(accepted, sid),
         user_session_match: saved?.info?.sessionID === sid,
@@ -3424,7 +3434,7 @@ async function pendingPeerDelivery(ctx, sid) {
         let latest
         try { latest = pendingPeerSdkData(await bounded(client.messages({ path: { id: sid }, query: { directory } }))) } catch { latest = null }
         const reconciled = Array.isArray(latest) ? latest.filter((m) => m?.info?.sessionID === sid
-          && m.info.role === "user" && promptText(m) === claimed.text
+          && m.info.role === "user" && promptText(m) === peerSendText(claimed)
           && (!claimed.no_trailer || (nativeMessageTime(m.info) > 0
             && nativeMessageTime(m.info) >= Number(claimed.created) * 1000 - 2000))) : []
         pendingPeerTrace(ctx, sid, "noReply-reconcile", reconciled.length === 1 ? "one-exact-history-match" : "not-exact", {
@@ -3503,7 +3513,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     } catch { return null }
   }
   const exact = (messages, row) => messages.filter((m) => m?.info?.sessionID === sid
-    && m.info.role === "user" && promptText(m) === row.text
+    && m.info.role === "user" && promptText(m) === peerSendText(row)
     && (!row.no_trailer || (nativeMessageTime(m.info) > 0
       && nativeMessageTime(m.info) >= Number(row.created) * 1000 - 2000)))
   try {
@@ -3571,7 +3581,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       let accepted = false
       try {
         const result = await bounded(client.promptAsync({ path: { id: sid },
-          body: { parts: [{ type: "text", text: claimed.text }] } }), 5000)
+          body: { parts: [{ type: "text", text: peerSendText(claimed) }] } }), 5000)
         accepted = !!result && result.error == null && result.response?.ok !== false
       } catch {}
       messages = (await history()) || []
