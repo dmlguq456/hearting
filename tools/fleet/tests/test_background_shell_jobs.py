@@ -1217,9 +1217,11 @@ class BackgroundShellJobsTests(unittest.TestCase):
             result, _output = self.claude_result()
             stream.write((json.dumps(result).encode() + b"\n"))
         first = shell_jobs.read_claude_jobs(path, session_id="sid-a")
-        self.assertEqual(first, [])
         source_key = ("claude", os.path.abspath(path), "sid-a", None)
-        self.assertEqual(shell_jobs.source_status(path, source_key)["state"], "catching-up")
+        # Cold catch-up (12-10): ~306 KB is inside one 4 MiB chunk / 0.5 s budget,
+        # so the first tick already reaches the shell rows at the end of the file.
+        self.assertEqual(len(first), 1)
+        self.assertEqual(shell_jobs.source_status(path, source_key)["state"], "observed")
         second = []
         for _ in range(8):
             second = shell_jobs.read_claude_jobs(path, session_id="sid-a")
@@ -1238,6 +1240,119 @@ class BackgroundShellJobsTests(unittest.TestCase):
         after = shell_jobs.jsonl_delta(small, "rewrite-source")
         self.assertTrue(after["reset"])
         self.assertNotEqual(before["generation"], after["generation"])
+
+    def test_catchup_budget_patch_advances_one_chunk_per_tick(self):
+        # F2/2.4: with budget ~0 and a 128 KiB chunk, one tick advances exactly
+        # one chunk (>64 KiB, < whole file) and stays catching-up; restored
+        # constants then cover the file within a few ticks. Patching is scoped
+        # to mock.patch.object contexts so no other test sees the constants.
+        path = self.root / "budget.jsonl"
+        path.write_bytes(b'{"type":"other"}\n' * 18000)
+        size = path.stat().st_size
+        with mock.patch.object(shell_jobs, "CATCHUP_BUDGET_S", 0), \
+                mock.patch.object(shell_jobs, "CATCHUP_CHUNK_BYTES", 128 * 1024):
+            first = shell_jobs.jsonl_delta(path, "budget-source")
+            self.assertFalse(first["covered"])
+            self.assertEqual(first["offset"], 128 * 1024)
+            self.assertGreater(first["offset"], shell_jobs.MAX_READ_PER_TICK)
+            self.assertLess(first["offset"], size)
+            self.assertEqual(
+                shell_jobs.source_status(path, "budget-source")["state"], "catching-up")
+        delta = first
+        for _ in range(8):
+            delta = shell_jobs.jsonl_delta(path, "budget-source")
+            if delta["covered"]:
+                break
+        self.assertTrue(delta["covered"])
+        self.assertEqual(delta["offset"], size)
+
+    def test_catchup_seam_straddling_update_line_completes_next_tick(self):
+        # F3/2.4 seam: a task_updated line straddling a chunk boundary stays in
+        # carry (no gap, not running yet) and completes on the next tick.
+        sid, call_id, task_id, run_id = "sid-seam", "toolu-seam", "task-seam", "run-seam"
+        now = 1792463235
+        path = self.root / "claude-seam.jsonl"
+        output = self.root / "tasks" / (task_id + ".output")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.touch()
+        rows = [
+            {"type": "assistant", "session_id": sid, "timestamp": now - 35,
+             "message": {"content": [{"type": "tool_use", "name": "Bash", "id": call_id,
+                 "input": {"command": "python train.py", "run_in_background": True}}]}},
+            {"type": "user", "session_id": sid, "timestamp": now - 34,
+             "message": {"content": [{"type": "tool_result", "tool_use_id": call_id,
+                 "content": [{"type": "text", "text":
+                     "Command running in background. Output: " + str(output)}]}]}},
+            {"type": "system", "subtype": "task_started", "task_id": task_id,
+             "run_id": run_id, "tool_use_id": call_id, "is_backgrounded": True,
+             "task_type": "local_bash", "session_id": sid, "timestamp": now - 33},
+        ]
+        update = {"type": "system", "subtype": "task_updated", "task_id": task_id,
+                  "run_id": run_id, "tool_use_id": call_id, "session_id": sid,
+                  "timestamp": now, "patch": {"status": "running"}}
+        prefix = b"".join(json.dumps(r).encode() + b"\n" for r in rows)
+        chunk = 4096
+        pad_total = chunk - len(prefix) - 10
+        self.assertGreater(pad_total, 0)
+        pad_prefix = b'{"type":"other","pad":"'
+        pad_line = pad_prefix + b"x" * (pad_total - len(pad_prefix) - len(b'"}\n')) + b'"}\n'
+        self.assertEqual(len(pad_line), pad_total)
+        tail_prefix = b'{"type":"other","pad":"'
+        tail_line = tail_prefix + b"y" * (8192 - len(tail_prefix) - len(b'"}\n')) + b'"}\n'
+        # Trailing filler keeps total lag above the 64 KiB steady cap so the
+        # patched chunk/budget actually governs tick 1 and tick 2.
+        path.write_bytes(prefix + pad_line + json.dumps(update).encode() + b"\n" + tail_line * 16)
+        source_key = ("claude", os.path.abspath(path), sid, None)
+        with mock.patch.object(shell_jobs, "CATCHUP_BUDGET_S", 0), \
+                mock.patch.object(shell_jobs, "CATCHUP_CHUNK_BYTES", chunk):
+            shell_jobs.read_claude_jobs(path, session_id=sid, now=now)
+            self.assertEqual(shell_jobs.source_status(path, source_key)["state"], "catching-up")
+            jobs = shell_jobs.read_claude_jobs(path, session_id=sid, now=now)
+            self.assertEqual(jobs[0]["current_execution_state"], "running")
+            self.assertEqual(shell_jobs.source_status(path, source_key)["state"], "catching-up")
+        jobs = shell_jobs.read_claude_jobs(path, session_id=sid, now=now)
+        self.assertEqual(shell_jobs.panel_shell_rows(jobs, now=now)[0]["state"], "running")
+        self.assertEqual(shell_jobs.source_status(path, source_key)["state"], "observed")
+
+    def test_cold_catchup_first_tick_claude_running(self):
+        # 12-10 cold read: an 8 MiB history must catch up on the first tick, not
+        # after ~128 ticks of 64 KiB. Ack row included (Bash -> ack -> task_started
+        # -> task_updated) so the call is popped and source_status reaches observed.
+        sid, call_id, task_id, run_id = "sid-cold", "toolu-cold", "task-cold", "run-cold"
+        now = 1792463235
+        path = self.root / "claude-cold.jsonl"
+        output = self.root / "tasks" / (task_id + ".output")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.touch()
+        prefix = b'{"type":"other","pad":"'
+        pad_line = prefix + b"x" * (8192 - len(prefix) - len(b'"}\n')) + b'"}\n'
+        self.assertEqual(len(pad_line), 8192)
+        rows = [
+            {"type": "assistant", "session_id": sid, "timestamp": now - 35,
+             "message": {"content": [{"type": "tool_use", "name": "Bash", "id": call_id,
+                 "input": {"command": "python train.py", "run_in_background": True}}]}},
+            {"type": "user", "session_id": sid, "timestamp": now - 34,
+             "message": {"content": [{"type": "tool_result", "tool_use_id": call_id,
+                 "content": [{"type": "text", "text":
+                     "Command running in background. Output: " + str(output)}]}]}},
+            {"type": "system", "subtype": "task_started", "task_id": task_id,
+             "run_id": run_id, "tool_use_id": call_id, "is_backgrounded": True,
+             "task_type": "local_bash", "session_id": sid, "timestamp": now - 33},
+            {"type": "system", "subtype": "task_updated", "task_id": task_id,
+             "run_id": run_id, "tool_use_id": call_id, "session_id": sid,
+             "timestamp": now, "patch": {"status": "running"}},
+        ]
+        with open(path, "wb") as stream:
+            stream.write(pad_line * 1024)
+            for row in rows:
+                stream.write(json.dumps(row).encode() + b"\n")
+        jobs = shell_jobs.read_claude_jobs(path, session_id=sid, now=now)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["current_execution_state"], "running")
+        source_key = ("claude", os.path.abspath(path), sid, None)
+        self.assertEqual(shell_jobs.source_status(path, source_key)["state"], "observed")
+        panel = shell_jobs.panel_shell_rows(jobs, now=now)
+        self.assertEqual(panel[0]["state"], "running")
 
     def test_quiet_boundaries_blank_output_rotation_and_completion(self):
         path = self.root / "output.log"
