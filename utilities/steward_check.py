@@ -25,6 +25,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -71,6 +72,9 @@ _MAX_HEADLINE = 70
 # Headline or tag words that mark an open record as the user's decision, not a worker's.
 _USER_DECISION_WORDS = ("사용자 결정", "user decision")
 _USER_DECISION_TAGS = frozenset({"user-decision", "needs-user", "awaiting-user"})
+# The sender delay notice's body (peer-steward ``_ensure_sender_delay_notice``):
+# "[notice] Your peer message ref <ref> is still pending delivery; it was sent at …".
+_SENDER_DELAY_NOTICE_RE = re.compile(r"\[notice\] Your peer message ref \S+ is still pending delivery")
 
 
 # ---------------------------------------------------------------- seams / lazy modules
@@ -575,13 +579,32 @@ def _running_routes(route_ids, session_ids) -> set:
         session_notice._registry(None), route_ids, set(session_ids))
 
 
+def _is_sender_delay_notice(row: dict) -> bool:
+    """Whether ``row`` is the automatic sender delay notice for an overdue message.
+
+    That notice is prepared for the overdue message's sender with the recipient
+    recorded as its ``from``, so the runtime filter alone misses it: it is the
+    ``delay-notice:<ref>`` ref (and ``sender-delay-notice`` receipt) of a row whose
+    body says the sender's own message is still pending delivery. The ref survives
+    a delivery attempt that rewrites the receipt, so it decides first."""
+    if any(isinstance(ref, str) and ref.startswith("delay-notice:")
+           for ref in row.get("refs") or ()):
+        return True
+    if row.get("receipt") == "sender-delay-notice":
+        return True
+    text = row.get("text") or row.get("body") or ""
+    return isinstance(text, str) and bool(_SENDER_DELAY_NOTICE_RE.search(text))
+
+
 def _pending_count(module, harness: str, session_id) -> int:
     """Peer requests another session sent to ``session_id`` that it has not received yet.
 
     A runtime notice (``from.harness == "runtime"``: route completions, experiment
     finals and this check's own notice) is not a peer request: its non-delivery is the
     duty's own ``undelivered_notices``, and counting it would let the check's notice
-    become the next check's work."""
+    become the next check's work. A sender delay notice is not one either: it tells
+    this session that a message it sent is still awaiting delivery, so counting it
+    would nag the holder about its own undelivered notices forever."""
     if module is None or not session_id:
         return 0
     from peer_request import codex_queue_hold
@@ -591,7 +614,8 @@ def _pending_count(module, harness: str, session_id) -> int:
         return 0
     return len([row for row in rows or ()
                 if (row.get("state") == "pending" or codex_queue_hold(row))
-                and (row.get("from") or {}).get("harness") != "runtime"])
+                and (row.get("from") or {}).get("harness") != "runtime"
+                and not _is_sender_delay_notice(row)])
 
 
 def _observe_lab(cwds) -> dict:
