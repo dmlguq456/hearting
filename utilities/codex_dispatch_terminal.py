@@ -268,7 +268,7 @@ def _terminal_event_absent(rows, lines, harness: str) -> dict[str, object]:
         classified = classify_supervisor_rows(rows, lines, harness)
         if classified.provider_failure_kind:
             evidence["provider_failure_kind"] = classified.provider_failure_kind
-        if harness == "codex" and classified.failure_class == "capacity":
+        if harness in {"codex", "opencode"} and classified.failure_class == "capacity":
             evidence["failure_class"] = classified.failure_class
     return _result(2, "absent", "none", "-", "unchecked", "-",
                    reason="terminal-event-absent", **evidence)
