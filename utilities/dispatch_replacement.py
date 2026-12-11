@@ -2044,7 +2044,37 @@ def _completion_unobservable(node, retry_when):
     return waiting
 
 
-def _completion_unproven(route, node, marker, currency):
+def _review_input_revision_evidence(node, marker, marker_path):
+    """(producer, evidence, author) for a review whose input changed, or Nones.
+
+    The revision targets the producer node named by the review marker's
+    provenance; its evidence path comes from the producer's sibling marker
+    beside `marker_path`, and its author from the producer's recorded
+    evidence-change history when that observer was an attempt id.
+    """
+    producer = DC.review_input_producer_id(node, marker)
+    if producer is None or marker_path is None:
+        return producer, None, None
+    directory = Path(marker_path).parent
+    producer_path = directory / f"{producer}.json"
+    evidence = None
+    try:
+        producer_marker = json.loads(producer_path.read_text(encoding='utf-8'))
+        record = producer_marker.get('evidence') if isinstance(producer_marker, dict) else None
+        if isinstance(record, dict) and isinstance(record.get('path'), str):
+            evidence = record['path']
+    except (OSError, ValueError):
+        pass
+    author = None
+    for row in reversed(DC.evidence_change_history(producer_path, producer)):
+        observed_by = row.get('observed_by')
+        if isinstance(observed_by, str) and re.fullmatch(r"att-[A-Za-z0-9._:-]+", observed_by):
+            author = observed_by
+            break
+    return producer, evidence, author
+
+
+def _completion_unproven(route, node, marker, currency, marker_path=None):
     """A completed node's evidence judgement blocks reuse; retrying cannot change it.
 
     Carry the judgement and the existing supported action so the caller does
@@ -2062,8 +2092,23 @@ def _completion_unproven(route, node, marker, currency):
         error.next_step = (f"Completed node {node_id} reads {currency.state} ({currency.reason}); "
                            f"{DC.resource_stage_next_action(currency, node_id)}, then resume.")
         return error
-    action = DC.route_state_next_action(currency.reason, node_id, route.get('route_id'), node,
-                                        evidence=evidence or None)
+    if currency.reason == 'review-input-content-changed':
+        # The review's input changed after its PASS: name the producer
+        # revision that reopens it instead of a same-start retry.
+        producer, producer_evidence, author = _review_input_revision_evidence(
+            node, marker, marker_path)
+        if producer is None:
+            # No confirmed producer (e.g. a review of a sealed plan input):
+            # revising the review node itself always refuses, so keep the
+            # existing inspect guidance instead of naming that dead path.
+            action = '-'
+        else:
+            action = DC.route_state_next_action(
+                currency.reason, producer, route.get('route_id'), producer,
+                evidence=producer_evidence, producer=producer, author_attempt_id=author)
+    else:
+        action = DC.route_state_next_action(currency.reason, node_id, route.get('route_id'), node,
+                                            evidence=evidence or None)
     judged = (f"Completed node {node_id} reads {currency.state} ({currency.reason}); "
               "running the same start again cannot change that.")
     if action != '-':
@@ -2227,7 +2272,7 @@ def _reuse_snapshot(jobs, route, lines, *, proof=None, pinned=None):
         unfinished = DC.resource_stage_unsettled(currency)
         if (currency.state != 'current' and not superseded and not merge_unobservable
                 and not gates_off_edit and not reopened and not unfinished):
-            raise _completion_unproven(route, node, marker, currency)
+            raise _completion_unproven(route, node, marker, currency, marker_path=path)
         ready = DC.completion_attempt_readiness(route, node, marker, Path(jobs), registry_lines=lines)
         if ready.state != 'ready':
             raise DC.DispatchContractError('replacement-completion-unsettled', str(node['id']))
