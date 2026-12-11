@@ -2407,7 +2407,7 @@ def _topic_filter(con, topic):
         return "t.topic=?", [stored.casefold()]
     key = topic.strip().partition(":")[2].strip()
     raw = "repo:" + key
-    if raw == stored or len(raw) >= 160:
+    if raw.lower() == stored or len(raw) >= 160:
         # A legacy raw topic at the storage cap may be a clipped longer project key.
         return "t.topic=?", [stored.casefold()]
 

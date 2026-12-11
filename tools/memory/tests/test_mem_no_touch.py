@@ -111,13 +111,18 @@ class NoTouchCliTest(unittest.TestCase):
                 con.execute("INSERT INTO record_topics(record_id, topic) VALUES (?,?)", (rid, old_topic.casefold()))
             digest = json.loads(con.execute("SELECT topics FROM records WHERE id=?", (fresh,)).fetchone()[0])[0]
 
-        for query, expected in [(target, {fresh, legacy}), (other, {elsewhere}), (digest, {fresh}),
+        explicit = add("explicit", digest.upper())
+        by_digest = {fresh, explicit}
+        ids = (fresh, explicit, legacy, elsewhere, long_record, clipped)
+        for query, expected in [(target, by_digest | {legacy}), (other, {elsewhere}),
+                                (digest, by_digest), (digest.upper(), by_digest),
+                                (digest.replace("sha256", "SHA256"), by_digest),
+                                ("repo:sha256:" + digest.split(":")[-1].upper(), by_digest),
                                 (at_cap + "suffix", {long_record}), (at_cap, set())]:
             for args in [("topics", query), ("recall", marker, "--topic", query, "--no-touch")]:
                 with self.subTest(args=args):
                     result = self.run_mem(*args)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    ids = (fresh, legacy, elsewhere, long_record, clipped)
                     self.assertEqual({rid for rid in ids if rid in result.stdout}, expected)
 
     def test_wal_only_update_is_visible_without_changing_serving_files(self):

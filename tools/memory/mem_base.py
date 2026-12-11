@@ -419,7 +419,7 @@ def _normalize_capsule_list(value, *, limit=24, item_chars=160):
 # lowercase digest so it survives every install's topic normalization (160 characters, case-folded
 # de-duplication) and exchange unchanged; the record keeps its other labels as given.
 REPO_TOPIC_PREFIX = "repo:sha256:"
-_REPO_DIGEST_RE = re.compile(r"^repo:sha256:[0-9a-f]{24}$")
+_REPO_DIGEST_RE = re.compile(r"repo:sha256:[0-9a-f]{24}", re.ASCII | re.IGNORECASE)
 
 
 def repo_topic(project_key):
@@ -448,7 +448,7 @@ def canonical_repo_topics(topics):
             kind, sep, rest = item.strip().partition(":")
             if sep and kind.strip().casefold() == "repo" and rest.strip():
                 value = "repo:" + rest.strip()
-                item = value if _REPO_DIGEST_RE.match(value) else repo_topic(rest.strip())
+                item = value.lower() if _REPO_DIGEST_RE.fullmatch(value) else repo_topic(rest.strip())
         out.append(item)
     return out
 

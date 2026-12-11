@@ -304,8 +304,9 @@ it and delivers the record wherever its other labels match, so the boundary ever
 install enforces is still a project record (`scope=project`, its origin).
 
 For `mem recall --topic` and `mem topics`, use the same repository topic supplied to
-`mem add` or its stored digest. The original spelling also finds short legacy topics
-with the same case-sensitive project key.
+`mem add` or its stored digest. An explicit digest accepts upper- or lowercase
+letters on both write and lookup. Project keys keep their original case, including
+when looking up a short legacy topic.
 
 The worker answers only the kinds it knows: a single owner carries a field and no
 unit, a frame carries a unit and (today) no field, the project is always known. A
