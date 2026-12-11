@@ -1300,7 +1300,9 @@ def block_labels(editor: int) -> dict:
     labels = {key: ui_text("fleet.session_block." + key) for key in (
         *states, "choose", "choose_write", "writing", "writing_choices", "secret_writing_choices", "send", "navigate", "navigate_write",
         "text", "changed", "complete", "busy", "empty", "full", "more", "more_choose", "more_down",
-        "more_page", "more_choices", "sent", "questions", "paste_stalled", "pasting")}
+        "more_page", "more_choices", "sent", "questions", "paste_stalled", "pasting",
+        # 12-11: a question where several may be chosen (`{count}`: how many are on, filled by the editor).
+        "multi_choose", "multi_choose_on")}
     # A sent answer this window has not taken because its screen is too large to read (host `lastHold`).
     labels["hold_screen_large"] = ui_text("peer.delivery.hold_screen_large")
     # 11-28: each waiting question's row leads with the folded strip's word (`◑답 대기`, `◑ to answer`).
@@ -1339,7 +1341,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     from fleet.config import ui_text
     from fleet.session_view import observe
     from fleet.session_work import observe as observe_work, open_count, recent_memory, shown_records
-    from fleet.session_panel import MEMORY_ITEMS, presentation, request_rows, resource_rows, usage_rows
+    from fleet.session_panel import MEMORY_ITEMS, presentation, request_rows, resource_rows, resource_summary, usage_rows
     from fleet.session_line import peer_message_rows
     read_sid, read_pid, read_start, parked = _panel_read_target(harness, sid, native_pid, native_start)
     display_reads = human_wait_state.PanelQuestionReads(PeerReadContext())
@@ -1565,10 +1567,18 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     panel["peers"] = peer_groups((view.get("session_peers") or {}).get(harness + "\0" + read_sid), tag, harness)
     # 11-18: the RESOURCES section (the compute hosts' CPU, memory and GPU use and the numbers of the sessions that hold a GPU): the
     # sample the shared producer already took, in the cache read above (no read of its own).
+    # (12-11: a host whose GPU values were not read carries its one word why, `note`; `resources_summary` is the one row the section keeps
+    # where the panel has no room for its hosts.)
+    # 12-11: the sample's age is counted at the producer's pass that carried it (the projection's `observed_at`), not at this read: a
+    # projection is only shown while it is fresh (`cached_view`, or a late producer's `late_route_view`), so RESOURCES no longer goes
+    # before the rest of it while the producer is slow to write the next one.
+    observed = view.get("observed_at")
+    sampled_now = observed if isinstance(observed, (int, float)) and not isinstance(observed, bool) else time.time()
     panel["resources"] = [{"host": styled(row["host"]), "stats": [styled(item) for item in row["stats"]],
                            "gpus": [{name: styled(parts) for name, parts in gpu.items()} for gpu in row["gpus"]],
-                           "brief": [styled(item) for item in row["brief"]]}
-                          for row in resource_rows(view.get("resources"), time.time())]
+                           "brief": [styled(item) for item in row["brief"]], **({"note": styled(row["note"])} if row.get("note") else {})}
+                          for row in resource_rows(view.get("resources"), sampled_now)]
+    panel["resources_summary"] = styled(resource_summary(view.get("resources"), sampled_now)) if panel["resources"] else []
     for request in panel["requests"]:
         # Painted as a route's doer is: the same harness, model and effort keys.
         request["paint"] = route_paint(request)
@@ -1793,12 +1803,18 @@ def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
     wait for its launcher) is let go ``before=`` it, judged under the grant lock while this one's claim (``taker=``) still stands
     there. ``[(harness, sid, notice)]``: one per steward shown. ``seen`` (12-09, the panel's lines), filled when given:
     ``{target: {"took-over" | "newer": {steward shown: None}}}``, each release that let that steward go or that it kept, chosen
-    again since (``newer``: an entry of its since; ``rewatched``: a watch it armed since)."""
+    again since (``newer``: an entry of its since; ``rewatched``: a watch it armed since). A claim an entry makes under an
+    old ID of a target's row (a person's /clear, before its first prompt or since its lineage left that window) is on that
+    row (`join_old_ids`, 12-11)."""
     from fleet.collectors import steward as fleet
     from fleet.config import ui_text
     from fleet.session_tags import assigned_tag
-    table, me, told = {}, (harness, sid), {}
-    fleet.role_targets(harness, sid, sessions=screen, include_native=True, _claims=table)
+    table, me, told, joined = {}, (harness, sid), {}, screen
+    markers, relations = fleet.read_markers(), fleet.read_relations()  # one read for the join and the claims
+    with contextlib.suppress(Exception):  # unread, the screen's own join (as before)
+        joined = fleet.join_old_ids(screen, markers, relations)
+    fleet.role_targets(harness, sid, markers=markers, sessions=joined, include_native=True, _relations=relations,
+                       _claims=table)
     for target in chosen:
         claims = table.get(target, ())
         mine = max((claim for claim in claims if claim[1] == me), key=lambda claim: claim[0], default=None)
@@ -1851,13 +1867,15 @@ def _panel_board(binding, request):
     and the person's copy of it beside the board; ``save`` writes the copy's text only over the board it was read from (``sign``),
     else answers ``changed`` and writes nothing (the copy stays). A save tells each steward of the project once, by the steward
     popup's path, the changed lines alone (``stewards``: how many, in every save's answer; ``changed``: how many lines). An agent's
-    own edit is a file edit and tells no one."""
+    own edit is a file edit and tells no one. 12-10 (sian SIAN-PANEL-BOARD-SKIM-1209 §3.6, part 3): ``line`` is the popup's `a`, `c`,
+    `x` and `u` on one line (``session_board.line_edit``: the command's own line edits), each write told to each steward once, that
+    one line (what was done, its part and words); ``note`` is the one line the popup says over its list."""
     import contextlib
     import io
     import time
     named = _status_request({"cwd": request.get("cwd"), "routes": []})
     step = request.get("step")
-    if named is None or step not in ("open", "save"):
+    if named is None or step not in ("open", "save", "line"):
         return {"ok": False, "reason": "invalid-board"}
     registry_root()
     from fleet import session_board, session_panel, session_status
@@ -1866,6 +1884,19 @@ def _panel_board(binding, request):
         return {"ok": False, "reason": "no-status"}
     if step == "open":
         return session_board.open_board(root)
+    if step == "line":
+        done = session_board.line_edit(root, named[0], request.get("line"))
+        if not done.get("ok") or done["what"] == "open":
+            return {**done, **({} if done.get("ok") else {"note": session_board.line_note(done)})}
+        # (written: each steward is told this one line, once; a refusal or a line changed meanwhile tells no one)
+        stewards, lost = session_panel.board_stewards(named[0]), False
+        if stewards:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                steward = _peer_message("peer-steward.py")
+            steward._current_session_identity = lambda: (binding["sid"], binding["harness"])
+            lost = _tell(steward, [(h, s, session_board.line_notice(done)) for h, s in stewards], "board-panel")
+        return {**done, "changed": len(done.get("changed") or []), "stewards": len(stewards), "lost": lost,
+                "note": session_board.line_note(done, len(stewards), lost)}
     text = session_board.read_copy(root, request.get("copy"))
     if text is None:
         return {"ok": False, "reason": "invalid-board"}
@@ -2002,6 +2033,8 @@ def popup_rows(grid, *, colors=256, no_color=False):
 
 POPUP_ANSWER_BYTES = 60 * 1024    # what a table's answer may weigh: the host reads 64 KB of one, and an answer past it is no table
 BACKLOG_ANSWER_BYTES = 200 * 1024   # what the backlog's list answer may weigh (its titles only; the host reads 256 KiB of an answer): 500 titles stand whole
+HOST_ANSWER_BYTES = 256 * 1024      # what the host reads of one answer (host.cjs `readAction`)
+BOARD_RIDE_BYTES = 16 * 1024        # kept free under it for what rides on the board's list past its weighing (`measure`, about 5 KB)
 
 
 def _popup_table(kind, rows, styles, hits, total, *, colors, no_color, **extra):
@@ -2252,7 +2285,15 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
             # (12-09: the memo board's list is of a board of 48 KiB at most, and holds the whole words of every item it cut: it may weigh
             # what the backlog's may)
             listed = {**result, "list": entries_of(listing)}
-            if weight(listed) <= (BACKLOG_ANSWER_BYTES if board else POPUP_ANSWER_BYTES):
+            if board:
+                # (12-10, the review of #2242 B 🔴2: the board's list is weighed as it was before its line keys, without what points them
+                # at a part's head and at an item's detail lines (a head's `key`, `check`), which ride past the weighing within what the
+                # host reads; a board so long that they would not fit is listed as before, its heads and those items then not for `c`)
+                bare = {**listed, "list": [{k: v for k, v in e.items() if k != "check" and not (k == "key" and str(v).startswith("h:"))}
+                                           for e in listed["list"]]}
+                if weight(bare) <= BACKLOG_ANSWER_BYTES:
+                    return listed if weight(listed) <= HOST_ANSWER_BYTES - BOARD_RIDE_BYTES else bare
+            elif weight(listed) <= POPUP_ANSWER_BYTES:
                 return listed
         forget()
     runs = lay(rows + (later() if later else []))
@@ -2384,7 +2425,13 @@ def _panel_popup(binding, request):
     colors, no_color = _paint_mode()
     harness, sid = binding["harness"], binding["sid"]
     if kind in ("status", "backlog", "board"):
-        return _status_popup(binding, request, columns, colors, no_color, kind)
+        answer = _status_popup(binding, request, columns, colors, no_color, kind)
+        if kind == "board" and request.get("part") == "list" and request.get("measure") is True and answer.get("ok"):
+            # (12-10: what the board's input line counts and drops by, the backend's own, asked once and kept by the host; it rides on
+            # the list's answer past its weighing, so a list that fits stands whatever it adds: the review of #2242 🔴2)
+            from fleet import session_board
+            answer = {**answer, "measure": session_board.measure()}
+        return answer
     if kind == "now":
         return _now_popup(binding, request, columns, colors, no_color)
     opened = request.get("open") if isinstance(request.get("open"), str) and len(request["open"]) <= 64 else ""
@@ -2583,6 +2630,18 @@ def _backend_operation(request: dict) -> dict:
         owner = process(claim.get("pid"))
         if not owner or owner["start"] != claim.get("start"):
             return {"ok": False, "reason": "claimant-unavailable"}
+        # Fix the late-delivery header on the row before sending, so this payload and
+        # every retry/reuse of the row carry the same text.
+        try:
+            with peer.pending_lock(request.get("ref")):
+                current = peer._read_pending(request.get("ref"))
+                if current and current.get("rpc_claim") == claim:
+                    fixed = peer._fix_delay_header(current)
+                    if fixed != current:
+                        peer._save_pending(fixed)
+                    row = fixed
+        except (BlockingIOError, OSError, ValueError, TypeError):
+            pass
         text = peer.pasted_text(row)
         if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 32768
                 or any(ord(c) < 32 and c not in "\n\t" or ord(c) == 127 for c in text)):

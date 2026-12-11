@@ -644,13 +644,24 @@ _ENVELOPE_CLOSE = "</cross-session-message>"
 _PEER_TRAILER_LINE = re.compile(r"\((?:peer|runtime)-from:[^\n]*\)[ \t]*")
 # ``runtime_turn_source`` rescans from every opener, so it judges only a row with a handful of them.
 _RUNTIME_OPENER = re.compile(r"<(?:task-notification|subagent|agent-message|system-reminder|shell)")
+# Claude's introduction of an ``<agent-message>`` turn, word for word: what the person adds to it is theirs.
+_AGENT_INTRO = "Another Claude session sent a message:"
+_LOOSE_INTRO = re.compile(r"\s*Another Claude session sent a message([^\n:]*):")
+# Its fixed closing paragraph (as ``runtime_turn_source`` reads it), bounded so a long line is not rescanned.
+_AGENT_NOTE = re.compile(r'\s*That "other Claude session" is an agent working inside this same session\b'
+                         r"[^\n]{0,600}?that's permission laundering\.")
+# Blocks whose two edges the runtime writes, by opener: their closer.
+_BLOCK_OPEN = re.compile(r"<(cross-session-message|agent-message|pasted_content)\b")
+_BLOCK_CLOSE = {"cross-session-message": _ENVELOPE_CLOSE, "agent-message": "</agent-message>",
+                "pasted_content": "</pasted_content"}
+_PASTE_OPEN = re.compile(r'<pasted_content id="([^"\r\n]+)">')
 
 
 def _peer_row(text: str) -> bool:
     """True only when the whole user row is another session's or the runtime's: one complete cross-session
     envelope, a display form (a body ending in its ``— [d4]`` tail), a body ending in the
     sender trailer, Claude's ``<agent-message>`` turn alone, or one paste wrapper holding such a row.
-    One linear look, no scan for pieces: a row with any words of the person's own stays ``[user]``."""
+    One linear look, no scan for pieces: a row with any words of the person's own is not wholly peer."""
     body = text.strip()
     wrapped = session_tidy._PROMPT_PASTE_BLOCK.fullmatch(body)
     if wrapped:
@@ -663,13 +674,67 @@ def _peer_row(text: str) -> bool:
     return (re.fullmatch(_rt._DISPLAY_TAIL_LINE, last) is not None
             or _PEER_TRAILER_LINE.fullmatch(last) is not None
             or ("<agent-message" in body and len(_RUNTIME_OPENER.findall(body)) <= 8
-                and session_tidy.runtime_turn_source(body) == "peer"))
+                and session_tidy.runtime_turn_source(body) == "peer" and _exact_intro(body)))
+
+
+def _exact_intro(body: str) -> bool:
+    """Claude's introduction, when the turn has one, carries no word of the person's (``runtime_turn_source``
+    takes any words before its colon as framing)."""
+    loose = _LOOSE_INTRO.match(session_tidy._RUNTIME_BLOCK.sub("", body))
+    return not loose or not loose.group(1)
+
+
+def _row_parts(text: str) -> list:
+    """``(is_peer, piece)`` of a user row that is not wholly peer, in its order.  Only a block whose two
+    edges the runtime wrote is another session's: a complete cross-session envelope, Claude's
+    ``<agent-message>`` with its exact introduction and closing paragraph, or a paste holding a whole peer
+    row.  The words around them stay the person's.  One forward look, never into a block: an opener without
+    its own closer, or with another of its kind before it, ends the look and the rest stays the person's."""
+    spans, at, pos = [], 0, 0
+    while True:
+        found = _BLOCK_OPEN.search(text, pos)
+        if not found:
+            break
+        kind, start = found.group(1), found.start()
+        inner = text.find(">", found.end()) + 1
+        close = text.find(_BLOCK_CLOSE[kind], inner) if inner else -1
+        if close < 0 or text.find("<" + kind, found.end(), close) >= 0:
+            break
+        end, peer = close + len(_BLOCK_CLOSE[kind]), True
+        if kind == "pasted_content":
+            opener = _PASTE_OPEN.fullmatch(text, start, inner)
+            shut = opener and next((s for s in (">", f' id="{opener.group(1)}">') if text.startswith(s, end)), None)
+            if not shut:
+                break
+            end, peer = end + len(shut), _peer_row(text[inner:close])
+        elif kind == "agent-message":
+            head = len(text[at:start].rstrip()) + at - len(_AGENT_INTRO)
+            if head >= at and text.startswith(_AGENT_INTRO, head) and (head == at or text[head - 1] == "\n"):
+                start = head
+            note = _AGENT_NOTE.match(text, end)
+            end = note.end() if note else end
+        if peer:
+            spans += [(False, at, start), (True, start, end)]
+            at = end
+        pos = end
+    spans.append((False, at, len(text)))
+    parts: list = []
+    for peer, lo, hi in spans:
+        if not text[lo:hi].strip():
+            continue
+        if parts and parts[-1][0] == peer:      # blocks side by side read as one line
+            parts[-1][2] = hi
+        else:
+            parts.append([peer, lo, hi])
+    return [(peer, text[lo:hi].strip()) for peer, lo, hi in parts] or [(False, text)]
 
 
 def _dialogue_line(role: str, text: str, peer: bool = False) -> str:
-    """One tidy-input line.  ``peer`` (the tidy input only; Fleet's views keep ``[user]``) tags a user
-    row that is wholly another session's ``[peer]``."""
-    role = "peer" if peer and role == "user" and _peer_row(text) else role
+    """The tidy-input line(s) of one row.  ``peer`` (the tidy input only; Fleet's views keep ``[user]``) tags
+    another session's words in a user row ``[peer]`` and keeps the person's own ``[user]``, in their order."""
+    if peer and role == "user":
+        parts = [(True, text)] if _peer_row(text) else _row_parts(text)
+        return "\n".join(f"[{'peer' if mine else 'user'}] {piece}" for mine, piece in parts)
     return f"[{role}] {text}" if role else text
 
 

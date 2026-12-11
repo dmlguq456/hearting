@@ -27,6 +27,12 @@ MAX_COMMAND = 120
 # every regex pass is bounded by it however a shape costs (12-08, #2218).
 MAX_SUMMARY_INPUT = 2048
 MAX_READ_PER_TICK = 64 * 1024
+# Cold catch-up (12-10): when a reader starts far behind EOF, one tick reads
+# chunk after chunk until the entry-size snapshot is covered or the monotonic
+# budget expires (checked after each chunk, so at least one chunk advances).
+# Steady-state increments stay a single MAX_READ_PER_TICK read.
+CATCHUP_CHUNK_BYTES = 4 * 1024 * 1024
+CATCHUP_BUDGET_S = 0.5
 MAX_PARTIAL_JSON_LINE = 1024 * 1024
 MAX_RETAINED_TASKS = 1024
 MAX_PENDING_CALLS = 512
@@ -220,84 +226,181 @@ def jsonl_delta(path, cache_key, *, max_bytes=MAX_READ_PER_TICK):
     Cold readers start at byte zero and advance over later ticks. Rotation or
     truncation starts a new generation; no tail-only read silently loses an open
     task. The caller owns its reduced records and must reset them on ``reset``.
+
+    ``max_bytes`` caps one steady-state increment. When this reader is far
+    behind the entry-size snapshot, catch-up reads ``CATCHUP_CHUNK_BYTES``
+    chunks until the snapshot is covered or ``CATCHUP_BUDGET_S`` (monotonic,
+    checked after each chunk) expires; the entry snapshot stops at the size
+    seen on entry, so growth during the read lands in the next tick. All
+    chunks read from one pinned fd (entry ``fstat`` stamp/size fixed), so a
+    rename mid-loop cannot splice two generations into one stream; the next
+    tick sees the stamp change and resets. An in-place rewrite (same inode,
+    e.g. copytruncate) during the loop is usually caught after the loop by
+    comparing the head 256 bytes against the entry snapshot: on mismatch
+    the whole tick is discarded (``lines=[]``, ``reset=True``, cursor
+    rewound) and the next tick re-reads the new generation from byte zero;
+    append-only growth never changes the head, so this cannot false-trigger
+    on appends alone. Lines are delivered in file order and, apart from
+    the narrow window below, exactly once: a failed chunk, boundary, or
+    head-recheck read keeps the cursor at the last good end with the stored
+    boundary refreshed to that end (from bytes already read), so the next
+    tick does not mistake the failure for a generation change, and
+    already-processed lines are returned with that read's ``unavailable``
+    state. The remaining window: a same-inode rewrite that overlaps a
+    chunk/boundary/head-recheck read failure, or lands between the head
+    recheck and the boundary re-read, can splice the two generations into
+    one tick (to be delivered or discarded with it) or store the new
+    generation's boundary under the old generation's cursor, so exactly-once
+    delivery is not guaranteed for a rewrite concurrent with those reads;
+    a replacement whose first 256 bytes match the old generation likewise
+    passes the head comparison.
     """
     identity = (str(cache_key), os.path.abspath(path))
     try:
-        st = os.stat(path)
-        stamp = (st.st_dev, st.st_ino)
-        size = st.st_size
+        fd = os.open(path, os.O_RDONLY)
     except OSError as exc:
         return {"lines": [], "state": "unavailable", "reason": type(exc).__name__,
                 "reset": False, "covered": False, "source": identity,
                 "generation": None}
-    state = _STREAMS.get(identity)
-    reset = not isinstance(state, dict) or state.get("stamp") != stamp or size < state.get("offset", 0)
-    if isinstance(state, dict) and not reset and state.get("offset", 0) > 0:
+    try:
         try:
-            with open(path, "rb") as stream:
-                boundary_start = max(0, state["offset"] - 256)
-                stream.seek(boundary_start)
-                boundary = stream.read(state["offset"] - boundary_start)
-            reset = boundary != state.get("boundary", b"")
+            st = os.fstat(fd)
         except OSError as exc:
             return {"lines": [], "state": "unavailable", "reason": type(exc).__name__,
                     "reset": False, "covered": False, "source": identity,
-                    "generation": state.get("generation")}
-    if reset:
-        revision = state.get("revision", 0) + 1 if isinstance(state, dict) else 0
-        state = {"stamp": stamp, "offset": 0, "carry": b"", "read_error": None,
-                 "revision": revision, "boundary": b""}
-    start = state["offset"]
-    end = min(size, start + max(1, int(max_bytes)))
-    try:
-        with open(path, "rb") as stream:
-            stream.seek(start)
-            data = stream.read(end - start)
-        if len(data) != end - start:
-            raise OSError("short-read")
-    except OSError as exc:
-        state["read_error"] = type(exc).__name__
-        _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
-        return {"lines": [], "state": "unavailable", "reason": state["read_error"],
-                "reset": reset, "covered": False, "source": identity,
-                "generation": stamp}
-    state["read_error"] = None
-    state["offset"] = end
-    raw = state["carry"] + data
-    pieces = raw.split(b"\n")
-    state["carry"] = pieces.pop() if pieces else raw
-    lines = []
-    for item in pieces:
-        if not item:
-            continue
+                    "generation": None}
+        stamp = (st.st_dev, st.st_ino)
+        size = st.st_size
+        state = _STREAMS.get(identity)
+        reset = not isinstance(state, dict) or state.get("stamp") != stamp or size < state.get("offset", 0)
+        if isinstance(state, dict) and not reset and state.get("offset", 0) > 0:
+            try:
+                boundary_start = max(0, state["offset"] - 256)
+                boundary = os.pread(fd, state["offset"] - boundary_start, boundary_start)
+            except OSError as exc:
+                return {"lines": [], "state": "unavailable", "reason": type(exc).__name__,
+                        "reset": False, "covered": False, "source": identity,
+                        "generation": state.get("generation")}
+            reset = boundary != state.get("boundary", b"")
+        if reset:
+            revision = state.get("revision", 0) + 1 if isinstance(state, dict) else 0
+            state = {"stamp": stamp, "offset": 0, "carry": b"", "read_error": None,
+                     "revision": revision, "boundary": b""}
+        start = state["offset"]
         try:
-            row = json.loads(item.decode("utf-8", "replace"))
-        except (ValueError, TypeError):
-            state["gap"] = state.get("gap") or "malformed-json-line"
-            continue
-        if isinstance(row, dict):
-            lines.append(row)
-    if len(state["carry"]) > MAX_PARTIAL_JSON_LINE:
-        state["carry"] = b""
-        state["gap"] = state.get("gap") or "partial-json-line-exceeds-limit"
-    try:
-        with open(path, "rb") as stream:
+            entry_head = os.pread(fd, min(256, size), 0) if size > 0 else b""
+        except OSError as exc:
+            state["read_error"] = type(exc).__name__
+            _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+            return {"lines": [], "state": "unavailable", "reason": state["read_error"],
+                    "reset": reset, "covered": False, "source": identity,
+                    "generation": (stamp[0], stamp[1], state["revision"])}
+        # Last <=256 bytes ending at the cursor, carried across chunks so a
+        # failed chunk/boundary read can refresh the stored boundary from
+        # bytes already read instead of leaving it stale.
+        stream_tail = state.get("boundary", b"") if start > 0 else b""
+        budget = max(1, int(max_bytes))
+        catchup = size - start > budget
+        chunk_bytes = CATCHUP_CHUNK_BYTES if catchup else budget
+        deadline = time.monotonic() + CATCHUP_BUDGET_S if catchup else None
+        offset = start
+        lines = []
+        state["read_error"] = None
+        while offset < size:
+            chunk_end = min(size, offset + max(1, int(chunk_bytes)))
+            expected = chunk_end - offset
+            try:
+                data = b""
+                while len(data) < expected:
+                    part = os.pread(fd, expected - len(data), offset + len(data))
+                    if not part:
+                        break
+                    data += part
+                if len(data) != expected:
+                    raise OSError("short-read")
+            except OSError as exc:
+                state["read_error"] = type(exc).__name__
+                state["boundary"] = stream_tail
+                _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+                return {"lines": lines, "state": "unavailable", "reason": state["read_error"],
+                        "reset": reset, "covered": False, "source": identity,
+                        "generation": (stamp[0], stamp[1], state["revision"])}
+            raw = state["carry"] + data
+            pieces = raw.split(b"\n")
+            state["carry"] = pieces.pop() if pieces else raw
+            for item in pieces:
+                if not item:
+                    continue
+                try:
+                    row = json.loads(item.decode("utf-8", "replace"))
+                except (ValueError, TypeError):
+                    state["gap"] = state.get("gap") or "malformed-json-line"
+                    continue
+                if isinstance(row, dict):
+                    lines.append(row)
+            if len(state["carry"]) > MAX_PARTIAL_JSON_LINE:
+                state["carry"] = b""
+                state["gap"] = state.get("gap") or "partial-json-line-exceeds-limit"
+            offset = chunk_end
+            state["offset"] = offset
+            stream_tail = (stream_tail + data)[-256:]
+            if not catchup or offset >= size:
+                break
+            if time.monotonic() >= deadline:
+                break
+        if entry_head:
+            head_error = None
+            try:
+                current_head = os.pread(fd, len(entry_head), 0)
+            except OSError as exc:
+                current_head = None
+                head_error = type(exc).__name__
+            if head_error is not None:
+                # A transient failure of the head re-read alone is not a
+                # generation change: keep this tick's lines and the cursor
+                # at the last good end, with the boundary refreshed from
+                # the bytes already read (as on a chunk/boundary failure),
+                # so the next tick neither resets nor re-delivers.
+                state["read_error"] = head_error
+                state["boundary"] = stream_tail
+                _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+                return {"lines": lines, "state": "unavailable", "reason": head_error,
+                        "reset": reset, "covered": False, "source": identity,
+                        "generation": (stamp[0], stamp[1], state["revision"])}
+            if current_head != entry_head:
+                # Same-inode rewrite mid-loop spliced two generations into
+                # this tick's stream. Discard the tick whole and rewind;
+                # the next tick re-reads the current generation from zero.
+                state["offset"] = 0
+                state["carry"] = b""
+                state["boundary"] = b""
+                state["revision"] = state.get("revision", 0) + 1
+                state.pop("gap", None)
+                _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+                return {"lines": [], "state": "partial",
+                        "reason": "source-rewritten-during-read",
+                        "reset": True, "covered": False, "offset": 0, "size": size,
+                        "source": identity,
+                        "generation": (stamp[0], stamp[1], state["revision"])}
+        end = offset
+        try:
             boundary_start = max(0, end - 256)
-            stream.seek(boundary_start)
-            state["boundary"] = stream.read(end - boundary_start)
-    except OSError as exc:
-        state["read_error"] = type(exc).__name__
+            state["boundary"] = os.pread(fd, end - boundary_start, boundary_start) if end > boundary_start else b""
+        except OSError as exc:
+            state["read_error"] = type(exc).__name__
+            state["boundary"] = stream_tail
+            _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+            return {"lines": lines, "state": "unavailable", "reason": state["read_error"],
+                    "reset": reset, "covered": False, "source": identity,
+                    "generation": (stamp[0], stamp[1], state["revision"])}
         _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
-        return {"lines": lines, "state": "unavailable", "reason": state["read_error"],
-                "reset": reset, "covered": False, "source": identity,
+        return {"lines": lines, "state": "partial" if state.get("gap") else "observed",
+                "reason": state.get("gap"),
+                "reset": reset, "covered": end >= size and not state["carry"],
+                "offset": end, "size": size, "source": identity,
                 "generation": (stamp[0], stamp[1], state["revision"])}
-    _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
-    return {"lines": lines, "state": "partial" if state.get("gap") else "observed",
-            "reason": state.get("gap"),
-            "reset": reset, "covered": end >= size and not state["carry"],
-            "offset": end, "size": size, "source": identity,
-            "generation": (stamp[0], stamp[1], state["revision"])}
-
+    finally:
+        os.close(fd)
 
 def source_status(path, cache_key):
     """Describe exact source coverage without interpreting a miss as no jobs."""
@@ -1744,7 +1847,20 @@ def _fd_is_writer(pid, output_path):
 
 
 def correlate_output_writers(job, candidates, *, namespace=None, root_pid=None):
-    """Bind a job only to a writable FD on an exact, identity-checked descendant."""
+    """Bind a job only to a writable FD on an exact, identity-checked descendant.
+
+    The candidate itself is preferred, but a verified ancestor in its chain
+    (root excluded) that holds the writable FD also counts: a wrapping shell
+    (``zsh -c 'cmd > out'``) keeps the session's output file on its own stdout
+    while the inner command's stdout is redirected elsewhere, so the leaf
+    candidate never holds it. Every ancestor tested here passed the same
+    start-time and namespace checks as the candidate above. Matches are
+    folded before counting: one (pid, start) reached through several
+    candidates is a single writer, and any leaf holding the file itself
+    outranks ancestor matches (also across candidates, so a pipeline stage
+    that never holds the file cannot re-count the wrapper above the stage
+    that does); ancestor matches count only when no leaf holds it.
+    """
     path = job.get("output_path") if isinstance(job, dict) else None
     if not isinstance(path, str) or not path:
         return {"process_state": "unknown", "process_reason": "no-exact-output-writer-locator"}
@@ -1756,8 +1872,15 @@ def correlate_output_writers(job, candidates, *, namespace=None, root_pid=None):
         namespace = namespace.value
     if not isinstance(namespace, str) or not namespace:
         return {"process_state": "unknown", "process_reason": "parent-pid-namespace-unavailable"}
-    matched = []
+    leaf_writers = {}
+    ancestor_writers = {}
     observation_gaps = []
+
+    def writer_identity(candidate, chain_pid, chain_start, namespace_value):
+        return {"pid": chain_pid, "start": chain_start,
+                "namespace": namespace_value,
+                "observer_context": _observer_context().value,
+                "ancestry": candidate.get("ancestry")}
     for candidate in candidates or ():
         if not isinstance(candidate, dict) or candidate.get("ownership_verified") is not True:
             continue
@@ -1797,11 +1920,46 @@ def correlate_output_writers(job, candidates, *, namespace=None, root_pid=None):
                 value.value != namespace for value in ancestry_namespaces):
             observation_gaps.append("candidate-namespace-mismatch")
             continue
-        if _fd_is_writer(pid, path):
-            matched.append({"pid": pid, "start": str(start),
-                            "namespace": current_namespace.value,
-                            "observer_context": _observer_context().value,
-                            "ancestry": candidate.get("ancestry")})
+        # Chain deepest-first: the candidate, then its verified ancestors
+        # (excluding the session root at ancestry[0]). A wrapping shell can
+        # be the only process holding the output file writable.
+        chain = [(pid, str(start))]
+        for item in reversed(ancestry[1:-1]):
+            anc_pid = item.get("pid") if isinstance(item, dict) else None
+            anc_start = item.get("start") if isinstance(item, dict) else None
+            if not anc_pid or not anc_start:
+                observation_gaps.append("ancestry-start-unavailable")
+                continue
+            anc_observation = _observe_proc_value(anc_pid, "start")
+            if anc_observation.state != "observed":
+                observation_gaps.append("ancestry-start-" + anc_observation.state + ":" +
+                                        str(anc_observation.reason))
+                continue
+            if anc_observation.value != str(anc_start):
+                observation_gaps.append("ancestry-generation-mismatch")
+                continue
+            chain.append((anc_pid, anc_observation.value))
+        # Fold matches per tier instead of per candidate: the same
+        # (pid, start) reached through several candidates is one writer,
+        # and a leaf holding the file itself (chain[0], deepest first)
+        # outranks ancestor matches found through any candidate.
+        leaf_pid, leaf_start = chain[0]
+        if _fd_is_writer(leaf_pid, path):
+            leaf_writers.setdefault(
+                (leaf_pid, leaf_start),
+                writer_identity(candidate, leaf_pid, leaf_start,
+                                current_namespace.value))
+            continue
+        for chain_pid, chain_start in chain[1:]:
+            if _fd_is_writer(chain_pid, path):
+                ancestor_writers.setdefault(
+                    (chain_pid, chain_start),
+                    writer_identity(candidate, chain_pid, chain_start,
+                                    current_namespace.value))
+                break
+    # Ancestor matches count only when no leaf holds the file; distinct
+    # leaves that each hold it still count separately, below.
+    matched = list(leaf_writers.values()) or list(ancestor_writers.values())
     if len(matched) == 1:
         identity = matched[0]
         _bounded(_VERIFIED_PROCESSES, _job_key(job), identity, _JSONL_LIMIT * 8)

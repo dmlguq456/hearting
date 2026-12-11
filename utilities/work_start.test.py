@@ -5423,7 +5423,9 @@ class ModernNeverStartedOwnerNormalStartTest(NeverStartedReplacementNormalStartT
             payload_pid = started[0]["pid"]
             os.kill(payload_pid, 0)
             payload_input = self.root / f"{claim_cd['replacement_attempt_id']}.payload-input.txt"
-            deadline = time.monotonic() + 5
+            # Wait for the fenced payload interpreter to write its input; the
+            # bound covers that fresh subprocess's startup under load.
+            deadline = time.monotonic() + 30
             while not payload_input.exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
             self.assertTrue(payload_input.exists())
@@ -5515,7 +5517,7 @@ class ModernNeverStartedOwnerNormalStartTest(NeverStartedReplacementNormalStartT
             answers = self.owner_input.retained(self.jobs, owner_b)
             self.assertEqual(len(answers), 7)
             payload_input = self.root / f"{owner_d}.payload-input.txt"
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 30  # payload startup bound, as above
             while not payload_input.exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
             self.assertTrue(payload_input.exists(), "the released fixture payload must read D's prompt")
@@ -5669,7 +5671,7 @@ class CoupledReviewSelfDispositionTest(unittest.TestCase):
         child=subprocess.Popen([sys.executable,"-c","import sys;sys.stdin.read()"],stdin=subprocess.PIPE,
                                start_new_session=True,env={**os.environ,"AGENT_DISPATCH_ATTEMPT_ID":unique_attempt_id("att-security")})
         meta.update(self.d.process_launch_identity(child.pid))
-        child.communicate(timeout=5)
+        child.communicate(timeout=30)  # covers the child's interpreter startup under load
         with self.jobs.open("a") as handle:
             handle.write("\t".join([self.cr.datetime.now(self.cr.timezone.utc).isoformat(), "running", str(self.f.repo), str(self.f.repo), "security",
                                        ",".join(f"{k}={v}" for k,v in meta.items())])+"\n")
@@ -5717,7 +5719,7 @@ class CoupledReviewSelfDispositionTest(unittest.TestCase):
         self.replacement.admission(self.jobs,self.jobs.read_text().splitlines(),meta)
         child=subprocess.Popen([sys.executable,"-c","import sys;sys.stdin.read()"],stdin=subprocess.PIPE,
                                start_new_session=True,env={**kwargs["env"],"AGENT_DISPATCH_ATTEMPT_ID":aid})
-        self.addCleanup(child.communicate,timeout=5)
+        self.addCleanup(child.communicate,timeout=30)
         self.native_children.append(child)
         meta.update(pid=str(child.pid),pid_start=str(self.d.process_start_ticks(child.pid)),pgid=str(child.pid),
                     pid_ns=self.d.process_namespace_identity(child.pid),
@@ -5744,7 +5746,7 @@ class CoupledReviewSelfDispositionTest(unittest.TestCase):
         self.assertNotEqual(current,"att-owner")
         self.assertEqual(len(self.native_calls),1)
         complete=["complete","--route",str(self.f.path),"--node",self.f.node["id"],"--jobs",str(self.jobs),
-                  "--attempt-id","att-review-self","--reviewer-attempt","att-review-self","--evidence",str(self.f.evidence)]
+                  "--attempt-id",self.f.review_attempt_id,"--reviewer-attempt",self.f.review_attempt_id,"--evidence",str(self.f.evidence)]
         env["AGENT_DISPATCH_ATTEMPT_ID"]=current
         marker=self.cli(complete,env)[0]
         self.assertEqual(marker["review_independence"],"independent")
@@ -5762,10 +5764,10 @@ class CoupledReviewSelfDispositionTest(unittest.TestCase):
         self.assertEqual(marker["round_census"],self.f.origin["round_census"])
         marker_path=ship_parent_deploy.DC._route_module().completion_dir(self.f.route["route_id"],jobs=self.jobs)/"release-review.json"
         self.assertEqual(json.loads(marker_path.read_text()),marker,str(marker_path))
-        self.assertEqual(ship_parent_deploy.exact_attempt_row(self.jobs,"att-review-self").metadata["worker_type"],"review")
+        self.assertEqual(ship_parent_deploy.exact_attempt_row(self.jobs,self.f.review_attempt_id).metadata["worker_type"],"review")
         verified_request,_=ship_parent_deploy.load_request(self.request_path)
         proof=ship_parent_deploy.reviews(self.f.route,deploy,self.jobs,verified_request)
-        self.assertEqual({p["attempt_id"] for p in proof.values()},{"att-review-self",unique_attempt_id("att-security")})
+        self.assertEqual({p["attempt_id"] for p in proof.values()},{self.f.review_attempt_id,unique_attempt_id("att-security")})
         for review_id in ("security-review","release-review"):
             current_marker=json.loads((self.f.directory/(review_id+".json")).read_text())
             self.assertEqual(current_marker["round_census"]["verdict_rounds"],3)
@@ -5813,7 +5815,7 @@ class CoupledReviewSelfDispositionTest(unittest.TestCase):
         before={p:p.read_bytes() for p in self.f.base.rglob('*') if p.is_file()}
         with mock.patch.dict(os.environ,{"AGENT_DISPATCH_ATTEMPT_ID":current}),self.assertRaises(ValueError):
             self.cr.complete_node(self.f.route,self.f.node,"release-review",self.f.evidence,
-                                  jobs=self.jobs,attempt_id="att-review-self",review_claim=self.f.claim)
+                                  jobs=self.jobs,attempt_id=self.f.review_attempt_id,review_claim=self.f.claim)
         self.assertEqual(before,{p:p.read_bytes() for p in self.f.base.rglob('*') if p.is_file()})
 
 
@@ -5849,7 +5851,7 @@ class CoupledBlockedReviewDispositionTest(CoupledReviewSelfDispositionTest):
             current=self.cr._current_owner_attempt(self.jobs,"att-owner")
             self.assertEqual(len(self.native_calls),index+1)
             if index == 0:
-                self.native_children[-1].communicate(timeout=5)
+                self.native_children[-1].communicate(timeout=30)
                 metadata=self.cr._find_attempt_row_metadata(self.jobs,current)
                 report=self.f.output/"owner7b.md";report.write_text("provenance remains blocked\n")
                 log=self.f.base/"owner7b.jsonl"
@@ -5861,7 +5863,7 @@ class CoupledBlockedReviewDispositionTest(CoupledReviewSelfDispositionTest):
                 original_replacement=current
         self.assertNotEqual(current,original_replacement)
         complete=["complete","--route",str(self.f.path),"--node",self.f.node["id"],"--jobs",str(self.jobs),
-                  "--attempt-id","att-review-self","--reviewer-attempt","att-review-self","--evidence",str(self.f.evidence)]
+                  "--attempt-id",self.f.review_attempt_id,"--reviewer-attempt",self.f.review_attempt_id,"--evidence",str(self.f.evidence)]
         # The current model's first fixture action is ordinary completion;
         # parent wait processing above is the parent's own action.
         owner_env={**env,"AGENT_DISPATCH_ATTEMPT_ID":current}
@@ -5904,7 +5906,7 @@ class CoupledBlockedReviewDispositionTest(CoupledReviewSelfDispositionTest):
         log.write_text(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":malformed}})+"\n"+
                        json.dumps({"type":"turn.completed"})+"\n")
         first_owner=self.cr._current_owner_attempt(self.jobs,"att-owner")
-        self.native_children[-1].communicate(timeout=5)
+        self.native_children[-1].communicate(timeout=30)
         metadata=self.cr._find_attempt_row_metadata(self.jobs,first_owner)
         metadata.update(note=classification.note,**classification.evidence(),log_file=str(log))
         self.write_owner(metadata,"done")
@@ -5939,7 +5941,7 @@ class CoupledBlockedReviewDispositionTest(CoupledReviewSelfDispositionTest):
         env={k:v for k,v in os.environ.items() if not k.startswith(("AGENT_","CODEX_","CLAUDE_","OPENCODE_"))}
         env.update(CODEX_THREAD_ID="parent",AGENT_DISPATCH_JOBS=str(self.jobs),AGENT_ARTIFACT_CHECKPOINT="off")
         complete=["complete","--route",str(self.f.path),"--node",self.f.node["id"],"--jobs",str(self.jobs),
-                  "--attempt-id","att-review-self","--reviewer-attempt","att-review-self","--evidence",str(self.f.evidence)]
+                  "--attempt-id",self.f.review_attempt_id,"--reviewer-attempt",self.f.review_attempt_id,"--evidence",str(self.f.evidence)]
         self.assertNotIn("AGENT_DISPATCH_ATTEMPT_ID",env)
         if self.baseline_home:
             argv=[sys.executable,str(Path(self.baseline_home)/"utilities/capability-route.py"),*complete]

@@ -986,6 +986,54 @@
    "en": "hidden items {n}",
    "ko": "숨은 항목 {n}"
   },
+  "fleet.board.line.added": {
+   "en": "added",
+   "ko": "넣음"
+  },
+  "fleet.board.line.bytes": {
+   "en": "this line holds bytes that are not UTF-8, so c does not write it · edit the board whole with e",
+   "ko": "이 줄에는 UTF-8이 아닌 바이트가 있어 c로 고치지 않음 · e로 통째로 고치세요"
+  },
+  "fleet.board.line.changed": {
+   "en": "changed",
+   "ko": "고침"
+  },
+  "fleet.board.line.conflict": {
+   "en": "that line changed meanwhile · read again",
+   "ko": "그 줄이 그 사이 바뀜 · 다시 읽음"
+  },
+  "fleet.board.line.conflict_change": {
+   "en": "that line changed meanwhile · read again · Enter puts these words in as a new line · Esc stop",
+   "ko": "그 줄이 그 사이 바뀜 · 다시 읽음 · Enter는 새 줄로 넣음 · Esc 그만"
+  },
+  "fleet.board.line.dropped": {
+   "en": "done: {text}",
+   "ko": "끝냄: {text}"
+  },
+  "fleet.board.line.lost": {
+   "en": "a notice was not queued",
+   "ko": "알림을 등록하지 못함"
+  },
+  "fleet.board.line.no_undo": {
+   "en": "nothing to undo",
+   "ko": "되돌릴 것이 없음"
+  },
+  "fleet.board.line.part_gone": {
+   "en": "that part changed meanwhile, nothing put in · read again · Esc, then choose the part again",
+   "ko": "그 칸이 그 사이 바뀌어 넣지 않음 · 다시 읽음 · Esc 뒤 칸을 다시 고르세요"
+  },
+  "fleet.board.line.told": {
+   "en": "told {n} steward(s)",
+   "ko": "감독 {n}에게 알림"
+  },
+  "fleet.board.line.undo_key": {
+   "en": "u undo",
+   "ko": "u 되돌림"
+  },
+  "fleet.board.line.undone": {
+   "en": "undone",
+   "ko": "되돌림"
+  },
   "fleet.board.more": {
    "en": "+{n} more",
    "ko": "+{n} 더"
@@ -1714,6 +1762,22 @@
    "en": "more · focus and PgUp/PgDn to read",
    "ko": "더 있음 · 포커스 후 PgUp/PgDn 읽기"
   },
+  "fleet.session_block.multi": {
+   "en": "several",
+   "ko": "여러 개"
+  },
+  "fleet.session_block.multi_brief": {
+   "en": "several · of {count}",
+   "ko": "여러 개 · {count}개 중"
+  },
+  "fleet.session_block.multi_choose": {
+   "en": "Space/1-9 toggle · Enter send · ↑↓ move · type a note",
+   "ko": "Space·숫자 켜고 끄기 · Enter 보내기 · ↑↓ 옮기기 · 글자로 메모"
+  },
+  "fleet.session_block.multi_choose_on": {
+   "en": "Space/1-9 toggle · Enter send {count} · ↑↓ move · type a note",
+   "ko": "Space·숫자 켜고 끄기 · Enter {count}개 보내기 · ↑↓ 옮기기 · 글자로 메모"
+  },
   "fleet.session_block.narrow_navigate_write": {
    "en": "Tab next · Esc back",
    "ko": "Tab 다음 · Esc 뒤로"
@@ -1865,6 +1929,10 @@
   "fleet.session_panel.board_busy": {
    "en": "not saved: another write holds the board · your text: {path}",
    "ko": "저장 안 함: 다른 쓰기가 판을 쥐고 있음 · 고친 글: {path}"
+  },
+  "fleet.session_panel.board_cells": {
+   "en": "{n}/{limit} cells",
+   "ko": "{n}/{limit}칸"
   },
   "fleet.session_panel.board_changed": {
    "en": "not saved: the board changed meanwhile · your text: {path}",
@@ -2203,8 +2271,12 @@
    "ko": "↑↓ · Enter 열기 · k/a/d/o 묶음 · t 상태 · / 찾기 · Home/End"
   },
   "fleet.session_panel.popup_board": {
-   "en": "e edit · q questions",
-   "ko": "e 고치기 · q 질문판"
+   "en": "a add · c change · x done · e whole board · q questions",
+   "ko": "a 더하기 · c 고치기 · x 끝냄 · e 통째로 · q 질문판"
+  },
+  "fleet.session_panel.popup_board_line": {
+   "en": "Enter put in · Esc stop · ←→ between letters · up to {cells} cells",
+   "ko": "Enter 넣기 · Esc 그만 · ←→ 글자 사이 · {cells}칸까지"
   },
   "fleet.session_panel.popup_fold": {
    "en": "p fold panel",
@@ -2357,6 +2429,22 @@
   "fleet.session_panel.request_unseen_answer": {
    "en": "answer {state}",
    "ko": "답 {state}"
+  },
+  "fleet.session_panel.resources_in_use": {
+   "en": "in use",
+   "ko": "쓰는 중"
+  },
+  "fleet.session_panel.resources_unreachable": {
+   "en": "unreachable",
+   "ko": "연결 못 함"
+  },
+  "fleet.session_panel.resources_unread": {
+   "en": "unreadable",
+   "ko": "읽기 못 함"
+  },
+  "fleet.session_panel.resources_unread_driver": {
+   "en": "unreadable (driver)",
+   "ko": "읽기 못 함(드라이버)"
   },
   "fleet.session_panel.results": {
    "en": "Results & connected work",
@@ -2922,6 +3010,26 @@
    "en": "tier {sealed}→{actual}",
    "ko": "등급 {sealed}→{actual}"
   },
+  "peer.board.line": {
+   "en": "[Board] The person wrote one line of the project board in the panel ({path}): {what} · {part} · {text}",
+   "ko": "[메모판] 사용자가 패널에서 프로젝트 판의 한 줄을 고쳤습니다({path}): {what} · {part} · {text}"
+  },
+  "peer.board.line_add": {
+   "en": "added",
+   "ko": "더함"
+  },
+  "peer.board.line_change": {
+   "en": "changed",
+   "ko": "고침"
+  },
+  "peer.board.line_drop": {
+   "en": "done",
+   "ko": "끝냄"
+  },
+  "peer.board.line_undo": {
+   "en": "undone",
+   "ko": "되돌림"
+  },
   "peer.board.user_edit": {
    "en": "[Board] The person edited the project board in the panel ({path}). Changed lines:\n{lines}",
    "ko": "[메모판] 사용자가 패널에서 프로젝트 판을 고쳤습니다({path}). 바뀐 줄:\n{lines}"
@@ -3021,6 +3129,10 @@
   "questions.no_choices_hint": {
    "en": "Registered without choices. From the next question, when the answer can be picked, give two or more with --choice (mark the recommended one with --recommend).",
    "ko": "선지 없이 등록했습니다. 다음 질문부터, 고를 수 있는 답이면 --choice 둘 이상(권장은 --recommend)으로 등록하세요."
+  },
+  "questions.picked": {
+   "en": "Chosen",
+   "ko": "고른 것"
   },
   "questions.registered": {
    "en": "Waiting for your answer. Reply in Fleet or in this session.",

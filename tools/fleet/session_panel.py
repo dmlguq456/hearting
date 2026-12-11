@@ -916,7 +916,14 @@ def usage_rows(harness, values):
 
 # 11-18 (the person: "패널 제일 하단에 RESOURCES도 띄우자. USAGE 위에 그리고 어떤 세션이 잡고 있는지만 추가로 표시하고"): a host sample older than this is
 # not drawn (the producer takes a new one at most once a minute, and only while a side panel draws it: `human_wait_state.RESOURCE_SAMPLE_S`).
-RESOURCES_MAX_AGE = 150.0
+# 12-11 (the person: "resources도 떴다가 사라졌다가 그러네 애초에"): the bound is the producer's real cycle, not a 30-second pass's, and the
+# age is counted at the producer's pass that carried the sample (the projection's `observed_at`; `session_shell` passes it as `now`), so
+# the time the panel waits for the next write no longer counts: a projection is shown only while it is fresh anyway (180 s, or a late
+# producer's 600 s). A sample is started at most once a minute, its round takes up to the collector's 40 s (`compute_hosts.COLLECT_TIMEOUT`)
+# and it reaches the pass after it: at its pass it is at most 60 + 40 + one pass gap old. Measured under load (12-11, load 57–119, 30
+# writes): a pass gap of 60 s at most (26–90 s on 12-11 morning), a pass's own run 13–59 s; so 160–190 s, and 300 leaves over 100 s. With
+# 150 by the wall clock a panel lost its section for a while about every few minutes while Fleet was closed.
+RESOURCES_MAX_AGE = 300.0
 # The widths of the memory gauge a GPU's group may take (11-19): the panel picks one of these, 4 to 10 cells.
 GAUGE_MIN, GAUGE_MAX = 4, 10
 
@@ -934,7 +941,7 @@ def resource_rows(value, now):
     fill of its own). It is Fleet's VRAM gauge: the fill is ``_gauge_segs`` over the memory ratio and the fill's color
     ``_resource_level_key(ratio, True)``, so it reads the same as Fleet's ``VRAM ━━━━━─ 21/24GB``. A GPU nothing runs on has all of
     it ``dim``; an unknown memory is Fleet's unknown gauge (the empty track, ``dim``) at the same width."""
-    if not isinstance(value, dict) or not isinstance(value.get("observed_at"), (int, float)) or now - value["observed_at"] > RESOURCES_MAX_AGE:
+    if not _resources_fresh(value, now):
         return []
     from .render_gpu import _gauge_segs, _resource_level_key
     percent = lambda x: "%d%%" % round(x)  # noqa: E731
@@ -971,27 +978,73 @@ def resource_rows(value, now):
                 stats.append([(word + " ", "dim"), (percent(number), "loc_repo")])
         row["stats"] = stats
         row["brief"] = resource_brief(host, stats)
+        note = resource_unread(host)
+        if note:
+            # 12-11 (the design: "GPU 값을 읽지 못한 호스트는 `?` 칸 대신 그 까닭 한 마디"): a host whose GPU values were not read has no GPU
+            # groups of `?`; its one word why (and the sessions that hold its GPUs, where the sample knows them) stands in their place,
+            # folded after its name and open on the row under it (`note`).
+            row.update(gpus=[], note=note, brief=[note])
         rows.append(row)
     return rows
+
+
+def _resources_fresh(value, now):
+    """Whether the producer's ``resources`` view is a sample no older than ``RESOURCES_MAX_AGE``."""
+    return isinstance(value, dict) and isinstance(value.get("observed_at"), (int, float)) and now - value["observed_at"] <= RESOURCES_MAX_AGE
+
+
+def _holders(gpus):
+    """The marks of the sessions that hold the busy GPUs among ``gpus`` (``[4f]``), each once in GPU order. A GPU whose holder is no
+    session, or not known, adds none (12-11, the person: "[?] 대신 그냥 아무것도 띄우지마")."""
+    marks = []
+    for gpu in gpus:
+        for tag in (gpu["users"] or ()) if gpu["busy"] else ():
+            mark = "[" + str(tag).strip("[]") + "]"
+            if mark not in marks:
+                marks.append(mark)
+    return marks
+
+
+_UNREAD_WORDS = {"host": "resources_unreachable", "driver": "resources_unread_driver", "gpu": "resources_unread"}
+
+
+def resource_unread(host):
+    """12-11: a host whose GPU values the sample did not read (the producer's ``unread``: not reached, a driver that does not match its
+    library, or not observed otherwise): its one word why, dim (``읽기 못 함(드라이버)``), then the sessions that hold its GPUs where the
+    sample knows them. None for a host whose values were read."""
+    word = _UNREAD_WORDS.get(host.get("unread"))
+    if word is None:
+        return None
+    marks = _holders(host["gpus"])
+    return [(ui_text("fleet.session_panel." + word), "dim")] + ([(" ", "dim"), ("".join(marks), "loc_repo")] if marks else [])
+
+
+def resource_summary(value, now):
+    """12-11 (the person: "resources도 떴다가 사라졌다가 그러네 애초에"; the design's "한 줄 요약은 끝까지 남김"): the one row RESOURCES keeps
+    where the panel has no room for its hosts, after its name: ``GPU 3/10 쓰는 중`` (the GPUs a process runs on, of all the sample has on
+    every host) and the sessions that hold them (``· [0f]``, each once, in host and GPU order). A GPU whose holder is no session, or not
+    known, adds no mark and is not counted apart. No parts where the sample is too old or has no GPU."""
+    if not _resources_fresh(value, now):
+        return []
+    gpus = [gpu for host in value.get("hosts") or () for gpu in host["gpus"]]
+    if not gpus:
+        return []
+    marks = _holders(gpus)
+    return ([("GPU ", "dim"), ("%d/%d" % (sum(1 for gpu in gpus if gpu["busy"]), len(gpus)), "loc_repo"),
+             (" " + ui_text("fleet.session_panel.resources_in_use"), "dim")]
+            + ([(" · ", "dim"), ("".join(marks), "loc_repo")] if marks else []))
 
 
 def resource_brief(host, stats):
     """11-27 (the person: "RESOURCES는 기본값을 접은것으로 두고 그때는 서버별로 1줄로만 뜨는 형식으로"; of the design's two, "세션 먼저"): the host's
     folded row after its name, its fields in the order the panel lets them in from the first: ``GPU 2/4`` (the GPUs a process runs on, of
-    all), the sessions that hold them (each once, in GPU order; ``[?]`` for a busy GPU whose holder is not known), ``max 92%`` (the highest
+    all), the sessions that hold them (each once, in GPU order; none for a busy GPU whose holder is no session or not known, 12-11), ``max 92%`` (the highest
     use the sample observed; ``max ?`` where it observed none), then ``CPU`` and ``MEM`` as the host row has them. A host with no GPU has
     ``GPU 0/0`` and no use; no value is made up. (12-08: the panel draws a host with GPUs as one group a GPU, ``resource_gpu_brief``; this
     summary stands for a host with no GPU.)"""
     gpus = host["gpus"]
     fields = [[("GPU ", "dim"), ("%d/%d" % (sum(1 for gpu in gpus if gpu["busy"]), len(gpus)), "loc_repo")]]
-    users = []
-    for gpu in gpus:
-        if not gpu["busy"]:
-            continue
-        for tag in gpu["users"] or ["?"]:
-            mark = "[" + str(tag).strip("[]") + "]"
-            if mark not in users:
-                users.append(mark)
+    users = _holders(gpus)
     if users:
         fields.append([("".join(users), "loc_repo")])
     if gpus:
@@ -1003,18 +1056,14 @@ def resource_brief(host, stats):
 def resource_gpu_brief(gpu):
     """12-08 (the person: "그 resources 부분에 GPU 사용량을 좀 더 상세히 표시하도록 다시 고쳐줘."; of the design's three, "접힌 줄을 GPU마다로"): the
     two fields the folded row's group of a GPU has besides the use and the memory the open rows already carry: ``num``, the GPU's number
-    (``dim``, as its open label), and on a busy GPU ``held``, the sessions that hold it, each once, one part each (``[4f]``, ``[b2]``: the
-    panel shows the first and how many more), or ``[?]`` ``dim`` where the sample does not know whose it is. A GPU nothing runs on holds
-    nothing: no ``held``. The panel lays the groups out and writes ``?`` where the use or the memory was not observed; no value is made up
-    here."""
+    (``dim``, as its open label), and on a busy GPU sessions hold ``held``, the sessions that hold it, each once, one part each (``[4f]``,
+    ``[b2]``: the panel shows the first and how many more). A GPU nothing runs on, or one whose holder is no session or not known, has no
+    ``held`` (12-11, the person: "[?] 대신 그냥 아무것도 띄우지마"; it was a dim ``[?]``). The panel lays the groups out and writes ``?`` where
+    the use or the memory was not observed; no value is made up here."""
     out = {"num": [("%d" % gpu["i"], "dim")]}
-    if gpu["busy"]:
-        marks = []
-        for tag in gpu["users"] or ():
-            mark = "[" + str(tag).strip("[]") + "]"
-            if mark not in marks:
-                marks.append(mark)
-        out["held"] = [(mark, "loc_repo") for mark in marks] or [("[?]", "dim")]
+    marks = _holders([gpu])
+    if marks:
+        out["held"] = [(mark, "loc_repo") for mark in marks]
     return out
 
 
@@ -1194,7 +1243,12 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
                                          # 12-09 (part 2): a save another write held off, and one that could not be written.
                                          "busy", "unwritten",
                                          # 12-09: the records tab's word on a board that runs over.
-                                         "over")))}
+                                         "over",
+                                         # 12-10 (part 3): the count by the popup's input line (`32/60칸`).
+                                         "cells")))}
+    # 12-10 (the memo board's line keys, part 3): the keys while its input line stands (`Enter 넣기 · Esc 그만 · … · 60칸까지`).
+    from .session_board import LINE_CELLS
+    labels["popup_board_line"] = ui_text("fleet.session_panel.popup_board_line", cells=LINE_CELLS)
     # Fixed words are English in every language (spec rule 3).
     labels.update(settings="Settings", routes="route", context="context", route_line="route line", worker_box="worker box",
                   rule_motion="rule motion")

@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPERVISOR = ROOT / "utilities" / "codex-app-server-supervisor.py"
 sys.path.insert(0, str(ROOT / "tools"))
 from fixture_processes import unique_attempt_id  # noqa: E402
-PARENT = "att-parent"
+PARENT = unique_attempt_id("att-parent")
 DELIVERY_TIMING_POINTS = (
     "last_child_terminal_ns", "join_completed_ns", "same_thread_resume_ns",
     "exact_harvest_ns", "next_stage_start_ns", "final_report_marker_ns",
@@ -78,6 +78,31 @@ def chain_successor_row(index: int) -> str:
         f"session_chain_id=ssc-fixture,subsession_mode=serial,subsession_index={index},"
         f"attempt_id=att-chain-{index},parent_attempt_id={PARENT}\n"
     )
+
+
+def quiet_join_script(base: Path, *, fail_after: int | None = None) -> Path:
+    """A join that never proves the children's end: each round is a timeout, or after
+    `fail_after` rounds a failed observer process. Each takes longer than the 0.05 s budget."""
+    counter = base / "quiet_join.count"
+    counter.write_text("0", encoding="utf-8")
+    script = base / "fake_quiet_join.py"
+    script.write_text(textwrap.dedent(f"""\
+        import json, sys, time
+        calls = int(open({str(counter)!r}, encoding='utf-8').read()) + 1
+        open({str(counter)!r}, 'w', encoding='utf-8').write(str(calls))
+        time.sleep(0.1)
+        parent = sys.argv[sys.argv.index('--parent-attempt-id') + 1]
+        attempts = [sys.argv[i + 1] for i, value in enumerate(sys.argv) if value == '--attempt-id']
+        if {fail_after!r} is not None and calls > {fail_after!r}:
+            print(json.dumps({{'schema_version': 2, 'state': 'contract-error', 'parent_attempt_id': parent,
+                               'children': [], 'reason': 'join-internal-error-OSError'}}))
+            raise SystemExit(69)
+        print(json.dumps({{'schema_version': 2, 'state': 'timeout', 'parent_attempt_id': parent,
+            'children': [{{'attempt_id': attempt, 'status': 'open', 'readiness': 'pending',
+                           'reason': 'terminal-commit-pending', 'required_action': 'complete-open'}}
+                         for attempt in attempts]}}))
+        """), encoding="utf-8")
+    return script
 
 
 class CodexAppServerSupervisorTest(unittest.TestCase):
@@ -279,8 +304,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
                                     'phase':None,'memoryCitation':None}}})
                         send({'jsonrpc':'2.0','method':'turn/completed','params':{
                             'threadId':'thread-1','turn':{'id':turn_id,'status':'completed'}}})
-                """
-            ),
+                """).replace("att-parent", PARENT),
             encoding="utf-8",
         )
         self.join.write_text(
@@ -413,6 +437,36 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
         self.assertEqual(reconcile.call_args.args[1].failure_class, "blocked")
         self.assertFalse(self.lease.exists())
         self.assertEqual(reconcile.call_args.args[1].terminal_event, "dispatch.supervisor.terminal")
+
+    def test_children_that_never_settle_end_the_owner_blocked_after_one_quiet_join_timeout(self):
+        import io
+        for case, fail_after in (("timeout-rounds", None), ("failed-join-rounds", 1)):
+            with self.subTest(case=case):
+                if case != "timeout-rounds":
+                    self.setUp()
+                self.jobs.write_text(owner_row(self.lease) + child_row().replace(
+                    "note=RAW_CHILD_SENTINEL", "launch_outcome=reaped-before-publish"))
+                cmd = self.command()
+                cmd[cmd.index("--join-command") + 1] = f"{sys.executable} {quiet_join_script(self.base, fail_after=fail_after)}"
+                cmd[cmd.index("--join-timeout") + 1] = "0.05"
+                module = load_supervisor_module()
+                class Server:
+                    process = None
+                    def __init__(self, *args, **kwargs): pass
+                    def request(self, method, params):
+                        return {"thread": {"id": "thread-1"}}
+                    def notification(self, *args): pass
+                    def close(self): pass
+                with mock.patch.object(module, "AppServer", Server), \
+                     mock.patch.object(module, "run_turn", return_value=("runtime_wait: registered-children", None)), \
+                     mock.patch.object(module, "reconcile", return_value=True) as reconcile, \
+                     mock.patch.object(module, "emit"), \
+                     mock.patch("sys.stdin", io.StringIO("initial assignment")):
+                    self.assertEqual(module.main(cmd[2:]), 3)
+                terminal = reconcile.call_args.args[1]
+                self.assertEqual((terminal.note, terminal.failure_class, terminal.reconcile_reason),
+                                 ("dead-worker-blocked", "blocked", "watch-deadline:att-child"))
+                self.assertFalse(self.lease.exists())
 
     def command(self, *, broken_app: Path | None = None,
                 model_context_window: str | None = None) -> list[str]:
@@ -2256,7 +2310,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
         )
 
     def test_premature_pass_resumes_same_owner_before_terminal_commit(self):
-        self.jobs.write_text(owner_row(self.lease).replace("attempt_id=att-parent", "workflow_completion=runtime-v1,attempt_id=att-parent"))
+        self.jobs.write_text(owner_row(self.lease).replace(f"attempt_id={PARENT}", f"workflow_completion=runtime-v1,attempt_id={PARENT}"))
         route = self.base / "workflow-route.json"
         value = seal_route({"schema_version": 2, "cwd": str(self.base),
             "nodes": [{"id": "report", "dispatch_depth": 2, "terminal": True}], "resume_retry_boundaries": []})
@@ -2741,8 +2795,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
                             'item':{'type':'agentMessage','id':f'msg-{turns}','text':text}}})
                         send({'jsonrpc':'2.0','method':'turn/completed','params':{
                             'threadId':'thread-long','turn':{'id':turn_id,'status':'completed'}}})
-                """
-            ),
+                """).replace("att-parent", PARENT),
             encoding="utf-8",
         )
         self.jobs.write_text(owner_row(self.lease), encoding="utf-8")

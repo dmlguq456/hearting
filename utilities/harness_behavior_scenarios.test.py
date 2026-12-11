@@ -339,5 +339,125 @@ class TidyCompactFlowTest(unittest.TestCase):
             self.assertIn("steward._herdr_prompt = queued_start", source)
 
 
+class TidySteerOracleTest(unittest.TestCase):
+    """``tidy-steer``: a mid-turn text counts as inside the turn only when every request from the
+    one answered with the slow shell call up to it was answered with a tool call."""
+
+    def setUp(self):
+        import harness_behavior_cases_tidy_steer as ts
+        self.ts = ts
+
+    def request(self, last_text, text, shell=None):
+        return {"last_text": last_text, "text": text, "last_kind": "user",
+                "reply": {"text": "" if shell else "answer", "shell": shell}}
+
+    def test_a_text_absorbed_with_the_tool_result_is_mid_turn(self):
+        ts = self.ts
+        requests = [self.request(ts.FIRST, ts.FIRST, shell="sleep"),
+                    self.request(ts.MID, ts.FIRST + ts.MID)]
+        self.assertTrue(ts._mid_turn(requests, ts.FIRST, ts.MID)["mid_turn"])
+
+    def test_a_text_held_until_the_turn_answered_is_not(self):
+        ts = self.ts
+        requests = [self.request(ts.FIRST, ts.FIRST, shell="sleep"),
+                    self.request("DONE", ts.FIRST),
+                    self.request(ts.MID, ts.FIRST + ts.MID)]
+        self.assertFalse(ts._mid_turn(requests, ts.FIRST, ts.MID)["mid_turn"])
+        self.assertIsNone(ts._mid_turn(requests[:2], ts.FIRST, ts.MID)["mid_turn"])
+
+    def test_each_turn_runs_its_slow_shell_once(self):
+        ts = self.ts
+        answer = ts.TidySteerScenario().script(None)
+        first = answer({"last_kind": "user", "last_text": ts.FIRST, "main_index": 0}, [])
+        self.assertIn(ts.FIRST, first.shell)
+        earlier = [{"reply": first.as_dict()}]
+        self.assertIsNone(answer({"last_kind": "user", "last_text": ts.FIRST, "main_index": 1}, earlier).shell)
+        self.assertIsNone(answer({"last_kind": "tool", "last_text": ts.SECOND, "main_index": 1}, earlier).shell)
+
+
+class TidySteerDriveTest(unittest.TestCase):
+    """``tidy-steer`` ``drive`` on a synthetic run: one ``[user]`` line passes only when the text was
+    measured mid-turn; a text that went into the next turn, an unidentified turn, an unconfirmed
+    submit, or a first prompt that went in twice is ``error``; a measured miss stays ``gap``/``fail``."""
+
+    def setUp(self):
+        import harness_behavior_cases_tidy_steer as ts
+        self.ts = ts
+
+    def req(self, last_text, inputs, shell=False, kind="user"):
+        return {"last_text": last_text, "text": "\n".join(inputs), "last_kind": kind,
+                "user_inputs": [{"id": None, "text": t} for t in inputs],
+                "reply": {"text": "" if shell else "answer", "shell": "sleep 20" if shell else None}}
+
+    def drive(self, requests, tidy_lines, typed_visible=True):
+        from types import SimpleNamespace
+        ts = self.ts
+        notes = []
+        run = SimpleNamespace(harness="claude", binary="fixture-cli", evidence={}, note=notes.append,
+                              home=SimpleNamespace(env={}, workspace=Path("/w"), root=Path("/r")),
+                              main_requests=lambda: list(requests))
+        scenario = ts.TidySteerScenario()
+        scenario._turn = lambda _run, first, typed: {"submitted_at": 0.0, "typed_visible": typed_visible,
+                                                     "answered": True}
+        scenario._tidy_input = lambda _run, sid: {"source": "", "error": "", "rows": len(tidy_lines),
+                                                  "eof": True, "text": "\n".join(tidy_lines)}
+        with unittest.mock.patch.object(ts.cc, "native_session_id", lambda _run: "sid-1"), \
+                unittest.mock.patch.object(ts.subprocess, "run",
+                                           lambda *a, **k: SimpleNamespace(stdout="fixture 1\n")):
+            verdict = scenario.drive(run)
+        return verdict, run.evidence["probes"]["tui"], notes
+
+    def test_measured_mid_turn_text_read_once_passes(self):
+        ts = self.ts
+        first = f"{ts.FIRST} run the slow step"
+        requests = [self.req(first, [first], shell=True),
+                    self.req(ts.MID, [first, ts.MID], kind="tool")]
+        verdict, probe, notes = self.drive(requests, [f"[user] {first}", "[assistant] ok", f"[user] {ts.MID}"])
+        self.assertEqual(verdict, "pass")
+        self.assertEqual((probe["mid_turn"], probe["first_prompt_inputs"], probe["unmeasured"]), (True, 1, []))
+        self.assertEqual(notes, [])
+
+    def test_a_line_that_proves_nothing_mid_turn_is_error(self):
+        ts = self.ts
+        first = f"{ts.FIRST} run the slow step"
+        tidy = [f"[user] {first}", f"[user] {ts.MID}"]
+        cases = {
+            # The shell result was answered (the turn ended) before the text came in.
+            "next-turn": ([self.req(first, [first], shell=True), self.req("DONE", [first], kind="tool"),
+                           self.req(ts.MID, [first, ts.MID])], tidy, True, ["next-turn"]),
+            # The first prompt was typed again after Escape: that turn ended and the text began a new one.
+            "retry": ([self.req(first, [first], shell=True), self.req(first, [first, first]),
+                       self.req(ts.MID, [first, first, ts.MID])], tidy + [f"[user] {first}"], True,
+                      ["next-turn", "first-prompt-repeated"]),
+            # Twice into the model even though every request until the text ran the shell.
+            "repeated": ([self.req(first, [first], shell=True), self.req(first, [first, first], shell=True),
+                          self.req(ts.MID, [first, first, ts.MID], kind="tool")], tidy, True,
+                         ["first-prompt-repeated"]),
+            # No request began the slow call for the first prompt.
+            "unidentified": ([self.req(first, [first]), self.req(ts.MID, [first, ts.MID])], tidy, True,
+                             ["turn-unidentified"]),
+            # The one Enter went in without the text seen in the composer.
+            "unconfirmed": ([self.req(first, [first], shell=True), self.req(ts.MID, [first, ts.MID], kind="tool")],
+                            tidy, False, ["submit-unconfirmed"]),
+            "not-reached": ([self.req(first, [first], shell=True), self.req("DONE", [first], kind="tool")],
+                            [f"[user] {first}"], True, ["not-reached"]),
+        }
+        for name, (requests, lines, typed, reasons) in cases.items():
+            with self.subTest(name):
+                verdict, probe, notes = self.drive(requests, lines, typed)
+                self.assertEqual(verdict, "error")
+                self.assertEqual(probe["unmeasured"], reasons)
+                self.assertEqual(notes, [f"tui: not measured mid-turn ({', '.join(reasons)})"])
+
+    def test_a_measured_text_missing_or_read_twice_keeps_its_failure(self):
+        ts = self.ts
+        first = f"{ts.FIRST} run the slow step"
+        requests = [self.req(first, [first], shell=True), self.req(ts.MID, [first, ts.MID], kind="tool")]
+        self.assertEqual(self.drive(requests, [f"[user] {first}", f"[assistant] {ts.MID}"])[0], "gap")
+        # A record that keeps every person row twice is the product's duplicate, not a repeated submit.
+        verdict, probe, _ = self.drive(requests, [f"[user] {first}", f"[user] {ts.MID}"] * 2)
+        self.assertEqual((verdict, probe["first_prompt_inputs"], probe["unmeasured"]), ("fail", 1, []))
+
+
 if __name__ == "__main__":
     unittest.main()

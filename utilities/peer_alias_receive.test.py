@@ -3,6 +3,7 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import hashlib
 import importlib.util
 import io
 import json
@@ -649,6 +650,74 @@ console.log(JSON.stringify(output));'''
             self.assertEqual(pm.receive_peer_message(wrapped, recipient), 0)
             notices = [r for r in pm._iter_records() if r.get("transfer_ref") == ref]
             self.assertEqual(len(notices), 1)
+
+    def test_late_header_threshold_and_wording(self):
+        base = 1700000000.0
+        ref = "ab" * 16
+        row = {"ref": ref, "created": base}
+        sent_at = pm.datetime.datetime.fromtimestamp(base).strftime("%Y-%m-%d %H:%M")
+        self.assertIsNone(pm._late_delivery_prefix(row, now=base + 14 * 60))
+        self.assertEqual(pm._late_delivery_prefix(row, now=base + 15 * 60),
+                         "[지연 전달 — 원래 보낸 시각 %s, 약 15분 지연] (ref %s)\n" % (sent_at, ref[:8]))
+        self.assertEqual(pm._late_delivery_prefix(row, now=base + 20 * 60),
+                         "[지연 전달 — 원래 보낸 시각 %s, 약 20분 지연] (ref %s)\n" % (sent_at, ref[:8]))
+        self.assertIn("약 2시간 지연", pm._late_delivery_prefix(row, now=base + 2 * 3600))
+        self.assertEqual(pm._late_delivery_prefix(row, now=base + 9600),
+                         "[지연 전달 — 원래 보낸 시각 %s, 약 2시간 40분 지연] (ref %s)\n" % (sent_at, ref[:8]))
+        self.assertIsNone(pm._late_delivery_prefix(dict(row, no_trailer=True), now=base + 9600))
+        self.assertIsNone(pm._late_delivery_prefix({"ref": ref}, now=base + 9600))
+        self.assertIsNone(pm._late_delivery_prefix(dict(row, ref="not-a-ref"), now=base + 9600))
+        self.assertIsNone(pm._late_delivery_prefix(row, now=base - 60))
+
+    def test_produced_late_header_keeps_trailer_parse_and_exact_receive(self):
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                recipient = dict(self.recipient, harness=harness)
+                text, ref = self.deferred(recipient)
+                self.assertEqual(pm.pasted_text(pm._read_pending(ref)), text)  # fresh: unchanged
+                with pm.pending_lock(ref):
+                    pm._save_pending(dict(pm._read_pending(ref), created=time.time() - 9600))
+                rendered = pm.pasted_text(pm._read_pending(ref))
+                head, sep, body = rendered.partition("\n")
+                self.assertTrue(sep)
+                self.assertEqual(body, text)
+                self.assertTrue(head.startswith("[지연 전달 — 원래 보낸 시각 "), head)
+                self.assertIn("약 2시간 40분 지연", head)
+                self.assertTrue(head.endswith("(ref %s)" % ref[:8]), head)
+                self.assertEqual(pm._read_pending(ref)["text"], text)  # stored seal untouched
+                self.assertEqual(self.parse(rendered, recipient), self.sender["session_id"])
+                self.assertIsNone(self.parse(rendered.replace("deferred full", "tampered full"), recipient))
+                self.assertIsNone(self.parse(rendered.replace(ref[:8] + ")", "00000000)"), recipient))
+                wrapped = '<pasted_content id="late">\n' + rendered + '\n</pasted_content id="late">'
+                self.assertEqual(self.parse(wrapped, recipient), self.sender["session_id"])
+                self.assertIn(hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                              pm._arrived_body_digests(rendered, ref))
+                self.assertEqual(pm.receive_peer_message(rendered, recipient), 0)
+                self.assertEqual(pm.receive_peer_message(wrapped, recipient), 0)
+                notices = [r for r in pm._iter_records() if r.get("transfer_ref") == ref]
+                self.assertEqual(len(notices), 1)
+
+    def test_late_emit_peer_context_header_and_fresh_unchanged(self):
+        recipient = dict(self.recipient, harness="claude")
+        text, ref = self.deferred(recipient, old=True)  # created two hours ago
+        output = io.StringIO()
+        pm.emit_peer_context(recipient, "UserPromptSubmit", stream=output)
+        context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+        head, sep, body = context.partition("\n")
+        self.assertTrue(sep)
+        self.assertEqual(body, text)
+        self.assertTrue(head.startswith("[지연 전달 — 원래 보낸 시각 "), head)
+        self.assertIn("약 2시간 지연", head)
+        self.assertTrue(head.endswith("(ref %s)" % ref[:8]), head)
+        self.assertEqual(pm._read_pending(ref)["text"], text)  # stored seal untouched
+        # A fresh row to a different session: the same intent to this recipient
+        # would be a retry reuse of the queued row above, not a new send.
+        fresh_recipient = {"harness": "claude", "session_id": "recipient-fresh"}
+        fresh_text, _fresh_ref = self.deferred(fresh_recipient)
+        output = io.StringIO()
+        pm.emit_peer_context(fresh_recipient, "UserPromptSubmit", stream=output)
+        context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(context, fresh_text)
 
     def test_legacy_last_trailer_and_pinned_old_receiver(self):
         legacy = "기존 본문\n(peer-from: claude full-legacy-id old-name)"

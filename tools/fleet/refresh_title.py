@@ -604,9 +604,14 @@ def _assignment_text(raw):
     if len(matches) != 1:
         return ""
     start = matches[0].end()
-    wait_prefix = (
+    wait_prefixes = (
         "End an intermediate child-registration or resource-wait turn only with the "
-        "standalone line `runtime_wait: registered-children`, without a three-line handoff. ")
+        "standalone line `runtime_wait: registered-children`, without a three-line handoff. "
+        "That line must be your entire message — no receipt, summary, or other text before "
+        "or after it. Never write a completion receipt; the runtime supplies it. ",
+        "End an intermediate child-registration or resource-wait turn only with the "
+        "standalone line `runtime_wait: registered-children`, without a three-line handoff. ",
+    )
     endings = list(re.finditer(
         r"(?m)^[ \t]*(?:End with the kernel's exact three-line handoff|"
         r"End an intermediate child-registration or resource-wait turn[^\n]*|"
@@ -615,8 +620,10 @@ def _assignment_text(raw):
         return ""
     payload = raw[start:endings[0].start()].strip()
     ending = endings[0].group().strip()
-    if ending.startswith(wait_prefix):
-        ending = ending[len(wait_prefix):]
+    for wait_prefix in wait_prefixes:
+        if ending.startswith(wait_prefix):
+            ending = ending[len(wait_prefix):]
+            break
     if not ending.startswith("End with the kernel"):
         if ending != (
                 "For the terminal final response, end with the kernel's exact three-line "

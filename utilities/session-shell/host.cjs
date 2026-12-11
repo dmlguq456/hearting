@@ -70,6 +70,7 @@ const GENERATION=Number(process.env.HEARTING_SHELL_GENERATION)||0;
 const panelView=require('./panel-view.cjs');
 const statusList=require('./status-list.cjs');
 const backlogBoard=require('./backlog-board.cjs');
+const boardLine=require('./board-line.cjs');
 let displayConfiguration={...panelView.defaults};
 try{displayConfiguration=JSON.parse(process.env.HEARTING_SHELL_LAYOUT||'{}');}catch{}
 // Spec rule 49 (d): a window too narrow for the open panel starts with it folded.
@@ -259,11 +260,17 @@ let keyRevision = -1, keyAt = performance.now();
 // Up, Down, Right and End are not among them: they can bring a past prompt or a suggestion into the
 // composer, so the native must paint once after them (a slow one repaints its old, empty screen first).
 let typed = 0;
+// The frontier of the last mouse report the native read (a click's press or release: QUIET_KEY,
+// so `typed` does not move for it). A click can move OpenCode's focus to a dialog or its terminal
+// pane while the composer still reads empty, so its quiet settle below excludes a mouse report
+// taken after the last submitted turn; that turn's frontier passing it clears the exclusion.
+let moused = 0;
 // Why the last reading kept the window from taking a message (`status().hold`): what this host
 // knows, for the sender's record (`peer-message` pending row `held`). Empty while it takes one.
 let lastHold = 'unsettled';
 const HOLD_OF={'form-open':'form','native-trust-wait':'form','draft':'draft','draft-unknown':'draft','screen-large':'screen-large'};
 const QUIET_KEY=/^(?:\x1b|\x1b\[[\d;]*[DEGHPQRSZ]|\x1b\[(?:[1-3567]|1\d|2[0-689]|3[0-4])(?:;\d+)*~|\x1bO[DHP-S]|\x1b\[<[\d;]*[Mm]|\x1b\[[?>=][\d;:$ ]*[@-~]|\x1b\[[\d;]*[nt]|\x1b[\]P_][^\x07\x1b]*(?:\x07|\x1b\\))$/;
+const MOUSE_KEY=/^\x1b\[<[\d;]*[Mm]$/;
 // How long the keys must have been quiet before a screen read after them may stand for them: right
 // after a person's Enter the composer is empty before that turn's prompt callback comes, and a slow
 // native repaints its old screen before the keys' own. Only compared at a reading that comes anyway
@@ -440,15 +447,16 @@ function readAction(extra,operation='action',own=false) {
     const finish=value=>{if(!settled){settled=true;clearTimeout(timer);resolve(value);}};
     // A read that outlives its 12 seconds ends then (a person's answer is left to finish: it holds the one slot). 12-07: the steward
     // popup's work is waited for however long it takes, so its rows are the relation as the work left it (the popup closes meanwhile).
-    // (12-08: so is the memo board's save, which tells the stewards after the board is written: no failure is drawn over a done save)
-    const timer=operation==='steward'||operation==='board'&&extra.step==='save'?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
+    // (12-08: so is the memo board's save, which tells the stewards after the board is written: no failure is drawn over a done save;
+    // 12-10: and its line step, the same)
+    const timer=operation==='steward'||operation==='board'&&(extra.step==='save'||extra.step==='line')?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
     worker.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
     worker.stdin.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
     worker.on('close',()=>{if(actionWorker===worker){actionWorker=undefined;queueProjection();checkRelease();}finish({ok:false,reason:'action-unavailable'});});
     worker.stdout.setEncoding('utf8');
     worker.stdout.on('data',bytes=>{
       if(settled)return;
-      raw+=bytes;if(Buffer.byteLength(raw)>262144){finish({ok:false,reason:'action-unavailable'});return;}   // (256 KiB: the backlog's list of titles and the memo board's list are up to 200 KiB, a heavier board answering its document; every other answer is kept to 60 KiB by the backend)
+      raw+=bytes;if(Buffer.byteLength(raw)>262144){finish({ok:false,reason:'action-unavailable'});return;}   // (256 KiB: the backlog's list of titles and the memo board's list are up to 200 KiB, a heavier board answering its document, and what the board's line keys add rides on top of that within 240 KiB; every other answer is kept to 60 KiB by the backend)
       if(raw.includes('\n'))try{finish(JSON.parse(raw.split('\n')[0]));}catch{finish({ok:false,reason:'action-unavailable'});}
     });
     worker.stdin.end(JSON.stringify({op:operation,binding:binding(),...extra})+'\n');
@@ -460,11 +468,14 @@ function readAction(extra,operation='action',own=false) {
 // popup stands and asked a line at a time (the backend already answers a line at a time). It ends with the popup
 // (closed, another section, the window ended) and when it fails; a read it cannot answer in time, or at all,
 // is made the one-shot way as before, and the popup then reads that way for as long as it stands.
+// 12-10: the memo board's popup holds one too, for its line edits (`board` operations, waited for however long they take, `Infinity`):
+// that backend keeps the last edit's undo while the popup stands, and one ended while it writes is let finish, never killed.
 let heldWorker=null,heldNext=0;
 // keep: the kind of popup being opened; a backend held for that kind stays.
 function heldStop(keep){
   if(keep&&heldWorker&&heldWorker.kind===keep)return;
   const worker=heldWorker;heldWorker=null;if(!worker)return;
+  if(worker.pending?.write){worker.pending.resolve(null);worker.pending=null;try{worker.stdin.end();}catch{}return;}
   // A routes read cut at its time says so: the one-shot read would collect the same again and wait as long once more.
   // NOW's (a list in milliseconds) goes the one-shot way.
   if(worker.pending){clearTimeout(worker.pending.timer);worker.pending.resolve(worker.cut&&worker.kind!=='NOW'?{ok:false,reason:'timeout'}:null);worker.pending=null;}
@@ -496,8 +507,8 @@ function heldRead(kind,extra,wait){
     }
     const id=++heldNext;
     // The first answer waits for the backend to start; the ones after it come in milliseconds.
-    const timer=setTimeout(()=>{if(heldWorker===worker){worker.cut=true;heldStop();}},!worker.warm?12000:(wait||4000));
-    worker.pending={id,timer,resolve};
+    const timer=wait===Infinity?undefined:setTimeout(()=>{if(heldWorker===worker){worker.cut=true;heldStop();}},!worker.warm?12000:(wait||4000));
+    worker.pending={id,timer,resolve,write:extra.op==='board'};
     try{worker.stdin.write(JSON.stringify({id,op:'popup',binding:binding(),...extra})+'\n');}catch{if(heldWorker===worker)heldStop();}
   });
 }
@@ -855,16 +866,19 @@ function tableGuide(kind){
     :kind==='BACKLOG'&&table?.board&&table.screen!=='full'?label('popup_backlog','↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End')
     :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open'):'';
   if(kind==='STEWARD')return [label('popup_steward','↑↓ · Space/Enter check or press · Esc close')];
-  // (12-09: on its list screen the board names ↑↓ and Enter as the status list does; a file an item links to has the keys every popup has)
-  if(kind==='BOARD')return [...(table?.screen==='link'?[]:[...(statusListing(table)?[label('popup_status','↑↓ · Enter open')]:[]),label('popup_board','e edit · q questions')]),
+  // (12-09: on its list screen the board names ↑↓ and Enter as the status list does; a file an item links to has the keys every popup has.
+  // 12-10: its line keys `a` `c` `x` with `e` and `q`, and while its input line stands that line's keys alone)
+  if(kind==='BOARD'&&table?.line)return [label('popup_board_line','Enter put in · Esc stop · ←→ between letters · up to 60 cells')];
+  if(kind==='BOARD')return [...(table?.screen==='link'?[]:[...(statusListing(table)?[label('popup_status','↑↓ · Enter open')]:[]),label('popup_board','a add · c change · x done · e whole board · q questions')]),
     label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel'))];
   const fold=label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel');
   return [own,label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',fold)].filter(Boolean);
 }
 // Key words packed into rows of `inner` cells, broken only between their ` · ` pieces (the one
 // rule of every popup's key line, `panelView.keyRows`); short of `rows` the closing key stays.
-function wrapGuide(lines,inner,rows){
-  return panelView.keyRows(lines.flatMap(line=>String(line).split(' · ')),inner,{rows,cellWidth});
+// (12-10: the memo board's `a` `c` `x` are the last to go, `keep`)
+function wrapGuide(lines,inner,rows,keep=null){
+  return panelView.keyRows(lines.flatMap(line=>String(line).split(' · ')),inner,{rows,cellWidth,keep});
 }
 // A table popup's title: the section's own head (`4 ROUTE ⠏2 ✕1`).
 function tableTitle(kind){
@@ -907,16 +921,18 @@ function tableRows(inner){
   if(statusListing(t)){
     // 11-21: the list screen, laid out by the popup's own state. A line chosen that the document no longer has (read again,
     // or its group closed) falls to the first one, at the top.
-    // (12-09: the memo board's list stands under what its last edit came to and its summary lines, neither a line to choose)
-    const entries=t.kind==='BOARD'?[...(boardNote?[{rows:[[{text:boardNote,bold:true}],[]]}]:[]),...(Array.isArray(t.head)&&t.head.length?[{rows:t.head}]:[]),...t.listing]:t.listing;
+    // (12-09: the memo board's list stands under its summary lines, not a line to choose; 12-10: its input line in its place while one
+    // stands, `boardLined`, and what its last edit came to on the popup's top row, `popupNow`)
+    const entries=t.kind==='BOARD'?[...(Array.isArray(t.head)&&t.head.length?[{rows:t.head}]:[]),...(t.line?boardLined(t,inner):t.listing)]:t.listing;
     const view=statusList.layout(entries,t,{width:inner,measure:cellWidth});
     if(view.fellBack&&t.sel!==view.sel){t.sel=view.sel;t.scroll=0;}
     t.listView=view;t.hits=statusList.hits(view);
+    if(t.line)t.lineAt=view.rows.findIndex(row=>row.some(part=>part.boardLine));
     return view.rows;
   }
   // The document read whole of a page that has a list screen: its own answer (`part: 'doc'`), Fleet's lines above it.
-  // (12-08: what the last edit came to stands over the board's rows until the popup is opened again)
-  if(t.kind==='BOARD'&&boardNote)return [[{text:boardNote,bold:true}],[],...t.rows];
+  // (12-10: with no board, `a`'s input line under the board's rows)
+  if(t.kind==='BOARD'&&t.line){t.lineAt=t.rows.length;return [...t.rows,boardLineRow(t,inner)];}
   if(listed(t.kind)&&t.listing){
     if(!Array.isArray(t.doc))return [[{text:t.docError?label('popup_unread','could not read'):'⠏',dim:true}]];
     return [...(t.head||[]),...t.doc];
@@ -935,6 +951,97 @@ function boardEntries(t,inner){
 function boardOn(t){return !!t&&t.kind==='BACKLOG'&&!!t.board&&t.screen==='list';}
 // After a key changed the board's state: its entries again at once (a key that follows in the same read moves over the new view), then a drawing.
 function boardChanged(t){t.listing=boardEntries(t);queueDisplay();}
+// 12-10 (sian SIAN-PANEL-BOARD-SKIM-1209 §3.6 · §4.3, part 3; the person: "그리고 편집도 여전히 좀 번거롭고 말이야"): the memo board's line keys.
+// On its list `a` stands an input line right under the chosen item (a part's head or `+N more`: at that part's end; nothing chosen, no
+// board: at the first part's end), `c` turns the chosen item's row into one filled with its words as written (the end it keeps drawn
+// dim after them), `x` takes the item out and `u` undoes the last of the three while the popup stands. Enter (and `x`, `u`) is one
+// write of the backend's `line` step, the command's own line edits: the list is read again after it, the line it wrote chosen, and
+// what came of it said on the popup's top row (`boardNote`, fixed there: `popupNow`); a line changed meanwhile is written nothing over
+// and the input line keeps its words (a `c` then goes in as a new line). While the input line stands every key is its own
+// (`board-line.cjs`), only Esc and `✕` leave it, and the terminal's cursor stands at its caret (`popupNow`).
+function boardMeasurer(){return boardLine.measurer(boardMeasure,ch=>cellWidth(ch));}
+// While the board's input line stands the popup takes a paste whole, as the question popup does: the paste mode is on whatever the native set
+// (`render`), and the native's own comes back when the line closes.
+function boardTyping(){return !!table&&table.kind==='BOARD'&&!!table.line;}
+function boardLineRow(t,inner){
+  const S=panelModel.styles||{};
+  return boardLine.row(t.line,{inner,measure:text=>cellWidth(String(text)),m:boardMeasurer(),styles:{text:S.loc_repo||{},warn:S.lvl_y||{}},
+    said:(n,limit)=>label('board_cells','{n}/{limit} cells').replace('{n}',String(n)).replace('{limit}',String(limit))});}
+// The list with the input line in its place: `c` in place of its item's row, `a` right under its item, else at its part's end (after
+// `+N more ▸`), else at the first part's end. An item read away meanwhile leaves the line at its part's end, its words kept.
+function boardLined(t,inner){
+  const line=t.line,list=t.listing.slice(),row=boardLineRow(t,inner),group=key=>/^[iha]:/.test(String(key||''))?String(key).split(':')[1]:null;
+  const at=line.anchor?list.findIndex(e=>e.key===line.anchor.key):-1;
+  if(at>=0&&line.op==='change'){list[at]={rows:[row],key:list[at].key};return list;}
+  if(at>=0){list.splice(at+1,0,{rows:[row]});return list;}
+  const part=line.part?line.part.id:(list.map(e=>group(e.key)).find(Boolean)||'');
+  let end=-1;list.forEach((e,i)=>{if(group(e.key)===part)end=i;});
+  list.splice(end>=0?end+1:list.length,0,{rows:[row]});
+  return list;}
+// The chosen line of the board's list `{key, entry, group}`, else null (nothing can be chosen, or the list is not on screen).
+function boardChosen(t){
+  if(!statusListing(t))return null;
+  const key=statusList.layout(t.listing,t).sel,entry=t.listing.find(e=>e.key===key);
+  return entry&&/^[iha]:/.test(key)?{key,entry,group:key.split(':')[1]}:null;}
+// What points the backend at an item: its key and its detail lines' digest (the list carries no line itself: the backend checks both on the
+// board it reads right before it writes).
+function boardAnchor(entry){return {key:entry.key,check:typeof entry.check==='string'?entry.check:''};}
+// One `line` step through the popup's own held backend (it keeps the last edit's undo), waited for however long it takes; `done` takes
+// its answer. A write's answer says what came of it over the list, which is read again.
+function boardAsk(t,line,done){
+  t.lineBusy=true;queueDisplay();
+  const selected=selection;
+  heldRead('BOARD',{op:'board',cwd:process.cwd(),step:'line',line},Infinity).then(answer=>{
+    t.lineBusy=false;
+    if(selected!==selection||table!==t)return;
+    if(line.op!=='open'||!answer?.ok)boardNote=typeof answer?.note==='string'&&answer.note?answer.note:label('board_failed','not saved').replace(/ · .*$/,'');
+    done(answer||{});
+    if(line.op!=='open'||answer?.reason==='changed')askTable();
+    queueDisplay();
+  });}
+function boardOpen(t,op){
+  if(t.line||t.lineBusy||!t.loaded||t.screen==='link'||t.screen==='full')return;
+  const chosen=boardChosen(t),item=!!chosen&&chosen.key.startsWith('i:');
+  if(op!=='change'){t.line=boardLine.open('add',{anchor:item?boardAnchor(chosen.entry):null,part:chosen?{id:chosen.group}:null});t.lineReveal=true;queueDisplay();return;}
+  if(!item)return;      // (`c` only on an item: a part's head, `+N more`, the summary and the line over the board write nothing)
+  // (its words as written are asked for when it opens; a line changed since, or one holding bytes that are not UTF-8, says so instead)
+  // (what is typed before it comes goes into the line once it opens: `opening`)
+  const anchor=boardAnchor(chosen.entry);
+  t.opening='';
+  boardAsk(t,{op:'open',anchor},answer=>{
+    const typed=t.opening;t.opening=null;
+    if(!answer.ok||t.line||typed===null)return;
+    t.line=boardLine.open('change',{words:String(answer.words||''),end:answer.end||null,link:answer.link===true,anchor,part:{id:chosen.group}});
+    if(typed)boardLine.type(t.line,typed,boardMeasurer());
+    t.lineReveal=true;});}
+function boardEnter(t){
+  const line=t.line,words=boardLine.ready(line);
+  if(t.lineBusy)return;
+  if(!words){t.line=null;queueDisplay();return;}      // (no words, or `c`'s words as they were filled: nothing written, the line closes)
+  boardAsk(t,line.op==='change'?{op:'change',anchor:line.anchor,text:words}:{op:'add',anchor:line.anchor,part:line.part,text:words},answer=>{
+    if(answer.ok){if(t.line===line)t.line=null;if(answer.key)t.wantSel=answer.key;}
+    // (a line changed meanwhile: its words stay and go in as a new line at its part's end on the next Enter; nothing is written over)
+    else if(answer.reason==='changed'&&line.op==='change'&&t.line===line)Object.assign(line,{op:'add',anchor:null,end:null,link:false});});}
+function boardDrop(t){
+  const chosen=boardChosen(t);
+  if(t.line||t.lineBusy||!chosen||!chosen.key.startsWith('i:'))return;
+  // (the item after it is chosen once it is gone, else the one before it)
+  const marks=(t.listView?.marks||[]).filter(m=>m.key.startsWith('i:')),at=marks.findIndex(m=>m.key===chosen.key);
+  const near=(marks[at+1]||marks[at-1]||{}).key||'';
+  boardAsk(t,{op:'drop',anchor:boardAnchor(chosen.entry)},answer=>{if(answer.ok&&near)t.wantSel=near;});}
+// `u`: the backend holds what undoes the last edit (nothing is sent but the step); one that has none says so.
+function boardUndo(t){
+  if(t.line||t.lineBusy)return;
+  boardAsk(t,{op:'undo'},answer=>{if(answer.ok&&answer.key)t.wantSel=answer.key;});}
+// A key while the input line stands: a printable run (one byte a character), Enter, Backspace, or a CSI key (←→ Home End Delete; any
+// other does nothing).
+function boardKey(t,name,bytes=''){
+  if(typeof t.opening==='string'){if(name==='bytes')t.opening+=bytes;return;}
+  if(t.lineBusy)return;
+  if(name==='enter')boardEnter(t);
+  else if(name==='bytes')boardLine.type(t.line,bytes,boardMeasurer());
+  else boardLine.key(t.line,name);
+  t.lineReveal=true;queueDisplay();}
 // The NOW popup's rows: the list with the row stood on shown as a chosen row (the frame's `tint`, reversed
 // where there is no color), or the part being read. Until the first answer, the NOW the panel already holds
 // stands on its own row, so the popup is never empty.
@@ -961,11 +1068,15 @@ function popupNow(){
     let place,guide,space;
     // (11-26: while a title or an area is being found on the backlog's board, its row stands above the keys)
     const input=boardOn(table)?backlogBoard.inputRow(table.board,table.boardState,inner,cellWidth):null;
+    // (12-08: what the memo board's last edit came to stands until the popup is opened again; 12-10: on the popup's top row, over the
+    // rows that scroll, so it is read wherever the line written stands. The place counts it as the rows it was.)
+    const note=table.kind==='BOARD'&&boardNote&&table.screen!=='link'?[[{text:boardNote,bold:true}],[]]:[];
     const lay=()=>{
-      place=all.length>Math.max(1,room-tableGuide(table.kind).length)?`${Math.min(all.length,table.scroll+1)}/${all.length}`:'';
-      guide=wrapGuide([place,...tableGuide(table.kind)].filter(Boolean),inner,Math.max(1,room-1)).map(text=>[{text,dim:true}]);
+      const total=all.length+note.length;
+      place=total>Math.max(1,room-tableGuide(table.kind).length)?`${Math.min(total,table.scroll+1)}/${total}`:'';
+      guide=wrapGuide([place,...tableGuide(table.kind)].filter(Boolean),inner,Math.max(1,room-1),table.kind==='BOARD'?piece=>/^[acx] /.test(piece):null).map(text=>[{text,dim:true}]);
       if(input)guide=[input,...guide];
-      space=Math.max(1,room-guide.length);
+      space=Math.max(1,room-guide.length-note.length);
     };
     const clamp=()=>{table.scroll=Math.max(0,Math.min(table.scroll,Math.max(0,all.length-space)));};
     lay();
@@ -982,16 +1093,28 @@ function popupNow(){
       for(let pass=0;pass<2;pass++){if(at<table.scroll)table.scroll=at<space?0:at;else if(at+span>table.scroll+space)table.scroll=Math.min(at,at+span-space);clamp();lay();}
       table.reveal=false;
     }
+    // (12-10: the memo board's input line comes into view when it opens and as it is typed in)
+    if(table.line&&table.lineReveal&&table.lineAt>=0){
+      for(let pass=0;pass<2;pass++){const at=table.lineAt;if(at<table.scroll)table.scroll=at;else if(at>=table.scroll+space)table.scroll=at-space+1;clamp();lay();}
+      table.lineReveal=false;
+    }
     clamp();lay();clamp();
     table.space=space;
     title=tableTitle(table.kind);
-    body=[...all.slice(table.scroll,table.scroll+space),...guide];
+    body=[...note,...all.slice(table.scroll,table.scroll+space),...guide];
     view=panelView.popup({cols,rows,band,kind,title,body,sections:table.kind==='STEWARD'?[]:names,current,model:panelModel,configuration:displayConfiguration,cellWidth,background:terminalBackground,
       fixedTop:table.kind==='ROUTE'&&table.page});
     // The table's own press targets, moved to where its rows stand on the screen.
-    const first=view.frame.top+1,left=view.frame.left+2;
+    const first=view.frame.top+1+note.length,left=view.frame.left+2;
     view.tableHits=(table.hits||[]).filter(h=>h.row>=table.scroll&&h.row<table.scroll+space)
       .map(h=>({row:first+h.row-table.scroll,left:left+h.left,right:left+Math.min(h.right,inner-1),action:h.action}));
+    // 12-10 (sian 1209 §3.6): while the memo board's input line stands on screen the terminal's cursor stands at its caret and shows, so
+    // what an input method composes is drawn there (with no input line a table popup keeps the cursor hidden, as before).
+    const at=table.line?table.lineAt-table.scroll:-1;
+    if(at>=0&&at<space){
+      const row=body[note.length+at],upto=row.findIndex(part=>part.caret===true);
+      if(upto>=0)view.cursor={row:view.frame.top+note.length+at+2,col:view.frame.left+3+Math.min(inner-1,row.slice(0,upto).reduce((n,part)=>n+(Number.isInteger(part.cells)?part.cells:cellWidth(String(part.text))),0))};
+    }
   }else{
     const label=[{text:block.summary()?.label||'QUESTIONS',dim:true}];
     title=label;
@@ -1029,6 +1152,8 @@ function statusEntries(result){return statusList.entriesOf(result);}
 // stands at once; Fleet's lines are read one at a time and fill the popup standing when they arrive
 // (its width and generation as asked), and are not kept when either changed.
 let fleetAsking=false,fleetAgain=false,fleetWidth=0,fleetGeneration=0,fleetKind='';
+// 12-10: what the memo board's input line counts and drops by (`session_board.measure`), asked with the board's first list and kept.
+let boardMeasure=null;
 // A collection the held backend made is drawn again by a key for as long as it is fresher than this many seconds; an older
 // one is drawn at once with the words that it is not this reading's, and read again behind them.
 const HELD_READ_AGE=60;
@@ -1065,7 +1190,8 @@ function askTable(){
   const openAsked=t.open||'',keyAsked=popupKeys.ROUTE,atAsked=Date.now()/1000;
   // A first screen that said `could not read again` is being read again now.
   if(t.kind==='ROUTE'&&t.stale?.failed)t.stale={...t.stale,failed:false};
-  ask(status?{part:'list'}:{}).then(result=>{
+  ask(status?{part:'list',...(t.kind==='BOARD'&&!boardMeasure?{measure:true}:{})}:{}).then(result=>{
+    if(t.kind==='BOARD'&&result?.measure&&typeof result.measure==='object')boardMeasure=result.measure;
     if(stale())return;
     // Read at a width the popup no longer has: its rows are not this popup's; the read made for the new width stands.
     if(t.width!==width){tableAgain=true;return;}
@@ -1113,6 +1239,11 @@ function askTable(){
       t.board=board;
       if(board){t.boardState=t.boardState||backlogBoard.newState(board);backlogBoard.prepare(board,t.boardState,t);t.listing=boardEntries(t);}
       else t.listing=statusEntries(result);
+      // 12-10: the line a write of the board's left is chosen once the board is read again (its part opened where it stands past
+      // five); a board read first stands on its first item (a part's head can be chosen too, for `a`).
+      if(t.kind==='BOARD'&&t.listing){const want=t.wantSel&&t.listing.find(e=>e.key===t.wantSel);
+        if(want){t.sel=want.key;t.wantSel='';t.reveal=true;if(want.when==='open'&&want.group)t.fold.add(want.group);}
+        else if(!t.sel){const first=t.listing.find(e=>e.key&&e.key.startsWith('i:')&&e.when!=='open');if(first)t.sel=first.key;}}
       if(t.listing){
         t.rows=[];
         if(!t.screen)t.screen='list';
@@ -1510,6 +1641,8 @@ function statusBack(t){t.screen='list';t.scroll=t.listScroll||0;t.reveal=true;qu
 // Esc on the document read whole goes back to the list; true when that is all it did (else the popup closes).
 function popupBack(){
   const t=table;
+  // 12-10: on the memo board Esc first closes its input line (only that: the popup stands, its words go), or one still opening.
+  if(t&&t.kind==='BOARD'&&(t.line||typeof t.opening==='string')){t.line=null;t.opening=null;queueDisplay();return true;}
   // 11-26: on the backlog's board Esc first undoes the board's own state (what is being typed, the opened items, what was found, the state shown).
   if(boardOn(t)&&backlogBoard.back(t.board,t.boardState,t)){boardChanged(t);return true;}
   if(!t||!listed(t.kind)||!t.listing||t.screen!=='full'&&t.screen!=='link')return false;
@@ -1713,8 +1846,9 @@ function render() {
     paintedCursor=target;
     const mouse=!fleetView&&height()>0?1002:({x10:9,vt200:1000,drag:1002,any:1003})[m.mouseTrackingMode];
     // 11-26: while the question popup takes the keys a paste comes marked even if the native has not asked
-    // for it, so a pasted line break is a line break of the answer and never its Enter.
-    const modes=new Map([[2004,m.bracketedPasteMode||owning&&block.focused],[1,m.applicationCursorKeysMode],
+    // for it, so a pasted line break is a line break of the answer and never its Enter (12-10: and while the memo board's input line
+    // stands, a blank in that line).
+    const modes=new Map([[2004,m.bracketedPasteMode||owning&&(block.focused||boardTyping())],[1,m.applicationCursorKeysMode],
       ...[9,1000,1002,1003].map(n=>[n,n===mouse]),[1006,!!mouse],
       [1004,m.sendFocusMode],[25,owning?!!blockCursor:cursorVisible]]);
     // Disable an old mouse mode before enabling its replacement. Reasserting focus/paste
@@ -2123,12 +2257,16 @@ async function refreshReadiness() {
   // seen empty that cannot have typed into it (`typed` has not moved: a lone
   // Esc, cursor keys, a click, the terminal's own replies) owe no repaint: they
   // change nothing on screen, so waiting for one waited for the next prompt
-  // (11-16, the same window after an Esc). OpenCode's keys wait for the next
+  // (11-16, the same window after an Esc). OpenCode's typed keys still wait for the next
   // submitted turn: its focus can leave the composer while the composer still
-  // reads empty (a dialog over the transcript, its terminal pane).
+  // reads empty (a dialog over the transcript, its terminal pane). Untyped keys settle there
+  // too, once quiet and the readiness reading below rechecks empty, except a mouse report taken
+  // after the last submitted turn (`moused` past `submitted`): a click can move that focus while
+  // the composer still reads empty, and a dialog's or pane's screen can read ready (see above).
   const inputSettled=nativeEpoch===0||(submitted>=0&&submitted===nativeEpoch);
   const untyped=typed<=Math.max(submitted,0);
-  const painted=!inputSettled&&(screenRevision>keyRevision||untyped)&&harness!=='opencode'&&performance.now()-keyAt>=KEY_QUIET_MS;
+  const mouseAfterSubmit=moused>Math.max(submitted,0);
+  const painted=!inputSettled&&(screenRevision>keyRevision||untyped)&&(harness!=='opencode'||(untyped&&!mouseAfterSubmit))&&performance.now()-keyAt>=KEY_QUIET_MS;
   const loneEscape=keyTail==='\x1b'&&!paste;
   if(relay||paste||(keyTail&&!(loneEscape&&painted))||currentDelivery||!sid||(!inputSettled&&!painted)){
     empty=false;lastHold=currentDelivery?'busy':!sid||relay?'unobserved':'unsettled';return '';}
@@ -2166,7 +2304,7 @@ function observeInput(data) {
       if(!paste&&(keyTail==='\x1b[I'||keyTail==='\x1b[O')){nativeEpoch-=keyTail.length;keyTail='';}
       else if(keyTail==='\x1b[200~'){paste=true;keyTail='';}else if(keyTail==='\x1b[201~'){paste=false;keyTail='';typed=nativeEpoch;}
       // Escape then one letter that opens no CSI, SS3 or string (`[`, `O`, `]`, `P`, `_`) is a whole key (Alt+letter).
-      else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;keyTail='';}
+      else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;else if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;keyTail='';}
       else if(keyTail.length>(string?512:64)){typed=nativeEpoch;keyTail='';}
     }
     else if(c==='\x1b')keyTail=c;
@@ -2310,6 +2448,8 @@ function popupMouse(code,x,y,release){
   if(release||code>=32||(code&3)!==0)return true;
   popupPressed=true;
   const hit=inside&&l.hits.find(h=>h.row===row&&col>=h.left&&col<=h.right);
+  // (12-10: while the memo board's input line stands only `✕` leaves it: a press elsewhere, on a row or a section, does nothing)
+  if(table&&table.kind==='BOARD'&&table.line&&!(hit&&hit.action==='popup-close'))return true;
   if(!inside||hit&&hit.action==='popup-close'){epoch++;closePopup();return true;}
   // A section's name on the bottom line opens its popup.
   if(hit&&hit.action==='answer-write'){block.write();return true;}
@@ -2482,15 +2622,20 @@ function tableInput(data){
       // `ESC[20` | `1~`), so the front of it is kept for the next read. A Ctrl+] inside it still closes (a
       // paste that never ends must not hold the popup); the rest of that read is the paste's, dropped.
       const end=text.indexOf('\x1b[201~'),stop=text.indexOf('\x1d');
-      if(stop>=0&&(end<0||stop<end)){closePopup();return Buffer.alloc(0);}
+      // (12-10: in the memo board's input line it is a pasted control as any other, dropped: only Esc and `✕` leave that line)
+      if(stop>=0&&(end<0||stop<end)&&!(table.kind==='BOARD'&&table.line)){closePopup();return Buffer.alloc(0);}
+      let keep=0;if(end<0)for(let k=5;k>0&&!keep;k--)if(text.endsWith('\x1b[201~'.slice(0,k)))keep=k;
+      // 12-10: a paste into the memo board's input line goes into it (a line break one blank, a control and ESC dropped, up to its cells).
+      if(table.kind==='BOARD'&&(table.line||typeof table.opening==='string'))boardKey(table,'bytes',end>=0?text.slice(0,end):text.slice(0,text.length-keep));
       if(end>=0){text=text.slice(end+6);tablePaste=false;continue;}
-      let keep=0;for(let k=5;k>0&&!keep;k--)if(text.endsWith('\x1b[201~'.slice(0,k)))keep=k;
       if(keep){tableTail=text.slice(-keep);
         // A lone Esc left at the end of a paste is the person's Esc if no rest of the end mark follows it.
         if(keep===1)tableEscape=setTimeout(()=>{if(tableTail==='\x1b'){tableTail='';if(!popupBack()){closePopup();block.escaped();}}},PASTE_ESCAPE_MS);}
       text='';break;
     }
     if(text.startsWith('\x1b[200~')){tablePaste=true;text=text.slice(6);continue;}
+    // (12-10: while the memo board's input line stands only Esc and `✕` leave it: Ctrl+] does nothing)
+    if(text[0]==='\x1d'&&table.kind==='BOARD'&&table.line){text=text.slice(1);continue;}
     if(text[0]==='\x1d'){closePopup();return Buffer.from(text.slice(1),'latin1');}
     if(text[0]==='\x1b'){
       if(text.length===1){tableTail=text;tableEscape=setTimeout(()=>{if(tableTail==='\x1b'){tableTail='';if(!popupBack()){closePopup();block.escaped();}}},25);return Buffer.alloc(0);}
@@ -2509,6 +2654,13 @@ function tableInput(data){
       }
       const key=csi[0].replace('\x1bO','\x1b[');text=text.slice(csi[0].length);
       if(table.kind==='STEWARD'){stewardInput(table,key);continue;}
+      // 12-10: the memo board's input line: ←→ between letters, Home End, Delete; ↑↓, PgUp/PgDn and the rest do nothing.
+      if(table.kind==='BOARD'&&(table.line||typeof table.opening==='string')){
+        const name=/^\x1b\[[0-9;]*C$/.test(key)?'right':/^\x1b\[[0-9;]*D$/.test(key)?'left':/^\x1b\[(?:H|1~|7~)$/.test(key)?'home'
+          :/^\x1b\[(?:F|4~|8~)$/.test(key)?'end':key==='\x1b[3~'?'delete':'';
+        if(name)boardKey(table,name);
+        continue;
+      }
       // 11-26: Home and End on the backlog's board: its first and its last item (the group opens with it).
       if(/^\x1b\[(?:H|F|[1478]~)$/.test(key)&&boardOn(table)){if(backlogBoard.ends(table.board,table.boardState,table,/F|4~|8~/.test(key)))boardChanged(table);continue;}
       if(key==='\x1b[A')moveRow(-1);else if(key==='\x1b[B')moveRow(1);
@@ -2517,6 +2669,15 @@ function tableInput(data){
       else if((key==='\x1b[5~'||key==='\x1b[6~')&&table.kind==='NOW'&&!table.page&&table.list)moveSel((key==='\x1b[5~'?-1:1)*Math.max(1,(table.space||2)-1),true);
       else if((key==='\x1b[5~'||key==='\x1b[6~')&&statusListing(table))moveLines(table,(key==='\x1b[5~'?-1:1)*Math.max(1,(table.space||2)-1));
       else if(key==='\x1b[5~'||key==='\x1b[6~'){table.scroll=Math.max(0,table.scroll+(key==='\x1b[5~'?-1:1)*Math.max(1,(table.space||2)-1));if(table.kind==='ROUTE')table.follow=false;}
+      continue;
+    }
+    // 12-10: the memo board's input line takes every other key: a run of printable bytes are its letters (a UTF-8 character whole
+    // when its bytes have all come), Enter puts the line in, Backspace takes one out; any other control does nothing.
+    if(table.kind==='BOARD'&&(table.line||typeof table.opening==='string')){
+      const run=/^[^\x00-\x1f\x7f]+/.exec(text);
+      if(run){text=text.slice(run[0].length);boardKey(table,'bytes',run[0]);continue;}
+      const c=text[0];text=text.slice(1);
+      if(c==='\r'||c==='\n')boardKey(table,'enter');else if(c==='\x7f'||c==='\x08')boardKey(table,'backspace');
       continue;
     }
     const c=text[0];text=text.slice(1);
@@ -2540,6 +2701,11 @@ function tableInput(data){
     // 12-08: the memo board's `e` (edit it) and `q` (the questions board, the summary's shortcut).
     else if(table.kind==='BOARD'&&c==='e')boardEdit();
     else if(table.kind==='BOARD'&&c==='q')openPopup('QUESTIONS');
+    // 12-10: its line keys, on its list (a file an item links to has none).
+    else if(table.kind==='BOARD'&&c==='a')boardOpen(table,'add');
+    else if(table.kind==='BOARD'&&c==='c')boardOpen(table,'change');
+    else if(table.kind==='BOARD'&&c==='x'&&table.screen!=='link')boardDrop(table);
+    else if(table.kind==='BOARD'&&c==='u'&&table.screen!=='link')boardUndo(table);
   }
   return Buffer.alloc(0);
 }
@@ -2873,7 +3039,7 @@ function buildSeed() {
   const limit=Math.min(8*1024*1024,Number(process.env.HEARTING_SHELL_SEED_LIMIT)||8*1024*1024);
   const captured=succession.capture(terminal,{scrollback:true});
   const seed={schema:succession.SCHEMA,harness,sid,native:{pid:native.pid,start:native.start},rootNative:{pid:rootNative.pid,start:rootNative.start},
-    sequence,selection,state,epoch,nativeEpoch,submitted,lastEnter,typed,cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
+    sequence,selection,state,epoch,nativeEpoch,submitted,lastEnter,typed,moused,cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
     deliveries:[...deliveries].filter(([,value])=>value==='submitted'||value==='transport-submitted').slice(-128),
     displayValues,nativeSelected,nativeContext:nativeContext??null,nativeMcp:nativeMcp??null,
     // The host's own turn observation (what the panel shows as the state), so the successor shows the same
@@ -2990,8 +3156,9 @@ async function commitSuccessor(file) {
     if(!root||root.start!==seed.rootNative.start||child.pid!==root.pid||!row||row.start!==seed.native.start)throw Error('native changed');
     rootNative=root;native=row;
     sid=seed.sid;sequence=seed.sequence;selection=seed.selection;state=seed.state;epoch=seed.epoch;nativeEpoch=seed.nativeEpoch;
-    // An older host's seed has no `typed`: every byte it took may have typed.
-    submitted=seed.submitted;lastEnter=seed.lastEnter;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
+    // An older host's seed has no `typed`/`moused`: every byte it took may have typed, and a mouse
+    // report may stand past the submitted frontier.
+    submitted=seed.submitted;lastEnter=seed.lastEnter;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
     // An earlier release's open-by-hand choice also carried its width (`{folded:false,cols}`).
     const choice=seed.foldChoice;foldChoice=choice&&typeof choice==='object'&&typeof choice.folded==='boolean'?{folded:choice.folded}:null;
     displayConfiguration=seed.displayConfiguration;displaySequence=Number.isSafeInteger(seed.displaySequence)?seed.displaySequence:0;

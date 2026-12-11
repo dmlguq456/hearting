@@ -2376,8 +2376,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // number, all of it `dim` (the producer paints it so; the host row no longer counts them). The values are the sample the shared producer
     // already took. Short of cells on a host row the name is cut with `…` first (12 cells at least; 12-01, the values stand before the name does), then the values go: MEM, then CPU;
     // short of cells for one GPU's group the memory goes first, then the use, and the session's number stays (who holds the GPU is what the
-    // section is for). Short of rows it gives way before everything else: the GPU rows (from the last), the host rows (from the last; the name
-    // row goes with the last of them), so USAGE and the sections above it stand as they did without it.
+    // section is for). Short of rows it gives way before everything else: the GPU rows (from the last), the host rows (from the last), so USAGE
+    // and the sections above it stand as they did without it; 12-11: the name row then stays as the one-row summary (`resourceHead`), the
+    // last of the content to go, so the section no longer comes and goes with the other sections' rows.
     // 11-19 (the person, on v4.59.6's panel: "가로로 길어지면 RESOURCE에 게이지도 넣어주면 좋고"): where the width allows, a GPU's group has a
     // memory gauge (Fleet's VRAM gauge: `GPU0  93% ━━━━━━━━─ 21/24G [3b]`) right before its memory number. The rows come first (the person,
     // 11-18: the section took too many), so the gauge is only what the width has left over: it stands only when the rows are as many as
@@ -2386,7 +2387,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // the gauge at each width (`gauge4` … `gauge10`, the fill and the color are its); the panel only picks one. Not in the forms without
     // the memory, and not on the host rows.
     const resourceData=Array.isArray(model.resources)?model.resources.filter(h=>h&&typeof h==='object'&&Array.isArray(h.host)).slice(0,8):[];
-    let resHosts=resourceData.length,resGpus=Infinity;
+    // 12-11 (the person: "resources도 떴다가 사라졌다가 그러네 애초에"; the design's "한 줄 요약은 끝까지 남김"): the backend's one-row summary
+    // (`GPU 3/10 쓰는 중 · [0f]`, `resources_summary`) the head carries once no host row is left (`resourceHead`); `resSummary` is whether it stands.
+    const resourceSummary=resourceData.length?painted(model.resources_summary).filter(p=>p&&typeof p==='object'):[];
+    let resHosts=resourceData.length,resGpus=Infinity,resSummary=true;
     // 11-19 (the person: "그리고 GPU 표시를 행과 열 간격을 맞춰."): one grid for the whole section, from every host's values. The host rows: the name
     // column as wide as the longest name, each stat (`CPU`, `MEM`) a column with its value right-aligned to the widest. The GPU groups: all the same
     // width, the label left-aligned, the use and the memory right-aligned, the session numbers left-aligned after them (blank where a GPU has none, so
@@ -2460,6 +2464,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // The host's GPU rows: `perRow` groups each (the section's), two cells in, two cells between.
     const resourceGpuRows=h=>{
       const gpus=painted(h.gpus);
+      // 12-11 (the design: "GPU 값을 읽지 못한 호스트는 `?` 칸 대신 그 까닭 한 마디"): a host whose GPU values were not read has, in its GPUs'
+      // place, its one word why (and the sessions that hold its GPUs where the sample knows them) on the row under it (`note`).
+      if(!gpus.length&&painted(h.note).length)return [cut([text('  '),...painted(h.note)],inner)];
       const rows=[];
       for(let i=0;i<gpus.length;i+=grid.perRow){
         const row=gpus.slice(i,i+grid.perRow).flatMap((g,j,all)=>[text('  '),...resourceGpuGroup(g,j===all.length-1)]);
@@ -2530,8 +2537,12 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const resourceBriefRow=h=>{
       const name=painted(h.host);
       if(size(name)>inner)return cut(name,inner);
-      const out=[...name];
-      for(const field of painted(h.brief).filter(x=>Array.isArray(x)&&x.length).map(painted).filter(f=>f.length)){
+      const fields=painted(h.brief).filter(x=>Array.isArray(x)&&x.length).map(painted).filter(f=>f.length);
+      // 12-11: a host whose GPU values were not read (`note`) stands in the folded grid's name column, its one word why where the other hosts'
+      // first group starts (`mpwav    읽기 못 함(드라이버)`), where that fits; a host with no GPU keeps its row as it was.
+      const col=painted(h.note).length&&briefGrid&&fields.length&&briefGrid.nameCol+2+size(fields[0])<=inner?briefGrid.nameCol+1:0;
+      const out=col?leftIn(cut(name,briefGrid.nameCol),col):[...name];
+      for(const field of fields){
         if(size(out)+1+size(field)>inner)break;
         out.push(text(' '),...field);
       }
@@ -2546,8 +2557,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       });
       return out;
     };
-    const resourceHead=()=>sectionHead([],'RESOURCES',[],[[]],false);
-    const resourceCount=()=>side&&resHosts>0?1+resourceLines().length:0;
+    // (12-11: with no host row left, the head carries the summary two cells after the name, cut with `…` where the row is shorter.)
+    const resourceHead=()=>{
+      if(resHosts>0||!resourceSummary.length)return sectionHead([],'RESOURCES',[],[[]],false);
+      const after=[text(' '),...resourceSummary];
+      return sectionHead([],'RESOURCES',after,[[]],false,false,[cut(after,inner-size([text('RESOURCES')])-1)]);
+    };
+    const resourceCount=()=>!side?0:resHosts>0?1+resourceLines().length:resSummary&&resourceSummary.length?1:0;
     const resourceGpuTotal=()=>resourceFolded?0:resourceData.reduce((n,h)=>n+resourceGpuRows(h).length,0);
     // (12-08: folded, the rows the shown hosts' groups went onto, beyond each host's first.)
     const resourceMore=()=>resourceData.slice(0,resHosts).reduce((n,h)=>n+resourceBriefRows(h).length-1,0);
@@ -2597,12 +2613,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       }
     };
     const lowest=['MEM','MESSAGES','BACKLOG','STATUS'];
-    // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows.
+    // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows. (12-11: its
+    // head then carries the one-row summary, which stays to the end: it goes last of the content, before 5h/7d only.)
     const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,
-      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo]);
+      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo,resSummary]);
     // The give-back's restore: the way back to a state `choices()` recorded.
     const restore=json=>{const v=JSON.parse(json);[keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent]=v;
-      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo]=v.slice(22,30);};
+      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo,resSummary]=v.slice(22,31);};
     resGpus=resourceGpuTotal();
     const ladder=()=>{
     give(()=>side&&resHosts>0&&resGpus>0,()=>{resGpus--;},()=>{resGpus++;});
@@ -2671,6 +2688,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>kept.ROUTE,()=>{kept.ROUTE=false;},()=>{kept.ROUTE=true;});
     give(()=>keepOptional,()=>{keepOptional=false;},()=>{keepOptional=true;});
     give(()=>keepSent&&sentRows.length>0,()=>{keepSent=false;},()=>{keepSent=true;});
+    // (12-11: RESOURCES' one-row summary, kept while anything else above could give a row.)
+    give(()=>side&&resHosts===0&&resSummary&&resourceSummary.length>0,()=>{resSummary=false;},()=>{resSummary=true;});
     // (11-16: this window's own usage row beside the buttons costs no row, so it stays while no other usage row is left to give.)
     give(()=>keepQuota&&(!usageOn||footRule()>0),()=>{keepQuota=false;},()=>{keepQuota=true;});
     };
@@ -2982,7 +3001,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
 // (` · ` stands between them); a piece wider than a row breaks at its spaces, a word wider than a
 // row ends in `…`. Short of `rows`, the pieces before the last go first, from the end backward, so
 // the closing key (the last piece) stays. Every popup's key line is this one rule.
-function keyRows(pieces,inner,{rows=Infinity,cellWidth}={}){
+function keyRows(pieces,inner,{rows=Infinity,cellWidth,keep=null}={}){
   const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
   const room=Math.max(1,inner);
   const word=w=>{if(measure(w)<=room)return w;let t='',u=0;for(const c of w){const n=measure(c);if(u+n>room-1)break;t+=c;u+=n;}return t+'…';};
@@ -2999,7 +3018,8 @@ function keyRows(pieces,inner,{rows=Infinity,cellWidth}={}){
   }
   const list=pieces.map(x=>String(x).trim()).filter(Boolean);
   let out=pack(list);
-  while(out.length>rows&&list.length>1){list.splice(list.length-2,1);out=pack(list);}
+  // (12-10: a piece `keep` names goes after every other, the memo board's `a` `c` `x`)
+  while(out.length>rows&&list.length>1){let at=list.length-2;while(keep&&at>=0&&keep(list[at]))at--;list.splice(at>=0?at:list.length-2,1);out=pack(list);}
   return rows>0?out.slice(-rows):[];
 }
 // 11-15 (popup design, 공통): one frame for every popup (the questions now; the routes, LAB and

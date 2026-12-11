@@ -41,7 +41,9 @@ blocker: none | <one line>
 
 A supervised owner's intermediate child-registration, resource-wait, or
 parent-deploy-request turn
-instead ends with the standalone line `runtime_wait: registered-children`.
+instead ends with the standalone line `runtime_wait: registered-children` as its
+entire message — no receipt, summary, or other text before or after it. Never
+write a completion receipt; the runtime supplies it.
 The three-line handoff applies only to the terminal final response, never to
 that intermediate wait turn.
 

@@ -533,6 +533,11 @@ class RecordAndRedirect(Base):
                                                       "tool_input": listed})
                 envelope = self.envelope("claude", re.search(r"(S4:[0-9a-f]{64})", reason).group(1))
                 record = envelope["detail"]["questions"][0]
+                if name == "multi":     # 12-11: several may be chosen of its choices, each with its words
+                    self.assertEqual((record["question"], record["choices"], record["multi"]),
+                                     (QUESTION, ["그림과 이름", "관찰 기록", "이름만", "수정"], True))
+                    self.assertEqual(record["choice_descriptions"][OPTIONS[1][0]], OPTIONS[1][1])
+                    continue
                 self.assertEqual(record["choices"], [])
                 self.assertNotIn("choice_descriptions", record)
                 self.assertIn(" — " + OPTIONS[1][1], record["question"])        # the text is their one source

@@ -2,7 +2,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawnSync, spawn } from "node:child_process"
-import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync, statSync } from "node:fs"
 import { createHash } from "node:crypto"
 
 if (!process.env.PYTHONPYCACHEPREFIX && !process.env.PYTHONDONTWRITEBYTECODE) {
@@ -1348,6 +1348,14 @@ async function setupOpenCodeV2(ctx) {
           if (result?.error) return { error: result.error }
           return { data: result?.data ?? result, response: { ok: true, status: 200 } }
         },
+        // The service's native session list, as the array the carrier reads (never a guess on failure).
+        ...(typeof ctx.session?.list === "function" ? { list: async (query = {}) => {
+          const result = await ctx.session.list(query)
+          const rows = Array.isArray(result) ? result : Array.isArray(result?.data) ? result.data
+            : Array.isArray(result?.data?.data) ? result.data.data : null
+          return result?.error || !rows ? { error: result?.error || true }
+            : { data: rows, response: { ok: true, status: 200 } }
+        } } : {}),
         wait: async ({ sessionID: sid }) => {
           // V2 has no session.status query. Its exact session.wait resolves
           // only after native execution is idle; the common carrier bounds it.
@@ -2038,6 +2046,10 @@ const CARRIER_INTERVAL_MS = 5000
 const CARRIER_ROOTS_RETRY_MS = 60000
 const CARRIER_RECIPIENT_CACHE_MS = 10000
 const CARRIER_NEGATIVE_CACHE_MS = 1200
+// OpenCode 2 service: how often an idle, unarmed root session of this directory is looked for
+// (one native list of at most CARRIER_REARM_LIMIT sessions per pass; see rearmIdleOwed).
+const CARRIER_REARM_MS = 30000
+const CARRIER_REARM_LIMIT = 100
 // A record sent this many times in a row (prompt accepted, exact text never seen in the
 // native history) opens no further turn: it stays owed and rides the session's next
 // natural turn instead (a user prompt or a completed tool of a running turn).
@@ -2109,6 +2121,46 @@ function watchReceiptWaiting(roots, sid) {
     }
   }
   return false
+}
+
+// Does an undelivered completion record address this session itself? A look at its own
+// pending-delivery scope under the known state roots (the scope name is the recipient digest), the
+// same file look an idle tick makes before any helper runs. Every name is looked at: a scope keeps
+// its settled records for days, so a cap on names would leave a new record behind them unseen. A
+// record read as not owed is read again only once its file changes (mtime), so a pass over
+// unchanged scopes costs a directory read and a stat per name. Records stored for a seat
+// handover live in other scopes: an armed session finds those through the helper's recipients.
+const REARM_SETTLED_MAX = 16384
+const rearmSettled = new Map()   // record path -> mtimeMs when it was last read as not owed
+function ownedRecordWaiting(roots, sid) {
+  if (!sid) return false
+  if (rearmSettled.size > REARM_SETTLED_MAX) rearmSettled.clear()
+  const digest = createHash("sha256").update(sid).digest("hex")
+  for (const base of roots || []) {
+    const dir = path.join(base, "pending-delivery", digest)
+    let names = []
+    try { names = readdirSync(dir) } catch { continue }
+    for (const name of names) {
+      if (!name.startsWith("delivery-") || !name.endsWith(".json")) continue
+      const file = path.join(dir, name)
+      let mtime
+      try { mtime = statSync(file).mtimeMs } catch { continue }
+      if (rearmSettled.get(file) === mtime) continue
+      try {
+        const record = JSON.parse(readFileSync(file, "utf8"))
+        if (record?.recipient_kind === CARRIER_KIND && OWED_STATES.has(record.state)) return true
+        rearmSettled.set(file, mtime)
+      } catch {}
+    }
+  }
+  return false
+}
+
+// A native session that is one of Hearting's own workers (its title or agent says so): never a
+// recipient of a wake-up, however the record got addressed to it.
+function workerSessionInfo(info) {
+  return String(info?.title || "").startsWith("hearting-worker-")
+    || String(info?.agent || "").startsWith("hearting-")
 }
 
 // Is this exact text one of the session's own user messages in its native history?
@@ -2215,6 +2267,8 @@ function createCompletionCarrier(ctx) {
   let rootsAt = 0
   let timer = null
   let peerSweep = null
+  let rearmTimer = null
+  let rearming = false
   const prompter = () => ctx.client?.session
   const available = () => !isWorkerSession() && typeof prompter()?.promptAsync === "function"
   const skips = new Map()
@@ -2614,6 +2668,57 @@ function createCompletionCarrier(ctx) {
       log("env", sid, "carrier-armed")
       return `${CARRIER_KIND}:${sid}`
     },
+    // OpenCode 2 runs this plugin in the shared service, where a resting session raises no event
+    // and no tool command until its next turn: nothing else would arm it for a completion that
+    // arrives meanwhile (or after this instance was set up again). So look, now and every
+    // CARRIER_REARM_MS, at this directory's most recent sessions. One is armed only when its own
+    // scope holds an undelivered record and the native read proves it a root, non-worker session
+    // of this directory: another window, a child or a worker is never armed. One pass at a time;
+    // the native list is one bounded call and the per-session look is a directory read.
+    async rearmIdleOwed() {
+      if (rearming || !rearmTimer || !available()) return
+      const origin = carrierOrigin(ctx)
+      const client = prompter()
+      if (!origin || typeof client?.get !== "function" || typeof client?.list !== "function") return
+      rearming = true
+      let timeout
+      const bounded = async call => {
+        try {
+          return await Promise.race([call, new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error("carrier-rearm-timeout")), 2000)
+          })])
+        } finally { clearTimeout(timeout) }
+      }
+      const live = () => rearmTimer && available() && prompter() === client && carrierOrigin(ctx) === origin
+      try {
+        let rows = null
+        try { rows = pendingPeerSdkData(await bounded(client.list({ directory: origin.directory,
+          limit: CARRIER_REARM_LIMIT, order: "desc" }))) } catch {}
+        if (!Array.isArray(rows)) { log("skip", "", "rearm-list-unavailable"); return }
+        if (!rows.length || !live()) return
+        await loadRoots("")
+        if (!roots?.length || !live()) return
+        for (const row of rows) {
+          const sid = row?.id
+          if (typeof sid !== "string" || !sid || sessions.has(sid) || busy.has(sid)
+              || row.parentID || knownChildSession(sid) || v2ForeignSession(ctx, sid)
+              || v2WorkerSessions.has(sid) || workerSessionInfo(row) || !ownedRecordWaiting(roots, sid)) continue
+          let info = null
+          try { info = pendingPeerSdkData(await bounded(client.get({
+            path: { id: sid }, query: { directory: origin.directory } }))) } catch {}
+          if (!live() || !pendingPeerIsNativeRoot(info, sid, origin) || workerSessionInfo(info)
+              || info?.time?.archived) continue
+          log("rearm", sid, "idle-owed-record")
+          this.env(sid)
+        }
+      } catch {} finally { clearTimeout(timeout); rearming = false }
+    },
+    startRearm() {
+      if (rearmTimer || ctx.nativeHost !== "v2") return
+      rearmTimer = setInterval(() => { this.rearmIdleOwed().catch(() => {}) }, CARRIER_REARM_MS)
+      rearmTimer.unref?.()
+      this.rearmIdleOwed().catch(() => {})
+    },
     // The natural-turn leg for deferred records: a user prompt or a completed tool of a
     // running turn carries them, as Claude's UserPromptSubmit/PostToolUse context does.
     // The text reaches this turn's next model call, so it is acked here (at-least-once).
@@ -2659,7 +2764,7 @@ function createCompletionCarrier(ctx) {
       await watchWake(sid)
     },
     forget(sid) { sessions.delete(sid); status.delete(sid); forgetDeferred(sid, [...deferredIds(sid)]) },
-    dispose(silent = false) { if (!silent) log("dispose", "", "context-disposed", { sessions: [...sessions] }); if (timer) clearInterval(timer); timer = null; sessions.clear() },
+    dispose(silent = false) { if (!silent) log("dispose", "", "context-disposed", { sessions: [...sessions] }); if (timer) clearInterval(timer); timer = null; if (rearmTimer) clearInterval(rearmTimer); rearmTimer = null; sessions.clear() },
   }
 }
 
@@ -3042,6 +3147,16 @@ function nativeMessageTime(info) {
   return Number.isFinite(value) && value > 0 ? (value < 1e12 ? value * 1000 : value) : 0
 }
 
+// The text this courier sends for a row: the delay header fixed on the row at its
+// first send (by the python reserve/begin-write boundary) in front of the sealed
+// text, else the sealed text itself. History matching uses this same text, so a
+// late row's send and its receipt compare equal. The sealed text stays `row.text`
+// for the reserve byte check and for guidance parsing.
+function peerSendText(row) {
+  return row && typeof row.delay_header === "string" && row.delay_header
+    && typeof row.text === "string" ? row.delay_header + row.text : row?.text
+}
+
 async function pendingPeerDelivery(ctx, sid) {
   const inFlight = !!sid && pendingPeerBusy.has(sid)
   const worker = isWorkerSession()
@@ -3166,7 +3281,7 @@ async function pendingPeerDelivery(ctx, sid) {
           || !binding.duty_id.startsWith("registered-batch-")
           || binding.claim_owner !== `retained-rewake:${binding.duty_id}`
           || !path.isAbsolute(binding.jobs)) return null
-      return { text: row.text, ...binding }
+      return { text: peerSendText(row), ...binding }
     }
     const expectedNativeMessages = rows.map(expectedDispatchMessage).filter(Boolean)
     const nativeReceiptCheck = async (nativeRows, expected = []) => {
@@ -3201,7 +3316,7 @@ async function pendingPeerDelivery(ctx, sid) {
       }
       const created = Number(row.created) * 1000
       const matches = messages.filter((m) => m?.info?.sessionID === sid && m.info.role === "user"
-        && promptText(m) === row.text
+        && promptText(m) === peerSendText(row)
         && (!row.no_trailer || (nativeMessageTime(m.info) > 0
           && nativeMessageTime(m.info) >= created - 2000)))
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
@@ -3291,7 +3406,7 @@ async function pendingPeerDelivery(ctx, sid) {
       let persistenceResponseLost = false
       try {
         accepted = await bounded(client.prompt({ path: { id: sid }, query: { directory }, body: {
-          noReply: true, parts: [{ type: "text", text: claimed.text }],
+          noReply: true, parts: [{ type: "text", text: peerSendText(claimed) }],
         }}), 5000)
       } catch (error) {
         accepted = null
@@ -3305,7 +3420,7 @@ async function pendingPeerDelivery(ctx, sid) {
       const saved = pendingPeerSdkData(accepted)
       let savedInfo = saved?.info?.sessionID === sid && saved.info.role === "user"
         && typeof saved.info.id === "string" && saved.info.id
-        && promptText(saved) === claimed.text ? saved : null
+        && promptText(saved) === peerSendText(claimed) ? saved : null
       pendingPeerTrace(ctx, sid, "noReply-save", savedInfo ? "persisted-response-verified" : "persisted-response-unverified", {
         ...pendingPeerSdkMeta(accepted, sid),
         user_session_match: saved?.info?.sessionID === sid,
@@ -3319,7 +3434,7 @@ async function pendingPeerDelivery(ctx, sid) {
         let latest
         try { latest = pendingPeerSdkData(await bounded(client.messages({ path: { id: sid }, query: { directory } }))) } catch { latest = null }
         const reconciled = Array.isArray(latest) ? latest.filter((m) => m?.info?.sessionID === sid
-          && m.info.role === "user" && promptText(m) === claimed.text
+          && m.info.role === "user" && promptText(m) === peerSendText(claimed)
           && (!claimed.no_trailer || (nativeMessageTime(m.info) > 0
             && nativeMessageTime(m.info) >= Number(claimed.created) * 1000 - 2000))) : []
         pendingPeerTrace(ctx, sid, "noReply-reconcile", reconciled.length === 1 ? "one-exact-history-match" : "not-exact", {
@@ -3398,7 +3513,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     } catch { return null }
   }
   const exact = (messages, row) => messages.filter((m) => m?.info?.sessionID === sid
-    && m.info.role === "user" && promptText(m) === row.text
+    && m.info.role === "user" && promptText(m) === peerSendText(row)
     && (!row.no_trailer || (nativeMessageTime(m.info) > 0
       && nativeMessageTime(m.info) >= Number(row.created) * 1000 - 2000)))
   try {
@@ -3466,7 +3581,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       let accepted = false
       try {
         const result = await bounded(client.promptAsync({ path: { id: sid },
-          body: { parts: [{ type: "text", text: claimed.text }] } }), 5000)
+          body: { parts: [{ type: "text", text: peerSendText(claimed) }] } }), 5000)
         accepted = !!result && result.error == null && result.response?.ok !== false
       } catch {}
       messages = (await history()) || []
@@ -3684,6 +3799,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
   }
   const paneBinding = initialize ? registerPaneContext(ctx) : { ownsOrigin: false }
   const completionCarrier = createCompletionCarrier(ctx)
+  completionCarrier.startRearm()
   // Restoring an existing -s/--session TUI does not emit session.created.
   // Reuse the process-bound selector; a directory/SDK root cannot pick a recipient.
   if (initialize && paneBinding.ownsOrigin && paneNativeOrigin?.sid) {

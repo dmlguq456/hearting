@@ -456,7 +456,8 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
         seen.add(canonical)
         entry = by_repo.setdefault(repo, {"decisions": [], "decisions_today": 0, "open": [],
                                           "limited": False, "updated": ""})
-        record = {"id": str(rid)[:256], "type": str(rtype or "")[:80],
+        record = {"id": str(rid)[:256], "cwd_origin": str(origin or "")[:512],
+                  "type": str(rtype or "")[:80],
                   "headline": str(headline or "")[:240], "updated": str(updated or "")[:40]}
         if kind == "decision":
             entry["decisions"].append(record)
