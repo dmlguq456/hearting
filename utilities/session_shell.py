@@ -620,6 +620,15 @@ def deliver_pending(ref: str, harness: str, sid: str) -> dict:
         row = None
     if row and peer._request_withdrawn(row):
         return {"ok": False, "reason": "request-withdrawn", "not_started": True}
+    if harness == "opencode":
+        # OpenCode peer rows reach the session through its plugin callback
+        # (`pendingPeerDelivery`: promptAsync plus exact-history ACK), not by
+        # typing into its screen: a paste there is cancelled by selection and
+        # callback changes, leaving only the text in the composer while the row
+        # sits queued until the next submission. Leave the row pending for the
+        # plugin path; Claude keeps the screen inject below.
+        return {"ok": False, "reason": "awaiting-native-callback", "hold": "awaiting-native-callback",
+                "not_started": True}
     binding, reason = exact_binding(harness, sid)
     if binding is None:
         return {"ok": False, "reason": reason, "not_started": True}

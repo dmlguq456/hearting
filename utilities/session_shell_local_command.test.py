@@ -94,25 +94,24 @@ class LocalCommandDeliveryTest(AnswerReachesIdleShellTest):
         self.takes_it("claude", "\x1b", "claude-esc")
 
     def test_opencode_keeps_a_message_for_the_next_prompt_after_a_local_command(self):
-        # OpenCode's composer reads empty while a dialog or its terminal pane has the focus, so keys
-        # without a turn wait for the next submitted turn there; that turn's end lets it in, once.
+        # OpenCode peer rows are never injected into its screen: the shell carrier
+        # leaves the row pending for the plugin callback, before and after the
+        # person's own next prompt. Only that prompt reaches the native here.
         rig = self.after_local_command("opencode", "\r", name="opencode-chosen")
         ref = self.send("opencode", "PEER-AFTER-LOCAL-COMMAND")
         time.sleep(QUIET + 0.3)
         results = self.deliver("opencode", ref, passes=3)
-        self.assertEqual([result.get("reason") for result in results], ["not-idle-empty"] * 3)
+        self.assertEqual([result.get("reason") for result in results], ["awaiting-native-callback"] * 3)
+        self.assertEqual([result.get("not_started") for result in results], [True] * 3)
         self.assertEqual(rig.prompts(), [])
         rig.type("hello\r")
         rig.wait(lambda: rig.prompts(), "the person's prompt never ran")
         rig.wait(rig.idle_empty, "the window did not return to idle after the person's prompt")
         results = self.deliver("opencode", ref)
-        self.assertTrue(results[-1].get("ok"), [result.get("reason") for result in results])
-        rig.wait(lambda: len(rig.prompts()) == 2, "the message never reached the native")
-        self.assertEqual(rig.prompts()[0]["prompt"], "hello")
-        self.assertIn("PEER-AFTER-LOCAL-COMMAND", rig.prompts()[1]["prompt"])
-        rig.wait(lambda: self.pending_state(ref) == "received", "the plugin's receiver never recorded it")
-        self.assertFalse(self.deliver("opencode", ref, passes=1)[-1].get("ok"))
-        self.assertEqual(len(rig.prompts()), 2)
+        self.assertEqual([result.get("reason") for result in results], ["awaiting-native-callback"] * len(results))
+        self.assertFalse(results[-1].get("ok"))
+        self.assertEqual([row["prompt"] for row in rig.prompts()], ["hello"])
+        self.assertEqual(self.pending_state(ref), "pending")
 
     def test_an_open_opencode_dialog_is_never_typed_into(self):
         # The real OpenCode 2.0.32 model dialog (fixtures/opencode-2.0.32-dialogs) over a session, in
@@ -131,7 +130,7 @@ class LocalCommandDeliveryTest(AnswerReachesIdleShellTest):
                 time.sleep(QUIET + 0.3)
                 self.assertEqual(rig.status().get("state"), "idle")
                 results = self.deliver("opencode", ref, passes=3)
-                self.assertEqual([result.get("reason") for result in results], ["not-idle-empty"] * 3)
+                self.assertEqual([result.get("reason") for result in results], ["awaiting-native-callback"] * 3)
                 # Nothing reached the dialog: no model was chosen by a pasted Enter, no prompt ran.
                 self.assertEqual(rig.local_commands(), ["/models"])
                 self.assertEqual(rig.prompts(), [])

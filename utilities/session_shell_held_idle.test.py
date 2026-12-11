@@ -85,7 +85,9 @@ class _Delivery:
         ref = self.send(harness, body)
         time.sleep(max(0.0, QUIET + 0.3 - (time.monotonic() - self.pressed_at)))
         results = self.deliver(harness, ref, passes=3)
-        self.assertEqual([result.get("reason") for result in results], ["not-idle-empty"] * 3)
+        # OpenCode rows never enter by injection; they wait for the plugin callback.
+        expected = "awaiting-native-callback" if harness == "opencode" else "not-idle-empty"
+        self.assertEqual([result.get("reason") for result in results], [expected] * 3)
         self.assertEqual(len(rig.prompts()), before)
         self.assertEqual(self.pending_state(ref), "pending")
         return ref
@@ -311,6 +313,10 @@ class HeldReasonTest(_Delivery, AnswerReachesIdleShellTest):
         row = {"state": "pending", "held": {"reason": "no-shell"}}
         self.assertEqual(peer_request.delivery_word(row),
                          "awaiting delivery · outside the shell · type once in that window to deliver it")
+        callback_row = {"state": "pending", "held": {"reason": "awaiting-native-callback"}}
+        self.assertEqual(peer_request.delivery_word(callback_row),
+                         "awaiting delivery · OpenCode takes it through its plugin callback · "
+                         "not by typing into the screen")
         self.assertEqual(peer_request.delivery_word({"state": "pending"}), "awaiting delivery")
         for state, word in (("unverified", "sent"), ("queued", "delivered"), ("received", "seen")):
             self.assertEqual(peer_request.delivery_word({"state": state, "held": {"reason": "draft"}}), word)

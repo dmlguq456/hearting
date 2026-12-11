@@ -46,6 +46,7 @@ def _load(name: str, path: Path):
 
 
 PD = _load("dispatch_pending_delivery", HERE / "dispatch_pending_delivery.py")
+PM = _load("peer_message_rearm", HERE / "peer-message.py")
 SWEEP = _load("dispatch_session_sweep", HERE / "dispatch_session_sweep.py")
 HOOK = _load("dispatch_session_sweep_hook", ROOT / "hooks/dispatch-session-sweep.py")
 REQUEST_RECONNECT = SWEEP.request_obligation_reconciliation
@@ -2857,8 +2858,30 @@ try {
     def test_v2_service_rearm_leaves_everything_as_it_was_when_the_list_fails(self):
         self.v2_service_rearm_case("unavailable")
 
+    def test_v2_service_rearm_delivers_a_pending_peer_row_to_a_resting_root_by_timer_alone(self):
+        # The peer 글 version of the resting-session gap: the shell inject is off for OpenCode, so
+        # its row waits for the plugin callback - which a session that only rests (no event, no
+        # tool run since setup) must still reach through the rearm look and the timer pass.
+        self.v2_service_rearm_case("peer")
+
     def v2_service_rearm_case(self, scenario):
         owed = {"ses-oc-parent": "delivery-" + "a" * 32}
+        peer_rows = {}
+        if scenario == "peer":
+            # No completion record is owed to anyone: only pending peer rows are. The parent's row
+            # must arm it; child/worker/foreign rows (and rows for sessions not listed at all, which
+            # the look still has to pass over) must not.
+            sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                      "name": "sender"}
+            targets = [self.SID, "ses-oc-child", "ses-oc-worker", "ses-oc-foreign", "ses-oc-hidden-child",
+                       *("ses-oc-other-%d" % number for number in range(8))]
+            self.root.mkdir(parents=True, exist_ok=True)
+            for sid in targets:
+                _text, ref = PM.prepare_peer_message("peer body for " + sid, sender,
+                                                     {"harness": "opencode", "session_id": sid, "name": None},
+                                                     defer=True)
+                peer_rows[sid] = ref
+            owed = {}
         if scenario == "mixed":
             owed.update({"ses-oc-child": "delivery-" + "c" * 32, "ses-oc-worker": "delivery-" + "d" * 32,
                          "ses-oc-foreign": "delivery-" + "e" * 32, "ses-oc-hidden-child": "delivery-" + "f" * 32})
@@ -2899,7 +2922,8 @@ const ctx = {
     list: async (query) => {
       assert.equal(query.directory, here);
       if (SCENARIO === "unavailable") throw new Error("list refused");
-      const listed = SCENARIO === "mixed" ? Object.keys(table) : ["ses-oc-parent", "ses-oc-sleeper"];
+      const listed = (SCENARIO === "mixed" || SCENARIO === "peer") ? Object.keys(table)
+        : ["ses-oc-parent", "ses-oc-sleeper"];
       return { data: listed.map((sid) => { const r = row(sid);
         if (sid === "ses-oc-hidden-child") delete r.parentID; return r; }), cursor: {} };
     },
@@ -2908,9 +2932,9 @@ const ctx = {
     prompt: async (request) => {
       prompts.push(request);
       contextRows.push({ id: "msg_" + prompts.length, time: { created: Date.now() },
-                         type: "user", text: request.text });
+                         type: "user", text: request.text, sessionID: request.sessionID });
     },
-    context: async () => contextRows,
+    context: async ({ sessionID }) => contextRows.filter((row) => row.sessionID === sessionID),
     hook: async (name, fn) => hooks.set("session." + name, fn),
   },
   tool: { hook: async (name, fn) => hooks.set("tool." + name, fn) },
@@ -2925,11 +2949,19 @@ const carrierLog = (stage, reason) => logs.some((r) =>
   r?.service === "hearting-completion-carrier" && r.extra?.stage === stage && r.extra?.reason === reason);
 try {
   // No tool run and no session event: only the carrier's own look can arm the resting session.
-  const awaited = SCENARIO === "unavailable" ? ["skip", "rearm-list-unavailable"] : ["settle", "native-receipt"];
-  for (let i = 0; i < 300 && !carrierLog(...awaited); i++) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  if (SCENARIO === "peer") {
+    // The timer itself must bring the pending peer row in and, on a later tick, receive it.
+    for (let i = 0; i < 300 && !prompts.length; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(prompts.length, JSON.stringify(logs));
+  } else {
+    const awaited = SCENARIO === "unavailable" ? ["skip", "rearm-list-unavailable"] : ["settle", "native-receipt"];
+    for (let i = 0; i < 300 && !carrierLog(...awaited); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(carrierLog(...awaited), JSON.stringify(logs));
   }
-  assert.ok(carrierLog(...awaited), JSON.stringify(logs));
   // Give any wrongly armed session a further tick to show itself.
   await new Promise((resolve) => setTimeout(resolve, 6500));
   const armed = logs.filter((r) => r?.extra?.stage === "env").map((r) => r.extra.sessionID);
@@ -2945,6 +2977,16 @@ try {
             # A failed list arms nothing and costs nothing else: the record waits as before.
             self.assertEqual((result["prompts"], result["armed"]), ([], []))
             self.assertEqual(PD.read(self.root, self.SID, owed[self.SID])["state"], "pending")
+            return
+        if scenario == "peer":
+            self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+            self.assertEqual(result["armed"], [self.SID])
+            parent_row = PM._read_pending(peer_rows[self.SID])
+            self.assertEqual(parent_row["state"], "received", parent_row)
+            self.assertTrue(parent_row.get("actual_message_id"), parent_row)
+            for sid, ref in peer_rows.items():
+                if sid != self.SID:
+                    self.assertEqual(PM._read_pending(ref)["state"], "pending", sid)
             return
         self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
         self.assertEqual(result["armed"], [self.SID])
