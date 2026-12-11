@@ -4137,7 +4137,7 @@ class ReviewSelfDispositionPublicationTest(unittest.TestCase):
         f.historical_fixture()
         def observe():
             return fixture.R._publish_completion_locked(f.route,f.node,f.node["id"],f.evidence,
-                attempt_id="att-review-self",attempt_metadata=fixture.R._find_attempt_row_metadata(f.jobs,"att-review-self"),
+                attempt_id=f.review_attempt_id,attempt_metadata=fixture.R._find_attempt_row_metadata(f.jobs,f.review_attempt_id),
                 jobs=f.jobs,review_claim=f.claim,require_existing_link=True,check_only=True)
         before={p:p.read_bytes() for p in f.base.rglob('*') if p.is_file()}
         self.assertEqual(observe(),f.origin)
