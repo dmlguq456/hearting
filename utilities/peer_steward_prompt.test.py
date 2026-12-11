@@ -4967,6 +4967,28 @@ class F100cStewardModeTest(_TmpRootMixin, unittest.TestCase):
         self.assertIn("steward=off", print_mock.call_args[0][0])
         self.assertEqual(peer_steward.peer_message.read_steward_markers(), {})
 
+    def test_steward_off_failure_is_not_reported_as_off(self):
+        """A release that fails (`steward-release-relation-unresolved`) keeps the role and
+        must not print `steward=off`; the same off without the failure clears it."""
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sid-steward"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(peer_steward.main(["steward", "on"]), 0)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(peer_steward.peer_message, "_release_role_relations",
+                               side_effect=RuntimeError("steward-release-relation-unresolved")), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = peer_steward.main(["steward", "off"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("steward=off", out.getvalue())
+        self.assertIn("steward=unchanged", out.getvalue())
+        self.assertIn("steward-release-relation-unresolved", err.getvalue())
+        self.assertIn(("claude", "sid-steward"), peer_steward.peer_message.read_steward_markers())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(peer_steward.main(["steward", "off"]), 0)
+        self.assertIn("steward=off", out.getvalue())
+        self.assertEqual(peer_steward.peer_message.read_steward_markers(), {})
+
     def test_steward_on_without_identity_is_a_typed_failure(self):
         with mock.patch("builtins.print") as print_mock:
             self.assertEqual(peer_steward.main(["steward", "on"]), 1)
