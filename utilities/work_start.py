@@ -177,11 +177,34 @@ def _prior_art_section(route, *, sleep=time.sleep, clock=time.time):
     return text.split("\n", 1)[1].strip() if "\n" in text else ""
 
 
+def _frame_catalogue(blocks):
+    """Share identical borrowed rows while retaining each recipe's ordered allow-list."""
+    reserved = {row["part"] for block in blocks for row in block["borrowable"]}
+    definitions, keys, recipes = {}, {}, []
+    for block in blocks:
+        refs = []
+        for row in block["borrowable"]:
+            part = row["part"]
+            identity = (part, json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+            if identity not in keys:
+                key = part
+                if key in definitions:
+                    suffix = 2
+                    while f"{part}#{suffix}" in reserved or f"{part}#{suffix}" in definitions:
+                        suffix += 1
+                    key = f"{part}#{suffix}"
+                keys[identity] = key
+                definitions[key] = row
+            refs.append(keys[identity])
+        recipes.append({**block, "borrowable": refs})
+    return {"recipes": recipes, "borrowable_parts": definitions}
+
+
 def frame_task_text(route, prior_art=""):
     """What every frame leg of one route receives: the request, the hints, the full part catalogue.
 
     The catalogue is `stages_block` for every capability -- the exact source `capability-route.py
-    stages` prints -- rendered as JSON, never parsed back from CLI text. Both legs get the same
+    stages` prints -- with identical borrowed rows shared in JSON, never parsed back from CLI text. Both legs get the same
     text and nothing of each other. `prior_art` is the advisory scan section, when one is ready.
     """
     module = _route_module()
@@ -216,8 +239,9 @@ def frame_task_text(route, prior_art=""):
     lines += ["", "## Part catalogue", "",
               "Every capability, its modes and its stage parts (`id`, unit and unit choices, inputs and outputs,",
               "`shareable`, `start_approval`, human gates, and the parts another capability may borrow as",
-              "`capability:stage`). Assemble section 8 of your brief from this catalogue alone.", "",
-              "```json", json.dumps(blocks, sort_keys=True, separators=(",", ":"), ensure_ascii=False), "```", "",
+              "`capability:stage`). Assemble section 8 of your brief from this catalogue alone.",
+              "Each recipe's ordered borrowable keys are its allow-list: resolve them in borrowable_parts and use each row's part in the graph.", "",
+              "```json", json.dumps(_frame_catalogue(blocks), sort_keys=True, separators=(",", ":"), ensure_ascii=False), "```", "",
               "## Independence", "",
               "You are one of two frame legs working blind to each other: do not read another leg's brief.", ""]
     return "\n".join(lines)
