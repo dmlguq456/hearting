@@ -342,6 +342,11 @@ class OpenCodeDispatchContextTest(unittest.TestCase):
         self.assertEqual(row.split("\t")[1], "done")
         self.assertIn("launch_outcome=never-launched", row)
         self.assertIn("note=dead-opencode-runtime-inspection-failed", row)
+        # The failure's own words and step stay on the row, not only in the
+        # receipt above: a stall at the first snapshot, retried once.
+        self.assertIn("inspection_stage=before", row)
+        self.assertIn("detail=", row)
+        self.assertIn("timed out after 0.3 seconds", row)
 
     def test_reused_shared_server_with_unchanged_model_fails_before_worker_spawn(self):
         result, receipt, calls, spawn, worker_commands = self._invoke(shared_stale=True)

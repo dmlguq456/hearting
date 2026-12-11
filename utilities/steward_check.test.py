@@ -924,9 +924,10 @@ class StewardCheckPeerRequestCountTest(CheckBase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def row(self, harness, sid, *, sender="runtime", state="pending", receipt=None, text="x"):
+    def row(self, harness, sid, *, sender="runtime", state="pending", receipt=None, text="x",
+            refs=()):
         binding = ({"schema": "session-notice-runtime-v1"} if sender == "runtime" else None)
-        row = {"ref": f"{len(self.rows):032x}", "state": state, "text": text,
+        row = {"ref": f"{len(self.rows):032x}", "state": state, "text": text, "refs": list(refs),
                "from": {"harness": sender, "session_id": None if sender == "runtime" else "sid-other"},
                "to": {"harness": harness, "session_id": sid},
                "receipt": receipt or self.RECEIPTS[harness], "producer_binding": binding}
@@ -991,6 +992,44 @@ class StewardCheckPeerRequestCountTest(CheckBase):
         with mock.patch.object(SC, "_session_liveness", return_value="live"):
             seen = REAL_OBSERVE("claude", SID)
         self.assertEqual(seen["targets"][0]["owed"], 1)
+
+    def test_sender_delay_notices_are_not_peer_requests(self):
+        # The automatic "[notice] … is still pending delivery" tells the holder its
+        # own sent message has not arrived yet; the original recipient is recorded
+        # as its sender, so it must not count as a request received.
+        for harness in self.RECEIPTS:
+            with self.subTest(harness=harness):
+                self.rows.clear()
+                orig = "a" * 32
+                delay_text = ("[notice] Your peer message ref %s is still pending "
+                              "delivery; it was sent at 2026-12-07 18:00 UTC." % orig)
+                self.row(harness, SID, text="route completion")
+                self.row(harness, SID, sender="codex" if harness != "codex" else "claude",
+                         text=delay_text, refs=["delay-notice:" + orig, orig],
+                         receipt="sender-delay-notice")
+                # Body shape alone (no delay ref/receipt) is the same notice.
+                self.row(harness, SID, sender="codex" if harness != "codex" else "claude",
+                         text=delay_text)
+                seen = REAL_OBSERVE(harness, SID)
+                self.assertEqual(seen["pending_messages"], 0)
+                self.assertFalse(SC._remaining(seen))
+                self.assertNotIn("queued for you", " ".join(SC.next_actions(seen, {}, T0)))
+                expected = 1
+                if harness == "codex":
+                    # A held genuine request still counts, but a held delay notice
+                    # (its receipt rewritten by the delivery attempt) does not.
+                    self.row("codex", SID, sender="claude", state="queued",
+                             receipt="native-queue-held-interrupted:draft",
+                             text="held request")
+                    expected += 1
+                    self.row("codex", SID, sender="claude", state="queued",
+                             receipt="native-queue-held-interrupted:draft",
+                             text=delay_text, refs=["delay-notice:" + orig, orig])
+                self.row(harness, SID, sender="claude", text="please review")
+                seen = REAL_OBSERVE(harness, SID)
+                self.assertEqual(seen["pending_messages"], expected)
+                self.assertIn("%d peer request(s) queued for you" % expected,
+                              " ".join(SC.next_actions(seen, {}, T0)))
 
 
 class StewardCheckOwnTargetsTest(CheckBase):
@@ -2286,9 +2325,12 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
             ("r3", "feedback", '["backlog"]', "백로그는 기억에 항목별로 쓰고 정본 문서를 만들지 않는다"),
             ("r4", "unresolved-obligation", "[]", "사용자 결정 대기 묶음: D-5"))
 
-    def real_open_work(self, project="proj", env=(), rows=None, observe_role=None):
+    def real_open_work(self, project="proj", env=(), rows=None, observe_role=None,
+                       sessions=None, origins=None, remote=None):
         """``_open_work`` through the real ``session_work.observe`` on a synthetic store; with
-        ``observe_role`` (more collector functions), the whole ``_observe_role`` instead."""
+        ``observe_role`` (more collector functions), the whole ``_observe_role`` instead.
+        ``sessions`` replaces the holder-only registry rows; ``origins`` maps a record
+        id to the cwd_origin it is stored with (instead of this project's repo)."""
         import datetime
         import sqlite3
         from fleet.collectors import memory
@@ -2296,6 +2338,9 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         store.mkdir()
         (repo / ".git").mkdir(parents=True)
         (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        if remote:
+            (repo / ".git" / "config").write_text(
+                f'[remote "origin"]\n\turl = {remote}\n', encoding="utf-8")
         con = sqlite3.connect(store / "memory.db")
         con.execute("CREATE TABLE records(id TEXT, canonical_id TEXT, scope TEXT, cwd_origin TEXT,"
                     " type TEXT, tags TEXT, links TEXT, artifact_refs TEXT, entities TEXT,"
@@ -2303,14 +2348,21 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         today = datetime.date.today().isoformat()
         for rid, rtype, tags, headline, *entities in rows or self.ROWS:
             con.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (rid, rid, "project", str(repo), rtype, tags, "[]", "[]",
+                        (rid, rid, "project", str((origins or {}).get(rid, repo)), rtype, tags, "[]", "[]",
                          json.dumps(entities[0] if entities else []), headline,
                          today, today, "active"))
         con.commit()
         con.close()
-        collector = SimpleNamespace(
-            _registry_sessions=lambda: [SimpleNamespace(cwd=str(repo))],
-            _session_keys=lambda row: {(HARNESS, SID)}, **(observe_role or {}))
+        if sessions is None:
+            collector = SimpleNamespace(
+                _registry_sessions=lambda: [SimpleNamespace(cwd=str(repo))],
+                _session_keys=lambda row: {(HARNESS, SID)}, **(observe_role or {}))
+        else:
+            collector = SimpleNamespace(
+                _registry_sessions=lambda: list(sessions),
+                _session_keys=lambda row: {(getattr(row, "harness", HARNESS),
+                                            getattr(row, "session_id", SID))},
+                **(observe_role or {}))
         memory._project_cache.clear()
         self.addCleanup(memory._project_cache.clear)
         with mock.patch.dict(os.environ, {"MEM_STORE": str(store), **dict(env)}), \
@@ -2482,6 +2534,58 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
 
     def test_finished_memory_records_are_not_open_work(self):
         self.assertEqual(self.real_open_work(), ([], ["사용자 결정 대기 묶음: D-5"]))
+
+    def test_open_work_from_another_repository_is_not_assigned(self):
+        """12-11: the hearting steward paired an SR_CorrNet session's unresolved
+        record with its idle target ("assign now"). Candidates from another
+        repository — by stored origin, or by the session they name — never
+        reach ``next=``; this repository's own unresolved record still does."""
+        other = self.tmp / "other" / "proj"   # same project name, another repository
+        (other / ".git").mkdir(parents=True)
+        (other / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        foreign_sid = "5ab577ce" + "f" * 24
+        sessions = [SimpleNamespace(cwd=str(self.tmp / "proj"), harness=HARNESS, session_id=SID),
+                    SimpleNamespace(cwd=str(other), harness="claude", session_id=foreign_sid)]
+        rows = (("own1", "unresolved-obligation", "[]", "같은 저장소 미결 작업"),
+                ("fr1", "unresolved-obligation", "[]", "다른 저장소 미결 작업"),
+                ("fr2", "unresolved-obligation", "[]", "다른 세션 미결 작업", [foreign_sid[:8]]))
+        work, _ = self.real_open_work(rows=rows, sessions=sessions, origins={"fr1": str(other)})
+        self.assertEqual(work, ["같은 저장소 미결 작업"])
+        actions = SC.next_actions(
+            {"targets": [target("dd", state="idle")], "pending_messages": 0, "open_work": work},
+            {}, T0)
+        text = "; ".join(actions)
+        self.assertIn("같은 저장소 미결 작업", text)
+        self.assertNotIn("다른 저장소 미결 작업", text)
+        self.assertNotIn("다른 세션 미결 작업", text)
+
+    def test_open_work_git_origin_same_name_other_remote_is_not_assigned(self):
+        """A ``git:`` origin is compared by its whole normalized remote, not
+        its basename: candidates arrive pre-filtered by basename, so a
+        basename compare would always match and a same-name repository under
+        another remote would be assigned to this steward."""
+        rows = (("own1", "unresolved-obligation", "[]", "같은 원격 미결 작업"),
+                ("fr1", "unresolved-obligation", "[]", "다른 원격 미결 작업"))
+        work, _ = self.real_open_work(
+            rows=rows, remote="git@github.com:team/proj.git",
+            origins={"own1": "git:github.com/team/proj",
+                     "fr1": "git:github.com/other/proj"})
+        self.assertEqual(work, ["같은 원격 미결 작업"])
+
+    def test_unknown_repository_identity_never_hides_open_work(self):
+        """Fail-open: a named session whose cwd has no git identity anywhere
+        (a deleted linked worktree, a moved clone's subpath) is unknown, not
+        another repository — its record stays assigned."""
+        foreign_sid = "deadbeef" + "0" * 24
+        sessions = [SimpleNamespace(cwd=str(self.tmp / "proj"), harness=HARNESS, session_id=SID),
+                    SimpleNamespace(cwd="/old/place/proj/subdir", harness="claude",
+                                    session_id=foreign_sid)]
+        rows = (("own1", "unresolved-obligation", "[]", "신원 모를 세션의 미결 작업",
+                 [foreign_sid[:8]]),)
+        work, _ = self.real_open_work(rows=rows, sessions=sessions)
+        self.assertEqual(work, ["신원 모를 세션의 미결 작업"])
+        self.assertIsNone(SC._same_repository(
+            "/old/place/proj/subdir", SC._repo_key(str(self.tmp / "proj")), "proj", None))
 
     def test_user_decision_and_finished_records_are_never_assigned(self):
         work, decisions = self.real_open_work()

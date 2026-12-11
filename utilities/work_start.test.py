@@ -1147,6 +1147,57 @@ class WorkStartTest(unittest.TestCase):
         self.assertEqual((result['state'],result['reason'],result['next_action'],result['retry_when'],result['detail']),
                          ('needs-attention','handover-unreadable','same-command',wait['retry_when'],wait['detail']),result)
 
+    def _handover_wait(self, owner, detail):
+        return {'state': 'needs-attention', 'reason': 'handover-unreadable', 'source_attempt_id': owner,
+                'node': '__owner__', 'next_action': 'same-command',
+                'retry_when': 'The seat lineage can be read again.',
+                'detail': detail}
+
+    def test_owner_handover_readable_again_on_second_look_with_owner_started_is_running(self):
+        # The first lineage read failed, the wait's own second read confirms the handover
+        # ("readable again on a second look"), and this same owner already started (live row):
+        # the final start receipt is running, not a handover-unreadable alarm.
+        self.start(); self.ready = self.released = True; created = self.start()
+        owner = created['owner_attempt_id']
+        self.assertTrue(created['owner_started'], created)
+        detail = f'attempt {owner}, registered parent parent: readable again on a second look'
+        with mock.patch('dispatch_replacement.advance',
+                        return_value=self._handover_wait(owner, detail)):
+            result = self.start()
+        self.assertEqual(result['state'], 'running', result)
+        self.assertTrue(result['owner_started'], result)
+        self.assertNotEqual(result.get('reason'), 'handover-unreadable', result)
+        self.assertNotIn('replacement_attention', result)
+        self.assertIn('parent_next', result)
+
+    def test_owner_handover_still_unreadable_on_second_look_stays_needs_attention(self):
+        # Contrast: the second look still cannot read the lineage, so the wait stands.
+        self.start(); self.ready = self.released = True; created = self.start()
+        owner = created['owner_attempt_id']
+        detail = f'attempt {owner}, registered parent parent: lineage-directory-changed'
+        with mock.patch('dispatch_replacement.advance',
+                        return_value=self._handover_wait(owner, detail)):
+            result = self.start()
+        self.assertEqual((result['state'], result['reason']), ('needs-attention', 'handover-unreadable'), result)
+        self.assertEqual(result['replacement_attention'][0]['detail'], detail)
+
+    def test_owner_handover_readable_again_without_owner_started_stays_needs_attention(self):
+        # Contrast: no evidence this same owner started (launch_started unset on its live row),
+        # so a readable second look alone does not turn the receipt into running.
+        self.start(); self.ready = self.released = True; created = self.start()
+        owner = created['owner_attempt_id']
+        row = next(line for line in self.jobs.read_text().splitlines()
+                   if 'attempt_id=' + owner + ',' in line)
+        self.assertIn('launch_started=1', row)
+        self.jobs.write_text(self.jobs.read_text().replace(
+            row, row.replace('launch_started=1', 'launch_started=0')))
+        detail = f'attempt {owner}, registered parent parent: readable again on a second look'
+        with mock.patch('dispatch_replacement.advance',
+                        return_value=self._handover_wait(owner, detail)):
+            result = self.start()
+        self.assertFalse(result['owner_started'], result)
+        self.assertEqual((result['state'], result['reason']), ('needs-attention', 'handover-unreadable'), result)
+
     def test_owner_replacement_refused_admission_busy_is_started_again_by_the_runtime(self):
         import capacity_auto_resume as CAP
         self.start();self.ready=self.released=True;self.start()
@@ -4570,6 +4621,85 @@ class NeverStartedReplacementNormalStartTest(unittest.TestCase):
                           attention["completion_evidence"]),
                          ("eval-spec", "revised-unrecorded", evidence))
 
+    def test_review_input_changed_names_producer_revise_with_author_not_a_retry(self):
+        # A review PASS whose input changed afterwards reads
+        # `completion-evidence-unreadable:review-input-content-changed`; the
+        # refusal must name the producer revision (with `--author-attempt-id`)
+        # that reopens the review, not a same-start retry or a bare inspect.
+        import dispatch_contract as D
+        import shlex
+        owner = self._native_blocked_owner()
+        self._store(owner, "continue after the plan edit", "input-review-changed")
+        plan_evidence = str(self.root / "spec dir" / "plan changed.md")
+        directory = self.root / "review-changed-fixture"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "plan.json").write_text(
+            json.dumps({"evidence": {"path": plan_evidence}}), encoding="utf-8")
+        (directory / "plan.evidence-changes.jsonl").write_text(
+            json.dumps({"observed_by": "att-editor-fixture"}) + "\n", encoding="utf-8")
+        marker = {"evidence": {"path": str(self.root / "review.md")},
+                  "source_subject": {"provenance": {"input_producer": {
+                      "route_node": "plan", "attempt_id": "att-plan-original"}}}}
+        marker_path = directory / "plan-check-alternative.json"
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        refusal = self.replacement._completion_unproven(
+            {"route_id": "rt-fixture"},
+            {"id": "plan-check-alternative", "depends_on": ["plan", "plan-alternative"]},
+            marker, D.GateCurrency("completion-evidence-unreadable",
+                                   "review-input-content-changed"),
+            marker_path=marker_path)
+        before = len(self.launches)
+        with mock.patch.object(self.replacement, "_reuse_snapshot", side_effect=refusal):
+            result = self._cli_start()
+        self.assertEqual(result["reason"], "replacement-completion-unproven", result)
+        self.assertEqual(len(self.launches), before)
+        self.assertIn("revise --route rt-fixture --node plan "
+                      f"--evidence {shlex.quote(plan_evidence)}", result["next_step"])
+        self.assertIn("owner-correction", result["next_step"])
+        self.assertIn("--author-attempt-id att-editor-fixture", result["next_step"])
+        self.assertNotIn("Inspect that node's completion marker", result["next_step"])
+        # The start surfaces share `route_state_next_action`: the same detail
+        # shape the start gate raises carries the same one-line revision.
+        action = D.route_state_next_action(
+            "completion-marker-integrity-broken",
+            "plan-check-alternative:completion-evidence-unreadable:review-input-content-changed",
+            "rt-fixture", "execute", producer="plan", evidence=plan_evidence,
+            author_attempt_id="att-editor-fixture")
+        self.assertIn("revise --route rt-fixture --node plan "
+                      f"--evidence {shlex.quote(plan_evidence)}", action)
+        self.assertIn("--author-attempt-id att-editor-fixture", action)
+
+    def test_review_input_changed_without_producer_carries_no_revise_line(self):
+        # Sealed-input shape: the review consumed a sealed plan input, so no
+        # producer node is known (no provenance route_node, no `plan`
+        # dependency). Naming the review node itself as the revise target
+        # always refuses, so neither surface may carry a revise line; the
+        # existing inspect guidance stands instead.
+        import dispatch_contract as D
+        directory = self.root / "sealed-review-fixture"
+        directory.mkdir(parents=True, exist_ok=True)
+        marker = {"evidence": {"path": str(self.root / "doc-review.md")}}
+        marker_path = directory / "doc-review.json"
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        refusal = self.replacement._completion_unproven(
+            {"route_id": "rt-fixture"},
+            {"id": "doc-review", "depends_on": ["sources"]},
+            marker, D.GateCurrency("completion-evidence-unreadable",
+                                   "review-input-content-changed"),
+            marker_path=marker_path)
+        self.assertNotIn("revise --route", refusal.next_step)
+        self.assertNotIn("--node doc-review", refusal.next_step)
+        self.assertIn("Inspect that node's completion marker", refusal.next_step)
+        # The shared helper itself: no confirmed producer, no revise line on
+        # either reason shape the start surfaces re-derive.
+        self.assertEqual(D.route_state_next_action(
+            "review-input-content-changed", "doc-review", "rt-fixture",
+            "doc-review"), "-")
+        self.assertEqual(D.route_state_next_action(
+            "completion-marker-integrity-broken",
+            "doc-review:completion-evidence-unreadable:review-input-content-changed",
+            None, "execute"), "-")
+
     def test_full_blocked_chain_normal_start_carries_late_correction_and_replays_once(self):
         owner_a, owner_b, owner_c, _ = self._build_unstarted_chain()
         late = self._store(owner_b, "late correction after C reservation", "input-late")
@@ -5614,7 +5744,7 @@ class CoupledReviewSelfDispositionTest(unittest.TestCase):
         self.assertNotEqual(current,"att-owner")
         self.assertEqual(len(self.native_calls),1)
         complete=["complete","--route",str(self.f.path),"--node",self.f.node["id"],"--jobs",str(self.jobs),
-                  "--attempt-id","att-review-self","--reviewer-attempt","att-review-self","--evidence",str(self.f.evidence)]
+                  "--attempt-id",self.f.review_attempt_id,"--reviewer-attempt",self.f.review_attempt_id,"--evidence",str(self.f.evidence)]
         env["AGENT_DISPATCH_ATTEMPT_ID"]=current
         marker=self.cli(complete,env)[0]
         self.assertEqual(marker["review_independence"],"independent")
@@ -5632,10 +5762,10 @@ class CoupledReviewSelfDispositionTest(unittest.TestCase):
         self.assertEqual(marker["round_census"],self.f.origin["round_census"])
         marker_path=ship_parent_deploy.DC._route_module().completion_dir(self.f.route["route_id"],jobs=self.jobs)/"release-review.json"
         self.assertEqual(json.loads(marker_path.read_text()),marker,str(marker_path))
-        self.assertEqual(ship_parent_deploy.exact_attempt_row(self.jobs,"att-review-self").metadata["worker_type"],"review")
+        self.assertEqual(ship_parent_deploy.exact_attempt_row(self.jobs,self.f.review_attempt_id).metadata["worker_type"],"review")
         verified_request,_=ship_parent_deploy.load_request(self.request_path)
         proof=ship_parent_deploy.reviews(self.f.route,deploy,self.jobs,verified_request)
-        self.assertEqual({p["attempt_id"] for p in proof.values()},{"att-review-self",unique_attempt_id("att-security")})
+        self.assertEqual({p["attempt_id"] for p in proof.values()},{self.f.review_attempt_id,unique_attempt_id("att-security")})
         for review_id in ("security-review","release-review"):
             current_marker=json.loads((self.f.directory/(review_id+".json")).read_text())
             self.assertEqual(current_marker["round_census"]["verdict_rounds"],3)
@@ -5683,7 +5813,7 @@ class CoupledReviewSelfDispositionTest(unittest.TestCase):
         before={p:p.read_bytes() for p in self.f.base.rglob('*') if p.is_file()}
         with mock.patch.dict(os.environ,{"AGENT_DISPATCH_ATTEMPT_ID":current}),self.assertRaises(ValueError):
             self.cr.complete_node(self.f.route,self.f.node,"release-review",self.f.evidence,
-                                  jobs=self.jobs,attempt_id="att-review-self",review_claim=self.f.claim)
+                                  jobs=self.jobs,attempt_id=self.f.review_attempt_id,review_claim=self.f.claim)
         self.assertEqual(before,{p:p.read_bytes() for p in self.f.base.rglob('*') if p.is_file()})
 
 
@@ -5731,7 +5861,7 @@ class CoupledBlockedReviewDispositionTest(CoupledReviewSelfDispositionTest):
                 original_replacement=current
         self.assertNotEqual(current,original_replacement)
         complete=["complete","--route",str(self.f.path),"--node",self.f.node["id"],"--jobs",str(self.jobs),
-                  "--attempt-id","att-review-self","--reviewer-attempt","att-review-self","--evidence",str(self.f.evidence)]
+                  "--attempt-id",self.f.review_attempt_id,"--reviewer-attempt",self.f.review_attempt_id,"--evidence",str(self.f.evidence)]
         # The current model's first fixture action is ordinary completion;
         # parent wait processing above is the parent's own action.
         owner_env={**env,"AGENT_DISPATCH_ATTEMPT_ID":current}
@@ -5809,7 +5939,7 @@ class CoupledBlockedReviewDispositionTest(CoupledReviewSelfDispositionTest):
         env={k:v for k,v in os.environ.items() if not k.startswith(("AGENT_","CODEX_","CLAUDE_","OPENCODE_"))}
         env.update(CODEX_THREAD_ID="parent",AGENT_DISPATCH_JOBS=str(self.jobs),AGENT_ARTIFACT_CHECKPOINT="off")
         complete=["complete","--route",str(self.f.path),"--node",self.f.node["id"],"--jobs",str(self.jobs),
-                  "--attempt-id","att-review-self","--reviewer-attempt","att-review-self","--evidence",str(self.f.evidence)]
+                  "--attempt-id",self.f.review_attempt_id,"--reviewer-attempt",self.f.review_attempt_id,"--evidence",str(self.f.evidence)]
         self.assertNotIn("AGENT_DISPATCH_ATTEMPT_ID",env)
         if self.baseline_home:
             argv=[sys.executable,str(Path(self.baseline_home)/"utilities/capability-route.py"),*complete]

@@ -7025,6 +7025,38 @@ class SeatHandoverTest(TidyCase):
             path.with_suffix(".outcome.json").write_text("{}")     # closed; the pending record lingers
             self.assertEqual(self.handover.resume_line(seat, "claude", "sid-B"), "")
 
+    def test_the_card_drops_an_open_attempt_once_its_route_is_closed(self):
+        paths = {}
+        for status, route in (("open", "rt-open"), ("running", "rt-running")):
+            paths[route] = Path(self.open_route(route, "sha256:aa"))
+            self.row(f"att-{status}", status=status, route=route, route_file=str(paths[route]))
+        self.snapshot(now=st.now_epoch() - 5)
+        self.start("sid-B")
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = self.seat()
+            line = self.handover.resume_line(seat, "claude", "sid-B")
+            self.assertIn("rt-open.json", line)
+            self.assertIn("rt-running.json", line)
+            for path in paths.values():                           # both routes close; rows stay open/running
+                path.with_suffix(".outcome.json").write_text("{}")
+            self.assertEqual(self.handover.resume_line(seat, "claude", "sid-B"), "")
+
+    def test_the_card_follows_the_current_owner_generation(self):
+        old = Path(self.open_route("rt-old", "sha256:bb"))
+        old.with_suffix(".outcome.json").write_text("{}")         # the anchored generation is closed
+        current = self.cwd / "rt-current.json"
+        current.write_text(json.dumps({"route_id": "rt-owner", "route_hash": "sha256:bb"}))
+        self.row("att-owner-gen", route="rt-owner", digest="sha256:bb", route_file=str(old))
+        self.rows[-1] += f",owner_route_file={current},owner_route_id=rt-owner,owner_route_hash=sha256:bb"
+        self.jobs.write_text("\n".join(self.rows) + "\n", encoding="utf-8")
+        self.snapshot(now=st.now_epoch() - 5)
+        self.start("sid-B")
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = self.seat()
+            self.assertIn("route=rt-owner", self.handover.resume_line(seat, "claude", "sid-B"))
+            current.with_suffix(".outcome.json").write_text("{}")  # the current generation closes too
+            self.assertEqual(self.handover.resume_line(seat, "claude", "sid-B"), "")
+
     def test_only_a_confirmed_clear_hands_over(self):
         meta = self.row("att-1")
         self.snapshot(now=st.now_epoch() - 5)

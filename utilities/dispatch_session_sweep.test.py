@@ -625,7 +625,10 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
         self.assertEqual(again, [])
 
     def test_records_past_the_prompt_budget_stay_pending_for_the_next_prompt(self):
-        # Claude cancels a prompt hook at 10 s; a slow sweep hands out what it reached instead.
+        # Claude cancels a prompt hook at 10 s. Even when the budget is already
+        # spent before the first claim, the first record is still attempted so
+        # a pass under repeated load always makes minimal progress; records
+        # past the budget stay pending for the next pass.
         self._seed()
         later = "delivery-" + "b" * 32
         child = "att-0000000000000000000000000000cccc"
@@ -2837,6 +2840,119 @@ try {
         if scenario == "success":
             self.assertNotIn("prompt", result["prompts"][0])
 
+    def test_v2_service_arms_a_resting_root_session_with_an_owed_record_without_a_tool_run(self):
+        # The service (`opencode serve --service`) has no TUI selection and no argv session id, and a
+        # resting session raises no event: the carrier must find the session itself. Measured
+        # 2026-12-11: a completion sat 56 minutes until a tool ran in the window.
+        self.v2_service_rearm_case("root")
+
+    def test_v2_service_rearm_arms_only_this_directory_root_sessions_that_are_owed(self):
+        self.v2_service_rearm_case("mixed")
+
+    def test_v2_service_rearm_finds_an_owed_record_behind_many_settled_ones(self):
+        # A scope keeps its settled records for days (66 in one scope on 2026-12-11), and the owed
+        # one may come after any number of them in directory order: none of them may hide it.
+        self.v2_service_rearm_case("crowded")
+
+    def test_v2_service_rearm_leaves_everything_as_it_was_when_the_list_fails(self):
+        self.v2_service_rearm_case("unavailable")
+
+    def v2_service_rearm_case(self, scenario):
+        owed = {"ses-oc-parent": "delivery-" + "a" * 32}
+        if scenario == "mixed":
+            owed.update({"ses-oc-child": "delivery-" + "c" * 32, "ses-oc-worker": "delivery-" + "d" * 32,
+                         "ses-oc-foreign": "delivery-" + "e" * 32, "ses-oc-hidden-child": "delivery-" + "f" * 32})
+        if scenario == "crowded":
+            for number in range(1, 121):
+                settled = f"delivery-{number:032x}"
+                self._seed(self.SID, recipient_kind="opencode-turn", delivery_id=settled)
+                PD.claim(self.root, self.SID, settled, claim_owner="fixture", lease_seconds=30)
+                PD.ack(self.root, self.SID, settled, acked_by="fixture")
+        for sid, delivery_id in owed.items():
+            self._seed(sid, recipient_kind="opencode-turn", delivery_id=delivery_id)
+        plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
+        js = r'''
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+const plugin = (await import(pathToFileURL(PLUGIN))).default;
+const prompts = [], logs = [], contextRows = [];
+const hooks = new Map();
+const here = process.cwd();
+// The service's own argv names no session: it starts with `serve`.
+const argv = carrierFs.readFileSync("/proc/self/cmdline", "utf8").split("\0").slice(0, -1);
+assert.deepEqual(argv.slice(-2), ["serve", "--service"], "the process is shaped as the service");
+const table = {
+  "ses-oc-parent": { title: "Main work" },
+  "ses-oc-sleeper": { title: "No record here" },
+  "ses-oc-child": { title: "child", parentID: "ses-oc-parent" },
+  "ses-oc-worker": { title: "hearting-worker-att-0000000000000000000000000000bbbb" },
+  "ses-oc-foreign": { title: "elsewhere", directory: process.env.HOME },
+  "ses-oc-hidden-child": { title: "child the list does not mark", parentID: "ses-oc-parent" },
+};
+const row = (sid) => ({ id: sid, projectID: "fixture", agent: "build", title: table[sid].title,
+  ...(table[sid].parentID ? { parentID: table[sid].parentID } : {}),
+  time: { created: 1, updated: 1 }, location: { directory: table[sid].directory || here } });
+const ctx = {
+  location: { directory: here, project: { id: "fixture" } },
+  app: { log: async (entry) => { logs.push(entry.body); } },
+  session: {
+    list: async (query) => {
+      assert.equal(query.directory, here);
+      if (SCENARIO === "unavailable") throw new Error("list refused");
+      const listed = SCENARIO === "mixed" ? Object.keys(table) : ["ses-oc-parent", "ses-oc-sleeper"];
+      return { data: listed.map((sid) => { const r = row(sid);
+        if (sid === "ses-oc-hidden-child") delete r.parentID; return r; }), cursor: {} };
+    },
+    get: async ({ sessionID: sid }) => row(sid),
+    wait: async () => {},
+    prompt: async (request) => {
+      prompts.push(request);
+      contextRows.push({ id: "msg_" + prompts.length, time: { created: Date.now() },
+                         type: "user", text: request.text });
+    },
+    context: async () => contextRows,
+    hook: async (name, fn) => hooks.set("session." + name, fn),
+  },
+  tool: { hook: async (name, fn) => hooks.set("tool." + name, fn) },
+  shell: { hook: async (name, fn) => hooks.set("shell." + name, fn) },
+  event: { subscribe: async function* ({ signal }) {
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+  } },
+  permission: { hook: async (name, fn) => hooks.set("permission." + name, fn) },
+};
+const cleanup = await plugin.setup(ctx);
+const carrierLog = (stage, reason) => logs.some((r) =>
+  r?.service === "hearting-completion-carrier" && r.extra?.stage === stage && r.extra?.reason === reason);
+try {
+  // No tool run and no session event: only the carrier's own look can arm the resting session.
+  const awaited = SCENARIO === "unavailable" ? ["skip", "rearm-list-unavailable"] : ["settle", "native-receipt"];
+  for (let i = 0; i < 300 && !carrierLog(...awaited); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok(carrierLog(...awaited), JSON.stringify(logs));
+  // Give any wrongly armed session a further tick to show itself.
+  await new Promise((resolve) => setTimeout(resolve, 6500));
+  const armed = logs.filter((r) => r?.extra?.stage === "env").map((r) => r.extra.sessionID);
+  console.log(JSON.stringify({ prompts, armed }));
+} finally { await cleanup(); }
+'''.replace("PLUGIN", json.dumps(str(plugin))).replace("SCENARIO", json.dumps(scenario))
+        js = self.admitted_plugin_script(js, selection=False)
+        run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
+                             env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        result = json.loads(run.stdout.strip().splitlines()[-1])
+        if scenario == "unavailable":
+            # A failed list arms nothing and costs nothing else: the record waits as before.
+            self.assertEqual((result["prompts"], result["armed"]), ([], []))
+            self.assertEqual(PD.read(self.root, self.SID, owed[self.SID])["state"], "pending")
+            return
+        self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+        self.assertEqual(result["armed"], [self.SID])
+        self.assertEqual(PD.read(self.root, self.SID, owed[self.SID])["state"], "acked")
+        for sid, delivery_id in owed.items():
+            if sid != self.SID:
+                self.assertEqual(PD.read(self.root, sid, delivery_id)["state"], "pending", sid)
+
     def test_the_sweep_steps_claim_render_and_settle_one_record(self):
         self.seed_turn()
         roots = self.cli("roots")
@@ -4217,6 +4333,31 @@ console.log(JSON.stringify({carrierEnv: out.env.AGENT_PARENT_COMPLETION_CARRIER}
             with self.subTest(mode=mode):
                 js_env = self.run_plugin_env(script, mode)
                 self.assertEqual(js_env, expected)
+
+    def test_deliver_helper_gets_30s_while_other_actions_keep_10s_and_ticks_cannot_overlap(self):
+        # The deliver action runs the whole sweep entry (expectations plus the
+        # budgeted claim pass), measured at 6.4-9.2 s on an unloaded machine and
+        # past the old flat 10 s bound whenever the host is loaded (stage-1
+        # measurement, 2026-12-11). Only deliver gets 30 s; every other carrier
+        # action keeps its 10 s bound. The longer bound cannot stack helper
+        # calls for one session: the interval tick (5 s), the idle callback and
+        # the in-turn leg all enter through the one `busy` set, which deliver()
+        # checks and then claims with no await in between, and releases only in
+        # its finally after the helper promise settles -- so a tick that fires
+        # while a deliver is in flight logs delivery-in-flight and spawns
+        # nothing. No second in-flight marker is needed.
+        source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
+        carrier = source[source.index("function carrierCommand"):
+                         source.index("function createCompletionCarrier")]
+        self.assertRegex(carrier, r'action === "deliver" \? 30000 : 10000')
+        self.assertIn("timeout: timeoutMs", carrier)
+        self.assertIn("}, timeoutMs)", carrier)
+        deliver = source[source.index("async function deliver(sid"):]
+        deliver = deliver[:deliver.index("    return {")]
+        self.assertLess(deliver.index("busy.has(sid)"), deliver.index("busy.add(sid)"))
+        self.assertLess(deliver.index("busy.add(sid)"), deliver.index('command("deliver"'))
+        self.assertLess(deliver.index('command("deliver"'), deliver.index("busy.delete(sid)"))
+        self.assertIn("deliver(id)", source[source.index("setInterval("):])
 
     def run_plugin_env(self, script, mode):
         js = r'''

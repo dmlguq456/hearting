@@ -852,7 +852,7 @@ def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pa
     move it: Fleet's `target_aim`) is this target's: the grant renews it under this ID with its
     record (12-09), judged on the native registry's rows (the grant asks Herdr nothing; an ID with
     a row of its own there is its own target, #2213). ``aimed``: a wait's rule, locked here so its
-    admission under the grant lock reads no screen."""
+    admission under the grant lock reads no screen; the renewal shares its one lineage read."""
     if from_identity is not None:
         from_sid, from_harness = from_identity[0], from_identity[1]
     else:
@@ -870,7 +870,8 @@ def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pa
         steward_seat = _steward_seat(from_harness, from_sid)
     same, fleet = None, peer_message._fleet_steward()
     with contextlib.suppress(Exception):  # unread, the entry under this ID alone is renewed (as before)
-        same = fleet.target_aim(to["harness"], sid, whole=False) if fleet and sid else None
+        same = fleet.target_aim(to["harness"], sid, whole=False, lineage=getattr(aimed, "lineage", None)) if (
+            fleet and sid) else None
     if aimed is not None:
         aimed.lock()  # under the grant lock, no screen read
     result = peer_message.grant_steward(from_harness, from_sid, to, "watch", _utc_now(),
@@ -916,15 +917,16 @@ def _observe_target(payload, target, *, server=None):
 def _aims_at(harness, sid, screens=None):
     """Fleet's one rule naming an entry or a watch's agent this target, the row it shows (`target_aim`: after a person's
     /clear, an old ID with no row of its own is the target's), on the screen's rows read at most once per harness
-    (``screens`` shares that read: a panel SAVE's releases; a wait as it begins and under the grant lock)."""
+    (``screens`` shares that read: a panel SAVE's releases; a wait as it begins and under the grant lock), their lineage
+    asked against this target alone (no lineage graph)."""
     fleet = peer_message._fleet_steward()
     if fleet is None:  # no Fleet: the target's own ID alone
         aimed = lambda e: isinstance(e, dict) and e.get("harness") == harness and bool(sid) and e.get("session_id") == sid  # noqa: E731
         aimed.lock = lambda: None
         return aimed
-    screens, lineage = {} if screens is None else screens, fleet.Lineage()  # one lineage read for the pass
+    screens = {} if screens is None else screens
     return fleet.target_aim(harness, sid, lambda: screens[harness] if harness in screens else screens.setdefault(
-        harness, _live_keys(harness, lineage)), lineage)
+        harness, fleet.row_keys(harness, fleet._projection_sessions())), fleet.Lineage(), drawn=True)
 
 
 def _watch_agent(record):
@@ -935,15 +937,21 @@ def _watch_agent(record):
 def _names_target(steward, harness, sid, pane=None, aimed=None):
     """Whether ``steward`` (``(sid, harness)``) names this target now: an entry of its marker (under the target's ID or an
     old one of its row, ``aimed`` (`_aims_at`), or a launch entry on its window), else one a role it holds after its own
-    /clear carries. Unreadable: None."""
+    /clear carries. Unreadable: None. An entry under the target's own ID, or a launch entry, is asked first, then one on
+    the target's window: another reads that entry's window ledger and lineage."""
     try:
         aimed = aimed or _aims_at(harness, sid)
-        mine = lambda e: isinstance(e, dict) and (aimed(e) or e.get("harness") == harness and (  # noqa: E731
-            bool(pane) and not e.get("session_id") and e.get("pane") == pane))
+        own = lambda e: isinstance(e, dict) and e.get("harness") == harness and (  # noqa: E731
+            bool(sid) and e.get("session_id") == sid or bool(pane) and not e.get("session_id") and e.get("pane") == pane)
         holder = {"harness": steward[1], "sid": steward[0]}
-        return any(map(mine, peer_message.steward_evidence_targets(_read_json(peer_message.steward_marker_path(
-            steward[1], steward[0]))))) or any(mine(entry) for row in peer_message.open_roles_of(steward[1], steward[0])
-                                              if row.get("holder") == holder for entry in row.get("targets") or ())
+        entries = list(peer_message.steward_evidence_targets(_read_json(peer_message.steward_marker_path(
+            steward[1], steward[0]))))
+        if any(map(own, entries)):
+            return True
+        entries += [entry for row in peer_message.open_roles_of(steward[1], steward[0]) if row.get("holder") == holder
+                    for entry in row.get("targets") or ()]
+        return any(map(own, entries)) or any(isinstance(e, dict) and aimed(e) for e in sorted(
+            entries, key=lambda e: not (isinstance(e, dict) and bool(pane) and e.get("pane") == pane)))
     except Exception:  # noqa: BLE001 - a wait's answer is printed whatever this reads
         return None
 
@@ -3583,8 +3591,16 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
     if reason == _TARGET_RELEASED:  # the steward's own act: its `unwatch` or panel already said so
         import dispatch_seat_handover as handover
         steward = receipt["steward"]
+        # A watch inherited through the steward's own /clear is held by its confirmed successor, not
+        # the ID that armed it: acknowledge as that holder when `_confirmed_watch_successor` (the same
+        # judgment `_follow_successor` uses) uniquely resolves it, else as the arming steward as before.
+        # `acknowledge_watch` still revalidates the recipient itself; insufficient evidence keeps the
+        # not-recipient/unknown path and the notice below.
+        holder = ((_confirmed_watch_successor(watch_id, arm, include_acked=True) or {}).get("holder") or {})
+        ack_harness = holder.get("harness") or steward.get("harness")
+        ack_sid = holder.get("sid") or steward.get("session_id")
         # Bounded like the release's own seat lock; not acknowledged in time, the notice goes out as before.
-        if handover.acknowledge_watch(watch_id, steward.get("harness"), steward.get("session_id"),
+        if handover.acknowledge_watch(watch_id, ack_harness, ack_sid,
                                       "steward-release", wait=1.0) in ("created", "already"):
             return receipt
     _prepare_watch_notice(watch_id, arm, receipt)
@@ -5772,9 +5788,12 @@ def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=Non
     if harness == "codex" or peer_message._unresolved_target(recipient):
         import peer_address
         address = row.get("original_target") or recipient.get("name")
-        if peer_address.is_pane_address(address):
-            identity.update(pane=address, server=row.get("server") or identity["server"])
-            if peer_address.is_herdr_pane_address(address):
+        # An explicit pane the caller proved for this recipient wins over the
+        # row's original address; both are fail-closed at delivery time.
+        effective = pane if peer_address.is_pane_address(pane) else address
+        if peer_address.is_pane_address(effective):
+            identity.update(pane=effective, server=row.get("server") or identity["server"])
+            if peer_address.is_herdr_pane_address(effective):
                 identity["namespace"] = row.get("namespace") or peer_address.caller_endpoint(
                     server=_HERDR_SESSION, namespace=_PEER_NAMESPACE)["socket"]
     intent = {"ref": row.get("ref"), "body_digest": row.get("body_sha256"),
@@ -5809,6 +5828,10 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
     if (not isinstance(original_ref, str) or
             any(isinstance(value, str) and value.startswith("delay-notice:")
                 for value in refs)):
+        return None
+    if peer_message._is_self_watch_notice(row):
+        # The steward's own watch receipt: a sender notice to itself would be a
+        # second message about the same event. Its delivery duty is untouched.
         return None
     sender, recipient = row.get("from") or {}, row.get("to") or {}
     if not (peer_message._valid_transfer_endpoint(sender)
@@ -6150,6 +6173,13 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             row = dict(row, held={"reason": hold})
     elif harness == "codex" and (row.get("state") == "pending" or held_codex_restart):
         pane = (intent.get("identity") or {}).get("pane") or row.get("original_target")
+        import peer_address
+        if not peer_address.is_pane_address(pane):
+            # Rows sealed through a name/tag/sid address carry no pane. Prove the
+            # pinned session's pane now so the retry can take the first-input
+            # gate; the row and duty identity are left as sealed.
+            pane = _proven_pane(harness, sid,
+                                sessions=_pass_native_sessions(read_context)) or pane
         outcome = peer_message.deliver_pending_codex(
             ref, timeout=0.25, start_interrupted=_codex_shell_start_gate(attachment),
             **_codex_submission(sid, attachment, pane))
@@ -8834,6 +8864,51 @@ def _codex_shell_start_gate(binding):
                 and not status.get("focused"))
 
 
+def _proven_pane(harness, sid, sessions=None):
+    """The one pane a live native session provably sits in, else None.
+
+    A name, tag or ``harness:sid`` address resolves the session but not its
+    window, and the first-input gate needs the window. The session process's own
+    environment names the pane it was given (Herdr first, tmux otherwise, as in
+    `_verified_caller_pane`); the candidate is qualified against the caller's
+    endpoint exactly as a pane address is and cross-checked to exactly one live
+    row for that pane. No candidate, several candidates, or an unreadable table
+    is None: callers fall back to the pre-proof behaviour rather than guess a
+    window. The pane only reaches the first-input gate, which re-proves owner,
+    root and empty input immediately before the add."""
+    import peer_address
+    try:
+        snapshot = sessions if sessions is not None else peer_address.native_sessions()
+        endpoint = peer_address.caller_endpoint(server=_HERDR_SESSION)
+        candidates = set()
+        for row in snapshot or ():
+            if not isinstance(row, dict) or (row.get("harness"), row.get("sid")) != (harness, sid):
+                continue
+            env = row.get("env")
+            if not isinstance(env, dict):
+                continue
+            if env.get("HERDR_PANE_ID"):
+                server = peer_address._server_name(env)
+                entry = {"pane": env["HERDR_PANE_ID"], "server": server,
+                         "namespace": peer_address.herdr_namespace(env, server)}
+            elif env.get("TMUX_PANE") and env.get("TMUX"):
+                socket = peer_address._real(str(env["TMUX"]).split(",", 1)[0].strip())
+                if not socket:
+                    continue
+                entry = {"pane": f"{env['TMUX_PANE']}@{socket}", "server": f"tmux:{socket}"}
+            else:
+                continue
+            pane = peer_address.started_pane_address(entry, endpoint)
+            if not pane:
+                continue
+            rows = peer_address.pane_sessions(pane, endpoint, sessions=snapshot)
+            if len(rows) == 1 and (rows[0].get("harness"), rows[0].get("sid")) == (harness, sid):
+                candidates.add(pane)
+        return next(iter(candidates)) if len(candidates) == 1 else None
+    except Exception:  # noqa: BLE001 - an unreadable table is no proof, never a guess
+        return None
+
+
 def _codex_submission(sid, binding, pane, native_owner=None):
     import peer_address
     from codex_queue_delivery import QueueDeliveryError
@@ -8920,6 +8995,9 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         # The same retained request may outlive its original name association. Keep
         # its exact recipient and controller; a current namesake is no send authority.
         if producer_binding is None:
+            # No pane here: this duty keeps the pinned recipient, so the current
+            # namesake's pane must not be paired with it. The runner re-proves
+            # the pinned session's pane at retry time.
             _schedule_message_obligation(row, row.get("original_target") or args.target)
         print(f"prompted=unverified reason=target-identity-changed ref={ref}")
         _prompt_carrier_note(ref, row.get("original_target") or args.target, "unverified")
@@ -8956,7 +9034,7 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         "queued" if current.get("state") in {"pending", "queued"} else "unverified")
     reason = result.get("reason") or "awaiting-exact-receiver-ref"
     if producer_binding is None and outcome != "true":
-        _schedule_message_obligation(current, f"{harness}:{sid}")
+        _schedule_message_obligation(current, f"{harness}:{sid}", pane=pane)
     surface = "codex-queue" if harness == "codex" else harness + "-native"
     elapsed_ms = int((time.monotonic() - started) * 1000)
     _record(to_harness=harness, to_name=args.target, kind=_prompt_message_kind(body, request),
@@ -9104,6 +9182,13 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
                                from_identity=from_identity, from_name=from_name)
         print("prompted=false reason=target-identity-changed")
         return 5
+    # The pane a first Codex input may use: the addressed window, else the pane
+    # the resolved identity carries, else the one live row proving this exact
+    # session's window. Codex only; None keeps the pre-proof behaviour.
+    effective_pane = (args.target if peer_address.is_pane_address(args.target)
+                      else identity.get("pane"))
+    if not effective_pane and t_harness == "codex":
+        effective_pane = _proven_pane(t_harness, t_sid)
     binding, binding_reason = _current_shell_binding(t_harness, t_sid)
     if binding_reason in {"attachment-ambiguous", "target-identity-changed"}:
         return unresolved_reply(args, body, binding_reason, **unresolved)
@@ -9113,7 +9198,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         if native_owner is None and _prompt_codex_owner_conflict(t_sid):
             return unresolved_reply(args, body, "target-identity-changed", **unresolved)
     return _cmd_prompt_native(args, body, t_harness, t_sid, binding=binding,
-        pane=args.target if peer_address.is_pane_address(args.target) else None,
+        pane=effective_pane,
         native_owner=native_owner, from_identity=from_identity, from_name=from_name,
         expected_recipient=expected_recipient, on_prepared=on_prepared,
         producer_binding=producer_binding, handoff=handoff, sender_row=sender_row,
@@ -9191,12 +9276,6 @@ def _read_screen_reason(target, *, seat=None, seen=None):
     if proc.returncode != 0 or not (proc.stdout or "").strip():
         return None, ""
     return _screen_lines(proc.stdout), ""
-
-
-_CODEX_UNMATERIALIZED = "not materialized yet"
-_CODEX_FIRST_PROMPT_POLL_SEC = 4.0
-_CODEX_FIRST_ENTER_RETRIES = 3
-_CODEX_ENTER_GAP_SEC = 2.0
 
 
 def _process_session(pane, harness):
@@ -9994,7 +10073,8 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             step = ("kept", "release-check-failed")
             if keys:  # no seat, no handover: the roles read above stand
                 held, refused = refusal([row for key in keys for row in handover.resolved_steward_relations(
-                    seat_key=key) if me in (row.get("origin"), row.get("holder"))])
+                    seat_key=key, strict=True)  # a failed read is a failure, not an empty ledger
+                    if me in (row.get("origin"), row.get("holder"))])
                 if refused:
                     result.update(refused)
                     return result
@@ -10135,8 +10215,12 @@ def cmd_steward(args):
         return check_module.cmd_check(harness, sid)
     release = peer_message.argparse.Namespace(harness=harness, session_id=sid, holder=None)
     rc = peer_message.cmd_release(release)
-    print(f"steward=handed-over holder={release.holder}" if release.holder
-          else f"steward=off harness={harness} session_id={sid}")
+    if release.holder:
+        print(f"steward=handed-over holder={release.holder}")
+    elif rc == 0:
+        print(f"steward=off harness={harness} session_id={sid}")
+    else:  # the release failed (its reason already went to stderr); the role is still held
+        print(f"steward=unchanged harness={harness} session_id={sid}")
     return rc
 
 

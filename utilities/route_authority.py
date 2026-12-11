@@ -37,11 +37,10 @@ def _contract_error(reason, detail=""):
 
 def native_capacity_terminal(terminal, metadata):
     """The native inspector's exact quota result, bound to the launched attempt log."""
-    from unit_continue import recorded_leg
     if not isinstance(terminal, Mapping):
         return False
     harness = metadata.get("harness")
-    if harness != "claude" and not (harness in {"codex", "opencode"} and recorded_leg(metadata)):
+    if harness not in {"claude", "codex", "opencode"}:
         return False
     attempt = metadata.get("attempt_id")
     log_file = metadata.get("log_file")
@@ -54,8 +53,10 @@ def native_capacity_terminal(terminal, metadata):
             return False
     except OSError:
         return False
-    if harness == "codex" and terminal.get("state") == "absent":
-        # App Server ends on a typed turn.failed event, without a verdict envelope.
+    if harness in {"codex", "opencode"} and terminal.get("state") == "absent":
+        # Codex ends on a typed turn.failed event and a direct OpenCode run on a
+        # native error row, both without a verdict envelope; the inspector's
+        # absent evidence carries the capacity class only for those exact ends.
         return terminal.get("failure_class") == "capacity"
     return (
         terminal.get("state") == "invalid"

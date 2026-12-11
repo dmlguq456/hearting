@@ -1020,7 +1020,8 @@ def _interactive_main_identity(jobs: Path, args, harness: str):
             pid, start, namespace = identity
             from fleet.collectors import claude
             row = claude.read_registry(int(pid)) or {}
-            if (str(row.get("procStart") or "") != start
+            from process_row import same_start
+            if (not same_start(str(row.get("procStart") or ""), start)
                     or str(row.get("sessionId") or "") != sid):
                 return None
             return harness, pid, start, namespace
