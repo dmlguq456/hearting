@@ -7427,6 +7427,26 @@ def _resume_session_notice_obligations(duties, store, *, read_context=None,
         human_wait_state.flush_message_decisions()
 
 
+def _prompted_since(harness, sid, since):
+    """Whether this native session took a prompt after ``since`` (a ``time.time()`` value).
+
+    Read from the prompt boundary every prompt of the session writes (``session_tidy``
+    ``prompt-seq``); unknown or unreadable is ``False``, so nothing is set aside on a guess."""
+    if type(since) not in (int, float) or not math.isfinite(since):
+        return False
+    try:
+        import session_tidy
+        key = session_tidy._native_session_key(harness, sid)
+        if not key:
+            return False
+        turn = session_tidy.read_json(session_tidy.state_root() / "prompt-seq" / (key + ".json"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    at = turn.get("at") if isinstance(turn, dict) else None
+    return bool(isinstance(turn, dict) and turn.get("harness") == harness and turn.get("sid") == sid
+                and type(at) in (int, float) and math.isfinite(at) and at > since)
+
+
 def _resume_session_notice_pass(duties, store, *, read_context=None,
                                selection=None, runner_incarnation=None):
     """Deliver notices through one verified attachment and the existing peer courier."""
@@ -7618,36 +7638,42 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
         selection["last_pick_tier"] = "parked" if parked_turn else "live"
         selection["parked_turn"] = bool(parked_keys) and not parked_turn
     harness, recipient_sid = group_key
-    # A notice whose prepared transfer was accepted but not yet confirmed (``queued`` or
-    # ``unverified``), or cannot be read, is never redirected or resent; it waits for its own
-    # receipt. The recipient's next routine notices wait behind it as before (one transfer at a
-    # time), but a person's answer does not: it is the reply the session asked for, and a receipt
-    # that never comes would hold it forever (12-11: two Fleet answers stayed unclaimed for hours
-    # behind an earlier answer whose pasted transfer never confirmed).
-    awaiting, transfers = set(), {}
-    for item in groups[group_key]:
+    # A notice whose prepared transfer was handed over but not yet confirmed (``queued`` or
+    # ``unverified``), or cannot be read, is never redirected or resent, and the recipient's next
+    # notices wait for its receipt (one transfer at a time, a person's answers in their order).
+    # Once that session has taken a prompt since the transfer was made, its receipt is no longer
+    # on its way (the handed-over prompt itself, or anything after it, already ran): the transfer
+    # is set aside, still never resent, and the rest go on (12-11: two Fleet answers waited a day
+    # unclaimed behind an earlier answer whose pasted transfer never confirmed).
+    group, transfers, awaiting = groups[group_key], {}, set()
+    for item in group:
         obs = item[0].get("observation") or {}
         ref = obs.get("transfer_ref")
         if not ref:
             continue
         # One read per prepared transfer and pass: the loop below uses the same reading.
         message = transfers[item[0]["id"]] = peer_message._read_pending(ref, roots=[root], state_root=root)
-        if message and message.get("state") not in {"queued", "unverified"}:
+        state = (message or {}).get("state")
+        if state == "received":
+            break   # the loop below settles it first
+        if message and state not in {"queued", "unverified"}:
             continue
+        if not _prompted_since(harness, recipient_sid,
+                               message.get("created") if message else item[0].get("updated_at")):
+            awaiting = set()
+            break
         awaiting.add(item[0]["id"])
+    for duty_id in awaiting:
         try:
             # Said on the duty, so a notice that waits is told from one never tried.
-            store.update(item[0]["id"], state="pending", observation={
-                **obs, "reason": "transfer-awaiting-receipt" if message else "transfer-unavailable"},
+            current = next(item[0] for item in group if item[0]["id"] == duty_id)
+            obs = current.get("observation") or {}
+            store.update(duty_id, state="pending", observation={
+                **obs, "reason": "transfer-awaiting-receipt" if transfers.get(duty_id) else "transfer-unavailable"},
                 expected_phases={obs.get("phase", "waiting")}, skip_unchanged=True)
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
             pass
-    batch = groups[group_key]
-    if awaiting:
-        batch = [item for item in batch if item[0]["id"] not in awaiting
-                 and ((item[0].get("observation") or {}).get("transfer_ref")
-                      or "answer_binding" in (item[4].get("receipt") or {}))]
-    batch = batch[:NOTICE_BATCH_LIMIT]
+    batch = [item for item in group if item[0]["id"] not in awaiting][:NOTICE_BATCH_LIMIT]
     if selection is not None:
         selection["last_pick_ids"] = tuple(item[0]["id"] for item in batch)
     if not batch:

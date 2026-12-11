@@ -282,9 +282,11 @@ class HeldAnswerGoesInWhenTheWindowFreesTest(AnswerReachesIdleShellTest):
 
 class AnswerBehindAnUnconfirmedAnswerTest(AnswerReachesIdleShellTest):
     """12-11 (the supervisor's own window): two Fleet answers stayed unclaimed for hours. An earlier
-    answer's transfer had been pasted into the window and never confirmed (``queued``); the courier
-    met it first in that session's notices on every pass and stopped there, so no later answer to
-    the session was ever prepared, and neither its prompts nor its turn ends could carry one."""
+    answer's transfer had been pasted into the window and never confirmed (``queued``), and the
+    session ran many turns after it; the courier met it first in that session's notices on every
+    pass and stopped there, so no later answer to the session was ever prepared, and neither its
+    prompts nor its turn ends could carry one. The later answers still wait for a handed-over one
+    until the session has taken a prompt since (``answer_bundle_1128``)."""
 
     def delivery_id(self, signal_):
         return "delivery-" + hashlib.sha256(("notice\0question-answer:" + signal_["id"]).encode()).hexdigest()
@@ -317,6 +319,15 @@ class AnswerBehindAnUnconfirmedAnswerTest(AnswerReachesIdleShellTest):
         rig.wait(rig.idle_empty, "the window did not come back to rest")
         return first, ref
 
+    def prompt_taken(self):
+        """The session takes a prompt (its prompt hook's own boundary), as it did many times after."""
+        import session_tidy as tidy
+        seat = tidy.session_seat(tidy.Seat("pane", "question-seat-claude", pane="fixture:p1", harness="claude"),
+                                 "claude", SID)
+        time.sleep(0.05)
+        with tidy.seat_lock(seat.key):
+            tidy.bump_prompt_seq(seat, "claude", SID, time.time())
+
     def native_status(self, rig, status):
         """Claude's own session record, as its REPL writes it while a turn runs (``busy``) or rests."""
         path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions" / (str(rig.binding["native_pid"]) + ".json")
@@ -337,6 +348,11 @@ class AnswerBehindAnUnconfirmedAnswerTest(AnswerReachesIdleShellTest):
         first, ref = self.unconfirmed_earlier_answer(rig)
         second = self.ask(text="LATER-QUESTION?")
         self.fleet_answer(second, text="LATER-ANSWER")
+        # Right after the hand-over the later answer waits for its receipt, as designed.
+        self.courier(passes=2)
+        self.assertEqual(rig.prompts(), [])
+        self.assertEqual(self.transfer_of(second), (None, {}))
+        self.prompt_taken()
         self.courier()
         rig.wait(lambda: rig.prompts(), "the resting window never took the later answer")
         self.courier(passes=2)
@@ -346,6 +362,7 @@ class AnswerBehindAnUnconfirmedAnswerTest(AnswerReachesIdleShellTest):
     def test_a_working_window_takes_a_later_answer_once_its_turn_ends(self):
         rig = ShellRig(self, ROOT / "utilities/session-shell/entry.py", "behind-work").start()
         first, ref = self.unconfirmed_earlier_answer(rig)
+        self.prompt_taken()
         second = self.ask(text="LATER-QUESTION?")
         self.native_status(rig, "busy")   # a turn runs
         self.fleet_answer(second, text="LATER-ANSWER")
@@ -362,6 +379,7 @@ class AnswerBehindAnUnconfirmedAnswerTest(AnswerReachesIdleShellTest):
     def test_the_persons_prompt_carries_a_later_answer_behind_an_unconfirmed_one(self):
         rig = ShellRig(self, ROOT / "utilities/session-shell/entry.py", "behind-typed").start()
         first, ref = self.unconfirmed_earlier_answer(rig)
+        self.prompt_taken()
         second = self.ask(text="LATER-QUESTION?")
         rig.type("my own words")
         rig.wait_for(b"my own words", "the draft never painted")
