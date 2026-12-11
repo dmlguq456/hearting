@@ -345,9 +345,9 @@ def _validate_static(index: int, action, seen_sources: set, groups: list) -> Opt
 
 
 def _user_said(input_doc: dict, ref) -> tuple:
-    """``("<harness>:<sid>#<hash>", rows)`` when ``ref`` (``{"session", "quote"}``) quotes the user's own
+    """``("<harness>:<sid>#<hash>", times)`` when ``ref`` (``{"session", "quote"}``) quotes the user's own
     words in this batch's input: a ``[user]`` row of that session (never ``[peer]`` or an agent's row) or
-    an answer the user chose there; ``rows`` are ``(words, time)`` of every such row, its time from the
+    an answer the user chose there; ``times`` contains every matching occurrence's timestamp from the
     session's ``said`` offsets or the answer's ``answered_at`` (None if the input has none). Else ``("", [])``."""
     if not isinstance(ref, dict) or not isinstance(ref.get("session"), str) or not isinstance(ref.get("quote"), str):
         return "", []
@@ -365,8 +365,7 @@ def _user_said(input_doc: dict, ref) -> tuple:
                 for i, m in enumerate(marks) if m.group(1) == "user"]
         said += [(" ".join(map(str, c.get("answers") or [])) + " " + str(c.get("note") or ""), c.get("answered_at"))
                  for c in input_doc.get("user_choices") or [] if isinstance(c, dict) and c.get("session") == ref["session"]]
-        found = [(" ".join(row.split()).casefold(), when) for row, when in said
-                 if quote in " ".join(row.split()).casefold()]
+        found = [when for row, when in said if quote in " ".join(row.split()).casefold()]
         if found:
             return f"{entry.get('harness')}:{ref['session']}#{_sha(quote)[:12]}", found
     return "", []
@@ -432,16 +431,15 @@ class Batch:
         need = "evidence" if origin == "direct" else "approval"  # the same ground mem.write_preference keeps
         if not any(item.startswith(need + ":") for item in links):
             return None, f"preference-{need}-unconfirmed"
-        said = [self.mem.said_time(at) if isinstance(at, str) and at else None for _row, at in times[need]]
-        if len({row for row, _at in times[need]}) > 1 and len(set(said)) > 1:
-            said = [None]  # different rows hold the quote at different times: which one it cites is unknown
+        # A citation names the quote, so all matching occurrences must agree on its time.
+        said = {self.mem.said_time(at) if isinstance(at, str) and at else None for at in times[need]}
         topics = action.get("topics") or []
         if not isinstance(topics, list) or len(topics) > 8 or not all(
                 isinstance(t, str) and AUDIENCE_RE.match(t) for t in topics):
             return None, "topics-invalid"
         subject = action.get("source_key") or action["body"]
         return {"tags": ["preference-origin:" + origin], "links": links, "topics": topics, "subject": subject,
-                "said": max(said) if said and all(said) else None,  # the latest time said; one unknown is no order
+                "said": said.pop() if len(said) == 1 else None,
                 "source": self.mem.preference_source("project", self.pkey, topics, subject)}, ""
 
     def _write_preference(self, action: dict, pref: dict, label: str, target: Optional[str] = None):

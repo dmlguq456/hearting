@@ -393,6 +393,14 @@ class PreferenceWriteTest(unittest.TestCase):
         both = self.tidy([self.pref_action(body="Always use blue.", quote="use blue", source_key="s1")], "b2", text)
         self.assertEqual(both["skipped"][0]["reason"], "preference-order-unknown")
         self.assertEqual(self.active()[rid]["body"], RULE)
+        action = self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1")
+        repeated = self.tidy([action], "b3", convo(("user", SAID_LAST, T1), ("user", SAID_LAST, T3)))
+        self.assertEqual(repeated["preference_updated"], [])
+        self.assertEqual(repeated["skipped"][0]["reason"], "preference-order-unknown")
+        self.assertEqual(self.active()[rid]["body"], RULE)
+        same_time = self.tidy([action], "b4", convo(("user", SAID_LAST, T3), ("user", SAID_LAST, T3)))
+        self.assertEqual(same_time["preference_updated"], [rid])
+        self.assertEqual(said_tags(self.active()[rid]), ["preference-said:" + T3])
 
     def test_an_answer_counts_from_when_it_was_given(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T2)))["added"]
