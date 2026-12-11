@@ -1028,13 +1028,23 @@ def _restore_update(mem, op: dict, pkey: str, cwd: str) -> bool:
     return rid == op["id"]
 
 
-def _taken_down(mem, rid: str, marker: Optional[str]) -> bool:
+def _out_of_use(mem, rid: str) -> bool:
     con = mem.get_con()
     try:
         now = _digest(con, rid)
     finally:
         con.close()
-    return bool(now and marker and now["status"] == "superseded" and now["superseded_by"] == marker)
+    return bool(now) and now["status"] != "active"
+
+
+def _retired_into(mem, rid: str, added: set) -> bool:
+    """``rid`` is out of use because a record this same batch added replaced it."""
+    con = mem.get_con()
+    try:
+        now = _digest(con, rid)
+    finally:
+        con.close()
+    return bool(now) and now["status"] == "superseded" and now["superseded_by"] in added
 
 
 def _takedown(mem, rid: str, marker: str, op: Optional[dict] = None, expect: Optional[dict] = None) -> tuple:
@@ -1085,7 +1095,12 @@ def undo_batch(mem, batch_id: str) -> tuple:
     added_here = {op["id"] for op in journal.doc["ops"] if op["op"] == "add" and op.get("state") in ("done", "undone")}
     for op in reversed(ops):
         if op["op"] == "supersede" and op["new_id"] in added_here:
-            deferred.append(op)  # its successor is taken down by its own add's undo; the old comes back after
+            if op["old_id"] in added_here:  # both made here: each leaves with its own add's undo
+                op["state"] = "undone"
+                restored += 1
+                journal.flush()
+            else:
+                deferred.append(op)  # its successor leaves with its own add's undo; the old comes back after
             continue
         if op["op"] == "reinforce":
             ok = _restore_strength(mem, op["id"], op["before"])
@@ -1099,6 +1114,8 @@ def undo_batch(mem, batch_id: str) -> tuple:
             if ok:
                 ok, text = _quiet(mem.activate, op["old_id"])
             fail = "" if ok else t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
+        elif _retired_into(mem, op["id"], added_here):
+            ok, fail = True, ""  # this batch's own chain already took it out of use (one it added replaced it)
         else:
             ok, text = _takedown(mem, op["id"], marker, op)
             fail = "" if ok else t("tidy.undo.takedown_failed", record=op["id"], error=text[:100])
@@ -1111,7 +1128,7 @@ def undo_batch(mem, batch_id: str) -> tuple:
     for op in deferred:
         # Its successor came from this batch and its own undo took it out of use: the old one comes back
         # only while that still holds (a record written again since is a later edit and stays).
-        ok, text = _taken_down(mem, op["new_id"], marker), ""
+        ok, text = _out_of_use(mem, op["new_id"]), ""
         if ok:
             ok, text = _quiet(mem.activate, op["old_id"])
         if not ok:

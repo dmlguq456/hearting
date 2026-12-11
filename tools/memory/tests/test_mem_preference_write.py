@@ -736,6 +736,27 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual([self.record(old)[0] for old in lessons], ["active", "active"])
         self.assertEqual(self.record(two)[0], "superseded")
 
+    def test_undo_unwinds_a_chain_of_references_made_in_one_batch(self):
+        middle = "Use this intermediate presentation note for every table."
+        self.mem("add", "durable", "decision", "Use the original presentation note for every table.",
+                 "--scope", "project")
+        first = self.id_of("Use the original presentation note for every table.")
+        self.mem("add", "working", "decision", middle, "--scope", "project",
+                 MEM_STORE=str(self.root / "scratch-store"))                # the id a batch will give it
+        with sqlite3.connect(self.root / "scratch-store" / "memory.db") as con:
+            (bridge,) = con.execute("SELECT id FROM records WHERE body=?", (middle,)).fetchone()
+        chain = [{"kind": "add", "type": "decision", "tier": "working", "body": middle, "new_ref": "m"},
+                 {"kind": "add", "type": "decision", "tier": "working", "new_ref": "l",
+                  "body": "Use the final presentation note for every table."},
+                 {"kind": "supersede", "old_id": first, "new_ref": "m"},
+                 {"kind": "supersede", "old_id": bridge, "new_ref": "l"}]
+        result = self.tidy(chain, "b1", convo(("user", "표 설명", T1)))
+        self.assertEqual(len(result["superseded"]), 2)
+        self.assertEqual(self.mem("tidy-undo", "b1").returncode, 0)
+        self.assertEqual(self.record(first)[0], "active")
+        self.assertEqual([self.record(rid)[0] for rid in result["added"]], ["superseded", "superseded"])
+        self.assertTrue(json.loads(self.journal("b1").read_text())["undone"])
+
     def test_an_interrupted_entry_that_cannot_be_settled_keeps_the_journal_open(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
         after_write = ("real = mem.write_preference\n"
