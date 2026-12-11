@@ -702,7 +702,7 @@ def correction_receipt(path, unreadable=None):
         return value
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, UnicodeError):
         if unreadable is not None:
             unreadable.add(str(path))
         return {}
@@ -729,8 +729,8 @@ def unreadable_corrections(paths):
     return f"\nUnreadable correction records ({len(paths)}): {json.dumps(sorted(paths))}\n" if paths else ""
 
 
-def child_correction_text(jobs, attempt, metadata, refs):
-    unreadable, sources, rows, overflow = set(), {}, [], set()
+def child_correction_text(jobs, attempt, metadata, refs, *, include_state=False):
+    unreadable, sources = set(), {}
     path = _path(jobs, attempt)
     current = correction_receipt(path, unreadable)
     if current.get("target") == target_identity(metadata) and current.get("attempt_id") == attempt:
@@ -738,6 +738,14 @@ def child_correction_text(jobs, attempt, metadata, refs):
                 and item.get("state") in ("accepted", "turn-completed")]
         refs = [*refs, *correction_refs(path, live)]
         sources[str(path)] = {(item["id"], item["digest"]): item for item in live}
+    return correction_text(refs, unreadable=unreadable, sources=sources, include_state=include_state)
+
+
+def correction_text(refs, *, unreadable=None, sources=None, include_state=False):
+    """Render retained correction references with the shared bounded envelope."""
+    unreadable = unreadable if unreadable is not None else set()
+    sources = sources if sources is not None else {}
+    rows, overflow = [], set()
     remaining = 32 * 1024  # Leave room in the native launch argument for the rest of the prompt.
     for source, request_id, digest in reversed(list(dict.fromkeys(map(tuple, refs)))):
         if source not in sources:
@@ -747,7 +755,10 @@ def child_correction_text(jobs, attempt, metadata, refs):
         if item is None or _digest(item["text"]) != digest:
             unreadable.add(source)
             continue
-        line = json.dumps({"id": request_id, "text": item["text"]}, ensure_ascii=False) + "\n"
+        fields = {"id": request_id, "text": item["text"]}
+        if include_state:
+            fields["state"] = item.get("state")
+        line = json.dumps(fields, ensure_ascii=False) + "\n"
         try:
             size = len(line.encode("utf-8"))
         except UnicodeError:

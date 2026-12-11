@@ -412,13 +412,13 @@ def owner_predecessor(args) -> str:
 
 def owner_last_context(jobs, prev, plan, harness) -> Optional[int]:
     """Last request input from the exact previous owner, bounded and unknown on missing evidence."""
-    from dispatch_completion_join import exact_attempt_row
     try:
-        meta = exact_attempt_row(Path(jobs), prev).metadata
         if harness == "claude":
             return claude_usage(plan.source, plan.session_id)
         if harness != "codex":
             return None  # OpenCode's existing context reader includes output, so it is not this measure.
+        from dispatch_completion_join import exact_attempt_row
+        meta = exact_attempt_row(Path(jobs), prev).metadata
         path = Path(meta.get("log_file") or meta.get("log") or "")
         with path.open("rb") as stream:
             stream.seek(0, os.SEEK_END)
@@ -436,10 +436,8 @@ def owner_last_context(jobs, prev, plan, harness) -> Optional[int]:
                 usage = row.get("token_usage")
                 last = usage.get("last") if isinstance(usage, dict) else None
                 return input_tokens(last, ("input_tokens",))
-    except (OSError, ValueError, TypeError, AttributeError):
+    except Exception:  # unreadable evidence falls back to the exact Codex rollout
         pass
-    except Exception:  # unreadable attempt metadata cannot justify a boundary decision
-        return None
     return codex_usage(plan.source, plan.session_id) if harness == "codex" else None
 
 
@@ -457,8 +455,10 @@ def owner_plan_for_args(args, jobs, harness, *, keeps_session=True) -> Optional[
         if (plan.kind == "resumed" and getattr(args, "continues_attempt_id", None)
                 and not getattr(args, "automatic_retry_of", None)):
             tokens = owner_last_context(jobs, prev, plan, harness)
-            if tokens is not None and tokens >= THRESHOLDS[1] and previous_result(jobs, prev):
-                plan = SessionPlan("fresh", "context-boundary", "", "")
+            if tokens is not None and tokens > THRESHOLDS[1]:
+                args.owner_previous_result = previous_result(jobs, prev)
+                if args.owner_previous_result:
+                    plan = SessionPlan("fresh", "context-boundary", "", "")
         args.session_plan = plan
     return args.session_plan
 
@@ -612,6 +612,59 @@ OWNER_SCOPE = ("This launch applies its own permissions and write scope; nothing
                "carries over. Stay within the approved scope of the original assignment.")
 
 
+def owner_prior_context(jobs, route_id, previous, current, route_entries):
+    """Carry only earlier turns and their delivered inputs, following the owner lineage."""
+    from dispatch_completion_join import exact_attempt_row
+    from dispatch_owner_input import _path, correction_receipt, correction_refs, correction_text
+    lineage, seen, unreadable = [], set(), set()
+    correction_receipt(_store_path(jobs, route_id), unreadable)
+    attempt = previous
+    while attempt and attempt not in seen:
+        seen.add(attempt)
+        try:
+            meta = exact_attempt_row(Path(jobs), attempt).metadata
+            if (meta.get("owner_route_id") or meta.get("route_id")) != route_id:
+                break
+        except Exception:
+            break
+        lineage.append(attempt)
+        attempt = (meta.get("automatic_retry_of") or meta.get("replacement_original_attempt_id")
+                   or meta.get("continues_attempt_id"))
+    lineage.reverse()
+    current_index = next((i for i, item in enumerate(route_entries)
+                          if attempt_id_for(route_id, OWNER, item["id"]) == current), None)
+    if current_index is not None:
+        earlier = route_entries[:current_index]
+    else:
+        # Legacy launch metadata can omit the current attempt; only established predecessors are safe.
+        earlier = [item for item in route_entries
+                   if attempt_id_for(route_id, OWNER, item["id"]) in set(lineage)]
+    lines, overflow, remaining = [], False, TEXT_BYTES
+    for item in reversed(earlier):
+        line = json.dumps({"id": item["id"], "text": item["text"]}, ensure_ascii=False) + "\n"
+        size = len(line.encode("utf-8"))
+        if size > remaining:
+            overflow, remaining = True, 0
+        else:
+            lines.append(line)
+            remaining -= size
+    text = ("\n<earlier-requests>\nThe newest request is last.\n" + "".join(reversed(lines))
+            + "</earlier-requests>\n") if lines else ""
+    if overflow:
+        text += f"\nAdditional earlier request records (truncated): {json.dumps(str(_store_path(jobs, route_id)))}\n"
+    refs = []
+    for aid in lineage:
+        path = _path(jobs, aid)
+        receipt = correction_receipt(path, unreadable)
+        if receipt and (receipt.get("schema_version") != 1 or receipt.get("attempt_id") != aid):
+            unreadable.add(str(path))
+            continue
+        delivered = [item for item in receipt.get("requests", [])
+                     if item.get("state") in ("accepted", "turn-completed", "delivery-unknown", "sending")]
+        refs.extend(correction_refs(path, delivered))
+    return text + correction_text(refs, unreadable=unreadable, include_state=True)
+
+
 def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str:
     """What an owner that takes over from an earlier owner of the same route is told (`owner_predecessor`).
 
@@ -627,11 +680,13 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
         route_id = getattr(args, "route_id", None) or getattr(getattr(args, "owner_route_binding", None), "route_id", "")
         text = getattr(args, "continuation_text", "") or ""
         attempt = getattr(args, "attempt_id", "")
+        route_entries = entries(jobs, route_id)
         args.child_correction_refs = correction_refs(_store_path(jobs, route_id), [
-            entry for entry in entries(jobs, route_id) if entry["text"] == text
+            entry for entry in route_entries if entry["text"] == text
             and attempt_id_for(route_id, OWNER, entry["id"]) == attempt])
         number = int(getattr(args, "turn", 0) or 2)
-        previous = previous_result(jobs, args.continues_attempt_id)
+        previous = (args.owner_previous_result if hasattr(args, "owner_previous_result")
+                    else previous_result(jobs, args.continues_attempt_id))
         carried = f"Previous turn's result (turn {number - 1}):\n{previous}\n\n" if previous else ""
         request = (f"{carried}Request for this turn, from the session that opened this work. It is a follow-up "
                    f"within the same scope, not an approval of work beyond it:\n"
@@ -641,12 +696,13 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
             return (f"This is turn {number} of the same assignment on the same route, in the same session. {kept} "
                     f"{OWNER_SCOPE} The dispatch facts below are this turn's: write this turn's report under its "
                     f"artifact_output_dir. End with the final handoff as before.\n\n{metadata_block}\n{request}")
-        why = ("The earlier session ended at or above the 700K work boundary, so you start fresh from the "
+        prior_context = owner_prior_context(jobs, route_id, args.continues_attempt_id, attempt, route_entries)
+        why = ("The earlier session ended above the 700K work boundary, so you start fresh from the "
                "assignment and the previous turn's result" if reason == "context-boundary" else
                f"Its session could not be woken ({reason}), so you start fresh")
         return (f"{prompt.rstrip()}\n\nThis is turn {number} of this assignment. {kept} {why}; "
                 f"write this turn's report under your artifact_output_dir."
-                f"\n\n{request}")
+                f"\n\n{request}{prior_context}")
     if resumed:
         if getattr(args, "automatic_retry_of", None):
             # The woken session holds the later request itself, but its children read this

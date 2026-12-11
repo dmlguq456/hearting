@@ -99,7 +99,8 @@ class OwnerSessionPlanTest(unittest.TestCase):
                     {"type": "dispatch.supervisor.token_usage", "token_usage": {"last": {"input_tokens": n}}}]
             self.log.write_text("".join(json.dumps(row) + "\n" for row in rows))
         with mock.patch.object(UC, "previous_result", return_value="sealed"):
-            for n, expected in [(701193, "fresh:context-boundary"), (700000, "fresh:context-boundary"),
+            for n, expected in [(701193, "fresh:context-boundary"), (700001, "fresh:context-boundary"),
+                                (700000, "resumed"),
                                 (699999, "resumed")]:
                 log_usage(n)
                 self.assertEqual(self.plan(previous, launch(continues_attempt_id=FIRST), "codex").row_value, expected)
@@ -120,7 +121,7 @@ class OwnerSessionPlanTest(unittest.TestCase):
         path = self.home / "projects" / "-w" / f"{SESSION}.jsonl"
         previous = owner(log_file=str(self.log), runtime_home=str(self.home))
         with mock.patch.object(UC, "previous_result", return_value="sealed"):
-            for cached, expected in [(699900, "fresh:context-boundary"), (699899, "resumed")]:
+            for cached, expected in [(699901, "fresh:context-boundary"), (699900, "resumed")]:
                 path.write_text(json.dumps({"type": "assistant", "sessionId": SESSION, "message": {"usage": {
                     "input_tokens": 50, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 50}}}) + "\n")
                 self.assertEqual(self.plan(previous, launch(continues_attempt_id=FIRST)).row_value, expected)
@@ -130,6 +131,24 @@ class OwnerSessionPlanTest(unittest.TestCase):
                                         "message": {"usage": {"input_tokens": 701193}}}) + "\n")
             with mock.patch("dispatch_completion_join.exact_attempt_row", return_value=types.SimpleNamespace(metadata=previous)):
                 self.assertEqual(UC.session_plan(self.root / "jobs", FIRST, "claude").row_value, "resumed")
+
+    def test_boundary_reuses_summary_for_fresh_prompt(self):
+        self.transcript()
+        path = self.home / "projects" / "-w" / f"{SESSION}.jsonl"
+        path.write_text(json.dumps({"type": "assistant", "sessionId": SESSION,
+                                    "message": {"usage": {"input_tokens": 700001}}}) + "\n")
+        args = launch(continues_attempt_id=FIRST, route_id=ROUTE_ID, turn=2, continuation_text="next")
+        with mock.patch.object(UC, "previous_result", return_value="sealed") as read:
+            plan = self.plan(owner(log_file=str(self.log), runtime_home=str(self.home)), args)
+            UC.owner_turn_prompt(args, plan, "META", "FULL", "", self.root / "jobs.log")
+            read.assert_called_once()
+
+    def test_codex_metadata_exception_uses_rollout_fallback(self):
+        with mock.patch("dispatch_completion_join.exact_attempt_row", side_effect=RuntimeError("unreadable")), \
+                mock.patch.object(UC, "codex_usage", return_value=700001) as fallback:
+            plan = UC.SessionPlan("resumed", "", SESSION, "rollout")
+            self.assertEqual(UC.owner_last_context(self.root / "jobs", FIRST, plan, "codex"), 700001)
+            fallback.assert_called_once_with("rollout", SESSION)
 
     def test_no_session_another_harness_or_no_supervisor_start_fresh_with_the_reason(self):
         previous = owner(log_file=str(self.log), runtime_home=str(self.home))
@@ -211,6 +230,70 @@ class OwnerTurnPromptTest(unittest.TestCase):
     RESUMED = UC.SessionPlan("resumed", "", SESSION, "f", "r")
     FRESH = UC.SessionPlan("fresh", "harness-changed", "", "")
     RECOVERY = "\n\n## Verified recovery context\nThe previous owner ended BLOCKED and a person has answered it.\n"
+
+    def test_fresh_carries_history_receipts_and_bounded_diagnostics(self):
+        import dispatch_owner_input as DOI
+        import work_intent
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            jobs = root / "jobs"
+            with mock.patch.object(UC, "dispatch_state_root", return_value=root), \
+                    mock.patch.object(DOI, "_path", side_effect=lambda jobs, aid: root / (aid + ".json")):
+                earlier = UC.submit(jobs, ROUTE_ID, "withdraw mode=apply; never apply or publish", "previous")["entry"]
+                prior = UC.attempt_id_for(ROUTE_ID, UC.OWNER, earlier["id"])
+                current = UC.submit(jobs, ROUTE_ID, "finish the report", "current")["entry"]
+                current_id = UC.attempt_id_for(ROUTE_ID, UC.OWNER, current["id"])
+                replacement = "att-replacement"
+                metas = {FIRST: owner(), prior: owner(prior, continues_attempt_id=FIRST),
+                         replacement: owner(replacement, automatic_retry_of=prior)}
+                correction = "use the revised evidence only"
+                row = {"id": "correction", "digest": DOI._digest(correction), "text": correction,
+                       "state": "turn-completed"}
+                (root / (replacement + ".json")).write_text(json.dumps({"schema_version": 1,
+                    "attempt_id": replacement, "requests": [row]}))
+                summary = work_intent.completion_summary(ROUTE, None, corrections={"undelivered": 0, "unknown": 0})
+                self.assertNotIn(correction, summary)
+                args = launch(continues_attempt_id=replacement, attempt_id=current_id, route_id=ROUTE_ID,
+                              turn=3, continuation_text=current["text"])
+                def lookup(jobs, aid):
+                    return types.SimpleNamespace(metadata=metas[aid])
+                with mock.patch("dispatch_completion_join.exact_attempt_row", side_effect=lookup), \
+                        mock.patch.object(UC, "previous_result", return_value=summary):
+                    fresh = UC.owner_turn_prompt(args, UC.SessionPlan("fresh", "context-boundary", "", ""),
+                                                 "META", "FULL", "", jobs)
+                    self.assertIn(earlier["text"], fresh)
+                    self.assertIn(correction, fresh)
+                    self.assertIn('"state": "turn-completed"', fresh)
+                    row["state"] = "delivery-unknown"
+                    (root / (replacement + ".json")).write_text(json.dumps({"schema_version": 1,
+                        "attempt_id": replacement, "requests": [row]}))
+                    self.assertIn('"state": "delivery-unknown"', UC.owner_turn_prompt(args, self.FRESH,
+                                  "META", "FULL", "", jobs))
+                    resumed = UC.owner_turn_prompt(args, self.RESUMED, "META", "FULL", "", jobs)
+                    self.assertNotIn(earlier["text"], resumed)
+                    self.assertNotIn(correction, resumed)
+                    (root / (FIRST + ".json")).write_text("invalid")
+                    self.assertIn("Unreadable correction records", UC.owner_turn_prompt(args, self.FRESH,
+                                  "META", "FULL", "", jobs))
+                    row["text"] = "x" * 33000
+                    row["digest"] = DOI._digest(row["text"])
+                    (root / (replacement + ".json")).write_text(json.dumps({"schema_version": 1,
+                        "attempt_id": replacement, "requests": [row]}))
+                    with mock.patch.object(UC, "TEXT_BYTES", 10):
+                        bounded = UC.owner_turn_prompt(args, self.FRESH, "META", "FULL", "", jobs)
+                    self.assertIn("Additional correction records", bounded)
+                    self.assertIn("Additional earlier request records (truncated)", bounded)
+
+    def test_empty_history_does_not_change_fresh_prompt(self):
+        args = launch(continues_attempt_id=FIRST, turn=2, continuation_text="later request")
+        with mock.patch.object(UC, "previous_result", return_value="sealed"), \
+                mock.patch.object(UC, "entries", return_value=[]), \
+                mock.patch.object(UC, "owner_prior_context", return_value="") as history:
+            expected = UC.owner_turn_prompt(args, self.FRESH, "META", "FULL", "", "jobs.log")
+        with mock.patch.object(UC, "previous_result", return_value="sealed"), \
+                mock.patch.object(UC, "entries", return_value=[]):
+            actual = UC.owner_turn_prompt(args, self.FRESH, "META", "FULL", "", "jobs.log")
+        self.assertEqual(expected, actual)
 
     def test_boundary_fresh_prompt_carries_assignment_summary_and_request(self):
         args = launch(continues_attempt_id=FIRST, turn=2, continuation_text="later request")
