@@ -2358,6 +2358,22 @@
    "en": "answer {state}",
    "ko": "답 {state}"
   },
+  "fleet.session_panel.resources_in_use": {
+   "en": "in use",
+   "ko": "쓰는 중"
+  },
+  "fleet.session_panel.resources_unreachable": {
+   "en": "unreachable",
+   "ko": "연결 못 함"
+  },
+  "fleet.session_panel.resources_unread": {
+   "en": "unreadable",
+   "ko": "읽기 못 함"
+  },
+  "fleet.session_panel.resources_unread_driver": {
+   "en": "unreadable (driver)",
+   "ko": "읽기 못 함(드라이버)"
+  },
   "fleet.session_panel.results": {
    "en": "Results & connected work",
    "ko": "결과 · 연결된 일"

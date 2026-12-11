@@ -2595,10 +2595,20 @@ def _host_records(snapshot, session_index):
     hosts = _host_blocks(snapshot)
     if hosts is None:
         return [], []
+    # 12-11: every id a session answers to (a resumed session's earlier id too, as `_session_gpu_lines` reads them), and for a
+    # session the index has no row for (a pass that read only the displayed sessions: a headless worker, a window with no panel)
+    # the number Fleet's tag registry holds for it. A process no session owns, or one whose session has no number, holds no tag.
     owner_tag = {}
     for tag, info in session_index.items():
-        if info["sid"]:
-            owner_tag[(_get(info["session"], "harness"), info["sid"])] = tag
+        for known in info.get("ids") or (info["sid"],):
+            if known:
+                owner_tag[(_get(info["session"], "harness"), known)] = tag
+
+    def tag_of(owner):
+        key = (_get(owner, "harness"), _get(owner, "session_id", "id"))
+        if key not in owner_tag:
+            owner_tag[key] = _registered_tag(*key) if all(isinstance(part, str) and part for part in key) else None
+        return owner_tag[key]
     labels, compute = [], []
     for host in hosts:
         if not isinstance(host, Mapping):
@@ -2630,8 +2640,7 @@ def _host_records(snapshot, session_index):
             users = []
             for process in processes:
                 owner = process.get("session_owner")
-                tag = owner_tag.get((_get(owner, "harness"),
-                                     _get(owner, "session_id", "id"))) if owner else None
+                tag = tag_of(owner) if owner else None
                 if tag and tag not in users:
                     users.append(tag)
             used, total = _gib(gpu.get("memory_used_mib")), _gib(gpu.get("memory_total_mib"))

@@ -908,11 +908,15 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   without a word stands right above the name, above `USAGE` where every equipment row is folded, and short of rows it goes first), then for each host (this
   machine first, then the configured hosts, eight at most) one row, its name and `CPU 34%  MEM 61%`, and under it every GPU of the host in its number's order side by side (`  GPU0 92% 21/24G [3b]  GPU1 0% 0/24G  GPU3 58%
   14/24G [c7]`: no gauge of the use since 11-18 ("게이지는 없애자 ... 가로로 나열"); the use is its number, in Fleet's level color (green, yellow from 50, red
-  from 80); the memory; and the Fleet numbers of the sessions that hold it, empty where the producer does not know them; a GPU nothing runs on
+  from 80); the memory; and the Fleet numbers of the sessions that hold it (12-11: by any id a session answers to, a resumed session's earlier
+  one too, and for a session no panel draws by the number Fleet's tag registry holds for it), nothing where its holder is no session or not
+  known (12-11, the person: "[?] 대신 그냥 아무것도 띄우지마": no `[?]`, no program name); a GPU nothing runs on
   is the same group with the sample's own values and no session number, the whole of it `dim`, the use too and not in a level's color, since 11-19:
   "빈 GPU도 일관성있게 표시해줘. 그냥 0% 0/48GB 이런식으로 해놔. 컬러만 좀 어둡게 하면 되잖아. 0%에"; the host row has no count of them any more), two cells in and two cells
-  apart, one grid for the whole section since 11-19 ("그리고 GPU 표시를 행과 열 간격을 맞춰."): every group of every host the same width (the label left-aligned to the longest label, the use and the memory right-aligned to the widest, the session numbers left-aligned after them and blank where a GPU has none, the last group of a row not padded behind), the same number of groups on every row, one form for all groups (memory, then use go together), and the host rows aligned the same way (the name column as wide as the longest name, each stat's value right-aligned; MEM then CPU are given up for the section before a name is cut), onto the next row where they do not fit and never splitting one GPU's group; a host that could not be reached keeps its name alone, a host with no
-  GPU is its one row. A memory gauge stands right before the memory number since 11-19 (the person, on v4.59.6's panel: "가로로 길어지면 RESOURCE에
+  apart, one grid for the whole section since 11-19 ("그리고 GPU 표시를 행과 열 간격을 맞춰."): every group of every host the same width (the label left-aligned to the longest label, the use and the memory right-aligned to the widest, the session numbers left-aligned after them and blank where a GPU has none, the last group of a row not padded behind), the same number of groups on every row, one form for all groups (memory, then use go together), and the host rows aligned the same way (the name column as wide as the longest name, each stat's value right-aligned; MEM then CPU are given up for the section before a name is cut), onto the next row where they do not fit and never splitting one GPU's group; a host whose GPU values were not read has no `?` groups but its
+  one word why, dim, on the row under it (12-11, the design: "GPU 값을 읽지 못한 호스트는 `?` 칸 대신 그 까닭 한 마디": `연결 못 함` not reached,
+  `읽기 못 함(드라이버)` a driver that does not match its library, `읽기 못 함` otherwise; then the sessions holding its GPUs where the sample
+  knows them), a host with no GPU is its one row. A memory gauge stands right before the memory number since 11-19 (the person, on v4.59.6's panel: "가로로 길어지면 RESOURCE에
   게이지도 넣어주면 좋고"; `GPU0  93% ━━━━━━━━─ 21/24G [3b]`) and only where it costs no row: the rows come first, the gauge is what the width leaves. It is
   Fleet's VRAM gauge (the memory ratio's fill by `render_gpu._gauge_segs`, the level color by `_resource_level_key`; a GPU nothing runs on has all
   of it `dim`, an unknown memory is Fleet's empty track), drawn by the producing side at each width 4 to 10 (`gauge4` … `gauge10`, as a route's
@@ -927,23 +931,31 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   at most once in 60 seconds however many windows are open, in one short-lived thread its pass never waits for, and not at all while Fleet
   is open (Fleet's own ten-second pump leaves each sample in `resource-sample.json` beside the cache, and a sample younger than the period,
   whoever took it, stands in for a probe). It keeps the last result in the cache (`resources`, bounded:
-  eight hosts, sixteen GPUs each); the panel reads that cache only, never a host, so what it shows is at most about two minutes old (the
-  sample's period, the pass that follows it, the probe's own time) and is not drawn once it is older than two and a half minutes. A window with
+  eight hosts, sixteen GPUs each); the panel reads that cache only, never a host. 12-11 (the person: "resources도 떴다가 사라졌다가 그러네
+  애초에"): what it shows is at most about four and a half minutes old (the sample's period, its round of up to the collector's 40 seconds,
+  the pass that carries it and the one after, which come 26 to 90 seconds apart) and is not drawn once it is older than five minutes (it was
+  two and a half, a 30-second pass's bound, and the section came and went while Fleet was closed); a round that fails or runs late keeps the
+  last good sample rather than leaving nothing, and the producer leaves its good samples in `resource-sample.json` as Fleet does, so a
+  producer that starts again (a new release) draws from the last one at once. A window with
   no producer, no configured host and no local sample has no section. The existing `MEM` section is the saved memory records, not
   the machine's memory, so nothing is merged with it. Short of rows it gives way before any other part of the panel (its GPU rows,
-  then its host rows, the name row with the last of them), so the sections above and USAGE stand as they do without it.
+  then its host rows), so the sections above and USAGE stand as they do without it; 12-11 (the design's "한 줄 요약은 끝까지 남김"): its name
+  row then stays with a one-row summary after it, `RESOURCES  GPU 3/10 쓰는 중 · [0f]` (the GPUs a process runs on, of all the sample has, and
+  the sessions holding them; the GPUs outside sessions are not counted apart; cut with `…` where the row is shorter;
+  `session_panel.resource_summary`, the panel's `resources_summary`), the last of the content to go (before 5h/7d only), so the section no
+  longer comes and goes with the other sections' rows.
   11-27 (the person: "RESOURCES는 기본값을 접은것으로 두고 그때는 서버별로 1줄로만 뜨는 형식으로 좀 고쳐보자"; of the design's two, "세션 먼저"): the
   rows above are the section opened. It stands folded: one row a host, its name and then, as many as fit from the first and one cell apart,
   `GPU 2/4` (the GPUs a process runs on, of all of them; a host with no GPU `GPU 0/0`), the sessions that hold them (each once in the host, in
-  GPU order, `[4f][b2]`; `[?]` for a busy GPU whose holder is not known), `max 92%` (the highest use the sample observed, `max ?` where it
+  GPU order, `[4f][b2]`; none for a busy GPU whose holder is no session or not known, 12-11), `max 92%` (the highest use the sample observed, `max ?` where it
   observed none: no 0 is made up; none for a host with no GPU), `CPU 34%`, `MEM 61%` (`atlas GPU 2/4 [4f][b2] max 92%` at 36 cells, `CPU` from
   44, `MEM` from 60); the words dim, the values in the body color; which GPU a session holds is read open. The backend sums the sample up
   (`session_panel.resource_brief`, the host's `brief`); a backend that sends none draws the section open and its head takes no press. A press on the `RESOURCES` head opens
   the section (the same cells as the open rows above) and another folds it again: the window holds which while it is up (`host.cjs`
   `resourcesOpen`, as it holds the route box's scroll; no setting, nothing saved, not carried to a successor host), so a new panel stands
   folded. The head's words are unchanged and no key is bound (the panel has no focus on its heads). Folded, the section counts one row a host
-  (`resourceLines`, `resourceGpuTotal` 0); short of rows it gives up its hosts from the last, then its name, as before, and the sample's age
-  bounds it as before.
+  (`resourceLines`, `resourceGpuTotal` 0); short of rows it gives up its hosts from the last, then stands as its one summary row (12-11),
+  and the sample's age bounds it as before.
 - The window's last line (spec rule 60, 11-16, the person: "맨 아래줄이 비면이 아니고 항상 비우라고 그냥" / "디렉토리 경로가 뜨던데,
   그걸 모든 셸에서 통일해도 좋겠네. 대신 hearting version은 우측으로 붙이고"): in every harness the row at the bottom of the
   native screen where the harness drew its own line (Claude's statusline rows, Codex's footer row with its thread id and
@@ -963,7 +975,8 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
 
 The panel paints no clock and no last-input row. A value that was not
 observed is left out, never painted as `?` or an estimate. When rows run short they give way in this order:
-RESOURCES (11-18: its GPU rows, then its host rows and name; the idle count goes with its host row); empty rows and a value's further rows
+RESOURCES (11-18: its GPU rows, then its host rows; the idle count goes with its host row; 12-11: its name row with the one-row summary stays,
+the last of the content to go, before 5h/7d only); empty rows and a value's further rows
 (title, NOW, a route's title); then (11-20, the person: "MESSAGE, MEM은 좀 더 세로길이 따라서 과감하게 표시 줄을 줄여버려 1~2줄 수준으로" and "NOW·QUESTIONS·ROUTE가
 MESSAGES·MEM보다 먼저 자리를 받게") MESSAGES and MEM go down before any other section gives a row, in this order: MEM's
 every message takes the one-row form (`← [e7] text`; beside the native area every message has it since 11-26, the rows counted as two until 12-02); MEM shows two records;
