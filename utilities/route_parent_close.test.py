@@ -3625,6 +3625,216 @@ class ParentCloseTest(unittest.TestCase):
         self.assertEqual(owner.wait(timeout=2), -signal.SIGTERM)
         self.assertEqual(self.close()["state"], "cancelled")
 
+    # --- parent-close attempt row: unit leg OPEN row and owner pending matrix ---
+    # Scene U (s2a backlog): a parent's default `capability-route.py close` of a unit
+    # route wrote only the unproven sidecar and left the leg's registry row `open`
+    # with no parent_close_requested marker, because request() collected legs only
+    # under --stop-resources. The OPEN finishes_route unit leg must settle through
+    # the same parent-close controller as an owner row.
+
+    def _unit_route(self):
+        self.path.unlink()
+        self.route = ROUTE.compose_route(capability=None, capability_mode=None, shape=None,
+            graph=None, slug="parent-close-unit", cwd=self.base, artifact_root=self.artifacts,
+            unit="qa/code-review", spec_read="fixture", unassigned=True,
+            registered_headless_evidence={"candidates": [{
+                "harness": "codex", "surface": "registered-headless", "transport": "headless",
+                "status": "supported", "probe_source": "fixture", "probe_time": "2026-10-08T00:00:00Z"}]})
+        self.path = self.path.with_name(self.route["route_id"] + ".json")
+        self.path.write_text(json.dumps(self.route))
+
+    def _unit_leg(self, name="att-unit-leg", *, status="open", **extra):
+        aid = self.aid(name)
+        meta = {"attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless",
+                "execution_surface": "registered-headless", "fallback_hop": "same-harness-headless",
+                "registered_worker": "1", "attempt_id": aid, "harness": "codex", "worker_type": "stage",
+                "unit": "qa/code-review", "capability": "unit", "workflow_completion": "runtime-v1",
+                "parent_sid": "fixture-parent", "route_id": self.route["route_id"],
+                "route_hash": self.route["route_hash"], "route_file": str(self.path),
+                "route_node": "unit"}
+        meta.update(extra)
+        DC.validate_attempt_metadata(meta)
+        with self.jobs.open("a") as handle:
+            handle.write("\t".join(["2026-10-08T00:00:00Z", status, str(self.base), str(self.base), aid,
+                                    ",".join(k + "=" + str(v) for k, v in meta.items())]) + "\n")
+        return meta
+
+    def _cli_close(self, env_extra=None):
+        return subprocess.run([sys.executable, str(HERE / "capability-route.py"), "close",
+                               "--route", str(self.path)],
+                              cwd=self.base, capture_output=True, text=True, timeout=120,
+                              env={**os.environ, **(env_extra or {})})
+
+    def _dead_identity(self, name):
+        proc = self.process(name)
+        identity = DC.process_launch_identity(proc.pid)
+        proc.terminate()
+        proc.wait(timeout=5)
+        return identity
+
+    def test_default_close_settles_an_open_unit_leg_row(self):
+        self._unit_route()
+        leg = self._unit_leg(launch_claimed="0")
+        done = self._cli_close()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        outcome = json.loads(done.stdout)
+        self.assertEqual(outcome["state"], "cancelled", outcome)
+        self.assertFalse(outcome["terminal_gate_proven"])
+        fields, meta = CLOSE._rows(self.jobs)[leg["attempt_id"]]
+        self.assertEqual(fields[1], "done")
+        self.assertEqual(meta["note"], CLOSE.NOTE)
+        self.assertEqual(meta["failure_class"], "cancelled")
+        self.assertEqual(meta["parent_close_requested"], "1")
+        self.assertEqual(meta["parent_close_settled"], "1")
+        intent = CLOSE.intent(self.route, self.jobs)
+        self.assertIsNotNone(intent)
+        self.assertFalse(intent["stop_resources"])
+        sidecar = self.path.with_suffix(".outcome.json")
+        self.assertTrue(sidecar.exists())
+        self.assertFalse(json.loads(sidecar.read_text())["terminal_gate_proven"])
+        # Scene C pin: a later direct runtime close_route is refused at the intent
+        # gate as cancelled-by-parent (not route-close-outcome-conflict); the
+        # settled parent-close sidecar bytes stand.
+        raw = sidecar.read_bytes()
+        with self.assertRaisesRegex(ValueError, "cancelled-by-parent"):
+            ROUTE.close_route(self.route, self.path, jobs=self.jobs)
+        self.assertEqual(sidecar.read_bytes(), raw)
+
+    def test_default_close_terms_a_running_unit_leg_and_preserves_its_resource(self):
+        self._unit_route()
+        governor = self.process("att-unit-leg")
+        leg = self._unit_leg(**DC.process_launch_identity(governor.pid),
+                             launch_claimed="1", launch_started="1")
+        resource_proc = self.process("att-unit-leg")
+        self.resource(resource_proc, aid="att-unit-leg")
+        done = self._cli_close()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIsNotNone(governor.wait(timeout=5))
+        self.assertIsNone(resource_proc.poll())
+        _fields, meta = CLOSE._rows(self.jobs)[leg["attempt_id"]]
+        self.assertEqual((meta["note"], meta["parent_close_settled"]), (CLOSE.NOTE, "1"))
+        self.assertFalse(CLOSE.intent(self.route, self.jobs)["stop_resources"])
+
+    def test_default_close_by_another_session_leaves_a_stopped_unit_leg(self):
+        # A settled user-stopped leg needs no parent on a default close: collection
+        # of stopped legs stays --stop-resources-only, so no stopper check fires.
+        self._unit_route()
+        leg = self._unit_leg(status="killed", note=CLOSE.STOP_NOTE, failure_class="cancelled",
+                             launch_claimed="0")
+        done = self._cli_close(env_extra={"CODEX_THREAD_ID": "a-third-session"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        fields, meta = CLOSE._rows(self.jobs)[leg["attempt_id"]]
+        self.assertEqual(fields[1], "killed")
+        self.assertEqual(meta["note"], CLOSE.STOP_NOTE)
+        self.assertNotIn("parent_close_requested", meta)
+        self.assertFalse(json.loads(self.path.with_suffix(".outcome.json").read_text())
+                         ["terminal_gate_proven"])
+
+    def test_owner_pending_matrix_classification(self):
+        # Phase 1.2 matrix, measured through _classify_agent_processes plus the
+        # dispatch_contract probes it combines. Full meta per variant is in row().
+        meta1 = self.row("att-m1", **self._dead_identity("att-m1"),
+                         launch_claimed="1", launch_started="1")
+        self.assertEqual(CLOSE._classify_agent_processes(meta1, []), ([], True, {}))
+        self.assertEqual(DC.attempt_process_quiescence(meta1).state, "quiescent")
+
+        meta2 = self.row("att-m2", **self._dead_identity("att-m2"),
+                         launch_claimed="1", launch_started="1", pid_scope="namespace-local")
+        self.assertEqual(CLOSE._classify_agent_processes(meta2, []), ([], True, {}))
+
+        meta3 = self.row("att-m3")
+        self.assertEqual(CLOSE._classify_agent_processes(meta3, []), ([], True, {}))
+
+        live = self.process("att-m4")
+        meta4 = self.row("att-m4", process=live)
+        agents, observed, _preserved = CLOSE._classify_agent_processes(meta4, [])
+        self.assertEqual(agents, [(live.pid, meta4["pid_start"])])
+        self.assertTrue(observed)
+        live.terminate(); live.wait(timeout=5)
+
+        foreign = self._dead_identity("att-m5")
+        foreign.update(pid_observer_ns="pid:[999999999]", pid_ns="pid:[999999999]",
+                       pid_scope="host-visible")
+        meta5 = self.row("att-m5", **foreign, launch_claimed="1", launch_started="1")
+        _agents, observed, _preserved = CLOSE._classify_agent_processes(meta5, [])
+        self.assertFalse(observed)  # namespace authority is not widened by the close fix
+        tagged = DC.attempt_tagged_descendants(meta5)
+        self.assertEqual((tagged.state, tagged.reason), ("unverifiable", "observer-namespace-mismatch"))
+        self.assertFalse(DC.attempt_scan_namespace_authority(meta5))
+        self.assertEqual(DC.attempt_process_quiescence(meta5).state, "unverifiable")
+
+        meta6 = self.row("att-m6", launch_claimed="1", launch_started="1")
+        _agents, observed, _preserved = CLOSE._classify_agent_processes(meta6, [])
+        self.assertFalse(observed)  # claimed but no pid identity: fail-closed pending
+        quiescence6 = DC.attempt_process_quiescence(meta6)
+        self.assertEqual((quiescence6.state, quiescence6.reason),
+                         ("unverifiable", "process-identity-missing"))
+        tagged6 = DC.attempt_tagged_descendants(meta6)
+        self.assertEqual(tagged6.state, "unverifiable")
+        self.assertTrue(str(tagged6.reason).startswith("procfs-environ:"), tagged6.reason)
+
+        no_start = self._dead_identity("att-m6b")
+        no_start.pop("pid_start", None)
+        meta6b = self.row("att-m6b", **no_start, launch_claimed="1", launch_started="1")
+        _agents, observed, _preserved = CLOSE._classify_agent_processes(meta6b, [])
+        self.assertFalse(observed)
+        self.assertEqual(DC.attempt_process_quiescence(meta6b).reason, "process-identity-invalid")
+        tagged6b = DC.attempt_tagged_descendants(meta6b)
+        self.assertEqual(tagged6b.state, "unverifiable")
+        self.assertTrue(str(tagged6b.reason).startswith("procfs-environ:"), tagged6b.reason)
+
+        tagged_proc = self.process("att-m7")
+        meta7 = self.row("att-m7", **self._dead_identity("att-m7"),
+                         launch_claimed="1", launch_started="1")
+        agents, observed, _preserved = CLOSE._classify_agent_processes(meta7, [])
+        self.assertEqual(agents, [(tagged_proc.pid, DC.process_start_ticks(tagged_proc.pid))])
+        self.assertTrue(observed)  # a live tagged descendant keeps the close pending
+        tagged_proc.terminate(); tagged_proc.wait(timeout=5)
+
+    def test_parent_close_stays_pending_when_tagged_scan_is_unverifiable(self):
+        # Fail-closed regression: a leader that is definitively gone does NOT
+        # settle the row while the tagged-descendant walk is unverifiable for a
+        # denied-environment (procfs-environ) reason. A live setsid descendant
+        # whose environ is denied is observationally identical to an unrelated
+        # denied process, so "no tagged descendant found" cannot be proven from
+        # "the walk was refused" — the row stays pending for a later recover
+        # once the descendant is gone, instead of being sealed
+        # cancelled-by-parent while the descendant may still write.
+        self.row("att-owner", **self._dead_identity("att-owner"),
+                 launch_claimed="1", launch_started="1")
+        unverifiable = DC.ProcessGroupObservation(
+            "unverifiable", (), "procfs-environ:999999:same-uid-unobservable")
+        with mock.patch.object(DC, "attempt_tagged_descendants", return_value=unverifiable):
+            result = self.close()
+        self.assertEqual(result["state"], "termination-pending", result)
+        fields, meta = CLOSE._rows(self.jobs)[self.aid("att-owner")]
+        self.assertEqual(fields[1], "open")
+        self.assertEqual(meta["parent_close_requested"], "1")
+        self.assertNotIn("parent_close_settled", meta)
+        self.assertNotIn("note", meta)
+
+    def test_default_close_leaves_an_unidentified_open_unit_leg_pending(self):
+        # Matrix shape ⑥ on a unit leg: launch claimed, no pid identity. The
+        # default close records the intent and marks the row requested, but
+        # absence is never proven (process-identity-missing), so the row stays
+        # open with no settled note and no sidecar — fail-closed pending that a
+        # later recover retries, never a sealed cancelled row.
+        self._unit_route()
+        leg = self._unit_leg(launch_claimed="1", launch_started="1")
+        done = self._cli_close()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        outcome = json.loads(done.stdout)
+        self.assertEqual(outcome["state"], "termination-pending", outcome)
+        fields, meta = CLOSE._rows(self.jobs)[leg["attempt_id"]]
+        self.assertEqual(fields[1], "open")
+        self.assertEqual(meta["parent_close_requested"], "1")
+        self.assertNotIn("parent_close_settled", meta)
+        self.assertNotIn("note", meta)
+        intent = CLOSE.intent(self.route, self.jobs)
+        self.assertIsNotNone(intent)
+        self.assertFalse(intent["stop_resources"])
+        self.assertFalse(self.path.with_suffix(".outcome.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
