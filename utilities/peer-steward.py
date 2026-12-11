@@ -7618,9 +7618,40 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
         selection["last_pick_tier"] = "parked" if parked_turn else "live"
         selection["parked_turn"] = bool(parked_keys) and not parked_turn
     harness, recipient_sid = group_key
-    batch = groups[group_key][:NOTICE_BATCH_LIMIT]
+    # A notice whose prepared transfer was accepted but not yet confirmed (``queued`` or
+    # ``unverified``), or cannot be read, is never redirected or resent; it waits for its own
+    # receipt. The recipient's next routine notices wait behind it as before (one transfer at a
+    # time), but a person's answer does not: it is the reply the session asked for, and a receipt
+    # that never comes would hold it forever (12-11: two Fleet answers stayed unclaimed for hours
+    # behind an earlier answer whose pasted transfer never confirmed).
+    awaiting, transfers = set(), {}
+    for item in groups[group_key]:
+        obs = item[0].get("observation") or {}
+        ref = obs.get("transfer_ref")
+        if not ref:
+            continue
+        # One read per prepared transfer and pass: the loop below uses the same reading.
+        message = transfers[item[0]["id"]] = peer_message._read_pending(ref, roots=[root], state_root=root)
+        if message and message.get("state") not in {"queued", "unverified"}:
+            continue
+        awaiting.add(item[0]["id"])
+        try:
+            # Said on the duty, so a notice that waits is told from one never tried.
+            store.update(item[0]["id"], state="pending", observation={
+                **obs, "reason": "transfer-awaiting-receipt" if message else "transfer-unavailable"},
+                expected_phases={obs.get("phase", "waiting")}, skip_unchanged=True)
+        except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
+            pass
+    batch = groups[group_key]
+    if awaiting:
+        batch = [item for item in batch if item[0]["id"] not in awaiting
+                 and ((item[0].get("observation") or {}).get("transfer_ref")
+                      or "answer_binding" in (item[4].get("receipt") or {}))]
+    batch = batch[:NOTICE_BATCH_LIMIT]
     if selection is not None:
         selection["last_pick_ids"] = tuple(item[0]["id"] for item in batch)
+    if not batch:
+        return
     # Resume needs idle/empty; ordinary notices keep their existing steering
     # policy. An obsolete resume must not hold a useful completion behind it.
     resume_only = session_resume.is_resume(batch[0][4])
@@ -7650,7 +7681,7 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
         obs = item[0].get("observation") or {}
         ref = obs.get("transfer_ref")
         if ref:
-            message = peer_message._read_pending(ref, roots=[root], state_root=root)
+            message = transfers.get(item[0]["id"])
             if message and message.get("state") == "received":
                 matched = peer_obligations.acknowledge_session_notice_delivery(message, roots=[root])
                 if not matched:
@@ -7658,7 +7689,8 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                         "reason": "received-notice-history-unbound"},
                         expected_phases={obs.get("phase", "waiting")}, skip_unchanged=True)
                 return
-            # Accepted and ambiguous transfers are never redirected or resent.
+            # Accepted and ambiguous transfers are never redirected or resent (set aside above;
+            # one that changed since is left for the next pass).
             if message and message.get("state") in {"queued", "unverified"}:
                 return
             if message and message.get("state") == "pending":

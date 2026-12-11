@@ -10,6 +10,8 @@ detached runner, so the suite owns every process it starts.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import hashlib
+import json
 import shutil
 import time
 import unittest
@@ -276,6 +278,104 @@ class HeldAnswerGoesInWhenTheWindowFreesTest(AnswerReachesIdleShellTest):
                           "state": "idle"}, result)
         self.assertTrue(result.get("hold"), result)
         self.assertEqual(rig.prompts(), [])
+
+
+class AnswerBehindAnUnconfirmedAnswerTest(AnswerReachesIdleShellTest):
+    """12-11 (the supervisor's own window): two Fleet answers stayed unclaimed for hours. An earlier
+    answer's transfer had been pasted into the window and never confirmed (``queued``); the courier
+    met it first in that session's notices on every pass and stopped there, so no later answer to
+    the session was ever prepared, and neither its prompts nor its turn ends could carry one."""
+
+    def delivery_id(self, signal_):
+        return "delivery-" + hashlib.sha256(("notice\0question-answer:" + signal_["id"]).encode()).hexdigest()
+
+    def transfer_of(self, signal_):
+        import peer_obligations as obligations
+        from fixtures.session_shell_rig import _peer_module
+        delivery = self.delivery_id(signal_)
+        for duty in obligations.ObligationStore(self.state).list(kinds={"run-notice"}):
+            if (duty.get("intent") or {}).get("delivery_id") == delivery:
+                ref = (duty.get("observation") or {}).get("transfer_ref")
+                return ref, (_peer_module()._read_pending(ref) or {}) if ref else {}
+        return None, {}
+
+    def unconfirmed_earlier_answer(self, rig):
+        """An answer the window took as a pasted prompt whose receipt never came (12-10, field)."""
+        from fixtures.session_shell_rig import _peer_module
+        peer = _peer_module()
+        first = self.ask(text="EARLIER-QUESTION?")
+        rig.type("zq")
+        rig.wait_for(b"zq", "the draft never painted")
+        self.fleet_answer(first, text="EARLIER-ANSWER")
+        self.courier()
+        ref, row = self.transfer_of(first)
+        self.assertEqual(row.get("state"), "pending", row)
+        with peer.pending_lock(ref):
+            row = peer._read_pending(ref)
+            peer._save_pending(dict(row, state="queued", receipt="claude-pty-prompt-submitted", rpc_claim=None))
+        rig.type("\x7f\x7f")
+        rig.wait(rig.idle_empty, "the window did not come back to rest")
+        return first, ref
+
+    def native_status(self, rig, status):
+        """Claude's own session record, as its REPL writes it while a turn runs (``busy``) or rests."""
+        path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions" / (str(rig.binding["native_pid"]) + ".json")
+        record = json.loads(path.read_text())
+        record.update(status=status, statusUpdatedAt=int(time.time() * 1000))
+        path.with_suffix(".tmp").write_text(json.dumps(record))
+        os.replace(path.with_suffix(".tmp"), path)
+
+    def assert_later_only(self, prompts, first, ref, second, field):
+        self.assertEqual(len(prompts), 1, prompts)
+        self.assertIn("LATER-ANSWER", prompts[0][field])
+        self.assertNotIn("EARLIER-ANSWER", json.dumps(prompts))   # the unconfirmed one is never resent
+        self.assertEqual(self.transfer_of(first)[1].get("state"), "queued")
+        self.assertEqual(self.states(second)["request_state"], "applied", self.states(second))
+
+    def test_a_resting_window_takes_a_later_answer_behind_an_unconfirmed_one(self):
+        rig = ShellRig(self, ROOT / "utilities/session-shell/entry.py", "behind-rest").start()
+        first, ref = self.unconfirmed_earlier_answer(rig)
+        second = self.ask(text="LATER-QUESTION?")
+        self.fleet_answer(second, text="LATER-ANSWER")
+        self.courier()
+        rig.wait(lambda: rig.prompts(), "the resting window never took the later answer")
+        self.courier(passes=2)
+        time.sleep(2)
+        self.assert_later_only(rig.prompts(), first, ref, second, "prompt")
+
+    def test_a_working_window_takes_a_later_answer_once_its_turn_ends(self):
+        rig = ShellRig(self, ROOT / "utilities/session-shell/entry.py", "behind-work").start()
+        first, ref = self.unconfirmed_earlier_answer(rig)
+        second = self.ask(text="LATER-QUESTION?")
+        self.native_status(rig, "busy")   # a turn runs
+        self.fleet_answer(second, text="LATER-ANSWER")
+        self.courier()
+        self.assertEqual(rig.prompts(), [], "the answer was typed into a running turn")
+        self.assertTrue((self.transfer_of(second)[1].get("held") or {}).get("reason"), self.transfer_of(second))
+        self.native_status(rig, "idle")   # the turn ends
+        self.courier()
+        rig.wait(lambda: rig.prompts(), "the window never took the later answer after its turn")
+        self.courier(passes=2)
+        time.sleep(2)
+        self.assert_later_only(rig.prompts(), first, ref, second, "prompt")
+
+    def test_the_persons_prompt_carries_a_later_answer_behind_an_unconfirmed_one(self):
+        rig = ShellRig(self, ROOT / "utilities/session-shell/entry.py", "behind-typed").start()
+        first, ref = self.unconfirmed_earlier_answer(rig)
+        second = self.ask(text="LATER-QUESTION?")
+        rig.type("my own words")
+        rig.wait_for(b"my own words", "the draft never painted")
+        self.fleet_answer(second, text="LATER-ANSWER")
+        self.courier()
+        self.assertEqual(rig.prompts(), [])
+        rig.type("\r")
+        rig.wait(lambda: rig.prompts(), "the person's prompt never ran")
+        rig.wait(rig.idle_empty, "the window did not come back to rest")
+        self.courier(passes=2)
+        time.sleep(2)
+        prompts = rig.prompts()
+        self.assertEqual([row["prompt"] for row in prompts], ["my own words"])
+        self.assert_later_only(prompts, first, ref, second, "context")
 
 
 class SentAnswerLineTest(unittest.TestCase):
