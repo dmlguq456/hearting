@@ -7,6 +7,7 @@ messages alone retain bounded private runtime payloads until exact receipt.
 import argparse
 import functools
 import contextlib
+import datetime
 import errno
 import stat
 import math
@@ -209,9 +210,45 @@ _DISPLAY_TAIL_RE = re.compile(
     r"(?m)^— (?:\[(?:[0-9a-f]{2}|\?)\]|claude|codex|opencode)(?: [^\n]{1,%d})?[ \t]*$" % (_DISPLAY_NAME_MAX + 20))
 _DISPLAY_LINE_RE = re.compile(r"\A\s*(?:<pasted_content[^>]*>\s*)?↳ ")
 _DISPLAY_DELAY_PREFIX_RE = re.compile(
-    r"\A\[지연 전달 — 원래 보낸 시각 \d{4}-\d{2}-\d{2} \d{2}:\d{2}, 약 [1-9]\d*시간 지연\] "
+    r"\A\[지연 전달 — 원래 보낸 시각 \d{4}-\d{2}-\d{2} \d{2}:\d{2}, "
+    r"약 (?:[1-9]\d*시간(?: [1-9]\d*분)?|[1-9]\d*분) 지연\] "
     r"\(ref (?P<ref8>[0-9a-f]{8})\)\n")
 _TRANSFER_REF_RE = re.compile(r"[0-9a-f]{32}")
+# A sealed text that reaches its recipient at least this long after it was sent
+# carries a one-line delay header (local send time + elapsed) in front of it.
+# Inside the threshold the delivered text is byte-identical to before. The
+# header is delivery metadata outside the seal: the stored row text never
+# changes, and receivers strip exactly this line by ref (the two regexes
+# above/below) before any body digest or trailer check.
+_LATE_DELIVERY_THRESHOLD_S = 15 * 60
+
+
+def _late_delivery_prefix(row, now=None):
+    """``[지연 전달 — 원래 보낸 시각 <local MM>, 약 <elapsed> 지연] (ref <8>)\\n`` for a late
+    row, else ``None``. ``row['created']`` is the send time the ledger already
+    recorded when the row was sealed; a reused retry keeps it. No-trailer rows
+    (the booked session-tidy continue) never carry it."""
+    if not isinstance(row, dict) or row.get("no_trailer"):
+        return None
+    created, ref = row.get("created"), row.get("ref")
+    if (type(created) not in (int, float) or not math.isfinite(created)
+            or not isinstance(ref, str) or not _TRANSFER_REF_RE.fullmatch(ref)):
+        return None
+    try:
+        age_s = (time.time() if now is None else float(now)) - float(created)
+        sent_at = datetime.datetime.fromtimestamp(float(created)).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    if age_s < _LATE_DELIVERY_THRESHOLD_S:
+        return None
+    hours, minutes = divmod(int(age_s // 60), 60)
+    if hours and minutes:
+        delay = "약 %d시간 %d분 지연" % (hours, minutes)
+    elif hours:
+        delay = "약 %d시간 지연" % hours
+    else:
+        delay = "약 %d분 지연" % minutes
+    return "[지연 전달 — 원래 보낸 시각 %s, %s] (ref %s)\n" % (sent_at, delay, ref[:8])
 
 
 def looks_like_display_text(text):
@@ -557,33 +594,39 @@ def pasted_text(row, *, strict=False):
     behaves exactly as before). A carrier that sends the same row again and compares what it
     sent (the Codex queue) passes ``strict``: a sealed record that cannot be read this time
     raises ``ValueError`` instead of giving the sealed text, which would not match the visible
-    text it sent before."""
+    text it sent before. A row sent at least ``_LATE_DELIVERY_THRESHOLD_S`` after it was
+    sealed gets the one-line delay header in front (``_late_delivery_prefix``); the sealed
+    text underneath is unchanged, so the receiver's strips and digests still match."""
     text = row.get("text") if isinstance(row, dict) else None
+    if not isinstance(text, str):
+        return text
     shown = row.get("display") if isinstance(row, dict) else None
-    if (not isinstance(text, str) or not isinstance(shown, dict) or shown.get("form") != _DISPLAY_FORM
-            or row.get("no_trailer")):
-        return text
-    try:
-        record = _read_transfer_record(row["ref"]) or {}
-    except (OSError, ValueError, KeyError, TypeError):
-        if strict:
-            raise ValueError("peer-display-unreadable")
-        return text
-    try:
-        entry = record.get("display")
-        if not isinstance(entry, dict) or entry.get("sha256") != shown.get("sha256"):
-            return text
-        if entry["kind"] == "runtime":
-            visible = entry["line"]
-        else:
-            if not text.endswith(entry["agent"]):
-                return text
-            visible = text[:len(text) - len(entry["agent"])] + entry["tail"]
-        if hashlib.sha256(visible.encode("utf-8")).hexdigest() != entry["sha256"]:
-            return text
-        return visible
-    except (KeyError, TypeError, AttributeError):
-        return text
+    visible = text
+    if (isinstance(shown, dict) and shown.get("form") == _DISPLAY_FORM
+            and not row.get("no_trailer")):
+        try:
+            record = _read_transfer_record(row["ref"]) or {}
+        except (OSError, ValueError, KeyError, TypeError):
+            if strict:
+                raise ValueError("peer-display-unreadable")
+            record = None
+        if record is not None:
+            try:
+                entry = record.get("display")
+                if isinstance(entry, dict) and entry.get("sha256") == shown.get("sha256"):
+                    if entry["kind"] == "runtime":
+                        candidate = entry["line"]
+                    elif text.endswith(entry["agent"]):
+                        candidate = text[:len(text) - len(entry["agent"])] + entry["tail"]
+                    else:
+                        candidate = None
+                    if (candidate is not None
+                            and hashlib.sha256(candidate.encode("utf-8")).hexdigest() == entry["sha256"]):
+                        visible = candidate
+            except (KeyError, TypeError, AttributeError):
+                pass
+    prefix = _late_delivery_prefix(row)
+    return prefix + visible if prefix else visible
 
 
 def _transfer_path(ref):
@@ -3716,7 +3759,8 @@ def _arrived_body_variants(text, transfer_ref=None):
         # prefix for this ref, also inside a runtime paste wrapper.
         prefix = re.compile(
             r"\A\[지연 전달 — 원래 보낸 시각 \d{4}-\d{2}-\d{2} \d{2}:\d{2}, "
-            r"약 [1-9]\d*시간 지연\] \(ref " + re.escape(transfer_ref[:8]) + r"\)\n")
+            r"약 (?:[1-9]\d*시간(?: [1-9]\d*분)?|[1-9]\d*분) 지연\] \(ref "
+            + re.escape(transfer_ref[:8]) + r"\)\n")
         for value in list(variants):
             match = prefix.match(value)
             if match:
@@ -5370,6 +5414,13 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                     system.append(agent)
                 if secret:
                     claimed["shown_text"], claimed["secret_answer"] = shown, True
+                prefix = _late_delivery_prefix(claimed)
+                if prefix:
+                    # The header rides in front of whatever this boundary shows;
+                    # `shown_text` keeps `_fit_claude_context` able to find,
+                    # remove or replace exactly this context entry.
+                    shown = prefix + shown
+                    claimed["shown_text"] = shown
                 claims.append(claimed)
                 context.append(shown)
     now = time.time()

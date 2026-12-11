@@ -1033,6 +1033,21 @@ class SameVisibleText(DisplayFixture):
         self.assertIsNone((pm.parse_peer_trailer(stray, self.recipient) or {}).get("session_id"))
         self.assertEqual(pm._read_pending(ref2)["state"], "pending")
 
+    def test_a_produced_late_header_binds_the_display_record_it_names(self):
+        _text1, ref1, _row1, shown1 = self.seal(self.S1)
+        self.assertEqual(pm.pasted_text(pm._read_pending(ref1)), shown1)  # fresh: unchanged
+        with pm.pending_lock(ref1):
+            pm._save_pending(dict(pm._read_pending(ref1), created=time.time() - 20 * 60))
+        rendered = pm.pasted_text(pm._read_pending(ref1))
+        head, sep, body = rendered.partition("\n")
+        self.assertTrue(sep)
+        self.assertEqual(body, shown1)
+        self.assertTrue(head.startswith("[지연 전달 — 원래 보낸 시각 "), head)
+        self.assertIn("약 20분 지연", head)
+        self.assertTrue(head.endswith("(ref %s)" % ref1[:8]), head)
+        self.assertEqual(pm.expand_display_text(rendered, self.recipient), _text1)
+        self.arrive(rendered, ref1, self.S1)
+
     def test_crlf_and_collapsed_blank_lines_are_not_bound_as_the_old_form_does_not(self):
         body = "첫 줄\n\n셋째 줄"
         text, ref, row, shown = self.seal(self.S1, body=body)
