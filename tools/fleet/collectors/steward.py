@@ -181,14 +181,14 @@ def _utility(name):
 class Lineage:
     """One pass's reads (a check, a panel list, a SAVE, a grant): each session's confirmed /clear predecessors, read from
     that session's own ledger (`before`: every edge writer appends the edge there, `session_tidy._append_ledger_entry`; no
-    ledger-wide graph), where the native registry's sessions sit now (`seated`), each window ledger's session summary,
-    folded once, and, for `row_keys`' ends alone, the /clear lineage graph built at its first use. ``fresh()``: read all
-    again at the next use (a lock taken: X2 may be X3 now), keeping what was read before it (``then``). Unreadable, an ID
-    has no predecessor and ends at itself."""
+    ledger-wide graph), which session-shell window each native registry session sits in now (`seated`, `sits`), each window
+    ledger's session summary, folded once, and, for `row_keys`' ends alone, the /clear lineage graph built at its first
+    use. ``fresh()``: read all again at the next use (a lock taken: X2 may be X3 now), keeping what was read before it
+    (``then``). Unreadable, an ID has no predecessor and ends at itself."""
 
     def __init__(self):
         self.handover, self.graph, self.ends, self.summaries = _utility("dispatch_seat_handover"), None, {}, {}
-        self.parents, self.then, self.seats = {}, {}, {}
+        self.parents, self.then, self.befores, self.seats, self.windows = {}, {}, {}, {}, {}
 
     def summary(self, window):
         """`session_tidy.session_summary` of one window's ledger, folded once for the pass."""
@@ -212,34 +212,48 @@ class Lineage:
         return self.parents[(harness, sid)]
 
     def before(self, harness, sid, then=False):
-        """Every earlier ID of ``sid`` on its confirmed /clear lineage, nearest first (``then``: as read before the lock)."""
-        out, todo = [], [sid]
-        while todo and len(out) < 64:
-            for parent in sorted(self._parents(harness, todo.pop(0), then)):
-                if parent != sid and parent not in out:
-                    out.append(parent)
-                    todo.append(parent)
-        return out
+        """Every earlier ID of ``sid`` on its confirmed /clear lineage, nearest first (``then``: as read before the lock),
+        to its start however long. A session with two confirmed predecessors (a merge) or a cycle on the way: none, as
+        the lineage graph leaves such a component unresolved (`dispatch_seat_handover._unresolved_vertices`)."""
+        if (harness, sid, then) not in self.befores:
+            out, seen, current = [], {sid}, sid
+            while True:
+                parents = self._parents(harness, current, then)
+                if not parents:
+                    break
+                if len(parents) > 1 or next(iter(parents)) in seen:
+                    out = []
+                    break
+                current = next(iter(parents))
+                seen.add(current)
+                out.append(current)
+            self.befores[(harness, sid, then)] = out
+        return self.befores[(harness, sid, then)]
 
     def related(self, harness, earlier, later, then=False):
         """Whether ``earlier`` is an earlier ID of ``later`` on a confirmed /clear lineage."""
         return bool(earlier and later) and earlier != later and earlier in self.before(harness, later, then)
 
     def seated(self, harness):
-        """``{window ledger key: {session ID: cwd}}``: the native registry's ``harness`` sessions by the window their
-        process sits in now, keyed as that window's own hooks key its ledger (`_seat_key`). A session a person's /clear
-        just started is there at once; its hooks first write that ledger at its first prompt (the pane proof waits for
-        the native record: `session_shell.lifecycle`, `pane_ownership._shell_seat_pane`)."""
+        """``{window ledger key: {session ID: (cwd, pid)}}``: the native registry's ``harness`` sessions by each window
+        their process's environment names (`_seat_keys`): candidates alone, `sits` proves one. A session a person's /clear
+        just started is in the registry at once; its hooks first write its window's ledger at its first prompt (the pane
+        proof waits for the native record: `session_shell.lifecycle`, `pane_ownership._shell_seat_pane`)."""
         if harness not in self.seats:
             seats = {}
             for row in _registry_sessions():
                 kind = str(getattr(row, "kind", "") or "")
                 if row.harness == harness and row.session_id and getattr(row, "pid", None) and not kind.endswith("server"):
-                    key = _seat_key(row.pid, getattr(row, "proc_start", None))
-                    if key:
-                        seats.setdefault(key, {})[row.session_id] = row.cwd
+                    for key in _seat_keys(row.pid, getattr(row, "proc_start", None)):
+                        seats.setdefault(key, {})[row.session_id] = (row.cwd, row.pid)
             self.seats[harness] = seats
         return self.seats[harness]
+
+    def sits(self, harness, sid, pid):
+        """The window ledger key of the session-shell window ``sid`` sits in on process ``pid`` (`_shell_window`)."""
+        if (harness, sid, pid) not in self.windows:
+            self.windows[(harness, sid, pid)] = _shell_window(harness, sid, pid)
+        return self.windows[(harness, sid, pid)]
 
     def end(self, harness, sid):
         """``sid``'s lineage end on the /clear lineage graph (built once; `row_keys`' ends)."""
@@ -257,24 +271,62 @@ class Lineage:
 
     def fresh(self):
         self.then = {**self.then, **self.parents}
-        self.graph, self.ends, self.summaries, self.parents, self.seats = None, {}, {}, {}, {}
+        self.graph, self.ends, self.summaries, self.parents, self.befores, self.seats, self.windows = (
+            None, {}, {}, {}, {}, {}, {})
 
 
-def _seat_key(pid, start=None):
-    """The window ledger key a live process's own hooks key (`session_tidy.resolve_seat`: its Herdr pane on its socket,
-    else its tmux pane), read from its environment; None for none, or for another process now on that pid."""
+def _seat_keys(pid, start=None):
+    """The window ledger keys a live process's environment names (its Herdr pane on its socket, its tmux pane): where
+    its session might sit, to prove (`_shell_window`); none for another process now on that pid."""
     from . import procscan
-    tidy = _utility("session_tidy")
+    tidy, keys = _utility("session_tidy"), []
     try:
         if start and str(procscan.read_proc_start(int(pid)) or "") != str(start):
-            return None
+            return keys
         env = procscan.read_environ(int(pid))
-        pane = str(env.get("HERDR_PANE_ID") or tidy.terminal_tmux_pane(env) or "").strip()
-        if not pane:
-            return None
-        tmux = _utility("terminal_surface").is_tmux_pane(pane)
-        return tidy._pane_seat_of(pane, endpoint="" if tmux else tidy._env_endpoint_scope(env)).key
+        pane, tmux = str(env.get("HERDR_PANE_ID") or "").strip(), str(tidy.terminal_tmux_pane(env) or "").strip()
+        if pane and not _utility("terminal_surface").is_tmux_pane(pane):
+            keys.append(tidy._pane_seat_of(pane, endpoint=tidy._env_endpoint_scope(env)).key)
+        if tmux:
+            keys.append(tidy._pane_seat_of(tmux, endpoint="").key)
     except (OSError, ValueError, TypeError):
+        return []
+    return keys
+
+
+def _shell_window(harness, sid, pid):
+    """The window ledger key of the session-shell window ``sid`` sits in on its native process ``pid``, by what the pane
+    proof joins (`pane_ownership._shell_seat_pane`), read from the process table with no Herdr read: the shell a Herdr
+    (or tmux) server started for a pane is that pane's (its environment names it); the foreground group of that shell's
+    terminal is the pane's; and the one shell binding whose PTY owner leads it (`session_shell.pane_seat`) is this
+    session's on this process. None for any other: a session outside a session shell writes its window ledger as it
+    starts (no gap to fill), and one in a tmux or an editor's terminal inside a pane is not that pane's session."""
+    from . import procscan
+    rows, tidy, shell = _utility("process_row"), _utility("session_tidy"), _utility("session_shell")
+    try:
+        current, server = rows.row(int(pid)), ""
+        for _ in range(32):
+            parent = rows.row(current["parent"]) if current and current["parent"] > 1 else None
+            if parent is None:
+                return None
+            server = str(procscan._comm_of(parent["pid"]) or "").lower()
+            if "herdr" in server or "tmux" in server:
+                break
+            current = parent
+        else:
+            return None
+        group = current["tpgid"]
+        if not current["tty"] or group <= 1:
+            return None
+        binding = shell.pane_seat({"foreground_process_group_id": group, "foreground_processes": [{"pid": group}]},
+                                  harness, rows=shell.bindings(harness=harness, sid=sid))
+        if not binding or binding.get("sid") != sid or binding.get("native_pid") != int(pid):
+            return None
+        env = procscan.read_environ(current["pid"])
+        pane = str(env.get("TMUX_PANE" if "tmux" in server else "HERDR_PANE_ID") or "").strip()
+        return tidy._pane_seat_of(pane, endpoint="" if "tmux" in server else tidy._env_endpoint_scope(env)).key if (
+            pane) else None
+    except (OSError, ValueError, TypeError, KeyError):
         return None
 
 
@@ -338,7 +390,7 @@ def target_aim(harness, sid, keys=None, lineage=None, whole=True, drawn=False):
     """The one rule (12-09) naming a steward's entry, or a watch's agent, this target: the row Fleet shows. Its ID, an
     earlier ID of the window the entry recorded that Fleet's window join gives this target (`session_tidy.
     pane_session_aliases` on that window's own ledger, `_windows`: a person's /clear leaves the entry there; before the
-    target's first prompt writes that ledger, the window its process sits in now, `Lineage.seated`), or an earlier ID on
+    target's first prompt writes that ledger, the session-shell window it sits in now, `Lineage.sits`), or an earlier ID on
     its confirmed /clear lineage, in that window or out of it (`Lineage.before`: X -> X2 there, X2 resumed elsewhere and
     cleared to X3); an ID with a row of its own is its own target (#2213). ``whole`` (a release, a wait's naming) also
     reads a later ID of the target as its own (a release by its old ID: the entry a follow moved on); not ``whole`` (an
@@ -368,12 +420,14 @@ def target_aim(harness, sid, keys=None, lineage=None, whole=True, drawn=False):
             if cwd:
                 return set(tidy.pane_session_aliases(harness, sid, pane, cwd, endpoint=window.endpoint))
         for window in windows:  # its first prompt not written there yet (a /clear just now): the window's last session
-            seated = lineage.seated(harness).get(window.key) or {}
+            seated = lineage.seated(harness).get(window.key) or {}  # by environment; proven the target first, then alone
+            if sid not in seated or lineage.sits(harness, sid, seated[sid][1]) != window.key or any(
+                    lineage.sits(harness, other, seat[1]) == window.key for other, seat in seated.items() if other != sid):
+                continue
             known = {other: row for (h, other), row in lineage.summary(window).items() if h == harness and other != sid}
             last = max(known, key=lambda other: float(known[other].get("last_seen") or 0), default=None)
             cwd = last and known[last].get("cwd")
-            if list(seated) == [sid] and cwd and _repository_key(cwd) and _repository_key(cwd) == _repository_key(
-                    seated[sid]):
+            if cwd and _repository_key(cwd) and _repository_key(cwd) == _repository_key(seated[sid][0]):
                 return {last, *tidy.pane_session_aliases(harness, last, pane, cwd, endpoint=window.endpoint)}
         return set()
 

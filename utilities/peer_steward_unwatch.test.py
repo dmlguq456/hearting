@@ -3287,22 +3287,83 @@ class _Takeover:
     # -- follow-up (12-11; rv-2240 B, the 6th live check): a person's /clear before the target's first prompt, the wait's
     #    lineage cost, a Herdr socket off its configured place, a lineage that left X's window, the legacy window key --------
 
-    def seated(self, sid, pane=None, socket=None):
-        """<harness>:<sid>'s process sits in ``pane`` (X's window) of the Herdr server listening on ``socket``: the native
-        registry lists it with its pid, and its environment names that pane and socket, as Herdr exports them to a pane's
-        processes. Every other session of the registry by its ID alone."""
-        from fleet.collectors import procscan
+    def processes(self):
+        """The process table this test stands in, ``{pid: (row, comm, environment)}``, read through every copy of
+        `process_row` and Fleet's `procscan` this process holds (the fixture's module table can leave Fleet's collector an
+        earlier test's copy); any other pid is the real table's. The native registry lists each session of the screen by
+        its ID, and on its process each one `shell_window` placed (``self.registered``)."""
+        if getattr(self, 'proc_table', None) is None:
+            from fleet.collectors import procscan
+            self.proc_table, self.registered = {}, {}
+            table = self.proc_table
+
+            def patch(module, name, value):
+                patcher = mock.patch.object(module, name, side_effect=value)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+            modules = [sys.modules.get('process_row'), f.fleet_steward._utility('process_row'),
+                       *(getattr(module, 'process_row', None) for module in (
+                           sys.modules.get('session_shell'), f.fleet_steward._utility('session_shell')))]
+            for module in {id(module): module for module in modules if module}.values():
+                patch(module, 'row', lambda pid, _real=module.row: dict(table[pid][0]) if pid in table else _real(pid))
+            for name, value in (('read_environ', lambda pid: dict(table[int(pid)][2])),
+                                ('read_proc_start', lambda pid: table[int(pid)][0]['start']),
+                                ('_comm_of', lambda pid: table[int(pid)][1])):
+                patch(procscan, name, lambda pid, _value=value, _real=getattr(procscan, name): (
+                    _value(pid) if int(pid) in table else _real(pid)))
+            f.fleet_steward._registry_sessions.side_effect = lambda: [
+                *(SimpleNamespace(harness=row.harness, session_id=row.session_id, cwd=row.cwd, **(
+                    self.registered.get((row.harness, row.session_id), {})[1] if (row.harness, row.session_id)
+                    in self.registered else {})) for row in self.rows),
+                *(SimpleNamespace(harness=key[0], session_id=key[1], cwd=cwd, **fields) for key, (cwd, fields)
+                  in self.registered.items() if key not in {(row.harness, row.session_id) for row in self.rows})]
+        return self.proc_table
+
+    def shell_window(self, sid, *, pane=None, socket=None, inside=None, binding=True, live_start=None, cwd=None, n=0,
+                     proc=True):
+        """<harness>:<sid>'s native TUI runs in a session shell in ``pane`` (X's window) of the Herdr server listening on
+        ``socket``: the native registry lists it on its process (start '77'), a shell binding names it there, and the
+        process table holds native -> shell host -> the pane's shell -> the Herdr server, the host leading the pane's
+        terminal. ``inside``: 'tmux' (a tmux started in that pane: the session in tmux pane %5) or 'editor' (an editor's
+        terminal in that pane). Not ``binding``: a plain process, no session shell. ``live_start``: the start its pid has
+        now (reused). Not ``proc``: its process unread (no /proc). Every environment names ``pane`` and ``socket``."""
+        table, base, uid = self.processes(), SEATED_PID + 10 * n, os.getuid()
+        native, host, shell, editor, outer, server = (base + k for k in range(6))
+        pty = 34816 + base % 997
+
+        def row(pid, parent, tty, tpgid, start=None):
+            return {'pid': pid, 'parent': parent, 'start': start or str(1000 + pid % 1000), 'uid': uid, 'state': 'S',
+                    'tty': tty, 'pgid': pid, 'tpgid': tpgid}
         env = {'HERDR_PANE_ID': pane or self.PANE, 'HERDR_SOCKET_PATH': socket or herdr_socket()}
-        real_env, real_start = procscan.read_environ, procscan.read_proc_start
-        for name, value in (('read_environ', lambda pid: dict(env) if str(pid) == str(SEATED_PID) else real_env(pid)),
-                            ('read_proc_start', lambda pid: '77' if str(pid) == str(SEATED_PID) else real_start(pid))):
-            patcher = mock.patch.object(procscan, name, side_effect=value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        f.fleet_steward._registry_sessions.side_effect = lambda: [SimpleNamespace(
-            harness=row.harness, session_id=row.session_id, cwd=row.cwd, **(
-                {'pid': SEATED_PID, 'proc_start': '77'} if (row.harness, row.session_id) == (self.h, sid) else {}))
-            for row in self.rows]
+        if inside == 'tmux':
+            env.update(TMUX='/tmp/tmux-1/default,1,0', TMUX_PANE='%5')
+        rows = {native: (row(native, host, pty + 1, native, live_start or '77'), 'claude', env),
+                host: (row(host, shell, pty, host), 'node', env)}
+        if inside == 'tmux':  # tmux's server is a daemon: the pane's shell inside it is no Herdr pane's
+            rows.update({shell: (row(shell, server, pty, host), 'zsh', env), server: (row(server, 1, 0, -1), 'tmux: server', {})})
+        elif inside == 'editor':  # the editor leads the Herdr pane; the session leads only the editor's terminal
+            rows.update({shell: (row(shell, editor, pty, host), 'zsh', env),
+                         editor: (row(editor, outer, pty + 2, editor), 'nvim', env),
+                         outer: (row(outer, server, pty + 2, editor), 'zsh', env), server: (row(server, 1, 0, -1), 'herdr', {})})
+        else:
+            rows.update({shell: (row(shell, server, pty, host), 'zsh', env), server: (row(server, 1, 0, -1), 'herdr', {})})
+        if proc:
+            table.update(rows)
+        if binding:
+            import session_shell
+            path = session_shell.binding_path(self.h, host)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({
+                'schema': session_shell.SCHEMA, 'harness': self.h, 'sid': sid, 'incarnation': 'ab' * 16,
+                'host_pid': host, 'host_start': rows[host][0]['start'], 'native_pid': native, 'native_start': '77',
+                'socket': f'/tmp/hs-{host}.sock'}))
+            path.chmod(0o600)
+            self.addCleanup(path.unlink, missing_ok=True)
+        self.registered[(self.h, sid)] = (cwd or str(self.primary), {'pid': native, 'proc_start': '77'})
+
+    def seated(self, sid, socket=None):
+        """<harness>:<sid> right after a person's /clear in X's window: its session shell there names it."""
+        self.shell_window(sid, socket=socket)
 
     def cleared_unwritten(self, socket=None):
         """A person's /clear in X's window starts X2 as the 6th live check saw it: until X2's first prompt the window's
@@ -3509,6 +3570,129 @@ class _Takeover:
         self.assertEqual(f.fleet_steward.named_rows([entry], rows()), {(self.h, 'x')})
         path.write_bytes(swapped)
         self.assertEqual((before.st_size < len(raw), f.fleet_steward.named_rows([entry], rows())), (True, {(self.h, 'x2')}))
+
+    # -- fix 1 (12-11, rv-2263 A): a session is seated in X's window only by that window's shell binding; the lineage stops
+    #    at a merge, as the graph; the new path's guards --------------------------------------------------------------------
+
+    def gone(self, new, cwd=None):
+        """X's process is gone and A's first watch ended first: A's entry stays on X. ``new`` has a screen row of its own,
+        not joined: a /clear before its first prompt, or another session."""
+        paths = self.ps._watch_paths(self.first, self.root)
+        arm = json.loads(paths.arm.read_text())
+        self.ps._write_json_atomic(paths.receipt, {'watch_id': self.first, 'state': 'idle', 'agent': arm['agent'],
+                                                   'steward': arm['steward'], 'armed_ts': arm['armed_ts'],
+                                                   'done_ts': later(-300), 'reason': None})
+        self.rows[:] = [row for row in self.rows if row.session_id != 'x']
+        self.rows.append(SimpleNamespace(harness=self.h, session_id=new, cwd=cwd or str(self.primary), session_aliases=[]))
+        self.current = new
+
+    def unjoined(self, other, check=(False, 0)):
+        """The check and A's panel read A's entry on X as X's own, unresolved, and ``other`` (listed unless of another
+        repository) as no target of A's (main's answer): ``check``: (flag, waiting)."""
+        from fleet import session_panel
+        self.assertEqual(self.observed(self.A, 'idle'), ([('x', 'x', 'unknown', 'unknown')], *check))
+        self.assertEqual(sorted((row['sid'], row['held']) for row in session_panel.steward_choices(*self.A)['rows']
+                                if row['sid'] in ('x', 'x2', 'y', 'z', 'w')), sorted([('x', True)] + ([(other, False)] if other else [])))
+
+    def test_60_a_session_in_a_tmux_inside_xs_window_is_not_x(self):
+        """(fix 1 🔴1, rv63 s1) X ended; Y, an unrelated session of the repository, runs in a tmux started inside X's Herdr
+        pane: its environment names X's pane, its hooks key the tmux pane. The check and A's panel do not read A's entry
+        on X as Y, and A's `wait Y` writes Y as a new choice beside X. Before, Y was read as A's target (resting: on A's
+        `waiting=` line) and the wait renewed A's entry on X as Y."""
+        self.gone('y')
+        self.shell_window('y', inside='tmux', binding=False)
+        self.unjoined('y')
+        self.assertEqual(self.wait(self.A, later(-30), later(90), target='y').split()[0], 'state=idle')
+        self.assertEqual(self.held(self.A), {'x', 'y'})
+
+    def test_61_a_session_shell_in_a_tmux_inside_xs_window_sits_in_the_tmux_pane(self):
+        """(fix 1 🔴1) As 60, Y in its own session shell inside that tmux: its window is the tmux pane its shell binding
+        leads, not X's."""
+        self.gone('y')
+        self.shell_window('y', inside='tmux')
+        self.unjoined('y')
+
+    def test_62_a_session_shell_in_an_editors_terminal_inside_xs_window_is_not_x(self):
+        """(fix 1 🔴1) As 60, Y in a session shell in an editor's terminal inside X's pane: the editor leads X's pane, so
+        no shell binding is that pane's."""
+        self.gone('y')
+        self.shell_window('y', inside='editor')
+        self.unjoined('y')
+
+    def test_63_a_reused_pid_seats_nothing(self):
+        """(fix 1 🟡3, rv63 s2) The native registry's X2 record names a pid another process has now."""
+        self.gone('x2')
+        self.shell_window('x2', live_start='78')
+        self.unjoined('x2')
+
+    def test_64_a_session_of_another_repository_is_not_x(self):
+        """(fix 1 🟡3, rv63 s3) Z of another repository sits in X's window right after it starts."""
+        self.gone('z', cwd=str(self.other))
+        self.shell_window('z', cwd=str(self.other))
+        self.unjoined(None)
+
+    def test_65_a_session_on_another_herdr_server_is_not_x(self):
+        """(fix 1 🟡3, rv63 s4) Y sits in a pane of the same ID on another Herdr server ('work')."""
+        self.gone('y')
+        self.shell_window('y', socket=herdr_socket('work'))
+        self.unjoined('y')
+
+    def test_66_two_sessions_seated_in_xs_window_name_none(self):
+        """(fix 1 🟡3, rv63 s5) Two sessions' shells name X's window (X2 on the screen, W in the registry alone)."""
+        self.gone('x2')
+        self.shell_window('x2')
+        self.shell_window('w', n=1)
+        self.unjoined('x2')
+
+    def test_67_an_unread_process_seats_nothing(self):
+        """(fix 1 🟡3, rv63 s6) No /proc (macOS): X2's process cannot be read."""
+        self.gone('x2')
+        self.shell_window('x2', proc=False)
+        self.unjoined('x2')
+
+    def test_68_x_resumed_elsewhere_in_the_gap_keeps_its_own_entry(self):
+        """(fix 1 🟡3, rv63 s7; #2213) A person's /clear in X's window (X2 before its first prompt) and X resumed in window %n
+        at once: X has a row of its own, so A's entry on X stays X's and A's `wait X2` writes X2 beside it."""
+        self.gone('x2')
+        self.rows.append(SimpleNamespace(harness=self.h, session_id='x', cwd=str(self.primary), session_aliases=[]))
+        self.tidy.record_event(self.tidy._pane_seat_of('%n', endpoint=self.window.endpoint), self.h, 'x', 'start',
+                               source='resume', cwd=str(self.primary), now=time.time())
+        self.shell_window('x2')
+        self.shell_window('x', pane='%n', n=1)
+        self.assertEqual(self.observed(self.A, 'idle'), ([('x', 'x', 'unknown', 'live')], True, 0))
+        self.assertEqual(self.panel_rows(self.A), [('x', True), ('x2', False)])
+        self.wait(self.A, later(-30), later(90), target='x2')
+        self.assertEqual((self.held(self.A), self.winners()), ({'x', 'x2'}, {'x': self.A[1], 'x2': self.A[1]}))
+
+    def test_69_a_merge_on_the_lineage_joins_nothing(self):
+        """(fix 1 🟡1, rv63 l3) X -> X2 -> X3 left X's window, and X3 has a second confirmed predecessor, Y2 (a merge), A's
+        entry on Y2 too: as the lineage graph leaves that component unresolved, neither entry is read as X3. Before, both
+        were (one row, checked)."""
+        self.chained()
+        seat = self.tidy._pane_seat_of('%m', endpoint=self.window.endpoint)
+        self.tidy._append_ledger_entry(seat, {'ts': time.time(), 'harness': self.h, 'sid': 'x3', 'event': 'succession',
+                                              'from': 'y2', 'source': 'tidy-clear'})
+        marker = self.marker_of(self.A)
+        marker['targets']['y2'] = {'harness': self.h, 'session_id': 'y2', 'name': 'y2', 'kind': 'watch', 'ts': f.TS,
+                                   'source': 'watch', 'pane': '%m', 'server': 'default'}
+        f.peer_message.steward_marker_path(*self.A).write_text(json.dumps(marker))
+        self.assertEqual((self.ho.chain_end(self.h, 'x')[1], self.ho.chain_end(self.h, 'y2')[1]), ('unresolved', 'unresolved'))
+        self.assertEqual(self.observed(self.A, 'idle'), ([('x', 'x', 'unknown', 'unknown'), ('y2', 'y2', 'unknown', 'unknown')],
+                                                         False, 0))
+        from fleet import session_panel
+        self.assertEqual(sorted((row['sid'], row['held']) for row in session_panel.steward_choices(*self.A)['rows']
+                                if row['sid'] in ('x', 'x3', 'y2')), [('x', True), ('x3', False), ('y2', True)])
+
+    def test_70_a_long_lineage_is_read_to_its_start(self):
+        """(fix 1 🟡1, rv63 l2) A lineage of 70 confirmed /clears, each in its own window: C0 is an earlier ID of C70, as
+        the lineage graph reads it. Before, 65 or more back was not."""
+        for k in range(1, 71):
+            self.tidy._append_ledger_entry(self.tidy._pane_seat_of(f'%c{k}', endpoint=self.window.endpoint), {
+                'ts': time.time(), 'harness': self.h, 'sid': f'c{k}', 'event': 'succession', 'from': f'c{k - 1}',
+                'source': 'tidy-clear'})
+        lineage = f.fleet_steward.Lineage()
+        self.assertEqual((self.ho.chain_end(self.h, 'c0'), [lineage.related(self.h, f'c{70 - d}', 'c70') for d in (1, 64, 65, 70)]),
+                         (('c70', 'successor'), [True, True, True, True]))
 
 
 class ClaudeToCodexTakeoverTest(_Takeover, f.GrantFixture):
