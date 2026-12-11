@@ -985,6 +985,7 @@ def set_cancel_notice(request_id, notice_ref, *, failed="", skipped=""):
             return record
         if notice_ref:
             record["cancel"]["notice_ref"] = notice_ref
+            record["cancel"].pop("notice_skipped", None)
         if skipped:
             record["cancel"]["notice_skipped"] = clean(skipped, 120)
         if failed:

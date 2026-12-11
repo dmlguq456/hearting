@@ -479,14 +479,26 @@ def _abort_handed_request(request_id, entry):
 
 
 def _recipient_ended(recipient):
-    """True only on the runtime's own proof the recipient session has ended
-    (`peer_steward_native.native_lifetime`: the steward end receipt / process
-    proof, herdr rows and the native census). Live and unknown both queue the
-    notice as before; an unreadable proof is unknown, never ended."""
+    """True only when no receiver stands behind ``recipient`` any more.
+
+    Two proofs, both required: the lineage read confirms there is no successor
+    (`session_successor` answers `("", "")`; an unreadable, forked or otherwise
+    unresolved read raises instead -- `follow` left the request on the original
+    session in exactly that case, so an ended original alone never proves the
+    successor a `/clear` may have left behind is gone), and the runtime's own
+    proof says the session ended (`peer_steward_native.native_lifetime`: the
+    steward end receipt / process proof, herdr rows and the native census).
+    Anything else -- a successor stands there, a read fails, live or unknown --
+    queues the notice as before; at delivery the pending row re-follows the
+    lineage and reaches a successor readable by then."""
     try:
+        import dispatch_seat_handover as handover
+        if handover.session_successor(recipient.get("session_id"),
+                                      harness=recipient.get("harness")) != ("", ""):
+            return False
         from peer_steward_native import native_lifetime
         return native_lifetime(recipient.get("harness"), recipient.get("session_id")) == "ended"
-    except Exception:  # noqa: BLE001 -- unknown queues the notice (the safe side)
+    except Exception:  # noqa: BLE001 -- unconfirmed successor or proof queues the notice (the safe side)
         return False
 
 
