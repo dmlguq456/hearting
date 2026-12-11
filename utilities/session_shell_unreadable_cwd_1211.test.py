@@ -16,6 +16,7 @@ import pty
 import select
 import struct
 import subprocess
+import tempfile
 import termios
 import time
 import unittest
@@ -102,7 +103,7 @@ class UnreadableFolderTest(unittest.TestCase):
         cls.preload = cls.root/'unreadable.cjs'; cls.preload.write_text(PRELOAD)
         cls.native = cls.root/'unreadable-native.py'; cls.native.write_text(NATIVE)
 
-    def start(self, *, folder=None, pwd=None, removed=False, python=False, node=False, exec_fails=False):
+    def start(self, *, folder=None, pwd=None, removed=False, python=False, node=False, exec_fails=False, executable=None):
         """Run entry.py in a private PTY; returns (exit code, native rows, host log rows, session directories)."""
         case = self.root/self._testMethodName; case.mkdir(mode=0o700)
         record, log, dirs = case/'native.jsonl', case/'host.jsonl', case/'dirs'
@@ -119,7 +120,8 @@ class UnreadableFolderTest(unittest.TestCase):
                    UNREADABLE_RECORD=str(record), UNREADABLE_LOG=str(log), UNREADABLE_DIRS=str(dirs),
                    UNREADABLE_PY='1' if python else '', UNREADABLE_NODE='1' if node else '',
                    UNREADABLE_EXEC='1' if exec_fails else '')
-        command = [sys.executable, str(ROOT/'utilities/session-shell/entry.py'), 'claude', sys.executable, str(self.native), sid]
+        native = [str(executable)] if executable else [sys.executable, str(self.native), sid]
+        command = [sys.executable, str(ROOT/'utilities/session-shell/entry.py'), 'claude', *native]
         if removed:  # The shell runs the launcher from a folder removed under it (getcwd: ENOENT, for Python and Node alike).
             command = ['/bin/sh', '-c', 'rmdir -- "$0" && exec "$@"', str(folder), *command]
         master, slave = pty.openpty()
@@ -143,7 +145,7 @@ class UnreadableFolderTest(unittest.TestCase):
             # Inside the shell: wait for the host's status read (after the session is bound) or its failure.
             if any(row['in_shell'] for row in rows(record)):
                 drain(time.monotonic()+20, lambda: any('status' in row or 'failure' in row for row in rows(log)))
-            os.write(master, b'done\r')
+            if child.poll() is None: os.write(master, b'done\r')
             drain(time.monotonic()+15, lambda: False)
             child.wait(timeout=10)
             return child.returncode, rows(record), rows(log), dirs.read_text().split() if dirs.exists() else []
@@ -191,6 +193,48 @@ class UnreadableFolderTest(unittest.TestCase):
         self.assertNotIn('injected', self.output)
         self.assertEqual(len(dirs), 1, dirs)
         self.assertFalse(os.path.exists(dirs[0]), 'the session directory outlived the hand-over')
+
+    def test_an_original_cli_that_cannot_run_says_so_in_one_line_and_ends_with_127(self):
+        # The CLI file itself cannot run (here not executable; an update can also remove it): the native child
+        # fails before its exec, and the original CLI it hands over to fails the same way (review 🟡1).
+        cli = self.root/'not-executable-cli'; cli.write_text('#!/bin/sh\necho never\n'); cli.chmod(0o644)
+        code, natives, log, dirs = self.start(executable=cli)
+        self.assertEqual(code, 127, self.output[-2000:])
+        self.assertIn(f'hearting: cannot run {cli}: Permission denied', self.output)
+        self.assertNotIn('Traceback', self.output)
+        self.assertEqual([path for path in dirs if os.path.exists(path)], [])
+
+
+# A hook with no folder in its payload, run where no folder can be named (review 🟡2).
+HOOK = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1]); import session_tidy
+answers = []
+for event in ("start", "prompt"):
+    try:
+        answers.append(session_tidy.run_hook("claude", event, sys.argv[2], cwd="", prompt_text="unnamed", emit=lambda text: None))
+    except OSError as exc:
+        answers.append(type(exc).__name__)
+print(json.dumps(answers))
+"""
+
+
+class FolderUnnamedTest(unittest.TestCase):
+    def test_where_no_folder_can_be_named_no_seat_file_every_session_shares_is_written(self):
+        with tempfile.TemporaryDirectory(prefix='unnamed-seat-', dir='/tmp') as scratch:
+            gone, state = Path(scratch)/'gone', Path(scratch)/'state'; gone.mkdir()
+            # The folder is removed under the hook, and PWD names another folder: nothing names this one.
+            env = dict(os.environ, XDG_STATE_HOME=str(state), PWD=scratch)
+            env.pop('HEARTING_SHELL_SOCKET', None)
+            result = subprocess.run(['/bin/sh', '-c', 'rmdir -- "$0" && exec "$@"', str(gone), sys.executable, '-c', HOOK,
+                                     str(ROOT/'utilities'), 'unnamed-seat-hook'], cwd=gone, env=env,
+                                    capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            tidy = state/'hearting'/'session-tidy'
+            unnamed = sorted(str(path.relative_to(tidy)) for path in tidy.rglob('.*') if path.is_file()) if tidy.exists() else []
+            self.assertEqual(unnamed, [])  # before: sessions/.jsonl, one ledger for every such session
+            # No project seat is made: the hook fails as os.getcwd() made it fail here before (an OSError).
+            self.assertEqual(json.loads(result.stdout), ['FolderUnnamed', 'FolderUnnamed'])
 
 
 if __name__ == '__main__': unittest.main()

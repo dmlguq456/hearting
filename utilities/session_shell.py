@@ -1355,8 +1355,11 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
                                                       read_context=display_reads.lineage)
     if side and expanded:
         human_wait_state.note_resources_wanted()
-    seat = session_tidy.resolve_seat(harness, env={}, sid=sid)
-    display = session_tidy.prompt_display(seat, harness, sid)
+    try:
+        seat = session_tidy.resolve_seat(harness, env={}, sid=sid)
+    except session_tidy.FolderUnnamed:
+        seat = None  # 12-11: no folder to name, no project seat; its received and tidy lines are none
+    display = session_tidy.prompt_display(seat, harness, sid) if seat is not None else {}
     received = display.get("received") or []
     peers = ["⇄ " + _plain(row.get("sender") or row.get("sender_harness") or "peer")
              + " · " + _plain(row.get("text"), 160) for row in received[-2:]]
@@ -1469,7 +1472,8 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # A result line (a continue that was not sent) otherwise waits for the next hook,
     # which in a cleared window is the person's next input. Display only. Its own
     # field: Claude's `notice` below is the native status row's segments.
-    notice, notice_paths, notice_level = session_tidy.waiting_notice_display(seat, harness, sid, with_level=True)
+    notice, notice_paths, notice_level = (session_tidy.waiting_notice_display(seat, harness, sid, with_level=True)
+                                          if seat is not None else ("", [], ""))
     # 11-16 (the person: "알림이 알림이 아니라 경고 같아서"): a line the writer marked as work that ended well
     # (`done`) shows quietly (`tidy_quiet`: dim, no `⚠`), its inner words left out of the panel's line; the line
     # the session receives stays whole. What leaves the person something to do keeps the caution look.
@@ -1604,8 +1608,9 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
                                                        detail_lines=["".join(p["text"] for p in row) for row in panel["status"]])
         if config_path:
             watched.append(config_path)
-    watched.extend((str(human_wait_state._cache_path()),
-                    str(session_tidy._prompt_seq_path(session_tidy.session_seat(seat, harness, sid)))))
+    watched.append(str(human_wait_state._cache_path()))
+    if seat is not None:
+        watched.append(str(session_tidy._prompt_seq_path(session_tidy.session_seat(seat, harness, sid))))
     # Spec rule 26 and the 11-12 rule 6: the runtime's own turn record, read with the
     # session above (its files are watched), for the host's own display of this session's
     # state. Display only: it never stands for input readiness.

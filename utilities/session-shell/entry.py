@@ -100,7 +100,13 @@ def main(argv=None):
     harness, executable, *native_args = args
     command = [executable, *native_args]
     def original():
-        os.execvpe(executable, command, os.environ)
+        try:
+            os.execvpe(executable, command, os.environ)
+        except OSError as exc:
+            # The CLI file itself cannot run (gone in an update, not executable): one line, and
+            # 127 as a shell ends a command it could not start.
+            sys.stderr.write(f"hearting: cannot run {executable}: {exc.strerror or exc}\n")
+            raise SystemExit(127) from None
     if (os.environ.get("HEARTING_SHELL_SOCKET") or not sys.stdin.isatty() or not sys.stdout.isatty()
             or not session_shell.policy()[0] or not interactive(harness, native_args)):
         original()

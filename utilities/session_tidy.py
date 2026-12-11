@@ -412,6 +412,13 @@ def working_folder() -> str:
         return ""
 
 
+class FolderUnnamed(OSError):
+    """No project seat: the folder cannot be named (12-11: its path cannot be read and the inherited
+    ``PWD`` is not this folder). An empty key would be one ledger, card and lock that every such
+    session shares (``sessions/.jsonl``), so ``resolve_seat`` makes none. It is an ``OSError``, as
+    ``os.getcwd()`` raised at the same place before, so callers fail as they did then."""
+
+
 def project_key_for(cwd) -> str:
     """The memory tool's project key (origin, common root, marker), never raising.
 
@@ -796,6 +803,7 @@ def resolve_seat(harness: Optional[str], cwd=None, env=None, sid: Optional[str] 
                  source: str = "", *, project: bool = True, hook: bool = False,
                  pid: Optional[int] = None) -> Seat:
     """The pane, native or project seat; ``project=False`` skips the project key (an empty one).
+    A project seat where no folder can be named raises ``FolderUnnamed`` (an ``OSError``).
     ``hook``: the caller is the runtime's own hook for ``sid`` (a Codex daemon hook carries no
     thread id of its own; see ``pane_ownership.codex_caller_binding``). ``pid``: the pane proof
     runs as this process (``verified_pane``), not as the caller."""
@@ -867,8 +875,8 @@ def resolve_seat(harness: Optional[str], cwd=None, env=None, sid: Optional[str] 
     if hook and steps.get("caller") == "codex":
         _note_seat_fallback("codex", str(sid), steps)
     key = project_key_for(cwd)
-    if not key:  # no folder to name: the same empty seat as project=False
-        return Seat("project", "", harness=harness or "", sid=sid or "")
+    if not key:
+        raise FolderUnnamed("no folder to name for a project seat")
     found = seat_for_project(harness or "unknown", key)
     return session_seat(found, harness or "", sid or "")
 
