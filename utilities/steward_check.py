@@ -524,7 +524,42 @@ def _holder_label(cwd):
         return None
 
 
-def _same_repository(value, holder_key, holder_label, memory):
+def _holder_git_origin(cwd, holder_key):
+    """The holder repository's normalized ``git:<host/org/repo>`` origin, or None.
+
+    The remote URL comes from the holder common dir's config; normalization
+    reuses ``mem_base._norm_remote``, the same rule that stamps stored
+    ``git:`` origins. No remote, unreadable config, or an unimportable
+    normalizer reads as unknown (None) — never as another repository."""
+    try:
+        if not holder_key:
+            return None
+        url = None
+        section = False
+        for raw in (Path(holder_key) / "config").read_text(
+                encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if line.startswith("["):
+                section = line.rstrip("]").strip().casefold() == '[remote "origin"'
+                continue
+            if section:
+                matched = re.match(r"url\s*=\s*(.+)$", line, re.I)
+                if matched:
+                    url = matched.group(1).strip().strip('"')
+                    break
+        if not url:
+            return None
+        tools_memory = _UTILITIES.parent / "tools" / "memory"
+        if str(tools_memory) not in sys.path:
+            sys.path.insert(0, str(tools_memory))
+        from mem_base import _norm_remote
+        normalized = _norm_remote(url)
+        return f"git:{normalized}" if normalized else None
+    except Exception:  # noqa: BLE001 - an unknown remote never hides work
+        return None
+
+
+def _same_repository(value, holder_key, holder_label, memory, holder_git=None):
     """Whether ``value`` (a cwd, path origin, ``git:`` origin or repository key) is
     positively the holder's repository (True), positively another one (False), or
     cannot be told (None). Reuses the collector's git-common-dir identity and the
@@ -533,20 +568,23 @@ def _same_repository(value, holder_key, holder_label, memory):
         return None
     value = value.strip()
     if value.startswith("git:"):
-        label = memory._repo_label(value) if memory is not None else None
-        return (label == holder_label) if label and holder_label else None
+        # Compare the whole normalized remote, never the basename alone:
+        # candidates arrive pre-filtered by basename, so a basename compare
+        # is always True and same-name/other-remote records would pass.
+        if not holder_git:
+            return None
+        return value == holder_git
     if value.startswith(("id:", "root:", "-")):
         return None
     key = _repo_key(value)
     if key and holder_key:
         return key == holder_key
-    label = _holder_label(value)
-    if label and holder_label:
-        return label == holder_label
+    # A missing key on either side is unknown, not a name mismatch: only a
+    # positively different git-common-dir identity excludes (fail-open).
     return None
 
 
-def _foreign_named_session(row: dict, holder_key, holder_label, memory) -> bool:
+def _foreign_named_session(row: dict, holder_key, holder_label, memory, holder_git=None) -> bool:
     """Whether the record names (in its entities) a known session of another
     repository: a tidy record written from this repository about a foreign
     session's promise is that session's repository's work, not this steward's
@@ -578,7 +616,7 @@ def _foreign_named_session(row: dict, holder_key, holder_label, memory) -> bool:
                     if getattr(session_row, "cwd", None):
                         cwds.add(session_row.cwd)
                     break
-        if len(cwds) == 1 and _same_repository(cwds.pop(), holder_key, holder_label, memory) is False:
+        if len(cwds) == 1 and _same_repository(cwds.pop(), holder_key, holder_label, memory, holder_git) is False:
             return True
     return False
 
@@ -607,6 +645,7 @@ def _open_work(harness: str, session_id: str, observation=None,
     # the session it names) positively belongs to another repository is not
     # offered here (12-11). An origin that cannot be told never hides work.
     holder_key, holder_label = _repo_key(cwd), _holder_label(cwd)
+    holder_git = _holder_git_origin(cwd, holder_key)
     open_rows = []
     for row in rows or ():
         row = row if isinstance(row, dict) else {}
@@ -619,9 +658,9 @@ def _open_work(harness: str, session_id: str, observation=None,
         except Exception:  # noqa: BLE001
             continue
         origin = row.get("cwd_origin") or row.get("repository") or ""
-        if _same_repository(origin, holder_key, holder_label, memory) is False:
+        if _same_repository(origin, holder_key, holder_label, memory, holder_git) is False:
             continue
-        if _foreign_named_session(row, holder_key, holder_label, memory):
+        if _foreign_named_session(row, holder_key, holder_label, memory, holder_git):
             continue
         open_rows.append((row, headline))
     # Work handed to a route whose worker runs now is the route's, not this session's to do:

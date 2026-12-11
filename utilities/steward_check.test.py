@@ -2326,7 +2326,7 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
             ("r4", "unresolved-obligation", "[]", "사용자 결정 대기 묶음: D-5"))
 
     def real_open_work(self, project="proj", env=(), rows=None, observe_role=None,
-                       sessions=None, origins=None):
+                       sessions=None, origins=None, remote=None):
         """``_open_work`` through the real ``session_work.observe`` on a synthetic store; with
         ``observe_role`` (more collector functions), the whole ``_observe_role`` instead.
         ``sessions`` replaces the holder-only registry rows; ``origins`` maps a record
@@ -2338,6 +2338,9 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         store.mkdir()
         (repo / ".git").mkdir(parents=True)
         (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        if remote:
+            (repo / ".git" / "config").write_text(
+                f'[remote "origin"]\n\turl = {remote}\n', encoding="utf-8")
         con = sqlite3.connect(store / "memory.db")
         con.execute("CREATE TABLE records(id TEXT, canonical_id TEXT, scope TEXT, cwd_origin TEXT,"
                     " type TEXT, tags TEXT, links TEXT, artifact_refs TEXT, entities TEXT,"
@@ -2555,6 +2558,34 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         self.assertIn("같은 저장소 미결 작업", text)
         self.assertNotIn("다른 저장소 미결 작업", text)
         self.assertNotIn("다른 세션 미결 작업", text)
+
+    def test_open_work_git_origin_same_name_other_remote_is_not_assigned(self):
+        """A ``git:`` origin is compared by its whole normalized remote, not
+        its basename: candidates arrive pre-filtered by basename, so a
+        basename compare would always match and a same-name repository under
+        another remote would be assigned to this steward."""
+        rows = (("own1", "unresolved-obligation", "[]", "같은 원격 미결 작업"),
+                ("fr1", "unresolved-obligation", "[]", "다른 원격 미결 작업"))
+        work, _ = self.real_open_work(
+            rows=rows, remote="git@github.com:team/proj.git",
+            origins={"own1": "git:github.com/team/proj",
+                     "fr1": "git:github.com/other/proj"})
+        self.assertEqual(work, ["같은 원격 미결 작업"])
+
+    def test_unknown_repository_identity_never_hides_open_work(self):
+        """Fail-open: a named session whose cwd has no git identity anywhere
+        (a deleted linked worktree, a moved clone's subpath) is unknown, not
+        another repository — its record stays assigned."""
+        foreign_sid = "deadbeef" + "0" * 24
+        sessions = [SimpleNamespace(cwd=str(self.tmp / "proj"), harness=HARNESS, session_id=SID),
+                    SimpleNamespace(cwd="/old/place/proj/subdir", harness="claude",
+                                    session_id=foreign_sid)]
+        rows = (("own1", "unresolved-obligation", "[]", "신원 모를 세션의 미결 작업",
+                 [foreign_sid[:8]]),)
+        work, _ = self.real_open_work(rows=rows, sessions=sessions)
+        self.assertEqual(work, ["신원 모를 세션의 미결 작업"])
+        self.assertIsNone(SC._same_repository(
+            "/old/place/proj/subdir", SC._repo_key(str(self.tmp / "proj")), "proj", None))
 
     def test_user_decision_and_finished_records_are_never_assigned(self):
         work, decisions = self.real_open_work()
