@@ -6708,6 +6708,39 @@ class WorkContinuationReceiptTest(unittest.TestCase):
                 self.assertNotIn("Continue the existing work with its exact handle:", notice)
                 self.assertNotIn("capability-route.py start", notice)
 
+    def test_blocked_owner_delivered_body_without_blocker_line_stays_a_match_variant(self):
+        # Delivery recovery matches an already-sent body against
+        # completion_match_followups. A BLOCKED owner's delivered body (the
+        # blocked_owner_followup text) predates the blocker line added for
+        # depth-2 children; the line must not push that body out of the
+        # variants, or recovery cannot recognize it (duplicate injection,
+        # an ACKed queue entry never reclaimed).
+        root = self.path.parent
+        reports = root / "reports"
+        reports.mkdir(exist_ok=True)
+        report = reports / "owner-report.md"
+        report.write_text("The person must choose the policy.\n")
+        log = root / "owner.jsonl"
+        log.write_text(json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+            "text": f"artifact: {report}\nverdict: BLOCKED\nblocker: Choose the policy."}}) + "\n"
+            + json.dumps({"type": "turn.completed"}) + "\n")
+        receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked",
+                                        artifact_root=str(reports), log_file=str(log))
+        delivered = JOIN._completion_work_followup(receipt, jobs=str(self.jobs))
+        self.assertNotIn("Blocker reported by", delivered)
+        variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+        self.assertIn(delivered, variants)
+        self.assertEqual(variants[0], delivered)
+        # Answered (a correction is retained): the delivered unanswered body
+        # still matches through the ignore_answer variant, and the answered
+        # current body carries no blocker line either.
+        with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
+            answered_current = JOIN._completion_work_followup(receipt, jobs=str(self.jobs))
+            answered_variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+        self.assertNotIn("Blocker reported by", answered_variants[0])
+        self.assertIn(answered_current, answered_variants)
+        self.assertIn(delivered, answered_variants)
+
     def test_runtime_exit_and_capacity_notices_keep_the_original_start_text(self):
         from parent_next_directive import resume_command
         expected = (

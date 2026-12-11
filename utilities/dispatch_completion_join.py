@@ -1341,7 +1341,17 @@ def _child_blocker_line(jobs: str, child) -> str:
     """`Blocker reported by <attempt>: <why>`, the blocker line of a BLOCKED child's own final handoff, read
     from its log as the next round's worker reads it and escaped/bounded like a PASS note; "" when none or unreadable."""
     try:
-        meta = exact_attempt_row(Path(jobs), child["attempt_id"]).metadata
+        row = exact_attempt_row(Path(jobs), child["attempt_id"])
+        meta = row.metadata
+        # A BLOCKED owner's notice body predates this line and delivery recovery
+        # matches already-sent bytes against completion_match_followups, whose
+        # legacy variant omits that body; adding the line would leave no variant
+        # equal to what main delivered. Mirror blocked_owner_followup's owner/note
+        # gate, without its corrections sub-gate: answered or not, both pre-line
+        # bodies (the blocked-owner text and the generic handle) must reproduce.
+        if (row.status == "done" and meta.get("worker_type") == "owner"
+                and meta.get("note") == "dead-worker-blocked"):
+            return ""
         view = (inspect_terminal_log(meta.get("log_file")) or {}) if readable_result(meta) == "BLOCKED" else {}
         blocker = str(view.get("blocker") or "").strip()
         if view.get("verdict") != "BLOCKED" or blocker in {"", "-", "none"}:
