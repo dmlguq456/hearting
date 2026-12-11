@@ -818,10 +818,15 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
             path.resolve(strict=True).relative_to(artifact_root.resolve(strict=True))
         except (OSError, ValueError) as exc:
             raise SourceSubjectError("review-artifact-input-outside-root", name) from exc
-        data, identity = _read_absolute_regular(path)
         logical = "sealed-input/" + name
-        files[logical] = {"path": logical, "kind": "file",
-                          "mode": stat.S_IMODE(identity[2]), "content_sha256": _sha(data)}
+        if name.endswith("/**") and path.is_dir() and not path.is_symlink():
+            # Compose seals a directory input as its folder: list the files in
+            # it like a selector does, so an empty folder lists none.
+            visit(path, logical[:-3], logical[:-3])
+        else:
+            data, identity = _read_absolute_regular(path)
+            files[logical] = {"path": logical, "kind": "file",
+                              "mode": stat.S_IMODE(identity[2]), "content_sha256": _sha(data)}
         observed_inputs.append(name)
 
     def normalized_scope(scope: str) -> str:

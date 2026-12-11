@@ -964,6 +964,13 @@ def frame_selection_pins(decision, artifact_root) -> dict:
         return {}
 
 
+def next_leg_selection_pins(route, decision, artifact_root) -> dict:
+    """Fill targets missing from the preceding leg with the approved frame's pins."""
+    from route_authority import selection_pin_rows
+
+    return {**frame_selection_pins(decision, artifact_root), **selection_pin_rows(route)}
+
+
 def compose_argv(leg, *, context, route_plan_arg, parent_cycle, slug, pins=None) -> list:
     """The `capability-route.py compose --start` argv for one leg: run as printed, it seals and starts."""
     argv = [sys.executable, entrypoint(ROOT, "utilities/capability-route.py"), "compose", "--start", "--slug", slug,
@@ -1007,9 +1014,7 @@ def project_next_leg(route, completed_cycle_id):
         if not Path(context["prompt_file"]).is_file():
             return None
         leg = binding["legs"][index]
-        # The leg's pins in force; a leg sealed before pins reached legs takes its frame's.
-        from route_authority import selection_pin_rows
-        pins = selection_pin_rows(route) or frame_selection_pins(binding["record"]["decision"], root)
+        pins = next_leg_selection_pins(route, binding["record"]["decision"], root)
         argv = compose_argv(
             {**leg, "cwd": leg_cwd(leg, route["cwd"], base_cwd=context["cwd"])},
             context={**context, "campaign_key": route.get("campaign_key") or context.get("campaign_key")},

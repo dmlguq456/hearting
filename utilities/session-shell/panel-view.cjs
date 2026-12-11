@@ -13,12 +13,17 @@ const RULE_PEAK=5,RULE_FADE=4,RULE_SCAN=26,RULE_REST=10,BORDER_LIT=1;
 // its place on a cosine (stopping at each end, the fastest in the middle), 0 is the old steady speed, between
 // them a mix of the two.
 const RULE_EASE=1;
+// 12-08 (the person: "아.. scanner는 과도하게 은은해서 사람눈에 도는게 보이지도 않는데 좀 고쳐야겠네"; the person picked 안 1, "마루를 또렷하게"): the wave's
+// trough keeps the still frame's gray itself (WAVE_FLOOR 0: never lit off it) and only the crest shows, narrower and
+// brighter now (WAVE_PEAK 3), passing round once every WAVE_LAP frames (40 = 4 s).
 // `scanners`: a wide wave flows round the frame clockwise, no edge anywhere: WAVE_COUNT waves share
 // the frame (fewer where one would be narrower than WAVE_MIN cells), one place rises and falls once
-// every WAVE_LAP frames (56 = 5.6 s), in WAVE_STEPS shades in 24-bit color (the face's four in 256
+// every WAVE_LAP frames (40 = 4 s), in WAVE_STEPS shades in 24-bit color (the face's four in 256
 // colors; fewer on a narrow wave, so two neighbouring cells never differ by more than one), its
-// darkest WAVE_FLOOR of the way from the still frame's gray to the brightest (never out).
-const WAVE_COUNT=3,WAVE_LAP=56,WAVE_STEPS=10,WAVE_FLOOR=0.3,WAVE_MIN=24;
+// trough at the still frame's gray (WAVE_FLOOR 0: never lit off it) and its crest the brightest
+// (never out), sharpened by WAVE_PEAK. In 256 colors the trough is the face's own frame gray and
+// the crest alone climbs the ramp: the same shape as 24-bit, a bright blob over a gray border.
+const WAVE_COUNT=3,WAVE_LAP=40,WAVE_STEPS=10,WAVE_PEAK=3,WAVE_FLOOR=0,WAVE_MIN=24;
 // `border` (#1639): one bright arc, BORDER_ARC of the frame long, round once every BORDER_LAP frames.
 const BORDER_ARC=1/4,BORDER_LAP=60;
 // 11-16 (panel polish 1116, the person on v4.40.0: "점멸은 안하는데"): what waits for the person's answer blinks
@@ -27,8 +32,8 @@ const BORDER_ARC=1/4,BORDER_LAP=60;
 const WAIT_BLINK=10;
 // 11-16 (the person: "최대 5개 정도로 늘리고, 그전에 원래 형식으로 돌려"): MESSAGES shows the newest MESSAGES_MAX
 // messages at most, each its head row and its first line (spec rule 31). 11-20 (the person: "대신 MESSAGE도 최대 3개 정도로
-// 다시 줄이고"): three at most.
-const MESSAGES_MAX=3;
+// 다시 줄이고"): three at most. 12-02 (the person: "요청에서 메시지도 마찬가지 맥락으로"): five in the requests tab, each on up to two rows.
+const MESSAGES_MAX=3,MESSAGES_TAB=5;
 // 11-20 (the person: "REPO에 엮어서 구분을 하나 더 두는게 맞을듯" / "REPO ---- SESSION ----"): the panel beside the native area has two groups: REPO
 // (the repository's: its row, GIT, PEERS) and SESSION (this session's: MODEL, CTX, TITLE, NOW, QUESTIONS, the route box, MESSAGES, MEM; 11-27: CTX ends MODEL's row). Each group's head
 // is one row `REPO ────` / `SESSION ────`. REPO's head is the REPO row itself (`REPO hearting · wt 12 ────`, no row more). SESSION's head stands
@@ -40,12 +45,13 @@ const MESSAGES_MAX=3;
 // Every row a press opens ends in that one `›`. The line between CTX and TITLE is gone; `rule motion`'s light runs over the SESSION head's rule alone. Short of rows the SESSION head takes MODEL's value
 // and row (`SESSION Opus 5.5 xhigh ───`), so the rows give way in the order and at the heights they did. What a row shows is cut by the old rule in the cells the indent leaves.
 // 11-26 (panel B, the person's pick; `core/references/session-shell.md`, *Two groups*): beside the native area the REPO group is the one REPO row
-// (`REPO   trial (main ↑2 ↓5)  wt 12`, the Git words in parentheses; no GIT row), PEERS, `STATUS 5 ›` alone and the BACKLOG head with the items the person
-// ranked; the SESSION head is one rule without a word; one still rule stands over RESOURCES (over USAGE where the equipment is folded); a message is
+// (`REPO   trial (main ↑2 ↓5)  wt 12`, the Git words in parentheses; no GIT row), PEERS, `STATUS 5 ›` alone and the BACKLOG head with the items the backend
+// chose; the SESSION head is one rule without a word; one still rule stands over RESOURCES (over USAGE where the equipment is folded); a message is
 // one row with its time at the right end. The rows are still allotted by the forms before B (`heldRows`), so nothing else moves (the pool, below).
 // 11-16 (the person: "메모리도 메시지랑 같은 맥락이야"): MEM shows the newest MEM_MAX records at most, each its
 // dim head row and its headline on up to two rows (spec rule 46 (b)). 11-18 (the person: "MEM는 최대 최근 3개만 띄워도 되겠다"): three at most.
-const MEM_MAX=3;
+// 12-02 (records tab; the person: "기록에 MEM, Backlog 같은거는 좀 5줄 정도"): MEM and the BACKLOG items five at most again.
+const MEM_MAX=5,BACKLOG_MAX=5;
 // 11-27 (MEM's kinds, "세 무리"): the backend's group of a record's kind (`session_panel.memory_group`) as the style its kind word takes: a work-style
 // preference the request zone's teal, another kind a worker's guidance may come from the dispatch zone's violet, the rest dim as before.
 const MEM_GROUP_KEYS={work:'zone_request',guide:'zone_dispatch'};
@@ -64,8 +70,9 @@ const FACES={
     working:150,idle:186,blocked:174,dead:210,done:150,steward:[219,132],
     // Spec rule 47: the moving frame's tones (the values at the top). The running frame's shades,
     // brightest first (the session spinner's vanilla, the running frame's color) down to the one
-    // beside the neutral frame gray (`border`'s arc, `rule`'s lit frame, `scanners`' wave in 256
-    // colors); the wave's two ends in 24-bit color (the still frame's gray, the brightest); the head
+    // beside the neutral frame gray (`border`'s arc, `rule`'s lit frame; 12-08 the `scanners` wave
+    // keeps the gray itself in its trough and climbs these steps only at its crest); the wave's two
+    // ends in 24-bit color (the still frame's gray, the brightest); the head
     // rule's light, dimmest first (11-16, the person: "너무 과하게 은은해서 보이지도 않음": no longer the lit
     // frame's own vanilla, whose khaki steps sank beside it, but the gray ramp from the still rule's gray up
     // to a head a step brighter than the body text, in even steps); a waiting frame's reds, brightest first
@@ -151,7 +158,9 @@ function orbitTone(part,F,colors,harness=''){
   if(part.tone==='arc')return R.orbit[Math.max(0,Math.min(R.orbit.length-1,part.level))];
   if(part.tone==='scan')return R.scan[Math.max(0,Math.min(R.scan.length-1,part.level-1))];
   if(part.tone==='wave'){const [lo,hi]=R.waveRGB,q=Math.max(0,Math.min(1,part.level));
-    return colors>256?mix(lo,hi,WAVE_FLOOR+(1-WAVE_FLOOR)*q):R.orbit[Math.round((1-q)*(R.orbit.length-1))];}
+    // 12-08: in 24-bit the trough (0) is the still frame's gray itself; in 256 colors it is the
+    // face's frame gray (the same step), and the crest alone climbs the ramp.
+    return colors>256?mix(lo,hi,WAVE_FLOOR+(1-WAVE_FLOOR)*q):q>0?R.orbit[Math.round((1-q)*(R.orbit.length-1))]:F.frame;}
   const steps=part.steps,k=part.step;
   if(colors>256&&steps>1){
     const f=(Math.cos(Math.PI*k/(steps-1))+1)/2,[hi,lo]=F.breathRGB;
@@ -284,13 +293,17 @@ function blinkCells(rows,measure,clean,first=0,last=rows.length){
 function orbitHead(tick,cells,start){return mod(start+Math.floor(Math.trunc(tick)*cells/BORDER_LAP),cells);}
 function orbitShade(behind,length){return behind<length?Math.min(BORDER_SHADES-1,Math.floor(behind*BORDER_SHADES/length)):-1;}
 // `scanners`: how many waves a frame of `cells` cells carries, the shades a wave of that width keeps
-// (one shade at most between neighbouring cells: the brightness climbs at most 1.3π/width a cell), and
-// a cell's level (0..1, in those shades) at a frame: (½ + ½ cos 2π(place/cells · waves − frame/WAVE_LAP))^1.3.
+// (one shade at most between neighbouring cells: the brightness climbs at most WAVE_PEAK·π/width a
+// cell), and a cell's level (0..1, in those shades) at a frame:
+// (½ + ½ cos 2π(place/cells · waves − frame/WAVE_LAP))^WAVE_PEAK.
 function waves(cells){return Math.max(1,Math.min(WAVE_COUNT,Math.floor(cells/WAVE_MIN)));}
-function waveSteps(cells,most){return Math.max(1,Math.min(most,Math.floor(cells/waves(cells)/(1.3*Math.PI))));}
+function waveSteps(cells,most){return Math.max(1,Math.min(most,Math.floor(cells/waves(cells)/(WAVE_PEAK*Math.PI))));}
 function waveLevel(at,tick,cells,steps){
-  const u=.5+.5*Math.cos(2*Math.PI*(at/cells*waves(cells)-Math.trunc(tick)/WAVE_LAP));
-  return Math.round(Math.pow(u,1.3)*steps)/steps;
+  // The lap is the period: the tick first drops its whole laps, so a frame `WAVE_LAP` on paints the same
+  // double as that frame (a cell on a rounding edge reads the same shade both times).
+  const t=Math.trunc(tick)%WAVE_LAP;
+  const u=.5+.5*Math.cos(2*Math.PI*(at/cells*waves(cells)-t/WAVE_LAP));
+  return Math.round(Math.pow(u,WAVE_PEAK)*steps)/steps;
 }
 // `rule`: the light over an `n`-cell head rule: where its middle stands at a frame (null while the
 // dark rule rests), its shade at cell `i` (5 the brightest, 0 none), and the next frame it looks
@@ -320,9 +333,47 @@ function change(value,key,step){
   const bounds={side_width:[32,80,1],bottom_rows:[8,20,1],side_min_columns:[80,1000,10]},[lo,hi,n]=bounds[key];
   return {...value,[key]:Math.max(lo,Math.min(hi,value[key]+step*n))};
 }
-function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',folded=false,resourcesOpen=false}){
+// 11-30: the route box's request zone shows this many requests at most (the rest fold to `+N`).
+const REQUEST_KEEP=3;
+// 12-08: the SHELL box shows this many commands at most (the rest count as `↓ N more`; the popup lists them all).
+const SHELL_MAX=5;
+// A request this session has to answer: a received one still open.
+const owedRequest=q=>q.side==='in'&&(q.state==='open'||q.state==='partial');
+// 12-01 (panel tabs; the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures): beside
+// the native area the middle of the panel is one of three tabs: `work` (the routes; 12-02: no request, each zone a box of its own, below),
+// `requests` (every request in one box, `N REQUESTS`, then MESSAGES) and `records` (STATUS, BACKLOG and MEM under
+// QUESTIONS; the head no longer lists them). The head (the session, REPO, PEERS, MODEL, the failure row, TITLE, NOW), the tab row,
+// QUESTIONS, RESOURCES, USAGE and the last row stand in every tab. A tab is only what this one projection passes on before the rows are
+// laid out, so one height ladder serves every tab. The window holds the tab (the host's, never saved, `work` in a new one); a press on a
+// tab's name changes it, nothing else does. The bottom layout and the folded strip have no tabs.
+const TABS=['work','requests','records'];
+// The rows the frame leaves the middle at least (a shorter window gives the frame's own rows first).
+const TAB_MIDDLE=8;
+// 12-02 (the yield made light): the other tabs' answer to whether the frame's three rows let their middles stand larger (`render`), kept with
+// all it was asked with but the beat's `frame`, which moves no row (colors and one-cell glyphs): a blink or a spinner's redraw asks no tab
+// again; any other change asks afresh. Only this renderer keeps it (a window taken over asks again).
+let yielded={};
+// 12-08: the other tabs' empty rows, for the folded RESOURCES section's further rows (`resourceMore`), kept the same way.
+let roomed={};
+function tabView(tab,model,on){
+  if(!on)return {model,tabs:false,requestKeep:REQUEST_KEEP,foldAction:'popup:MESSAGES'};
+  tab=TABS.includes(tab)?tab:'work';
+  const owed=(Array.isArray(model.requests)?model.requests:[]).filter(q=>q&&typeof q==='object'&&owedRequest(q)).length;
+  // 12-02 (the person: "작업도 개수를 옆에 적어도 될것 같고"): the work tab's count is the route box head's (`4 ROUTE`, or its label's `route 3`).
+  const routes=Array.isArray(model.routes)?model.routes:[],counted=routes.slice(0,Math.max(0,model.route_count??routes.length)).length;
+  const work=counted?(Number.isInteger(model.route_total)&&model.route_total>=counted?model.route_total:counted):+(/^route (\d+)/.exec(String(model.route_label||'').trim())||[0,0])[1];
+  const base={...model,status_doc:undefined,backlog_doc:undefined,board_doc:undefined},noRoutes={routes:[],route_count:0,route_total:0,route_label:''};
+  const view={tabs:true,tab,owed,work,middle:TAB_MIDDLE};
+  if(tab==='requests')return {...view,model:{...base,...noRoutes,memory_items:[],memory:[]},requestKeep:Infinity,requestsBox:true};
+  if(tab==='records')return {...view,model:{...base,...noRoutes,requests:[],messages:[]},records:{status:model.status_doc,backlog:model.backlog_doc,board:model.board_doc}};
+  // 12-02 (the person: "그 request가 1개만 보일거면 굳이 여기에 왜 넣지..?", then "작업 탭에서 뺌"): the work tab shows no request; they
+  // live in the requests tab, and the tab row's `요청 N` tells of the ones to answer.
+  return {...view,model:{...base,requests:[],messages:[],memory_items:[],memory:[]}};
+}
+function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',folded=false,resourcesOpen=false,tab='work'},fromTab=false){
   // Spec rule 49 (c): a folded panel is the strip under the native area, in every placement.
   folded=folded===true&&!settings;
+  const view=tabView(tab,model,!!side&&!folded&&!settings);model=view.model;
   width=Math.max(folded?1:12,width);height=Math.max(folded?1:4,height);
   const cfg={...defaults,...configuration};
   const labels=model.labels||{},styles=model.styles||{},t=(k,f)=>labels[k]||f;
@@ -632,7 +683,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // sent for it (`●`); every other state keeps the backend's glyph.
   const routeGlyph=(r,h)=>{const g0=r.paint?.glyph||text('·'),g=r.kind==='blocked'?{...g0,text:'◑'}:g0;if(live(r))return h&&Number.isInteger(h.foreground)?harnessSpin({...g,...spinGlyph},h):zonePaint(r,{...g,...spinGlyph,role:'state:working'});return zonePaint(r,{...g,role:'state:'+(r.kind==='done'&&r.outcome_key==='g_dead'?'dead':r.kind||'idle')});};
   // A finished route's row leads its title with the result word (`FAIL · title`), so a cut title keeps it.
-  const titleOf=(r,fallback='·')=>[...(r.kind==='done'&&r.outcome?[text(r.outcome,r.outcome_key||'lvl_g'),text(' · ','dim')]:[]),...line(r.title||fallback,'loc_repo')];
+  // (12-07: with no title the result word stands alone, and no `·` follows it.)
+  const titleOf=(r,fallback='·')=>{const won=(r.kind==='done'||r.kind==='dead')&&r.state==='done'&&r.outcome?[text(r.outcome,r.outcome_key||'lvl_g')]:[],name=r.title||(won.length?'':fallback);
+    return [...won,...(won.length&&name?[text(' · ','dim')]:[]),...(name?line(name,'loc_repo'):[])];};
   const join=(groups,sep=' · ')=>groups.filter(g=>g&&g.length).flatMap((g,i)=>i?[text(sep),...g]:g);
   const asking=!!model.answerable;
   if(settings){
@@ -791,7 +844,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       for(let keep=total;keep>=1;keep--){const row=build(keep);if(size(row)<=room)return row;}
       return cut(build(1),room);
     };
-    // (11-26, panel B: STATUS lists nothing and BACKLOG lists the ranked items in the state-first form: `listHeadOf` and `backlogLine`, below.)
+    // (11-26, panel B: STATUS lists nothing and BACKLOG lists the items the backend chose in the state-first form: `listHeadOf` and `backlogLine`, below.)
     // 11-15 (the person: "현황은 REPO 옆에 버튼을 만드는게 나을거 같은데"), 11-20 ("현황은 미리보기 없이 버튼만 만들자"), 11-21 (the person: "버튼을 REPO의 아래에
     // 각각을 두고 +? 숫자 띄우고 백로그랑 현황을 나열하자" / "각각 3줄 정도씩 목록으로 만들고 추가분을 +? 형식으로"): beside the native area the REPO group ends in a STATUS
     // part and a BACKLOG part, each a section head (` STATUS +2        ›`, one cell in, no rule, a press opens that popup) and its first three items (one row each; a press
@@ -906,7 +959,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       {const peerParts=peerRow(inner-IND-labelWidth);if(peerParts.length){gitRows.add(top.length);top.push(labelled('PEERS',peerParts));}}
       // 11-21: the STATUS and BACKLOG parts: each a head and its items (what a part shows is chosen after the layout, below).
       // 11-26 (panel B; the person: "STATUS는 그냥 버튼만 만들고 목록은 없애는게 좋겠어. 백로그는 사용자가 말한 우선순위로 최대 3개 정도만 띄우고"): STATUS is
-      // its head alone, `STATUS 5 ›`, at every size; BACKLOG its head and the items the backend chose by the person's priority (three at most). The rows
+      // its head alone, `STATUS 5 ›`, at every size; BACKLOG its head and the items the backend chose (12-03: the person's priority, then the newest; three at most). The rows
       // the items took before B are held as they were (STATUS's first three items, BACKLOG's first three, as many as the document has), so the rest
       // of the panel keeps its rows; the BACKLOG items stand on those held rows (below, `held`).
       for(const [name,doc] of [['STATUS',statusDoc],['BACKLOG',backlogDoc]]){
@@ -979,8 +1032,35 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         if(rows.length>kept.length){const last=kept.length-1,fit=clip(kept[last],inner-IND-1);kept[last]=[...fit.parts,text('…',key)];}
         top.push(...kept.map(r=>[pad(IND),...r]));
       }
+      // 12-01 (panel tabs): the tab row, `작업 │ 요청 2 │ 기록`, under NOW; the count after `요청` is the requests this session has to answer
+      // (none: no number). A press on a name shows that tab.
+      // 12-02: `작업 4 │ 요청 2 │ 기록`, the work tab's routes after `작업` (its press reaches the number); short of cells that count goes first.
+      // 12-02 (the person: "작업 요청 기록 탭이 좀 더 누르고 싶게"; the mixed form): no tab is dim, the shown one bold; the count to answer
+      // in the question's rose, bold, whichever tab shows; a green `•` after `요청` while messages came since the person's last input
+      // (`messages_new`; short of cells it goes after the work count, the count to answer stays). The row under it, the empty row before, is
+      // a rule as long as the tab row: `━` under the shown tab's press cells, the frame's `─` under the rest; still one of the empty rows
+      // (`spacers`, the first to go), and a press on it is the tab row's.
+      if(view.tabs){
+        const words=[t('tab_work','작업'),t('tab_requests','요청'),t('tab_records','기록')],plain=model.no_color===true||cfg.theme==='mono';
+        const tabRow=(work,dot)=>{const parts=[pad(IND)],spans=[];let at=IND;
+          TABS.forEach((name,i)=>{
+            if(i){parts.push(text(' │ ','dim'));at+=3;}
+            const look={...text(words[i]+(i===0&&work?' '+work:'')+(i===1&&view.owed?' ':''),'loc_repo'),...(name===view.tab?{bold:true}:{dim:false})};
+            const word=[look,...(i===1&&view.owed?[{...text(String(view.owed),'g_blocked'),role:'accent',bold:true,dim:false}]:[]),
+              ...(i===1&&dot?[{...text('•','lvl_g'),dim:false,bold:plain}]:[])],w=word.reduce((n,p)=>n+measure(p.text),0);
+            spans.push({left:Math.max(0,at-1),right:at+w,action:'tab:'+name});parts.push(...word);at+=w;
+          });
+          return {parts,spans,at};};
+        const dot=model.messages_new>0;
+        let made=tabRow(view.work,dot);if(made.at>inner&&view.work)made=tabRow(0,dot);if(made.at>inner&&dot)made=tabRow(0,false);
+        const spans=made.spans.map(s=>({...s,right:Math.min(s.right,inner-1)})).filter(s=>s.left<inner),shown=spans.find(s=>s.action==='tab:'+view.tab);
+        const end=Math.min(inner,made.at+1),l=shown?shown.left:end,r=shown?shown.right+1:end;
+        topActions.set(top.length,spans);top.push(cut(made.parts,inner));
+        spacers.add(top.length);topActions.set(top.length,spans);
+        top.push([{...text('─'.repeat(l),'dim'),role:'frame'},{...text('━'.repeat(r-l),'loc_repo'),dim:false},{...text('─'.repeat(end-r),'dim'),role:'frame'}].filter(p=>p.text));
+      }
       // One empty row parts the metadata from the content below it (a session with no content has none).
-      if(content){spacers.add(top.length);top.push([]);}
+      else if(content){spacers.add(top.length);top.push([]);}
     }else{
       // The bottom layout has few rows: the metadata row (or rows) first, then one
       // content row; the row break parts them (no rule).
@@ -1137,10 +1217,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // requests at most, in this order: the ones this session has to answer (a received one still open), then the ones that just
     // brought news (a sent one answered, refused or withdrawn in the last 15 minutes: the backend's `news`), then the rest as the backend
     // lists them. The others count as `+N` on the zone's rule or lower border, a press opens MESSAGES.
-    const REQUEST_KEEP=3;
-    const requestPriority=q=>q.side==='in'&&(q.state==='open'||q.state==='partial')?0:q.side==='out'&&q.news===true?1:2;
+    // (12-01, panel tabs: the requests tab keeps them all; 12-02: the work tab shows none.)
+    const requestPriority=q=>owedRequest(q)?0:q.side==='out'&&q.news===true?1:2;
     const requestOrder=[...requestList].sort((a,b)=>requestPriority(a)-requestPriority(b));
-    const requestShown=requestOrder.slice(0,REQUEST_KEEP),requestHidden=requestOrder.length-requestShown.length;
+    const requestShown=requestOrder.slice(0,view.requestKeep),requestHidden=requestOrder.length-requestShown.length;
     // Under the route (`side:false`) a unit a worker called is a row of its own under its caller's, in the same columns: it is a
     // route-shaped row (its title two cells in, its kind, its time) that no count of routes holds. Its cells count in the columns' widths.
     const workersAll=r=>Array.isArray(r.workers_live)?r.workers_live.filter(w=>w&&typeof w==='object').slice(0,8):[];
@@ -1266,7 +1346,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const room=avail-(3+widths[level]);
         if(room>=Math.min(longest,10))return {level,width:widths[level],title:Math.min(longest,room),kinds,top:level===order[0]};
       }
-      return {level:''};
+      // No stage form fits: `folded` shares the title and the stage text by these two widths, made once for the box (each row measured every route again).
+      return {level:'',longest,stage:C.width(third)};
     };
     // The bottom rows' columns are one set for the box. The doer column is as wide as the routes' harness, model and effort (a
     // unit's name counted only where every route of the box is a unit route). Where a unit route is drawn among other routes its
@@ -1322,7 +1403,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         // The time of a called row is cut to the width the routes' times leave.
         const stamp=r.elapsed?calledRow&&measure(r.elapsed)>C.elapsed?fit([text(r.elapsed)],C.elapsed):[text(r.elapsed)]:[];
         // The title column is as wide as the routes' make it; a called row's two cells in are never wider than it (the bars stay).
-        const avail=inner-(2+3+ow+3+gw+3+1+C.elapsed),titleWidth=plan.level?plan.title:Math.min(C.width(titleCols),Math.max(6,avail-C.width(third),Math.floor(avail/2)));
+        const avail=inner-(2+3+ow+3+gw+3+1+C.elapsed),titleWidth=plan.level?plan.title:Math.min(plan.longest,Math.max(6,avail-plan.stage,Math.floor(avail/2)));
         const shift=calledRow?Math.min(ind,titleWidth):ind,row=calledRow?[text(' '.repeat(shift)),routeGlyph(r,p.harness),text(' ')]:lead;
         if(plan.level){
           const at=C.set.indexOf(r),kind=at>=0?plan.kinds[at]:kindCell(r),cell=kind?kind[plan.level]:[],name=fit(titleOf(r),plan.title-shift);
@@ -1356,7 +1437,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // Spec rule 22: each line keeps its own role, so a shade colors it without a dim on top.
     // Spec rule 25: a route's state stays inside the route box. A failed current route
     // turns the box line to the failure color; a running one pulses `route N` (below).
-    const failedRoute=!stale&&shown.some(r=>r.kind==='dead');
+    const failedRoute=!stale&&shown.some(r=>r.kind==='dead'&&r.state!=='done');
     const tone={route:failedRoute?{key:'g_dead',role:'route-dead'}:{key:'plain',role:'route'},messages:'dim'};
     const L=(v,k)=>typeof k==='object'?{...text(v,k.key),role:k.role,...(k.blink?{blink:true}:{})}:text(v,k);
     const box=4;
@@ -1731,7 +1812,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const routeRows=[];
     within(()=>{
       for(const r of listed){
-        const key='popup:ROUTE:'+r.id,title=titleOf(r),glyph=[routeGlyph(r),text(' ')];
+        const key='popup:ROUTE:'+r.id,title=titleOf(r),glyph=[routeGlyph(r),text(' ')],first=side?headRow(r):null;
+        // 12-07: a route with no words (a direct record opened without a task) has no row of `·` under its kind line.
+        const bare=!!first&&!titleOf(r,'').length;
         // Spec rule 36 (c): the title takes at most two rows, the second ending in `…`.
         // 11-30 (review of #2028): a route that records no kind has no first line of the kind's to end with its time, so the time ends
         // its title's first row, and the cells it takes are set aside before the title is fitted (no row of its own for it).
@@ -1756,10 +1839,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const boxed=!open&&place?boxedWorkers(r,workers.length):null;
         const running=stages.find(stage=>stage.current||stage.mark==='✕');
         const session=side&&!open?ownerSession(r,supervising,!!boxed?.closed):null;
-        routeRows.push({zone:r.zone==='direct'?'direct':'dispatch',parts:folded(r),two:side,bnow:side?null:nowRow(leadPaint(r),r.kind,2),first:side?headRow(r):null,
+        routeRows.push({zone:r.zone==='direct'?'direct':'dispatch',parts:folded(r),two:side,bnow:side?null:nowRow(leadPaint(r),r.kind,2),first,
           session,
           stampTail,
-          names,name:[cut(title,inner-2-aside)],glyph,place,action:key,kind:r.kind,
+          names:bare?[]:names,name:bare?[]:[cut(title,inner-2-aside)],glyph,place,action:key,kind:r.kind,
           // The stage name blinks while the stage line stands and a stage runs; else the first line's dot does.
           stageBlinks:!!place&&live(r)&&running&&running.mark==='●',
           calledRows:side?null:(calledBottom.get(r)||[]).map(c=>folded(c)),calledCount:flatCalled(r).length,
@@ -1784,8 +1867,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // An open route count pulses on the shared beat while one of them runs (Fleet's g_work/g_work_off).
     const running=shown.some(live);
     // 11-17 (route zones): the box's title is the route count alone (the requests are a zone of the box, not a tab);
-    // a box with requests and no route reads `ROUTE`.
-    const routeHead=shown.length?[running?pulse(upper('route '+total)):text(upper('route '+total),'g_idle')]:label?[text(label,'g_idle')]:requestList.length?[text(upper('route'),'g_idle')]:[];
+    // a box with requests and no route reads `ROUTE`. (12-01: the requests tab's box is the requests alone, `17 REQUESTS`, as QUESTIONS' title.)
+    const routeHead=view.requestsBox?(requestList.length?[text(String(requestList.length),'loc_repo'),text(' '),{...text('REQUESTS','dim'),role:'title'}]:[]):shown.length?[running?pulse(upper('route '+total)):text(upper('route '+total),'g_idle')]:label?[text(label,'g_idle')]:requestList.length?[text(upper('route'),'g_idle')]:[];
     const routeTitle=routeHead.length?routeHead:null,routeTitleAlt=[];
     const routeChecking=!routeRows.length&&label?[{parts:[text(t('checking','Checking'))],action:'popup:ROUTE'}]:[];
     // The route box's own steps short of rows (below): its title's second rows (`keepMulti`), the
@@ -1868,7 +1951,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const move=(i,d)=>{sum+=d*sizes[i];const c=(zones.get(list[i].zone)||0)+d;if(c)zones.set(list[i].zone,c);else zones.delete(list[i].zone);};
       for(let i=0;i<list.length;i++){
         move(i,1);if(i>=routeLimit)move(i-routeLimit,-1);
-        if(i>=routeLimit-1)most=Math.max(most,sum+(rule?zones.size:0));
+        if(i>=routeLimit-1)most=Math.max(most,sum+(rule?zones.size*(zoneBoxes()?2:1):0));
       }
       return most;};
     // 11-17 (route zones, the person: "나로 하고 direct / 그 아래는 dispatch 라고 쓰고, 다시 그 아래에 request"): a named rule
@@ -1876,9 +1959,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // content rows give way first (the steps below); a zone's rule stays as long as one row of that zone shows, in a box
     // scrolled to fewer routes too. Only when even one route with its rule does not fit, and the box would go whole, the
     // rules go (the last step before the box itself: a route without its name rather than no route).
-    let keepRouteRule=true;
+    let keepRouteRule=!view.requestsBox;
     const routeRule=()=>keepRouteRule&&routeRows.length>0;
-    const routeBox=()=>kept.ROUTE?2+(routeRows.length?routeWindows():routeChecking.length):0;
+    // 12-02 (the person: "그 direct / dispatch / request를 각각의 박스 혹은 구역으로 나누는것을 이제 고려해도 되지 않나", then "안 1 · 상자 셋" on
+    // the pictures): in the work tab each zone with rows is a box of its own, its count and name on its top line (`╭─ 2 DIRECT ── ›─╮`), where
+    // the rules would stand. Its two borders take the rows one box's two borders and the two rules take, and one zone alone takes one row
+    // less, so no step gives way for them; where the rules go (above) the zones go back into the one box (`5 ROUTE`) as they did.
+    const zoneBoxes=()=>view.tab==='work'&&routeRule();
+    const routeBox=()=>kept.ROUTE?(zoneBoxes()?0:2)+(routeRows.length?routeWindows():routeChecking.length):0;
     // 11-27 (the person: "dispatch랑 request 구분줄에 은은하게 동일 컬러로 해주라. 서로 구분이 약간 잘 안되고 있어서"): the rule's
     // line (the `─` before the name and the run after it; the blanks keep their dim) is the zone's hue one rung down (`zoned_<zone>`, dim), the name the lit
     // hue it was, so two zones' rules no longer read as one gray line; where no hue is shown (mono, NO_COLOR, under 256 colors)
@@ -1890,10 +1978,16 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const room=Math.max(0,inner-box),head=[zoneLine('─',zone),{...text(' ','dim'),role:'messages'},{...text(zone,'zone_'+zone),role:'zone'},text(' ')];
       const tail=more>0?[text(' '),text('+'+more,'loc_repo'),text(' '),zoneLine('─',zone)]:[];
       const end=size(head)+size(tail)+1<=room?tail:[];
-      return boxRow({parts:[...head,zoneLine('─'.repeat(Math.max(0,room-size(head)-size(end))),zone),...end],...(end.length?{action:'popup:MESSAGES'}:{})},key);
+      return boxRow({parts:[...head,zoneLine('─'.repeat(Math.max(0,room-size(head)-size(end))),zone),...end],...(end.length?{action:view.foldAction}:{})},key);
     };
+    // A zone box's head counts its zone's routes as the one box's head counts them all (a recent result kept after them is not counted), in
+    // that head's state color, pulsing on the shared beat while a route of the zone runs.
+    const inZone=(r,zone)=>(r&&r.zone==='direct'?'direct':'dispatch')===zone;
+    const zoneTitle=zone=>{const n=String(countedRoutes.filter(r=>inZone(r,zone)).length);
+      return [...(+n?[shown.some(r=>live(r)&&inZone(r,zone))?pulse(n):text(n,'g_idle'),text(' ')]:[]),{...text(zone.toUpperCase(),'zone_'+zone),role:'zone'}];};
+    const zoneKey=zone=>failedRoute||!(zoneHue&&styles['zoned_'+zone])?tone.route:{key:'zoned_'+zone,role:'zone-rule'};
     const routeBlockOf=()=>{
-      const key=tone.route;
+      const key=tone.route,boxes=zoneBoxes();
       // Spec rule 23: rows short, the box shows a window of the routes and scrolls
       // in place (the wheel over it). A working route comes first, then an answer
       // wait, a stopped one, a finished one; the borders count what is hidden.
@@ -1902,25 +1996,32 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const routeStep=routeLimit,routeMax=scrolling?routeRows.length-routeLimit:0;
       const inView=sorted.slice(routeOffset,routeOffset+routeLimit);
       const above=routeOffset,below=routeRows.length-routeOffset-inView.length+unsent;
-      const block=[{...boxTop(routeTitle,key,{action:'popup:ROUTE',note:above?hiddenNote('↑',above):[],short:above?hiddenShort('↑',above):[],
-        alt:routeTitleAlt,arrow:true}),groups:['route']}];
-      let before=null,requestsCounted=false;
+      const top=(title,k,first)=>({...boxTop(title,k,{action:view.requestsBox?'popup:MESSAGES':'popup:ROUTE',note:first&&above?hiddenNote('↑',above):[],
+        short:first&&above?hiddenShort('↑',above):[],alt:routeTitleAlt,arrow:true}),groups:['route']});
+      const block=boxes?[]:[top(routeTitle,key,true)];
+      let before=null,requestsCounted=false,boxKey=key;
       (routeRows.length?inView:routeChecking).forEach(item=>{
         if(routeRule()&&item.zone&&(!before||before.zone!==item.zone)){
-          const rule=zoneRow(item.zone,key,item.zone==='request'?requestHidden:0);
-          block.push(rule);
-          requestsCounted||=!!rule.action;
+          if(boxes){
+            if(before)block.push(boxBottom(boxKey));
+            boxKey=zoneKey(item.zone);
+            block.push(top(zoneTitle(item.zone),boxKey,!before));
+          }else{
+            const rule=zoneRow(item.zone,key,item.zone==='request'?requestHidden:0);
+            block.push(rule);
+            requestsCounted||=!!rule.action;
+          }
         }
         before=item;
         // A press on any row of a route opens the route popup with it unfolded.
-        for(const parts of item.two||item.bnow||item.calledRows&&item.calledRows.length?routeForm(item):[item.parts])block.push(boxRow({parts,action:item.action},key));
+        for(const parts of item.two||item.bnow||item.calledRows&&item.calledRows.length?routeForm(item):[item.parts])block.push(boxRow({parts,action:item.action},boxKey));
       });
       // Give the folded requests a MESSAGES hit on the bottom edge when the zone rule cannot carry it.
       const count=[text('+'+requestHidden,'loc_repo')];
       const overflow=!requestsCounted&&requestHidden&&size(count)+3<=inner-2?count:[];
       const withCount=(note,gap)=>[...note,...(note.length&&overflow.length?[text(gap)]:[]),...overflow];
       const note=withCount(below?hiddenNote('↓',below):[],' · '),short=withCount(below?hiddenShort('↓',below):[],' ');
-      block.push(boxBottom(key,note,overflow.length?'popup:MESSAGES':undefined,size(short)+3<=inner-2?short:overflow));
+      block.push(boxBottom(boxKey,note,overflow.length?view.foldAction:undefined,size(short)+3<=inner-2?short:overflow));
       return {block,area:{offset:routeOffset,max:routeMax,step:routeStep}};
     };
     // MESSAGES (spec rules 31, 45 (b), 58; 11-16, restored from v4.36.4, the person: "메시지 형식은 퇴행했네?
@@ -1932,7 +2033,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // text), then fewer show from the oldest. The requests this session sent or received stand in the route
     // box (above), once; the popup reads both whole.
     const messages=painted(model.messages);
-    let messageOne=false;
+    let messageOne=false,msgTwo=side?MESSAGES_TAB:0;
     const arrowOf=m=>text(m.way,m.way==='←'?'lvl_g':'loc_repo');
     const bodyOf=m=>String(m.body||m.text||'');
     // 11-22: beside the native area an item of MESSAGES and MEM stands one cell in (a message's second row two), laid out in the cells that leaves.
@@ -1963,17 +2064,20 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     };
     // 11-26 (panel B): beside the native area a message is one row: the arrow, the other session's number, its first meaningful text, and its time
     // at the right end (dim); short of cells the text is cut. Its harness, kind and delivery state are in the MESSAGES popup.
-    const messageRow=m=>itemIn(()=>{
+    // 12-02 (the person: "요청에서 메시지도 마찬가지 맥락으로"): a text that goes on past its row takes a second row as a MEM record's does (`memSplit`,
+    // two cells further in, `…` where it goes on); short of rows the oldest messages' second rows go first (`msgTwo`). Both rows open MESSAGES.
+    const messageRowsOf=(m,two)=>narrow(()=>{
       const lead=[arrowOf(m),text(' '),text(String(m.who||''),'loc_repo'),text(' ')],when=clean(String(m.when||'')).trim(),time=when?[text(when,'dim')]:[];
       const room=inner-size(lead)-(time.length?1+size(time):0);
-      if(room<4)return cut([...lead,text(bodyOf(m),'loc_repo')],inner);
-      const body=cut([text(bodyOf(m),'loc_repo')],room);
-      return [...lead,...body,pad(inner-size([...lead,...body,...time])),...time];
-    });
+      if(room<4)return [cut([...lead,text(bodyOf(m),'loc_repo')],inner)];
+      const [first,rest]=two&&size([text(bodyOf(m))])>room?memSplit(clean(bodyOf(m)),room):[bodyOf(m),''];
+      const body=cut([text(first,'loc_repo')],room);
+      return [[...lead,...body,pad(inner-size([...lead,...body,...time])),...time],...(rest?[[pad(2),...cut([text(rest,'loc_repo')],inner-2)]]:[])];
+    }).map(row=>[pad(1),...row]);
     const messageTotal=messages.length;
     const messagesHead=n=>{const hidden=messageTotal-Math.min(n,messageTotal);return sectionHead([],side?'MESSAGES':'messages',hidden>0?[text('+'+hidden,'loc_repo')]:[]);};
     // The newest messages (in their order, the newest last).
-    const messageRows=n=>n>0?messages.slice(-n).flatMap(m=>messageOne?[messageLine(m)]:[messageTop(m),messageBody(m)]):[];
+    const messageRows=n=>n>0?messages.slice(-n).flatMap((m,i,shown)=>side?messageRowsOf(m,shown.length-1-i<msgTwo):messageOne?[messageLine(m)]:[messageTop(m),messageBody(m)]):[];
     // MEM (spec rule 46; 11-16, v4.36.4's two rows restored, the person: "메모리도 메시지랑 같은 맥락이야"): the
     // newest saved memory records of this repository and the global ones together, newest first,
     // MEM_MAX at most, each a dim head row and, two cells in, its headline in the body color on up to
@@ -1988,15 +2092,117 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // headline would be left under 14 cells). A press on it opens the MEM popup (below, `memoryBody`: the record whole).
     // 11-27 (the person: "그 앞의 종류가 중요한데 그거 에따라서 컬러를 부여해주고"): the kind word alone takes its group's color (`memGroupKey`); the
     // mark, the age, the cells and the order are as they were.
-    const memLine=m=>itemIn(()=>{
+    // 12-01: the kind word stays on every row or goes from every row (it goes when any row would leave its headline under 14 cells), so the rows
+    // with a color cue and the rows without do not mix.
+    const memLead=(m,withKind)=>{
       const mark=m.tier==='durable'?'◆':m.tier==='working'?'◇':'·';
-      for(const lead of [[mark,m.age,m.kind],[mark,m.age]]){
-        const words=lead.filter(Boolean),key=lead.length===3&&m.kind?m.group:'';
-        const head=key?[text(words.slice(0,-1).join(' ')+' ','dim'),text(m.kind,key),text(' ','dim')]:[text(words.join(' ')+' ','dim')];
-        if(inner-size(head)>=14||lead.length===2)return cut([...head,text(m.text,'loc_repo')],inner);
+      const words=(withKind?[mark,m.age,m.kind]:[mark,m.age]).filter(Boolean),key=withKind&&m.kind?m.group:'';
+      return key?[text(words.slice(0,-1).join(' ')+' ','dim'),text(m.kind,key),text(' ','dim')]:[text(words.join(' ')+' ','dim')];
+    };
+    // (Only the rows shown count: a record folded away by a short panel does not take the kind word from the rows that stand; 12-02: nor does
+    // one whose headline goes on to its second row, `memTwo`, below.)
+    const memKind=()=>memItems.slice(0,take.MEM).every((m,i)=>{const room=inner-size(memLead(m,true));return room+(i<memTwo&&room>=4?inner-2:0)>=14;});
+    const memLine=m=>itemIn(()=>cut([...memLead(m,memKind()),text(m.text,'loc_repo')],inner));
+    // 12-02 (the person: "메모리는 하나의 기억마다 두줄씩은 쓸 수 있게 해주고"): a headline that goes on past its row takes a second row, two cells
+    // further in (under the age, the mark's column left clear): the rest, broken at a blank past the first row's first third, `…` where it goes on.
+    // Short of rows the oldest records' second rows go first (`memTwo`). Both rows open the record's popup (`popup:MEM:<n>`).
+    let memTwo=MEM_MAX;
+    const memSplit=(value,room)=>{const g=graphemes(value);let used=0,end=0,blank=0;
+      for(;end<g.length&&used+measure(g[end])<=room;end++){if(/\s/.test(g[end])&&used*3>=room)blank=end;used+=measure(g[end]);}
+      const at=end<g.length&&!/\s/.test(g[end])&&blank?blank:end;return [g.slice(0,at).join('').trimEnd(),g.slice(at).join('').trimStart()];};
+    const memRows=(m,i)=>{
+      const two=i<memTwo&&narrow(()=>{const lead=memLead(m,memKind()),room=inner-size(lead);if(room<4||measure(m.text)<=room)return null;
+        const [first,rest]=memSplit(m.text,room);return [[...lead,text(first,'loc_repo')],[pad(2),...cut([text(rest,'loc_repo')],inner-2)]];});
+      return (two?two.map(row=>[pad(1),...row]):[memLine(m)]).map(row=>Object.assign(row,{action:'popup:MEM:'+i}));
+    };
+    // 12-01 (panel tabs): the records tab's STATUS and BACKLOG, as the head listed them (STATUS its head alone, BACKLOG its head and the
+    // items the backend ranked, five at most since 12-02), each a section under QUESTIONS (then MEM); a press opens its popup.
+    const recordDocs=view.records||{},recordStatus=docOf(recordDocs.status),recordBacklog=docOf(recordDocs.backlog),recordBoard=docOf(recordDocs.board);
+    const sentItems=doc=>(doc&&Array.isArray(doc.items)?doc.items:[]).filter(i=>i&&typeof i==='object'&&clean(i.text).trim()).slice(0,BACKLOG_MAX);
+    const recordItems=sentItems(recordBacklog),boardItems=sentItems(recordBoard);
+    // 12-09 (sian 1209 §3.7): a BOARD item as a BACKLOG topic's row, `  · Deadline on the 12th`, cut with `…`, and ` ›` at the right end of
+    // one that ends in a link.
+    const boardLine=item=>{const tail=item.link===true?2:0,row=cut([pad(2),text('· ','dim'),text(clean(item.text).trim(),'loc_repo')],inner-tail);
+      return tail?[...row,pad(inner-tail-size(row)),text(' ›','dim')]:row;};
+    // The heads of the two parts (B): ` STATUS 5        ›` (the board's whole count; the word dim, not titled, where its document is not there) and
+    // ` BACKLOG +40 ›` for a backlog with 40 named topics, at every number of preview rows.
+    // (12-01: in the records tab a head stands as a section's, at the row's start: `inset` false.) 12-02 (the person: "백로그에 주제 개수 + 세부
+    // task 개수를 다 표시하자"): there `BACKLOG 39 · 128 ›`, the topics and every job (`counts.items`; a partial read `+` on each); short of cells,
+    // or from a backend that sends no job count, the head as before.
+    const listHeadOf=(entry,inset=true)=>{
+      const doc=entry.doc,faint=doc.has_doc!==true,total=entry.total,within=fn=>inset?[pad(IND),...narrow(fn)]:fn();
+      // (12-08: the memo board's head as STATUS's, ` BOARD 4 ›`: its items. 12-09: ` BOARD 48 · over ›` where a line runs past its cells or a
+      // part past its five, the word the caution yellow.)
+      const over=entry.name==='BOARD'&&doc.over===true&&!faint?[text(' · ','dim'),text(t('board_over','over'),'lvl_y')]:[];
+      if(entry.name==='STATUS'||entry.name==='BOARD')return within(()=>sectionHead([],entry.name,!faint&&total>0?[text(String(total),'loc_repo'),...over]:[],[[]],true,faint));
+      const badge=faint?'':topicBadge(doc);
+      const word=faint?text('BACKLOG','dim'):{...text('BACKLOG','plain'),bold:true};
+      const c=doc.counts||{},more=doc.more===true?'+':'',pair=!inset&&!faint&&[c.topics,c.items].every(n=>Number.isInteger(n)&&n>=0);
+      const tries=[...(pair?[[text(' '+c.topics+more,'loc_repo'),text(' · ','dim'),text(c.items+more,'loc_repo')]]:[]),...(badge?[[text(' '+badge,'loc_repo')]]:[]),[]];
+      return within(()=>{
+        for(const more of tries){const head=[word,...more],rest=inner-size(head)-2;if(rest>=0)return [...head,pad(rest),text(' '),text('›','dim')];}
+        return cut([word],inner);});
+    };
+    // A BACKLOG item (B; the person picked "백로그는 상태 첫 열"): `  · Ready   TASK 11-26 Fit long titles`: the dim dot, the state in seven cells
+    // (Discuss and Waiting the caution yellow, bold; Ready dim; none `—`), the kind in four (the colour table's: FIX yellow, TASK green, NOTE and TBD
+    // dim), the date (`MM-DD` this year, `YY-MM-DD` another, `—` none; as wide as the widest the rows show, so the titles stand in one column), from
+    // 55 cells inside the area in eight, then the title. The priority is not drawn.
+    // Short of cells the title is cut (at 30 cells wide `Fi…`, the date kept); under three cells of it the date goes, then the kind.
+    const STATE_WORDS={discuss:{word:'Discuss',key:'lvl_y',bold:true},ready:{word:'Ready',key:'dim'},waiting:{word:'Waiting',key:'lvl_y',bold:true}};
+    const yearDoc=backlogDoc||recordBacklog,thisYear=yearDoc&&Number.isInteger(yearDoc.year)?yearDoc.year:new Date().getFullYear();
+    const dayOf=item=>{const date=String(item.date||'');return /^\d{4}-\d{2}-\d{2}$/.test(date)?(date.startsWith(thisYear+'-')?date.slice(5):date.slice(2)):'—';};
+    const backlogLine=(item,days=5)=>{
+      if(item.key?.startsWith('t:'))return cut([pad(2),text('· ','dim'),text(clean(item.text).trim(),'loc_repo')],inner);
+      const kind=KIND_WORDS[item.kind]||KIND_WORDS.tbd,st=STATE_WORDS[item.state];
+      const state=st?{...text(st.word.padEnd(7)+' ',st.key),...(st.bold?{bold:true}:{})}:text('—'.padEnd(7)+' ','dim');
+      const area=cut([text(clean(String(item.area||'')).trim()||'—','dim')],8);
+      const kindCol=[text(kind.word.padEnd(4),kind.key)],dayCol=[text(' '+dayOf(item).padEnd(days)+' ','dim')],areaCol=inner>=55?[...area,pad(9-size(area))]:[];
+      const title=[text(clean(item.text).trim(),'loc_repo')];
+      for(const cols of [[...kindCol,...dayCol,...areaCol],[...kindCol,...dayCol],[...kindCol,text(' ')]]){
+        const lead=[pad(2),text('· ','dim'),state,...cols],room=inner-size(lead);
+        if(room>=3)return [...lead,...cut(title,room)];
       }
-    });
-    const memRows=m=>[memLine(m)];
+      return cut([pad(2),text('· ','dim'),state,...title],inner);
+    };
+    // 12-08 (the person: "그 세션이 돌리는 쉘이나 명령들이 패널에 떴으면", then "작업 탭에 SHELL 상자"): in the work tab, under the
+    // route boxes, the session's own shell and background commands, one row each: its mark (`⠋` turning while it runs, `✓` exit 0,
+    // `✕ 3`, `◌` unknown), its name (the description, else the command as redacted) and its time at the right; under the first one
+    // running, the last line of its output, dim. A finished one stays Fleet's 15 minutes. A press anywhere opens the SHELL popup.
+    // Short of rows it gives way before any other box: the output's line, then its rows (`↓ 2 more` counts the rest), then all but
+    // its head row; its head goes just before the route box would.
+    // 12-09 (the person: "실제 쉘파일 명령어나 종류 같은 것들도 함께 표시해서 두줄 정도가 뜨게끔 해줘."): each command takes a second row, two
+    // cells in, dim: its kind (`background`, `exec_command`, `셸` …) and, where the first row is the description, the command as
+    // redacted (`background python3 tools/run-tests.py`); a first row that is the command already is not repeated (its kind alone), and a
+    // command with neither has no second row. Past the box its end is cut, no `…`; where the program's name would not stand whole the kind
+    // goes first. The kind is this session's own (all its commands are), so it takes no harness color (PEERS and requests color another
+    // session's). Short of rows the second rows go after the output's line and before the rows, the last command's first (`take.SHELL_TWO`).
+    const shells=view.tab==='work'&&Array.isArray(model.shells)?model.shells.filter(j=>j&&typeof j==='object'&&clean(j.name).trim()):[];
+    const shellTail=()=>take.SHELL_TAIL>0&&take.SHELL>0&&shells[0]?.state==='running'&&Array.isArray(shells[0].lines)&&clean(shells[0].lines.at(-1)||'').trim()?1:0;
+    const shellSecond=j=>{
+      const kind=clean(j.kind).trim(),detail=clean(j.detail).trim(),room=inner-box-2,program=detail.split(/\s+/)[0]||'';
+      const lead=kind&&(!detail||measure(kind)+1+measure(program)<=room)?[text(kind,'dim')]:[];
+      return [...lead,...(lead.length&&detail?[text(' ','dim')]:[]),...(detail?[text(detail,'dim')]:[])];
+    };
+    // (`take.SHELL_TWO`: how many of the shown commands' second rows stand, from the first; a command with none is not counted.)
+    const shellTwos=()=>take.SHELL>0?Math.min(take.SHELL_TWO,shells.slice(0,Math.min(take.SHELL,shells.length)).filter(j=>shellSecond(j).length).length):0;
+    const shellSize=()=>!kept.SHELL?0:take.SHELL>0?2+Math.min(take.SHELL,shells.length)+shellTail()+shellTwos():1;
+    const shellLine=j=>{
+      const room=inner-box,mark=j.state==='running'?{...text(spinGlyph.text,'g_work'),spin:true}:text(clean(j.mark),j.mark_key||'dim');
+      const time=clean(j.time)?[text(' '),text(clean(j.time),'dim')]:[],name=cut([text(clean(j.name),'loc_repo')],Math.max(0,room-size([mark])-1-size(time)));
+      return [mark,text(' '),...name,pad(room-size([mark])-1-size(name)-size(time)),...time];
+    };
+    const shellBlock=()=>{
+      const count=String(shells.length),act='popup:SHELL',head=[shells.some(j=>j.state==='running')?pulse(count):text(count,'g_idle'),text(' '),{...text('SHELL','dim'),role:'title'}];
+      if(!(take.SHELL>0))return [{parts:sectionHead([head[0]],'SHELL'),action:act}];
+      const n=Math.min(take.SHELL,shells.length),hidden=shells.length-n,block=[boxTop(head,'dim',{action:act,arrow:true})];
+      let twos=0;
+      shells.slice(0,n).forEach((j,i)=>{block.push(boxRow({parts:shellLine(j),action:act},'dim'));
+        const second=shellSecond(j);
+        if(second.length&&twos++<take.SHELL_TWO)block.push(boxRow({parts:[pad(2),...second],action:act},'dim'));
+        if(!i&&shellTail())block.push(boxRow({parts:cut([text('  └ ','dim'),text(clean(j.lines.at(-1)),'dim')],inner-box),action:act},'dim'));});
+      block.push(boxBottom('dim',hidden?hiddenNote('↓',hidden):[],act,hidden?hiddenShort('↓',hidden):[]));
+      return block;
+    };
     // The sections in order, each with the most rows it takes and its rows at a given count.
     const SECTIONS=[
       {name:'QUESTIONS',on:asked,max:3,head:()=>sectionHead(questionCount?[{...text(questionCount,'g_blocked'),role:'accent'}]:[],summary?.label||'QUESTIONS',
@@ -2004,11 +2210,24 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         hiddenWaits()&&!boxedQuestions()?[text('+'+hiddenWaits(),'loc_repo')]:[]),
         rows:()=>questionRows(),action:'question',groups:model.wait?['wait']:[]},
       {name:'ROUTE',on:!!routeTitle,box:true},
-      {name:'MESSAGES',on:messageTotal>0,max:MESSAGES_MAX,head:()=>messagesHead(take.MESSAGES),rows:n=>messageRows(n),action:'popup:MESSAGES'},
+      {name:'SHELL',on:shells.length>0,max:Math.min(shells.length,SHELL_MAX),shell:true},
+      {name:'STATUS',on:!!recordStatus,max:0,head:()=>listHeadOf({name:'STATUS',doc:recordStatus,total:Math.max(sentItems(recordStatus).length,listTotalOf(recordStatus))},false),
+        rows:()=>[],action:'popup:STATUS'},
+      // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board, a head as STATUS's; a press opens its popup.
+      // 12-09: and its first items under it, five at most, each pressed opening the popup on it (`take.BOARD`: as many as rows are left, below).
+      {name:'BOARD',on:!!recordBoard,max:0,head:()=>listHeadOf({name:'BOARD',doc:recordBoard,total:listTotalOf(recordBoard)},false),
+        rows:n=>boardItems.slice(0,n).map(boardLine),action:'popup:BOARD',rowAction:i=>'popup:BOARD'+(boardItems[i]?.key?':'+boardItems[i].key:'')},
+      {name:'BACKLOG',on:!!recordBacklog,max:recordItems.length,head:()=>listHeadOf({name:'BACKLOG',doc:recordBacklog},false),
+        rows:n=>{const shown=recordItems.slice(0,n),days=Math.max(5,...shown.map(x=>dayOf(x).length));return shown.map(item=>backlogLine(item,days));},
+        action:'popup:BACKLOG',rowAction:i=>'popup:BACKLOG'+(typeof recordItems[i]?.key==='string'&&recordItems[i].key?':'+recordItems[i].key:'')},
+      {name:'MESSAGES',on:messageTotal>0,max:side?MESSAGES_TAB:MESSAGES_MAX,head:()=>messagesHead(take.MESSAGES),rows:n=>messageRows(n),action:'popup:MESSAGES'},
       // (11-20: the head and every record open the MEM popup, the record pressed first on screen: `popup:MEM:<n>`.)
-      {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM',rowAction:i=>'popup:MEM:'+i}];
-    const take={},kept={};
+      {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
+    const take={SHELL_TAIL:1,SHELL_TWO:SHELL_MAX},kept={};
     for(const s of SECTIONS){take[s.name]=s.max;kept[s.name]=s.on;}
+    // 12-08 (the memo board; the person: "아냐 패널에 전부 동등한 위치로 뜨게해", and no part pushes another out): the tab is laid out as it is
+    // without BOARD, the frame's rows and every other part alike; BOARD then stands on a row left over (below), else not at all.
+    const boardWaits=kept.BOARD;kept.BOARD=false;
     // (the items each part of the lists shows: three at most, given up by `give` below)
     for(const e of lists)take[e.name+'_ITEMS']=e.items.length;
     const listShown=()=>lists.reduce((n,e)=>n+Math.min(take[e.name+'_ITEMS'],e.items.length),0);
@@ -2024,9 +2243,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const boxedQuestions=()=>keepQuestionBox&&kept.QUESTIONS&&((keepSent&&sentSource.length>0)||!!summary||(keepGuide&&!!guide));
     const questionRowsIn=()=>boxedQuestions()?within(questionRows):questionRows();
     const sectionRows=s=>s.name==='QUESTIONS'?questionRowsIn():s.rows(take[s.name]);
-    const sectionSize=s=>!kept[s.name]?0:s.box?routeBox():(s.name==='QUESTIONS'&&boxedQuestions()?2:1)+sectionRows(s).length;
-    const core=top.length-spacers.size-metaGaps.size-optional.size-gitRows.size-extra.size-listRows.size;
-    let keepGit=true,keepSpacers=true,keepMetaGap=true,keepOptional=true,keepMulti=true,keepQuota=quota.length>0,keepFootRule=true,keepQuestionBox=true;
+    const sectionSize=s=>s.shell?shellSize():!kept[s.name]?0:s.box?routeBox():(s.name==='QUESTIONS'&&boxedQuestions()?2:1)+sectionRows(s).length;
+    const core=top.length-spacers.size-metaGaps.size-optional.size-gitRows.size-extra.size-listRows.size,heldGitRows=[...heldRows].filter(i=>gitRows.has(i)).length;
+    let keepHeld=true,keepGit=true,keepSpacers=true,keepMetaGap=true,keepOptional=true,keepMulti=true,keepExtra=true,keepQuota=quota.length>0,keepFootRule=true,keepQuestionBox=true;
     // 11-16 (the person: "그 라우트는 다른 하네스도 쓰니까 usage에 3가지를 전부 띄우는게 좋겠어" / "구분줄을 USAGE로 해서 넣자"): the
     // panel's bottom is the USAGE section: its name row (the thin rule above the last row, now named), then
     // one row for each harness (Claude, Codex, OpenCode, Fleet's header order): the harness's name dim, then the
@@ -2047,6 +2266,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // gave them up (the reset times, 5h, the model windows from the last, 7d); a harness with none reported reads
     // `?`. `values` is false where only the name was left.
     // 11-28: back to the order of the design the person approved on 11-13 (`7d │ fable` at 32 cells; the model values go at 26).
+    // 12-09 (the person: "usage opencode에서 패널이 비좁으면 잔여시간 말고 5시간을 없애. 그리고 wk는 7d로 써"): the OpenCode
+    // row alone gives up the windows of time first and keeps its reset time longer, then goes on as the others do
+    // (the reset times, the model windows from the last, 7d); Claude and Codex keep the 11-13 order. The row reads
+    // `7d` where the stored record says `wk`: the producer renames it at display (`native_display.quota_windows`).
     const usageFit=(u,room)=>{
       const parts=painted(u.parts).filter(p=>p&&typeof p==='object'),groups=[];let current=[],sep=null;
       for(const part of parts){if(String(part.text)===' │ '){sep=sep||part;if(current.length)groups.push(current);current=[];}else current.push(part);}
@@ -2057,9 +2280,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       else{
         const kind=g=>{const label=g.map(part=>String(part.text)).join('').trim().split(/\s+/)[0];return label==='7d'?'week':/^\d+[mhd]$/.test(label)?'window':'model';};
         const join=gs=>gs.flatMap((g,i)=>i&&sep?[sep,...g]:g);
-        let left=groups.map(g=>g.filter(part=>!/^\(↻/.test(String(part.text))));
-        tries.push(join(groups),join(left));
-        left=left.filter(g=>kind(g)!=='window');tries.push(join(left));
+        const withoutTimes=gs=>gs.map(g=>g.filter(part=>!/^\(↻/.test(String(part.text))));
+        const withoutWindows=gs=>gs.filter(g=>kind(g)!=='window');
+        const open=u.harness==='opencode';
+        tries.push(join(groups),join(open?withoutWindows(groups):withoutTimes(groups)));
+        let left=open?withoutTimes(withoutWindows(groups)):withoutWindows(withoutTimes(groups));tries.push(join(left));
         while(left.some(g=>kind(g)==='model')){const at=left.map(kind).lastIndexOf('model');left=left.filter((_,i)=>i!==at);tries.push(join(left));}
       }
       for(const body of tries)for(const pad of inner>=30?[usageWide+1-measure(name),1]:[1]){
@@ -2149,7 +2374,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // between rows. The use is its number, in the level's color. 11-19 (the person: "빈 GPU도 일관성있게 표시해줘. 그냥 0% 0/48GB
     // 이런식으로 해놔. 컬러만 좀 어둡게 하면 되잖아. 0%에"): a GPU nothing runs on has the same group with the sample's own values and no session
     // number, all of it `dim` (the producer paints it so; the host row no longer counts them). The values are the sample the shared producer
-    // already took. Short of cells on a host row the values go in this order: MEM, then CPU, then the name is cut with `…` (12 cells at least);
+    // already took. Short of cells on a host row the name is cut with `…` first (12 cells at least; 12-01, the values stand before the name does), then the values go: MEM, then CPU;
     // short of cells for one GPU's group the memory goes first, then the use, and the session's number stays (who holds the GPU is what the
     // section is for). Short of rows it gives way before everything else: the GPU rows (from the last), the host rows (from the last; the name
     // row goes with the last of them), so USAGE and the sections above it stand as they did without it.
@@ -2167,7 +2392,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // width, the label left-aligned, the use and the memory right-aligned, the session numbers left-aligned after them (blank where a GPU has none, so
     // the next group keeps its place; the last group of a row is not padded behind), two cells between groups; every row of every host takes as many
     // groups as the widest form lets in one row, so a group and its values stand on the same cells row over row. The form of the groups (the memory,
-    // then the use goes) and the stats' columns (MEM, then CPU) are chosen for the section, not per host; a name that must be cut is the step after.
+    // then the use goes) and the stats' columns (MEM, then CPU) are chosen for the section, not per host; the name is cut first (12 cells at least), then the stats go.
     const plainOf=parts=>parts.map(p=>String(p.text)).join('');
     const blank=n=>n>0?[text(' '.repeat(n))]:[];
     const leftIn=(parts,w)=>[...parts,...blank(w-size(parts))];
@@ -2183,8 +2408,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         c.labelW=Math.max(c.labelW,size([st[0]]));c.valueW=Math.max(c.valueW,size(st.slice(1)));
       }
       // The stats kept: the most whose aligned row fits; none left, the names alone (each cut to the row where it is longer).
+      // 12-01: the values go before the name does: a name is cut with `…` (to 12 cells at least) before a stat is dropped.
+      const statsW=k=>cols.slice(0,k).reduce((n,c)=>n+2+c.labelW+c.valueW,0);
       let kept=cols.length;
-      while(kept>0&&nameW+cols.slice(0,kept).reduce((n,c)=>n+2+c.labelW+c.valueW,0)>inner)kept--;
+      while(kept>0&&Math.min(nameW,12)+statsW(kept)>inner)kept--;
+      const nameCol=kept?Math.min(nameW,inner-statsW(kept)):nameW;
       const cells=resourceData.flatMap(h=>painted(h.gpus)).map(g=>({label:painted(g.label),pct:painted(g.pct),mem:painted(g.mem),users:painted(g.users)}));
       const width=k=>Math.max(0,...cells.map(c=>size(c[k])));
       const w={label:width('label'),pct:width('pct'),mem:width('mem'),users:width('users')};
@@ -2207,7 +2435,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       }
       if(gauge){w.gauge=gauge;}
       const order=gauge?['label','pct','gauge','mem','users'].filter(k=>w[k]):parts(form);
-      return {hosts,nameW,cols,kept,w,form,gauge,parts:order,perRow:across};
+      return {hosts,nameW:nameCol,cols,kept,w,form,gauge,parts:order,perRow:across};
     })();
     const resourceHostRow=h=>{
       const at=resourceData.indexOf(h),{name,stats}=grid.hosts[at];
@@ -2217,7 +2445,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       });
       let last=cells.length;while(last>0&&!cells[last-1])last--;
       if(!last)return cut(name,inner);   // (no stat to give, or none kept: the name alone, cut to the row)
-      return [...leftIn(name,grid.nameW),...cells.slice(0,last).flatMap((x,i)=>[text('  '),...(x||blank(grid.cols[i].labelW+grid.cols[i].valueW))])];
+      return [...leftIn(cut(name,grid.nameW),grid.nameW),...cells.slice(0,last).flatMap((x,i)=>[text('  '),...(x||blank(grid.cols[i].labelW+grid.cols[i].valueW))])];
     };
     // One GPU's group: the same columns for every GPU (see above); `end` leaves a group last on its row without its trailing blanks.
     const resourceGpuGroup=(g,end)=>{
@@ -2245,8 +2473,60 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // max 92%`). A press on the RESOURCES head opens the rows above as they stood and folds them again (`resources`; the host keeps which, for
     // this window only: a new panel stands folded). A backend that sends no summary draws the open rows.
     // (11-28, review of #1911: only a section that can fold has the press; a backend that sends no summary draws it open, nothing to turn.)
+    // 12-08 (the person: "그 resources 부분에 GPU 사용량을 좀 더 상세히 표시하도록 다시 고쳐줘."; of the design's three, "접힌 줄을 GPU마다로"):
+    // folded, a host with GPUs is its name, then one group a GPU in its number's order: the number, the use, the memory and, on a busy GPU,
+    // the sessions that hold it (`server1  0  0%  0/48G       1 63%  9/48G [3b]`); `GPU 2/4`, `max`, CPU and MEM stand in the open rows
+    // only. One grid for the folded section: the name column as wide as the longest name drawn so, every group the same width (the number,
+    // the use and the memory right-aligned, the sessions left-aligned after them, blank where a GPU has none), two cells apart, so a group
+    // stands on the same cells on every row of every host. Short of cells the groups left go onto the next rows, in by the name column (the
+    // first group's cells), as many on each; a group is never split, and the last of a row leaves its blanks off. A GPU nothing runs on is
+    // all `dim` (the backend paints it so, as for the open rows); a use or a memory not observed is a dim `?`, never a value. A host with no
+    // GPU, or one whose backend sends no GPU number (`num`), keeps the summary row above. The further rows take only rows that stand empty
+    // in every tab (`resourceMore`, below), so nothing else in the panel moves for them; short of rows they go first (from the last host's),
+    // then the host rows, as before.
+    // 12-09 (the design's "GPU 2장 서버는 지금처럼 서버당 한 줄", kept before the columns: one long value of one host made every host two
+    // rows): a GPU several sessions hold shows the first and how many more, dim (`[9c]+1`; the open rows show them all), and the section's
+    // widths count that. A host whose row does not fit in them stands on one row in its own widths (each group as it reads, the name in the
+    // section's column where that fits, else in its own); only a host that does not fit so either goes onto further rows, as above.
     const resourceFoldable=resourceData.length>0&&resourceData.every(h=>Array.isArray(h.brief));
     const resourceFolded=!resourcesOpen&&resourceFoldable;
+    const briefGpus=h=>{const gpus=painted(h.gpus);return gpus.length&&gpus.every(g=>painted(g.num).length)?gpus:null;};
+    const briefGrid=(()=>{
+      const hosts=resourceData.filter(briefGpus);
+      if(!hosts.length)return null;
+      const known=parts=>parts.length?parts:[text('?','dim')];
+      const many=parts=>parts.length>1?[parts[0],text('+'+(parts.length-1),'dim')]:parts;
+      const cell=g=>({num:painted(g.num),pct:known(painted(g.pct)),mem:known(painted(g.mem)),held:many(painted(g.held))});
+      const cells=hosts.flatMap(briefGpus).map(cell);
+      const widest=k=>Math.max(0,...cells.map(c=>size(c[k])));
+      const w={num:widest('num'),pct:widest('pct'),mem:widest('mem'),held:widest('held')};
+      const group=w.num+1+w.pct+1+w.mem+(w.held?1+w.held:0);
+      // The name is cut with `…` (to 12 cells at least) only where a group would not stand beside it.
+      const nameW=Math.max(0,...hosts.map(h=>size(painted(h.host))));
+      const nameCol=nameW+2+group<=inner?nameW:Math.min(nameW,Math.max(12,inner-2-group));
+      return {cell,w,group,nameCol};
+    })();
+    const briefGroup=(c,end)=>{
+      const {w}=briefGrid;
+      const out=[...rightIn(c.num,w.num),text(' '),...rightIn(c.pct,w.pct),text(' '),...rightIn(c.mem,w.mem),...(w.held?[text(' '),...leftIn(c.held,w.held)]:[])];
+      return end?trimEnd(out):out;
+    };
+    // A host's folded rows: the first with its name, then the ones its groups went onto, the same number of groups on each (the most whose
+    // every row fits, the last group of a row without its blanks; at least one).
+    const resourceBriefRows=h=>{
+      const gpus=briefGpus(h);
+      if(!gpus||!briefGrid)return [resourceBriefRow(h)];
+      const {cell,group,nameCol}=briefGrid,cells=gpus.map(cell);
+      const rowsOf=k=>Array.from({length:Math.ceil(cells.length/k)},(_,r)=>cells.slice(r*k,r*k+k));
+      const fits=on=>nameCol+(on.length-1)*(2+group)+2+size(briefGroup(on.at(-1),true))<=inner;
+      let k=cells.length;while(k>1&&!rowsOf(k).every(fits))k--;
+      if(k<cells.length){
+        const name=painted(h.host),own=cells.flatMap(c=>[text('  '),...c.num,text(' '),...c.pct,text(' '),...c.mem,...(c.held.length?[text(' '),...c.held]:[])]);
+        for(const col of [nameCol,Math.min(nameCol,size(name))])if(col+size(own)<=inner)return [[...leftIn(cut(name,col),col),...own]];
+      }
+      return rowsOf(k).map((on,r)=>cut([...(r?blank(nameCol):leftIn(cut(painted(h.host),nameCol),nameCol)),
+        ...on.flatMap((c,j)=>[text('  '),...briefGroup(c,j===on.length-1)])],inner));
+    };
     const resourceBriefRow=h=>{
       const name=painted(h.host);
       if(size(name)>inner)return cut(name,inner);
@@ -2258,28 +2538,31 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       return out;
     };
     const resourceLines=()=>{
-      if(resourceFolded)return resourceData.slice(0,resHosts).map(resourceBriefRow);
       const out=[];let room=resGpus;
       resourceData.slice(0,resHosts).forEach(h=>{
-        out.push(resourceHostRow(h));
-        for(const line of resourceGpuRows(h)){if(room<=0)break;out.push(line);room--;}
+        const [first,...more]=resourceFolded?resourceBriefRows(h):[resourceHostRow(h),...resourceGpuRows(h)];
+        out.push(first);
+        for(const line of more){if(room<=0)break;out.push(line);room--;}
       });
       return out;
     };
     const resourceHead=()=>sectionHead([],'RESOURCES',[],[[]],false);
     const resourceCount=()=>side&&resHosts>0?1+resourceLines().length:0;
     const resourceGpuTotal=()=>resourceFolded?0:resourceData.reduce((n,h)=>n+resourceGpuRows(h).length,0);
+    // (12-08: folded, the rows the shown hosts' groups went onto, beyond each host's first.)
+    const resourceMore=()=>resourceData.slice(0,resHosts).reduce((n,h)=>n+resourceBriefRows(h).length-1,0);
     // The last row beside the buttons: that harness's row when its values fit there.
     const usageShared=u=>{if(!u)return false;const laid=usageLayout();return laid&&laid.has(u)?size(laid.get(u))<=quotaRoom:usageFit(u,quotaRoom).values;};
     const footBase=()=>{
       if(usageOn){const list=usageLines();return list.length?(keepUsageHead?1:0)+list.length-1+(usageShared(list.at(-1))?0:1):0;}
-      return side&&keepFootRule&&(kept.MESSAGES||kept.MEM)?1:0;
+      // (12-02: with tabs a backend that sends no usage draws no thin rule: MESSAGES and MEM stand in some tabs only, and the rule would move RESOURCES.)
+      return side&&keepFootRule&&!view.tabs&&(kept.MESSAGES||kept.MEM)?1:0;
     };
     const footRule=()=>footBase()+resourceCount();
     // 11-16 (the person: "MEM과 가장 하단을 구분하는 줄이 필요"): beside the native area a thin rule (a section
     // head's rule, its color) parts the bottom sections (MESSAGES, MEM) from the last row (5h/7d, the gear and
     // the fold button); short of rows it goes before any content row.
-    const need=()=>core+(keepMulti?extra.size:0)+(keepGit?gitRows.size:0)+(keepSpacers?spacers.size:0)+(keepMetaGap?metaGaps.size:0)
+    const need=()=>core+(keepExtra?extra.size:0)+(keepGit?gitRows.size-(keepHeld?0:heldGitRows):0)+(keepSpacers?spacers.size:0)+(keepMetaGap?metaGaps.size:0)
       +(keepOptional?optional.size:0)+listNeed()+SECTIONS.reduce((n,s)=>n+sectionSize(s),0)+footRule()+1;
     const budget=rows;
     // Short of rows (spec rule 34 (b), 11-15): the empty rows, the rule above the last row (11-16) and a
@@ -2297,25 +2580,57 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const gave=[];
     // `family`: steps given in a priority order and given back in it (review follow-up 1): once one of them cannot be given back the
     // ones less important than it stay given, so a taller panel never shows less of the more important one.
-    const give=(can,apply,undo,family=null)=>{while(need()>budget&&can()){apply();gave.push({undo,family});}};
-    const lowest=['MEM','MESSAGES'];
+    // 12-01 (panel tabs): with tabs the frame (the head, QUESTIONS, the bottom) gives way as though the middle took `view.middle` rows,
+    // whatever the tab shows, so it stands on the same rows in every tab; the middle's steps then fit what the tab shows in what is left.
+    // (Which a step is, the step itself tells: one that leaves the frame's rows as they are is the middle's.) 12-02 (review of
+    // the tabs: a frame step given back by `need` came back where the tab's middle was short and not where it was long): so with tabs the ladder
+    // runs twice, first the frame's steps, given and given back by `frameNeed` alone, then the middle's, by `need`. Without tabs it runs once.
+    const middleNeed=()=>listNeed()+SECTIONS.reduce((n,s)=>n+(s.name==='QUESTIONS'?0:sectionSize(s)),0);
+    const frameNeed=()=>need()-middleNeed()+view.middle;
+    let overBudget=()=>need()>budget,middlePhase=false;
+    const give=(can,apply,undo,family=null)=>{
+      if(!view.tabs){while(need()>budget&&can()){apply();gave.push({undo,family});}return;}
+      while(overBudget()&&can()){
+        const was=choices(),rows=need()-middleNeed();apply();
+        if((need()-middleNeed()===rows)!==middlePhase){restore(was);break;}
+        gave.push({undo,family});
+      }
+    };
+    const lowest=['MEM','MESSAGES','BACKLOG','STATUS'];
     // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows.
     const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,
-      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled]);
+      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo]);
     // The give-back's restore: the way back to a state `choices()` recorded.
     const restore=json=>{const v=JSON.parse(json);[keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent]=v;
-      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled]=v.slice(22,26);};
+      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo]=v.slice(22,30);};
     resGpus=resourceGpuTotal();
+    const ladder=()=>{
     give(()=>side&&resHosts>0&&resGpus>0,()=>{resGpus--;},()=>{resGpus++;});
     give(()=>side&&resHosts>0,()=>{resHosts--;},()=>{resHosts++;});
     give(()=>keepSpacers,()=>{keepSpacers=false;},()=>{keepSpacers=true;});
     if(!usageOn)give(()=>!!footBase(),()=>{keepFootRule=false;},()=>{keepFootRule=true;});
-    give(()=>keepMulti,()=>{keepMulti=false;},()=>{keepMulti=true;});
+    // (12-01: a route title's second rows, the middle's, give way on their own, just before the head's further rows, `keepExtra`, the frame's;
+    // they come back only after the route's NOW rows, as the route steps below do.)
+    give(()=>kept.SHELL&&shellTail()>0,()=>{take.SHELL_TAIL=0;},()=>{take.SHELL_TAIL=1;},'route');
+    // (12-09: one second row a step, the last command's first.)
+    give(()=>kept.SHELL&&shellTwos()>0,()=>{take.SHELL_TWO=shellTwos()-1;},()=>{take.SHELL_TWO++;},'route');
+    give(()=>kept.SHELL&&take.SHELL>1,()=>{take.SHELL--;},()=>{take.SHELL++;},'route');
+    give(()=>kept.SHELL&&take.SHELL>0,()=>{take.SHELL=0;},()=>{take.SHELL=1;},'route');
+    give(()=>keepMulti,()=>{keepMulti=false;},()=>{keepMulti=true;},'route');
+    give(()=>keepExtra,()=>{keepExtra=false;},()=>{keepExtra=true;});
     // 11-20 (the person: "MESSAGE, MEM은 좀 더 세로길이 따라서 과감하게 표시 줄을 줄여버려 1~2줄 수준으로"): MEM and MESSAGES are the first
     // sections to go down, before QUESTIONS or the route box give up a row. The messages take their one-row form (a record is
     // one row already), then MEM shows two records and MESSAGES two messages, then one of each (`+N` on the MESSAGES head counts the rest): from six
     // rows down to two rows, then one, each.
     give(()=>kept.MESSAGES&&!messageOne,()=>{messageOne=true;},()=>{messageOne=false;});
+    // 12-02 (records tab): what it shows beyond the three one-row records and three BACKLOG items gives way first: MEM's second rows (the oldest
+    // record's first), then MEM's fifth and fourth records, then BACKLOG's; from there the steps are as they were.
+    give(()=>kept.MEM&&memTwo>0,()=>{memTwo--;},()=>{memTwo++;});
+    give(()=>kept.MEM&&take.MEM>3,()=>{take.MEM--;},()=>{take.MEM++;});
+    give(()=>kept.BACKLOG&&take.BACKLOG>3,()=>{take.BACKLOG--;},()=>{take.BACKLOG++;});
+    // (12-02, requests tab: MESSAGES the same way, its second rows, the oldest message's first, then its fifth and fourth messages.)
+    give(()=>kept.MESSAGES&&msgTwo>0,()=>{msgTwo--;},()=>{msgTwo++;});
+    give(()=>kept.MESSAGES&&take.MESSAGES>3,()=>{take.MESSAGES--;},()=>{take.MESSAGES++;});
     give(()=>kept.MEM&&take.MEM>2,()=>{take.MEM--;},()=>{take.MEM++;});
     give(()=>kept.MESSAGES&&take.MESSAGES>2,()=>{take.MESSAGES--;},()=>{take.MESSAGES++;});
     give(()=>kept.MEM&&take.MEM>1,()=>{take.MEM--;},()=>{take.MEM++;});
@@ -2351,17 +2666,42 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         give(()=>keepUsageHead,()=>{keepUsageHead=false;},()=>{keepUsageHead=true;});
       }
     }
+    // (Its head comes back only beside a route box that stands, or with none to stand: never in the place of the route box.)
+    give(()=>kept.SHELL,()=>{kept.SHELL=false;},()=>{kept.SHELL=kept.ROUTE||!routeTitle;},'route');
     give(()=>kept.ROUTE,()=>{kept.ROUTE=false;},()=>{kept.ROUTE=true;});
     give(()=>keepOptional,()=>{keepOptional=false;},()=>{keepOptional=true;});
     give(()=>keepSent&&sentRows.length>0,()=>{keepSent=false;},()=>{keepSent=true;});
     // (11-16: this window's own usage row beside the buttons costs no row, so it stays while no other usage row is left to give.)
     give(()=>keepQuota&&(!usageOn||footRule()>0),()=>{keepQuota=false;},()=>{keepQuota=true;});
-    const stuck=new Set();
-    for(const {undo,family} of gave.reverse()){
-      if(family&&stuck.has(family))continue;
-      const was=choices();undo();
-      if(need()>budget){if(family)stuck.add(family);restore(was);}
+    };
+    const giveBack=()=>{
+      const stuck=new Set();
+      for(const {undo,family} of gave.splice(0).reverse()){
+        if(family&&stuck.has(family))continue;
+        const was=choices();undo();
+        if(overBudget()){if(family)stuck.add(family);restore(was);}
+      }
+    };
+    if(view.tabs){overBudget=()=>frameNeed()>budget;ladder();giveBack();overBudget=()=>need()>budget;middlePhase=true;}
+    // 12-02 (the person, on the work tab's route box falling to one row a route with empty rows left in a low window: "낮은 창에서 3줄을 내줌"):
+    // the frame's three rows without a word (the empty row under the tab row, the rule under REPO, the GIT row's held place) give way to the middle
+    // where that lets the work tab's middle stand larger. The work tab's ladder, run without and with them, decides it; another tab asks the work
+    // tab (`fromTab`), so the frame stays alike in every tab. Where the middle stands whole nothing changes. (12-02, the work tab's boxes: the requests
+    // stand in the requests tab alone, so any tab's middle standing larger gives them: each tab decides for itself and asks the others.)
+    const atFrame=choices(),whole=middleNeed(),bare=()=>{keepSpacers=keepMetaGap=keepHeld=false;};
+    const spare=view.tabs&&(keepSpacers||keepMetaGap||keepGit&&heldGitRows>0);
+    let key=null;if(spare&&!fromTab)try{key=JSON.stringify([{...arguments[0],frame:0},summary,typeof sent==='function'?sent():0,new Date().getFullYear()]);}catch{}
+    if(spare&&!fromTab&&(key===null||yielded.key!==key||yielded.measure!==cellWidth))
+      yielded={key,measure:cellWidth,gives:TABS.some(t=>t!==view.tab&&render({...arguments[0],tab:t,height},true))};
+    // (12-08: a tab asked for its empty rows lays the frame out as the tab that asks did, `gives` and all.)
+    let gives=fromTab?.room?spare&&fromTab.gives:spare&&!fromTab&&yielded.gives;
+    if(gives)bare();
+    ladder();giveBack();
+    if(spare&&!gives&&!fromTab?.room&&middleNeed()<whole){
+      const shown=middleNeed(),laid=choices();restore(atFrame);bare();ladder();giveBack();
+      gives=middleNeed()>shown;if(!gives)restore(laid);
     }
+    if(fromTab===true)return !!gives;
     // 11-22 (the person's STATUS and BACKLOG lists under REPO; one rule): the lists are the first to give way and nothing else gives way for them. The rest stands as it stands
     // in a window without them (the layout above); the lists take the empty rows and, short of those, rows MESSAGES and MEM fold (both keep their head and one row), in this order:
     // the empty rows, the BACKLOG items (3, 2, 1, none: only the empty rows are theirs), MESSAGES and MEM folding, the STATUS items (they may stand on what was folded), then the two heads
@@ -2387,18 +2727,22 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // STATUS's and BACKLOG's first items and each message's second row counted, `heldRows`), so no other part of the panel stands elsewhere or shows
     // less or more. B's rows use fewer of them; what they leave (`pool`) goes, in this order, to the messages (one row each, as many as stood before:
     // they always have those rows), the SESSION rule over MODEL's own row (where the head had taken MODEL's row: it parts the two groups), the
-    // BACKLOG items the person ranked (the first ones; short of rows the last go), then the rule over the equipment (`RESOURCES`, or `USAGE` where
+    // BACKLOG items the backend chose (the first ones; short of rows the last go), then the rule over the equipment (`RESOURCES`, or `USAGE` where
     // the equipment is folded: a rule gives way before what is read, as the rule above the last row always did). What is left stands empty above
     // MESSAGES, where the panel's free rows stand (no other part takes it: a message that had folded stays folded, as the route box and the
     // question come first).
+    if(boardWaits&&need()<budget)kept.BOARD=true;
+    // 12-09: then its items, one a row left over, up to five (the parts above and below it stand where they stood).
+    if(kept.BOARD)while(need()<budget&&take.BOARD<boardItems.length)take.BOARD++;
     let bottomRule=false,sessionRule=false,messagesShown=0,backlogShown=0,topSpare=0,messageHeld=0;
     if(side){
-      const heldGit=keepGit?[...heldRows].filter(i=>gitRows.has(i)).length:0;
+      const heldGit=keepGit&&keepHeld?heldGitRows:0;
       const heldItems=keepLists?lists.reduce((n,e)=>n+Math.min(take[e.name+'_ITEMS'],e.items.length),0):0;
       const before=kept.MESSAGES?Math.min(take.MESSAGES,messageTotal):0;
-      messageHeld=before*(messageOne?1:2);
+      messageHeld=messageRows(before).length;
       messagesShown=before;
-      let pool=heldGit+heldItems+messageHeld-before;
+      // (12-01: with tabs the messages' held rows stay theirs, so the rules the pool draws stand alike in every tab.)
+      let pool=heldGit+heldItems+(view.tabs?0:messageHeld-before);
       sessionRule=!keepMetaGap&&sessionAt>=0&&pool>0;pool-=sessionRule?1:0;
       const backlog=lists.find(e=>e.name==='BACKLOG');
       backlogShown=keepLists&&backlog?Math.min(backlog.chosen.length,pool):0;pool-=backlogShown;
@@ -2406,39 +2750,6 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // (the rows the top had before B and does not draw: the section checks below count them, so they decide as they did)
       topSpare=heldGit+heldItems-backlogShown-(sessionRule?1:0);
     }
-    // The heads of the two parts (B): ` STATUS 5        ›` (the board's whole count; the word dim, not titled, where its document is not there) and
-    // ` BACKLOG +40 ›` for a backlog with 40 named topics, at every number of preview rows.
-    const listHeadOf=entry=>{
-      const doc=entry.doc,faint=doc.has_doc!==true,total=entry.total;
-      if(entry.name==='STATUS')return [pad(IND),...narrow(()=>sectionHead([],'STATUS',!faint&&total>0?[text(String(total),'loc_repo')]:[],[[]],true,faint))];
-      const badge=faint?'':topicBadge(doc);
-      const word=faint?text('BACKLOG','dim'):{...text('BACKLOG','plain'),bold:true};
-      const tries=badge?[[text(' '+badge,'loc_repo')],[]]:[[]];
-      return [pad(IND),...narrow(()=>{
-        for(const more of tries){const head=[word,...more],rest=inner-size(head)-2;if(rest>=0)return [...head,pad(rest),text(' '),text('›','dim')];}
-        return cut([word],inner);})];
-    };
-    // A BACKLOG item (B; the person picked "백로그는 상태 첫 열"): `  · Ready   TASK 11-26 Fit long titles`: the dim dot, the state in seven cells
-    // (Discuss and Waiting the caution yellow, bold; Ready dim; none `—`), the kind in four (the colour table's: FIX yellow, TASK green, NOTE and TBD
-    // dim), the date (`MM-DD` this year, `YY-MM-DD` another, `—` none; as wide as the widest the rows show, so the titles stand in one column), from
-    // 55 cells inside the area in eight, then the title. The priority is not drawn.
-    // Short of cells the title is cut (at 30 cells wide `Fi…`, the date kept); under three cells of it the date goes, then the kind.
-    const STATE_WORDS={discuss:{word:'Discuss',key:'lvl_y',bold:true},ready:{word:'Ready',key:'dim'},waiting:{word:'Waiting',key:'lvl_y',bold:true}};
-    const thisYear=backlogDoc&&Number.isInteger(backlogDoc.year)?backlogDoc.year:new Date().getFullYear();
-    const dayOf=item=>{const date=String(item.date||'');return /^\d{4}-\d{2}-\d{2}$/.test(date)?(date.startsWith(thisYear+'-')?date.slice(5):date.slice(2)):'—';};
-    const backlogLine=(item,days=5)=>{
-      if(item.key?.startsWith('t:'))return cut([pad(2),text('· ','dim'),text(clean(item.text).trim(),'loc_repo')],inner);
-      const kind=KIND_WORDS[item.kind]||KIND_WORDS.tbd,st=STATE_WORDS[item.state];
-      const state=st?{...text(st.word.padEnd(7)+' ',st.key),...(st.bold?{bold:true}:{})}:text('—'.padEnd(7)+' ','dim');
-      const area=cut([text(clean(String(item.area||'')).trim()||'—','dim')],8);
-      const kindCol=[text(kind.word.padEnd(4),kind.key)],dayCol=[text(' '+dayOf(item).padEnd(days)+' ','dim')],areaCol=inner>=55?[...area,pad(9-size(area))]:[];
-      const title=[text(clean(item.text).trim(),'loc_repo')];
-      for(const cols of [[...kindCol,...dayCol,...areaCol],[...kindCol,...dayCol],[...kindCol,text(' ')]]){
-        const lead=[pad(2),text('· ','dim'),state,...cols],room=inner-size(lead);
-        if(room>=3)return [...lead,...cut(title,room)];
-      }
-      return cut([pad(2),text('· ','dim'),state,...title],inner);
-    };
     const order=[];
     top.forEach((row,i)=>{
       if(heldRows.has(i))return;
@@ -2447,15 +2758,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(!keepMetaGap&&sessionAt>=0&&i===sessionAt+1&&sessionRule)order.push({parts:ruleParts(inner)});
       const at=listItemAt.get(i);
       if(at&&at.j>=take[at.entry.name+'_ITEMS'])return;
-      if((keepSpacers||!spacers.has(i))&&(keepMetaGap||!metaGaps.has(i))&&(keepOptional||!optional.has(i))&&(keepGit||!gitRows.has(i))&&(keepMulti||!extra.has(i))){
+      if((keepSpacers||!spacers.has(i))&&(keepMetaGap||!metaGaps.has(i))&&(keepOptional||!optional.has(i))&&(keepGit||!gitRows.has(i))&&(keepExtra||!extra.has(i))){
         const head=listHeads.get(i);
-        order.push({parts:head?listHeadOf(head):!keepMulti&&oneRow.has(i)?oneRow.get(i):row,groups:topGroups.get(i),action:topActions.get(i)});
+        order.push({parts:head?listHeadOf(head):!keepExtra&&oneRow.has(i)?oneRow.get(i):row,groups:topGroups.get(i),action:topActions.get(i)});
         if(head&&head.name==='BACKLOG'){const shown=head.chosen.slice(0,backlogShown),days=Math.max(5,...shown.map(x=>dayOf(x).length));
           for(const item of shown)order.push({parts:backlogLine(item,days),action:'popup:BACKLOG'+(typeof item.key==='string'&&item.key?':'+item.key:'')});}
       }});
     for(const item of order)add(item.parts,item.action,item.groups);
     const headRows=content.length;
-    let lowerSpare=0;
     // Each section stands whole (its head and the rows it kept), one after another from the top; the
     // rows left over stand between the sections above and MESSAGES·MEM (spec rule 14: those two keep to
     // the panel's bottom, right above the last row), or under the last section when there are none.
@@ -2463,7 +2773,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     for(const s of SECTIONS){
       if(!kept[s.name])continue;
       // QUESTIONS never gives its place to the structural rows above it: those go first (`lastRow`).
-      if(s.name!=='QUESTIONS'&&content.length+topSpare+lower.length+lowerSpare+sectionSize(s)+(['MESSAGES','MEM'].includes(s.name)?footRule():0)>budget-1)break;
+      if(s.name!=='QUESTIONS'&&content.length+topSpare+lower.length+sectionSize(s)+(['MESSAGES','MEM','STATUS','BACKLOG'].includes(s.name)?footRule():0)>budget-1)break;
+      if(s.shell){for(const item of shellBlock())add(item.parts,item.action,item.groups);continue;}
       if(s.box){
         // The rows the route box takes, for the host's wheel (panel rows, as hits count them).
         const {block,area}=routeBlockOf();
@@ -2483,14 +2794,15 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         add(boxBottom(key,hidden?hiddenNote('↓',hidden):[],undefined,hidden?hiddenShort('↓',hidden):[]).parts,'question');
         continue;
       }
-      // 11-26 (panel B; the person picked "메시지는 본문과 시각을 한 줄에"): beside the native area a message is one row, `← [d2] Review is ready   09:01`.
+      // 11-26 (panel B; the person picked "메시지는 본문과 시각을 한 줄에"): beside the native area a message is one row, `← [d2] Review is ready   09:01`
+      // (12-02: up to two, `messageRowsOf`).
       if(side&&s.name==='MESSAGES'){
         lower.push({parts:messagesHead(messagesShown),action:s.action,groups:s.groups});
-        for(const m of messagesShown>0?messages.slice(-messagesShown):[])lower.push({parts:messageRow(m),action:s.action});
-        lowerSpare=messageHeld-messagesShown;
+        for(const row of messageRows(messagesShown))lower.push({parts:row,action:s.action});
         continue;
       }
-      const into=['MESSAGES','MEM'].includes(s.name)?(parts,action,groups)=>lower.push({parts,action,groups}):add;
+      // (12-01: the records tab's sections stand together under QUESTIONS, MEM with them; elsewhere MESSAGES and MEM keep to the bottom.)
+      const into=['MESSAGES','MEM'].includes(s.name)&&!view.records?(parts,action,groups)=>lower.push({parts,action,groups}):add;
       into(s.head(),s.action,s.groups);
       sectionRows(s).forEach((row,i)=>{
         if(row.answerTarget)answerTarget=row.answerTarget;
@@ -2501,7 +2813,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // 11-26 (panel B; the person: "RESOURCES이나 USAGE에 구분선도 없어" / "패널네서 RESOURCES랑 USAGES 글자는 원래 위치로 두지?"): one still rule without
     // a word right above RESOURCES (above USAGE where the equipment is folded); the names stand where and as they stood.
     const bottomRuleRow=()=>({parts:[{...text('─'.repeat(inner),'dim'),role:'messages'}]});
-    if(resourceCount()){if(bottomRule)lower.push(bottomRuleRow());lower.push({parts:resourceHead(),...(resourceFoldable?{action:'resources'}:{})});for(const line of resourceLines())lower.push({parts:line});}
+    let resourceEnd=0;
+    if(resourceCount()){if(bottomRule)lower.push(bottomRuleRow());lower.push({parts:resourceHead(),...(resourceFoldable?{action:'resources'}:{})});for(const line of resourceLines())lower.push({parts:line});resourceEnd=lower.length;}
     let lastUsage=[];
     if(usageOn&&usageLines().length){
       const list=usageLines(),own=u=>u.harness===harness?['quota']:[];
@@ -2512,6 +2825,20 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(usageShared(end))lastUsage=usageRowOf(end,quotaRoom);else lower.push({parts:usageRowOf(end,inner),groups:own(end)});
     }
     const ruled=!usageOn&&lower.length&&footBase()?1:0;
+    // 12-08: the rows a folded host's groups went onto (`resourceMore`) stand only on rows the panel leaves empty, and only as many as every tab
+    // leaves (the other tabs are asked, as for the frame's rows above), so no other row moves and RESOURCES stands alike in every tab.
+    const empty=height-2-1-content.length-lower.length-ruled;
+    if(fromTab?.room)return Math.max(0,empty);
+    // (Only with every host row standing: short of rows they go before any host row does.)
+    const more=resourceEnd&&resourceFolded&&resHosts===resourceData.length?resourceMore():0;
+    let room=Math.min(more,empty);
+    if(room>0&&view.tabs&&!fromTab){
+      let key=null;try{key=JSON.stringify([{...arguments[0],frame:0},summary,typeof sent==='function'?sent():0,new Date().getFullYear(),gives]);}catch{}
+      if(key===null||roomed.key!==key||roomed.measure!==cellWidth)
+        roomed={key,measure:cellWidth,room:Math.min(...TABS.filter(t=>t!==view.tab).map(t=>{const left=render({...arguments[0],tab:t,height},{room:true,gives});return Number.isInteger(left)?left:0;}))};
+      room=Math.min(room,roomed.room);
+    }
+    if(room>0){const was=resourceLines().length;resGpus=room;lower.splice(resourceEnd-was,was,...resourceLines().map(parts=>({parts})));}
     if(fill&&lower.length)while(content.length+lower.length+ruled<height-2-1)add([]);
     for(const row of lower)add(row.parts,row.action,row.groups);
     if(ruled)add([{...text('─'.repeat(inner),'dim'),role:'messages'}]);
@@ -2565,18 +2892,20 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   const glyphPart=own?[{...text(own[0]==='spin'?spinGlyph.text:own[0],own[0]==='spin'&&harnessName?'hb_'+harnessName:own[1]),...(own[0]==='spin'?{spin:true}:{}),role:'session'}]:[];
   const tagPart=tag?[text('[','dim'),steward?stewardTag(tag):{...text(tag,own?own[1]:'dim'),role:'session'},text(']','dim')]:[];
   const harnessPart=harnessName?[text(harnessName,'hb_'+harnessName)]:[];
-  const flagPart=steward?[stewardPart('⚑')]:[];
-  // Short of cells the steward mark goes first, then the harness, then the number;
-  // the glyph stays to the end.
-  // 11-18: a flag at the end of the head is followed by two cells before the line: `⚑` (U+2691) is drawn two cells wide in some
-  // terminals and would touch the line; the width still counts it as one cell and the second cell is counted as a cell.
-  const headParts=pieces=>{const shown=pieces.filter(x=>x.length);return shown.length?[frameText(' '),...shown.flatMap((x,i)=>i?[text(' '),...x]:x),frameText(shown.at(-1)===flagPart?'  ':' ')]:[];};
+  // 12-07 (panel supervision, piece D): the flag stands beside the number as the steward button, a steward's `⚑` (its
+  // blink as before) or, not supervising, a dim `⚐`; a press opens the steward popup (`steward`). Short of cells the
+  // harness goes first; the number and the flag stay with the glyph.
+  // 11-18: the flag is followed by one more cell: `⚑` (U+2691) is drawn two cells wide in some terminals and would
+  // touch what follows; the width still counts it as one cell and the second cell is counted as a cell.
+  const flagPart=settings?[]:[{...(steward?stewardPart('⚑'):text('⚐','dim')),button:'steward'},text(' ')];
+  const headParts=pieces=>{const shown=pieces.filter(x=>x.length);return shown.length?[frameText(' '),...shown.flatMap((x,i)=>i?[text(' '),...x]:x),frameText(' ')]:[];};
   // Spec rule 49 (a): right of the head the top border is the line alone; the gear stands
   // inside, at the right end of the last row.
   const room=Math.max(0,width-3);
   const leftParts=settings?[{...text(' HEARTING ','loc_repo'),bold:true}]:
-    [[glyphPart,tagPart,harnessPart,flagPart],[glyphPart,tagPart,harnessPart],[glyphPart,tagPart],[glyphPart]].map(headParts).find(x=>cellsOf(x)<=room)||[];
+    [[glyphPart,tagPart,flagPart,harnessPart],[glyphPart,tagPart,flagPart],[tagPart,flagPart],[flagPart]].map(headParts).find(x=>cellsOf(x)<=room)||[];
   const label=clip(leftParts,room);
+  {let at=1;for(const p of label.parts){if(p.button==='steward'){hits.push({row:0,left:at,right:at+1,action:'steward'});break;}at+=cellsOf([p]);}}
   const foot=clip(settings?line(' Esc · '+t('cancel','Cancel')+' '):edge.length?[text(' '),...edge,text(' ')]:[],width-4);
   // Spec rule 47: the frame's line cells, each at its place round the frame, clockwise from the
   // top-left corner. The head's words on the top border and the foot's on the bottom one are no
@@ -2653,7 +2982,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
 // (` · ` stands between them); a piece wider than a row breaks at its spaces, a word wider than a
 // row ends in `…`. Short of `rows`, the pieces before the last go first, from the end backward, so
 // the closing key (the last piece) stays. Every popup's key line is this one rule.
-function keyRows(pieces,inner,{rows=Infinity,cellWidth}={}){
+function keyRows(pieces,inner,{rows=Infinity,cellWidth,keep=null}={}){
   const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
   const room=Math.max(1,inner);
   const word=w=>{if(measure(w)<=room)return w;let t='',u=0;for(const c of w){const n=measure(c);if(u+n>room-1)break;t+=c;u+=n;}return t+'…';};
@@ -2670,7 +2999,8 @@ function keyRows(pieces,inner,{rows=Infinity,cellWidth}={}){
   }
   const list=pieces.map(x=>String(x).trim()).filter(Boolean);
   let out=pack(list);
-  while(out.length>rows&&list.length>1){list.splice(list.length-2,1);out=pack(list);}
+  // (12-10: a piece `keep` names goes after every other, the memo board's `a` `c` `x`)
+  while(out.length>rows&&list.length>1){let at=list.length-2;while(keep&&at>=0&&keep(list[at]))at--;list.splice(at>=0?at:list.length-2,1);out=pack(list);}
   return rows>0?out.slice(-rows):[];
 }
 // 11-15 (popup design, 공통): one frame for every popup (the questions now; the routes, LAB and
@@ -2807,12 +3137,13 @@ function veil(configuration={},{colors=256,noColor=false,background=''}={}){
 }
 // 11-16 (the person: "블록 안에서 구분선을 하나 긋고, 양식을 맞추자. [6c] claude opus 5.5 xhigh 이런식으로"): one peer request's
 // rows, drawn here alone for the route box (beside the native area and under it) and the MESSAGES popup. Its head reads
-// as a route's doer row: the mark (→ sent, ← received, ✓/✕ closed), the other session's Fleet number, then its harness,
-// model and effort in the colors a route's doer takes (the backend's `paint`), and the age at the right edge, where a
-// route keeps its time. Two cells in, the title where a route's title stands with the status after it, dim (11-30: on the title's own row,
-// no row of its own), as `titled`; `one` is the one-row form. Short of
-// cells the age goes first, then the effort, then the model; then the title is cut with `…` (past that the harness goes,
-// then the title); the other session and the status stay.
+// as a route's doer row: the mark (→ sent, ← received, ✓/✕ closed), the other session's Fleet number, then its harness
+// in the color a route's doer takes (the backend's `paint`; 12-01, the person: "request 형식에 모델명은 제외하게끔 하자. 모델은
+// 바뀔수가 있으니까. 하네스까지만 쓰면 될것 같네..": the model and effort are no longer drawn, the harness alone names the session),
+// and the age at the right edge, where a route keeps its time. Two cells in, the title where a route's title stands with the status after it,
+// dim (11-30: on the title's own row, no row of its own), as `titled`; `one` is the one-row form. Short of
+// cells the age goes first, then the title is cut with `…` (past that the harness goes, then the title); the other session
+// and the status stay.
 function requestForms(q,{text,measure,width,arrow='loc_repo'}){
   const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
   const size=parts=>parts.reduce((n,p)=>n+measure(clean(p.text)),0);
@@ -2829,10 +3160,10 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
   const mark=closed?[text(q.glyph,q.glyph==='✕'?'lvl_r':'lvl_g'),...(way?[text(' '),text(way,arrow)]:[])]:[text(String(q.glyph||way||'→'),arrow)];
   // 11-18 (the person: "세션 id 외에도 repo 위치까지 request는 표시를 해주는게 좋겠네"): the other session's repository name, dim, after its number
   // (`[c2] other-repo`); the backend sends none for a session of this window's own repository or one whose it does not know. It is part
-  // of who the request is with, so it stays after the harness, model, effort and age have gone, and the title goes before it does.
+  // of who the request is with, so it stays after the harness and age have gone, and the title goes before it does.
   const repo=clean(q.repo||'').trim()?[text(clean(q.repo).trim(),'dim')]:[];
   const who=q.who?[text(String(q.who),'dim'),...(repo.length?[text(' '),...repo]:[])]:[];
-  const H=piece(paint.harness),M=piece(paint.model_text),F=piece(paint.effort);
+  const H=piece(paint.harness);
   const title=[text(String(q.title||q.id),'loc_repo')];
   // (11-30, the person: "끝난 요청은 ✓만 남긴다": a finished request's `final answer` is not written; its `✓` says it. Other states keep their word.)
   const status=q.status&&q.kind!=='request-done'?[text(String(q.status),q.kind==='request-rejected'?'lvl_r':'dim')]:[];
@@ -2841,11 +3172,11 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
   const spaced=list=>list.filter(x=>x.length).flatMap((x,i)=>i?[text(' '),...x]:x);
   // A row with the age at the right edge, one cell at least between them; null where it does not fit.
   const ended=(left,end)=>size(left)+1+size(end)<=width?[...left,pad(width-size(left)-size(end)),...end]:null;
-  const drops=[[H,M,F,age],[H,M,F,[]],[H,M,[],[]],[H,[],[],[]]];
+  const drops=[[H,age],[H,[]]];
   const lead=w=>[...mark,...(w.length?[text(' '),...w]:[])];
   let head=null;
-  for(const [h,m,f,e] of [...drops,[[],[],[],[]]]){
-    const left=lead(spaced([who,h,m,f])),row=e.length?ended(left,e):size(left)<=width?left:null;
+  for(const [h,e] of [...drops,[[],[]]]){
+    const left=lead(spaced([who,h])),row=e.length?ended(left,e):size(left)<=width?left:null;
     if(row){head=row;break;}
   }
   head=head||cut(lead(who),width);
@@ -2863,8 +3194,8 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
     :wholeRow||(headWord.length?[...indent,...cut(title,width-2)]:place(status,indent,3)||[...indent,...cut(status,width-2)]);
   if(status.length&&headWord.length&&!wholeRow){
     const word=(()=>{
-      for(const [h,m,f,e] of [...drops,[[],[],[],[]]]){
-        const left=[...lead(spaced([who,h,m,f])),...joint,...headWord],row=e.length?ended(left,e):size(left)<=width?left:null;
+      for(const [h,e] of [...drops,[[],[]]]){
+        const left=[...lead(spaced([who,h])),...joint,...headWord],row=e.length?ended(left,e):size(left)<=width?left:null;
         if(row)return row;
       }
       const room=width-size(lead(who))-size(joint);
@@ -2872,11 +3203,11 @@ function requestForms(q,{text,measure,width,arrow='loc_repo'}){
     })();
     if(word)head=word;
   }
-  // (`→ [c2] other-repo · title`: with no harness or model between them, the repository and the title read as the sketch does.)
+  // (`→ [c2] other-repo · title`: with no harness between them, the repository and the title read as the sketch does.)
   const body=(w,t,bare=false)=>[...lead(w),...(t.length?[bare&&repo.length?joint[0]:text(' '),...t]:[]),...(status.length?[...joint,...status]:[])];
   const one=(()=>{
-    for(const [h,m,f,e] of drops){
-      const left=body(spaced([who,h,m,f]),title,!h.length&&!m.length&&!f.length),row=e.length?ended(left,e):size(left)<=width?left:null;
+    for(const [h,e] of drops){
+      const left=body(spaced([who,h]),title,!h.length),row=e.length?ended(left,e):size(left)<=width?left:null;
       if(row)return row;
     }
     for(const h of [H,[]]){const w=spaced([who,h]),left=width-size(body(w,[]))-(!h.length&&repo.length?size(joint):1);if(left>=3)return body(w,cut(title,left),!h.length);}
@@ -2938,6 +3269,25 @@ function memoryBody({model={},columns=72,cellWidth}={}){
     // (a body that goes on from the headline, a record with no headline of its own, is read once, whole.)
     if(!body.startsWith(title))out.push(...wrapText(title,'loc_repo',columns));
     if(body&&body!==title)out.push(...wrapText(body,body.startsWith(title)?'loc_repo':'dim',columns));
+  }
+  return out.length?out:[[text('·')]];
+}
+// 12-08: the SHELL popup's rows, drawn from the rows the panel already holds (`shells`): each command's mark, name and time,
+// then its command, start time and output file (where known, dim) and the last lines of its output, two cells in.
+// (12-09: its kind too, as the panel's second row has it: the first row as the panel's, then `kind` before `command`.)
+function shellBody({model={},columns=72,cellWidth}={}){
+  const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
+  const styles=model.styles||{},text=(value,key='dim')=>({text:String(value??''),...(styles[key]||{dim:key==='dim'})});
+  const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
+  const wrapText=makeWrapText(measure,text,clean),out=[];
+  for(const j of (Array.isArray(model.shells)?model.shells:[]).filter(j=>j&&typeof j==='object'&&clean(j.name).trim())){
+    if(out.length)out.push([]);
+    const mark=clean(j.mark)||'·',head=wrapText(clean(j.name)+(clean(j.time)?'  '+clean(j.time):''),'loc_repo',columns,' '.repeat(measure(mark)+1));
+    if(head.length)head[0][0]=text(mark+' ',j.mark_key||'dim');
+    out.push(...head);
+    for(const [word,value] of [['kind',j.kind],['command',j.command],['started',j.started],['output',j.output]])
+      if(clean(value).trim())out.push(...wrapText(word+'  '+clean(value),'dim',columns));
+    for(const line of Array.isArray(j.lines)?j.lines:[])out.push(...wrapText(clean(line),'loc_repo',columns,'  │ '));
   }
   return out.length?out:[[text('·')]];
 }
@@ -3092,12 +3442,12 @@ function routePageFirst({model={},id,columns=72,cellWidth,configuration,backgrou
     let centre=3+Math.floor(bandW/2);
     // `_current_leg` from the producer's count (`band.stage`: the stage's words, state and place, how many are done of how many).
     const stageOf=band=>{const at=band.stage;return at&&typeof at==='object'&&typeof at.n==='string'&&[at.at,at.done,at.of].every(Number.isInteger)
-      &&at.at>=0&&at.of>0&&at.done>=0&&at.done<=at.of?at:null;};
+      &&at.at>=0&&at.at<at.of&&at.of>0&&at.done>=0&&at.done<=at.of?at:null;};
     const currentLeg=(x0,yy,room,at)=>{
-      const st=['done','active','failed'].includes(at.st)?at.st:'todo',hue='stg'+(at.at%5)+'_on',limit=x0+Math.max(0,room);
+      const st=['done','active','failed'].includes(at.st)?at.st:'todo',hue='stg'+((Number.isInteger(at.box)?at.box:at.at)%5)+'_on',limit=x0+Math.max(0,room);
       let xx=put(x0,yy,clip(at.n,Math.max(0,room)),st==='failed'?'lvl_r':ink(hue),limit);
       if(st!=='active')xx=put(xx+1,yy,MARK[st][0],MARK[st][1],limit);
-      xx=put(xx+2,yy,at.done+'/'+at.of,'loc_repo',limit)+1;
+      xx=put(xx+2,yy,(at.at+1)+'/'+at.of,'loc_repo',limit)+1;  // the route's count (`session_line.stage_at`), as every route display writes it
       const cells=Math.max(0,Math.min(12,limit-xx)),fill=pyRound(cells*at.done/at.of);
       for(let i=0;i<cells;i++)xx=put(xx,yy,i<fill?'━':'─',i<fill?ink(hue):'dim');
     };
@@ -3238,8 +3588,8 @@ function stageWordOf(shape){return /^staged/.test(shape)?'staged':/^(|unknown|fr
 function stageLeadOf(r){const word=stageWordOf(String((r&&r.shape)||''));return word==='staged'?'':word;}
 function stageLinedOf(r){const shape=String((r&&r.shape)||''),n=Array.isArray(r&&r.stages)?r.stages.length:0;
   return shape!=='framed'&&(/^staged/.test(shape)?n>0:n>1);}
-module.exports={render,keyRows,defaults,fields,change,appearance,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,veil,
-  RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
+module.exports={render,tabs:TABS,keyRows,defaults,fields,change,appearance,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,veil,
+  RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,PEAK:WAVE_PEAK,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
   BORDER:{LIT:BORDER_LIT,ARC:BORDER_ARC,LAP:BORDER_LAP,SHADES:BORDER_SHADES,BREATHE:BORDER_BREATHE,BREATHE_STEPS:BORDER_BREATHE_STEPS,BREATHE_STEPS_256:BORDER_BREATHE_STEPS_256}};
 module.exports.routesBody=routesBody;
 module.exports.routePageFirst=routePageFirst;

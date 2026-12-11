@@ -50,7 +50,6 @@ class LiveSnapshot:
     route_entities: list = field(default_factory=list)
     observations: dict = field(default_factory=dict)
     pending_delivery: object = None
-    tag_metadata: list = field(default_factory=list)
     display_snapshot: object = None
     memory: object = None
     governor: object = None

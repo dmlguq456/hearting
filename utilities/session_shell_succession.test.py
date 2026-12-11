@@ -29,6 +29,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('shell_succession_fixture', ROOT/'utilities/session_shell_pty.test.py')
 fixture = importlib.util.module_from_spec(spec); sys.modules[spec.name] = fixture; spec.loader.exec_module(fixture)
+# 12-02: the tab row ends in the records tab's name in the screen language (`… │ 기록`, `… │ Records`): both, from the catalog.
+TAB_ROW_ENDS = tuple(' │ '+word for word in json.loads((ROOT/'tools/i18n/messages.json').read_text(encoding='utf-8'))
+                     ['messages']['fleet.session_panel.tab_records'].values())
 
 NATIVE = r"""
 import json,os,select,subprocess,socket,sys,time,tty
@@ -148,7 +151,7 @@ if(process.argv.some(arg=>arg.endsWith('/session-shell/host.cjs'))){
 """
 
 # The popups' backend: `session_shell.py backend` with Fleet's machine collection replaced by a synthetic
-# view model, so an open popup here reads no real session or process.
+# view model, so an open popup here reads no real session or process; the panel draws no RESOURCES (below).
 BACKEND = r"""#!{python}
 import os,sys
 if sys.argv[2:]!=['backend']:os.execv({python!r},[{python!r},*sys.argv[1:]])
@@ -165,6 +168,9 @@ m._popup_view_model=vm
 projection=m.panel_projection
 def with_question(*args,**kwargs):
     value=projection(*args,**kwargs)
+    # 12-02: RESOURCES is the shared producer's sample of this machine, taken once a minute for every window of the
+    # fixture, so it stood or not by the fixture's clock and could land between a test's two screens: none here.
+    value['panel']['resources']=[]
     if os.path.exists(os.path.join(os.environ['SUCC_DIR'],'question')):
         value['questions']=[{{'id':'owned-question','revision':'0'*64,'answerable':True,
             'questions':[{{'id':'q','question':'Pending demo question','choices':['Yes','No']}}]}}]
@@ -482,9 +488,23 @@ class SessionShellSuccessionTest(unittest.TestCase):
         The panel (spec rule 34 (c)) draws its thin rule above the session's content block (a tidy
         notice, which this line takes the slot of, is content), so the rule above the notice
         turns up beside it: that rule is the panel's section divider, not a second line of notice.
-        Any other row changing, or a rule that is not directly above the notice, is a failure.
+        Any other row changing, or a rule that is not directly above the notice, is a failure (the tab row pushed one down is
+        the one other change, see below).
         """
         differing = [index for index, (a, b) in enumerate(zip(after, before)) if a != b]
+        # 12-01: the tab row (`작업 │ 요청 │ 기록`; 12-02: in the screen language) stands right under NOW, so the notice line, which is
+        # content of the block above it, pushes that row one down (the spacer under it gives the row up): the two rows that differ are the
+        # notice and the tab row moved.
+        if len(differing) == 2 and differing[1] == differing[0]+1 and after[differing[1]] == before[differing[0]] \
+                and any(end in before[differing[0]] for end in TAB_ROW_ENDS):
+            return bool(re.search(pattern, after[differing[0]]))
+        # 12-02: the row under the tab row is its rule (`━` under the shown tab), so it moves down with the tab row: three rows differ.
+        if len(differing) == 3 and differing[2] == differing[0]+2 and after[differing[1]:differing[2]+1] == before[differing[0]:differing[1]+1] \
+                and any(end in before[differing[0]] for end in TAB_ROW_ENDS) and '━' in before[differing[1]]:
+            return bool(re.search(pattern, after[differing[0]]))
+        # 12-02: so the tab row stands after it as it stood; a notice standing in its place is not the one change.
+        if any(row not in after for row in before if any(end in row for end in TAB_ROW_ENDS)):
+            return False
         if not differing or not re.search(pattern, after[differing[-1]]):
             return False
         if len(differing) == 1:
@@ -846,10 +866,12 @@ class SessionShellSuccessionTest(unittest.TestCase):
         os.replace(cache.with_suffix('.new'), cache)
         window.until('ROUTE_PAGE'); window.pump(.5)
         # 11-15 (popup design E): a press on the ROUTE section opens the routes popup over the window.
+        # (12-02: the work tab's routes stand in a box per zone, this one's `1 DISPATCH`.)
         point = None
         for y, line in enumerate(window.screen()['lines']):
-            if '1 ROUTE ' in line and '─' in line:
-                point = (line.index('1 ROUTE')+2, y+1)
+            head = next((word for word in ('1 ROUTE ', '1 DISPATCH ', '1 DIRECT ') if word in line), None)
+            if head and '─' in line:
+                point = (line.index(head)+2, y+1)
         self.assertIsNotNone(point, window.screen()['lines'])
         window.type('\x1b[<0;%d;%dM\x1b[<0;%d;%dm' % (point[0], point[1], point[0], point[1])); window.until('╰─ ')
         # The popup read the synthetic view model: nothing here collects this machine's sessions.
@@ -1070,6 +1092,7 @@ class SessionShellSuccessionTest(unittest.TestCase):
         return window, first
 
     def assert_switched_without_scrollback(self, window, first, reason):
+        window.pump(1.0)
         before = window.screen()
         window.point('rel-b')
         self.switched(window, first['host_pid'])

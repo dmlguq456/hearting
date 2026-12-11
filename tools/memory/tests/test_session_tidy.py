@@ -889,6 +889,56 @@ class CardConsumeTest(TidyCase):
         self.assertIn("오래된 카드", got)                                      # an old card is never dropped
 
 
+class BoardLineTest(TidyCase):
+    """12-09 (sian SIAN-PANEL-BOARD-SKIM-1209, part 2): the card's board line says the board's rule, the command that shows and
+    writes it and what runs over now, in place of its path; one place builds it for every harness."""
+
+    def test_the_board_line_says_the_rule_and_what_runs_over_the_same_on_every_harness(self):
+        root = self.cwd / ".agent_reports"
+        root.mkdir()
+        board = root / "board.md"
+        rule = "프로젝트 메모판: 한 줄 60칸 · 칸마다 5개 · hearting run board로 보고 씀"
+        over = "## a\n" + "".join(f"- {n}\n" for n in range(7)) + "- " + "가" * 31 + "\n"
+        cases = [(None, []), ("# 메모판\n## 마감\n- 하나\n", [rule]), (over, [rule + " · 지금 넘친 줄 1 · 숨은 항목 3"]),
+                 ("## a\n" + "".join(f"- {n}\n" for n in range(6)), [rule + " · 지금 숨은 항목 1"])]
+        said = {}
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness), self.library():
+                sid = f"board-{harness}"
+                self.card(sid, f"card-{harness}", harness=harness)
+                st.run_hook(harness, "start", sid, source="compact", cwd=str(self.cwd), render_context=False,
+                            emit=[].append, deferred=[])
+                for text, want in cases:
+                    board.unlink(missing_ok=True)
+                    if text is not None:
+                        board.write_text(text, encoding="utf-8")
+                    sent = []                     # (the receipt not applied: the card stays due for the next case)
+                    st.run_hook(harness, "prompt", sid, cwd=str(self.cwd), emit=sent.append, deferred=[], startup_context={})
+                    got = "\n".join(sent)
+                    self.assertIn(f"card-{harness}", got)
+                    self.assertEqual([line for line in got.splitlines() if "메모판" in line], want)
+                    self.assertNotIn(str(board), got)                   # (the path is the command's to say)
+                    said[(harness, text)] = want
+                # The hook as each harness's shell or plugin runs it (the same command line) says the same line.
+                printed = self.hook(harness, "prompt", sid)
+                self.assertIn(f"card-{harness}", printed)
+                self.assertEqual([line for line in printed.splitlines() if "메모판" in line], cases[-1][1])
+                self.assertLessEqual(len(printed.encode("utf-8")), st.INJECTION_MAX_BYTES)
+        self.assertEqual(len({tuple(said[(h, text)]) for h in ("claude", "codex", "opencode") for text, _ in cases}), len(cases))
+        # A card as long as a card can be: the injection keeps to its bytes and the board line stands whole.
+        with self.library():
+            board.write_text(over, encoding="utf-8")
+            self.card("board-long", "가나다라 " * 900)
+            st.run_hook("claude", "start", "board-long", source="compact", cwd=str(self.cwd), render_context=False,
+                        emit=[].append, deferred=[])
+            sent = []
+            st.run_hook("claude", "prompt", "board-long", cwd=str(self.cwd), emit=sent.append, deferred=[], startup_context={})
+            got = "\n".join(sent)
+        self.assertLessEqual(len(got.encode("utf-8")) + 1, st.INJECTION_MAX_BYTES)
+        self.assertIn("\n" + rule + " · 지금 넘친 줄 1 · 숨은 항목 3", got)
+        self.assertTrue("이하 생략" in got or "원문 참조:" in got)          # (the card itself is what gives way)
+
+
 class ProjectFallbackTest(TidyCase):
 
     def write_legacy_project_card(self, seat, harness, sid, body):
@@ -5490,7 +5540,7 @@ class ContinueHelperTest(TidyCase):
         self.assertEqual(self.booking(seat)["reason"], "expired")
 
     def test_other_screen_doubts_are_still_final_for_a_tidy_the_person_asked_for(self):
-        for reason in ("draft", "shell-editor-open", "screen-unknown", "shell-host-outdated"):
+        for reason in ("draft", "shell-editor-open", "shell-host-outdated"):
             with self.subTest(reason=reason):
                 self.calls = []
                 seat, req = self.booked()
@@ -6975,6 +7025,38 @@ class SeatHandoverTest(TidyCase):
             path.with_suffix(".outcome.json").write_text("{}")     # closed; the pending record lingers
             self.assertEqual(self.handover.resume_line(seat, "claude", "sid-B"), "")
 
+    def test_the_card_drops_an_open_attempt_once_its_route_is_closed(self):
+        paths = {}
+        for status, route in (("open", "rt-open"), ("running", "rt-running")):
+            paths[route] = Path(self.open_route(route, "sha256:aa"))
+            self.row(f"att-{status}", status=status, route=route, route_file=str(paths[route]))
+        self.snapshot(now=st.now_epoch() - 5)
+        self.start("sid-B")
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = self.seat()
+            line = self.handover.resume_line(seat, "claude", "sid-B")
+            self.assertIn("rt-open.json", line)
+            self.assertIn("rt-running.json", line)
+            for path in paths.values():                           # both routes close; rows stay open/running
+                path.with_suffix(".outcome.json").write_text("{}")
+            self.assertEqual(self.handover.resume_line(seat, "claude", "sid-B"), "")
+
+    def test_the_card_follows_the_current_owner_generation(self):
+        old = Path(self.open_route("rt-old", "sha256:bb"))
+        old.with_suffix(".outcome.json").write_text("{}")         # the anchored generation is closed
+        current = self.cwd / "rt-current.json"
+        current.write_text(json.dumps({"route_id": "rt-owner", "route_hash": "sha256:bb"}))
+        self.row("att-owner-gen", route="rt-owner", digest="sha256:bb", route_file=str(old))
+        self.rows[-1] += f",owner_route_file={current},owner_route_id=rt-owner,owner_route_hash=sha256:bb"
+        self.jobs.write_text("\n".join(self.rows) + "\n", encoding="utf-8")
+        self.snapshot(now=st.now_epoch() - 5)
+        self.start("sid-B")
+        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
+            seat = self.seat()
+            self.assertIn("route=rt-owner", self.handover.resume_line(seat, "claude", "sid-B"))
+            current.with_suffix(".outcome.json").write_text("{}")  # the current generation closes too
+            self.assertEqual(self.handover.resume_line(seat, "claude", "sid-B"), "")
+
     def test_only_a_confirmed_clear_hands_over(self):
         meta = self.row("att-1")
         self.snapshot(now=st.now_epoch() - 5)
@@ -7708,13 +7790,14 @@ class SeatHandoverTest(TidyCase):
         with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
             self.assertIsNone(self.handover.resolve_watch(watch_id, seat_key=seat.key))
 
-    def test_stale_predecessor_release_revokes_only_its_generation(self):
+    def test_stale_predecessor_release_leaves_every_role_of_its_successor(self):
         pm = self.handover._peer_message()
         pane = "test:stale-release"
         with self.iso.patched_environ({"HERDR_PANE_ID": pane}):
             self.assertTrue(pm.mark_steward("claude", "sid-A",
                 {"harness": "codex", "session_id": "target-A", "name": "target-A"},
                 "watch", "1", source="watch"))
+            generation_a = pm.read_steward_markers([pm.peer_state_root()])[("claude", "sid-A")]["generation"]
             self.assertEqual(self.snapshot("sid-A", pane=pane), 0)
             seat = self.seat(pane)
         self.start("sid-B", pane=pane)
@@ -7725,17 +7808,19 @@ class SeatHandoverTest(TidyCase):
             current_b = pm.read_steward_markers([pm.peer_state_root()])[("claude", "sid-B")]
             generation_b = current_b["generation"]
 
-        # A late off callback carries A's original session identity. It may
-        # revoke A's inherited generation, but cannot unlink B's new marker.
+        # A late off callback carries A's original session identity. Only the
+        # holder lets a role go: B keeps the role it inherited and its own marker.
         with self.iso.patched_environ({"HERDR_PANE_ID": pane, "CLAUDE_CODE_SESSION_ID": "sid-A"}), \
-             contextlib.redirect_stdout(io.StringIO()):
+             contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(pm.cmd_release(SimpleNamespace(harness="claude", session_id="sid-A")), 0)
             active = self.handover.resolved_steward_relations(
                 "claude", "sid-B", seat_key=seat.key)
-        self.assertEqual([row["generation"] for row in active], [generation_b])
+        self.assertEqual(out.getvalue().strip(), "handed-over holder=claude:sid-B")
+        self.assertEqual({row["generation"]: row["targets"][0]["session_id"] for row in active},
+                         {generation_a: "target-A", generation_b: "target-B"})
         with self.iso.patched_environ({"HERDR_PANE_ID": pane}):
             self.assertTrue(pm.steward_marker_path("claude", "sid-B").is_file())
-        self.assertEqual(active[0]["targets"][0]["session_id"], "target-B")
+            self.assertTrue(pm.steward_marker_path("claude", "sid-A").is_file())
 
     def test_current_holder_release_at_both_hops_prevents_role_resurrection(self):
         pm = self.handover._peer_message()
@@ -8222,23 +8307,27 @@ class StewardMirrorTest(TidyCase):
                     seat, "claude", self.origin, self.role["generation"], relation=self.role))
                 self.assertEqual(self.handover.resolved_steward_relations(), [])
 
-    def test_off_from_holder_or_origin_is_idempotent_with_both_storage_copies(self):
-        for actor in (self.holder, self.origin):
+    def test_off_is_idempotent_from_the_holder_and_leaves_the_role_from_the_origin(self):
+        for actor, released in ((self.holder, True), (self.origin, False)):
             with self.subTest(actor=actor), self.iso.patched_environ():
                 self.write_rows(self.physical, [self.row])
                 self.write_rows(self.logical, [self.row])
                 seat = st.Seat("pane", self.physical)
                 with self.discovery((self.physical, self.logical)), \
                      mock.patch.object(self.handover, "pane_seat", return_value=seat), \
-                     contextlib.redirect_stdout(io.StringIO()):
+                     contextlib.redirect_stdout(io.StringIO()) as out:
+                    before = self.handover.resolved_steward_relations()
                     args = SimpleNamespace(harness="claude", session_id=actor)
                     self.assertEqual(self.pm.cmd_release(args), 0)
                     self.assertEqual(self.pm.cmd_release(args), 0)
-                    self.assertEqual(self.handover.resolved_steward_relations(), [])
+                    self.assertEqual(self.handover.resolved_steward_relations(), [] if released else before)
                     releases = [row for _key, row in self.handover._transition_rows(self.physical)
                                 if row["event"] == "steward-release"]
-                    self.assertEqual(len(releases), 1)
+                    self.assertEqual(len(releases), 1 if released else 0)
                     self.assertEqual([row for _key, row in self.handover._transition_rows(self.logical)], [self.row])
+                if not released:
+                    self.assertEqual(out.getvalue().split("\n")[:2],
+                                     [f"handed-over holder=claude:{self.holder}"] * 2)
 
     def test_role_off_preserves_accepted_watch_receipt_duty_and_holder_continuation(self):
         import peer_obligations

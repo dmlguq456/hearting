@@ -1,8 +1,9 @@
-"""Keep an approved, runtime-created repository bound across first-leg handoffs."""
+"""Keep the approved repository bound across launches and handoffs."""
 from __future__ import annotations
 
 import contextlib
 import contextvars
+import ctypes
 import functools
 import json
 import os
@@ -11,6 +12,65 @@ from pathlib import Path
 
 _CURRENT = contextvars.ContextVar("approved_repository", default=None)
 _HANDOFF = "HEARTING_REPOSITORY_HANDOFF"
+_DIRECTORY_FLAGS = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+_SOURCE_KEYS = {"parent": "parent", "leaf": "worktree", "git": "git_common_dir", "git_dir": "git_dir"}
+
+
+class _FileHandle(ctypes.Structure):
+    # Linux struct file_handle, with MAX_HANDLE_SZ bytes of trailing storage.
+    _fields_ = [("size", ctypes.c_uint), ("kind", ctypes.c_int), ("data", ctypes.c_ubyte * 128)]
+
+
+def _persistent_identity(fd):
+    """Identify a directory without sealing the kernel's current mount numbers."""
+    name_to_handle = getattr(ctypes.CDLL(None), "name_to_handle_at", None)
+    if name_to_handle is None:
+        return None
+    handle = _FileHandle(size=128)
+    mount_id = ctypes.c_int()
+    # Follow the proc alias to the pinned object (AT_SYMLINK_FOLLOW).
+    alias = os.fsencode(f"/proc/self/fd/{fd}")
+    if name_to_handle(fd, alias, ctypes.byref(handle), ctypes.byref(mount_id), 0x400) or not handle.size:
+        return None
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+            for entry in mounts:
+                if entry.split(" ", 1)[0] != str(mount_id.value):
+                    continue
+                fs_type, source, _ = entry.split(" - ", 1)[1].split()
+                # Linux NFS may expose a zero statfs ID. Its mount source names
+                # the server and export in which the opaque handle is meaningful.
+                if fs_type in ("nfs", "nfs4"):
+                    filesystem = source
+                elif fs_type in ("ext2", "ext3", "ext4", "btrfs"):
+                    filesystem = getattr(os.fstatvfs(fd), "f_fsid", 0)
+                else:
+                    # Other filesystems may put the device number in f_fsid.
+                    return None
+                if filesystem:
+                    return {"filesystem": [fs_type, filesystem], "handle_type": handle.kind,
+                            "handle": bytes(handle.data[:handle.size]).hex()}
+                break
+    except OSError:
+        pass
+    return None
+
+
+def _device_inode(stamp):
+    return stamp.st_dev, stamp.st_ino
+
+
+def _git_directories(root, fd):
+    """Resolve Git's live worktree and common directories."""
+    options = {"cwd": root}
+    if Path("/proc/self/fd").is_dir():
+        options.update(cwd=f"/proc/self/fd/{fd}", pass_fds=(fd,))
+    probe = subprocess.run(["git", "rev-parse", "--absolute-git-dir", "--git-common-dir"],
+                           text=True, capture_output=True, timeout=10, **options)
+    paths = probe.stdout.removesuffix("\n").split("\n")
+    if probe.returncode == 0 and len(paths) == 2 and all(paths):
+        return tuple((root / path).resolve() for path in paths)
+    return None
 
 
 class RepositoryBindingError(ValueError):
@@ -18,27 +78,49 @@ class RepositoryBindingError(ValueError):
 
 
 class RepositoryBinding:
-    def __init__(self, record, index=0):
+    def __init__(self, record, index=0, *, source=None):
         self.record = record or {}
+        self.source = source or {}
         self.setup = ((self.record.get("decision") or {}).get("first_leg_compose") or {}).get("repository_setup")
         self.active = bool(self.setup and (
             self.setup.get("state") == "create-after-approval"
             or (self.record.get("first_leg") or {}).get("repository_created")))
         self.opened = contextlib.ExitStack()
         self.fds = {}
+        self.physical_identities = {}
 
     def changed(self):
         return RepositoryBindingError(
             "repository-preparation-manual: approved parent, destination or Git directory was replaced; "
             "first-leg handoff stopped")
 
-    @staticmethod
-    def same(stamp, evidence):
-        return (stamp.st_dev, stamp.st_ino) == (evidence.get("device"), evidence.get("inode"))
+    def matches_open_directory(self, key, stamp):
+        return _device_inode(stamp) == _device_inode(os.fstat(self.fds[key]))
+
+    def _verify_directory(self, key, path, visible, evidence):
+        fd = self.fds[key]
+        stamp = os.fstat(fd)
+        source = self.source.get(_SOURCE_KEYS[key])
+        if (not evidence or stamp.st_ino != evidence.get("inode")
+                or _device_inode(visible) != _device_inode(stamp)
+                or (source and (source.get("path") != str(path) or source.get("inode") != stamp.st_ino))):
+            raise self.changed()
+        persistent = (source or evidence).get("persistent")
+        if persistent is not None:
+            if fd not in self.physical_identities:
+                self.physical_identities[fd] = _persistent_identity(fd)
+            if self.physical_identities[fd] != persistent:
+                raise self.changed()
+        elif (stamp.st_dev != evidence.get("device")
+              and (type(evidence.get("device")) is not int
+                   or not (self.record.get("first_leg") or {}).get("repository_initialized"))):
+            # A legacy Git route has only paths and inodes. All three directory
+            # checks and the live Git link must agree before it can hand off.
+            raise self.changed()
 
     def open_directory(self, key, path, *, dir_fd=None):
         if key not in self.fds:
-            fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            fd = os.open(path, _DIRECTORY_FLAGS, dir_fd=dir_fd)
             self.opened.callback(os.close, fd)
             self.fds[key] = fd
         return self.fds[key]
@@ -74,9 +156,18 @@ class RepositoryBinding:
             if first.get("repository_created"):
                 leaf = self.open_directory("leaf", self.path.name, dir_fd=self.fds["parent"])
                 if first.get("repository_initialized"):
+                    common_path = self.path / self.setup.get("git_path", ".git")
+                    directories = _git_directories(self.path, leaf)
+                    if not directories or directories[1] != common_path:
+                        raise self.changed()
+                    git_dir = self.source.get("git_dir")
+                    if git_dir and str(directories[0]) != git_dir.get("path"):
+                        raise self.changed()
                     self.open_directory("git", self.setup.get("git_path", ".git"), dir_fd=leaf)
+                    if git_dir and directories[0] != common_path:
+                        self.open_directory("git_dir", directories[0])
             self.verify()
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             raise self.changed() from exc
 
     def verify(self, cwd=None):
@@ -84,25 +175,27 @@ class RepositoryBinding:
             return
         first = self.record.get("first_leg") or {}
         try:
-            if (str(self.path.parent.resolve()) != self.parent.get("path")
-                    or not self.same(os.fstat(self.fds["parent"]), self.parent)
-                    or not self.same(self.path.parent.lstat(), self.parent)):
+            if str(self.path.parent.resolve()) != self.parent.get("path"):
                 raise self.changed()
+            self._verify_directory("parent", self.path.parent, self.path.parent.lstat(), self.parent)
             for key, evidence, name, parent in (
                     ("leaf", first.get("repository_created"), self.path.name, "parent"),
                     ("git", first.get("repository_initialized"), self.setup.get("git_path", ".git"), "leaf")):
                 if key not in self.fds:
                     continue
                 visible = os.stat(name, dir_fd=self.fds[parent], follow_symlinks=False)
-                if (not evidence or not self.same(os.fstat(self.fds[key]), evidence)
-                        or not self.same(visible, evidence)):
-                    raise self.changed()
+                base = self.path.parent if parent == "parent" else self.path
+                self._verify_directory(key, base / name, visible, evidence)
+            if "git_dir" in self.fds:
+                evidence = self.source["git_dir"]
+                git_dir = Path(evidence["path"])
+                self._verify_directory("git_dir", git_dir, git_dir.lstat(), evidence)
             if "leaf" in self.fds:
-                if (self.path.is_symlink() or str(self.path.resolve()) != str(self.path)
-                        or not self.same(self.path.lstat(), first["repository_created"])):
+                if (self.path.resolve() != self.path
+                        or not self.matches_open_directory("leaf", self.path.lstat())):
                     raise self.changed()
                 if cwd is not None and (str(Path(cwd).resolve()) != str(self.path)
-                                        or not self.same(Path(cwd).stat(), first["repository_created"])):
+                                        or not self.matches_open_directory("leaf", Path(cwd).stat())):
                     raise self.changed()
         except OSError as exc:
             raise self.changed() from exc
@@ -112,29 +205,39 @@ def capture_source(path):
     """Optional compose provenance; no initialization, new input or launch gate."""
     root = Path(path)
     active = current()
-    if active and "leaf" in active.fds and root == active.path:
-        def held(key, label):
-            stamp = os.fstat(active.fds[key])
-            return {"path": str(label), "device": stamp.st_dev, "inode": stamp.st_ino}
-        result = {"worktree": held("leaf", root), "parent": held("parent", root.parent)}
-        if "git" in active.fds:
-            result["git_common_dir"] = held("git", active.setup.get("git_path", root / ".git"))
+    held = active.fds if active and "leaf" in active.fds and root == active.path else {}
+    with contextlib.ExitStack() as opened:
+        def directory(key, label):
+            if key in held:
+                return held[key]
+            fd = os.open(label, _DIRECTORY_FLAGS)
+            opened.callback(os.close, fd)
+            return fd
+
+        def identity(fd, label):
+            stamp = os.fstat(fd)
+            evidence = {"path": str(label), "device": stamp.st_dev, "inode": stamp.st_ino}
+            persistent = _persistent_identity(fd)
+            if persistent is not None:
+                evidence["persistent"] = persistent
+            return evidence
+
+        try:
+            parent = directory("parent", root.parent)
+            leaf = directory("leaf", root)
+            result = {"worktree": identity(leaf, root), "parent": identity(parent, root.parent)}
+        except OSError as exc:
+            raise RepositoryBindingError("source-directory-changed-during-compose") from exc
+        try:
+            directories = _git_directories(root, leaf)
+            if directories:
+                git_dir, common = directories
+                git = identity(directory("git", common), common)
+                result["git_common_dir"] = git
+                result["git_dir"] = git if git_dir == common else identity(directory("git_dir", git_dir), git_dir)
+        except (OSError, subprocess.SubprocessError):
+            pass  # Git provenance is optional; source-directory identity is known.
         return result
-    def identity(value):
-        stamp = value.stat()
-        return {"path": str(value), "device": stamp.st_dev, "inode": stamp.st_ino}
-    try:
-        result = {"worktree": identity(root), "parent": identity(root.parent)}
-    except OSError as exc:
-        raise RepositoryBindingError("source-directory-changed-during-compose") from exc
-    try:
-        probe = subprocess.run(["git", "-C", str(root), "rev-parse", "--git-common-dir"],
-                               text=True, capture_output=True, timeout=10)
-        if probe.returncode == 0 and probe.stdout.strip():
-            result["git_common_dir"] = identity((root / probe.stdout.strip()).resolve())
-    except (OSError, subprocess.SubprocessError):
-        pass  # Git provenance is optional; source-directory identity is known.
-    return result
 
 
 def _selected_repository(route, route_file=None):
@@ -157,7 +260,7 @@ def _selected_repository(route, route_file=None):
                         ".runtime/routes" / (route["route_id"] + ".json")))}}}
     if git:
         record["first_leg"]["repository_initialized"] = git
-    return RepositoryBinding(record)
+    return RepositoryBinding(record, source=source)
 
 
 def for_route(route, route_file=None):
@@ -180,7 +283,7 @@ def for_route(route, route_file=None):
     # repository. It does not adopt the runtime-created destination's evidence.
     if not created or (route.get("cwd") != created["path"] and bound.get("route_id") != route.get("route_id")):
         return _selected_repository(route, route_file)
-    result = RepositoryBinding(record)
+    result = RepositoryBinding(record, source=route.get("source_repository"))
     result.authority_file = str(route_file or (Path(route["artifact_root"]) /
                                ".runtime/routes" / (route["route_id"] + ".json")))
     return result
@@ -228,8 +331,8 @@ def native_worktree(path):
 
 def canonical_worktree(path):
     binding = current()
-    if binding and (str(path) == str(binding.path) or str(path).startswith("/proc/")):
-        if RepositoryBinding.same(Path(path).stat(), binding.record["first_leg"]["repository_created"]):
+    if binding and "leaf" in binding.fds and (str(path) == str(binding.path) or str(path).startswith("/proc/")):
+        if binding.matches_open_directory("leaf", Path(path).stat()):
             return str(binding.path)
         raise binding.changed()
     return str(Path(path).resolve())
@@ -332,7 +435,7 @@ def rpc_worktree(path, server):
     if type(pid) is int:
         if process.poll() is not None:
             raise binding.changed()
-        if not binding.same(Path(f"/proc/{pid}/cwd").stat(), binding.record["first_leg"]["repository_created"]):
+        if not binding.matches_open_directory("leaf", Path(f"/proc/{pid}/cwd").stat()):
             raise binding.changed()
     return native_path(path)
 
@@ -417,14 +520,13 @@ def process_binding(argv=(), env=None):
         with RepositoryBinding(None) as inactive:
             yield inactive
         return
-    first = binding.record["first_leg"]
-    evidence = {"parent": binding.setup["parent"], "leaf": first["repository_created"]}
-    if first.get("repository_initialized"):
-        evidence["git"] = first["repository_initialized"]
+    visible = {"parent": Path(path).parent, "leaf": Path(path)}
+    if binding.record["first_leg"].get("repository_initialized"):
+        visible["git"] = Path(path) / binding.setup.get("git_path", ".git")
     fds = data.get("fds") or {}
     try:
-        valid = ("leaf" in fds and set(fds) <= set(evidence) and all(type(fd) is int and fd >= 3
-                 and binding.same(os.fstat(fd), evidence[key]) for key, fd in fds.items()))
+        valid = ("leaf" in fds and set(fds) <= set(visible) and all(type(fd) is int and fd >= 3
+                 and _device_inode(os.fstat(fd)) == _device_inode(visible[key].lstat()) for key, fd in fds.items()))
     except OSError:
         valid = False
     if valid:

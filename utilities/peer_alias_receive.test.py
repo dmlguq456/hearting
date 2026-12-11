@@ -2455,10 +2455,10 @@ console.log(JSON.stringify({gets, saves}));
         _text, ref = pm.prepare_peer_message("idle OpenCode 2 body", self.sender, recipient, defer=True)
         script = r"""
 import { pathToFileURL } from "node:url";
+import { readFileSync } from "node:fs";
 const plugin = (await import(pathToFileURL(PLUGIN))).default;
 const sessionID = "ses_V2", prompts = [], rows = [], hooks = new Map();
-let release, next;
-const gates = [new Promise(r => { release = r }), new Promise(r => { next = r })];
+let handled = 0;
 const ctx = {
   location: { directory: process.cwd(), project: { id: "fixture" } },
   app: { name: "opencode", version: "2.0.32", channel: "latest" },
@@ -2475,18 +2475,23 @@ const ctx = {
   shell: { hook: async (name, fn) => hooks.set("shell." + name, fn) },
   permission: { hook: async () => {} },
   event: { subscribe: async function* ({ signal }) {
-    for (const gate of gates) { await gate; yield { type: "session.execution.succeeded", data: { sessionID } } }
+    // The plugin pulls the next event only after it has handled the one before.
+    for (const _ of [1, 2]) { yield { type: "session.execution.succeeded", data: { sessionID } }; handled++ }
     await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
   } },
 };
 const cleanup = await plugin.setup(ctx);
-const settle = () => new Promise(resolve => setTimeout(resolve, 2500));
+const state = () => { try { return JSON.parse(readFileSync(PENDING, "utf8")).state } catch { return "" } };
+const until = async (done) => { for (let i = 0; i < 200 && !done(); i++) await new Promise(r => setTimeout(r, 50)) };
 try {
-  release(); await settle();
-  next(); await settle();
+  // An idle pass whose helper overran its bound is skipped, not lost: the plugin's
+  // own idle sweep takes the next pass. Wait for the receipt, not a fixed time.
+  await until(() => handled === 2);
+  await until(() => state() === "received");
   console.log(JSON.stringify({ prompts: prompts.map(p => ({ text: p.text, delivery: p.delivery })) }));
 } finally { await cleanup() }
-""".replace("PLUGIN", json.dumps(str(ROOT / "adapters/opencode/plugins/hearting-guards.js")))
+""".replace("PLUGIN", json.dumps(str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
+            ).replace("PENDING", json.dumps(str(pm._pending_path(ref))))
         result = subprocess.run([shutil.which("node"), "--input-type=module", "-e", script],
                                 cwd=str(self.state), env=dict(os.environ, AGENT_HOME=str(ROOT)),
                                 capture_output=True, text=True, timeout=60)

@@ -41,7 +41,7 @@ UNITS = HERE.parent / "roles" / "units"
 # The units whose head names a default field (design 5): only where the field is clear.
 FIELD_HEADS = {
     "dev/backend": "code", "dev/frontend": "code", "dev/new-lib": "code", "dev/refactor": "code",
-    "qa/code-review": "code", "qa/security-review": "code", "qa/ml-debug": "lab",
+    "qa/code-review": "code", "qa/root-cause": "code", "qa/security-review": "code", "qa/ml-debug": "lab",
     "design/critic": "design", "design/maker": "design", "design/verifier": "design",
     "editorial/polish": "docs", "editorial/review": "docs", "editorial/translate": "docs",
     "research/research-survey": "research",

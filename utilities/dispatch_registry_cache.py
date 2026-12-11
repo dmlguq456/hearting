@@ -175,7 +175,11 @@ def resolve_lineage(jobs, from_key, to_key) -> tuple[int, str] | None:
             return None
         successors = {}
         for entry in data["entries"]:
-            successors.setdefault(_key_tuple(entry["p"]), []).append(entry)
+            parent = _key_tuple(entry["p"])
+            successors.setdefault(parent, []).append(entry)
+            # A retired key observed again makes the recorded generations ambiguous.
+            if parent == target or _key_tuple(entry["c"]) in successors:
+                return None
         best = None
         stack = [(start, [])]
         seen = set()
@@ -1722,6 +1726,7 @@ def _registry_view_fresh(jobs: Path, *, append_only: bool = False) -> RegistryVi
     successful view is never returned as authority for a missing/unreadable path.
     ``append_only`` is an assertion by a caller executing the supported dispatch
     writer protocol: same-inode growth is used as a suffix only on that path.
+    An atomic replacement on that path can also reuse a proven lineage prefix.
     Arbitrary files and direct rewrites must leave it false; stat size alone is
     not evidence that an arbitrary writer preserved the old prefix.
     """
@@ -1772,29 +1777,35 @@ def _registry_view_fresh(jobs: Path, *, append_only: bool = False) -> RegistryVi
                 previous = None
         started_ns = time.time_ns()
         reuse = None
+        raw_base = 0
         if previous is None:
             # The cached generation stays until the new bytes are read: its
             # segment digests decide how much of its parse they may keep.
-            stale, cached = cached, None
-            try:
-                resolved, signature, raw, fd = _stable_read(path, identity)
-            except OSError:
-                if _drop(identity) is not None:
-                    _METRICS["invalidations"] += 1
-                raise
-            reuse = _reusable_prefix(stale, raw, resolved)
-            if stale is not None:
+            delta = None
+            if (append_only and cached is not None
+                    and cached.signature[:2] != signature[:2]):
+                delta = _lineage_generation(path, cached)
+            if delta is None:
+                try:
+                    resolved, signature, raw, fd = _stable_read(path, identity)
+                except OSError:
+                    if _drop(identity) is not None:
+                        _METRICS["invalidations"] += 1
+                    raise
+                reuse = _reusable_prefix(cached, raw, resolved)
+            else:
+                resolved, signature, raw, fd, reuse, raw_base = delta
+            if cached is not None:
                 _drop(identity, keep_parse=bool(reuse and reuse[0]))
                 _METRICS["invalidations"] += 1
-            stale = None
         else:
             _drop(identity, keep_parse=True)
-            cached = None
             _METRICS["invalidations"] += 1
+        cached = None
         view = RegistryView(identity, resolved, signature, raw, previous=previous, fd=fd,
                             asserted_suffix=previous is not None,
                             settled=previous is None and _settled_read(fd, started_ns),
-                            reuse=reuse)
+                            reuse=reuse, raw_base=raw_base)
         if previous is None:
             _count_generation(view, reuse)
         else:

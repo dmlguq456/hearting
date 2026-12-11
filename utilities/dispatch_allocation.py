@@ -21,17 +21,17 @@ BALANCED_STRATEGY = "balanced"
 # and the per-attempt allocation receipt.
 _STRATEGY_READS = {
     "least-recent-attempts": frozenset(),
-    "capacity-aware": frozenset({"depth_affinity", "depth_affinity_weight"}),
+    "capacity-aware": frozenset({"depth_affinity", "depth_affinity_weight", "kind_lean"}),
     "balanced": frozenset({
         "usage_gate_used_percent", "depth_affinity",
         "depth_affinity_weight", "usage_headroom_exponent",
-        "harness_weights", "field_weights",
+        "harness_weights", "field_weights", "kind_lean",
     }),
 }
 _OPTIONAL_ALLOCATION_KEYS = (
     "usage_gate_used_percent", "depth_affinity",
     "depth_affinity_weight", "usage_headroom_exponent",
-    "harness_weights", "field_weights",
+    "harness_weights", "field_weights", "kind_lean",
 )
 _DEGRADED_UNDER = {
     # capacity-aware only hoists the preferred harness inside a headroom
@@ -59,7 +59,7 @@ def allocation_for_profile(allocation, profile):
         return allocation
     return {
         key: value for key, value in allocation.items()
-        if key not in {"harness_weights", "field_weights", "depth_affinity"}
+        if key not in {"harness_weights", "field_weights", "depth_affinity", "kind_lean"}
     }
 
 

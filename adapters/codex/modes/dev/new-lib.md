@@ -69,14 +69,13 @@ appropriate for a library audience.
 
 ### Procedure
 
-1. Read project instructions and the current library structure.
-2. For a new public API, design its usage example (the call site) first and
-   confirm it with the user in interactive work. Pipeline calls follow the
-   parent capability's already-approved plan.
-3. Implement in small, reviewable steps, adding unit tests at each step.
-4. Require documentation for every public API before completion — no public API
-   ships undocumented.
-5. Update all callers and implicit contracts in the same signature-change step.
+- For a new public API, design its usage example (the call site) first and
+  confirm it with the user in interactive work. Pipeline calls follow the
+  parent capability's already-approved plan.
+- Implement in small, reviewable steps, adding unit tests at each step.
+- Require documentation for every public API before completion — no public API
+  ships undocumented.
+- Update all callers and implicit contracts in the same signature-change step.
 
 ### Guardrails
 
@@ -116,6 +115,11 @@ owned by the routing surface, not this unit.
 - Benchmark critical paths before optimizing when performance matters.
 - Grep and update every caller when signatures change.
 - Keep dependencies minimal.
+
+### Procedure — default order
+
+1. Read project instructions and the current library structure.
+2. Then confirm, implement, document, and update as the must layer's Procedure says.
 
 ### Context Sources (run before work)
 

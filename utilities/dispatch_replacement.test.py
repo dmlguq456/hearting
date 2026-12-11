@@ -38,6 +38,20 @@ HEADLESS_MODEL_REFUSAL = (
     'reason=headless-main-session-only-model\n'
     'detail=model selected by profile:deep is interactive dispatch-depth-0 main-session only\n'
 )
+# The final blocks of the two exit-73 refusals a launcher returns before the payload starts.
+ADMISSION_BUSY_REFUSAL = (
+    'check=failed\n'
+    'reason=admission-busy\n'
+    'detail=admission lock held past 120s; nothing started; run start again later\n'
+    'child_spawned=0\n'
+)
+HANDOVER_UNREADABLE_REFUSAL = (
+    'check=failed\n'
+    'reason=handover-unreadable\n'
+    'detail=handover-unreadable:registered parent parent: lineage-observation-changed\n'
+    'attempt_id={attempt_id}\n'
+    'child_spawned=0\n'
+)
 
 
 _STATE_TMP = None
@@ -921,7 +935,7 @@ class ReplacementTest(unittest.TestCase):
         record=self.claim();source=R._rows(self.jobs.read_text().splitlines())['att-source'][1]
         cmd=R._command(self.jobs,record,source,R.launch_input(self.jobs,'att-source',source))
         self.assertEqual(cmd[cmd.index('--route-file')+1],str(self.path))
-        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_replacement_batch.command',return_value=None):
+        with mock.patch.object(R,'_authorized'):
             result=R.advance(self.jobs,'att-source',run=lambda command,**kw: (
                 self.assertFalse(any(k.startswith('AGENT_OWNER_ROUTE_') for k in kw['env']))
                 or SimpleNamespace(returncode=0)))
@@ -949,7 +963,6 @@ class ReplacementTest(unittest.TestCase):
             seen.update(kw['env']);return SimpleNamespace(returncode=0)
         stale={'AGENT_ARTIFACT_CYCLE_ID':'cyc-stale','AGENT_ARTIFACT_OUTPUT_DIR':'/stale/out'}
         with mock.patch.dict(os.environ,stale),mock.patch.object(R,'_authorized'),\
-                mock.patch('dispatch_replacement_batch.command',return_value=None),\
                 mock.patch('artifact_producer.prepare_route_artifact_env',side_effect=prepare) as prep:
             R.advance(self.jobs,'att-source',run=run)
         return seen,prep
@@ -1044,7 +1057,7 @@ class ReplacementTest(unittest.TestCase):
         calls=[]
         def crashed_launcher(command,**kwargs):
             calls.append(command);return SimpleNamespace(returncode=75)
-        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_replacement_batch.command',return_value=None):
+        with mock.patch.object(R,'_authorized'):
             result=R.advance(self.jobs,record['replacement_attempt_id'],run=crashed_launcher)
         self.assertEqual(len(calls),1)
         self.assertEqual(calls[0][calls[0].index('--attempt-id')+1],record['replacement_attempt_id'])
@@ -1065,9 +1078,8 @@ class ReplacementTest(unittest.TestCase):
                 runner = mock.Mock(return_value=subprocess.CompletedProcess(
                     ['launcher'], 64, output if stream == 'stdout' else '',
                     output if stream == 'stderr' else ''))
-                with mock.patch('dispatch_replacement_batch.command', return_value=None):
-                    result = R.advance(self.jobs, 'att-source', run=runner,
-                                       authority_check=lambda *_: True)
+                result = R.advance(self.jobs, 'att-source', run=runner,
+                                   authority_check=lambda *_: True)
                 runner.assert_called_once()
                 command = runner.call_args.args[0]
                 self.assertEqual(command[command.index('--attempt-id') + 1], record['replacement_attempt_id'])
@@ -1109,8 +1121,7 @@ class ReplacementTest(unittest.TestCase):
         ]
         record = self.claim()
         for name, exit_code, output in cases:
-            with self.subTest(name=name), \
-                 mock.patch('dispatch_replacement_batch.command', return_value=None):
+            with self.subTest(name=name):
                 result = R.advance(self.jobs, 'att-source', authority_check=lambda *_: True,
                     run=lambda *args, **kwargs: subprocess.CompletedProcess(args[0], exit_code, output, ''))
                 self.assertEqual((result['state'], result['reason'], result['launcher_exit']),
@@ -1122,15 +1133,41 @@ class ReplacementTest(unittest.TestCase):
                 self.assertNotIn(record['replacement_attempt_id'], R._rows(self.jobs.read_text().splitlines()))
                 self.assertEqual(R.recovery_delivery_state(self.jobs, 'att-source'), 'accepted')
 
+    def test_a_typed_wait_keeps_the_detail_its_error_already_carries(self):
+        # An unreadable seat lineage names its record and cause; the receipt used to drop that detail.
+        import dispatch_seat_handover as H
+        self.claim()
+
+        def unreadable(jobs, _aid, source):
+            with mock.patch.object(H, '_readable_lineage_signature',
+                                   side_effect=OSError('lineage-directory-changed')):
+                return R.route_authority.require_known(None, source, jobs)
+        result = R.advance(self.jobs, 'att-source', authority_check=unreadable,
+                           run=lambda *_args, **_kwargs: self.fail('launched'))
+        wait = R.route_authority.LINEAGE_UNREADABLE_WAIT
+        self.assertEqual((result['state'], result['reason'], result['next_action'], result['retry_when']),
+                         ('needs-attention', wait.reason, 'same-command', wait.retry_when), result)
+        self.assertEqual(result['detail'], 'handover-unreadable:attempt att-source, registered parent parent: '
+                                           'lineage-directory-changed')
+        # A replacement wait that already carried its detail keeps that one value.
+        waiting = R._completion_unobservable({'id': 'eval-spec'}, 'once the completion records read again')
+
+        def unobservable(*_args):
+            raise waiting
+        result = R.advance(self.jobs, 'att-source', authority_check=unobservable,
+                           run=lambda *_args, **_kwargs: self.fail('launched'))
+        self.assertEqual((result['reason'], result['detail'], result['next_action'], result['retry_when']),
+                         ('replacement-completion-unobservable', 'eval-spec', 'same-command',
+                          'once the completion records read again'))
+
     def test_registered_successor_wins_over_launcher_refusal(self):
         record = self.claim()
         def register_then_refuse(command, **_kwargs):
             self._successor(record, self.meta, 'open', launch_started='1')
             return subprocess.CompletedProcess(command, 64, HEADLESS_MODEL_REFUSAL, '')
         runner = mock.Mock(side_effect=register_then_refuse)
-        with mock.patch('dispatch_replacement_batch.command', return_value=None):
-            first = R.advance(self.jobs, 'att-source', run=runner, authority_check=lambda *_: True)
-            replay = R.advance(self.jobs, 'att-source', run=runner, authority_check=lambda *_: True)
+        first = R.advance(self.jobs, 'att-source', run=runner, authority_check=lambda *_: True)
+        replay = R.advance(self.jobs, 'att-source', run=runner, authority_check=lambda *_: True)
         for result in (first, replay):
             self.assertEqual((result['state'], result['attempt_id']),
                              ('running', record['replacement_attempt_id']))
@@ -1146,7 +1183,7 @@ class ReplacementTest(unittest.TestCase):
         def slow(command,**kwargs):
             seen.append((command,kwargs['timeout']))
             raise subprocess.TimeoutExpired(command,kwargs['timeout'],output='waiting on disk',stderr=b'')
-        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_replacement_batch.command',return_value=None), \
+        with mock.patch.object(R,'_authorized'), \
              mock.patch('dispatch_lifecycle.reconcile_launch_lifecycle',
                         return_value=SimpleNamespace(effective='detached')):
             first=R.advance(self.jobs,'att-source',run=slow)
@@ -1155,7 +1192,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(seen[0][1],R.LAUNCHER_TIMEOUT_SECONDS)
         self.write({**self.meta,'attempt_id':first['attempt_id'],'replacement_original_attempt_id':'att-source',
                     'note':'registered','launch_claimed':'0'},'open',append=True)
-        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_replacement_batch.command',return_value=None), \
+        with mock.patch.object(R,'_authorized'), \
              mock.patch('dispatch_lifecycle.reconcile_launch_lifecycle',
                         return_value=SimpleNamespace(effective='detached')):
             R.advance(self.jobs,'att-source',run=slow)
@@ -1168,8 +1205,7 @@ class ReplacementTest(unittest.TestCase):
         def finished(argv,**kw):
             seen.append(kw['timeout']);self.assertGreater(kw['timeout'],601)
             return SimpleNamespace(returncode=0,stdout='',stderr='')
-        with mock.patch.object(R,'_command',return_value=command),mock.patch.object(R,'_authorized'), \
-             mock.patch('dispatch_replacement_batch.command',return_value=None):
+        with mock.patch.object(R,'_command',return_value=command),mock.patch.object(R,'_authorized'):
             R.advance(self.jobs,'att-source',run=finished)
         self.assertEqual(seen,[600+3600+L.FORWARDED_TERMINATION_GRACE])
         with mock.patch.object(L,'reconcile_launch_lifecycle',return_value=SimpleNamespace(effective='detached')):
@@ -1184,7 +1220,6 @@ class ReplacementTest(unittest.TestCase):
             self._successor(record,self.meta,'open')
             return L.ForwardedRun(0,'','',15,True,True)
         with mock.patch.object(R,'_command',return_value=command),mock.patch.object(R,'_authorized'), \
-             mock.patch('dispatch_replacement_batch.command',return_value=None), \
              mock.patch.object(L,'run_forwarding_termination',side_effect=interrupted) as forward:
             result=R.advance(self.jobs,'att-source')
             self.assertEqual(result['reason'],'replacement-launch-timeout')
@@ -1203,7 +1238,6 @@ class ReplacementTest(unittest.TestCase):
             self._successor(record,self.meta,'open')
             return L.ForwardedRun(0,stdout,stderr,cleanup_incomplete=True)
         with mock.patch.object(R,'_command',return_value=command),mock.patch.object(R,'_authorized'), \
-             mock.patch('dispatch_replacement_batch.command',return_value=None), \
              mock.patch.object(L,'run_forwarding_termination',side_effect=incomplete) as forward:
             result=R.advance(self.jobs,'att-source')
             self.assertEqual(result['state'],'needs-attention')
@@ -2651,8 +2685,7 @@ class ReplacementTest(unittest.TestCase):
         source=self._materialize_parent_failure()
         record=R.claim(self.jobs, 'att-source')
         refused=SimpleNamespace(returncode=1, stdout='reason=replacement-registration-refused\n', stderr='')
-        with mock.patch.object(R, '_command', return_value=['launcher']), \
-             mock.patch('dispatch_replacement_batch.command', return_value=None):
+        with mock.patch.object(R, '_command', return_value=['launcher']):
             outcome=R.advance(self.jobs, 'att-source', authority_check=lambda *_: True,
                               run=lambda *args, **kwargs: refused)
         self.assertEqual(outcome['reason'], 'replacement-launch-pending')
@@ -2692,8 +2725,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(R.recovery_delivery_state(self.jobs, launched['attempt_id']), 'accepted')
 
         refused=SimpleNamespace(returncode=1, stdout='reason=replacement-launch-refused\n', stderr='')
-        with mock.patch.object(R, '_command', return_value=['launcher']), \
-             mock.patch('dispatch_replacement_batch.command', return_value=None):
+        with mock.patch.object(R, '_command', return_value=['launcher']):
             outcome=R.advance(self.jobs, launched['attempt_id'], authority_check=lambda *_: True,
                               run=lambda *args, **kwargs: refused)
         self.assertEqual(outcome['reason'], 'replacement-launch-pending')
@@ -2750,7 +2782,6 @@ class ReplacementTest(unittest.TestCase):
         slow=lambda command, **kwargs: (_ for _ in ()).throw(
             subprocess.TimeoutExpired(command, kwargs['timeout'], output='uncertain', stderr=''))
         with mock.patch.object(R, '_authorized'), \
-             mock.patch('dispatch_replacement_batch.command', return_value=None), \
              mock.patch('dispatch_lifecycle.reconcile_launch_lifecycle',
                         return_value=SimpleNamespace(effective='detached')):
             first=R.advance(self.jobs, 'att-source', run=slow)
@@ -2868,8 +2899,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual((files(),self.jobs.read_bytes()),before)
         self.assertFalse((R._directory(self.jobs)/'claims').exists())
         commands=[]
-        with mock.patch('dispatch_capacity_evidence.harness_hold',return_value=None),\
-                mock.patch('dispatch_replacement_batch.command',return_value=None):
+        with mock.patch('dispatch_capacity_evidence.harness_hold',return_value=None):
             result=R.advance(self.jobs,'att-source',authority_check=lambda *_:True,resume_capacity=True,
                              run=lambda command,**kw:commands.append(command) or SimpleNamespace(returncode=0,stdout='',stderr=''))
         self.assertEqual(len(commands),1)
@@ -2881,14 +2911,139 @@ class ReplacementTest(unittest.TestCase):
         first=self.claim()
         one=self._die(self._successor(first,self.meta|{'worker_type':'owner'}),
                       note='dead-producer-binding-failed',launch_outcome='never-launched',launch_claimed='0')
-        with mock.patch('dispatch_capacity_evidence.harness_hold',return_value=None),\
-                mock.patch('dispatch_replacement_batch.command',return_value=None):
+        with mock.patch('dispatch_capacity_evidence.harness_hold',return_value=None):
             result=R.advance(self.jobs,'att-source',authority_check=lambda *_:True,resume_capacity=True,
                              run=lambda *a,**k:SimpleNamespace(returncode=0,stdout='',stderr=''))
         self.assertNotEqual(result.get('reason'),'automatic-replacement-exhausted')
         second=R.claim(self.jobs,one['attempt_id'])
         self.assertNotEqual(second['family_id'],first['family_id'])
         self.assertEqual(second['logical_node']['after_capacity'],one['attempt_id'])
+
+    # -- a replacement launch refused before its payload started keeps the wait its refusal names ------
+    def _claimed_owner(self):
+        """A dead owner's replacement claim, and the registry as it stands before that replacement launches."""
+        self._owner(note='dead-exact-pid')
+        return self.claim(), self.jobs.read_text()
+
+    def _closed_before_start(self, record, before, **row):
+        """The row the launcher of `record` closes before spawning (`done / never-launched / launch_claimed=0`);
+        the registry is left as `before` until that launch writes the row."""
+        self.jobs.write_text(before)
+        self._successor(record, self.meta | {'worker_type': 'owner'}, 'done',
+                        **{'note': 'dead-launch-error', 'launch_outcome': 'never-launched',
+                           'launch_claimed': '0', **row})
+        closed = self.jobs.read_text()[len(before):]
+        self.jobs.write_text(before)
+        return closed
+
+    def _launch_refused(self, record, closed, output, code=73, after_launch=None):
+        """One start of that replacement: the launcher writes `closed`, then returns `output` and `code`."""
+        def launcher(command, **_kwargs):
+            self.assertEqual(command[command.index('--attempt-id') + 1], record['replacement_attempt_id'])
+            with self.jobs.open('a') as handle:
+                handle.write(closed)
+            if after_launch:
+                after_launch()
+            return subprocess.CompletedProcess(command, code, output, '')
+        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None):
+            return R.advance(self.jobs, 'att-source', authority_check=lambda *_: True,
+                             resume_capacity=True, run=launcher)
+
+    def test_replacement_refused_admission_busy_before_start_is_the_owner_start_wait(self):
+        import capacity_auto_resume as CAP
+        record, before = self._claimed_owner()
+        closed = self._closed_before_start(record, before)
+        result = self._launch_refused(record, closed, ADMISSION_BUSY_REFUSAL)
+        self.assertEqual((result['state'], result['reason'], result['required_action'], result['launch_reason']),
+                         ('needs-attention', 'owner-launch-not-started', 'resume-later', 'admission-busy'), result)
+        self.assertEqual((result['attempt_id'], result['source_attempt_id'], result['launcher_exit']),
+                         (record['replacement_attempt_id'], 'att-source', 73))
+        self.assertIn('did not start (admission-busy); nothing ran', result['next_step'])
+        self.assertIn('reason=admission-busy', result['launcher_diagnostic'])
+        self.assertNotIn('retry_when', result)
+        # The automatic resume reads it as the existing "the owner did not start" wait.
+        self.assertEqual(CAP._pause(result, lambda: 0.0)[1], 'launch-not-started')
+
+    def test_replacement_refused_handover_unreadable_with_a_stable_lineage_is_the_lineage_wait(self):
+        record, before = self._claimed_owner()
+        closed = self._closed_before_start(record, before)
+        aid = record['replacement_attempt_id']
+        result = self._launch_refused(record, closed, HANDOVER_UNREADABLE_REFUSAL.format(attempt_id=aid))
+        wait = R.route_authority.LINEAGE_UNREADABLE_WAIT
+        self.assertEqual((result['state'], result['reason'], result['next_action'], result['retry_when']),
+                         ('needs-attention', 'handover-unreadable', 'same-command', wait.retry_when), result)
+        # Judged again after the launch: the lineage reads now, so the same command is the way on.
+        self.assertEqual(result['detail'], f'attempt {aid}, registered parent parent: readable again on a second look')
+        self.assertEqual((result['attempt_id'], result['launcher_exit']), (aid, 73))
+        self.assertIn('lineage-observation-changed', result['launcher_diagnostic'])
+        self.assertNotIn('required_action', result)
+
+    def test_replacement_refused_handover_unreadable_while_the_lineage_stays_unclear_names_why(self):
+        import dispatch_seat_handover as H
+        record, before = self._claimed_owner()
+        closed = self._closed_before_start(record, before)
+        aid = record['replacement_attempt_id']
+        unreadable = mock.patch.object(H, '_readable_lineage_signature',
+                                       side_effect=OSError('lineage-directory-changed'))
+        try:
+            result = self._launch_refused(record, closed, HANDOVER_UNREADABLE_REFUSAL.format(attempt_id=aid),
+                                          after_launch=unreadable.start)
+        finally:
+            unreadable.stop()
+        self.assertEqual((result['state'], result['reason'], result['next_action']),
+                         ('needs-attention', 'handover-unreadable', 'same-command'), result)
+        self.assertEqual(result['retry_when'], R.route_authority.LINEAGE_UNREADABLE_WAIT.retry_when)
+        self.assertEqual(result['detail'], f'attempt {aid}, registered parent parent: lineage-directory-changed')
+        self.assertNotIn('required_action', result)
+
+    def test_a_refusal_not_proven_for_this_attempt_and_parent_stays_launch_pending(self):
+        handover = HANDOVER_UNREADABLE_REFUSAL
+        cases = [  # (name, launcher output, exit, closed-row changes, the launcher closes a row)
+            ('missing-reason', 'check=failed\ndetail=x\nchild_spawned=0\n', 73, {}, True),
+            ('other-shape', ADMISSION_BUSY_REFUSAL.replace('=admission-busy', '=admission-busy:held'), 73, {}, True),
+            ('other-reason', ADMISSION_BUSY_REFUSAL.replace('admission-busy', 'producer-binding-mismatch'),
+             73, {}, True),
+            ('unstructured', 'admission-busy\nhandover-unreadable\n', 73, {}, True),
+            ('later-check', ADMISSION_BUSY_REFUSAL + 'check=ok\n', 73, {}, True),
+            ('exit-code-alone', 'check=failed\nreason=launch-error\n', 73, {}, True),
+            ('other-exit', ADMISSION_BUSY_REFUSAL, 75, {}, True),
+            ('exit-64', ADMISSION_BUSY_REFUSAL, 64, {}, True),
+            ('other-attempt', handover.format(attempt_id='att-another-launch'), 73, {}, True),
+            ('no-row', ADMISSION_BUSY_REFUSAL, 73, {}, False),
+            ('row-not-closed-before-start', ADMISSION_BUSY_REFUSAL, 73, {'launch_outcome': 'spawned'}, True),
+            ('parent-attempt-changed', ADMISSION_BUSY_REFUSAL, 73, {'parent_attempt_id': 'att-other-parent'}, True),
+            ('parent-session-changed', handover, 73, {'parent_sid': 'foreign'}, True),
+            # A successor session's replacement whose parent cannot be read after the launch (the last value).
+            ('parent-session-changed-unreadable', handover, 73, {'parent_sid': 'successor'}, True, 'unreadable'),
+            ('parent-session-changed-unreadable-admission', ADMISSION_BUSY_REFUSAL, 73,
+             {'parent_sid': 'successor'}, True, 'unreadable'),
+        ]
+        import dispatch_seat_handover as H
+        record, before = self._claimed_owner()
+        for name, output, code, changes, closes, *unreadable in cases:
+            with self.subTest(name=name), contextlib.ExitStack() as after:
+                closed = self._closed_before_start(record, before, **changes)
+                output = output.replace('{attempt_id}', record['replacement_attempt_id'])
+                result = self._launch_refused(record, closed if closes else '', output, code, after_launch=(
+                    (lambda: after.enter_context(mock.patch.object(H, '_readable_lineage_signature',
+                        side_effect=OSError('lineage-directory-changed')))) if unreadable else None))
+                self.assertEqual((result['state'], result['reason'], result['launcher_exit']),
+                                 ('needs-attention', 'replacement-launch-pending', code), result)
+                # The launcher's own refusal and its attempt stay in the receipt, as before.
+                self.assertEqual(result['attempt_id'], record['replacement_attempt_id'])
+                self.assertIn(output.strip(), result['launcher_diagnostic'])
+                for key in ('required_action', 'launch_reason', 'retry_when', 'detail'):
+                    self.assertNotIn(key, result)
+
+    def test_a_frame_replacement_refused_admission_busy_stays_launch_pending(self):
+        # Only an owner has the existing start wait the automatic resume reads.
+        record = self.claim()
+        closed = self._closed_before_start(record, self.jobs.read_text(), worker_type='frame')
+        result = self._launch_refused(record, closed, ADMISSION_BUSY_REFUSAL)
+        self.assertEqual((result['state'], result['reason'], result['launcher_exit']),
+                         ('needs-attention', 'replacement-launch-pending', 73), result)
+        for key in ('required_action', 'launch_reason', 'retry_when', 'detail'):
+            self.assertNotIn(key, result)
 
     def test_launched_owner_rows_are_never_unlaunched(self):
         base={**self.meta,'worker_type':'owner','note':'dead-producer-binding-failed',
@@ -2967,8 +3122,7 @@ class ReplacementTest(unittest.TestCase):
 
     def _launch(self, aid='att-source'):
         commands = []
-        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None), \
-                mock.patch('dispatch_replacement_batch.command', return_value=None):
+        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None):
             result = R.advance(self.jobs, aid, authority_check=lambda *_: True, resume_capacity=True,
                                run=lambda command, **kw: commands.append(command)
                                or SimpleNamespace(returncode=0, stdout='', stderr=''))
@@ -3007,8 +3161,7 @@ class ReplacementTest(unittest.TestCase):
     def _bound_launch(self, aid='att-source'):
         """A bound parent carrier's advance (rewake/Codex): no explicit `start`."""
         commands = []
-        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None), \
-                mock.patch('dispatch_replacement_batch.command', return_value=None):
+        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None):
             result = R.advance(self.jobs, aid, authority_check=lambda *_: True,
                                run=lambda command, **kw: commands.append(command)
                                or SimpleNamespace(returncode=0, stdout='', stderr=''))
@@ -3162,8 +3315,7 @@ class ReplacementTest(unittest.TestCase):
             with self.assertRaises(D.DispatchContractError) as caught:
                 R.claim(self.jobs, ended['attempt_id'])
         self.assertEqual(caught.exception.reason, 'automatic-replacement-exhausted')
-        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None), \
-                mock.patch('dispatch_replacement_batch.command', return_value=None):
+        with mock.patch('dispatch_capacity_evidence.harness_hold', return_value=None):
             result = R.advance(self.jobs, ended['attempt_id'], authority_check=lambda *_: True,
                                run=lambda *a, **k: self.fail('an exhausted carrier launched'))
         self.assertEqual((result['state'], result['reason']),
@@ -4896,7 +5048,8 @@ class ReplacementTest(unittest.TestCase):
 
 
 class RowsMemoTest(unittest.TestCase):
-    """The rows memo answers like a fresh parse without keeping a split copy of each line."""
+    """The rows memo parses each registry generation once, answers like a fresh parse,
+    and hands out copies a caller cannot use to pollute the cached generation."""
 
     LINES = ("t\tdone\t/r\t/w\tslug-a\tattempt_id=att-a,harness=codex",
              "malformed row",
@@ -4913,8 +5066,27 @@ class RowsMemoTest(unittest.TestCase):
         self.assertEqual(R._rows(self.LINES), expected)
         key, cached = R._ROWS_MEMO
         self.assertEqual(key, self.LINES)
-        self.assertEqual({aid: index for aid, (index, _meta) in cached.items()},
-                         {"att-a": 0, "att-b": 2})
+        self.assertEqual(cached, expected)
+
+    def test_repeated_rows_for_one_generation_parse_once(self):
+        # One deliver pass asks for the same generation again and again (the
+        # claim disposition, its projection, each recovery state): only the
+        # first ask parses, whether the lines arrive as the same tuple object
+        # or as an equal fresh list, and a changed generation parses again.
+        real_parse = R._parse_rows
+        calls = []
+        def counting(lines, **kwargs):
+            calls.append(lines)
+            return real_parse(lines, **kwargs)
+        with mock.patch.object(R, "_parse_rows", side_effect=counting):
+            first = R._rows(self.LINES)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(R._rows(self.LINES), first)
+            self.assertEqual(R._rows(list(self.LINES)), first)
+            self.assertEqual(len(calls), 1)
+            changed = self.LINES + ("t\tdone\t/r\t/w\tslug-d\tattempt_id=att-d",)
+            self.assertIn("att-d", R._rows(changed))
+            self.assertEqual(len(calls), 2)
 
     def test_a_changed_registry_is_parsed_again_and_duplicates_stay_ambiguous(self):
         R._rows(self.LINES)
@@ -6055,7 +6227,6 @@ class FrameTopCapacityTest(unittest.TestCase):
     def test_a_top_the_person_chose_is_never_lowered(self):
         for label,changes in {
             'pin with effort':{'selection_pins':{'contract_version':1,'frame':{'harness':'claude','model':None,'effort':'max'}}},
-            'pin with model':{'selection_pins':{'contract_version':1,'frame':{'harness':'claude','model':'opus','effort':None}}},
             'explicit node profile':{'explicit_profiles':{'frame':'top'}},
         }.items():
             with self.subTest(label):
@@ -6063,6 +6234,9 @@ class FrameTopCapacityTest(unittest.TestCase):
                 self.assertIsNone(self.kind())
                 with self.assertRaises(D.DispatchContractError) as caught:self.claim()
                 self.assertEqual(caught.exception.reason,'replacement-not-silent-death')
+        # A model the parent pinned is resumed on that model as an ordinary capacity pause, never lowered.
+        self.set_route(selection_pins={'contract_version':1,'frame':{'harness':'claude','model':'opus','effort':None}})
+        self.assertEqual(self.kind(),'capacity')
         self.set_route(selection_pins={'contract_version':1,'frame':{'harness':'claude','model':None,'effort':None}},
                        explicit_profiles={'__owner__':'deep'})
         self.assertEqual(self.kind(),R.FRAME_CAPACITY)  # a harness-only pin and an owner profile choose no frame profile
@@ -6202,7 +6376,7 @@ class FrameTopCapacityTest(unittest.TestCase):
             order.append('restore')
             raise OSError('fixture restore error')
         def run(command,**kw):commands.append(command);return SimpleNamespace(returncode=0)
-        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_replacement_batch.command',return_value=None),\
+        with mock.patch.object(R,'_authorized'),\
                 mock.patch('dispatch_capacity_evidence.harness_hold',return_value=None) as hold,\
                 mock.patch.object(R,'_retry_model',return_value='m-deep') as retry,\
                 mock.patch.object(route_module,'restore_consumed_tombstones',side_effect=restore),\
@@ -6226,11 +6400,170 @@ class FrameTopCapacityTest(unittest.TestCase):
     def test_advance_asks_for_the_hold_of_the_model_it_would_run(self):
         seen=[]
         def hold(jobs,harness,*,model=None,**kw):seen.append((harness,model));return None
-        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_replacement_batch.command',return_value=None),\
+        with mock.patch.object(R,'_authorized'),\
                 mock.patch('dispatch_capacity_evidence.harness_hold',side_effect=hold),\
                 mock.patch('model_profile.resolve_runtime_profile',return_value=({'model':'m-deep'},None)):
             R.advance(self.jobs,'att-source',run=lambda *a,**k:SimpleNamespace(returncode=0))
         self.assertEqual(seen,[('claude','m-deep')])
+
+    def restart(self,target,meta,pin):
+        """`start` after the parent's pin change; only the dead row's top model is limited."""
+        import route_authority
+        self.write(meta)
+        if pin:route_authority.record_pin_change(self.route,target=target,pin=pin,by={'harness':'claude','session_id':'parent'},
+                                                 source='fixture',tuples=[],candidates=[])
+        seen,launched=[],[]
+        def hold(jobs,harness,*,model=None,**kw):
+            seen.append((harness,model))
+            return {'until_epoch':4102444800,'label':'2100-01-01T00:00:00Z'} if model=='m-top' else None
+        def run(command,**kw):launched.append(command);return SimpleNamespace(returncode=0,stdout='',stderr='')
+        with mock.patch.object(R,'_authorized'),mock.patch('dispatch_capacity_evidence.harness_hold',side_effect=hold):
+            result=R.advance(self.jobs,'att-source',resume_capacity=True,run=run)
+        return result,seen,launched
+
+    def relaunched_on_the_pinned_model(self,target,meta):
+        result,seen,launched=self.restart(target,meta,{'harness':'claude','model':'m-pinned','effort':None})
+        self.assertEqual(seen,[('claude','m-pinned')],result)
+        self.assertEqual(result['reason'],'replacement-launch-pending',result)
+        self.assertEqual(len(list((R._directory(self.jobs)/'claims').glob('*.json'))),1)
+        self.assertEqual(len(launched),1)
+        return launched[0]
+
+    def test_a_frame_pinned_to_another_model_of_its_harness_is_relaunched_on_that_models_limit(self):
+        # A first-call limit closes the row as an ended launch; the adapter runs the pinned model.
+        meta={**self.meta,'note':'dead-launch-exit-1','launch_started':'1'};meta.pop('failure_class')
+        for pin in (None,{'harness':'claude'},{'harness':'codex','model':'m-pinned'}):
+            with self.subTest(pin=pin):  # no model pinned on its harness: the dead row's model still waits
+                result,seen,launched=self.restart('frame',meta,pin)
+                self.assertEqual((seen,result['reason'],launched),([('claude','m-top')],'replacement-capacity-wait',[]))
+                self.assertFalse((R._directory(self.jobs)/'claims').exists())
+        command=self.relaunched_on_the_pinned_model('frame',meta)
+        self.assertTrue(command[1].endswith('adapters/claude/bin/dispatch-headless.py'),command)
+
+    def test_a_unit_pinned_to_another_model_of_its_harness_is_relaunched_on_that_models_limit(self):
+        self.node={'id':'unit','worker_type':'review','dispatch_depth':1,'model_profile':'deep','unit':'qa/code-review'}
+        self.set_route(capability='unit')
+        meta={**self.meta,'capability':'unit','route_node':'unit','worker_type':'review','model_profile':'deep',
+              'workflow_completion':'runtime-v1','artifact_root':str(self.root),'launch_started':'1',
+              'route_id':self.route['route_id'],'route_hash':self.route['route_hash']}
+        result,seen,_=self.restart('worker',meta,{'harness':'claude'})  # a harness-only pin still waits
+        self.assertEqual((seen,result['reason']),([('claude','m-top')],'replacement-capacity-wait'))
+        command=self.relaunched_on_the_pinned_model('worker',meta)
+        self.assertTrue(command[1].endswith('utilities/dispatch-owner.py'),command)  # the route's pinned selector
+
+    def first_call_end(self,status=429,code=1):
+        """A launched top frame whose first model call is refused: the Claude CLI writes its stream-json
+        lines and exits at once, and the early-death watch closes the row the way the wrapper does."""
+        import dispatch_wrapper_common as C
+        from route_authority import scan_anchored_death
+        log=self.root/'frame.att-source.claude.jsonl'
+        meta={**self.meta,'launch_started':'1','log_file':str(log)}
+        for key in ('note','failure_class'):meta.pop(key)
+        self.write(meta,status='open')
+        reset=int(time.time())+3600
+        session={'session_id':'sid-first-call'}
+        lines=[json.dumps(row) for row in (
+            {'type':'system','subtype':'init',**session,'model':'m-top','cwd':str(self.root),
+             'tools':['Bash','Edit','Glob','Grep','Read','Write','Agent','TodoWrite','WebFetch','NotebookEdit']},
+            {'type':'rate_limit_event',**session,'rate_limit_info':{'status':'rejected' if status==429 else 'allowed',
+             'rateLimitType':'seven_day',
+             'resetsAt':reset,'unifiedWindows':{'seven_day':{'utilization':1}},'isUsingOverage':False,
+             'overageStatus':'rejected'}},
+            # The refused call's result line, error fields only: longer than the 200-character short-line scan.
+            {'type':'result','subtype':'success','is_error':True,'api_error_status':status,'terminal_reason':'api_error',
+             'result':f'API Error: {status} '+json.dumps({'type':'error','error':(
+                 {'type':'rate_limit_error','message':'This request would exceed your account\'s rate limit. Please try again later.'}
+                 if status==429 else {'type':'api_error','message':'Internal server error while handling the request.'})}),
+             **session})]
+        self.assertTrue(all(len(line)>200 for line in lines))
+        self.assertIsNone(scan_anchored_death('\n'.join(lines)))
+        proc=subprocess.Popen([sys.executable,'-c','import sys;open(sys.argv[1],"a").write(sys.argv[2]);sys.exit(int(sys.argv[3]))',
+                               str(log),'\n'.join(lines)+'\n',str(code)])
+        death=C.watch_early_death(proc,log,5,jobs=self.jobs,attempt_id='att-source')
+        self.assertTrue(C.close_job_row(self.jobs,'task',str(self.root),*death,'att-source',materialize=mock.Mock()))
+        return death,reset
+
+    def test_a_first_call_limit_in_long_json_lines_is_a_capacity_death_and_start_relaunches_deep(self):
+        from model_profile import resolve_runtime_profile
+        death,reset=self.first_call_end()
+        self.assertEqual(death,('capacity',str(reset)))
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((fields[1],meta['note'],meta['failure_class']),('done','dead-capacity','capacity'))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),R.FRAME_CAPACITY)
+        deep=resolve_runtime_profile('claude','deep')[0]['model']
+        _,seen,launched=self.restart('frame',meta,None)   # `start`: only the dead row's top model is limited
+        self.assertEqual(seen,[('claude',deep)])
+        self.assertEqual(len(launched),1)
+        argv=launched[0]
+        self.assertTrue(argv[1].endswith('adapters/claude/bin/dispatch-headless.py'),argv)
+        self.assertEqual(argv[argv.index('--model-profile')+1],'deep')
+
+    def test_a_first_call_limit_with_a_model_pinned_on_its_harness_relaunches_that_model(self):
+        self.first_call_end()
+        meta=self.rows()['att-source'][1]
+        command=self.relaunched_on_the_pinned_model('frame',meta)
+        # never None, and never the frame rule's lowering: the route's selector runs the pinned model
+        self.assertEqual(R.death_kind(*self.rows()['att-source'],jobs=self.jobs),'capacity')
+        self.assertTrue(command[1].endswith('utilities/dispatch-owner.py'),command)
+
+    def test_an_early_exit_that_is_not_a_limit_stays_a_runtime_end(self):
+        death,_=self.first_call_end(status=500,code=2)
+        self.assertEqual(death,('launch-exit-2',''))
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((meta['note'],meta.get('failure_class')),('dead-launch-exit-2',None))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),'runtime')
+
+    def _first_call_end_harness(self,harness,rows):
+        """A launched top frame of `harness` whose first model call is refused, in its
+        recorded raw/direct log shape; the row starts open as the wrapper registers it."""
+        import dispatch_wrapper_common as C
+        from route_authority import scan_anchored_death
+        log=self.root/f'frame.att-source.{harness}.jsonl'
+        meta={**self.meta,'harness':harness,'launch_started':'1','log_file':str(log)}
+        for key in ('note','failure_class'):meta.pop(key)
+        self.write(meta,status='open')
+        lines=[json.dumps(row) for row in rows]
+        self.assertIsNone(scan_anchored_death('\n'.join(lines)))  # the short-line watch cannot see these
+        proc=subprocess.Popen([sys.executable,'-c','import sys;open(sys.argv[1],"a").write(sys.argv[2]);sys.exit(1)',
+                               str(log),'\n'.join(lines)+'\n'])
+        death=C.watch_early_death(proc,log,5,jobs=self.jobs,attempt_id='att-source')
+        self.assertTrue(C.close_job_row(self.jobs,'task',str(self.root),*death,'att-source',materialize=mock.Mock()))
+        return death
+
+    def test_a_codex_raw_exec_first_call_limit_is_a_capacity_death(self):
+        message=("You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit "
+                 "https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 3:05 PM.")
+        death=self._first_call_end_harness('codex',[
+            {'type':'thread.started','thread_id':'t'},{'type':'turn.started'},
+            {'type':'error','message':message},{'type':'turn.failed','error':{'message':message}}])
+        self.assertEqual(death[0],'capacity')
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((fields[1],meta['note'],meta['failure_class']),('done','dead-capacity','capacity'))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),R.FRAME_CAPACITY)
+
+    def test_an_opencode_direct_first_call_limit_is_a_capacity_death(self):
+        death=self._first_call_end_harness('opencode',[
+            {'type':'error','timestamp':1,'sessionID':'ses_x','error':{'name':'APIError','data':{
+                'message':'Rate limit exceeded: you have reached the usage limit for this model, try again later.',
+                'statusCode':429,'isRetryable':True,
+                'responseBody':'{"error":{"code":"rate_limit_exceeded"}} '+'x'*120}}}])
+        self.assertEqual(death[0],'capacity')
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((fields[1],meta['note'],meta['failure_class']),('done','dead-capacity','capacity'))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),R.FRAME_CAPACITY)
+
+    def test_a_codex_raw_exec_overload_without_limit_evidence_is_a_runtime_death(self):
+        # The bare overload sentence with no limit wording and no status is
+        # transient congestion, not an account limit: the first-call death
+        # stays runtime instead of taking the capacity replacement road.
+        message="Selected model is at capacity. Please try a different model."
+        death=self._first_call_end_harness('codex',[
+            {'type':'thread.started','thread_id':'t'},{'type':'turn.started'},
+            {'type':'error','message':message},{'type':'turn.failed','error':{'message':message}}])
+        self.assertEqual(death,('launch-exit-1',''))
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((fields[1],meta['note'],meta.get('failure_class')),('done','dead-launch-exit-1',None))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),'runtime')
 
     def test_a_waiting_hold_is_not_a_death_and_writes_nothing(self):
         hold={'until_epoch':4102444800,'label':'2100-01-01T00:00:00Z'}
@@ -7052,6 +7385,42 @@ class NamespaceExtinctDeathProofTest(unittest.TestCase):
         with self.namespace('extinct'), self.assertRaises(D.DispatchContractError) as refused:
             R.death_proof(fields, meta)
         self.assertEqual(refused.exception.reason, 'replacement-not-silent-death')
+
+
+class ObservedRetryLineageTest(unittest.TestCase):
+    def setUp(self):
+        from uuid import uuid4
+
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.jobs = Path(scratch.name) / "jobs.log"
+        self.current = "att-" + uuid4().hex
+        self.prior = "att-" + uuid4().hex
+
+    def metadata(self, attempt, prior):
+        return {"attempt_id": attempt, "replacement_original_attempt_id": prior}
+
+    def row(self, meta):
+        metadata = ",".join(f"{key}={value}" for key, value in meta.items())
+        return f"now\tdone\t/repo\t/wt\towner\t{metadata}\n"
+
+    def test_gate_release_renews_observation_after_an_observed_predecessor(self):
+        older = self.metadata(self.prior, "att-original")
+        self.jobs.write_text(self.row(older))
+        created = {self.current: "parked", self.prior: R.OBSERVED}
+        with mock.patch.object(R, "created_as", side_effect=lambda _jobs, meta: created[meta["attempt_id"]]):
+            self.assertFalse(R.observed_retry_spent(self.jobs, self.metadata(self.current, self.prior)))
+
+    def test_missing_predecessor_row_spends_observation(self):
+        self.jobs.write_text("")
+        with mock.patch.object(R, "created_as", return_value="runtime"):
+            self.assertTrue(R.observed_retry_spent(self.jobs, self.metadata(self.current, self.prior)))
+
+    def test_predecessor_cycle_spends_observation(self):
+        current = self.metadata(self.current, self.prior)
+        self.jobs.write_text(self.row(current) + self.row(self.metadata(self.prior, self.current)))
+        with mock.patch.object(R, "created_as", side_effect=["runtime"] * 3):
+            self.assertTrue(R.observed_retry_spent(self.jobs, current))
 
 
 class RegistryRowsTest(unittest.TestCase):

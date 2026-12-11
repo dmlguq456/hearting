@@ -7,7 +7,10 @@
 // words of an item whose row was cut: set in place of that row, wrapped, while the person has the item open; an item whose
 // row was not cut has none, so there is nothing to open) and `more` (rows that stand under the item's row while the person has it
 // open: the backlog's indented lines; an item that has them can be opened as one whose row was cut can) or `lazy` (the same, the lines being asked for
-// when it is opened). Keys and ids are short names, never the words themselves. This file
+// when it is opened), or `link` (12-09: the memo board's item that ends in a link: Enter opens that file, the host asking for it by the key).
+// 12-10 (the memo board's line keys): a part's head can be chosen (`h:<id>`: the chosen mark stands in front of it, its row having no
+// slot), and `check` is what, with its key, points a line edit at an item (carried as it came).
+// Keys and ids are short names, never the words themselves. This file
 // lays those out by the host's state and moves it. It reads
 // nothing, asks nothing and starts nothing: a state is `{sel, fold: Set of group ids, items: Set of item keys}`.
 //
@@ -31,13 +34,15 @@ function layout(entries, state, { width = 0, measure = defaultMeasure } = {}) {
     const later = opened && entry.lazy ? (state.more && state.more[entry.key]) || [[{ text: '    ⠏', dim: true }]] : null;
     const below = entry.more || later;
     const own = opened && below ? [...shown, ...below] : shown;
-    if (entry.key) marks.push({ key: entry.key, at: rows.length, rows: own.length, group: entry.group || '', text: openable, open: opened, lazy: !!entry.lazy });
+    if (entry.key) marks.push({ key: entry.key, at: rows.length, rows: own.length, group: entry.group || '', text: openable, open: opened, lazy: !!entry.lazy, link: !!entry.link });
     for (const row of own) rows.push(row);
   }
   const found = marks.find(m => m.key === state.sel), chosen = found || marks[0] || null;
   if (chosen) {
+    const head = chosen.key.startsWith('h:');
     for (let i = 0; i < chosen.rows; i++) {
-      rows[chosen.at + i] = rows[chosen.at + i].map((part, j) => ({ ...part, tint: true, ...(i === 0 && j === 0 ? { text: '▶ ', cells: 2 } : {}) }));
+      const row = rows[chosen.at + i].map((part, j) => ({ ...part, tint: true, ...(i === 0 && j === 0 && !head ? { text: '▶ ', cells: 2 } : {}) }));
+      rows[chosen.at + i] = i === 0 && head ? [{ text: '▶ ', cells: 2, tint: true }, ...row] : row;
     }
   }
   return { rows, marks, sel: chosen ? chosen.key : '', at: chosen ? chosen.at : 0, span: chosen ? chosen.rows : 0, fellBack: !found };
@@ -92,8 +97,9 @@ function neighbour(view, delta) {
 }
 
 // Enter, or a press, on a row: a heading or `all N ▸` opens or closes its group; a cut item opens or closes its whole text in place
-// of its row (an item that was not cut has nothing to open); `full document ›` is the document read whole. The row pressed is the
-// one chosen. Returns what happened: 'full', 'fold', 'item', 'choose' (only the choice moved) or ''.
+// of its row (an item that was not cut has nothing to open); `full document ›` is the document read whole; an item with a link is
+// that file (12-09: one key, one meaning: such an item does not open in place). The row pressed is the
+// one chosen. Returns what happened: 'full', 'link', 'fold', 'item', 'choose' (only the choice moved) or ''.
 function press(state, view, key) {
   const mark = view.marks.find(m => m.key === key);
   if (!mark) return '';
@@ -102,6 +108,7 @@ function press(state, view, key) {
   if (key === 'full') return 'full';
   const flip = (set, value) => { if (!set.delete(value)) set.add(value); };
   if (key.startsWith('g:') || key.startsWith('a:')) { flip(state.fold, mark.group); return 'fold'; }
+  if (key.startsWith('i:') && mark.link) return 'link';
   if (key.startsWith('i:') && mark.text) { flip(state.items, key); return 'item'; }
   return moved ? 'choose' : '';
 }
@@ -132,7 +139,7 @@ function entriesOf(result) {
     ...(typeof e.key === 'string' && e.key ? { key: e.key } : {}), ...(typeof e.group === 'string' ? { group: e.group } : {}),
     ...(e.when === 'open' ? { when: 'open' } : {}), ...(Array.isArray(e.alt) ? { alt: rowsIn(e.alt) } : {}),
     ...(typeof e.text === 'string' && e.text ? { text: e.text } : {}), ...(Array.isArray(e.more) && e.more.length ? { more: rowsIn(e.more) } : {}),
-    ...(e.lazy ? { lazy: true } : {}) }));
+    ...(e.lazy ? { lazy: true } : {}), ...(e.link === true ? { link: true } : {}), ...(typeof e.check === 'string' ? { check: e.check } : {}) }));
 }
 
 module.exports = { layout, neighbour, jump, press, hits, runParts, rowsOf, entriesOf, wrap };

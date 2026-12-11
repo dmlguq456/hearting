@@ -591,13 +591,12 @@ def _copy_for_enrichment(snapshot, *, required_only):
         value.sessions, value.jobs, value.route_entities = copy.deepcopy(
             (snapshot.sessions, snapshot.jobs, snapshot.route_entities), memo)
     else:
-        # Optional titles mutate resources and pane metadata as well as session/job
-        # rows. Copy them together to preserve aliases (job.resource_children).
+        # Optional titles mutate resources as well as session/job rows. Copy them
+        # together to preserve aliases (job.resource_children).
         # node_evidence, usage, memory and display observations are only read;
         # enrichment replaces fields such as degradations rather than editing them.
-        (value.sessions, value.jobs, value.route_entities, value.resources,
-         value.tag_metadata) = copy.deepcopy((snapshot.sessions, snapshot.jobs,
-            snapshot.route_entities, snapshot.resources, snapshot.tag_metadata))
+        (value.sessions, value.jobs, value.route_entities, value.resources) = copy.deepcopy(
+            (snapshot.sessions, snapshot.jobs, snapshot.route_entities, snapshot.resources))
     value.observations = dict(snapshot.observations or {})
     return value
 
@@ -708,6 +707,7 @@ def _peer_requests(sessions, records, now=None):
     from datetime import datetime
     from .collectors import peer_messages
     from .explorer.output import utility
+    from .session_line import pending_message_ref
     now = time.time() if now is None else now
     keys = {}
     for row in sessions:
@@ -749,9 +749,7 @@ def _peer_requests(sessions, records, now=None):
                      if isinstance(record.get("refs"), list) else []})
     observed = {"sent": {key: rows[-_SENT_LIMIT:] for key, rows in sent.items()},
                 "requests": {}, "sides": {}, "rows": {}, "refs": []}
-    # 11-17: a sent message the transport took but the receiving window has not taken in reads `awaiting
-    # delivery` and why, as the shell panel's MESSAGES do: the pending row of each kept (at most
-    # ``_SENT_LIMIT`` a session) message still `sent`, read once here with the requests' own.
+    # Read the pending receipt for the same bounded set of messages as the shell panel.
     try:
         reader = peer_messages._load_peer_message()
     except Exception:  # noqa: BLE001 -- no reader: the word stays `sent`
@@ -759,8 +757,8 @@ def _peer_requests(sessions, records, now=None):
     if reader is not None:
         for kept in observed["sent"].values():
             for item in kept:
-                ref = item.get("message_id")
-                if item.get("status") == "sent" and isinstance(ref, str) and ref and ref not in observed["rows"]:
+                ref = pending_message_ref(item)
+                if isinstance(ref, str) and ref and ref not in observed["rows"]:
                     try:
                         observed["rows"][ref] = reader._read_pending(ref)
                     except Exception:  # noqa: BLE001 -- an unreadable row reads as sent
@@ -956,10 +954,6 @@ def _enrich(snapshot, *, include_report_verification=True, required=True,
             "observed_at": time.time(),
         }
         value.observations = observations
-        # Pane metadata only: no runtime identity/lifecycle writes. The input was
-        # published with basic rows; slow panes occupy this existing detail worker.
-        from .herdr_projection import refresh_observed_tag_metadata
-        refresh_observed_tag_metadata(value.tag_metadata)
     if not include_report_verification:
         _strip_report_verification(value)
     for row in sessions + jobs:

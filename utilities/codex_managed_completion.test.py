@@ -8,6 +8,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import contextlib
 import importlib.util
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import tempfile
 import time
 import threading
 import unittest
+import uuid
 from types import SimpleNamespace
 from unittest import mock
 from typing import Any
@@ -1180,6 +1182,27 @@ class NormalizeReceiptStageAdvanceNegotiationTest(unittest.TestCase):
             attempts={"att-child"},
             **extra,
         )
+
+    def test_forged_ready_deferred_child_is_rejected(self):
+        receipt = self._raw_receipt()
+        receipt["children"][0].update(
+            {
+                "readiness": "ready",
+                "reason": "completion-deferred",
+                "required_action": "complete-deferred",
+            }
+        )
+        with self.assertRaisesRegex(
+            self.module.CompletionError, "join-receipt-child-contract-invalid"
+        ):
+            self.module.normalize_receipt(
+                receipt,
+                jobs=self.jobs,
+                parent_attempt_id=PARENT,
+                parent_session_id=None,
+                delivery_parent_id=PARENT,
+                attempts={"att-child"},
+            )
 
     def test_normalize_preserves_deferred_and_rejects_ordinary_projection_errors(self):
         with mock.patch.object(self.module, "wait_for_delivery_projection", side_effect=self.module.CompletionDeferred("termination-pending")):
@@ -2828,7 +2851,7 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
                 "seed_identity": (record["delivery_id"], record["receipt_digest"],
                                   tuple(record["attempt_ids"]), record["recipient_digest"])}
 
-    def _run(self, members, *, current=None):
+    def _run(self, members, *, current=None, queue_result=None, allow_enqueue=True):
         """Run each sibling's own sidecar once, in order; return their results."""
         rows = {attempt: self._row(attempt, delivery_id, receipt)
                 for attempt, delivery_id, receipt in members}
@@ -2839,6 +2862,8 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
             if kwargs.get("before_add"):
                 kwargs["before_add"]()
             self.sent.append(kwargs)
+            if queue_result is not None:
+                return queue_result
             return {"status": "consumed", "turn_id": f"turn-{len(self.sent)}",
                     "turn_status": "completed"}
 
@@ -2860,7 +2885,7 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
             for attempt, _delivery_id, receipt in members:
                 try:
                     results.append(module._native_queue_delivery_once(
-                        args, receipt, {attempt}))
+                        args, receipt, {attempt}, allow_enqueue=allow_enqueue))
                 except self.pending.PendingDeliveryError as exc:
                     results.append(exc)
         return results
@@ -2914,6 +2939,65 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
         states = self._states()
         self.assertEqual(states[failure[1]], "acked")
         self.assertEqual({states[member[1]] for member in members}, {"pending"})
+
+    def test_sent_blocked_notice_is_acknowledged_once_after_correct(self):
+        from dispatch_contract import _route_module
+        from dispatch_owner_input import OwnerInput, retained
+        from route_identity import route_hash, route_id_from_hash
+        member = self._create(uuid.uuid4().int, failure=True)
+        attempt, delivery_id, _ = member
+        route = {"work_request": {"text": "Choose the policy.", "owner_harness": "codex"}}
+        route["route_hash"] = route_hash(route)
+        route["route_id"] = route_id_from_hash(route["route_hash"])
+        route_file = self.root / "route.json"
+        route_file.write_text(json.dumps(route))
+        self.jobs.write_text(
+            f"now\topen\t{self.root}\t{self.root}\towner\tattempt_schema_version=2,dispatch_depth=1,"
+            f"worker_type=owner,harness=codex,attempt_id={attempt},parent_sid={SESSION},"
+            f"route_id={route['route_id']},route_hash={route['route_hash']},route_file={route_file},"
+            "launch_started=1,note=dead-worker-blocked,failure_class=blocked\n")
+        channel = OwnerInput(self.jobs, attempt, "fixture-owner", "codex-active-turn", lambda _: None)
+        self.addCleanup(channel.close)
+        self.assertTrue(channel.terminal_boundary())
+        self.jobs.write_text(self.jobs.read_text().replace("\topen\t", "\tdone\t"))
+
+        first = self._run([member], queue_result={"status": "queued"})[0]
+        self.assertEqual(first["status"], "sent-ambiguous")
+        queued = self.sent[0]
+        self.assertIn("correction_command", queued["message"])
+        self.assertTrue(queued["require_message_match"])
+
+        answer = self.root / "answer.txt"
+        answer.write_text("Use the approved policy.")
+        cli = _route_module()
+        with mock.patch.object(sys, "argv", ["capability-route.py", "correct", "--jobs", str(self.jobs),
+                                            "--attempt-id", attempt, "--message-file", str(answer)]), \
+             mock.patch.object(cli, "_continue_after_answer", side_effect=lambda _jobs, _aid, reply: reply), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(), 0)
+        self.assertEqual([item["text"] for item in retained(self.jobs, attempt)], [answer.read_text()])
+
+        queue = self.module.codex_queue_delivery
+        def history(_path, _thread, client_id, *, expected_message, **_kwargs):
+            self.assertEqual(client_id, queued["client_message_id"])
+            if expected_message != queued["message"]:
+                raise queue.QueueDeliveryError("queue-peer-history-conflict")
+            return {"id": "turn-consumed", "status": "completed",
+                    "items": [{"type": "userMessage", "content": [{"type": "text", "text": expected_message}]}]}
+
+        with mock.patch.object(queue, "_known_consumed", side_effect=history):
+            result = self._run([member], allow_enqueue=False)[0]
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(self._states()[delivery_id], "acked")
+        self.assertEqual(len(self.sent), 1)
+        acked = self.pending.read(self.root, SESSION, delivery_id)
+        item = {"id": "queued-copy", "clientUserMessageId": queued["client_message_id"],
+                "input": [{"type": "text", "text": queued["message"]}]}
+        with mock.patch.object(queue, "list_queue", return_value=[item]), \
+             mock.patch.object(queue, "delete_queue_item", return_value=True) as delete:
+            self.assertTrue(queue.retire_acked_completion(
+                self.root, self.root / "queue.sock", SESSION, acked, SESSION))
+        self.assertEqual(delete.call_args.args[2], "queued-copy")
 
     def test_an_already_received_member_is_retired_without_a_second_emission(self):
         members = [self._create(index) for index in range(3)]
@@ -3053,6 +3137,7 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
                                side_effect=refuse_new_wording), \
              mock.patch.object(module.codex_queue_delivery, "_known_consumed",
                                side_effect=consumed_with_prior), \
+             mock.patch.object(module.codex_queue_delivery, "list_queue", return_value=[]), \
              mock.patch("peer_obligations.retain_registered_completion", return_value=True):
             result = module._native_queue_delivery_once(args, member[2], {member[0]})
         self.assertEqual(result["status"], "accepted")
@@ -3632,6 +3717,81 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
                         value = module.pending_delivery.read(self.root, SESSION, path.stem)
                         self.assertEqual(value["state"], "rejected")
                         self.assertEqual(value["expiry_reason"], "supervision-resolved")
+
+    def steward_check_notice(self, sid):
+        """A real steward-check notice: duty vouches for its exact delivery id."""
+        import peer_obligations
+        import session_notice
+        import steward_check
+        module = load_completion_module()
+        index = len(list(self.root.glob("rt-canonical-*.json")))
+        meta = self.parent_row(sid, harness="codex", index=index)
+        store = peer_obligations.ObligationStore()
+        duty = steward_check.register("codex", sid, now=1000.0, store=store, ensure_runner=False)
+        self.assertIsNotNone(duty)
+        key = steward_check._notice_key("codex", sid, duty["observation"]["epoch"], 0)
+        with mock.patch.object(peer_obligations, "ensure_normal_runner", return_value=False), \
+             mock.patch.object(peer_obligations, "request_dispatch_reconciliation", return_value=False):
+            record = session_notice.notify(
+                "codex", sid, key=key, subject="steward-check",
+                text="steward check is due", required_action="run-steward-check",
+                jobs=self.jobs,
+                lineage={"kind": "attempt-parent", "harness": "codex",
+                         "session_id": sid, "attempt_id": meta["attempt_id"]})
+        self.assertEqual(record["delivery_id"], steward_check._delivery_id(key))
+        store.update(duty["id"], observation={
+            **store.get(duty["id"])["observation"], "phase": "notified",
+            "notice_delivery_id": record["delivery_id"]})
+        import dispatch_seat_handover as handover
+        handover._LINEAGE_GRAPH_CACHE.clear()
+        args = SimpleNamespace(jobs=self.jobs, parent_session_id=sid,
+            sealed_batch_id="private-batch", queue_socket=self.root / "private.sock", interval=0.1)
+        watcher = module.NoticeWatcher(args, {meta["attempt_id"]}, None)
+        path = module.pending_delivery.record_path(self.root, sid, record["delivery_id"])
+        return module, watcher, path, sid, record
+
+    def test_steward_check_notice_current_at_queue_add_is_delivered(self):
+        import session_notice
+        import steward_check
+        module, watcher, path, sid, record = self.steward_check_notice("watcher-steward-current")
+        role = {"held": True, "reason": None, "successor": None}
+        writes = []
+        def send(*_args, **kwargs):
+            kwargs["before_add"]()
+            writes.append(kwargs)
+            return {"status": "consumed", "turn_id": "exact-original"}
+        with mock.patch.object(steward_check, "_role_held", side_effect=lambda _h, _s: dict(role)), \
+             mock.patch.object(module.codex_queue_delivery, "send_at_least_once", side_effect=send), \
+             mock.patch.object(module.codex_queue_delivery, "list_queue", return_value=[]), \
+             mock.patch.object(module.codex_queue_delivery, "_known_consumed",
+                 return_value={"id": "exact-original", "status": "completed"}):
+            self.assertTrue(session_notice.notice_is_current(record))
+            watcher._one(path, storage_key=sid)
+        self.assertEqual(len(writes), 1, list(watcher.errors))
+        stored = module.pending_delivery.read(self.root, sid, record["delivery_id"])
+        self.assertEqual(stored["state"], "acked")
+
+    def test_steward_check_notice_no_longer_current_at_queue_add_is_rejected(self):
+        import session_notice
+        import steward_check
+        module, watcher, path, sid, record = self.steward_check_notice("watcher-steward-stale")
+        role = {"held": False, "reason": "role-released", "successor": None}
+        writes = []
+        def send(*_args, **kwargs):
+            kwargs["before_add"]()
+            writes.append(kwargs)
+            return {"status": "consumed", "turn_id": "exact-original"}
+        with mock.patch.object(steward_check, "_role_held", side_effect=lambda _h, _s: dict(role)), \
+             mock.patch.object(module.codex_queue_delivery, "send_at_least_once", side_effect=send), \
+             mock.patch.object(module.codex_queue_delivery, "list_queue", return_value=[]), \
+             mock.patch.object(module.codex_queue_delivery, "_known_consumed",
+                 return_value={"id": "exact-original", "status": "completed"}):
+            self.assertFalse(session_notice.notice_is_current(record))
+            watcher._one(path, storage_key=sid)
+        self.assertEqual(writes, [])
+        stored = module.pending_delivery.read(self.root, sid, record["delivery_id"])
+        self.assertEqual(stored["state"], "rejected")
+        self.assertEqual(stored["expiry_reason"], "notice-obligation-resolved")
 
 if __name__ == "__main__":
     unittest.main()

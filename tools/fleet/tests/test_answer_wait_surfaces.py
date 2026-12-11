@@ -2354,7 +2354,20 @@ class FleetWorkflowQuestionIntegrationTests(unittest.TestCase):
         (self.agent_home / "core").mkdir(parents=True)
         (self.agent_home / "core" / "CORE.md").write_text("fixture\n", encoding="utf-8")
         (self.root / "codex-home" / "sessions").mkdir(parents=True)
+        # Registering a signal notifies in-process (human_wait_state.open_signal ->
+        # _notify_item -> shutil.which("herdr")) with this suite's inherited PATH.
+        # Keep that lookup on a fake at the front of PATH, never the real binary.
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir()
+        fake_herdr = fake_bin / "herdr"
+        fake_herdr.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + str(self.root / "herdr.calls") + "'\n"
+            "case \" $* \" in *\" notification show \"*) "
+            "printf '%s\\n' '{\"result\":{\"shown\":true,\"type\":\"notification_show\"}}';; "
+            "*) printf '%s\\n' '{}';; esac\n", encoding="utf-8")
+        fake_herdr.chmod(0o755)
         self.env = mock.patch.dict(os.environ, {
+            "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
             "XDG_STATE_HOME": str(self.root / "xdg"),
             "HOME": str(self.root),
             "CODEX_HOME": str(self.root / "codex-home"),

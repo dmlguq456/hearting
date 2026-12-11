@@ -1431,6 +1431,42 @@ class CwdFallbackEnrichmentTest(unittest.TestCase):
         self.assertEqual(job.harness, "claude")
         self.assertEqual(job.worker_role, "g8b_design_verifier_clean_pass")
 
+    def test_proc_scan_finds_the_parent_session_of_every_harness(self):
+        def scan(ps_line, env):
+            with mock.patch("fleet.collectors.procscan._ps_lines", return_value=[ps_line]), \
+                 mock.patch("fleet.collectors.dispatch.os.readlink", return_value="/tmp/unit-wt"), \
+                 mock.patch("fleet.collectors.procscan.read_environ", return_value=env), \
+                 mock.patch("fleet.collectors.procscan.read_proc_start", return_value="11"), \
+                 mock.patch.object(dispatch, "_claude_job_model", return_value="claude-test"):
+                jobs = dispatch._scan_processes()
+            self.assertEqual(len(jobs), 1)
+            return jobs[0]
+
+        lines = {
+            "dispatch": "123 claude 00:08 claude -p /autopilot-code --mode dev",
+            "loop": "1002 bash 00:57 bash /home/u/.claude/loops/study.sh",
+        }
+        parents = {
+            "claude": {"CLAUDE_CODE_SESSION_ID": "claude-parent"},
+            "codex": {"CODEX_THREAD_ID": "codex-parent", "CODEX_HOME": "/nonexistent/codex-home"},
+            "opencode": {"OPENCODE_SESSION_ID": "opencode-parent"},
+        }
+        for kind, line in lines.items():
+            for harness, env in parents.items():
+                with self.subTest(kind=kind, harness=harness):
+                    job = scan(line, env)
+                    self.assertEqual(job.parent_sid, harness + "-parent")
+                    self.assertTrue(job.is_child)
+            with self.subTest(kind=kind, harness="registered parent wins"):
+                job = scan(line, {"AGENT_DISPATCH_PARENT_SESSION_ID": "registered-parent",
+                                  "CODEX_THREAD_ID": "inherited-thread",
+                                  "CODEX_HOME": "/nonexistent/codex-home"})
+                self.assertEqual(job.parent_sid, "registered-parent")
+            with self.subTest(kind=kind, harness="none"):
+                job = scan(line, {})
+                self.assertIsNone(job.parent_sid)
+                self.assertFalse(job.is_child)
+
     def test_collect_reads_current_and_legacy_jobs_logs_by_default(self):
         with tempfile.TemporaryDirectory() as tmp:
             current = os.path.join(tmp, "current.jobs.log")
@@ -2617,7 +2653,7 @@ class DepthTwoRegistryMetadataTest(unittest.TestCase):
         job = DispatchJob(key="drill", slug="drill-g9", cwd="/tmp/drill-g9-abcd/repo",
                           parent_sid="parent-sid", parent_cwd="/work/agent_setting",
                           is_child=True, harness="codex", mode="loop/drill", qa="quick",
-                          qa_source="jobslog", liveness="working",
+                          qa_source="jobslog", source="jobs", liveness="working",
                           worker_role="g9_cross_harness_depth2_dispatch")
 
         fleet_collectors._mark_dispatch_child_sessions([parent, child_session], [job])
@@ -2638,10 +2674,37 @@ class DepthTwoRegistryMetadataTest(unittest.TestCase):
         job = DispatchJob(key="drill", slug="drill-g9", cwd="/work/agent_setting",
                           parent_sid="parent-sid", parent_cwd="/work/agent_setting",
                           is_child=True, harness="codex", mode="loop/drill", qa="quick",
-                          qa_source="jobslog", liveness="working")
+                          qa_source="jobslog", source="jobs", liveness="working")
 
         fleet_collectors._mark_dispatch_child_sessions([parent], [job])
         self.assertFalse(parent.is_child)
+
+    def test_hand_launched_loop_process_does_not_hide_same_cwd_session(self):
+        # A loop script `cd`s to $AGENT_SCAN_ROOT (default $HOME) after its session
+        # launches it. The proc loop row is not a harness session, so an unrelated
+        # session sitting in that directory must stay a visible root.
+        ps_lines = ["1002 bash 00:57 bash /home/u/.claude/loops/oncall.sh"]
+        with mock.patch("fleet.collectors.procscan._ps_lines", return_value=ps_lines), \
+             mock.patch("fleet.collectors.dispatch.os.readlink", return_value="/home/u"), \
+             mock.patch("fleet.collectors.procscan.read_environ", return_value={
+                 "CLAUDE_CODE_SESSION_ID": "launch-sid", "CLAUDECODE": "1",
+                 "PWD": "/work/proj",
+             }):
+            jobs = dispatch._scan_processes()
+        self.assertEqual(len(jobs), 1)
+        job = jobs[0]
+        self.assertEqual((job.source, job.mode, job.harness), ("proc", "loop/oncall", "claude"))
+        self.assertEqual((job.parent_sid, job.parent_cwd, job.is_child),
+                         ("launch-sid", "/work/proj", True))
+        launcher = Session(harness="claude", pid=1, cwd="/work/proj",
+                           session_id="launch-sid", slug="proj", liveness="working")
+        bystander = Session(harness="claude", pid=2, cwd="/home/u",
+                            session_id="other-sid", slug="u", liveness="working")
+
+        fleet_collectors._mark_dispatch_child_sessions([launcher, bystander], jobs)
+
+        self.assertFalse(launcher.is_child)
+        self.assertFalse(bystander.is_child)
 
     def test_existing_marked_child_same_cwd_protects_interactive_roots(self):
         from fleet.model import Session

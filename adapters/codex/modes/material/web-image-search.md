@@ -40,6 +40,7 @@ role: fast tool worker
 worker_type: support
 floor: near-zero
 read_only: false
+writes: output
 stance: none
 io:
   verdict: [SUCCESS, PARTIAL, FAIL]
@@ -66,14 +67,12 @@ learning") + max_results (default 3).
 
 #### Procedure
 
-1. Prefer official paper figures, published review-article figures, and Wikipedia
-   diagrams.
-2. Return URL list + caption + (optionally) thumbnail.
-3. Only when explicitly requested, fetch the image binary to
-   `{out_dir}/_reference/{query_id}_{N}.png`.
-4. **Copyright:** reference images are citation/fair-use material. Treat them as style
-   references, never as uncredited presentation assets; preserve source attribution in
-   captions.
+- Return URL list + caption + (optionally) thumbnail.
+- Only when explicitly requested, fetch the image binary to
+  `{out_dir}/_reference/{query_id}_{N}.png`.
+- **Copyright:** reference images are citation/fair-use material. Treat them as style
+  references, never as uncredited presentation assets; preserve source attribution in
+  captions.
 
 ### Branch: extract_web_figures
 
@@ -82,20 +81,14 @@ learning") + max_results (default 3).
 
 #### Procedure (per paper, 3-tier fallback)
 
-1. **Tier 1 — ar5iv** (preferred; automatic vector-to-raster):
-   - URL: `https://ar5iv.labs.arxiv.org/html/{arxiv_id}`
-   - Fetch via WebFetch (5s timeout) or Playwright if WebFetch is blocked
-   - Parse `<img src="...">` or `<figure>` tags
-   - Filter: image dimension ≥ 200×200, exclude `logo`/`badge`/`icon` URL patterns
-   - Download binary, save as `{paper_id}_fig{N}.png`
-2. **Tier 2 — arxiv-vanity** after an ar5iv failure:
-   `https://www.arxiv-vanity.com/papers/{arxiv_id}/` — same procedure.
-3. **Tier 3 — arXiv PDF plus `pdfimages`** after both HTML paths fail:
-   - `wget https://arxiv.org/pdf/{arxiv_id} -O _internal/raw_pdfs/{paper_id}.pdf`
-   - `pdfimages -png _internal/raw_pdfs/{paper_id}.pdf {out_dir}/{paper_id}_fig`
-   - Filter: dimension ≥ 200×200
-   - Delete `{paper_id}.pdf` after extraction to save space.
-4. **All fail** → record the paper as "figures: 0 extracted" in `figure_index.md`.
+The tiers' default steps are in the reference layer; these hold in any order:
+
+- HTML tiers (ar5iv, arxiv-vanity): Fetch via WebFetch (5s timeout) or Playwright if
+  WebFetch is blocked
+- Tier 3 (arXiv PDF):
+  - `wget https://arxiv.org/pdf/{arxiv_id} -O _internal/raw_pdfs/{paper_id}.pdf`
+  - Delete `{paper_id}.pdf` after extraction to save space.
+- **All fail** → record the paper as "figures: 0 extracted" in `figure_index.md`.
 
 #### Batch optimization
 
@@ -134,6 +127,28 @@ or pattern, and at completion end only the browser pid this run launched.
 Always carried with the worker text. These are defaults you may override: a better method
 is fine. Precedence: this turn's instruction > project conventions > the person's profile >
 the defaults below.
+
+### Branch: web_reference — sources
+
+Prefer official paper figures, published review-article figures, and Wikipedia
+diagrams.
+
+### Branch: extract_web_figures — default order (per paper)
+
+Within what the must layer names:
+
+1. **Tier 1 — ar5iv** (preferred; automatic vector-to-raster):
+   - URL: `https://ar5iv.labs.arxiv.org/html/{arxiv_id}`
+   - Fetch it as the must layer says
+   - Parse `<img src="...">` or `<figure>` tags
+   - Filter: image dimension ≥ 200×200, exclude `logo`/`badge`/`icon` URL patterns
+   - Download binary, save as `{paper_id}_fig{N}.png`
+2. **Tier 2 — arxiv-vanity** after an ar5iv failure:
+   `https://www.arxiv-vanity.com/papers/{arxiv_id}/` — same procedure.
+3. **Tier 3 — arXiv PDF plus `pdfimages`** after both HTML paths fail:
+   - Download and clean up the PDF as the must layer says
+   - `pdfimages -png _internal/raw_pdfs/{paper_id}.pdf {out_dir}/{paper_id}_fig`
+   - Filter: dimension ≥ 200×200
 
 ### Automatic Entry Point
 

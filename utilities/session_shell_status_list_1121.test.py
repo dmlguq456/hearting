@@ -405,7 +405,7 @@ const make=()=>{
   const calls=[],held=[];
   const ctx={process,Promise,setImmediate,Date,Math,Array,Number,JSON,String,Set,Buffer,console,statusList,calls,held,
     table:null,tableAsking:false,tableAgain:false,selection:1,statusGeneration:2,rows:30,expanded:true,statusPopup:null,popupKeys:{},
-    POPUP_KIND:{STATUS:'status',BACKLOG:'backlog'},listed:k=>k==='STATUS'||k==='BACKLOG',ownFolder:()=>'',panelView:{popupRoom:()=>20},statusRoutes:()=>[],statusHeld:()=>({}),height:()=>0,queueDisplay:()=>{},
+    POPUP_KIND:{STATUS:'status',BACKLOG:'backlog'},listed:k=>k==='STATUS'||k==='BACKLOG',headed:k=>k==='STATUS',ownFolder:()=>'',panelView:{popupRoom:()=>20},statusRoutes:()=>[],statusHeld:()=>({}),height:()=>0,queueDisplay:()=>{},
     actionLines:[],panelModel:{labels:{}},label:(n,f)=>f,cellWidth:t=>[...t].length,
     tableParts:r=>statusList.rowsOf(r),statusEntries:r=>statusList.entriesOf(r),
     readAction:asked=>new Promise(resolve=>{calls.push(asked.part);held.push({part:asked.part,resolve});})};
@@ -723,7 +723,8 @@ const chosen=s=>rowsOf(s).filter(l=>l.startsWith('▶ '));
 const shows=word=>s=>rowsOf(s).some(l=>l.includes(word));
 const frame=s=>box(s)?box(s).rows:[];
 (async()=>{try{
-  await until(hasButton,'the button');await sleep(500);
+  // (12-01, the tabs: STATUS stands in the records tab, under QUESTIONS)
+  await tab('기록');await until(hasButton,'the button');await sleep(500);
   const v0=count('vm'),r0=count('read-start');
   // The first screen: the document only, under a second, and nothing asked of Fleet.
   const began=Date.now();await opened();
@@ -811,7 +812,8 @@ HAND = r"""
 const checks={};
 const rowsOf=s=>{const b=box(s);return b?b.rows.slice(1,-1).map(l=>l.replace(/^│\s?/,'').replace(/\s*│.*$/,'')):[];};
 (async()=>{try{
-  await until(hasButton,'the button');await sleep(500);
+  // (12-01, the tabs: STATUS stands in the records tab, under QUESTIONS)
+  await tab('기록');await until(hasButton,'the button');await sleep(500);
   await opened();
   let r=await until(popupHas('HANDDOC_ONE'),'the hand-written page');
   r=await until(popupHas('FLEET_STATUS_LINE'),'Fleet\'s lines above it',15000);

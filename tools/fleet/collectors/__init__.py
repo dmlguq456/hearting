@@ -185,6 +185,10 @@ def _mark_dispatch_child_sessions(sessions, jobs):
         # unrelated interactive session as that job's child (misattribution, not enrichment).
         if getattr(j, 'source', None) == 'plugin-queue':
             continue
+        # A proc-scanned loop is a script, not a harness session; its cwd (often $HOME
+        # after `cd "$AGENT_SCAN_ROOT"`) proves nothing about a session sitting there.
+        if getattr(j, 'source', None) == 'proc' and str(getattr(j, 'mode', '') or '').startswith('loop/'):
+            continue
         if not (getattr(j, 'is_child', False) or getattr(j, 'parent_sid', None)
                 or getattr(j, 'parent_cwd', None) or getattr(j, 'parent_slug', None)):
             continue
@@ -813,11 +817,11 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
         observations["answer-waits"] = _observation_health(
             job_key, "answer-waits", "%s: %s" % (type(exc).__name__, str(exc)[:160]))
 
-    # One shared live assignment pass; peer trailers and Herdr read the same snapshot.
-    tag_metadata = []
+    # One shared live assignment pass; peer trailers and Herdr read the same snapshot. It ends by
+    # redrawing a Herdr pane header that still shows another number.
     try:
         from ..session_tags import assign
-        tag_metadata = assign(sessions)
+        assign(sessions)
     except Exception:
         pass
     try:
@@ -1286,7 +1290,7 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
         degradations=degradations, pending_delivery=pending_delivery,
         malformed=malformed,
         resource_diagnostics=copy.deepcopy(resource_diagnostics),
-        observations=observations, tag_metadata=copy.deepcopy(tag_metadata),
+        observations=observations,
         display_snapshot=display_snapshot,
         answer_waits=fleet_answer_waits,
     )

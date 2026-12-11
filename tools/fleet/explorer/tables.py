@@ -1464,8 +1464,8 @@ def _draw_route_progress(grid, x, end, y, route, card=True):
     # The kind is the one bold word, the stage's name the one thing that blinks. Short of cells see `_staged_cells`.
     # Any route with a stage list reads so, whatever its shape (`map-reduce 2/3: analyze`; no word when none is named).
     if len(stages) > 1 or (stages and str(route.get("shape") or "").startswith("staged")):
-        at = next((i for i, stage in enumerate(stages) if stage.get("st") in ("active", "failed")),
-                  next((i for i, stage in enumerate(stages) if stage.get("st") != "done"), len(stages) - 1))
+        from ..session_line import stage_at
+        at = stage_at(stages)
         earlier = _fold_items(items[:-1], max(8, (end - x) // 3), sep=" → ") if not same and items[:-1] else []
         for cells in _staged_cells(route, earlier, stages, at, bool(getattr(grid, "beat", 1))):
             if sum(_seg_width(text) for text, _key in cells) <= end - x:

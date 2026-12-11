@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPERVISOR = ROOT / "utilities" / "codex-app-server-supervisor.py"
 sys.path.insert(0, str(ROOT / "tools"))
 from fixture_processes import unique_attempt_id  # noqa: E402
-PARENT = "att-parent"
+PARENT = unique_attempt_id("att-parent")
 DELIVERY_TIMING_POINTS = (
     "last_child_terminal_ns", "join_completed_ns", "same_thread_resume_ns",
     "exact_harvest_ns", "next_stage_start_ns", "final_report_marker_ns",
@@ -279,8 +279,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
                                     'phase':None,'memoryCitation':None}}})
                         send({'jsonrpc':'2.0','method':'turn/completed','params':{
                             'threadId':'thread-1','turn':{'id':turn_id,'status':'completed'}}})
-                """
-            ),
+                """).replace("att-parent", PARENT),
             encoding="utf-8",
         )
         self.join.write_text(
@@ -2256,7 +2255,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
         )
 
     def test_premature_pass_resumes_same_owner_before_terminal_commit(self):
-        self.jobs.write_text(owner_row(self.lease).replace("attempt_id=att-parent", "workflow_completion=runtime-v1,attempt_id=att-parent"))
+        self.jobs.write_text(owner_row(self.lease).replace(f"attempt_id={PARENT}", f"workflow_completion=runtime-v1,attempt_id={PARENT}"))
         route = self.base / "workflow-route.json"
         value = seal_route({"schema_version": 2, "cwd": str(self.base),
             "nodes": [{"id": "report", "dispatch_depth": 2, "terminal": True}], "resume_retry_boundaries": []})
@@ -2741,8 +2740,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
                             'item':{'type':'agentMessage','id':f'msg-{turns}','text':text}}})
                         send({'jsonrpc':'2.0','method':'turn/completed','params':{
                             'threadId':'thread-long','turn':{'id':turn_id,'status':'completed'}}})
-                """
-            ),
+                """).replace("att-parent", PARENT),
             encoding="utf-8",
         )
         self.jobs.write_text(owner_row(self.lease), encoding="utf-8")
@@ -3923,6 +3921,22 @@ class TypedReceiptStageAdvanceNegotiationTest(unittest.TestCase):
                 }
             ],
         }
+
+    def test_timeout_deferred_child_is_accepted_as_pending(self):
+        value = self._join_value()
+        value["state"] = "timeout"
+        value["children"] = [
+            {
+                "attempt_id": "att-child",
+                "status": "done",
+                "readiness": "pending",
+                "reason": "completion-deferred",
+                "required_action": "complete-deferred",
+            }
+        ]
+        receipt = self.module._typed_receipt(value, PARENT, {"att-child"})
+        self.assertEqual(receipt["state"], "timeout")
+        self.assertEqual(receipt["children"], value["children"])
 
     def test_default_call_is_byte_identical_to_pre_sd110(self):
         value = self._join_value()

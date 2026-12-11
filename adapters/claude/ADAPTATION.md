@@ -303,7 +303,7 @@ paths now point at adapter-owned realization files instead of the common root:
 |---|---|---|---|
 | Skills | `claude_setting/skills -> ../adapters/claude/skills` | Adapter-owned concrete Claude Skill files preserve old behavior while portable specs grow under `capabilities/` | Continue splitting semantics into `capabilities/<name>.md`; keep Claude frontmatter and runtime wording here |
 | Hooks | `claude_setting/hooks -> ../adapters/claude/hooks` | Adapter-owned concrete hook projection files preserve current Claude behavior; `core/HOOKS.md` names the invariant layer | Continue splitting Claude payload handling from portable invariant checks as non-Claude adapters implement equivalents |
-| Utilities | `claude_setting/utilities -> ../adapters/claude/utilities -> ../../utilities` (whole-layer symlink) | Split complete (2026-07-22): zero Claude-only utility files remain; the last delta (`agent-worklog-state.sh` local paths) moved to runtime `settings.json` env (`AGENT_NOTES_ROOT`/`CAIRN_APP`/`CAIRN_WT`; legacy `WORKLOG_BOARD_*` read fallback) | None — a future Claude-only utility delta requires deliberately reintroducing the per-file layer plus an exemptions row |
+| Utilities | `claude_setting/utilities -> ../adapters/claude/utilities -> ../../utilities` (whole-layer symlink) | No Claude-only utility files; `agent-worklog-state.sh` local paths come from runtime `settings.json` env (`AGENT_NOTES_ROOT`/`CAIRN_APP`/`CAIRN_WT`; legacy `WORKLOG_BOARD_*` read fallback) | None — a future Claude-only utility delta requires deliberately reintroducing the per-file layer plus an exemptions row |
 | Tools | `claude_setting/tools -> ../adapters/claude/tools` | Adapter-owned concrete tool files preserve current Claude helper behavior while tool semantics are split | Isolate Claude session adapters under adapter or tool plugin |
 | Loops | `claude_setting/loops -> ../adapters/claude/loops` | Adapter-owned concrete loop files preserve current Claude drill/oncall/study behavior | Split runtime-coupled loop invocation if non-Claude adapters need native loop runners |
 | Scaffolds | `claude_setting/scaffolds -> ../adapters/claude/scaffolds` | Adapter-owned concrete scaffold files preserve current Claude design/template behavior | Move Claude-only scaffold assumptions into adapter-native files when found; keep portable scaffold intent in common docs |
@@ -322,9 +322,8 @@ mechanics live as concrete adapter projection files under
 preserves previous Claude behavior; future edits should move invariant meaning
 to `capabilities/` first, then adjust the Claude Skill wording here.
 
-Claude has no separate mode projection: the `agent-modes` surface was retired
-on 2026-07-22, and dispatch reads unit bodies from the portable catalog
-`roles/units/` directly. `roles/MODES.md` classifies which units are portable,
+Claude has no separate mode projection: dispatch reads unit bodies from the
+portable catalog `roles/units/` directly. `roles/MODES.md` classifies which units are portable,
 tool-contract-bound, or adapter-coupled.
 
 `fleet-interaction-state.py` is the Claude-native payload wrapper for the
@@ -357,10 +356,10 @@ exits non-zero (https://learn.chatgpt.com/docs/hooks#posttooluse) and carries th
 same wait clear and index-lock hint there, so the adaptation boundary keeps the
 event name itself as an explicit exception.
 
-Utility scripts are a whole-layer collapse (2026-07-22): `claude_setting/utilities`
+Utility scripts are one whole-layer link: `claude_setting/utilities`
 points at `adapters/claude/utilities`, which is itself ONE symlink to the shared
 `utilities/` layer. Every shared utility — including a newly added file — resolves
-for Claude with zero per-file mirror work, and per-file Claude deltas are retired.
+for Claude with zero per-file mirror work; there are no per-file Claude deltas.
 Runtime-local worklog discovery paths live in runtime `settings.json` env
 (`AGENT_NOTES_ROOT`, `CAIRN_APP`, `CAIRN_WT`; legacy `WORKLOG_BOARD_*` read fallback), not in script copies.
 
@@ -441,10 +440,8 @@ Concrete model names belong here and in Claude-native files only.
 ## Role Profile Frontmatter Mapping
 
 Behavior personas live in the portable unit catalog `roles/units/` and carry
-portable role names only — they have no Claude `model:` frontmatter. The former
-per-team agent files (plan-team, dev-team, qa-team, and the other five) were
-removed in the unit-catalog migration, and the hand-written `memory-scout` helper was
-retired on 2026-11-28: `adapters/claude/agents/` holds only the generated depth names
+portable role names only — they have no Claude `model:` frontmatter. The
+hand-written `memory-scout` helper was retired on 2026-11-28: `adapters/claude/agents/` holds only the generated depth names
 (`light`, `balanced`, `deep`, `general-purpose`). A call naming `memory-scout` starts a
 light `general/explore` unit route only under the next section's conditions (a person's
 session, nothing defines that name, no other hook or rule decides the call, a hook on every tool

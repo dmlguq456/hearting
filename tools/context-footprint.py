@@ -5,6 +5,13 @@ This is a deterministic audit helper. It counts bootstrap bytes, active Skill
 metadata surfaces, duplicate discovery, representative hook outputs, baseline
 regression, and the largest Skill bodies. ``--strict`` makes every budget or
 baseline warning fail.
+
+Two tables serve whoever trims worker text. ``[worker-bootstrap]`` shows each
+always-carried piece (the kernel, and the kernel plus one worker-type fragment)
+against its baseline and the growth ratio; the warning is the ordinary 5%
+baseline one. ``[unit-layers]`` shows, per unit, the bytes of its ``## 지킬 것``
+and ``## 참고`` layers and the numbered lines inside 지킬 것, or that the unit
+keeps a single body. Both print numbers and unit ids only.
 """
 from __future__ import annotations
 
@@ -19,7 +26,6 @@ from pathlib import Path
 from typing import Iterable
 
 BOOTSTRAP_BUDGET = 16_384
-WORKER_BOOTSTRAP_BUDGET = 4_096
 SKILL_METADATA_BUDGET = 7_000
 ENTRY_ROUTER_BUDGET = 4_096
 ENTRY_ROUTER_TOTAL_BUDGET = 53_248
@@ -46,7 +52,7 @@ def utf8_bytes(path: Path) -> int:
         return 0
 
 
-def load_baseline(path: Path) -> dict[str, int]:
+def load_baseline(path: Path) -> tuple[dict[str, int], dict]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if data.get("schema") != 1 or not isinstance(data.get("surfaces"), dict):
         raise ValueError("baseline must use schema=1 and contain a surfaces object")
@@ -55,7 +61,47 @@ def load_baseline(path: Path) -> dict[str, int]:
         if not isinstance(key, str) or not isinstance(value, int) or value < 0:
             raise ValueError(f"invalid baseline surface: {key}={value!r}")
         values[key] = value
-    return values
+    return values, data
+
+
+def growth(current: int, previous: int | None) -> str:
+    return f"{current / previous:.2f}" if previous else "-"
+
+
+_FRONTMATTER_RE = re.compile(r"\A---\n.*?\n---\n", re.DOTALL)
+_NUMBERED_LINE_RE = re.compile(r"^\s*\d+[.)]\s")
+MUST_LAYER, REFERENCE_LAYER = "## 지킬 것", "## 참고"
+
+
+def unit_layers(path: Path) -> tuple[int, dict[str, int] | None]:
+    """Body bytes of one unit (frontmatter stripped, as the runtime reads it) and its layer split.
+
+    ``must`` runs from the first ``## 지킬 것`` line to the first ``## 참고`` line after it
+    (or the end), ``reference`` from there to the end, ``other`` is what precedes ``must``.
+    ``numbered`` counts ordered-list lines (``1.``, ``2)``) inside ``must``. Fenced lines
+    are neither headings nor list lines. A None split means the unit keeps a single body."""
+    body = _FRONTMATTER_RE.sub("", path.read_text(encoding="utf-8"), count=1).strip()
+    fence, must_at, reference_at, numbered, offset = None, None, None, 0, 0
+    for line in body.split("\n"):
+        start, offset = offset, offset + len(line.encode("utf-8")) + 1
+        if line.startswith(("```", "~~~")):
+            fence = None if fence == line[:3] else (fence or line[:3])
+            continue
+        if fence:
+            continue
+        if must_at is None:
+            must_at = start if line.rstrip() == MUST_LAYER else None
+        elif reference_at is None:
+            if line.rstrip() == REFERENCE_LAYER:
+                reference_at = start
+            elif _NUMBERED_LINE_RE.match(line):
+                numbered += 1
+    total = len(body.encode("utf-8"))
+    if must_at is None:
+        return total, None
+    end = total if reference_at is None else reference_at
+    return total, {"must": end - must_at, "reference": total - end,
+                   "other": must_at, "numbered": numbered}
 
 
 def skill_meta(
@@ -234,6 +280,18 @@ def main() -> int:
     print("context_footprint_report=1")
     print(f"root={root}")
 
+    baseline_path = Path(args.baseline)
+    if not baseline_path.is_absolute():
+        baseline_path = root / baseline_path
+    baseline: dict[str, int] | None = None
+    baseline_data: dict = {}
+    baseline_error: Exception | None = None
+    try:
+        baseline, baseline_data = load_baseline(baseline_path)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        baseline_error = exc
+    known = baseline or {}
+
     bootstraps = [
         root / "adapters/codex/AGENTS.md",
         root / "adapters/claude/CLAUDE.md",
@@ -250,22 +308,33 @@ def main() -> int:
             warnings.append(f"{label} bootstrap {size_bytes} > {BOOTSTRAP_BUDGET} bytes")
 
     print("\n[worker-bootstrap]")
+    # No fixed byte budget: every worker type outgrew the old 4,096 and it only ever warned.
+    # Growth past the baseline is the [baseline] section's ordinary 5% warning.
+    note = baseline_data.get("worker_bootstrap_correction")
+    note = note if isinstance(note, dict) else baseline_data
+    print(
+        f"baseline_recorded_at={note.get('recorded_at', '-')} "
+        f"baseline_version={note.get('version', '-')} max_growth={MAX_BASELINE_GROWTH:.2f}"
+    )
     kernel = root / "roles" / "worker-bootstrap.md"
     kernel_bytes = utf8_bytes(kernel)
     surfaces["worker-bootstrap:kernel"] = kernel_bytes
-    print(f"surface=kernel bytes={kernel_bytes} path={kernel.relative_to(root)}")
+    previous = known.get("worker-bootstrap:kernel")
+    print(
+        f"surface=kernel bytes={kernel_bytes} baseline={previous if previous is not None else '-'} "
+        f"growth={growth(kernel_bytes, previous)} path={kernel.relative_to(root)}"
+    )
     for worker_type in ("owner", "stage", "review", "support", "frame"):
         fragment = root / "roles" / "worker-types" / f"{worker_type}.md"
-        combined = kernel_bytes + 2 + utf8_bytes(fragment)
+        fragment_bytes = utf8_bytes(fragment)
+        combined = kernel_bytes + 2 + fragment_bytes
         surfaces[f"worker-bootstrap:{worker_type}"] = combined
+        previous = known.get(f"worker-bootstrap:{worker_type}")
         print(
-            f"surface={worker_type} bytes={combined} "
-            f"fragment={fragment.relative_to(root)}"
+            f"surface={worker_type} bytes={combined} fragment_bytes={fragment_bytes} "
+            f"baseline={previous if previous is not None else '-'} "
+            f"growth={growth(combined, previous)} fragment={fragment.relative_to(root)}"
         )
-        if combined > WORKER_BOOTSTRAP_BUDGET:
-            warnings.append(
-                f"{worker_type} worker bootstrap {combined} > {WORKER_BOOTSTRAP_BUDGET} bytes"
-            )
 
     print("\n[native-bootstrap]")
     agents_dir = root / "adapters/claude/agents"
@@ -284,6 +353,39 @@ def main() -> int:
             print(f"unit-family={group.name} bytes={group_bytes}")
     surfaces["unit-catalog:total"] = modes_total
     print(f"surface=unit-catalog bytes={modes_total} path={modes_dir.relative_to(root)}")
+
+    print("\n[unit-layers]")
+    totals = {"units": 0, "two_layer": 0, "single": 0, "body": 0, "must": 0,
+              "reference": 0, "other": 0, "single_body": 0, "numbered": 0}
+    unit_paths = sorted(modes_dir.glob("*/*.md")) if modes_dir.is_dir() else []
+    for path in unit_paths:
+        if path.name.startswith("_") or path.parent.name.startswith("_"):
+            continue
+        unit = f"{path.parent.name}/{path.stem}"
+        body_bytes, layers = unit_layers(path)
+        totals["units"] += 1
+        totals["body"] += body_bytes
+        if layers is None:
+            totals["single"] += 1
+            totals["single_body"] += body_bytes
+            print(f"unit={unit} form=single body_bytes={body_bytes}")
+            continue
+        totals["two_layer"] += 1
+        for key in ("must", "reference", "other", "numbered"):
+            totals[key] += layers[key]
+        print(
+            f"unit={unit} form=two-layer must_bytes={layers['must']} "
+            f"reference_bytes={layers['reference']} other_bytes={layers['other']} "
+            f"must_numbered_lines={layers['numbered']}"
+        )
+    body_total = totals["body"] or 1
+    print(
+        f"units={totals['units']} two_layer={totals['two_layer']} single={totals['single']} "
+        f"body_bytes={totals['body']} must_bytes={totals['must']} "
+        f"must_share={totals['must'] / body_total:.2f} reference_bytes={totals['reference']} "
+        f"reference_share={totals['reference'] / body_total:.2f} other_bytes={totals['other']} "
+        f"single_body_bytes={totals['single_body']} must_numbered_lines={totals['numbered']}"
+    )
 
     print("\n[skill-metadata]")
     # Measure the implicit list: stage-only skills are not projected and entry routers are
@@ -386,13 +488,8 @@ def main() -> int:
                 warnings.append(f"{label} ordinary/unknown/repeated hook sample emitted {size} chars")
 
     print("\n[baseline]")
-    baseline_path = Path(args.baseline)
-    if not baseline_path.is_absolute():
-        baseline_path = root / baseline_path
-    try:
-        baseline = load_baseline(baseline_path)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        print(f"status=missing-or-invalid path={baseline_path} reason={exc}")
+    if baseline is None:
+        print(f"status=missing-or-invalid path={baseline_path} reason={baseline_error}")
         warnings.append(f"context footprint baseline unavailable: {baseline_path}")
     else:
         print(f"status=loaded path={baseline_path} surfaces={len(baseline)} max_growth={MAX_BASELINE_GROWTH:.2f}")

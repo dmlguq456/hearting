@@ -2489,7 +2489,10 @@ class OwnerAllocationRouteChainTest(unittest.TestCase):
                 "profiles:\n" + "".join(f"  {profile}:\n    primary: [claude, codex]\n"
                     "    relief: [opencode]\n    last_resort: []\n    promote_relief_below: 0\n"
                     for profile in ("deep", "balanced-deep", "balanced", "light", "mini"))
-                + "allocation:\n  strategy: balanced\n  window: 30\n  usage_gate_used_percent: 90\n")
+                + "allocation:\n  strategy: balanced\n  window: 30\n  usage_gate_used_percent: 90\n"
+                # A team route's owner leans to Claude by kind (`kind_harness_lean`); this
+                # fixture compares the recent-attempt allocation alone, so it drops that lean.
+                + "  depth_affinity:\n    supervise: none\n")
             config.write_text(config_text, encoding="utf-8")
 
             # Attempts are valid registered rows so the production allocator
@@ -2569,9 +2572,8 @@ class OwnerAllocationRouteChainTest(unittest.TestCase):
             self.assertRegex(ordered, r"(?m)^adapter=claude$")
 
     def _select(self, route_path, jobs, config, binding, caller):
-        calls, out = [], io.StringIO()
-        with mock.patch.object(OWNER.subprocess, "run", side_effect=lambda cmd, **kw:
-                               (calls.append(cmd), SimpleNamespace(returncode=0))[1]), \
+        out = io.StringIO()
+        with mock.patch.object(OWNER, "run_owner_wrapper", return_value=0) as launch, \
              mock.patch.object(OWNER, "_usage", return_value={h: "ok" for h in self.HARNESSES}), \
              mock.patch.object(OWNER._capacity, "capacity_report", return_value={
                  "scores": {"claude": 80.0, "codex": 80.0, "opencode": 80.0}, "sources": {}}), \
@@ -2584,7 +2586,7 @@ class OwnerAllocationRouteChainTest(unittest.TestCase):
              contextlib.redirect_stdout(out):
             rc = OWNER.main(["--dry-run", "--route-evidence", str(route_path), "--prompt-text", "fixture"])
         self.assertEqual(rc, 0, out.getvalue())
-        return out.getvalue(), calls
+        return out.getvalue(), [call.args[0] for call in launch.call_args_list]
 
 
 

@@ -40,6 +40,7 @@ role: fast tool worker
 worker_type: support
 floor: near-zero
 read_only: false
+writes: output
 stance: none
 io:
   verdict: [SUCCESS, PARTIAL, FAIL]
@@ -63,38 +64,19 @@ high resolution (DPI 600-800).
 
 ### Procedure
 
-1. For each PDF, prefer **PyMuPDF caption-aware bounding-box crops** over `pdfimages`
-   (`pdfimages` handles raster only and misses vector figures).
-2. **High-resolution policy (standing user directive, 2026-05-12):**
-   - **DPI 600-800 (default 800)** for paper figure/table crops — publication / PPT
-     zoom-in quality.
-   - Never render full pages at default 72/96 DPI; it creates low-quality assets and
-     rework.
-3. **Caption-aware crop bbox**:
-   - Search caption variants: `page.search_for("Figure N:")` and
-     `page.search_for("Table N.")` — venue formats differ (`:`, `.`, or bare), so try
-     the fallback punctuation patterns after a miss.
-   - Choose the best caption rectangle: `x0 < 100` (left-margin start) AND lowest `y0`
-     (a real caption, not an inline body reference).
-   - Clip: `y_top = caption.y0 - 5`, `y_bot = next_caption.y0 - 5` or the end of body
-     content based on text-block analysis.
-4. **Detect two-column layouts automatically:**
-   - ICML/NeurIPS/ICASSP/T-ASLP/IS standard: page width ≈ 612pt, column width ≈ 234pt,
-     gap ≈ 26pt.
-   - For a column-width table or figure, crop only that column
-     (`x0=50, x1=303` left / `x0=315, x1=562` right) and remove neighboring-column
-     remnants.
-   - For a page-wide asset, keep the full content width (`[50, page_w-50]`).
-5. Apply heuristic filters (size > 200×200, aspect ratio sane, exclude small logos).
-6. Save as `{out_dir}/{paper_id}_fig{N}.png` or `{paper_id}_table{N}_*.png` (paper_id
-   from cards filename or PDF metadata).
-7. Build `figure_index.md` listing extracted figures/tables with thumbnail path +
-   paper_id + page + caption + **resolution column** (DPI used).
-8. (optional) Skip duplicates if the PDF was already processed (cache via SHA-1 of the
-   PDF).
-9. **Visual sanity check:** recommend in the result that the caller visually inspect at
-   least one or two PNGs. Re-extract when neighboring-column remnants, footer noise, or
-   blurred text remain.
+- For each PDF, prefer **PyMuPDF caption-aware bounding-box crops** over `pdfimages`
+  (`pdfimages` handles raster only and misses vector figures).
+- **High-resolution policy (standing user directive, 2026-05-12):**
+  - **DPI 600-800 (default 800)** for paper figure/table crops — publication / PPT
+    zoom-in quality.
+  - Never render full pages at default 72/96 DPI; it creates low-quality assets and
+    rework.
+- Save as `{out_dir}/{paper_id}_fig{N}.png` or `{paper_id}_table{N}_*.png` (paper_id
+  from cards filename or PDF metadata).
+- Build `figure_index.md` listing extracted figures/tables with thumbnail path +
+  paper_id + page + caption + **resolution column** (DPI used).
+- **Visual sanity check:** recommend in the result that the caller visually inspect at
+  least one or two PNGs.
 
 ### Caveats
 
@@ -127,6 +109,31 @@ Per `_shared/dual-io.md`. Verdict examples: "✅ N/M PDFs extracted (K figures)"
 Always carried with the worker text. These are defaults you may override: a better method
 is fine. Precedence: this turn's instruction > project conventions > the person's profile >
 the defaults below.
+
+### Procedure — default order
+
+For each PDF, with the crop tool, resolution and file names the must layer names:
+
+1. **Caption-aware crop bbox**:
+   - Search caption variants: `page.search_for("Figure N:")` and
+     `page.search_for("Table N.")` — venue formats differ (`:`, `.`, or bare), so try
+     the fallback punctuation patterns after a miss.
+   - Choose the best caption rectangle: `x0 < 100` (left-margin start) AND lowest `y0`
+     (a real caption, not an inline body reference).
+   - Clip: `y_top = caption.y0 - 5`, `y_bot = next_caption.y0 - 5` or the end of body
+     content based on text-block analysis.
+2. **Detect two-column layouts automatically:**
+   - ICML/NeurIPS/ICASSP/T-ASLP/IS standard: page width ≈ 612pt, column width ≈ 234pt,
+     gap ≈ 26pt.
+   - For a column-width table or figure, crop only that column
+     (`x0=50, x1=303` left / `x0=315, x1=562` right) and remove neighboring-column
+     remnants.
+   - For a page-wide asset, keep the full content width (`[50, page_w-50]`).
+3. Apply heuristic filters (size > 200×200, aspect ratio sane, exclude small logos).
+4. Save the crops and build `figure_index.md` as the must layer says.
+5. (optional) Skip duplicates if the PDF was already processed (cache via SHA-1 of the
+   PDF).
+6. Re-extract when neighboring-column remnants, footer noise, or blurred text remain.
 
 ### Cross-skill Reuse
 

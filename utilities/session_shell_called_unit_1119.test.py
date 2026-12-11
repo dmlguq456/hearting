@@ -37,8 +37,15 @@ const render=(routes,width,height,{side=true,model={},configuration={},harness='
  model:{...base,routes,route_count:routes.length,route_total:routes.length,...model},state:'working',configuration,questions:()=>[]});
 const text=r=>r.map(p=>p.text).join('');
 const draw=(routes,w,h,o)=>render(routes,w,h,o).rows.map(text);
-const box=rows=>{const a=rows.findIndex(s=>/╭─ [\d ]*ROUTE|╭─ route/.test(s)),z=rows.findIndex((s,i)=>i>a&&/^│ ╰/.test(s));
-  return rows.slice(a+1,z).map(s=>s.replace(/^│ │ ?/,'').replace(/ ?│ │$/,'').replace(/\s+$/,'')).filter(s=>!/^─ (direct|dispatch|request) ─+$/.test(s));};
+// (12-02, the work tab's boxes: beside the native area each zone is a box of its own, `╭─ 2 DISPATCH ──›─╮` where its rule stood, `ROUTE` only at the tightest step; `box` is the routes' rows
+// from the first box's top to the last contiguous box's bottom, the boxes' own top and bottom lines left out. The bottom layout keeps `route N`.)
+const ZONE=/╭─ [\d ]*(ROUTE|DIRECT|DISPATCH)|╭─ route/;
+const box=rows=>{const a=rows.findIndex(s=>ZONE.test(s)),out=[];
+  for(let i=a;a>=0&&i<rows.length;i++){const s=rows[i];
+    if(/^│ ╭/.test(s))continue;
+    if(/^│ ╰/.test(s)){if(ZONE.test(rows[i+1]||''))continue;break;}
+    out.push(s);}
+  return out.map(s=>s.replace(/^│ │ ?/,'').replace(/ ?│ │$/,'').replace(/\s+$/,'')).filter(s=>!/^─ (direct|dispatch|request) ─+$/.test(s));};
 const only=(route,width=44,o={})=>box(draw([route],width,60,o));
 const col=(s,w)=>cells(s.slice(0,s.indexOf(w)));
 const R=staged([{...worker('claude','Sonnet 5.5','high','22%'),called:[called('code-review','claude','Opus 5.5','xhigh','3m'),

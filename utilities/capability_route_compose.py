@@ -939,8 +939,31 @@ def _compose_spec_read_notice(route, t=None):
     t = t or UI_TEXT.translator()
     source = ((route.get("tracked_gate_evidence") or {}).get("spec_read") or {}).get("source")
     if isinstance(source, str) and source.startswith(SPEC_READ_SHARED_PREFIX):
-        return "  " + t("route.spec.shared", path=source[len(SPEC_READ_SHARED_PREFIX):])
+        return "  " + t("route.spec.shared", path=_fold_spec_paths(source[len(SPEC_READ_SHARED_PREFIX):]))
     return None
+
+
+def _fold_spec_paths(listed: str) -> str:
+    """The comma-joined PRD paths with their shared folder said once (12-01: about twenty full
+    paths, 3,400 characters, rode every compose card): ``<folder>/ + rev/{a,b}/prd.md · …``,
+    the shell's brace form, so every path is still spelled out exactly; the route record keeps
+    the full list. Paths with no shared folder are returned unchanged."""
+    paths = [Path(item) for item in listed.split(",") if item]
+    try:
+        common = Path(os.path.commonpath(paths)) if len(paths) > 1 else None
+    except ValueError:
+        common = None
+    if (common is None or common == Path(common.anchor)
+            or any(len(path.relative_to(common).parts) < 2 for path in paths)):
+        return listed
+    groups = {}
+    for path in paths:
+        relative = path.relative_to(common)
+        groups.setdefault((relative.parent.parent, relative.name), []).append(relative.parent.name)
+    return f"{common}/ + " + " · ".join(
+        ("" if str(head) == "." else f"{head}/")
+        + (names[0] if len(names) == 1 else "{" + ",".join(names) + "}") + f"/{name}"
+        for (head, name), names in groups.items())
 
 
 def _compose_shared_spec_prds(root):

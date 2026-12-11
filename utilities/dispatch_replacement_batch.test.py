@@ -5,11 +5,8 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
-from concurrent.futures import ThreadPoolExecutor
-import contextlib
 import hashlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -34,7 +31,6 @@ def load(name, filename):
 
 FIXTURE = load('_replacement_batch_fixture', 'dispatch-batch.test.py')
 BATCH = FIXTURE.BATCH
-GOVERNOR = load('_replacement_batch_governor', 'model-worker-governor.py')
 
 
 class ReplacementBatchTest(unittest.TestCase):
@@ -73,159 +69,41 @@ class ReplacementBatchTest(unittest.TestCase):
                                  return_value=(self.fields, self.source, self.replay))
         self.validate = proof.start()
         self.addCleanup(proof.stop)
-        batch = mock.patch.object(RB, '_batch', return_value=BATCH)
-        batch.start(); self.addCleanup(batch.stop)
         evidence = patch_split(BATCH.ROUTE_MODULE, '_continuation_reused_evidence',
                                     return_value=(self.partial['realized_peer_set'][0], None))
         evidence.start(); self.addCleanup(evidence.stop)
 
-    def evidence(self):
-        command = RB.command(self.jobs, self.record, self.source, self.replay)
-        path = Path(command[command.index('--continuation')+1])
-        return command, path, json.loads(path.read_text())
-
-    def test_concurrent_reentry_reuses_one_evidence_and_original_input(self):
-        before = self.jobs.read_bytes()
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            commands = list(pool.map(lambda _: RB.command(self.jobs, self.record, self.source, self.replay), range(16)))
-        self.assertTrue(all(command == commands[0] for command in commands))
-        self.assertEqual(commands[0][commands[0].index('--prompt-text')+1], BATCH.DEFAULT_PROMPT)
-        self.assertEqual(self.jobs.read_bytes(), before)
-        self.assertEqual(len(list((R._directory(self.jobs)/'batch-claims').glob('*.json'))), 1)
-
-    def test_changed_manifest_or_input_refuses(self):
+    def test_launch_input_keeps_its_first_label_and_refuses_a_changed_input(self):
         path = RB._input_path(self.jobs, self.source['batch_manifest_sha256'])
-        value = json.loads(path.read_text())
-        value['manifest']['members'][0]['attempt_id'] = 'att-invented-peer'
-        path.write_text(json.dumps(value))
-        with self.assertRaises(R.DC.DispatchContractError):
-            RB.command(self.jobs, self.record, self.source, self.replay)
-
-    def test_pending_peer_does_not_create_replacement_evidence(self):
-        with patch_split(BATCH.ROUTE_MODULE, '_continuation_reused_evidence',
-                               side_effect=ValueError('peer-still-live')):
-            with self.assertRaisesRegex(R.DC.DispatchContractError, 'peer-still-live'):
-                RB.command(self.jobs, self.record, self.source, self.replay)
-        self.assertFalse(RB._evidence_path(self.jobs, self.record['family_id']).exists())
-
-    def test_reentry_peer_drift_refuses(self):
-        self.evidence()
-        changed = dict(self.partial['realized_peer_set'][0], marker_digest='sha256:'+'7'*64)
-        with patch_split(BATCH.ROUTE_MODULE, '_continuation_reused_evidence', return_value=(changed, None)):
-            with self.assertRaises(R.DC.DispatchContractError):
-                RB.command(self.jobs, self.record, self.source, self.replay)
-
-    def test_batch_launches_only_gap_with_common_claim_identity(self):
-        config=self.base/'d5-defaults.yaml'
-        baseline=(FIXTURE.ROOT/'profiles/dispatch-defaults.yaml').read_text()
-        config.write_text(baseline.replace('  enabled: [claude, codex, opencode]','  enabled: [claude, opencode]'))
-        env=mock.patch.dict(os.environ,{'DISPATCH_DEFAULTS_CONFIG':str(config)})
-        env.start();self.addCleanup(env.stop)
-        command, path, evidence = self.evidence()
-        spawned = []
-        class FakeProcess:
-            returncode = 0
-            pid = 10001
-            def __init__(self, argv, **kwargs):
-                self.command = argv
-                spawned.append(argv)
-            def communicate(self):
-                return FIXTURE.success_receipt(self.command), ''
-        stack, assignments = self.common_patches()
-        with stack:
-            stack.enter_context(mock.patch.object(BATCH, 'load_route', return_value=self.route))
-            stack.enter_context(mock.patch.object(BATCH.DISPATCH_NODE, 'resolve_checked_tuple', side_effect=FIXTURE.resolve_side_effect))
-            allocator = stack.enter_context(mock.patch.object(BATCH, 'assign_harnesses',
-                side_effect=BATCH.BatchError('successful-peer-backend-now-unavailable')))
-            stack.enter_context(mock.patch.object(BATCH, 'resolve_agent_home', return_value=self.base))
-            stack.enter_context(mock.patch.object(BATCH, 'resolve_global_registry', return_value=SimpleNamespace(path=self.jobs)))
-            stack.enter_context(mock.patch.object(BATCH, 'resolve_live_parent_attempt'))
-            stack.enter_context(patch_split(BATCH, 'completion_marker_gate'))
-            stack.enter_context(mock.patch.object(BATCH.subprocess, 'check_output', return_value=str(self.base)))
-            reserve = stack.enter_context(mock.patch.object(BATCH, 'reserve_batch', return_value=['b'*32]))
-            stack.enter_context(mock.patch.object(BATCH, 'cancel_unclaimed'))
-            stack.enter_context(mock.patch.object(BATCH.subprocess, 'Popen', side_effect=FakeProcess))
-            stack.enter_context(mock.patch.dict(os.environ, {
-                'AGENT_DISPATCH_SELF_SLUG': 'owner', 'AGENT_DISPATCH_ATTEMPT_ID': 'att-parent-fixture',
-                'AGENT_DISPATCH_CURRENT_HARNESS': 'codex', 'AGENT_DISPATCH_CURRENT_TRANSPORT': 'headless',
-                'AGENT_DISPATCH_CURRENT_SANDBOX': 'workspace-write'}))
-            output = io.StringIO()
-            config.write_text(baseline.replace('  enabled: [claude, codex, opencode]','  enabled: [opencode]'))
-            diagnostic=io.StringIO()
-            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(diagnostic):
-                rc = BATCH.main(command[2:])
-            self.assertEqual(diagnostic.getvalue().count('policy_note=disabled-since-admission'),1)
-        self.assertEqual(rc, 0, output.getvalue())
-        self.assertEqual(len(spawned), 1)
-        allocator.assert_not_called()
-        self.assertEqual(spawned[0][spawned[0].index('--attempt-id')+1], self.record['replacement_attempt_id'])
-        self.assertEqual(spawned[0][spawned[0].index('--automatic-retry-of')+1], self.gap['attempt_id'])
-        self.assertEqual(len(reserve.call_args.args[2]), 1)
-        self.assertEqual(reserve.call_args.kwargs['source_manifest'], self.manifest)
-        self.assertFalse(reserve.call_args.kwargs['replacement_seal']['retry_claim_reused'])
-        self.assertIn('reused-successful-peer', output.getvalue())
-
-    def test_failed_initial_reservation_label_does_not_override_registered_source(self):
-        original_path = RB._input_path(self.jobs, self.source['batch_manifest_sha256'])
-        original_path.unlink()
-        self.options.slug_prefix = 'earlier-capacity-refused'
+        sealed = path.read_bytes()
+        self.options.slug_prefix = 'a-later-label'
         RB.seal_launch_input(self.jobs, self.options, self.route, self.manifest,
                              self.source['batch_manifest_sha256'])
-        # The actual source row still has the later successful caller's label.
-        # Reuse the full one-leg test and inspect the immutable command at its
-        # launching boundary, where R.admission compares --slug to raw input.
-        observed = []
-        # The same test checks every other batch invariant. Capture its local
-        # fake constructor through the wrapper result, which sees its command.
-        real_result = BATCH.wrapper_result
-        def inspect(leg, process, stdout, stderr, **kwargs):
-            observed.append(process.command)
-            return real_result(leg, process, stdout, stderr, **kwargs)
-        with mock.patch.object(BATCH, 'wrapper_result', side_effect=inspect):
-            self.test_batch_launches_only_gap_with_common_claim_identity()
-        self.assertEqual(len(observed), 1)
-        command = observed[0]
-        self.assertEqual(command[command.index('--slug')+1], self.fields[4])
+        self.assertEqual(path.read_bytes(), sealed)
+        self.options.prompt_text = 'another task'
+        with self.assertRaisesRegex(R.DC.DispatchContractError, 'replacement-batch-input-conflict'):
+            RB.seal_launch_input(self.jobs, self.options, self.route, self.manifest,
+                                 self.source['batch_manifest_sha256'])
 
-    def test_source_death_revalidated_before_governor_reservation(self):
-        _command, _path, evidence = self.evidence()
-        partial = dict(evidence['partial_group_continuation'],
-                       continuation_id=evidence['continuation_id'], automatic_replacement_evidence=evidence)
-        _, digest, leg_digests = BATCH.build_manifest(
-            parallel_group='plan', route_id=self.route['route_id'], parent_attempt_id='att-parent-fixture',
-            independence='cross-harness', members=self.manifest['members'],
-            required_independence_axes=self.manifest['required_independence_axes'],
-            realized_independence_axes=self.manifest['realized_independence_axes'])
-        with mock.patch.object(R, 'validate_claim_source', side_effect=R.DC.DispatchContractError('replacement-process-live')):
-            with self.assertRaises(BATCH.BatchError):
-                BATCH.prepare_partial_replacement(self.jobs, self.route, partial, self.manifest,
-                                                  digest, leg_digests, apply=True)
+    def test_a_group_member_death_gets_no_runtime_replacement_while_a_single_node_keeps_it(self):
+        self.assertIsNone(R.death_kind(self.fields, self.source, jobs=self.jobs))
+        single = {key: value for key, value in self.source.items() if not key.startswith('batch_')}
+        self.assertEqual(R.death_kind(self.fields, single, jobs=self.jobs), 'silent')
 
-    def test_governor_accepts_only_canonical_family_and_unchanged_successful_peer(self):
-        _command, _path, evidence = self.evidence()
-        partial = dict(evidence['partial_group_continuation'],
-                       continuation_id=evidence['continuation_id'], automatic_replacement_evidence=evidence)
-        source, digest, leg_digests = RB.verify_manifest(self.manifest)
-        seal = BATCH.prepare_partial_replacement(self.jobs, self.route, partial, source,
-                                                  digest, leg_digests, apply=True)
-        members = [dict(member) for member in source['members']]
-        members[1]['attempt_id'] = self.record['replacement_attempt_id']
-        replacement, replacement_digest, _ = BATCH.build_manifest(
-            parallel_group='plan', route_id=self.route['route_id'], parent_attempt_id='att-parent-fixture',
-            independence='cross-harness', members=members,
-            required_independence_axes=source['required_independence_axes'],
-            realized_independence_axes=source['realized_independence_axes'])
-        peers = [{'jobs': str(self.jobs)}]
-        result = GOVERNOR._validate_partial_replacement(
-            replacement, replacement_digest, source, evidence, seal, peers)
-        self.assertEqual(result[3], self.gap['attempt_id'])
-        changed = json.loads(json.dumps(replacement))
-        changed['members'][0]['attempt_id'] = 'att-rerun-success'
-        with self.assertRaisesRegex(ValueError, 'successful peer replacement forbidden'):
-            GOVERNOR._validate_partial_replacement(changed, replacement_digest, source, evidence, seal, peers)
-        with mock.patch.object(R, 'validate_claim_source', side_effect=R.DC.DispatchContractError('replacement-process-live')):
-            with self.assertRaisesRegex(ValueError, 'replacement-process-live'):
-                GOVERNOR._validate_partial_replacement(replacement, replacement_digest, source, evidence, seal, peers)
+    def test_the_supervisor_join_starts_nothing_for_a_late_death_beside_a_passed_peer(self):
+        # Every supervisor's join checkpoint (`advance_batch`) leaves the member to the
+        # owner's next group start: no claim, no launch, no row.
+        R._record_path(self.jobs, self.record['family_id']).unlink()
+        before = self.jobs.read_bytes()
+        run = mock.Mock()
+        self.assertEqual(R.advance(self.jobs, self.gap['attempt_id'], run=run, authority_check=lambda *_: True),
+                         {'state': 'not-applicable'})
+        _effective, _lineage, attention = R.advance_batch(
+            self.jobs, {self.gap['attempt_id']}, run=run, authority_check=lambda *_: True)
+        self.assertEqual(attention, [])
+        run.assert_not_called()
+        self.assertEqual(self.jobs.read_bytes(), before)
+        self.assertFalse(R._record_path(self.jobs, self.record['family_id']).exists())
 
     def test_node_replays_original_round_task_without_recounting(self):
         node = BATCH.DISPATCH_NODE

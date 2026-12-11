@@ -38,6 +38,42 @@ class DraftTest(unittest.TestCase):
         self.assertEqual((english["intent"], english["scope"], english["not_doing"]),
                          ("Keep one row.", "utilities/", ["new flags"]))
 
+    def test_header_lines_are_kept_whole_and_every_not_doing_item_is_read(self):
+        # The 300-character and three-item caps bounded a record sealed into the route on 11-02 and
+        # dropped on 11-03; the reader kept them and cut the lines every worker received.
+        intent = "단계 작업자가 과제 글 전체를 받는다. " * 15 + "TAIL"
+        found = WI.draft(f"의도: {intent}\n안 할 것: 하나; 둘; 셋; 넷째 항목\n\nBody.")
+        self.assertEqual(found["intent"], " ".join(intent.split()))
+        self.assertGreater(len(found["intent"]), 300)
+        self.assertEqual(found["not_doing"], ["하나", "둘", "셋", "넷째 항목"])
+        route = {"route_id": "rt-cccccccccccccccc", "artifact_root": "/nonexistent",
+                 "work_request": {"text": f"의도: {intent}\n안 할 것: 하나; 둘; 셋; 넷째 항목\n\nBody.",
+                                  "owner_harness": None}}
+        card = WI.card_lines(route)
+        self.assertLessEqual(len(card[0]), len("  [의도] ") + 160)                # the card keeps its own caps
+        self.assertTrue(card[0].endswith("…"))
+        self.assertIn("안 할 것 하나; 둘; 셋; 외 1개(route·owner 지시문에 전부)", card[1])   # three on the card
+        self.assertNotIn("넷째 항목", card[1])
+        self.assertIn("- Intent: " + " ".join(intent.split()) + "\n", WI.prompt_block(route))
+        self.assertIn("- Not doing: 넷째 항목\n", WI.prompt_block(route))
+
+    def test_a_why_line_is_read_between_the_other_lines_and_is_never_required(self):
+        # A label the reader does not know ends the header, so `왜:` has to be one it knows: the
+        # lines written after it still count.
+        found = WI.draft("의도: 한 줄만 남긴다.\n왜: 배포 전에 한 번 보려고 (짐작)\n범위: utilities/\n"
+                         "안 할 것: 새 게이트\n완료: 시험 통과\n\nBody.")
+        self.assertEqual(found, {"intent": "한 줄만 남긴다.", "why": "배포 전에 한 번 보려고 (짐작)",
+                                 "scope": "utilities/", "not_doing": ["새 게이트"], "done": "시험 통과",
+                                 "basis": "header"})
+        english = WI.draft("Intent: Keep one row.\nWhy: reviewers lose the second row\nPurpose: a later line\n"
+                           "Done: test passes\n\nBody.")
+        self.assertEqual((english["why"], english["done"]), ("reviewers lose the second row", "test passes"))
+        for label in ("이유", "목적", "Purpose", "**Why**"):
+            self.assertEqual(WI.draft(f"Intent: x\n{label}: for the release note\n\nBody.")["why"],
+                             "for the release note", label)
+        self.assertNotIn("why", WI.draft(HEADER))                      # absent stays absent
+        self.assertEqual(WI.draft("왜: 릴리스 노트용\n\nFix the row. More.")["intent"], "Fix the row.")
+
     def test_answer_first_leg_keeps_the_original_intent_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -233,6 +269,25 @@ class ReadersTest(unittest.TestCase):
         self.assertIn("Person's words (excerpt): \"체크해 줘\"", block)
         self.assertIn("- Scope: /data/out에 결과 쓰기", block)
         self.assertIn("- Not doing: 새 게이트", block)
+        why = self.route(HEADER.replace("범위:", "왜: 워커가 목적을 모르고 방법을 고르지 않게 (짐작)\n범위:", 1))
+        self.assertEqual(WI.card_lines(why)[:2], [
+            "  [의도] 시작 때 의도를 한 번 고정한다.",
+            "    왜 워커가 목적을 모르고 방법을 고르지 않게 (짐작)"])
+        self.assertEqual(len(WI.card_lines(why)), 3)                   # the other fields keep their one line
+        block = WI.prompt_block(why).splitlines()
+        self.assertEqual(block[block.index("- Intent: 시작 때 의도를 한 번 고정한다.") + 1],
+                         "- Why: 워커가 목적을 모르고 방법을 고르지 않게 (짐작)")
+        self.assertNotIn("- Why:", WI.prompt_block(full))
+        for label in ("목적", "Purpose", "Why", "이유"):               # a task that is one Why line
+            alone = self.route(f"{label}: 로그인 버그를 고친다.")
+            self.assertEqual(WI.card_lines(alone), ["  [의도] 왜 로그인 버그를 고친다."], label)
+            self.assertEqual(WI.prompt_block(alone).splitlines()[1], "- Why: 로그인 버그를 고친다.", label)
+        ui_text = WI._ui_text()
+        self.assertEqual(WI.card_lines(why, t=ui_text.translator("en"))[1],
+                         "    Why 워커가 목적을 모르고 방법을 고르지 않게 (짐작)")
+        self.assertEqual({key: ui_text.text(key, "ko", **{name: "{" + name + "}" for name in
+                                                          re.findall(r"\{(\w+)\}", label)})
+                          for key, label in WI._KO_LABELS.items()}, WI._KO_LABELS)
         drafted = self.route("first. second")
         self.assertEqual(WI.card_lines(drafted), ["  [의도] first. (요청 첫 문장)"])
         self.assertIn("drafted from the request's first sentence", WI.prompt_block(drafted))
@@ -554,6 +609,27 @@ class CompletionSummaryTest(unittest.TestCase):
         sections = WI.report_sections('## 검증\nfocused checks PASS\n전체 시험은 180초 제한에서 중단, CI 미확인\n')
         self.assertEqual(sections['verified'], ['focused checks PASS'])
         self.assertEqual(sections['remaining'], ['전체 시험은 180초 제한에서 중단, CI 미확인'])
+
+    def test_an_evidence_heading_is_not_the_checks(self):
+        # A publish report's "근거" section lists the files the result rests on and a path alias.
+        no_checks = "검증: " + WI.ui_translator()("completion.no_checks")
+        listed = "## 해결하지 않은 범위\n- 없음\n\n## 근거\nP/state.json, P/evidence/, P/run.log\n(P = /srv/run/publish-1)\n"
+        spans = "## 해결하지 않은 범위\n- 없음\n\n## 근거\n`P/state.json`, `P/evidence/`\nP = /srv/run/publish-1\n"
+        for label, report in (("file list and alias", listed), ("code spans", spans),
+                              ("english", listed.replace("## 근거", "## Evidence"))):
+            with self.subTest(label):
+                self.assertNotIn("verified", WI.report_sections(report))
+                self.report.write_text(report)
+                lines = WI.completion_summary(self.route, self.report).splitlines()
+                self.assertEqual([line for line in lines if line.startswith("검증:")], [no_checks])
+                self.assertFalse([line for line in lines if "P/state.json" in line or "publish-1" in line])
+        # A failure word in what the evidence describes is not a failed check.
+        self.assertEqual(self._result("## 근거\n- 이전 시도는 실패했고 그 로그는 P/run.log\n\n## 남은 것\n- 없음\n"), "결과: 완료")
+        # A section the report itself calls its checks is still read, next to an evidence section.
+        both = "## 검증\npython3 tools/check.py 통과\n\n## 근거\nP/state.json\n"
+        self.assertEqual(WI.report_sections(both), {"verified": ["python3 tools/check.py 통과"]})
+        self.assertEqual(WI.report_sections("## 실행한 것\nobserved PASS\n## 근거\nP/run.log\n"), {"verified": ["observed PASS"]})
+        self.assertEqual(WI.report_sections("## 검증 근거\nobserved PASS\n"), {"verified": ["observed PASS"]})
 
     def test_fenced_headings_and_unrecognized_subsections_do_not_leak_into_checks(self):
         text = '## 시험\nobserved PASS\n```md\n## 미검증\nnot a report section\n```\n#### File inventory\na.py\n'

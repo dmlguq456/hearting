@@ -247,15 +247,16 @@ def _census_at(root):
 class OneFRetireTest(CloseSupervisionBase):
     """1f 65115a33: retired with normal-exit, yet its role kept the repository full."""
 
-    def test_retire_releases_the_closed_sessions_role_and_frees_the_slot(self):
+    def test_retire_releases_the_closed_sessions_role_which_never_fills_the_repository(self):
         one_f, other, s1f = sid("65115a33"), sid("c3b9d5e1"), sid("5a5a5a5a")
         self.holder("claude", one_f)
         self.holder("claude", other)
+        self.claude_process(4242, native=other)   # the other steward is open
         self.unresolved_daemon()
         self.requester_row("codex", s1f)
-        before = self.grant("codex", s1f)
-        self.assertEqual(before["status"], "limited", before)
-        self.assertEqual(self.supervision()["counted"], 2)
+        # 12-09: the closed session is not seen open, so it takes no place even before its retire.
+        self.assertEqual(self.holder_state(self.supervision(), "claude", one_f), ("unknown", False))
+        self.assertEqual(self.supervision()["counted"], 1)
 
         self.retire_followup("claude", one_f)
 
@@ -292,8 +293,9 @@ class E72ClearTest(CloseSupervisionBase):
         self.assertEqual(self.holder_state(self.supervision(), "claude", stale), ("ended", False))
         self.assertIn(self.grant("claude", current)["status"], {"granted", "extended"})
 
-    def test_without_a_confirmed_lineage_the_holder_stays_unknown_and_counted(self):
+    def test_without_a_confirmed_lineage_the_stale_holder_stays_live_and_counted(self):
         stale, current = self.build(lineage=False)
+        self.claude_process(3541803, native=sid("d4e5f6a7"))   # the other steward is open too
         self.assertEqual(self.holder_state(self.supervision(), "claude", stale), ("live", True))
         self.assertEqual(self.grant("claude", current)["status"], "limited")
 
@@ -349,9 +351,9 @@ class HeartingNamedTest(CloseSupervisionBase):
         self.assertEqual(self.holder_state(result, "codex", self.E0), ("ended", False))
         self.assertIsNone(result["holders"][0]["name"])
 
-    def test_a_closed_codex_with_an_incomplete_open_table_stays_unknown(self):
+    def test_a_closed_codex_with_an_incomplete_open_table_stays_unknown_and_takes_no_place(self):
         self.setup_named(complete=False)
-        self.assertEqual(self.holder_state(self.supervision(), "codex", self.E0), ("unknown", True))
+        self.assertEqual(self.holder_state(self.supervision(), "codex", self.E0), ("unknown", False))
 
     def test_a_named_holder_with_a_herdr_row_is_live_and_counted(self):
         self.setup_named(row=True)
@@ -392,7 +394,7 @@ class HeartingNamedTest(CloseSupervisionBase):
         self.setup_named(complete=False)
         self.lost_window_pass()
         self.assertTrue(self.holds_role("codex", self.E0))
-        self.assertEqual(self.holder_state(self.supervision(), "codex", self.E0), ("unknown", True))
+        self.assertEqual(self.holder_state(self.supervision(), "codex", self.E0), ("unknown", False))
 
     def test_native_end_settles_duty_and_preserves_role_history_for_resume(self):
         self.setup_named()
@@ -508,21 +510,23 @@ class SrModelaTest(CloseSupervisionBase):
 
 
 class SrAmbiguousTest(CloseSupervisionBase):
-    """10-31: holders nothing explains keep counting; limited is the right answer."""
+    """10-31: holders nothing explains keep their roles. 12-09: they take no place, so a new
+    steward is granted."""
 
     N = sid("39d9cea4")
 
-    def test_a_holder_with_no_lineage_and_no_claim_stays_counted(self):
+    def test_a_holder_with_no_lineage_and_no_claim_keeps_its_role_and_takes_no_place(self):
         first, second = sid("6a2b5576"), sid("6a2b5577")
         self.holder("claude", first)
         self.holder("claude", second)
         self.claude_process(2092487, native=self.N)
         self.unresolved_daemon()
         self.requester_row("claude", self.N)
-        self.assertEqual(self.holder_state(self.supervision(), "claude", first), ("unknown", True))
-        self.assertEqual(self.grant("claude", self.N)["status"], "limited")
+        self.assertEqual(self.holder_state(self.supervision(), "claude", first), ("unknown", False))
+        self.assertEqual(self.grant("claude", self.N)["status"], "granted")
+        self.assertTrue(self.holds_role("claude", first))
 
-    def test_a_holder_with_a_lineage_but_no_process_claim_stays_counted(self):
+    def test_a_holder_with_a_lineage_but_no_process_claim_keeps_its_role_and_takes_no_place(self):
         first, second = sid("6acb557d"), sid("6acb5580")
         self.holder("claude", first)
         self.holder("claude", second)
@@ -530,8 +534,9 @@ class SrAmbiguousTest(CloseSupervisionBase):
         self.claude_process(2092487, native=self.N)
         self.unresolved_daemon()
         self.requester_row("claude", self.N)
-        self.assertEqual(self.holder_state(self.supervision(), "claude", first), ("unknown", True))
-        self.assertEqual(self.grant("claude", self.N)["status"], "limited")
+        self.assertEqual(self.holder_state(self.supervision(), "claude", first), ("unknown", False))
+        self.assertEqual(self.grant("claude", self.N)["status"], "granted")
+        self.assertTrue(self.holds_role("claude", first))
 
 
 class CombinedTest(CloseSupervisionBase):
@@ -557,8 +562,10 @@ class CombinedTest(CloseSupervisionBase):
                                          _gpu_session_aliases=()))
         self.requester_row("claude", current)
 
-        self.assertEqual(self.grant("claude", current)["status"], "limited")
-        self.assertGreaterEqual(self.supervision()["counted"], 2)
+        # 12-09: the retired, cleared and closed holders take no place even before they are settled.
+        result = self.supervision()
+        self.assertEqual(result["counted"], 1)
+        self.assertEqual(self.holder_state(result, "claude", one_f), ("unknown", False))
 
         self.retire_followup("claude", one_f)
 
@@ -621,8 +628,9 @@ class ClearedSeatTest(CloseSupervisionBase):
     8d7111b4 /cleared on 10-31 in its own pane, before the start hook released on a
     confirmed /clear. No live process names it any more and the census is incomplete,
     so its liveness stays unknown, and its successor two clears later is the supervisor
-    in that same pane: one seat held two slots. The steward-check pass reads the same
-    confirmed same-seat /clear and lets the predecessor's role go."""
+    in that same pane: one seat held two slots. Since 12-09 a holder not seen open takes no
+    slot at all; the steward-check pass still reads the same confirmed same-seat /clear and
+    lets the predecessor's role go."""
 
     CHAIN = [sid(label) for label in ("8d7111b4", "c0696404", "adb5fe90")]
     SEAT = "wB:pA6"
@@ -647,11 +655,11 @@ class ClearedSeatTest(CloseSupervisionBase):
         SC.advance(duty, store, now=1001.0)
         return store.get(duty["id"])
 
-    def test_the_cleared_predecessor_leaves_its_slot_after_one_pass(self):
+    def test_the_cleared_predecessor_takes_no_slot_and_one_pass_lets_its_role_go(self):
         stale, current = self.build()
         self.assertEqual(self.liveness("claude", stale), "unknown")
-        self.assertEqual(self.holder_state(self.supervision(), "claude", stale), ("unknown", True))
-        self.assertEqual(self.grant("claude", self.NEWCOMER)["status"], "limited")
+        self.assertEqual(self.holder_state(self.supervision(), "claude", stale), ("unknown", False))
+        self.assertEqual(self.supervision()["counted"], 1)
 
         duty = self.runner_pass("claude", stale)
 

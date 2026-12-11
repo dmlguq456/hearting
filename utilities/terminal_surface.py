@@ -370,7 +370,7 @@ def _codex_home():
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
 
-def native_turn(harness, pid, session_id):
+def native_turn(harness, pid, session_id, marks=None):
     """``idle`` | ``working`` | ``blocked`` | ``unknown`` from the runtime's own record.
 
     Claude: its session registry entry for this exact process (PID start) and
@@ -379,14 +379,20 @@ def native_turn(harness, pid, session_id):
     no rollout has no recorded turn and stays unknown. OpenCode: that session's own
     record in its database (V1 messages; OpenCode 2's run record, whose ``idle`` row
     ends a turn), read only while this exact process's TUI selection record still
-    names that session.
+    names that session. ``marks["turn"]`` gets that same read's latest turn (Claude: its
+    status change time; Codex: the turn id; OpenCode: the deciding row), "" for none yet.
     """
+    state, ({} if marks is None else marks)["turn"] = _native_turn_mark(harness, pid, session_id)
+    return state
+
+
+def _native_turn_mark(harness, pid, session_id):
     try:
         import pane_ownership
         if harness == "opencode":
             from fleet.collectors import opencode
             if opencode.session_of_process(pid) != (session_id, "opencode-tui-selection"):
-                return "unknown"
+                return "unknown", None
             import opencode_runtime
             return _opencode_turn(opencode_runtime.read_session_observation(
                 session_id, shell_after_seq=None))
@@ -394,28 +400,29 @@ def native_turn(harness, pid, session_id):
             from fleet.collectors import claude
             record = claude.read_registry(pid) or {}
             live = pane_ownership._process(pid)
-            if (not live or str(record.get("procStart") or "") != live[5]
+            from process_row import same_start
+            if (not live or not same_start(str(record.get("procStart") or ""), live[5])
                     or record.get("sessionId") != session_id):
-                return "unknown"
+                return "unknown", None
             return {"busy": "working", "idle": "idle", "waiting": "blocked"}.get(
-                record.get("status"), "unknown")
+                record.get("status"), "unknown"), record.get("statusUpdatedAt")
         if harness == "codex" and pane_ownership._THREAD_ID_RE.fullmatch(session_id or ""):
             import glob
             from fleet.collectors import codex
             paths = glob.glob(str(_codex_home() / "sessions" / "*" / "*" / "*"
                                   / f"rollout-*-{glob.escape(session_id)}.jsonl"))
             if len(paths) != 1:
-                return "unknown"
+                return "unknown", None if paths else ""
             lifecycle = codex._latest_task_lifecycle(paths[0])
             if lifecycle and lifecycle[0] == "task_started":
-                return "working"
+                return "working", lifecycle[1]
             if lifecycle and lifecycle[0] in {"task_complete", "turn_aborted"}:
                 # The rollout can trail the App Server by a moment, and a queued item starts
                 # right at a turn's end: where the App Server answers, that is still work.
-                return "working" if _codex_server_busy(session_id) else "idle"
+                return ("working" if _codex_server_busy(session_id) else "idle"), lifecycle[1]
     except Exception:
         pass
-    return "unknown"
+    return "unknown", None
 
 
 def _codex_server_busy(thread_id):
@@ -501,7 +508,7 @@ def wait_native(harness, session_id, until=(), timeout_ms=None, *, pane=None, se
 
 
 def _opencode_turn(observed):
-    """One OpenCode session's turn state from ``read_session_observation``.
+    """One OpenCode session's ``(turn state, mark)`` from ``read_session_observation``.
 
     V1: the newest user or assistant message decides. OpenCode 2 records each run
     itself, so its newest user, synthetic, assistant, compaction, shell or ``idle``
@@ -517,29 +524,31 @@ def _opencode_turn(observed):
     unknown.
     """
     if not isinstance(observed, dict) or observed.get("state") != "observed":
-        return "unknown"
+        # An exact session the database does not hold yet has had no turn.
+        return "unknown", "" if isinstance(observed, dict) and observed.get("state") == "missing" else None
     if (observed.get("session") or {}).get("parent_id"):
-        return "unknown"
+        return "unknown", None
     kinds = (("user", "synthetic", "assistant", "compaction", "shell", "idle")
              if observed.get("generation") == "v2" else ("user", "assistant"))
     messages = [row for row in observed.get("messages") or ()
                 if isinstance(row, dict) and row.get("type") in kinds
                 and (row["type"] != "shell" or row.get("status") == "running")]
     if not messages:
-        return "unknown"
+        return "unknown", ""
     latest = messages[-1]
+    mark = latest.get("id") or latest.get("seq")
     if latest["type"] == "idle":
-        return "idle"
+        return "idle", mark
     if latest["type"] != "assistant" or latest.get("has_retry"):
-        return "working"
+        return "working", mark
     if any(isinstance(tool, dict) and tool.get("name") == "question"
            for tool in latest.get("tools") or ()):
-        return "blocked"
+        return "blocked", mark
     finish = latest.get("finish")
     if latest.get("has_error") or (isinstance(finish, str) and finish
                                    and finish not in ("tool-calls", "unknown")):
-        return "idle"
-    return "working"
+        return "idle", mark
+    return "working", mark
 
 
 def _cwd(pid):
@@ -1231,22 +1240,30 @@ def _peer_message():
 
 
 @contextmanager
-def workspace_lock(surface, workspace):
+def workspace_lock(surface, workspace, *, wait=True):
     """Serialize openings in one workspace; a process already holding it re-enters.
 
     The file is the peer-start claim (`peer-starts/<key>.lock`), so peer starts, plain
     command panes and older pinned releases all wait for the same layout read.
+    ``wait=False`` never waits: it yields False while another holder has the claim.
     """
     path = _peer_message().peer_state_root() / "peer-starts" / f"{surface.lock_key(workspace)}.lock"
     if path in _HELD:
-        yield
+        yield True
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            held = True
+        except BlockingIOError:
+            held = False
+        if not held:
+            yield False
+            return
         _HELD.add(path)
         try:
-            yield
+            yield True
         finally:
             _HELD.discard(path)
 
@@ -1718,8 +1735,11 @@ def _tidy_tmux(surface, base, desired, cells, result):
         raise
 
 
-def tidy_panes(*, near=None):
-    """Rearrange only the caller's existing panes, once, with no typed input."""
+def tidy_panes(*, near=None, tab=None):
+    """Rearrange only the caller's existing panes, once, with no typed input.
+
+    ``tab`` is ``(workspace, tab)`` of a claim the caller already holds: a pane read
+    anywhere else stops the tidy before it asks for a second claim."""
     from session_tidy import is_worker
     if is_worker():
         return TidyResult("none", notes=["worker-refused"])
@@ -1736,6 +1756,8 @@ def tidy_panes(*, near=None):
             workspace = surface.workspace_of(near.pane)
             if not workspace:
                 raise _TidyError("pane-layout-unavailable")
+            if tab and workspace != tab[0]:
+                raise _TidyError("pane-tab-changed")
             with workspace_lock(surface, workspace):
                 if not checked:
                     fresh = _tidy_caller()
@@ -1745,6 +1767,8 @@ def tidy_panes(*, near=None):
                         raise _TidyError("pane-caller-unconfirmed")
                 base = surface.tidy_snapshot(near.pane)
                 result.tab = base["tab_id"]
+                if tab and (base["workspace_id"], base["tab_id"]) != tuple(tab):
+                    raise _TidyError("pane-tab-changed")
                 if base.get("zoomed"):
                     raise _TidyError("pane-tab-zoomed")
                 result.panes = [p["pane_id"] for p in _reading(base)]
@@ -1776,6 +1800,25 @@ def tidy_panes(*, near=None):
             if not result.panes:
                 result.notes.append("pane-layout-unconfirmed")
     return result
+
+
+def tidy_tab(surface, workspace, tab, candidates):
+    """Tidy ``tab`` once after a close, only if its workspace claim is free right now.
+
+    ``candidates`` are its other panes as read before the close. Inside the claim the
+    first one a fresh read still places in that tab gives the reference, its first pane
+    in reading order, so only a ``⚑`` pane moves. A worker, a busy claim or a tab with
+    none of them left is skipped (None): nothing waits, and no other claim is taken."""
+    from session_tidy import is_worker
+    if is_worker():
+        return None
+    with workspace_lock(surface, workspace, wait=False) as held:
+        for pane in candidates if held else ():
+            layout = surface.layout(pane)
+            if layout and (layout["workspace_id"], layout["tab_id"]) == (workspace, tab):
+                first = _reading(layout)[0]["pane_id"]
+                return tidy_panes(near=Near(surface, pane=first, same_tab=True), tab=(workspace, tab))
+    return None
 
 
 def _labels(labels, group):

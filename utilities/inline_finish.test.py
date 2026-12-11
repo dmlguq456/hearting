@@ -2208,6 +2208,7 @@ for _klass in (NextLegFinishTest, LastLegFinishTest, LegacyInlineFinishTest):
     for _name in dir(PublicInlineFinishTest):
         if _name.startswith("test_") and _name not in _klass.__dict__:
             setattr(_klass, _name, None)
+del _klass  # a module-level class alias would be collected again
 for _name in dir(DirectNextLegFinishTest):
     if _name.startswith("test_") and _name not in DirectNextLegFinishTest.__dict__:
         setattr(DirectNextLegFinishTest, _name, None)

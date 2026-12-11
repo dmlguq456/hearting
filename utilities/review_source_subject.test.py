@@ -222,6 +222,24 @@ class SourceSubjectTest(unittest.TestCase):
         (self.repo / "core" / "CONVENTIONS.md").write_text("changed runtime meaning\n", encoding="utf-8")
         self.assertNotEqual(before, self.observe()["digest"])
 
+    def test_a_reviews_own_report_and_verdict_never_move_its_subject(self):
+        # The implementation review and the code test write only under their own scope. Wherever
+        # those files land -- the artifact root or the checkout -- rewriting them leaves the PASS current.
+        for node, own in ((self.node, "_internal/dev_reviews"), (self.test_node, "test_logs")):
+            with self.subTest(node=node["id"]):
+                before = SUBJECT.observe(self.route, node, worktree=self.repo)
+                self.assertFalse([scope for scope in before["scope"] if scope.startswith(own)])
+                for round_number in (1, 2):
+                    for base in (self.repo / ".agent_reports", self.repo):
+                        for name in ("phase_review.md", "verdict.json"):
+                            path = base / own / name
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            path.write_text(f"verdict: PASS (round {round_number})\n", encoding="utf-8")
+                    self.assertEqual(before["digest"],
+                                     SUBJECT.observe(self.route, node, worktree=self.repo)["digest"])
+        (self.repo / "engine.py").write_text("value = 'B'\n", encoding="utf-8")
+        self.assertNotEqual(before["digest"], SUBJECT.observe(self.route, self.test_node, worktree=self.repo)["digest"])
+
     def test_artifact_only_stage_scopes_do_not_become_source_subjects(self):
         planning_node = {
             "id": "plan-alternative", "kind": "pipeline-stage",
@@ -393,6 +411,124 @@ class SourceSubjectTest(unittest.TestCase):
                     "write_scope": ["reviews/smoke/**"]}
         resource_route = {"route_id": "rt-resource", "nodes": [resource]}
         self.assertFalse(SUBJECT.has_review_subject(resource_route, resource))
+
+    def lab_verify_route(self, name, *, media_in_route=False):
+        """The lab eval route's final verify over `report/media/**`. Without its media
+        stage, compose seals that input to the earlier cycle's folder
+        (compose_input_sources a163_4f); with it, the folder is a producer output."""
+        import artifact_producer
+        if not getattr(self, "_lab_cycles", False):
+            self._lab_cycles = True
+            self.enterContext(patch_split(artifact_producer, "route_cycle_for", side_effect=lambda _root, route: {
+                "campaign_id": "camp_lab", "cycle_id": "cyc_current", "route_id": route["route_id"]}))
+            self.enterContext(patch_split(artifact_producer, "cycle_dir",
+                                          side_effect=lambda root, *_args: Path(root) / "current"))
+        root = Path(self.temp.name) / name
+        output = root / "current" / "artifacts"
+        media = (output if media_in_route else root / "prior" / "artifacts") / "report" / "media"
+        media.mkdir(parents=True)
+        (output / "report").mkdir(parents=True, exist_ok=True)
+        reports = ["report/REPORT.md", "report/index.html", "report/report_manifest.json"]
+        for relative in reports:
+            (output / relative).write_bytes(b"report")
+        verify = {"id": "independent-verify", "kind": "review-worker", "unit": "qa/test",
+                  "completion_gate": "lab-independent-verify", "depends_on": ["report"],
+                  "inputs": [*reports, "report/media/**"], "write_scope": ["reviews/eval/**"]}
+        if not media_in_route:
+            verify["input_sources"] = {"report/media/**": {
+                "cycle_id": "cyc_prior", "path": "prior/artifacts/report/media"}}
+        report = {"id": "report", "kind": "pipeline-stage", "depends_on": [],
+                  "write_scope": reports + ["report/media/**"] * media_in_route}
+        route = {"route_id": "rt-" + name, "route_hash": "sha256:" + name,
+                 "artifact_root": str(root), "cwd": str(self.repo), "nodes": [report, verify]}
+        return route, verify, media
+
+    def seal_lab_verify(self, route, verify):
+        jobs = Path(route["artifact_root"]) / "state" / "jobs.log"
+        jobs.parent.mkdir()
+        route_file = jobs.parent / "route.json"
+        route_file.write_text(json.dumps(route), encoding="utf-8")
+        values = SUBJECT.seal_attempt(jobs, route, verify, "att-verify-A")
+        metadata = {"route_file": str(route_file), "route_id": route["route_id"],
+                    "route_hash": route["route_hash"], "route_node": verify["id"],
+                    "unit": verify["unit"], "attempt_id": "att-verify-A", **values}
+        return jobs, ["now", "open", str(self.repo), str(self.repo), "verify-A", ""], metadata
+
+    @staticmethod
+    def manifest_paths(subject):
+        return [item["path"] for item in subject["manifest"]]
+
+    def test_sealed_empty_media_folder_reads_as_zero_files_and_starts(self):
+        route, verify, _media = self.lab_verify_route("empty")
+        subject = SUBJECT.observe(route, verify)
+        self.assertEqual(self.manifest_paths(subject),
+                         ["report/REPORT.md", "report/index.html", "report/report_manifest.json"])
+        self.assertIn("report/media/**", subject["scope"])
+        jobs, fields, metadata = self.seal_lab_verify(route, verify)
+        self.assertEqual(metadata["review_subject_digest"], subject["digest"])
+        self.assertIsNotNone(SUBJECT.validate_attempt(jobs, fields, metadata, require_new=True))
+
+    def test_file_added_to_sealed_empty_media_folder_is_a_changed_input(self):
+        route, verify, media = self.lab_verify_route("added")
+        jobs, fields, metadata = self.seal_lab_verify(route, verify)
+        (media / "figure.png").write_bytes(b"figure")
+        self.assertIn("sealed-input/report/media/figure.png",
+                      self.manifest_paths(SUBJECT.observe(route, verify)))
+        with self.assertRaises(SUBJECT.SourceSubjectError) as refused:
+            SUBJECT.validate_attempt(jobs, fields, metadata)
+        self.assertEqual(refused.exception.reason, "review-source-subject-changed-before-launch")
+
+    def test_emptied_media_folder_keeps_its_earlier_result(self):
+        # The in-route media stage (the route that already passed): an emptied
+        # folder leaves the manifest incomplete, so the subject stays unbound.
+        route, verify, media = self.lab_verify_route("in-route", media_in_route=True)
+        (media / "figure.png").write_bytes(b"figure")
+        jobs, fields, metadata = self.seal_lab_verify(route, verify)
+        self.assertIn("report/media/figure.png", self.manifest_paths(SUBJECT.observe(route, verify)))
+        (media / "figure.png").unlink()
+        self.assertFalse(SUBJECT.has_review_subject(route, verify))
+        self.assertIsNone(SUBJECT.validate_attempt(jobs, fields, metadata))
+        # A sealed folder emptied after its seal reads as changed content.
+        route, verify, media = self.lab_verify_route("sealed")
+        (media / "figure.png").write_bytes(b"figure")
+        jobs, fields, metadata = self.seal_lab_verify(route, verify)
+        (media / "figure.png").unlink()
+        with self.assertRaises(SUBJECT.SourceSubjectError) as refused:
+            SUBJECT.validate_attempt(jobs, fields, metadata)
+        self.assertEqual(refused.exception.reason, "review-source-subject-changed-before-launch")
+
+    def test_link_or_special_file_at_sealed_media_folder_is_refused(self):
+        route, verify, media = self.lab_verify_route("kinds")
+        target = media.parent / "elsewhere"
+        target.mkdir()
+
+        def refusal():
+            with self.assertRaises(SUBJECT.SourceSubjectError) as refused:
+                SUBJECT.observe(route, verify)
+            return refused.exception.reason
+
+        (media / "link.png").symlink_to(target)
+        self.assertEqual(refusal(), "review-artifact-input-symlink")
+        (media / "link.png").unlink()
+        os.mkfifo(media / "pipe")
+        self.assertEqual(refusal(), "review-artifact-input-kind-invalid")
+        (media / "pipe").unlink()
+        media.rmdir()
+        media.symlink_to(target)
+        self.assertEqual(refusal(), "review-source-file-kind-changed")
+        media.unlink()
+        os.mkfifo(media)
+        self.assertEqual(refusal(), "review-source-file-kind-changed")
+
+    def test_empty_subfolder_beside_media_files_leaves_the_digest(self):
+        route, verify, media = self.lab_verify_route("mixed")
+        (media / "figure.png").write_bytes(b"figure")
+        (media / "empty").mkdir()
+        mixed = SUBJECT.observe(route, verify)
+        self.assertEqual([path for path in self.manifest_paths(mixed) if path.startswith("sealed-input/")],
+                         ["sealed-input/report/media/figure.png"])
+        (media / "empty").rmdir()
+        self.assertEqual(SUBJECT.observe(route, verify)["digest"], mixed["digest"])
 
     def test_corrected_lab_smoke_is_a_new_subject_and_same_content_repeat_names_next_step(self):
         """rt-3ec5731859156379: two PASS rounds on the pre-correction scaffold

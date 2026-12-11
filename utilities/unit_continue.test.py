@@ -349,6 +349,21 @@ class TurnPromptTest(unittest.TestCase):
                         self.assertIn("Previous turn's result (turn 1)", text)
                         self.assertIn(prior, text)
 
+    def test_a_retry_after_a_provider_refusal_is_not_told_it_stopped_at_a_usage_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = Path(tmp) / "jobs.log"
+            jobs.write_text(f"2026-12-01T00:00:00Z\tdone\t1\tparent\ttask\tattempt_id={FIRST},attempt_schema_version=2,"
+                            "harness=codex,capability=unit,note=dead-missing-result,provider_failure_kind=cyberPolicy\n")
+            args = types.SimpleNamespace(**{**vars(self.args), "automatic_retry_of": FIRST})
+            with mock.patch.object(UC, "previous_result", return_value=""):
+                text = UC.turn_prompt(args, UC.SessionPlan("fresh", "harness-changed", "", ""), "", "THE BRIEF",
+                                      str(jobs))
+        self.assertIn("The earlier attempt ended without a result", text)
+        self.assertNotIn("usage limit", text)
+        refused = UC.capacity_turn_options({"attempt_id": FIRST, "provider_failure_kind": "cyberPolicy"}, [])
+        self.assertNotIn("usage limit", refused["--continuation-text"])
+        self.assertIn("usage limit", UC.capacity_turn_options({"attempt_id": FIRST}, [])["--continuation-text"])
+
 
 class KeepWindowTest(unittest.TestCase):
     DEFAULT = 3600
@@ -452,6 +467,72 @@ class AdapterSessionTest(unittest.TestCase):
                              f",session_id=s-2,continues_attempt_id={FIRST},turn=2,session=fresh:session-missing")
         with mock.patch.object(ROWS, "is_unit_leg_launch", return_value=False):
             self.assertEqual(ROWS.unit_continue_receipt(args), "")
+
+
+class WokenTurnEndingTest(unittest.TestCase):
+    """11-21: a closure check (`correct --route` on a finished review) woke the review's session, was told only
+    "End as before", wrote its report and ended on `artifact:` and `verdict: PASS` without `blocker:`. The terminal
+    reader calls that a malformed handoff, so the success came as an attention notice. A woken turn is told how to
+    end, as a first turn is; the end it is told reads as its verdict, and an end that still drops a line reads as
+    it did (the reader is unchanged)."""
+
+    REPORT = "/cycle/units/unit/report.md"
+
+    def woken_prompt(self, harness):
+        import dispatch_headless_main as DHM
+        import worker_bootstrap
+        with tempfile.TemporaryDirectory() as tmp:
+            route = Path(tmp) / "rt.json"
+            route.write_text("{}")
+            args = types.SimpleNamespace(capability="unit", dispatch_depth=1, route_file=str(route), route_node=NODE,
+                                         continues_attempt_id=FIRST, jobs_path="jobs.log", turn=2,
+                                         continuation_text="HB-CLOSURE recheck the fix", worker_type="review",
+                                         unit="qa/code-review")
+            adapter = types.SimpleNamespace(
+                __file__=str(HERE.parent / "adapters" / harness / "bin" / "dispatch-headless.py"), ROOT=HERE.parent)
+            with mock.patch.object(worker_bootstrap, "resolve_node_scope", return_value={}), \
+                    mock.patch.object(worker_bootstrap, "_child_scope_environment", return_value={}), \
+                    mock.patch.object(UC, "plan_for_args", return_value=UC.SessionPlan("resumed", "", "s", "f", "r")), \
+                    mock.patch.object(UC, "previous_result", return_value="Verdict: changes requested"), \
+                    mock.patch.object(DHM, "dispatch_metadata_prompt",
+                                      return_value="Dispatch metadata:\n- artifact_output_dir: /cycle\n"):
+                return DHM.unit_leg_prompt(adapter, args, "THE BRIEF")
+
+    def read_end(self, final_message):
+        import codex_dispatch_terminal as terminal
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "turn2.claude.jsonl"
+            log.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                       "result": final_message}) + "\n", encoding="utf-8")
+            return terminal._read_terminal(log)
+
+    def test_a_woken_turn_is_told_how_to_end_and_that_end_reads_as_its_verdict(self):
+        import re
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                prompt = self.woken_prompt(harness)
+                self.assertNotIn("THE BRIEF", prompt)                  # the woken session already holds the brief
+                self.assertIn("HB-CLOSURE recheck the fix", prompt)
+                ending = prompt[prompt.index("Request for this turn"):]
+                self.assertIn("exactly these three newline-delimited", ending)
+                self.assertIn("`Final verdict: mergeable — head <sha>`", ending)     # how a review's report opens
+                self.assertTrue(ending.rstrip().endswith("nothing after it."))
+                for owner_only in ("supervised owner", "runtime_wait"):
+                    self.assertNotIn(owner_only, prompt)
+                form = re.search(r"^artifact: <[^\n]+>\nverdict: [^\n]+\nblocker: [^\n]+$", ending, re.M)
+                self.assertIsNotNone(form)
+                # The told form, filled in the way a closure check that found nothing left ends.
+                fields = [line.split(":", 1)[0] for line in form.group().splitlines()]
+                end = "\n".join(f"{field}: {value}" for field, value in zip(fields, (self.REPORT, "PASS", "none")))
+                read = self.read_end(end)
+                self.assertEqual((read["state"], read["verdict"], read["artifact"]), ("valid", "PASS", self.REPORT))
+
+    def test_an_end_that_still_drops_a_line_reads_as_before(self):
+        # The 11-21 shape: the report is written, the end names it and the verdict, `blocker:` is missing.
+        for end in (f"Closure check written.\n\nartifact: {self.REPORT}\nverdict: PASS", "verdict: PASS"):
+            with self.subTest(end=end):
+                read = self.read_end(end)
+                self.assertEqual((read["state"], read["reason"]), ("invalid", "malformed-handoff"))
 
 
 class CorrectUnitRouteTest(unittest.TestCase):

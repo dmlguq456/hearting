@@ -19,7 +19,7 @@ CANONICAL_CHILD_KEYS = frozenset({
 })
 NOTICE_KINDS = frozenset({"human-gate", "supervision", "notice"})
 COMPLETION_ACTIONS = frozenset({"complete-open", "inspect-done-failure", "advance-completed",
-                                "finish-workflow", "inspect-recovery"})
+                                "finish-workflow", "inspect-recovery", "complete-deferred"})
 # The two closure-blocked:<gate reason> literals mirror
 # dispatch_terminal_commit._PROVEN_BLOCKED_GATE_REASONS exactly (item 8,
 # unfinishable-watch) -- a proven-permanent owner_completion_state("blocked")
@@ -36,9 +36,14 @@ COMPLETION_REASONS = frozenset({"registry-closed", "registry-closed-marker", "te
                                 "closure-blocked:completion-attempt-not-current",
                                 "closure-blocked:completion-evidence-revised-unrecorded",
                                 "closure-blocked:producer-finalize-refused"})
+# `completion-deferred`/`complete-deferred` is the pair join emits for a done
+# child held pending (no completion marker yet); the producer never marks it
+# ready, so the reason stays out of COMPLETION_REASONS -- a forged ready
+# receipt still fails the completion validators' reason gate.
 JOIN_REASONS = COMPLETION_REASONS | {"process-alive", "process-unverifiable",
                                      "termination-pending",
-                                     "terminal-commit-pending", "workflow-completion-pending"}
+                                     "terminal-commit-pending", "workflow-completion-pending",
+                                     "completion-deferred"}
 
 
 # Every terminal delivery classification. `cancelled` is a settled parent close:

@@ -343,14 +343,18 @@ _CODEX_PANE_CACHE = {"key": None, "until": 0.0, "identities": {}}
 _CODEX_PANE_TTL_S = 10.0
 
 
-def list_agents(runner=subprocess.run, which=shutil.which):
+def list_agents(runner=subprocess.run, which=shutil.which, *, fresh=False):
     """``[agent dict, ...]`` from ``herdr agent list``; ``None`` when herdr is absent,
-    the call fails/times out, or the payload is not the documented shape."""
+    the call fails/times out, or the payload is not the documented shape.
+
+    ``fresh``: one ``herdr agent list`` read now, never the view a collection pass or the
+    background subscription already holds (a pane header's check right before its send)."""
     if which("herdr") is None:
         return None
     observation = None
     if runner is subprocess.run and which is shutil.which:
         observation = _observation_module()
+    if observation is not None and not fresh:
         view = observation_view()
         if view is None and _spend_first_observation_wait():
             view = observation_view(wait_timeout=_OBSERVATION_WAIT_MAX_S)

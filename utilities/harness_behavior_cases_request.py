@@ -71,8 +71,10 @@ def busy_step(seconds):
 # The panel's route box, read in the panel's own columns: its top border (`│ ╭─ 2 ROUTE`, `│ ╭─ ROUTE`, `│ ╭─ route 2`), rows
 # and bottom border stand right inside the panel's frame (the frame's `│`, one blank, then the box). A request stands only
 # in it: a received message wears the same `←` in MESSAGES, under the box (11-27), and the conversation beside the panel
-# is cut away before the box is looked for.
-ROUTE_BOX_TOP = re.compile(r"^│ ╭─ (?:\d+ ROUTE|ROUTE|route)(?=[ ─]).*╮ │$")
+# is cut away before the box is looked for. (12-02: beside the native area the requests stand in the requests tab alone, every one in
+# its `N REQUESTS` box with no rule; the work tab's zone boxes, `N DIRECT` and `N DISPATCH`, hold routes only. Under the native area the
+# route box keeps its request zone.)
+ROUTE_BOX_TOP = re.compile(r"^│ ╭─ (?:\d+ ROUTE|ROUTE|route|\d+ REQUESTS)(?=[ ─]).*╮ │$")
 ROUTE_BOX_ROW = re.compile(r"^│ │ (.*) │ │$")
 ROUTE_BOX_BOTTOM = re.compile(r"^│ ╰[─╯].*╯ │$")
 REQUEST_TAG = re.compile(r"\[[^\]│]+\]")
@@ -104,8 +106,8 @@ ELAPSED_TAIL = re.compile(r"(?:\s+\d+[smhd])+$")
 
 
 def _title_after(words, titles):
-    """The recorded title ``words`` end in, whole or cut with ``…``, after the other session's harness,
-    model and effort (a one-row request: ``codex GPT 5.5 high 검토 제목 9c4f…``); None when it ends in none."""
+    """The recorded title ``words`` end in, whole or cut with ``…``, after the other session's harness
+    (a one-row request: ``codex 검토 제목 9c4f…``, 12-01: the model and effort are no longer drawn); None when it ends in none."""
     words = " ".join((words or "").split())
     parts = words.split(" ")
     for at in range(len(parts)):
@@ -115,27 +117,42 @@ def _title_after(words, titles):
     return None
 
 
-def _route_box_rows(screen, layout):
-    """Each route box's inner rows in screen order, one list per box: every row cut to the panel's cells where its host
-    placed them (``layout``), counted by the C library's width as the terminal places them, then the box right inside
-    the panel's last frame (`┌…┐` to `└…┘`)."""
+def _cells():
+    """The cells one character takes as the terminal places it (the C library's width); one with no width is an error."""
     tools = str(Path(__file__).resolve().parents[1] / "tools")
     if tools not in sys.path:
         sys.path.insert(0, tools)
     from fleet.explorer.grid import _terminal_width
-    at, end = layout["panelColumn"], layout["panelColumn"] + layout["panelCols"]
+
+    def width(char):
+        found = _terminal_width(char)
+        if found is None or found < 0:
+            raise ValueError(f"no terminal width for {char!r}")
+        return found
+    return width
+
+
+def _panel_strip(screen, layout):
+    """Every row cut to the panel's cells where its host placed them (``layout``), counted as the terminal places them
+    (``_cells``): a row's text from the panel's first cell (``panelColumn``) on."""
+    at, end, cells = layout["panelColumn"], layout["panelColumn"] + layout["panelCols"], _cells()
     strip = []
     for row in screen.splitlines():
         kept, used, inside = [], 0, False
         for char in row:
-            width = _terminal_width(char)
-            if width is None or width < 0:
-                raise ValueError(f"no terminal width for {char!r}")
+            width = cells(char)
             if width:
                 inside, used = at <= used < end, used + width
             if inside:
                 kept.append(char)
         strip.append("".join(kept).rstrip())
+    return strip
+
+
+def _route_box_rows(screen, layout):
+    """Each route box's inner rows in screen order, one list per box: the panel's cells (``_panel_strip``), then the box
+    right inside the panel's last frame (`┌…┐` to `└…┘`)."""
+    strip = _panel_strip(screen, layout)
     tops = [i for i, row in enumerate(strip) if row.startswith("┌") and row.endswith("┐")]
     boxes, inner = [], None
     for row in strip[tops[-1] + 1:] if tops else ():
@@ -143,7 +160,8 @@ def _route_box_rows(screen, layout):
             break
         if inner is None:
             if ROUTE_BOX_TOP.match(row):
-                inner = []
+                # (every row of the requests tab's box is a request's, as under the request zone's rule)
+                inner = ["─ request ─"] if "REQUESTS" in row else []
             continue
         if ROUTE_BOX_BOTTOM.match(row):
             boxes.append(inner)
@@ -161,9 +179,10 @@ def panel_request_lines(screen, titles, marks, *, layout):
     (whole, or cut with ``…``), each as ``mark [tag] title · state`` (a closed one ``✓ → [tag] title · state``, its
     direction after its result). ``titles`` is one title or several.
 
-    A request reads on one row (``← [b2] codex GPT 5.5 high 검토 제목 9c4f7d · open  2m``, the title cut on a
+    A request reads on one row (``← [b2] codex 검토 제목 9c4f7d · open  2m``, the title cut on a
     narrow panel) or, beside the native area with rows to spare, as a route's doer: its head row (``← [b2]
-    codex GPT 5.5 high  2m``), then two cells in its title and state on one row or two. Only rows inside
+    codex  2m``, 12-01: the harness alone, the model and effort no longer drawn), then two cells in its title and
+    state on one row or two. Only rows inside
     the route box count, so a MESSAGES row or the conversation never does. ``layout`` is where the window's host placed
     its panel (``native-display.cjs`` ``layout``: ``folded``, ``panelColumn``, ``panelCols``), never guessed from the
     screen: a folded panel shows no box, and a missing value is an error. A head row with no title on it
@@ -394,33 +413,57 @@ class _RequestScenario(WatchWakeScenario):
     def a_requests(self, run):
         return [r for r in run.main_requests() if A_MARK in r["text"]]
 
+    @staticmethod
+    def shell(tui):
+        """Whether the window was started with the session shell (its argv): one without has no panel and no host to ask."""
+        return any(Path(part).name == "entry.py" and Path(part).parent.name == "session-shell" for part in getattr(tui, "argv", ()))
+
+    @staticmethod
+    def requests_tab(tui, layout):
+        """The screen with the panel's requests tab shown: beside the native area the requests stand there alone (12-02), so a press on
+        the requests tab's name in the tab row (`작업 │ 요청 │ 기록`, `Work │ Requests │ Records`: the screen language's, from the
+        catalog), as a terminal sends it, comes first. The tab row is looked for in the panel's cells alone, where its host placed them
+        (``layout``): a conversation row with the same words is never pressed. Where the panel shows no tab row (under the native area,
+        folded) the screen as it is."""
+        screen = tui.screen()
+        if layout["folded"] or not layout["side"]:
+            return screen
+        names = json.loads((Path(__file__).resolve().parents[1] / "tools" / "i18n" / "messages.json").read_text(encoding="utf-8"))["messages"]
+        work, asked = names["fleet.session_panel.tab_work"], names["fleet.session_panel.tab_requests"]
+        for index, row in enumerate(_panel_strip(screen, layout)):
+            at = next((at for lang in asked for at in [row.find("│ " + asked[lang])] if at >= 0 and work.get(lang, "\0") in row[:at]), -1)
+            if at < 0:
+                continue
+            column = layout["panelColumn"] + sum(map(_cells(), row[:at + 2])) + 1
+            tui._tmux("send-keys", "-t", "scenario", "-l", f"\x1b[<0;{column};{index + 1}M\x1b[<0;{column};{index + 1}m")
+            time.sleep(1)
+            return tui.screen()
+        return screen
+
     def panels(self, run, tag):
         """Both terminals' whole screens (written to the output folder) and the request lines the
-        route box shows: the requester's ``→`` (open) or ``✓`` (closed), the receiver's ``←``."""
-        a, b = run.tui.screen(), self.target_tui.screen()
+        route box shows: the requester's ``→`` (open) or ``✓`` (closed), the receiver's ``←`` (12-02: beside the native
+        area the requests tab's box, which each window with the session shell is shown first)."""
+        records = list(self.records(run).values())
+        placed, screens = {}, {}
+        for who, tui, side in (("requester", run.tui, "requester"), ("receiver", self.target_tui, "recipient")):
+            # A window started without the session shell (its argv) has no panel and no host to ask; with no request made, nothing to read.
+            if records and self.shell(tui):
+                placed[who + "_layout"] = self.panel_layout(run, tui, records[0][side]["session_id"])   # kept with the evidence
+                screens[who] = self.requests_tab(tui, placed[who + "_layout"])
+            else:
+                screens[who] = tui.screen()
         folder = Path(run.output) / f"{run.harness}-{self.name}"
         folder.mkdir(parents=True, exist_ok=True)
         files = {}
-        for who, screen in (("requester", a), ("receiver", b)):
+        for who, screen in screens.items():
             path = folder / f"panel-{tag}-{who}.txt"
             path.write_text(screen, encoding="utf-8")
             files[who + "_screen_file"] = str(path)
-        records = list(self.records(run).values())
-        if not records:   # no request was made: no request line to look for, and no placement to ask
-            return {"requester": [], "receiver": [], **files}
         titles = [rec.get("title") or "" for rec in records]
-        a_sid, b_sid = records[0]["requester"]["session_id"], records[0]["recipient"]["session_id"]
-
-        placed = {}
-
-        def read(who, tui, screen, sid, marks):
-            # A window started without the session shell (its argv) has no panel and no host to ask.
-            if not any(Path(part).name == "entry.py" and Path(part).parent.name == "session-shell" for part in tui.argv):
-                return []
-            placed[who + "_layout"] = self.panel_layout(run, tui, sid)   # kept with the evidence
-            return panel_request_lines(screen, titles, marks, layout=placed[who + "_layout"])
-        return {"requester": read("requester", run.tui, a, a_sid, "→✓✕"),
-                "receiver": read("receiver", self.target_tui, b, b_sid, "←"), **placed, **files}
+        read = {who: panel_request_lines(screens[who], titles, marks, layout=placed[who + "_layout"]) if who + "_layout" in placed else []
+                for who, marks in (("requester", "→✓✕"), ("receiver", "←"))}
+        return {**read, **placed, **files}
 
     def panel_layout(self, run, tui, sid):
         """Where ``tui``'s host placed its panel: the host's own ``layout`` (``native-display.cjs``) over the pane size

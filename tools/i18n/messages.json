@@ -2,6 +2,106 @@
  "schema": 1,
  "note": "User-facing text. Korean entries match the pre-catalog strings byte for byte. {name} fields are filled by str.format.",
  "messages": {
+  "board.run.added": {
+   "en": "Added · {part}",
+   "ko": "넣음 · {part}"
+  },
+  "board.run.big": {
+   "en": "The board is over 48 KiB, so this command does not write it; shorten the file: {path}",
+   "ko": "판이 48 KiB를 넘어 이 명령으로는 쓰지 않습니다. 파일을 직접 줄이세요: {path}"
+  },
+  "board.run.busy": {
+   "en": "Another write holds the board, or it keeps changing. Nothing written",
+   "ko": "다른 쓰기가 판을 쥐고 있거나 판이 계속 바뀝니다. 쓰지 않음"
+  },
+  "board.run.changed": {
+   "en": "That line changed meanwhile; look at the board again. Nothing written",
+   "ko": "그 줄이 그 사이 바뀌었습니다. 판을 다시 보고 하세요. 쓰지 않음"
+  },
+  "board.run.control": {
+   "en": "A control character ({char}) is not written into the board. Nothing written",
+   "ko": "제어 문자({char})는 판에 쓰지 않습니다. 쓰지 않음"
+  },
+  "board.run.dropped": {
+   "en": "Removed · {part} · {text}",
+   "ko": "지움 · {part} · {text}"
+  },
+  "board.run.dropped_more": {
+   "en": "with its {n} detail line(s)",
+   "ko": "딸린 {n}줄도"
+  },
+  "board.run.file": {
+   "en": "File: {path}",
+   "ko": "파일: {path}"
+  },
+  "board.run.full": {
+   "en": "part '{part}' {n}/{items} · {hidden} hidden on the board",
+   "ko": "칸 '{part}' {n}/{items} · {hidden}개는 판에서 숨음"
+  },
+  "board.run.headed": {
+   "en": "put the rule line on top of the board",
+   "ko": "판 맨 위에 규칙 한 줄을 넣음"
+  },
+  "board.run.link": {
+   "en": "Cannot open the link: {link} (only a file that stands under the artifact root or in the repository). Nothing written",
+   "ko": "링크를 열 수 없습니다: {link} (artifact root나 저장소 안에 있는 파일만). 쓰지 않음"
+  },
+  "board.run.long": {
+   "en": "{cells} cells. Keep it to {limit} and put the detail in a file with --link. Nothing written",
+   "ko": "{cells}칸입니다. {limit}칸으로 줄이고 자세한 것은 --link 파일로. 쓰지 않음"
+  },
+  "board.run.made": {
+   "en": "made the board from the template: {path}",
+   "ko": "판을 틀로 만듦: {path}"
+  },
+  "board.run.many": {
+   "en": "{n} lines start with '{prefix}'. Nothing removed · point at one with a longer start or --part PART:",
+   "ko": "줄 앞부분 '{prefix}'에 맞는 줄이 {n}개입니다. 지우지 않음 · 더 긴 앞부분이나 --part 칸으로 하나만 가리키세요:"
+  },
+  "board.run.new_part": {
+   "en": "a new part at the board's end",
+   "ko": "새 칸을 판 끝에 만듦"
+  },
+  "board.run.no_match": {
+   "en": "No line starts with '{prefix}'. Nothing removed",
+   "ko": "줄 앞부분 '{prefix}'에 맞는 줄이 없습니다. 지우지 않음"
+  },
+  "board.run.no_part": {
+   "en": "(no part)",
+   "ko": "(칸 없음)"
+  },
+  "board.run.none": {
+   "en": "No board yet: {path}",
+   "ko": "메모판이 아직 없습니다: {path}"
+  },
+  "board.run.none_hint": {
+   "en": "To write: hearting run board add \"<one line>\" [--part PART] [--link FILE] (the board is made from the template first)",
+   "ko": "쓰기: hearting run board add \"<한 줄>\" [--part 칸] [--link 파일] (판은 틀로 만든 뒤 넣음)"
+  },
+  "board.run.not_read": {
+   "en": "The line would not be read as an item where it goes (look at the part names and code fences). Nothing written",
+   "ko": "이 줄은 넣는 자리에서 항목으로 읽히지 않습니다(칸 이름과 코드 블록을 보세요). 쓰지 않음"
+  },
+  "board.run.nothing": {
+   "en": "nothing written",
+   "ko": "쓰지 않음"
+  },
+  "board.run.one_line": {
+   "en": "One line of words only (it is empty or has a line break). Nothing written",
+   "ko": "글 한 줄만 받습니다(비었거나 줄바꿈이 있음). 쓰지 않음"
+  },
+  "board.run.rule": {
+   "en": "Rule: one-line items (- ) under parts (## ) · one line {cells} cells · {items} a part · the detail in a file with --link · add \"<one line>\" [--part PART] · done \"<line start>\"",
+   "ko": "규칙: 칸(## ) 아래 한 줄 항목(- ) · 한 줄 {cells}칸 · 칸마다 {items}개 · 자세한 것은 --link 파일 · 더하기 add \"<한 줄>\" [--part 칸] · 지우기 done \"<줄 앞부분>\""
+  },
+  "board.run.unreadable": {
+   "en": "Cannot read the board: {path}",
+   "ko": "메모판을 읽지 못함: {path}"
+  },
+  "board.run.unwritten": {
+   "en": "Could not write the board: {path} (look at the disk and the .runtime folder). Nothing written",
+   "ko": "메모판을 쓰지 못함: {path} (디스크와 .runtime 폴더를 보세요). 쓰지 않음"
+  },
   "completion.artifact": {
    "en": "Artifact: {path}",
    "ko": "산출물: {path}"
@@ -854,6 +954,118 @@
    "en": "%p percentage points",
    "ko": "%p 퍼센트포인트"
   },
+  "fleet.board.copies": {
+   "en": "{n} copy(ies) of your edit not saved · newest: {path}",
+   "ko": "저장 안 된 내 사본 {n} · 최신: {path}"
+  },
+  "fleet.board.doing": {
+   "en": "Doing",
+   "ko": "하는 중"
+  },
+  "fleet.board.done": {
+   "en": "Done today",
+   "ko": "오늘 끝남"
+  },
+  "fleet.board.done_line": {
+   "en": "routes {routes} · PR {prs}",
+   "ko": "route {routes} · PR {prs}"
+  },
+  "fleet.board.empty": {
+   "en": "No items yet · e edits board.md",
+   "ko": "항목이 아직 없습니다 · e로 board.md를 고칩니다"
+  },
+  "fleet.board.fold": {
+   "en": "fold",
+   "ko": "접기"
+  },
+  "fleet.board.head": {
+   "en": "<!-- Board: a board to skim. Write one-line items (- ) under parts (## ) only. One line {cells} cells, {items} a part. The detail goes in a file linked at the line's end, [›](file). To write: hearting run board -->",
+   "ko": "<!-- 메모판: 훑어보는 판입니다. 칸(## ) 아래 한 줄 항목(- )만 씁니다. 한 줄 {cells}칸, 칸마다 {items}개. 자세한 것은 줄 끝에 [›](파일). 쓰기: hearting run board -->"
+  },
+  "fleet.board.hidden": {
+   "en": "hidden items {n}",
+   "ko": "숨은 항목 {n}"
+  },
+  "fleet.board.line.added": {
+   "en": "added",
+   "ko": "넣음"
+  },
+  "fleet.board.line.bytes": {
+   "en": "this line holds bytes that are not UTF-8, so c does not write it · edit the board whole with e",
+   "ko": "이 줄에는 UTF-8이 아닌 바이트가 있어 c로 고치지 않음 · e로 통째로 고치세요"
+  },
+  "fleet.board.line.changed": {
+   "en": "changed",
+   "ko": "고침"
+  },
+  "fleet.board.line.conflict": {
+   "en": "that line changed meanwhile · read again",
+   "ko": "그 줄이 그 사이 바뀜 · 다시 읽음"
+  },
+  "fleet.board.line.conflict_change": {
+   "en": "that line changed meanwhile · read again · Enter puts these words in as a new line · Esc stop",
+   "ko": "그 줄이 그 사이 바뀜 · 다시 읽음 · Enter는 새 줄로 넣음 · Esc 그만"
+  },
+  "fleet.board.line.dropped": {
+   "en": "done: {text}",
+   "ko": "끝냄: {text}"
+  },
+  "fleet.board.line.lost": {
+   "en": "a notice was not queued",
+   "ko": "알림을 등록하지 못함"
+  },
+  "fleet.board.line.no_undo": {
+   "en": "nothing to undo",
+   "ko": "되돌릴 것이 없음"
+  },
+  "fleet.board.line.part_gone": {
+   "en": "that part changed meanwhile, nothing put in · read again · Esc, then choose the part again",
+   "ko": "그 칸이 그 사이 바뀌어 넣지 않음 · 다시 읽음 · Esc 뒤 칸을 다시 고르세요"
+  },
+  "fleet.board.line.told": {
+   "en": "told {n} steward(s)",
+   "ko": "감독 {n}에게 알림"
+  },
+  "fleet.board.line.undo_key": {
+   "en": "u undo",
+   "ko": "u 되돌림"
+  },
+  "fleet.board.line.undone": {
+   "en": "undone",
+   "ko": "되돌림"
+  },
+  "fleet.board.more": {
+   "en": "+{n} more",
+   "ko": "+{n} 더"
+  },
+  "fleet.board.next": {
+   "en": "Next",
+   "ko": "할 것"
+  },
+  "fleet.board.none": {
+   "en": "No board yet · e makes board.md",
+   "ko": "아직 판이 없습니다 · e로 board.md를 만듭니다"
+  },
+  "fleet.board.over": {
+   "en": "lines over {n}",
+   "ko": "넘친 줄 {n}"
+  },
+  "fleet.board.rule": {
+   "en": "one line {cells} cells · {items} a part",
+   "ko": "한 줄 {cells}칸 · 칸마다 {items}개"
+  },
+  "fleet.board.template": {
+   "en": "# Board\n\nNotes the person and the agents keep together. Change the parts as you like.\n\n## Deadlines\n\n## Your turn\n\n## Decided\n\n## To read\n",
+   "ko": "# 메모판\n\n사용자와 에이전트가 함께 고치는 메모입니다. 칸은 마음대로 바꿔도 됩니다.\n\n## 마감\n\n## 사용자 차례\n\n## 정한 것\n\n## 볼 것\n"
+  },
+  "fleet.board.waiting": {
+   "en": "Waiting",
+   "ko": "기다리는 것"
+  },
+  "fleet.board.waiting_line": {
+   "en": "questions {questions} · requests {requests} · q questions",
+   "ko": "질문 {questions} · 요청 {requests} · q 질문판"
+  },
   "fleet.context.cleared": {
    "en": "cleared {when}",
    "ko": "정리 {when}"
@@ -1694,6 +1906,70 @@
    "en": "User choice",
    "ko": "사용자 선택"
   },
+  "fleet.session_panel.board_blank": {
+   "en": "saved · only blank lines changed, no one told",
+   "ko": "저장함 · 빈 줄만 바뀌어 알리지 않음"
+  },
+  "fleet.session_panel.board_busy": {
+   "en": "not saved: another write holds the board · your text: {path}",
+   "ko": "저장 안 함: 다른 쓰기가 판을 쥐고 있음 · 고친 글: {path}"
+  },
+  "fleet.session_panel.board_cells": {
+   "en": "{n}/{limit} cells",
+   "ko": "{n}/{limit}칸"
+  },
+  "fleet.session_panel.board_changed": {
+   "en": "not saved: the board changed meanwhile · your text: {path}",
+   "ko": "저장 안 함: 그 사이 판이 바뀜 · 고친 글: {path}"
+  },
+  "fleet.session_panel.board_editor_failed": {
+   "en": "the editor ended with {code} · nothing saved",
+   "ko": "편집기가 {code}(으)로 끝나 저장하지 않음"
+  },
+  "fleet.session_panel.board_failed": {
+   "en": "not saved · your text: {path}",
+   "ko": "저장 못 함 · 고친 글: {path}"
+  },
+  "fleet.session_panel.board_link_outside": {
+   "en": "not opened: outside the artifact root and the repository · {path}",
+   "ko": "열지 않음: artifact root와 저장소 밖 · {path}"
+  },
+  "fleet.session_panel.board_link_unread": {
+   "en": "could not read · {path}",
+   "ko": "읽지 못함 · {path}"
+  },
+  "fleet.session_panel.board_no_steward": {
+   "en": "saved · no steward to tell",
+   "ko": "저장함 · 받을 감독 없음"
+  },
+  "fleet.session_panel.board_notice_failed": {
+   "en": "saved · a notice was not queued",
+   "ko": "저장함 · 알림을 등록하지 못함"
+  },
+  "fleet.session_panel.board_over": {
+   "en": "over",
+   "ko": "넘침"
+  },
+  "fleet.session_panel.board_quick": {
+   "en": "the editor ended at once · your copy stays: {path}",
+   "ko": "편집기가 바로 끝남 · 사본은 그대로: {path}"
+  },
+  "fleet.session_panel.board_same": {
+   "en": "nothing changed",
+   "ko": "바뀐 것 없음"
+  },
+  "fleet.session_panel.board_told": {
+   "en": "saved · told {n} steward(s)",
+   "ko": "저장함 · 감독 {n}에게 알림"
+  },
+  "fleet.session_panel.board_unread": {
+   "en": "could not open the board",
+   "ko": "판을 열지 못함"
+  },
+  "fleet.session_panel.board_unwritten": {
+   "en": "not saved: the board could not be written · your text: {path}",
+   "ko": "저장 못 함: 판을 쓰지 못함 · 고친 글: {path}"
+  },
   "fleet.session_panel.bottom": {
    "en": "Bottom",
    "ko": "하단"
@@ -1978,6 +2254,14 @@
    "en": "↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End",
    "ko": "↑↓ · Enter 열기 · k/a/d/o 묶음 · t 상태 · / 찾기 · Home/End"
   },
+  "fleet.session_panel.popup_board": {
+   "en": "a add · c change · x done · e whole board · q questions",
+   "ko": "a 더하기 · c 고치기 · x 끝냄 · e 통째로 · q 질문판"
+  },
+  "fleet.session_panel.popup_board_line": {
+   "en": "Enter put in · Esc stop · ←→ between letters · up to {cells} cells",
+   "ko": "Enter 넣기 · Esc 그만 · ←→ 글자 사이 · {cells}칸까지"
+  },
   "fleet.session_panel.popup_fold": {
    "en": "p fold panel",
    "ko": "p 패널 접기"
@@ -2013,6 +2297,10 @@
   "fleet.session_panel.popup_status": {
    "en": "↑↓ · Enter open",
    "ko": "↑↓ · Enter 열기"
+  },
+  "fleet.session_panel.popup_steward": {
+   "en": "↑↓ · Space/Enter check or press · Esc close",
+   "ko": "↑↓ · Space/Enter 체크·누르기 · Esc 닫기"
   },
   "fleet.session_panel.popup_unfold": {
    "en": "p open panel",
@@ -2226,6 +2514,34 @@
    "en": "Shape ?",
    "ko": "형태 ?"
   },
+  "fleet.session_panel.shell_cell": {
+   "en": "exec cell",
+   "ko": "exec 셀"
+  },
+  "fleet.session_panel.shell_kind_background": {
+   "en": "background",
+   "ko": "백그라운드"
+  },
+  "fleet.session_panel.shell_kind_bash": {
+   "en": "Bash",
+   "ko": "Bash"
+  },
+  "fleet.session_panel.shell_kind_exec": {
+   "en": "exec",
+   "ko": "exec"
+  },
+  "fleet.session_panel.shell_kind_exec_command": {
+   "en": "exec_command",
+   "ko": "exec_command"
+  },
+  "fleet.session_panel.shell_kind_shell": {
+   "en": "shell",
+   "ko": "셸"
+  },
+  "fleet.session_panel.shell_kind_write_stdin": {
+   "en": "write_stdin",
+   "ko": "write_stdin"
+  },
   "fleet.session_panel.short_ci_same_head": {
    "en": "CI record",
    "ko": "CI 기록"
@@ -2314,9 +2630,137 @@
    "en": "Working",
    "ko": "진행 중"
   },
+  "fleet.session_panel.steward_action_pending": {
+   "en": "another action is running",
+   "ko": "다른 작업이 진행 중"
+  },
+  "fleet.session_panel.steward_action_unavailable": {
+   "en": "no answer",
+   "ko": "응답 없음"
+  },
+  "fleet.session_panel.steward_clear_pending": {
+   "en": "/clear pending · try again soon",
+   "ko": "/clear 확정 전 · 잠시 뒤 다시"
+  },
+  "fleet.session_panel.steward_current_session_unverified": {
+   "en": "session changed · reopen",
+   "ko": "이 창의 세션이 바뀜 · 다시 열기"
+  },
+  "fleet.session_panel.steward_failed": {
+   "en": "not applied",
+   "ko": "적용하지 못함"
+  },
+  "fleet.session_panel.steward_handed_over_to": {
+   "en": "now with new session {holder} · reopen",
+   "ko": "감독은 새 세션 {holder}에 · 다시 열기"
+  },
+  "fleet.session_panel.steward_kept_by": {
+   "en": "kept by {from} (chose later)",
+   "ko": "더 나중에 고른 {from}에 남음"
+  },
+  "fleet.session_panel.steward_let_go": {
+   "en": "let go",
+   "ko": "내려놓음"
+  },
+  "fleet.session_panel.steward_limited": {
+   "en": "steward limit",
+   "ko": "감독 수 한도"
+  },
+  "fleet.session_panel.steward_limited_by": {
+   "en": "already {n} stewards · {holders}",
+   "ko": "감독이 이미 {n}명 · {holders}"
+  },
+  "fleet.session_panel.steward_none": {
+   "en": "no other open session here",
+   "ko": "같은 저장소에 다른 세션 없음"
+  },
+  "fleet.session_panel.steward_not_off": {
+   "en": "could not turn off",
+   "ko": "감독을 끄지 못함"
+  },
+  "fleet.session_panel.steward_not_on": {
+   "en": "could not turn on",
+   "ko": "감독을 켜지 못함"
+  },
+  "fleet.session_panel.steward_not_released": {
+   "en": "could not let go",
+   "ko": "내려놓지 못함"
+  },
+  "fleet.session_panel.steward_not_watched": {
+   "en": "could not take it",
+   "ko": "맡지 못함"
+  },
+  "fleet.session_panel.steward_notice_failed": {
+   "en": "notice not sent · saved",
+   "ko": "알림 못 보냄 · 저장은 됨"
+  },
+  "fleet.session_panel.steward_notice_waiting": {
+   "en": "notice waiting",
+   "ko": "알림 대기"
+  },
+  "fleet.session_panel.steward_off": {
+   "en": "supervision off",
+   "ko": "감독 끔"
+  },
+  "fleet.session_panel.steward_off_count": {
+   "en": "supervision off · let go of {n}",
+   "ko": "감독 끔 · 대상 {n}개 내려놓음"
+  },
+  "fleet.session_panel.steward_on": {
+   "en": "supervision on",
+   "ko": "감독 켬"
+  },
+  "fleet.session_panel.steward_result_unread": {
+   "en": "result unread · reopen to check",
+   "ko": "결과를 못 읽음 · 다시 열어 확인"
+  },
+  "fleet.session_panel.steward_rewatched": {
+   "en": "taken again meanwhile",
+   "ko": "그사이 다시 맡음"
+  },
+  "fleet.session_panel.steward_saving": {
+   "en": "saving",
+   "ko": "저장 중"
+  },
+  "fleet.session_panel.steward_taken_from": {
+   "en": "taken over from {from}",
+   "ko": "{from}에게서 넘겨받음"
+  },
+  "fleet.session_panel.steward_target_gone": {
+   "en": "window closed",
+   "ko": "창이 닫힘"
+  },
+  "fleet.session_panel.steward_took": {
+   "en": "now supervised",
+   "ko": "맡음"
+  },
+  "fleet.session_panel.steward_turn_on": {
+   "en": "SAVE turns supervision on",
+   "ko": "SAVE를 누르면 감독이 켜짐"
+  },
+  "fleet.session_panel.steward_turning_off": {
+   "en": "turning off",
+   "ko": "끄는 중"
+  },
+  "fleet.session_panel.steward_unchanged": {
+   "en": "nothing changed",
+   "ko": "바뀐 것 없음"
+  },
   "fleet.session_panel.summary": {
    "en": "Summary",
    "ko": "기본"
+  },
+  "fleet.session_panel.tab_records": {
+   "en": "Records",
+   "ko": "기록"
+  },
+  "fleet.session_panel.tab_requests": {
+   "en": "Requests",
+   "ko": "요청"
+  },
+  "fleet.session_panel.tab_work": {
+   "en": "Work",
+   "ko": "작업"
   },
   "fleet.session_panel.test_none": {
    "en": "Tests ?",
@@ -2534,6 +2978,30 @@
    "en": "tier {sealed}→{actual}",
    "ko": "등급 {sealed}→{actual}"
   },
+  "peer.board.line": {
+   "en": "[Board] The person wrote one line of the project board in the panel ({path}): {what} · {part} · {text}",
+   "ko": "[메모판] 사용자가 패널에서 프로젝트 판의 한 줄을 고쳤습니다({path}): {what} · {part} · {text}"
+  },
+  "peer.board.line_add": {
+   "en": "added",
+   "ko": "더함"
+  },
+  "peer.board.line_change": {
+   "en": "changed",
+   "ko": "고침"
+  },
+  "peer.board.line_drop": {
+   "en": "done",
+   "ko": "끝냄"
+  },
+  "peer.board.line_undo": {
+   "en": "undone",
+   "ko": "되돌림"
+  },
+  "peer.board.user_edit": {
+   "en": "[Board] The person edited the project board in the panel ({path}). Changed lines:\n{lines}",
+   "ko": "[메모판] 사용자가 패널에서 프로젝트 판을 고쳤습니다({path}). 바뀐 줄:\n{lines}"
+  },
   "peer.delivery.hold_busy": {
    "en": "a turn is running · it goes in when the turn ends",
    "ko": "작업 중 · 끝나면 받음"
@@ -2558,6 +3026,14 @@
    "en": "its screen is too large for its input box to be read · it goes in once the window is smaller",
    "ko": "화면이 너무 커서 입력창을 읽지 못함 · 창을 줄이면 받음"
   },
+  "peer.delivery.hold_screen_unknown": {
+   "en": "the receiving window's input could not be checked · check that window and start a new turn when ready",
+   "ko": "받는 창의 입력칸을 확인하지 못함 · 그 창을 확인하고 준비되면 새 차례 시작"
+  },
+  "peer.delivery.hold_start_refused": {
+   "en": "Codex declined to start a new turn · start a new turn in the receiving window when ready",
+   "ko": "Codex가 새 차례를 열지 않음 · 받는 창에서 준비되면 새 차례 시작"
+  },
   "peer.delivery.hold_unobserved": {
    "en": "its rest is not confirmed",
    "ko": "쉬는 것이 확인되지 않음"
@@ -2565,6 +3041,10 @@
   "peer.delivery.hold_unsettled": {
    "en": "its input has not settled · type once in that window to deliver it",
    "ko": "입력이 가라앉지 않음 · 그 창에 한 번 입력하면 받음"
+  },
+  "peer.delivery.hold_user_queue": {
+   "en": "a message queued by a person is ahead · let it run or remove it in the receiving window",
+   "ko": "사람이 넣은 글이 큐에서 앞에 있음 · 받는 창에서 그 글을 먼저 보내거나 큐에서 빼기"
   },
   "peer.delivery.queued": {
    "en": "delivered",
@@ -2581,6 +3061,38 @@
   "peer.delivery.waiting": {
    "en": "awaiting delivery",
    "ko": "전달 대기"
+  },
+  "peer.steward_panel.let_go": {
+   "en": "let go of {targets}",
+   "ko": "내려놓음 {targets}"
+  },
+  "peer.steward_panel.off": {
+   "en": "supervision off",
+   "ko": "감독 끔"
+  },
+  "peer.steward_panel.on": {
+   "en": "supervision on",
+   "ko": "감독 켬"
+  },
+  "peer.steward_panel.steward": {
+   "en": "[Supervision] Changed in the panel: {changes}.",
+   "ko": "[감독 지정] 패널에서 감독을 바꿨습니다: {changes}."
+  },
+  "peer.steward_panel.taken_over": {
+   "en": "[Supervision] Session {steward} took over {targets} in the panel: {steward} supervises {targets} now.",
+   "ko": "[감독 지정] {steward} 세션이 패널에서 {targets}을(를) 넘겨받았습니다. 이제 {targets}은(는) {steward} 세션이 맡습니다."
+  },
+  "peer.steward_panel.target_let_go": {
+   "en": "[Supervision] Session {steward} no longer supervises this session (let go in the panel).",
+   "ko": "[감독 지정] {steward} 세션이 이 세션을 내려놓았습니다(패널에서 해제)."
+  },
+  "peer.steward_panel.target_took": {
+   "en": "[Supervision] Session {steward} now supervises this session (set in the panel).",
+   "ko": "[감독 지정] {steward} 세션이 이 세션을 맡았습니다(패널에서 지정)."
+  },
+  "peer.steward_panel.took": {
+   "en": "now supervising {targets}",
+   "ko": "맡음 {targets}"
   },
   "questions.no_choices_hint": {
    "en": "Registered without choices. From the next question, when the answer can be picked, give two or more with --choice (mark the recommended one with --recommend).",
@@ -2778,9 +3290,21 @@
    "en": "the session still has background work; run the same retire again after it finishes",
    "ko": "세션에 아직 백그라운드 작업이 있습니다. 끝난 뒤 같은 retire를 다시 부르세요"
   },
+  "retire.wait.bindings-unknown": {
+   "en": "the work assigned to this session could not be read",
+   "ko": "이 세션에 맡긴 일의 기록을 읽지 못했습니다"
+  },
   "retire.wait.changed": {
    "en": "the session in that window changed after the request; run the same retire again to check the current one",
    "ko": "요청 뒤 그 창의 세션이 바뀌었습니다. 같은 retire를 다시 부르면 지금 세션으로 다시 확인합니다"
+  },
+  "retire.wait.delivery-unknown": {
+   "en": "the result delivery record for this session could not be verified",
+   "ko": "이 세션의 결과 전달 기록을 확인하지 못했습니다"
+  },
+  "retire.wait.delivery-unread": {
+   "en": "this session still has a result to receive",
+   "ko": "이 세션이 아직 받지 않은 결과가 있습니다"
   },
   "retire.wait.draft": {
    "en": "the input box holds unsent text; send or clear it in that window, then run the same retire again",
@@ -2805,6 +3329,22 @@
   "retire.wait.other": {
    "en": "waiting on {reason}; run the same retire again once that has changed",
    "ko": "기다리는 것: {reason}. 그것이 풀린 뒤 같은 retire를 다시 부르세요"
+  },
+  "retire.wait.process-live": {
+   "en": "a process for work assigned by this session is still running",
+   "ko": "이 세션이 맡긴 일의 프로세스가 아직 실행 중입니다"
+  },
+  "retire.wait.process-unknown": {
+   "en": "it could not be verified whether the assigned work still has a running process",
+   "ko": "맡긴 일의 프로세스가 아직 실행 중인지 확인하지 못했습니다"
+  },
+  "retire.wait.route-open": {
+   "en": "a route assigned by this session is still open for an answer or execution",
+   "ko": "이 세션이 맡긴 route가 아직 열려 있어 답이나 실행을 기다립니다"
+  },
+  "retire.wait.route-unknown": {
+   "en": "it could not be verified whether the assigned route is still open",
+   "ko": "맡긴 route가 아직 열려 있는지 확인하지 못했습니다"
   },
   "retire.wait.screen": {
    "en": "that window's screen could not be read ({reason}); run the same retire again once its input box shows",
@@ -3062,6 +3602,10 @@
    "en": "Scope {scope}",
    "ko": "범위 {scope}"
   },
+  "route.intent.why": {
+   "en": "Why {why}",
+   "ko": "왜 {why}"
+  },
   "route.none": {
    "en": "none",
    "ko": "없음"
@@ -3249,6 +3793,14 @@
   "tidy.apply.updated": {
    "en": "updated {count}",
    "ko": "갱신 {count}"
+  },
+  "tidy.card.board": {
+   "en": "Project board: one line {cells} cells · {items} a part · see and write it with hearting run board{now}",
+   "ko": "프로젝트 메모판: 한 줄 {cells}칸 · 칸마다 {items}개 · hearting run board로 보고 씀{now}"
+  },
+  "tidy.card.board_now": {
+   "en": "now {said}",
+   "ko": "지금 {said}"
   },
   "tidy.card.cut": {
    "en": "…(rest omitted)",

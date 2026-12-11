@@ -811,6 +811,17 @@ def _supervised_owner_wait(jobs, attempt_id, metadata, now) -> str:
     return "supervisor-live"
 
 
+def _launch_unpublished(metadata) -> bool:
+    """A registered row whose launcher has recorded no process yet (`launch_claimed` 0/1).
+
+    Only the row's existing launch fields decide: once a process identity or the fence's
+    `launch_started` is recorded, an absent process is a real stall again."""
+    from dispatch_contract import _has_persisted_process_identity
+    return (metadata.get("launch_claimed") in {"0", "1"}
+            and metadata.get("launch_started") != "1"
+            and not _has_persisted_process_identity(metadata))
+
+
 def _execution_confirmed(jobs, aid, status, metadata, *, now=None, decision=None) -> bool:
     """대기(확인된 실행): the existing observers show the attempt running or draining.
 
@@ -977,6 +988,10 @@ def update_attempt_stall_observation(jobs, attempt_id, *, now=None,
             # owner; its unconfirmed wait falls to the quiet windows below.
             if tool_active:
                 observation_state, reason = "unknown", "runtime-tool-active-process-absent"
+            elif _launch_unpublished(metadata):
+                # Registered, but no launcher has recorded a process yet: absence is the
+                # start gap, not a stall. It stays unverified under the existing windows.
+                observation_state, reason = "unknown", execution.reason or "execution-unverifiable"
             else:
                 from codex_dispatch_terminal import terminal_envelope_observed
                 if terminal_envelope_observed(metadata.get("log_file")):
@@ -1152,8 +1167,9 @@ def open_route_count(view, session_id):
 def running_route_ids(jobs, candidates, session_id=None):
     """Which of the ``candidates`` route ids have a worker that works or waits on its own work now.
 
-    With ``session_id``, only routes that session launched count (an attempt whose
-    ``parent_sid`` is that session): another session's running route is not its hand-off.
+    With ``session_id`` (one id or a collection of them), only routes those sessions launched
+    count (an attempt whose ``parent_sid`` is one of them): another session's running route is
+    not their hand-off.
 
     Read-only, from the same observer the stall notice uses: an open attempt of the route
     whose observation reads ``active``, or ``waiting`` on something other than a person
@@ -1163,6 +1179,8 @@ def running_route_ids(jobs, candidates, session_id=None):
     wanted = {str(item) for item in candidates or ()}
     if not wanted:
         return set()
+    parents = (None if session_id is None else
+               {session_id} if isinstance(session_id, str) else set(session_id))
     from dispatch_contract import process_table_scan_scope
     running = set()
     try:
@@ -1172,7 +1190,7 @@ def running_route_ids(jobs, candidates, session_id=None):
                 route = metadata.get("owner_route_id") or metadata.get("route_id")
                 if route not in wanted or route in running:
                     continue
-                if session_id is not None and metadata.get("parent_sid") != session_id:
+                if parents is not None and metadata.get("parent_sid") not in parents:
                     continue
                 observation = update_attempt_stall_observation(
                     jobs, metadata.get("attempt_id", ""), persist=False, row=(status, metadata))
@@ -1198,6 +1216,10 @@ def stall_observer_signature(jobs):
     from dispatch_contract import process_table_scan_scope
     values = []
     rows = _open_attempt_rows(jobs)
+    if not rows:
+        # The obligation runner asks on every pass; the scope walks all of /proc on
+        # entry, so a registry with no open attempt must not reach it.
+        return ()
     with process_table_scan_scope():
         for status, metadata in rows:
             attempt_id = metadata.get("attempt_id", "")
@@ -1214,8 +1236,11 @@ def update_open_attempt_stall_observations(jobs):
     from dispatch_contract import process_table_scan_scope
     jobs = Path(jobs).resolve(strict=True)
     records = []
+    rows = _open_attempt_rows(jobs)
+    if not rows:
+        return records  # as in `stall_observer_signature`: no /proc walk without a row
     with process_table_scan_scope():
-        for status, metadata in _open_attempt_rows(jobs):
+        for status, metadata in rows:
             attempt_id = metadata.get("attempt_id", "")
             observation = update_attempt_stall_observation(
                 jobs, attempt_id, persist=True, row=(status, metadata))
@@ -2050,7 +2075,7 @@ SETTLING_PROCESS_REASONS = frozenset({"post-exit-receipt-incomplete", "attempt-d
 SETTLING_PROOF = "settle"
 
 
-def _settling_action(status: str, meta: dict) -> str | None:
+def _settling_action(status: str, meta: dict, blockers: list | None = None) -> str | None:
     """The settlement action of one attempt that ended with a committed PASS, else None."""
     from dispatch_attempt_policy import terminal_conflict_pending, verdict_pass
     if status != "done" or not verdict_pass(meta) or terminal_conflict_pending(meta):
@@ -2059,6 +2084,8 @@ def _settling_action(status: str, meta: dict) -> str | None:
     if decision.action in SETTLING_ACTIONS:
         return decision.action
     if decision.action == "recover" and proof.process_reason in SETTLING_PROCESS_REASONS:
+        if blockers is not None and getattr(proof, "blocker", ""):
+            blockers.append(proof.blocker)   # display only: the unreadable process this verdict kept
         return SETTLING_PROOF
     return None
 
@@ -2076,7 +2103,7 @@ def settlement_only(jobs: Path, attempts) -> bool:
         return False
 
 
-def settling_after_pass(receipt: dict) -> list[tuple[str, str]]:
+def settling_after_pass(receipt: dict, blockers: list | None = None) -> list[tuple[str, str]]:
     """(attempt, settlement action) of a `supervisor-exited` notice when every attempt ended
     with a committed PASS, only its settlement remains and a process it started is still
     running; [] whenever anything else is true or unreadable.
@@ -2085,17 +2112,19 @@ def settling_after_pass(receipt: dict) -> list[tuple[str, str]]:
     draining. Display only -- the record, its delivery and the controller's duty are unchanged."""
     if receipt.get("reason") != "supervisor-exited":
         return []
-    settled = []
+    settled, found = [], []
     try:
         attempts = list(receipt["monitored_attempt_ids"])
         rows = _rows(Path(receipt["job_registry"]), set(attempts) | {receipt["owner_attempt_id"]})
         for aid in attempts:
-            action = _settling_action(*rows[aid])
+            action = _settling_action(*rows[aid], found)
             if action is None:
                 return []
             settled.append((aid, action))
     except Exception:  # noqa: BLE001 -- unknown evidence keeps the ordinary attention text
         return []
+    if blockers is not None:   # only a notice whose every attempt is settling names them, once each
+        blockers.extend(dict.fromkeys(found))
     # The orphan watcher records a batch whose only remainder is settlement after it has
     # waited SETTLING_NOTICE_SECONDS past the owner's end; one that never finishes within
     # that ceiling -- including a live descendant whose environment cannot be read -- is
@@ -2288,7 +2317,8 @@ def render_text(receipt: dict, *, continued: dict | None = None, notice_context=
                 "The same observation duty stays retained: the existing controller, orphan recovery, or session "
                 "sweep resumes it automatically without a manual retry command; this notice alone does not. "
                 "Existing transaction recovery: " + command)
-    settling = settling_after_pass(receipt)
+    blockers = []
+    settling = settling_after_pass(receipt, blockers)
     if settling:
         return _settling_text(receipt, settling)
     utility = _printed("dispatch-registry.py")
@@ -2308,7 +2338,8 @@ def render_text(receipt: dict, *, continued: dict | None = None, notice_context=
     )
     return (NEEDS_ATTENTION_HEAD
             + f"reason={receipt['reason']} owner={receipt['owner_attempt_id']}. "
-            "The controller retains waiting/recovery responsibility. Explain the blockage to the user "
+            + (f"The wait is on a process whose environment cannot be read: {', '.join(blockers)} (possibly another task's process; look only, do not signal it). " if blockers else "")
+            + "The controller retains waiting/recovery responsibility. Explain the blockage to the user "
             "and inspect these exact attempts. Do not infer death, erase rows, or retry from this notice. "
             + disposition +
             "an accepted notification does not close the work. Read-only diagnosis: " + " ; ".join(commands)

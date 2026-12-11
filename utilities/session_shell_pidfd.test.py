@@ -1,4 +1,4 @@
-"""The session shell owner runs, and leaves the terminal usable, on Python builds that lack the pidfd calls."""
+"""The session shell owner runs, and leaves the terminal usable, on Python builds that lack the pidfd or memfd calls."""
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
@@ -46,6 +46,7 @@ if mode in('no-open','no-open-no-send'):delattr(os,'pidfd_open') if hasattr(os,'
 if mode=='no-open-no-send':
     import signal
     if hasattr(signal,'pidfd_send_signal'):del signal.pidfd_send_signal
+if mode=='no-memfd' and hasattr(os,'memfd_create'):del os.memfd_create
 sys.path[:0]=[util,os.path.join(util,'session-shell')]
 import pty_owner
 env={'HEARTING_SHELL_SOCKET':'/nonexistent','HEARTING_SHELL_TOKEN':'x'}
@@ -123,6 +124,9 @@ class OwnerWithoutPidfdCallsTest(unittest.TestCase):
 
     def test_a_build_without_either_pidfd_call(self):
         self.check("no-open-no-send")  # terminate_display must not need signal.pidfd_send_signal
+
+    def test_a_build_without_os_memfd_create(self):
+        self.check("no-memfd")  # macOS (12-09): the held input lives in an unlinked session file
 
 
 if __name__ == "__main__":

@@ -338,7 +338,7 @@ def _outcome_replay_matches(existing, *, route_id, route_hash,
                             producer_binding_digest=None,
                             terminal_marker_digest=None,
                             inline_finish_id=None, summary_digest=None,
-                            inline_commit=None):
+                            inline_commit=None, allow_partial_history=False):
     if not isinstance(existing, dict):
         return False
     if existing.get("route_id") != route_id or existing.get("route_hash") != route_hash:
@@ -362,6 +362,8 @@ def _outcome_replay_matches(existing, *, route_id, route_hash,
             stored = existing.get(key)
             if stored is not None and supplied != stored:
                 return False
+        if allow_partial_history:
+            return True  # Promotion can fill unnamed axes after proving the gate.
     if terminal_commit_id is None and owner_attempt_id is None and producer_binding_digest is None:
         # Legacy callers retain the historical route/hash/optional-marker rule.
         return (terminal_marker_digest is None
@@ -538,8 +540,12 @@ def _promote_historical_false_outcome(route, route_file, existing, raw, *, jobs=
             if value is not None and current.get(key) is not None and value != current[key]:
                 raise ValueError("route-close-outcome-conflict")
             effective[key] = value if value is not None else current.get(key)
-        identity_matches = all(existing.get(key) is None or existing.get(key) == effective[key]
-                               for key in supplied)
+        identity_matches = _outcome_replay_matches(
+            existing, route_id=route["route_id"], route_hash=route["route_hash"],
+            terminal_commit_id=effective["terminal_commit_id"],
+            owner_attempt_id=effective["terminal_owner_attempt_id"],
+            terminal_marker_digest=effective["terminal_marker_digest"],
+            producer_binding_digest=effective["producer_binding_digest"], allow_partial_history=True)
         if existing.get("summary_digest") is not None:
             identity_matches = identity_matches and existing.get("summary_digest") == summary_digest
         terminal_marker_digest = effective["terminal_marker_digest"] or "sha256:" + hashlib.sha256(
